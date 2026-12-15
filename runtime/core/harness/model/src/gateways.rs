@@ -230,7 +230,7 @@ impl ModelGateways {
             ));
         };
         // A credential goes only to the origin it was stored for, whatever
-        // address the entry of that name has now.
+        // address the entry of that name has now (AGENT-22).
         if bound.origin != entry.target.origin() {
             return Err(configuration(
                 format!(

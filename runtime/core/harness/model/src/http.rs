@@ -4,7 +4,7 @@
 //! future is dropped, so canceling a run closes the connection of its model
 //! request at once (AGENT-18). The client follows no redirect: a response
 //! with a status in the 300s is returned as it is, so a credential is sent
-//! to the address the configuration states and to no other.
+//! to the address the configuration states and to no other (AGENT-22).
 
 use std::{future::Future, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
 

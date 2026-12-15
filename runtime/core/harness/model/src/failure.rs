@@ -181,9 +181,10 @@ pub(crate) fn canceled() -> GatewayFailure {
 }
 
 /// The failure of an attempt whose response the service gave a failure in:
-/// in a body, or in an event of a stream. It is retried where the service
-/// stated a kind or a code that waiting can clear, which is how a stream
-/// states what a status of 429 or of 500 and above states (AGENT-17).
+/// in a body, or in an event of a stream. A failure a stream states is
+/// retried where the service stated a kind or a code that waiting can
+/// clear, which is how a stream states what a status of 429 or of 500 and
+/// above states (AGENT-17).
 pub(crate) fn stated(stated: &Stated, wait: u64) -> GatewayFailure {
     let detail = Some(format!("The model service stated: {}", stated.describe()));
     if stated.transient() {

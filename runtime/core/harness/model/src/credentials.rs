@@ -8,7 +8,8 @@
 //!
 //! Each credential is stored with the origin it may be sent to. An adapter
 //! sends a credential only to that origin, so a configuration that points
-//! an entry's name at another address does not get the credential.
+//! an entry's name at another address does not get the credential
+//! (AGENT-22).
 
 use std::{
     collections::BTreeMap,

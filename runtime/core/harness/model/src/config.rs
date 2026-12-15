@@ -192,6 +192,10 @@ pub struct ModelEntry {
     pub reasoning_efforts: Vec<String>,
     /// Whether the model service compacts a context of this model itself
     /// (AGENT-19). Only the Responses format has a request for it.
+    ///
+    /// The request and the reading of its response follow the service's
+    /// public description, and no recording of a real response has checked
+    /// them. A deployment records one (T-HTEST-6) before it states this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compaction: bool,
 }
@@ -272,13 +276,18 @@ pub struct GatewayEntry {
     /// Codex Responses stream is always one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
-    /// Whether a request carries the session's attribution as headers
-    /// (AGENT-24). Absent, a request of the adapter `openai-compatible`
-    /// does and a request of the adapter `codex` does not.
+    /// Whether a request carries the session's attribution as headers. The
+    /// entry says so, and a service that is not the deployment's own
+    /// gateway is sent none unless its entry does (AGENT-24). Absent, a
+    /// request of the adapter `openai-compatible` carries it, and a request
+    /// of the adapter `codex`, whose service is not the deployment's, does
+    /// not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<bool>,
     /// Whether the address may have the scheme `http` and a host that is
     /// not this machine. A request then carries its credential unencrypted.
+    /// Without it a connection that is not encrypted is made to the
+    /// loopback address alone (AGENT-22).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plaintext: bool,
     /// The price table for estimates. An entry of the adapter `codex` has

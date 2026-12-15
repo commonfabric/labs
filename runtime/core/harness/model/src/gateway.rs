@@ -555,6 +555,9 @@ impl ModelGateway {
         self.format() == WireFormat::CodexResponses || self.entry.config.stream.unwrap_or(true)
     }
 
+    /// Whether a request carries the session's attribution: what the entry
+    /// says, and where it says nothing, only for the adapter whose gateway
+    /// is the deployment's own (AGENT-24).
     fn sends_attribution(&self) -> bool {
         self.entry
             .config

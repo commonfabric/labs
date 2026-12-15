@@ -97,7 +97,69 @@ A credential is `none`, an `api-key` from a variable or from the credential
 file, or a `sign-in` whose tokens are in the credential file. The credential
 file holds, for each owner and each entry, one credential and the origin it may
 be sent to. The file is readable by its owner alone, and a file that is not is
-refused.
+refused. A credential is sent to its origin alone, over a connection that
+follows no redirect and that is encrypted unless the address is the loopback
+address or the entry states `plaintext` (AGENT-22).
+
+A request carries the session's attribution as headers when its entry's
+`attribution` says so. Where the entry says nothing, a request of
+`openai-compatible` carries it and a request of `codex` does not, because the
+Codex service is not the deployment's own gateway (AGENT-24).
+
+### Compaction by the service
+
+A model's `compaction` is off unless its entry states it. With it on, a
+replacement of the context is a request to `/v1/responses/compact`, and the
+`compaction` and `reasoning` items of the response replace the context. The
+request and the reading of its response follow the service's public description.
+No recording of a real response has checked them, so a deployment records one
+with the program under [Recorded traffic](#recorded-traffic) and adds it to
+`recordings/responses/` before it states `compaction` for a model.
+
+### Sign-in
+
+`ModelGateways::sign_in` returns the sign-in service of an entry. A sign-in in a
+browser is `authorization`, which binds a listener and returns the page a person
+opens, then `Authorization::receive`, which waits for the browser to come back,
+then `exchange`. The listener is bound to the loopback address alone, at the
+entry's `sign_in.callback_port`: absent, the port the sign-in service knows for
+the client, and with `0`, any free port. It reads the one path of the redirect,
+takes a code only from a request that carries the state the sign-in started
+with, and refuses every other request without ending the wait. The caller bounds
+the wait. A sign-in with a device code is `device_code` and `device_poll`.
+
+When a gateway refuses the token of a sign-in with a status of 401, the adapter
+renews the sign-in for the same account and returns a failure that lets the
+request be sent again at once. A token that came from a renewal and is refused
+in its turn is not renewed again, and that refusal fails the run (AGENT-17).
+
+## Failures
+
+Each `send` is one attempt. A failure whose `retry_after_ms` is present may be
+sent again after that many milliseconds, and any other fails the run. Every
+failure has the class `gateway`, with two exceptions. A response the service cut
+at its limit of output has the class `output-limit` (`OUTPUT_LIMIT`) and is not
+sent again (AGENT-20). An attachment that cannot be read keeps the class of the
+fault that read it.
+
+A response that names a more specific model than the selected one, such as a
+dated variant, is the selected model's response. The name is kept in the
+response's continuation, under `reported_model`.
+
+### A machine that sleeps
+
+The Codex adapter of `runtime/cf-harness` watches for the machine sleeping while
+a request is open. It reads the wall clock and the monotonic clock every ten
+seconds, and when the wall clock has run ahead by more than ten seconds it ends
+the attempt as an interrupted stream, which its retry schedule sends again. It
+does so because a service may close a connection while the machine sleeps, and a
+read of that connection after the wake receives nothing and no error.
+
+This crate has no such watch. A request that is open across a sleep ends when
+the gateway has sent nothing for the entry's `bounds.idle_ms`, counted in time
+the machine is awake, as a failure that may be sent again. The default of
+`idle_ms` is ten minutes. The binary decides whether to add a watch, or to state
+a shorter `idle_ms` for a harness that runs on a machine that sleeps.
 
 ## Tests
 
