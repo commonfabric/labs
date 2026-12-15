@@ -10,6 +10,11 @@ use tempfile::TempDir;
 
 const TEST: &str = include_str!("../../compiler/tests/fixtures/pattern-test/main.test.ts");
 const PATTERN: &str = include_str!("../../compiler/tests/fixtures/pattern-test/main.tsx");
+const SETUP_ONLY: &str = r#"export const empty = test("setup only", t => {
+  const ada = t.owner("Ada");
+  const tasting = Tasting({ title: "Donuts" });
+  return [];
+});"#;
 
 fn fixture() -> TempDir {
     scenario(PATTERN, TEST)
@@ -37,6 +42,62 @@ fn prints_the_default_seed_without_a_writable_temp_directory() {
     let output = run(dir.path(), &["main.test.ts"], 0);
     assert_eq!(output, "seed 0\nPASS a vote is counted once\n");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn files_without_exported_tests_fail_compilation() {
+    let dir = fixture();
+    fs::write(dir.path().join("empty.test.ts"), "").unwrap();
+    fs::write(
+        dir.path().join("imports.test.tsx"),
+        r#"import { test } from "@commonfabric/pattern-language/test";"#,
+    )
+    .unwrap();
+    let args = [
+        "--json",
+        "empty.test.ts",
+        "imports.test.tsx",
+        "main.test.ts",
+    ];
+    let report: Value = serde_json::from_str(&run(dir.path(), &args, 2)).unwrap();
+    assert_eq!(report["kind"], "CompileFailed");
+    assert_eq!(report["tests"], serde_json::json!([]));
+    let errors = report["diagnostics"].as_array().unwrap();
+    assert_eq!(errors.len(), 2);
+    for (error, file) in errors.iter().zip(["empty.test.ts", "imports.test.tsx"]) {
+        assert_eq!(error["file"], file);
+        assert_eq!(error["message"], "export at least one test");
+    }
+}
+
+#[test]
+fn a_file_with_no_steps_fails_even_when_another_file_passes() {
+    let dir = fixture();
+    let setup = format!(
+        r#"import {{ test }} from "@commonfabric/pattern-language/test";
+import Tasting from "./main.tsx";
+{SETUP_ONLY}"#
+    );
+    fs::write(dir.path().join("empty.test.ts"), setup).unwrap();
+    let output = run(dir.path(), &["empty.test.ts", "main.test.ts"], 1);
+    assert!(
+        output.contains("empty.test.ts:1:1 ran no steps"),
+        "{output}"
+    );
+    assert!(!output.contains("PASS setup only"));
+    assert!(output.contains("PASS a vote is counted once"));
+    let report: Value =
+        serde_json::from_str(&run(dir.path(), &["--json", "empty.test.ts"], 1)).unwrap();
+    assert_eq!(report["kind"], "TestFailed");
+    assert_eq!(report["diagnostics"][0]["file"], "empty.test.ts");
+    assert_eq!(report["diagnostics"][0]["message"], "ran no steps");
+}
+
+#[test]
+fn one_export_with_steps_suffices_for_the_file() {
+    let dir = scenario(PATTERN, &format!("{TEST}\n{SETUP_ONLY}"));
+    let output = run(dir.path(), &["main.test.ts"], 0);
+    assert!(output.contains("PASS a vote is counted once"));
 }
 
 #[test]
