@@ -20,8 +20,9 @@
 //! the owner of the credential where the entry does not.
 //!
 //! The file written holds no credential: the request's body, and the
-//! response with its identifiers and times left out. Read it before
-//! committing it, because it holds whatever the model wrote.
+//! response with its identifiers and times left out. An exchange with no
+//! response, or with one that repeats the credential, is not written. Read
+//! the file before committing it, because it holds whatever the model wrote.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod record {

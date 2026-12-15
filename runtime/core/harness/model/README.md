@@ -99,10 +99,12 @@ models. The controls a profile may state are `reasoning_effort` and
 A credential is `none`, an `api-key` from a variable or from the credential
 file, or a `sign-in` whose tokens are in the credential file. The credential
 file holds, for each owner and each entry, one credential and the origin it may
-be sent to. The file is readable by its owner alone, and a file that is not is
-refused. A credential is sent to its origin alone, over a connection that
-follows no redirect and that is encrypted unless the address is the loopback
-address or the entry states `plaintext` (AGENT-22).
+be sent to. The file, its lock, and their directory belong to the user the
+harness runs as. No other user may open the file or change the directory, and
+none of the three is a link. One that is otherwise is refused. A credential is
+sent to its origin alone, over a connection that follows no redirect and that is
+encrypted unless the address is the loopback address or the entry states
+`plaintext` (AGENT-22).
 
 A request carries the session's attribution as headers only when its entry
 states `"attribution": true`. An entry that does not state it sends none,
@@ -112,11 +114,14 @@ whichever its adapter (AGENT-24).
 
 A model's `compaction` is off unless its entry states it. With it on, a
 replacement of the context is a request to `/v1/responses/compact`, and the
-`compaction` and `reasoning` items of the response replace the context. The
-request and the reading of its response follow the service's public description.
-No recording of a real response has checked them, so a deployment records one
-with the program under [Recorded traffic](#recorded-traffic) and adds it to
-`recordings/responses/` before it states `compaction` for a model.
+items of the response replace the context in their order. A message the service
+retained has to be one the request held, with its role, or the attempt fails. A
+part of the prompt that the loop still sends stands once in the next request, in
+the place the service gave it. The request and the reading of its response
+follow the service's public description. No recording of a real response has
+checked them, so a deployment records one with the program under
+[Recorded traffic](#recorded-traffic) and adds it to `recordings/responses/`
+before it states `compaction` for a model.
 
 ### Sign-in
 
@@ -139,10 +144,12 @@ in its turn is not renewed again, and that refusal fails the run (AGENT-17).
 
 Each `send` is one attempt. A failure whose `retry_after_ms` is present may be
 sent again after that many milliseconds, and any other fails the run. Every
-failure has the class `gateway`, with two exceptions. A response the service cut
-at its limit of output has the class `output-limit` (`OUTPUT_LIMIT`) and is not
-sent again (AGENT-20). An attachment that cannot be read keeps the class of the
-fault that read it.
+failure has the class `gateway`, with three exceptions. A refused credential has
+the class `credential-refused` (`CREDENTIAL_REFUSED`), whether or not the
+request may be sent again after a renewal. A response the service cut at its
+limit of output has the class `output-limit` (`OUTPUT_LIMIT`) and is not sent
+again (AGENT-20). An attachment that cannot be read keeps the class of the fault
+that read it.
 
 A response that names a more specific model than the selected one, such as a
 dated variant, is the selected model's response. The response states the name in
@@ -249,6 +256,9 @@ cargo run -p harness-model --example record -- \
   --out harness/model/recordings/responses/message.json
 ```
 
-The program writes no credential into the file, and leaves out the identifiers
-and times of the response (HTEST-16). Read the file before committing it: it
-holds whatever the model wrote.
+The program checks its options, the request, and the configuration before it
+sends anything, and takes the recording's `entry` from the configuration. The
+secrets of the attempt are removed from the exchange, with the identifiers and
+times of the response (HTEST-16). An exchange with no response, or with a
+response that repeats the credential, is not written. Read the file before
+committing it: it holds whatever the model wrote.
