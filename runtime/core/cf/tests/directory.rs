@@ -66,7 +66,27 @@ impl Server {
         Self::with_mode(deployment, policy, "in-process")
     }
 
+    fn configured_peer(deployment: u8, peer: u8, secret: &str) -> (Self, std::net::SocketAddr) {
+        for _ in 0..8 {
+            let address = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let policy = json!({"peers":[{"listen":address,"server":did(peer),"secret":secret}]});
+            match Self::try_with_mode(deployment, policy, "in-process") {
+                Ok(server) => return (server, address),
+                Err(message) if message.contains("Address already in use") => continue,
+                Err(message) => panic!("Server startup failed: {message}"),
+            }
+        }
+        panic!("Unable to bind peer listener after retries");
+    }
+
     fn with_mode(deployment: u8, policy: Value, mode: &str) -> Self {
+        Self::try_with_mode(deployment, policy, mode).unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    fn try_with_mode(deployment: u8, policy: Value, mode: &str) -> Result<Self, String> {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::create_dir(root.join("public")).unwrap();
@@ -83,13 +103,17 @@ impl Server {
             "data_dir": root, "server": did(deployment)
         });
         fs::write(root.join("config.json"), config.to_string()).unwrap();
-        Self::launch_mode(dir, deployment, mode)
+        Self::try_launch_mode(dir, deployment, mode)
     }
     fn launch(dir: TempDir, deployment: u8) -> Self {
         Self::launch_mode(dir, deployment, "in-process")
     }
 
     fn launch_mode(dir: TempDir, deployment: u8, mode: &str) -> Self {
+        Self::try_launch_mode(dir, deployment, mode).unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    fn try_launch_mode(dir: TempDir, deployment: u8, mode: &str) -> Result<Self, String> {
         let root = dir.path();
         let process = Process(
             Command::new(binary())
@@ -102,26 +126,36 @@ impl Server {
                 .spawn()
                 .unwrap(),
         );
-        Self::listening(process, dir, did(deployment))
+        Self::try_listening(process, dir, did(deployment))
     }
 
-    fn listening(mut process: Process, dir: TempDir, deployment: String) -> Self {
+    fn listening(process: Process, dir: TempDir, deployment: String) -> Self {
+        Self::try_listening(process, dir, deployment).unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    fn try_listening(
+        mut process: Process,
+        dir: TempDir,
+        deployment: String,
+    ) -> Result<Self, String> {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
-        let addr = line
+        let Some(addr) = line
             .trim()
             .strip_prefix("Compiled-row server listening on ")
-            .unwrap_or_else(|| panic!("Server startup {:?}: {line}", process.0.try_wait()));
+        else {
+            return Err(format!("Server startup {:?}: {line}", process.0.try_wait()));
+        };
         std::thread::spawn(move || {
             let _ = std::io::copy(&mut stderr, &mut std::io::stderr());
         });
-        Self {
+        Ok(Self {
             _process: process,
             deployment,
             dir,
             origin: format!("ws://{addr}"),
-        }
+        })
     }
 
     fn database(&self, address: &str) -> PathBuf {
@@ -1055,15 +1089,8 @@ fn inspect_upgrade(mut s: Server, space: &str, source: &str, index: usize) {
 
 #[test]
 fn t_follow_3_8_11_12_mirror_and_owner_apply() {
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
     let secret = hex::encode([91u8; 32]);
-    let origin = Server::configured(
-        8,
-        json!({"peers":[{"listen":address,"server":did(9),"secret":secret}]}),
-    );
+    let (origin, address) = Server::configured_peer(8, 9, &secret);
     let (source, saved) = release_fixture(&origin);
     let lineage = saved["lineage"].as_str().unwrap();
     let source_id = source.rsplit('/').next().unwrap();
@@ -1444,15 +1471,8 @@ fn t_label_34_t_follow_6_7_10_14_removed_issuer_and_existing_rows() {
 
 #[test]
 fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
     let secret = hex::encode([91u8; 32]);
-    let origin = Server::configured(
-        8,
-        json!({"peers":[{"listen":address,"server":did(9),"secret":secret}]}),
-    );
+    let (origin, address) = Server::configured_peer(8, 9, &secret);
     let (source, saved) = release_fixture(&origin);
     let lineage = saved["lineage"].as_str().unwrap();
     let source_id = source.rsplit('/').next().unwrap();

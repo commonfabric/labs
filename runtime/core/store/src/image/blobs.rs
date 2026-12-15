@@ -1,6 +1,6 @@
 //! Resolves immutable STORE-76 addresses on demand for one file-backed space.
 
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 
 use rusqlite::{Connection, OpenFlags};
 
@@ -12,26 +12,98 @@ use crate::{binding, schema::key::Kind};
 
 type Hash = [u8; 32];
 
-/// A short, move-to-front list bounds both lookup work and metadata.
-const ENTRIES: usize = 64;
-const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Bounds both cached payload bytes and index entries under the space budget.
+const MAX_ENTRIES: usize = 16_384;
+const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 struct Entry {
     hash: Hash,
     value: Box<[u8]>,
+    prev: Option<usize>,
+    next: Option<usize>,
     _charge: Charge,
 }
 
 #[derive(Default)]
 struct Cache {
     reader: Option<Connection>,
-    entries: Vec<Entry>,
+    slots: Vec<Option<Entry>>,
+    free: Vec<usize>,
+    index: HashMap<Hash, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     bytes: usize,
 }
 
 impl Cache {
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let entry = self.slots[idx].as_ref().expect("Resident entry");
+            (entry.prev, entry.next)
+        };
+        if let Some(p) = prev {
+            self.slots[p].as_mut().expect("Prev entry").next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            self.slots[n].as_mut().expect("Next entry").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let entry = self.slots[idx].as_mut().expect("Resident entry");
+        entry.prev = None;
+        entry.next = None;
+    }
+
+    fn link_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(h) = old_head {
+            self.slots[h].as_mut().expect("Head entry").prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        let entry = self.slots[idx].as_mut().expect("Resident entry");
+        entry.prev = None;
+        entry.next = old_head;
+        self.head = Some(idx);
+    }
+
+    fn touch(&mut self, idx: usize) {
+        if self.head != Some(idx) {
+            self.unlink(idx);
+            self.link_front(idx);
+        }
+    }
+
+    fn insert_front(&mut self, hash: Hash, value: Box<[u8]>, charge: Charge) {
+        let len = value.len();
+        let entry = Entry {
+            hash,
+            value,
+            prev: None,
+            next: None,
+            _charge: charge,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.slots[slot] = Some(entry);
+            slot
+        } else {
+            let slot = self.slots.len();
+            self.slots.push(Some(entry));
+            slot
+        };
+        self.index.insert(hash, idx);
+        self.link_front(idx);
+        self.bytes += len;
+    }
+
     fn evict(&mut self) {
-        let entry = self.entries.pop().expect("Resident value");
+        let idx = self.tail.expect("Resident value");
+        self.unlink(idx);
+        let entry = self.slots[idx].take().expect("Resident value");
+        self.index.remove(&entry.hash);
+        self.free.push(idx);
         self.bytes -= entry.value.len();
     }
 }
@@ -45,15 +117,10 @@ pub(super) struct Blobs {
 
 impl Blobs {
     pub(super) fn new(path: &str, arena: &MemoryAccounting) -> Self {
-        let cache = Cache {
-            entries: Vec::with_capacity(ENTRIES),
-            ..Cache::default()
-        };
-        let bytes =
-            arc_bytes::<Self>() + path.len() + cache.entries.capacity() * size_of::<Entry>();
+        let bytes = arc_bytes::<Self>() + path.len();
         Self {
             path: path.into(),
-            cache: Mutex::new(cache),
+            cache: Mutex::new(Cache::default()),
             _charge: Charge::new(arena, bytes),
         }
     }
@@ -68,7 +135,7 @@ impl Blobs {
 
     pub(super) fn trim(&self, arena: &MemoryAccounting, target: usize) {
         let mut cache = self.cache.lock().expect("Blob cache");
-        while arena.total_bytes() > target && !cache.entries.is_empty() {
+        while arena.total_bytes() > target && !cache.index.is_empty() {
             cache.evict();
         }
     }
@@ -76,9 +143,10 @@ impl Blobs {
     /// Verifies the digest before decoding, including on uncached reads.
     pub(super) fn read(&self, arena: &MemoryAccounting, hash: Hash, kind: Kind) -> Result<Value> {
         let mut cache = self.cache.lock().expect("Blob cache");
-        if let Some(at) = cache.entries.iter().position(|entry| entry.hash == hash) {
-            cache.entries[..=at].rotate_right(1);
-            return Ok(kind.load(&cache.entries[0].value)?);
+        if let Some(&idx) = cache.index.get(&hash) {
+            cache.touch(idx);
+            let entry = cache.slots[idx].as_ref().expect("Resident entry");
+            return Ok(kind.load(&entry.value)?);
         }
 
         let failure = |_| Error::Format("Cannot read external image value");
@@ -92,9 +160,9 @@ impl Blobs {
         }
         let reader = cache.reader.as_ref().expect("Open blob reader");
         let bytes: Vec<u8> = reader
-            .query_row("SELECT bytes FROM blobs WHERE hash = ?", [hash], |r| {
-                r.get(0)
-            })
+            .prepare_cached("SELECT bytes FROM blobs WHERE hash = ?")
+            .map_err(failure)?
+            .query_row([hash], |r| r.get(0))
             .map_err(failure)?;
         if binding::external_hash(&bytes) != Some(hash) {
             return Err(Error::Format("Invalid external image value"));
@@ -105,23 +173,15 @@ impl Blobs {
         let capacity = MAX_BYTES.min(limit / 4);
         if len <= capacity {
             let target = MemoryAccounting::usable(limit) - len;
-            while !cache.entries.is_empty()
-                && (cache.entries.len() == ENTRIES
+            while !cache.index.is_empty()
+                && (cache.index.len() >= MAX_ENTRIES
                     || cache.bytes + len > capacity
                     || arena.total_bytes() > target)
             {
                 cache.evict();
             }
             if let Ok(charge) = arena.try_charge(len) {
-                cache.entries.insert(
-                    0,
-                    Entry {
-                        hash,
-                        value: bytes.into_boxed_slice(),
-                        _charge: charge,
-                    },
-                );
-                cache.bytes += len;
+                cache.insert_front(hash, bytes.into_boxed_slice(), charge);
             }
         }
         Ok(value)
