@@ -115,6 +115,7 @@ pub struct Event<'a> {
 /// RULING-PENDING(IDENT-12) No serialization or diagnostic dump of the chain.
 #[derive(Clone)]
 pub struct Verified {
+    redaction: [u8; 32],
     stated_reads: bool,
     entries: Arc<std::sync::Mutex<std::collections::BTreeMap<Label, u32>>>,
     authority: Authority,
@@ -131,7 +132,7 @@ pub fn verify_open(
     policy: Option<&Policy>,
     time: u64,
 ) -> Result<Verified, Refused> {
-    verify_session(open, None, challenge, policy, time)
+    verify_session(open, None, challenge, policy, time, *LOCAL_KEY)
 }
 
 pub(super) fn verify_session(
@@ -140,6 +141,7 @@ pub(super) fn verify_session(
     challenge: &[u8],
     policy: Option<&Policy>,
     time: u64,
+    redaction: [u8; 32],
 ) -> Result<Verified, Refused> {
     let invalid = Refused::Authentication;
     let signer = open.signing_key.parse().map_err(|_| invalid)?;
@@ -192,6 +194,7 @@ pub(super) fn verify_session(
         })
         .transpose()?;
     Ok(Verified {
+        redaction,
         stated_reads: stated.is_some_and(|s| s.reads.is_some()),
         entries: Default::default(),
         authority,
@@ -201,7 +204,75 @@ pub(super) fn verify_session(
     })
 }
 
+// Standalone cores without a deployment share a process-local namespace.
+static LOCAL_KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).expect("host redaction key");
+    key
+});
+
+/// CLIENT-20, CLIENT-89. Serialize only after authorization. Kernel atom
+/// variants have fixed field order and contain no unordered maps.
+pub(crate) fn redact_for_viewer(
+    mut label: Label,
+    viewer: &str,
+    reader: Option<&str>,
+    secret: &[u8; 32],
+) -> Label {
+    use hmac::{Hmac, Mac};
+    let redact = |atom: &mut Atom| {
+        match atom {
+            Atom::User(id) | Atom::DisplayableToUser(id)
+                if id == viewer || reader == Some(id.as_str()) =>
+            {
+                return;
+            }
+            Atom::Expires(_) | Atom::Ttl(_) | Atom::Redacted { .. } => return,
+            _ => {}
+        }
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).expect("fixed key");
+        mac.update(b"cf-redacted-atom-v1\0");
+        mac.update(&serde_json::to_vec(atom).expect("serializable kernel atom"));
+        *atom = Atom::Redacted {
+            digest: mac.finalize().into_bytes().into(),
+        };
+    };
+    for atom in label.confidentiality.iter_mut().flatten() {
+        redact(atom);
+    }
+    for witness in &mut label.integrity {
+        if let commonfabric_core_kernel::IntegrityAtom::PolicyCertified {
+            enforcer: Some(atom),
+            ..
+        } = witness
+        {
+            redact(atom);
+        }
+    }
+    label
+}
+
+pub(crate) fn projection<'a>(
+    authority: Option<&'a Verified>,
+    viewer: &'a str,
+) -> impl Fn(&Label) -> Label + 'a {
+    move |label| match authority {
+        Some(auth) => auth.redact(label.clone()),
+        None => redact_for_viewer(label.clone(), viewer, None, &LOCAL_KEY),
+    }
+}
+
 impl Verified {
+    pub(crate) fn redact(&self, label: Label) -> Label {
+        // The verified reads-for issuer is already known to the grantee,
+        // including on a fallback read from the issuer's home.
+        let reader = self
+            .read
+            .as_ref()
+            .map(|(_, r)| r.reads_for_principal.as_str());
+        redact_for_viewer(label, self.issuer().as_str(), reader, &self.redaction)
+    }
+
     pub(crate) fn bind_observation(
         &self,
         receipt: &mut commonfabric_core_store::schema::outcome::Outcome,
@@ -235,6 +306,7 @@ impl Verified {
         &self,
         label: Label,
     ) -> Option<commonfabric_core_store::schema::outcome::ObservationLabel> {
+        let label = self.redact(label);
         let mut entries = self.entries.lock().ok()?;
         let id = if let Some(id) = entries.get(&label) {
             *id

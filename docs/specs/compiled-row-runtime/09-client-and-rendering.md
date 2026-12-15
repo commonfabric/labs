@@ -170,7 +170,11 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   exposes the instance existence label (LABEL-100). An absent observation
   has no label. Callers can join and compare these values across sessions.
   A redacted atom compares by the host's stable opaque commitment, never
-  by local number. Presenting the commitment grants no access.
+  by local number. Presenting the commitment grants no access. The host
+  derives a deployment key from its signing seed. It commits to each
+  hidden atom with HMAC-SHA256 over `cf-redacted-atom-v1`, a zero byte and
+  compact JSON for the kernel atom in declaration order. The same rule
+  applies to dictionary entries, inline projections and observations.
 - **CLIENT-21.** When the policy position or the grant position of a space
   advances, the server evaluates delivery again for each open subscription.
   Rows the viewer may no longer read are removed by a delta. The core drops

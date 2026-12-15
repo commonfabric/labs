@@ -631,7 +631,7 @@ an outcome, a retry key, and a place in the batch log
   | View | Rows |
   | --- | --- |
   | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62) |
-  | `instances` | Each instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, its creation position, whether it is the root, and the optional delegate (LIFE-84) |
+  | `instances` | Each visible instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, its creation position, whether it is the root, and the optional delegate (LIFE-84) |
   | `branches` | Each branch: its identifier, the position it was made from, and the principal that made it |
   | `history` | Each durable position within the retention of the batch log, with the time of its batch and nothing else |
 

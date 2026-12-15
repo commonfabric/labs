@@ -543,7 +543,30 @@ impl Live {
                 actor: peer.session.principal,
                 roles: &roles,
             };
-            let resolved = resolver.resolve(self.core.store(), &address.to_string());
+            // RULING-PENDING(IDENT-26) Resolve private names only in
+            // the issuer's authenticated context, including the read ceiling.
+            let mut target = address.clone();
+            if let Some(Entity::Name(name)) = address.entity()
+                && peer.verified.owner_metadata()
+                && role.can_read()
+                && let Some((id, class)) = self
+                    .core
+                    .store()
+                    .read(|s| s.private_binding(peer.session.principal, name))
+                    .ok()?
+            {
+                let labels =
+                    commonfabric_core_store::labels::LabelStore::open(self.core.store()).ok()?;
+                private_label(peer, &labels, class)?;
+                target = Address::new(
+                    address.authority().clone(),
+                    address.space().map(str::to_owned),
+                    Some(Entity::Row(*id.as_bytes())),
+                    address.tokens().to_vec(),
+                )
+                .ok()?;
+            }
+            let resolved = resolver.resolve(self.core.store(), &target.to_string());
             match &resolved {
                 Resolved::Found {
                     kind: Kind::Row | Kind::Field { .. },
@@ -835,7 +858,7 @@ impl Demand {
         if self.window.count > 65536 || !matches!(self.window.cursor.len(), 0 | 32) {
             return None;
         }
-        if let Some(row) = self.row.take() {
+        if let Some(mut row) = self.row.take() {
             if delta
                 || !peer.verified.admits_label(&row.existence)
                 || row
@@ -845,6 +868,10 @@ impl Demand {
             {
                 return None;
             }
+            row.existence = peer.verified.redact(row.existence);
+            for (_, label) in row.fields.values_mut() {
+                *label = peer.verified.redact(std::mem::take(label));
+            }
             let bytes = row.encode()?;
             tables.identifiers.extend(sub.to_le_bytes());
             tables.identifiers.extend(live.instance);
@@ -853,6 +880,7 @@ impl Demand {
             tables.identifiers.push(0);
             return Some(bytes);
         }
+        let mut existence = std::collections::BTreeMap::new();
         let mut output = Output::default();
         let mut seeking = !self.window.cursor.is_empty();
         let mut more = false;
@@ -1116,12 +1144,13 @@ impl Demand {
             }
             9 => {
                 for v in live.core.instances(actor).ok()? {
-                    if live
-                        .visible_instance(peer, v.instance_id, self.branch)
-                        .is_none()
-                    {
+                    // RULING-PENDING(IDENT-26) A released identifier
+                    // carries the same existence class as its description.
+                    let Some((_, label)) = live.visible_instance(peer, v.instance_id, self.branch)
+                    else {
                         continue;
-                    }
+                    };
+                    existence.insert(*v.instance_id.as_bytes(), peer.verified.redact(label));
                     if branch
                         .as_ref()
                         .is_some_and(|b| v.created_at_position > b.base_batch)
@@ -1176,12 +1205,29 @@ impl Demand {
                 }
             }
             12 => {
-                for (name, id) in live
+                // RULING-PENDING(IDENT-26) Merge only this issuer's
+                // visible private names into its view of public bindings.
+                let (public, private) = live
                     .reader
                     .borrow_mut()
-                    .read(|s| s.names(access.unwrap()))
-                    .ok()?
-                {
+                    .read(|s| Ok((s.names(access.unwrap())?, s.private_names(actor)?)))
+                    .ok()?;
+                let mut names = public
+                    .into_iter()
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                if peer.verified.owner_metadata() && !private.is_empty() {
+                    let classes =
+                        commonfabric_core_store::labels::LabelStore::open(live.core.store())
+                            .ok()?;
+                    for (name, id, class) in private {
+                        if let Some(label) = private_label(peer, &classes, class) {
+                            existence
+                                .insert(content_hash(name.as_bytes()), peer.verified.redact(label));
+                            names.insert(name, id);
+                        }
+                    }
+                }
+                for (name, id) in names {
                     add(
                         content_hash(name.as_bytes()),
                         vec![
@@ -1192,6 +1238,14 @@ impl Demand {
                 }
             }
             _ => return None,
+        }
+        for row in &mut output.rows {
+            if let Some(label) = existence.remove(row.id.as_bytes()) {
+                for field in row.fields.values_mut() {
+                    field.labels = vec![label.clone()];
+                }
+                row.label = label;
+            }
         }
         let slot = (ViewId(self.view), 0);
         let next = Image::from([(slot, output)]);
@@ -1209,6 +1263,23 @@ impl Demand {
         tables.identifiers.push(more.into());
         Some(rows)
     }
+}
+
+// RULING-PENDING(IDENT-26) Listing and lookup share the same check.
+fn private_label(
+    peer: &super::Peer,
+    classes: &commonfabric_core_store::labels::LabelStore,
+    class: u32,
+) -> Option<commonfabric_core_kernel::Label> {
+    let shape = classes.class_shape(class)?;
+    let label = commonfabric_core_kernel::Label {
+        confidentiality: shape.confidentiality().to_vec(),
+        ..Default::default()
+    };
+    (shape.exchange_units().is_empty()
+        && peer.verified.admits_label(&label)
+        && crate::describe::clearance(peer.session.principal, classes).allows(shape))
+    .then_some(label)
 }
 
 fn bytes<const N: usize>(id: [u8; N]) -> Option<Value> {

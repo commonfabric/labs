@@ -32,6 +32,7 @@ pub(in crate::directory) struct Inputs {
     pub bindings: BTreeMap<InputId, Binding>,
     pub derived: BTreeSet<InputId>,
     pub empty_members: BTreeSet<InputId>,
+    pub floor: Option<commonfabric_core_kernel::Label>,
     collections: BTreeMap<RelationId, Vec<BTreeMap<u32, Value>>>,
 }
 
@@ -285,6 +286,27 @@ impl Inputs {
             .map_err(|_| invalid())?;
         let mut policy = BrowserPolicy::default();
         bind_roles(plan, &self.bindings, &mut policy, &classes, actor).ok_or_else(invalid)?;
+        // RULING-PENDING(IDENT-26) Collection inputs materialize as
+        // rows. Preserve each declared restriction and add the floor to
+        // both membership and values before their first publication.
+        let mut raised = BTreeMap::new();
+        if let Some(floor) = &self.floor
+            && !self.collections.is_empty()
+        {
+            for class in policy.bindings.values().copied().chain([0]) {
+                let shape = classes
+                    .class_shape(class)
+                    .and_then(ui::portable)
+                    .ok_or_else(invalid)?;
+                let mut label = floor.clone();
+                label.confidentiality.extend(shape.confidentiality);
+                let id = classes
+                    .write(store, |tx| tx.intern_class(label))
+                    .map_err(|_| ReasonClass::Policy)?;
+                raised.insert(class, id);
+            }
+        }
+        let stamp = |id| raised.get(&id).copied().unwrap_or(id);
         let mut rows = vec![];
         for (&relation, seeds) in &self.collections {
             let key = RelationKey {
@@ -293,7 +315,7 @@ impl Inputs {
             };
             let indexes = store.indexes(key)?;
             let rel = &plan.relations[&relation];
-            let label = rel.policies.existence.map_or(0, |p| policy.bindings[&p]);
+            let label = stamp(rel.policies.existence.map_or(0, |p| policy.bindings[&p]));
             for (i, fields) in seeds.iter().enumerate() {
                 let id = mint(
                     &identity,
@@ -311,7 +333,9 @@ impl Inputs {
                 row.fields = fields.clone();
                 for (&id, column) in &rel.fields {
                     if let Some(p) = column.floor.or(rel.policies.declared_floor) {
-                        row.field_labels.insert(id.0, policy.bindings[&p]);
+                        row.field_labels.insert(id.0, stamp(policy.bindings[&p]));
+                    } else if self.floor.is_some() {
+                        row.field_labels.insert(id.0, stamp(0));
                     }
                 }
                 rows.push((key, row));
@@ -319,7 +343,7 @@ impl Inputs {
         }
         let mut labels = LabelDictionary::new();
         let mut map = BTreeMap::new();
-        for &class in policy.bindings.values() {
+        for &class in policy.bindings.values().chain(raised.values()) {
             let shape = classes
                 .class_shape(class)
                 .and_then(ui::portable)

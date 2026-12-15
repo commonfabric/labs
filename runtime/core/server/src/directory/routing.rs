@@ -975,7 +975,7 @@ impl Shared {
                         }
                     };
                     if let crate::protocol::Outcome::Receipt(r) = &mut result {
-                        peer.verified.bind_observation(r, Default::default());
+                        live.space_observation(peer, m.handler, r)?;
                     }
                     let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                     if committed && branch.is_none() {
@@ -1043,13 +1043,20 @@ impl Shared {
                     }
                     return Ok(());
                 }
-                // IDENT-26: reserved ~space verbs have no labeled argument
-                // channel. Private branch create/discard is visible only to the
-                // acting principal, so check whether the session's write floor
-                // may flow to that private label via the kernel.
+                // RULING-PENDING(IDENT-26) Only issuer-private destinations
+                // can absorb a floor. Mutations also check the stored target.
                 if peer.verified.write_bound().is_some_and(|floor| {
                     if branch.is_none()
-                        && matches!(verb, SpaceVerbId::Branch | SpaceVerbId::Discard)
+                        && matches!(
+                            verb,
+                            SpaceVerbId::Branch
+                                | SpaceVerbId::Discard
+                                | SpaceVerbId::Instantiate
+                                | SpaceVerbId::Bind
+                                | SpaceVerbId::Remove
+                                | SpaceVerbId::Name
+                                | SpaceVerbId::Unname
+                        )
                     {
                         let private_store = commonfabric_core_kernel::Label {
                             confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
@@ -1087,7 +1094,7 @@ impl Shared {
                     }
                 };
                 if let crate::protocol::Outcome::Receipt(r) = &mut result {
-                    peer.verified.bind_observation(r, Default::default());
+                    live.space_observation(peer, m.handler, r)?;
                 }
                 let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                 if committed && verb == SpaceVerbId::RevokeDelegation {

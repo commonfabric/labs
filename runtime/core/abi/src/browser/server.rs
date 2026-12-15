@@ -52,7 +52,7 @@ fn targets(meta: &mut Writer, p: &BrowserPolicy) -> Result<()> {
     Ok(())
 }
 
-fn policy(write: &mut Writer, p: &BrowserPolicy) -> Result<()> {
+fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Label) -> Result<()> {
     write.u64(p.position.policy)?;
     write.u64(p.position.grants)?;
     write.u64(p.time)?;
@@ -81,7 +81,7 @@ fn policy(write: &mut Writer, p: &BrowserPolicy) -> Result<()> {
             write.bytes(m.instance.as_bytes())?;
             write.bytes(&m.plan.0)?;
             write.u32(m.view.0)?;
-            super::views::write(write, &m.changes)?;
+            super::views::write(write, &m.changes, expose)?;
         }
     }
     count(write, p.inputs.len())?;
@@ -98,6 +98,7 @@ fn tables(
     plans: &[PlanBytes],
     identifiers: &[u8],
     labels: &[(u32, Label)],
+    expose: &dyn Fn(&Label) -> Label,
 ) -> Result<()> {
     let mut plan_table = Writer::payload();
     count(&mut plan_table, plans.len())?;
@@ -111,7 +112,7 @@ fn tables(
     count(&mut label_table, labels.len())?;
     for (id, label) in labels {
         label_table.u32(*id)?;
-        binary(&mut label_table, label)?;
+        binary(&mut label_table, &expose(label))?;
     }
     blob_out(write, &label_table.finish())
 }
@@ -152,14 +153,19 @@ fn row(write: &mut Writer, row: &ConfirmedRow) -> Result<()> {
     Ok(())
 }
 
-fn rows(write: &mut Writer, entries: &[ConfirmedRow], views: &Changes) -> Result<()> {
+fn rows(
+    write: &mut Writer,
+    entries: &[ConfirmedRow],
+    views: &Changes,
+    expose: &dyn Fn(&Label) -> Label,
+) -> Result<()> {
     let mut table = Writer::payload();
     count(&mut table, entries.len())?;
     for entry in entries {
         row(&mut table, entry)?;
     }
     if !views.is_empty() {
-        super::views::write(&mut table, views)?;
+        super::views::write(&mut table, views, expose)?;
     }
     blob_out(write, &table.finish())
 }
@@ -168,6 +174,14 @@ fn rows(write: &mut Writer, entries: &[ConfirmedRow], views: &Changes) -> Result
 pub fn encode_first(
     delivery: &commonfabric_core_exec::client::release::CheckedFirst,
 ) -> Option<Vec<u8>> {
+    encode_first_for(delivery, &Label::clone)
+}
+
+/// Applies the host's label metadata policy to a checked first delivery.
+pub fn encode_first_for(
+    delivery: &commonfabric_core_exec::client::release::CheckedFirst,
+    expose: &dyn Fn(&Label) -> Label,
+) -> Option<Vec<u8>> {
     let (message, support, labels, changes) = delivery.parts();
     first(
         message,
@@ -175,6 +189,7 @@ pub fn encode_first(
         support,
         changes,
         &diff(&Default::default(), delivery.views()),
+        expose,
     )
     .ok()
 }
@@ -185,6 +200,7 @@ fn first(
     support: &[ConfirmedRow],
     changes: Option<&commonfabric_core_exec::client::BrowserBatch>,
     views: &Changes,
+    expose: &dyn Fn(&Label) -> Label,
 ) -> Result<Vec<u8>> {
     let request = message.request_id;
     if message.sequence == 0 || request == 0 {
@@ -224,7 +240,7 @@ fn first(
     if let Some(count) = subscription.window.count {
         meta.u32(count)?;
     }
-    policy(&mut meta, &message.policy)?;
+    policy(&mut meta, &message.policy, expose)?;
     let p = &message.policy;
     if !p.children.is_empty() || !p.members.is_empty() {
         slots(&mut meta, p)?;
@@ -237,9 +253,9 @@ fn first(
     write.u32(subscription.id)?;
     write.u32(request)?;
     positions(&mut write, message.space_position, message.user_position)?;
-    tables(&mut write, &message.plans, &meta.finish(), labels)?;
-    rows(&mut write, &message.rows, views)?;
-    rows(&mut write, support, &Default::default())?;
+    tables(&mut write, &message.plans, &meta.finish(), labels, expose)?;
+    rows(&mut write, &message.rows, views, expose)?;
+    rows(&mut write, support, &Default::default(), expose)?;
     write.byte(u8::from(changes.is_some()))?;
     if let Some(changes) = changes {
         let mut payload = Writer::payload();
@@ -253,11 +269,24 @@ fn first(
 pub fn encode_frame(
     delivery: &commonfabric_core_exec::client::release::CheckedFrame,
 ) -> Option<Vec<u8>> {
-    let (message, labels) = delivery.parts();
-    frame(message, labels, delivery.views()).ok()
+    encode_frame_for(delivery, &Label::clone)
 }
 
-fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec<u8>> {
+/// Applies the host's label metadata policy to a checked frame delivery.
+pub fn encode_frame_for(
+    delivery: &commonfabric_core_exec::client::release::CheckedFrame,
+    expose: &dyn Fn(&Label) -> Label,
+) -> Option<Vec<u8>> {
+    let (message, labels) = delivery.parts();
+    frame(message, labels, delivery.views(), expose).ok()
+}
+
+fn frame(
+    message: &Frame,
+    labels: &[(u32, Label)],
+    views: &Frames,
+    expose: &dyn Fn(&Label) -> Label,
+) -> Result<Vec<u8>> {
     if message.sequence == 0 {
         return Err(Error::Arguments);
     }
@@ -273,7 +302,7 @@ fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec
         count(&mut table, policies.len())?;
         for &(id, p) in &policies {
             table.u32(id)?;
-            policy(&mut table, p)?;
+            policy(&mut table, p, expose)?;
         }
         if policies
             .iter()
@@ -289,7 +318,7 @@ fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec
             }
         }
     }
-    tables(&mut write, &message.plans, &table.finish(), labels)?;
+    tables(&mut write, &message.plans, &table.finish(), labels, expose)?;
     count(&mut write, message.deltas.len())?;
     let mut subscriptions = BTreeSet::new();
     for delta in &message.deltas {
@@ -309,7 +338,7 @@ fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec
         }
         if let Some(projected) = projection {
             edits.byte(3)?;
-            super::views::write(&mut edits, projected)?;
+            super::views::write(&mut edits, projected, expose)?;
         }
         for edit in &delta.edits {
             match edit {
@@ -414,7 +443,7 @@ mod tests {
                 allocations: vec![],
             }],
         };
-        let bytes = frame(&message, &[], &Default::default()).expect("valid frame");
+        let bytes = frame(&message, &[], &Default::default(), &Label::clone).expect("valid frame");
         assert_eq!(
             bytes,
             [

@@ -28,6 +28,7 @@ pub fn join_integrity(a: &[IntegrityAtom], b: &[IntegrityAtom]) -> Vec<Integrity
                 // Environment provenance under §15.
                 IntegrityAtom::RuntimeImage { .. } => false,
                 // RULING-PENDING(LABEL-101) One invocation only.
+                #[cfg(not(target_arch = "wasm32"))]
                 IntegrityAtom::PromptSlotInfluence(_) => false,
             };
             hereditary && b.contains(atom)

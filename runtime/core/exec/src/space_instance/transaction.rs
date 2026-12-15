@@ -208,6 +208,7 @@ impl SpaceInstance {
         role: super::Role,
         name: &str,
         target: Option<commonfabric_core_ir::identity::Id>,
+        existence: Option<u32>,
         time: i64,
     ) -> binding::Result<Outcome> {
         use commonfabric_core_store::names::Change;
@@ -218,7 +219,15 @@ impl SpaceInstance {
         };
         let call = self.invocation(actor, verb, None, [0; 32], time)?;
         let result = call.submit(&mut self.store, None, None, |tx| {
-            let change = if target.is_some() {
+            // RULING-PENDING(IDENT-26) Private names and their labels
+            // share the same writer turn and invocation receipt.
+            let change = if let Some(class) = existence {
+                if (target.is_some() && !role.can_write()) || !role.can_read() {
+                    Change::Denied
+                } else {
+                    tx.writer.private_name(actor, name, target, class)?
+                }
+            } else if target.is_some() {
                 tx.writer.bind_name(actor, role, name, target)?
             } else {
                 tx.writer.release_name(actor, role, name)?

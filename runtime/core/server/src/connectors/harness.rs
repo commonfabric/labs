@@ -16,7 +16,7 @@ use commonfabric_core_store::{
 use std::collections::BTreeSet;
 
 /// The destination is a local instance of the bundled requests plan.
-/// Worker keys are authenticated signing keys, including on delegated sessions.
+/// Each worker signs as its own authenticated issuer.
 pub struct Harness {
     pub instance: [u8; 32],
     pub workers: BTreeSet<[u8; 32]>,
@@ -58,10 +58,18 @@ impl Registry {
         &self,
         store: &Store,
         instance: [u8; 32],
+        verb: u32,
         arguments: &[u8],
     ) -> HostResult<bool> {
+        let slot = REQUESTS
+            .compiled
+            .updated_lock
+            .verb_fields()
+            .get(&verb)
+            .and_then(|fields| fields.iter().position(|field| field == "requestId"))
+            .ok_or("Missing harness request ID field")?;
         let Some(Value::Text(key)) = commonfabric_core_abi::space::read_arguments(arguments)
-            .and_then(|mut args| args.remove(&0))
+            .and_then(|mut args| args.remove(&(slot as u32)))
         else {
             return Ok(false);
         };
@@ -238,7 +246,7 @@ impl OutboxDispatcher {
             ("requestId", text(&hex(&id))),
             ("prompt", Value::Text(request.payload_bytes[1..].to_vec())),
             ("status", text("pending")),
-            ("worker", text("")),
+            ("leaseUntil", Value::number(0.0)),
             ("claimedAt", Value::number(0.0)),
             ("result", text("")),
         ];
@@ -269,6 +277,8 @@ impl OutboxDispatcher {
                         },
                     )
                 })
+                // The runtime materializes a labeled absent optional as undefined.
+                .chain([(fields["claimant"], mutable)])
                 .collect(),
             fields: values
                 .into_iter()

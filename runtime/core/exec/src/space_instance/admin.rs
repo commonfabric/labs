@@ -1231,7 +1231,17 @@ impl SpaceInstance {
         creation: Creation<'_>,
         prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
     ) -> Result<InstanceView> {
-        self.instantiate_resolved(creation, &Default::default(), prepare)
+        self.instantiate_resolved(creation, &Default::default(), None, prepare)
+    }
+
+    /// RULING-PENDING(IDENT-26) Reserve a durable class before admitting
+    /// the metadata write. A failed reservation cannot publish an object.
+    pub fn admin_class(&mut self, label: commonfabric_core_kernel::Label) -> Result<u32> {
+        use commonfabric_core_store::labels::LabelStore;
+        let mut classes = LabelStore::open(&self.store).map_err(|_| ReasonClass::Policy)?;
+        classes
+            .write(&mut self.store, |tx| tx.intern_class(label))
+            .map_err(|_| ReasonClass::Policy.into())
     }
 
     /// The source compiler identifies derived inputs that the host resolves at
@@ -1240,6 +1250,7 @@ impl SpaceInstance {
         &mut self,
         creation: Creation<'_>,
         derived: &std::collections::BTreeSet<InputId>,
+        existence: Option<u32>,
         prepare: impl FnOnce(&mut Store, Instance) -> Result<Option<InitialState>>,
     ) -> Result<InstanceView> {
         let Creation {
@@ -1357,6 +1368,10 @@ impl SpaceInstance {
             ),
             |writer| {
                 writer.create_instance(instance, bindings)?;
+                // RULING-PENDING(IDENT-26) Creation and visibility commit together.
+                if let Some(class) = existence {
+                    writer.label_instance(id, class)?;
+                }
                 if let Some(state) = initial {
                     if let Some(descriptor) = state.descriptor {
                         writer.insert_installation(lineage, &descriptor)?;

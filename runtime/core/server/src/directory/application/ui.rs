@@ -477,8 +477,12 @@ impl Browser {
                 [(sub, changes)].into(),
             )
             .ok()?;
-            let ServerMessage::Frame(mut frame) =
-                ServerMessage::decode(&commonfabric_core_abi::encode_frame(&checked)?).ok()?
+            let ServerMessage::Frame(mut frame) = ServerMessage::decode(
+                &commonfabric_core_abi::encode_frame_for(&checked, &|label| {
+                    peer.verified.redact(label.clone())
+                })?,
+            )
+            .ok()?
             else {
                 return None;
             };
@@ -544,8 +548,12 @@ impl Browser {
                     release.first_views(&first, &[], &classes, false, image)
                 }
                 .ok()?;
-            let ServerMessage::First(first) =
-                ServerMessage::decode(&commonfabric_core_abi::encode_first(&checked)?).ok()?
+            let ServerMessage::First(first) = ServerMessage::decode(
+                &commonfabric_core_abi::encode_first_for(&checked, &|label| {
+                    peer.verified.redact(label.clone())
+                })?,
+            )
+            .ok()?
             else {
                 return None;
             };

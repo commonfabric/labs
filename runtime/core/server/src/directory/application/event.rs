@@ -72,7 +72,10 @@ impl Live {
             || queue.is_some_and(|q| {
                 branch.is_some()
                     || installed.hash != REQUESTS.hash()
-                    || !q.workers.contains(&peer.session.session_signing_key)
+                    // RUN-15. A signing key cannot claim as a different
+                    // issuer or inherit a second worker's lease.
+                    || actor.0 != peer.session.session_signing_key
+                    || !q.workers.contains(&actor.0)
             })
         {
             return Ok((self, rejected(ReasonClass::Policy), false));
@@ -289,22 +292,10 @@ impl Live {
                         return Ok((self, rejected(*class), false));
                     }
                 };
-                // A delegate and a worker are signing identities, even when
-                // several sessions share the same access principal.
-                let signer = if proposals && message.handler == PROPOSALS.verb("propose") {
-                    Some(1)
-                } else if queue.is_some() {
-                    Some(if message.handler == REQUESTS.verb("claim") {
-                        1
-                    } else {
-                        2
-                    })
-                } else {
-                    None
-                };
-                if let Some(slot) = signer
+                if proposals
+                    && message.handler == PROPOSALS.verb("propose")
                     && commonfabric_core_abi::space::read_arguments(&message.arguments)
-                        .and_then(|mut fields| fields.remove(&slot))
+                        .and_then(|mut fields| fields.remove(&1))
                         != Some(call::Value::text(
                             &did(&peer.session.session_signing_key).as_str().into(),
                         ))
@@ -313,7 +304,12 @@ impl Live {
                     return Ok((self, rejected(ReasonClass::Policy), false));
                 }
                 if queue.is_some()
-                    && !registry.open_request(self.core.store(), instance, &message.arguments)?
+                    && !registry.open_request(
+                        self.core.store(),
+                        instance,
+                        message.handler,
+                        &message.arguments,
+                    )?
                 {
                     self.application.admission.release(&entry);
                     return Ok((self, rejected(ReasonClass::Policy), false));

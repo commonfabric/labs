@@ -4,7 +4,11 @@ use super::*;
 use commonfabric_core_exec::client::views::{Changes, Edit};
 use commonfabric_core_kernel::Label;
 
-pub(super) fn write(out: &mut Writer, views: &Changes) -> Result<()> {
+pub(crate) fn write(
+    out: &mut Writer,
+    views: &Changes,
+    expose: &dyn Fn(&Label) -> Label,
+) -> Result<()> {
     let mut classes = Vec::new();
     let mut label = |out: &mut Writer, value: &Label| {
         if let Some(index) = classes.iter().position(|l| l == value) {
@@ -12,7 +16,7 @@ pub(super) fn write(out: &mut Writer, views: &Changes) -> Result<()> {
         }
         count(out, classes.len())?;
         classes.push(value.clone());
-        evidence::encode(out, value)
+        evidence::encode(out, &expose(value))
     };
     count(out, views.len())?;
     for ((view, slot), edits) in views {

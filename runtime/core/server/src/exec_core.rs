@@ -1238,8 +1238,14 @@ impl BrowserBindings {
                 projected,
             )
             .map_err(|error| Failure::new("first_views", error))?;
-        let bytes =
-            commonfabric_core_abi::encode_first(&checked_first).ok_or("Invalid first encoding")?;
+        let bytes = commonfabric_core_abi::encode_first_for(
+            &checked_first,
+            &crate::lifecycle::chain::projection(
+                self.roots.sessions.get(&peer.actor.id),
+                &peer.session.principal,
+            ),
+        )
+        .ok_or("Invalid first encoding")?;
         let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
             return Err("Expected first".into());
         };
@@ -1460,8 +1466,14 @@ impl BrowserBindings {
                 projections,
             )
             .map_err(|error| Failure::new("check_views", error))?;
-            let bytes =
-                commonfabric_core_abi::encode_frame(&delivery).ok_or("Invalid frame encoding")?;
+            let bytes = commonfabric_core_abi::encode_frame_for(
+                &delivery,
+                &crate::lifecycle::chain::projection(
+                    self.roots.sessions.get(&peer.actor.id),
+                    &peer.session.principal,
+                ),
+            )
+            .ok_or("Invalid frame encoding")?;
             let ServerMessage::Frame(reply) = ServerMessage::decode(&bytes)? else {
                 return Err("Expected frame".into());
             };

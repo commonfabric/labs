@@ -504,7 +504,9 @@ impl Wire for IntegrityAtom {
     fn write(&self, w: &mut Writer) -> Outcome<()> {
         match self {
             // RULING-PENDING(LABEL-101) Local invocation evidence stays local.
-            Self::PromptSlotInfluence(_) | Self::TransformedBy(_) => Err(Refusal),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::PromptSlotInfluence(_) => Err(Refusal),
+            Self::TransformedBy(_) => Err(Refusal),
             Self::PolicyCertified {
                 policy_id,
                 enforcer,

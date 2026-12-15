@@ -147,6 +147,8 @@ impl PrincipalKey {
 
 /// A local signer whose context is fixed by its own public key.
 pub struct SigningKey {
+    #[cfg(not(target_arch = "wasm32"))]
+    redaction: Zeroizing<[u8; 32]>,
     private: Box<ml_dsa_65::PrivateKey>,
     principal_key: PrincipalKey,
 }
@@ -164,9 +166,17 @@ impl SigningKey {
         let xi = Zeroizing::new(derive_xi(seed));
         let (public, private) = ml_dsa_65::KG::keygen_from_seed(&xi);
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            redaction: Zeroizing::new(derive_secret(seed, "cf-host-redaction-v1")),
             private: Box::new(private),
             principal_key: PrincipalKey::from_public_key(public.into_bytes()),
         }
+    }
+
+    /// Deployment-local key for opaque CLIENT-89 commitments.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn redaction_key(&self) -> &[u8; 32] {
+        &self.redaction
     }
 
     /// Returns the signer's public identity for provisioning.
