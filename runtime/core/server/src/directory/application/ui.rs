@@ -209,6 +209,35 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
+/// EFFECT-59 requires a checked child window for file fetches. Configured
+/// roots can compose locally only when no linked template renders a file.
+fn project_windows(
+    installed: &InstancePlan,
+    assets: Option<&crate::http::PlanAssets>,
+) -> Option<bool> {
+    if is_directory(installed) {
+        return Some(true);
+    }
+    let Some(assets) = assets else {
+        return Some(false);
+    };
+    for hash in assets.delivery_hashes([installed.hash]).ok()? {
+        if hash == installed.hash {
+            continue;
+        }
+        let child = assets.entries.get(&hash)?.installed.verified();
+        if child
+            .templates
+            .values()
+            .flat_map(|t| t.holes.values())
+            .any(|hole| hole.sink == SinkClass::BlobSource)
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 pub(super) fn collection(
     live: &Live,
     installed: &InstancePlan,
@@ -328,8 +357,9 @@ impl Browser {
         delta: bool,
     ) -> Option<Vec<u8>> {
         let plan = &installed.plan;
+        let mut windows = windows::Windows::default();
         let assets = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
-            Some(crate::http::PlanAssets::from_store(live.core.store(), installed.hash).ok()?)
+            Some(windows.assets(live, installed.hash)?)
         } else {
             None
         };
@@ -377,18 +407,17 @@ impl Browser {
             &bindings,
             &authority,
         );
-        let directory = is_directory(installed);
+        let project = project_windows(installed, assets.as_deref())?;
         let members = collection(live, installed, labels)?;
         if let Some(members) = &members {
             eval.query_bindings = Some(members);
         }
-        let mut image = view_image(plan, &request, &eval, &display, labels, directory)?;
-        let mut windows = windows::Windows::default();
+        let mut image = view_image(plan, &request, &eval, &display, labels, project)?;
         windows.origins = projection.origins;
-        if directory {
+        if project {
             windows.collect(live, peer, &eval, &request, &display, &image, labels, 0, 0)?;
         }
-        let check = if directory {
+        let check = if project {
             views::check_window
         } else {
             views::check
@@ -420,7 +449,7 @@ impl Browser {
             }
         }
         let mut policy = policy.clone();
-        if directory
+        if project
             && plan
                 .templates
                 .values()

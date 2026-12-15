@@ -15,7 +15,10 @@ use commonfabric_core_exec::{
     },
     eval::Evaluator,
 };
-use commonfabric_core_ir::{identity::Id, plan::ViewId};
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{PlanTable, ViewId},
+};
 use std::collections::BTreeMap;
 
 pub(crate) struct Read {
@@ -28,6 +31,52 @@ pub(crate) struct Read {
     recipient: Recipient,
     pub positions: Positions,
     pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
+}
+
+type DeliveredRow<'a> = (Id, &'a PlanTable<u32, Option<views::Field>>);
+
+/// Selects output rows in a full mount delivery, excluding support rows.
+fn delivered_row(edit: &views::Edit) -> Option<DeliveredRow<'_>> {
+    match edit {
+        views::Edit::Update {
+            support: None,
+            id,
+            fields,
+            ..
+        } => Some((*id, fields)),
+        _ => None,
+    }
+}
+
+fn singleton(mount: &views::Mount) -> Option<DeliveredRow<'_>> {
+    let mut rows = mount
+        .changes
+        .get(&(mount.view, 0))?
+        .iter()
+        .filter_map(delivered_row);
+    let row = rows.next()?;
+    rows.next().is_none().then_some(row)
+}
+
+/// Singleton children and region arms inherit the nearest list key. The
+/// renderer uses zero when the chain ends at the subscription's singleton.
+fn occurrence<'a>(
+    mut mount: &'a views::Mount,
+    mounts: &'a [views::Mount],
+    root: Option<Id>,
+) -> Option<Id> {
+    while mount.parent != 0 {
+        let parent = mounts.get(mount.parent as usize - 1)?;
+        if singleton(parent)?.0 != mount.row {
+            return Some(mount.row);
+        }
+        mount = parent;
+    }
+    Some(if root == Some(mount.row) {
+        Id::from_bytes([0; 32])
+    } else {
+        mount.row
+    })
 }
 
 impl Read {
@@ -56,36 +105,30 @@ impl Read {
             })?;
             row.fields.get(&at.column)
         });
-        // EFFECT-59: a singleton child is displayed at its owning list
-        // occurrence. Check only the child window actually sent, never the
-        // bound source rows. A fresh release repeats the check at fetch time.
-        let children = self.recipient.mounts(sub).iter().filter_map(|mount| {
-            if mount.view.0 != at.view
-                || !(mount.row.as_bytes() == &at.row
-                    || at.row == [0; 32]
-                        && mount.parent == 0
-                        && image.get(&(self.slot, 0)).is_some_and(
-                            |output| matches!(output.rows.as_slice(), [row] if row.id == mount.row),
-                        ))
-            {
-                return None;
-            }
-            let changes = mount.changes.get(&(mount.view, 0))?;
-            let mut rows = changes.iter().filter_map(|edit| match edit {
-                views::Edit::Update {
-                    support: None,
-                    fields,
-                    ..
-                } => Some(fields),
+        // EFFECT-59 checks only delivered columns, both here and on the
+        // fresh release at fetch time. Support rows cannot supply a file.
+        let mounts = self.recipient.mounts(sub);
+        let owner = image
+            .get(&(self.slot, 0))
+            .and_then(|output| match output.rows.as_slice() {
+                [row] => Some(row.id),
                 _ => None,
             });
-            let row = rows.next()?;
-            if rows.next().is_some() {
+        let children = mounts.iter().filter_map(|mount| {
+            if mount.view.0 != at.view || occurrence(mount, mounts, owner)?.as_bytes() != &at.row {
                 return None;
             }
-            row.get(&at.column)?.as_ref()
+            singleton(mount)?.1.get(&at.column)?.as_ref()
         });
-        let mut fields = root.into_iter().chain(children);
+        let items = mounts
+            .iter()
+            .flat_map(|mount| &mount.changes)
+            .filter(|((view, window), _)| view.0 == at.view && *window != 0)
+            .flat_map(|(_, edits)| edits)
+            .filter_map(delivered_row)
+            .filter(|(id, _)| id.as_bytes() == &at.row)
+            .filter_map(|(_, fields)| fields.get(&at.column)?.as_ref());
+        let mut fields = root.into_iter().chain(children).chain(items);
         let field = fields.next()?;
         if fields.any(|other| other.value != field.value) {
             return None;
