@@ -19,18 +19,13 @@ on:
   workflow_dispatch:
     inputs:
       certificate:
-        description: >-
-          Certificate printed by `deno task test-records-key setup`
+        description: Certificate, as printed by the key tool
         required: true
       username:
-        description: >-
-          GitHub login the certificate was made for, as printed with it.
-          Running this for someone else, check that it is their own login
+        description: GitHub login to register the key for
         required: true
       revoke:
-        description: >-
-          Which of the login's keys to revoke first: all, none (a machine
-          with no key yet), or the id of the key the machine is replacing
+        description: Keys to revoke first (all, none, or a key ID), as printed
         required: true
 
 # Mints for one login run one at a time, so one that revokes every key

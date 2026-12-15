@@ -810,18 +810,21 @@ async function awaitAcceptance(
           `for. Run \`${deps.broker.command} setup\` to see what is here now.`,
       );
     }
+    // Until a key is registered, and for a while after, Google refuses it
+    // as it would any key it does not know, which says nothing new. The
+    // clock is checked on its own, so only an answer Google could not give
+    // is worth passing on.
+    if (works === undefined) say(`Google could not be asked: ${reason}`);
     if (run === undefined) {
       say(
         "Waiting for the key to be registered. If the run fails, its page " +
-          "says why; then start it again with the same three values. Google " +
-          `answers: ${reason}`,
+          "says why; then start it again with the same three values.",
       );
     } else if (registered) {
       say(
         "Waiting for Google to accept the key, which can take a few " +
           "minutes. One revoked from another machine since is never " +
-          `accepted; \`${deps.broker.command} setup\` asks for it again. ` +
-          `Google answers: ${reason}`,
+          `accepted; \`${deps.broker.command} setup\` asks for it again.`,
       );
     } else {
       const { status, conclusion } = await readRun(deps, tokens, run);
@@ -927,9 +930,9 @@ export async function collectCommand(deps: KeyToolDeps): Promise<void> {
   if (works !== true) {
     throw new KeyToolError(
       (works === false
-        ? "Google does not accept the key yet"
-        : "Whether Google accepts the key yet could not be asked") +
-        `: ${reason}\nRun this command again once the minting run has ` +
+        ? "Google does not accept the key yet."
+        : `Whether Google accepts the key yet could not be asked: ${reason}`) +
+        `\nRun this command again once the minting run has ` +
         `finished. If the run failed, \`${deps.broker.command} setup\` asks ` +
         "for the key again and waits for it.",
     );

@@ -361,6 +361,25 @@ describe("test-records-key", () => {
       expect(said).toContain("Minting run succeeded");
       expect(said.match(/Waiting for Google to accept the key/g))
         .toHaveLength(1);
+      // Google refusing a key it does not know yet is no news.
+      expect(said).not.toContain("No such oven");
+      expect(world.keys.has((await read(keyFile())).private_key_id!))
+        .toBe(true);
+    });
+
+    it("says why Google could not be asked while it waits", async () => {
+      const world = withWorld({ propagation: 3 });
+      let answers = 0;
+      const inner = deps.fetchImpl;
+      deps.fetchImpl = (input, init) =>
+        String(input) === "https://oauth2.googleapis.com/token" &&
+          answers++ === 2
+          ? Promise.reject(new TypeError("no route to the oven"))
+          : inner(input, init);
+      const said = await printed(() => setupCommand(deps));
+
+      expect(said).toContain("Google could not be asked: no route to the oven");
+      expect(said).not.toContain("No such oven");
       expect(world.keys.has((await read(keyFile())).private_key_id!))
         .toBe(true);
     });
@@ -398,6 +417,8 @@ describe("test-records-key", () => {
         "https://github.com/commonfabric/bakery/actions/workflows/" +
           "bakery-mint.yml",
       );
+      // Google refusing a key it does not know yet is no news.
+      expect(said).not.toContain("No such oven");
       expect([...world.keys]).toEqual([
         (await read(keyFile())).private_key_id,
       ]);
@@ -937,7 +958,7 @@ describe("test-records-key", () => {
       const id = (await read(pendingFile())).private_key_id!;
 
       await expect(collectCommand(deps)).rejects.toThrow(
-        "Google does not accept the key yet: HTTP 400",
+        "Google does not accept the key yet.\n",
       );
       await gone(keyFile());
 
