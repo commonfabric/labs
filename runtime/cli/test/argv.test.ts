@@ -73,8 +73,8 @@ describe("argv()", () => {
     try {
       await Deno.mkdir(join(dir, AWKWARD));
       const file = join(dir, AWKWARD, `${AWKWARD}.key`);
-      const identity = await Identity.generate({ implementation: "noble" });
-      await Deno.writeFile(file, identity.toPkcs8());
+      const identity = Identity.generateMldsa65();
+      await Deno.writeFile(file, identity.toKeyFile());
       const { code, stdout } = await cf(argv`id did ${file}`);
       expect(code).toBe(0);
       expect(stdout).toEqual([identity.did()]);
