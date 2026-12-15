@@ -99,7 +99,7 @@ milestones 0 to 6.
 | Outside | M9, M10 | Gate A, and M7 for compiled workloads |
 | Lifecycle | M11, M12 | M7 and M8 |
 | Contracts | The contracts lane | M1 for its vectors and the address codec, M3 for sessions, then the milestone each package names |
-| Harness | The harness lane | M1 for the workspace, then the packages of the contracts lane and the milestones that H.7, H.10, and H.13 name |
+| Harness | The harness lane | M0.4 for the workspace, M1.7 for the kernel crate, then the packages of the contracts lane that H.7 names and the milestone that H.13 names |
 
 Within a milestone, work packages that own different files run at the same
 time. Two work packages never write the same file.

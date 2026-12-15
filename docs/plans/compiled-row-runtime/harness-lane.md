@@ -51,12 +51,12 @@ states that behavior as tests before the code that has to keep it exists.
 | H.7 The Fabric provider | H.5, C.2, C.6, C.7, and C.9 of the contracts lane, and seven rows of H.16 | `harness-fabric` |
 | H.8 Labels end to end, and the audit | H.6, H.7 | The paired-worlds scenarios, the audit, the correspondence gate's paths |
 | H.9 The web and skills providers | H.6, and the kernel's row of H.16 | `harness-web`, `harness-skills` |
-| H.10 The knowledge provider | H.7, and the pattern index on this engine | `harness-knowledge` |
+| H.10 The knowledge provider | H.7, and the kit's stand-in for the pattern index (H.2) | `harness-knowledge` |
 | H.11 The browsing provider | H.8 | `harness-browsing`, the kit's browser host |
 | H.12 What CFS builds against | H.5 | `reference-endpoint`, the schemas' release, the scenarios CFS runs |
-| H.13 The worker | H.7, M9, and the sink's row of H.16 | The worker in `cf-harness`, the request pattern's fixture |
+| H.13 The worker | H.7, M9, and the sink's row of H.16 | The worker's module in `cf-harness`, the request pattern's fixture |
 | H.14 The console | H.5 | `runtime/harness-console/` |
-| H.15 Targets, the statement, and removal | Every package above, M12 | The figures, the conformance statement, the removal |
+| H.15 Targets, the statement, and removal | Every package above | The figures, the conformance statement, the list of what M12.5 removes |
 | H.16 What the engine adds | The lanes that own the modules named | Nine changes to the engine's specification and crates |
 
 H.0, H.1, and H.16 start together. H.3 starts when H.2's scenarios for
@@ -273,8 +273,11 @@ has parts that need different providers, each package names its part.
       research as a child profile.
 - **Read first.** Tool providers: "The knowledge provider". Ledger G:
   G-024, G-025.
-- **Needs.** The pattern index on this engine, which no package of the
-  plan owns yet.
+- **Needs.** H.7, and the stand-in for the pattern index that the kit of
+  H.2 holds. The provider sends the index signed requests (TOOL-34) and
+  its test runs against the stand-in, so this package waits on no index.
+  An index of this engine's patterns has no owner in the plan, and
+  "Changes this asks of the specification and the plan" lists it.
 - **Files owned.** `runtime/core/harness/knowledge/`.
 - **Tests.** T-TOOL-17.
 
@@ -310,8 +313,9 @@ has parts that need different providers, each package names its part.
       (RUN-15, RUN-27).
 - **Read first.** Harness runs and records: "The worker". Effects and
   agents: "The agent harness".
-- **Files owned.** The worker in `runtime/core/harness/cf-harness/`, and a
-  fixture pattern that holds requests.
+- **Files owned.** The worker's module,
+  `runtime/core/harness/cf-harness/src/worker.rs`, which H.5 leaves to
+  this package, and a fixture pattern that holds requests.
 - **Tests.** T-RUN-12, and the third path of T-RUN-1.
 
 ### H.14 The console
@@ -332,10 +336,12 @@ has parts that need different providers, each package names its part.
       statement, and the removal of what is replaced.
 - **Read first.** Harness targets and conformance: "The gate".
   [M12](m12-cutover.md).
-- **Files owned.** The record of figures, the conformance statement, and at
-  the cutover the removal of `runtime/cf-harness`, `runtime/agent-runner`,
-  the harness's export of `runtime/pattern-index`, the runner's record of
-  an agent run, and the kit's adapter for today's harness.
+- **Files owned.** The record of figures, the conformance statement, and
+  the list of what the cutover removes: `runtime/cf-harness`,
+  `runtime/agent-runner`, the harness's export of `runtime/pattern-index`,
+  the runner's record of an agent run, and the kit's adapter for today's
+  harness. This package removes none of them and does not wait on M12.
+  [M12.5](m12-cutover.md) removes them, and it waits on Gate H.
 - **Tests.** T-HTEST-3, T-HTEST-4.
 - **Done when.** The gate of module 29 holds and a person has decided.
 
@@ -391,8 +397,9 @@ CFS changes at the cutover, and this lane gives it what to change against
 
 **Gate H.** The conditions of
 [the gate of module 29](../../specs/compiled-row-runtime/29-harness-targets-and-conformance.md#the-gate)
-hold, the result is recorded, and a person decides. [M12](m12-cutover.md)
-does not remove today's harness before that.
+hold, the result is recorded, and a person decides. M12.5 of
+[the cutover](m12-cutover.md) waits on this gate and does not remove
+today's harness before it.
 
 ## Changes this asks of the specification and the plan
 
@@ -429,8 +436,13 @@ no other change. These remain to be made:
   adapter that H.7 reads and M12 deletes.
 - **M9.6.** "The harness's adapter" becomes the Fabric provider of H.7 and
   the worker of H.13.
-- **M12.** Add the removals of H.15 to the list of what the cutover
-  removes.
+- **M12.** Add the removals H.15 lists to what M12.5 removes, and make
+  M12.5 wait on Gate H.
+- **The pattern index.** `runtime/pattern-index` indexes patterns of
+  today's engine. No package of the plan serves an index of this engine's
+  patterns. Name the package that does. The knowledge provider of H.10
+  is built and tested without it, and its search of patterns returns
+  nothing useful in a deployment until that package is done.
 - **The agent harness specifications.** The first implementation profile
   and the paths the conformance document cites move to the new harness at
   the cutover. AH-CFC-1 names "the runner" as the owner of labels, and that

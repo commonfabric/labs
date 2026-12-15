@@ -201,10 +201,17 @@ and this section is built on its proposal.
      (RUN-26): it binds as a direct command the part of the request that
      carries the person's integrity, to that person, and every other part
      is context.
-  3. It renews the claim's lease while the run is in flight.
+  3. It renews the claim's lease while the run is in flight. Each renewal
+     is a verb whose guard admits only the claimant the row names. A
+     harness whose renewal is refused, or whose renewal has not committed
+     by the time its lease ends, cancels the run. The run fails with the
+     class `superseded`, and the harness starts no call and sends no
+     model request for it after that time.
   4. It writes the result the run supplied with `submit_result` by a
      verb, whose event identifier is derived from the request's key, so a
-     result is written once.
+     result is written once. The verb's guard admits only the claimant the
+     row names, so a harness that has lost its claim cannot write a
+     result, whether or not it has learned of the loss.
 
   The claim, the lease, and the result are rows of a pattern, and the
   harness holds no queue of its own.
@@ -354,7 +361,11 @@ Each test runs through
   with no authority to change anything. With the claiming harness killed
   during its run and restarted, the run resumes and one result is written.
   Restarted after the second harness has taken the request, it makes no
-  further call. With it killed and not restarted, the
+  further call. With the first harness left running and its renewals
+  held back until its lease ends, it cancels its run as `superseded`, the
+  kit's tool counts no call from it after that time, the second harness
+  claims the request, a result the first one then sends is refused, and
+  the row holds the second one's result. With it killed and not restarted, the
   second harness takes the request after the lease ends, its first prompt
   says an earlier run may have acted, and the pattern holds one result and
   both claimants.

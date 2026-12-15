@@ -408,9 +408,11 @@ _durable_ when the sync that covers it has completed.
   the outcome by the call's identifier (TOOL-12). Where the provider holds
   none, a repeatable call is sent again under the same identifier, as
   [Invocation and outcomes](20-invocation-and-outcomes.md) describes for an
-  agent's tool call. A call that is not repeatable is not sent again, and
-  the model is told that it was interrupted and that its effect is
-  unknown.
+  agent's tool call, and only while the time its descriptor states for
+  repeating (TOOL-2) has not passed. That time is counted from the time of
+  the event that holds the response. A call that is not repeatable, or
+  whose time has passed, is not sent again, and the model is told that it
+  was interrupted and that its effect is unknown.
 - **AGENT-48.** An output too large for an event's row, and every
   attachment shown to a model, is a file named by the digest of its
   content, under the work root, and is never changed (AH-OBS-1). An
@@ -553,7 +555,10 @@ tool endpoint (TOOL-39).
   durable, after a terminal state is durable and before it is reported.
   After a resume, a repeatable call took effect once, counted at the kit's
   tool. For a tool that is not repeatable, the model is shown an
-  interrupted outcome and the tool is not invoked again. The log holds no
+  interrupted outcome and the tool is not invoked again. The same holds
+  for a repeatable tool when the resume comes after the time its
+  descriptor states, with the kit's tool set to have forgotten the
+  identifier. The log holds no
   partial event, and a terminal state the caller was told of is in the
   log.
 - **T-AGENT-13. Work per step.** The bytes the store writes, averaged over
