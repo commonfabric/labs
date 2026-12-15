@@ -271,6 +271,34 @@ describe("pattern-publish", () => {
       expect(lines).toContain("(v2)");
     });
 
+    it("keeps both the original and the rewrite private when the program reads a data file that may be the person's own", async () => {
+      dirty = undefined;
+      const deps = depsWith(scripted([FAIL, PASS], [REWRITE]));
+      const withNotes = (compiled: CompiledPattern): CompiledPattern => ({
+        ...compiled,
+        program: {
+          ...compiled.program,
+          files: [
+            ...compiled.program.files.filter((f) => f.name !== "/notes.json"),
+            { name: "/notes.json", contents: "{}" },
+          ],
+          dataFiles: ["/notes.json"],
+        },
+      });
+
+      await publishedReport({ entry, slot: "cf-path:abc" }, {
+        ...deps,
+        compileEntry: async (...args) =>
+          withNotes(await deps.compileEntry(...args)),
+        compileProgram: async (...args) =>
+          withNotes(await deps.compileProgram(...args)),
+      });
+
+      const publishes = index.calls.filter((c) => c.fn === "publishPattern");
+      expect(publishes.map((c) => [c.body.patternId, c.body.keepPrivate]))
+        .toEqual([["id-original", true], ["id-generalized", true]]);
+    });
+
     it("credits a remix on the version that starts the lineage, and not on a lineage already started", async () => {
       dirty = undefined;
       await store.recordSource([entry], "pat-theirs");

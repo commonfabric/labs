@@ -24,6 +24,8 @@ const RECORDED: VersionOutcome = {
     created: true,
     seq: 3,
   },
+  dataFileCount: 0,
+  personalDataFiles: [],
 };
 
 describe("loadVersionModule()", () => {

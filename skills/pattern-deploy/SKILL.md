@@ -78,6 +78,15 @@ beta too until `cf pattern stable`; run it when the person asks for a link to
 try, or to share with the setting off. In a tight edit loop, pass
 `--no-index-version` so deploys do not wait on the index.
 
+A kept version holds every file the pattern reads with `dataFile()`. Tell the
+person when a deploy uploads data files: the deploy line counts them. A version
+with a data file that may hold the person's own data is never shared
+automatically (`version.personalDataFiles` under `--json` names the files);
+`--keep-private` does the same for a pattern whose source holds something the
+person would not share, and `cf pattern delete` deletes kept versions for good.
+`runtime/cli/README.md`, "Keeping, sharing and publishing in the pattern index",
+has which files count and what a deletion leaves.
+
 **Sharing** (on beta, reachable by its link; `cf pattern stable` then makes it
 findable) takes the same identity, API URL, space and packaging flags (`--test`,
 `--datafile`) it was deployed with, so the shared id is the deployed one:

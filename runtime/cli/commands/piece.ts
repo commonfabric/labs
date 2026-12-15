@@ -1520,6 +1520,9 @@ const VERSION_ENTRY_HELP =
 const NO_INDEX_VERSION_HELP =
   "Keep no version of this deploy in the pattern index, and do not wait on it.";
 
+const KEEP_PRIVATE_HELP =
+  "Keep the version of this deploy private whatever your sharing setting says; cf pattern share is how it is shared.";
+
 const VERSION_ORIGIN_HELP =
   "Who wrote the source the kept version holds: `agent` for an agent deploying for the person. It is kept as agent work, in the history of the piece it is deployed to.";
 
@@ -2664,6 +2667,7 @@ export const piece = targetOptions(
     "Base URL of the pattern index --from-index and --from-link read; the deployment's by default.",
   )
   .option("--no-index-version", NO_INDEX_VERSION_HELP)
+  .option("--keep-private", KEEP_PRIVATE_HELP)
   .option("--version-entry <path:string>", VERSION_ENTRY_HELP)
   .option("--version-origin <origin:string>", VERSION_ORIGIN_HELP)
   .option("--version-description <text:string>", VERSION_DESCRIPTION_HELP)
@@ -2867,6 +2871,7 @@ invalid-arguments (refused before anything was sent), or outcome-unknown.`),
     "Record this origin (a system: ref or fabric URL) with the revision, so the piece follows it from then on. Without it, setsrc detaches the piece.",
   )
   .option("--no-index-version", NO_INDEX_VERSION_HELP)
+  .option("--keep-private", KEEP_PRIVATE_HELP)
   .option("--version-entry <path:string>", VERSION_ENTRY_HELP)
   .option("--version-origin <origin:string>", VERSION_ORIGIN_HELP)
   .option("--version-description <text:string>", VERSION_DESCRIPTION_HELP)
@@ -3482,6 +3487,10 @@ export async function setsrcFromCommand(
 ): Promise<void> {
   setQuietMode(!!options.quiet);
   if (options.check) {
+    // What applying the same command line would refuse is refused here too,
+    // so a check never passes an invocation the apply rejects.
+    versionEntryOf(options, mainPath);
+    versionFactsOf(options);
     const { config, summary } = await (
       deps.checkPieceSourceFromCommand ?? checkPieceSourceFromCommand
     )(options, mainPath);
@@ -3815,6 +3824,9 @@ export interface PieceCLIOptions {
 
   /** `setsrc` and `new`: `false` under `--no-index-version`. */
   indexVersion?: boolean;
+
+  /** `setsrc` and `new`: the kept version is never shared automatically. */
+  keepPrivate?: boolean;
 
   /**
    * `setsrc` and `new`: the entry whose version history the deploy
@@ -5554,9 +5566,15 @@ function versionEntryOf(
   return absPath(options.versionEntry);
 }
 
+/** What a deploy's options say about the version it keeps. */
+type VersionFacts = Pick<
+  DeployedSource,
+  "keepPrivate" | "versionOrigin" | "description" | "builtFrom"
+>;
+
 /**
- * What `--version-origin`, `--version-description` and `--built-from` say
- * about the version a deploy keeps.
+ * What `--keep-private`, `--version-origin`, `--version-description` and
+ * `--built-from` say about the version a deploy keeps.
  *
  * @throws ValidationError for a `--version-origin` other than `agent`, an
  * empty value, any of them beside `--no-index-version` (no version to
@@ -5568,29 +5586,31 @@ function versionFactsOf(
   options: Pick<
     PieceCLIOptions,
     | "indexVersion"
+    | "keepPrivate"
     | "versionEntry"
     | "origin"
     | "versionOrigin"
     | "versionDescription"
     | "builtFrom"
   >,
-): Pick<DeployedSource, "versionOrigin" | "description" | "builtFrom"> {
+): VersionFacts {
   const { versionOrigin, versionDescription, builtFrom } = options;
+  const keepPrivate = options.keepPrivate === true;
   if (
-    versionOrigin === undefined && versionDescription === undefined &&
-    builtFrom === undefined
+    !keepPrivate && versionOrigin === undefined &&
+    versionDescription === undefined && builtFrom === undefined
   ) return {};
   const refuse = (message: string): never => {
     throw new ValidationError(message, { exitCode: 1 });
   };
   if (options.indexVersion === false) {
     refuse(
-      "--version-origin, --version-description and --built-from describe the version a deploy keeps; --no-index-version keeps none.",
+      "--keep-private, --version-origin, --version-description and --built-from describe the version a deploy keeps; --no-index-version keeps none.",
     );
   }
   if (options.origin !== undefined) {
     refuse(
-      "--version-origin, --version-description and --built-from describe a version of the piece's own source; a piece that follows --origin keeps none.",
+      "--keep-private, --version-origin, --version-description and --built-from describe a version of the piece's own source; a piece that follows --origin keeps none.",
     );
   }
   if (versionOrigin !== undefined && versionOrigin !== "agent") {
@@ -5609,6 +5629,7 @@ function versionFactsOf(
     refuse("--version-description and --built-from take a non-empty value.");
   }
   return {
+    ...(keepPrivate ? { keepPrivate } : {}),
     ...(versionOrigin === undefined ? {} : { versionOrigin: "agent" as const }),
     ...(description === undefined ? {} : { description }),
     ...(from === undefined ? {} : { builtFrom: from }),
@@ -5635,8 +5656,7 @@ function versionRecorder(
   entry: string,
   origin: string | undefined,
   print: (line: string) => void,
-  facts: Pick<DeployedSource, "versionOrigin" | "description" | "builtFrom"> =
-    {},
+  facts: VersionFacts = {},
 ): {
   onDeployed: (deployed: DeployedProgram) => void;
   settle: () => Promise<VersionOutcome | undefined>;
@@ -5881,7 +5901,7 @@ export async function newPieceFromCommand(
   const facts = versionFactsOf(options);
   if (main === undefined && Object.keys(facts).length > 0) {
     throw new ValidationError(
-      "--version-origin, --version-description and --built-from describe the version a deploy of a file keeps; a piece from the index keeps none.",
+      "--keep-private, --version-origin, --version-description and --built-from describe the version a deploy of a file keeps; a piece from the index keeps none.",
       { exitCode: 1 },
     );
   }

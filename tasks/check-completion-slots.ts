@@ -58,6 +58,10 @@ export const NO_CANDIDATES = new Map<string, string>([
     "a version number from the index's owner-only history (cf pattern history)",
   ],
   [
+    "pattern delete:version",
+    "a version number from the index's owner-only history (cf pattern history)",
+  ],
+  [
     "space invite redeem:invite-id",
     "an opaque invitation ID supplied with the code",
   ],
@@ -132,6 +136,10 @@ export const NO_CANDIDATES = new Map<string, string>([
  */
 export const NO_OPTION_CANDIDATES = new Map<string, string>([
   ["fetch:method", "any HTTP method the route takes"],
+  [
+    "pattern delete:lineage",
+    "an opaque lineage id from cf pattern history --json",
+  ],
   [
     "pattern link:number",
     "a shared version number, which cf pattern history lists",

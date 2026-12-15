@@ -1284,6 +1284,10 @@ const ARGUMENT_PROVIDERS: Readonly<Record<string, Provider>> = {
   "pattern checkpoint:entry": patternFiles,
   "pattern history:entry": patternFiles,
   "pattern rollback:entry": patternFiles,
+  // Under `--lineage` there is no entry file, and the positional is a
+  // version number.
+  "pattern delete:entry": (line) =>
+    line.options.has("lineage") ? Promise.resolve(NOTHING) : patternFiles(),
   "pattern unpublish:entry": patternFiles,
   "pattern stable:entry": patternFiles,
   "pattern link:entry": patternFiles,

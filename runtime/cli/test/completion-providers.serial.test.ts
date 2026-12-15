@@ -304,6 +304,7 @@ const DIRECTIVE_CASES: Array<[string, string, string | undefined]> = [
   ["cf pattern checkpoint ", "files", "*.tsx"],
   ["cf pattern history ", "files", "*.tsx"],
   ["cf pattern rollback ", "files", "*.tsx"],
+  ["cf pattern delete ", "files", "*.tsx"],
   ["cf pattern unpublish ", "files", "*.tsx"],
   ["cf pattern stable ", "files", "*.tsx"],
   ["cf pattern link ", "files", "*.tsx"],
@@ -453,6 +454,14 @@ test("live candidates: every path-shaped slot hands the shell its own directive"
     assertEquals(directive.kind, kind, text);
     assertEquals(directive.glob, glob, `${text} glob`);
   }
+});
+
+test("cf pattern delete offers no files for the version --lineage leaves it", async () => {
+  const result = await liveCandidates(
+    lineFor("cf pattern delete --lineage lin-1 "),
+  );
+  assertEquals(result.directives, []);
+  assertEquals(result.candidates, []);
 });
 
 test("provider keys report which commands each option provider answers on", () => {
