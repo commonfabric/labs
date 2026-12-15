@@ -789,8 +789,8 @@ impl Shared {
         }
         let live = slot.live.as_mut().expect("live directory entry");
         let response = match &request {
-            Request::PatternReview(m, instance) if branch.is_none() => {
-                live.review_pattern(peer, m, *instance, &self.policy.reviewed_actions)
+            Request::PatternReview(m, instance, action) if branch.is_none() => {
+                live.review_pattern(peer, m, *instance, *action, &self.policy)
             }
             Request::Review(m)
                 if access.is_owner()

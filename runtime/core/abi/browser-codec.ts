@@ -265,6 +265,13 @@ function change(read: FrameReader): Change {
         slot: read.u32(),
         text: optional(read, () => read.text()),
       };
+    case 10:
+      return {
+        kind: "SlotError",
+        instance: instance(read),
+        slot: read.u32(),
+        reason: "error",
+      };
     default:
       throw new TypeError("Invalid render command tag");
   }
@@ -310,6 +317,15 @@ function binding(read: FrameReader): EventBinding {
       break;
     case 2:
       target = { kind: "FieldRef", reference: undefined };
+      break;
+    case 3:
+      target = {
+        kind: "Reviewed",
+        handler: read.u32(),
+        node: read.u32(),
+        templateHash: rowId(read),
+        discloses: read.list(() => read.u32()),
+      };
       break;
     default:
       throw new TypeError("Invalid binding tag");

@@ -8,7 +8,7 @@ import {
   handler,
   pattern,
   type PatternState,
-  type TrustedActionWrite,
+  type TrustedActionWriteWithIntegrity,
   UI,
   type Verb,
   type WriteAuthorizedBy,
@@ -37,19 +37,21 @@ export type TrustedLongRunningJobSurfaceInput = {
   >;
 
   /** Snapshot committed by `startJob`. */
-  jobAuthorization: TrustedActionWrite<
+  jobAuthorization: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof authorizeTrustedLongRunningJob,
     typeof AUTHORIZE_LONG_RUNNING_JOB_ACTION,
-    typeof TRUSTED_LONG_RUNNING_JOB_SURFACE
+    typeof TRUSTED_LONG_RUNNING_JOB_SURFACE,
+    [typeof TRUSTED_LONG_RUNNING_JOB_SURFACE]
   >;
 
   /** Snapshot committed by `cancelJob`. */
-  jobCancellation: TrustedActionWrite<
+  jobCancellation: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof cancelTrustedLongRunningJob,
     typeof CANCEL_LONG_RUNNING_JOB_ACTION,
-    typeof TRUSTED_LONG_RUNNING_JOB_SURFACE
+    typeof TRUSTED_LONG_RUNNING_JOB_SURFACE,
+    [typeof TRUSTED_LONG_RUNNING_JOB_SURFACE]
   >;
 };
 

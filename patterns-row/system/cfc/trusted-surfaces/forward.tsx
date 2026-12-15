@@ -8,7 +8,7 @@ import {
   handler,
   pattern,
   type PatternState,
-  type TrustedActionWrite,
+  type TrustedActionWriteWithIntegrity,
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
@@ -33,19 +33,21 @@ export type TrustedForwardSurfaceInput = {
   recipientInput: Default<string, "">;
 
   /** Snapshot committed by `prepareForward`. */
-  preparedPreview: TrustedActionWrite<
+  preparedPreview: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof prepareTrustedForward,
     typeof PREPARE_FORWARD_ACTION,
-    typeof TRUSTED_FORWARD_SURFACE
+    typeof TRUSTED_FORWARD_SURFACE,
+    [typeof TRUSTED_FORWARD_SURFACE]
   >;
 
   /** Snapshot committed by `forwardNote`. */
-  forwardedNote: TrustedActionWrite<
+  forwardedNote: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof commitTrustedForward,
     typeof FORWARD_NOTE_ACTION,
-    typeof TRUSTED_FORWARD_SURFACE
+    typeof TRUSTED_FORWARD_SURFACE,
+    [typeof TRUSTED_FORWARD_SURFACE]
   >;
 };
 

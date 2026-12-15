@@ -98,7 +98,6 @@ const refusals = new Map([
     "[PLAN-14] unsupported value type Available(String)",
   ],
   ["probes/flow.tsx", "[D18] write to publicCount"],
-  ["probes/slot.tsx", "[PLAN-4] use a statically resolved child pattern"],
   [
     "../../survey/fabrichat/main.tsx",
     "[Unresolved type] intersection requires records or rows",

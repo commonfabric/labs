@@ -14,6 +14,62 @@ impl Schema<'_> {
         let mut editors = editors::Editors::default();
         let mut bound = PlanKeys::new();
         self.exports()?;
+        for (field, input) in &self.plan.interface.ref_inputs {
+            let def = self.input(*input)?;
+            let compatible = self
+                .plan
+                .interface
+                .provides
+                .values()
+                .filter_map(|contract| contract.inputs.get(field))
+                .any(|input| {
+                    if input.ty.ty == def.ty {
+                        return true;
+                    }
+                    let Ok(TypeDef::Reference {
+                        kind: RefKind::Writable { row_type, field },
+                    }) = self.ty(input.ty.ty)
+                    else {
+                        return false;
+                    };
+                    self.row_field(*row_type, *field)
+                        .is_ok_and(|v| v.ty == def.ty)
+                });
+            require(compatible, InvalidBinding)?;
+        }
+        for (site, field) in &self.plan.interface.ref_outputs {
+            let SubPlanTarget::Reference { interface } = self.sub_plan(*site)?.target else {
+                return Err(InvalidBinding);
+            };
+            let output = self
+                .interface(interface)?
+                .outputs
+                .get(field)
+                .ok_or(InvalidBinding)?;
+            require(
+                self.plan.interface.ref_sites.contains_key(site)
+                    && matches!(self.ty(output.ty.ty)?, TypeDef::String),
+                InvalidBinding,
+            )?;
+        }
+        let mut writers = PlanKeys::new();
+        for policy in self.plan.policies.values() {
+            for clause in policy.authorized_writers.iter().flat_map(|w| &w.clauses) {
+                for atom in &clause.alternatives {
+                    if atom.kind == atom_kind::REVIEWED_HANDLER {
+                        let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
+                            return Err(InvalidPolicy);
+                        };
+                        writers
+                            .insert(HandlerId(u32::try_from(*value).map_err(|_| InvalidPolicy)?));
+                    }
+                }
+            }
+        }
+        require(
+            writers == self.plan.interface.reviewed_writers,
+            InvalidPolicy,
+        )?;
         for (&id, captures) in &self.plan.interface.verb_captures {
             let sub = self.sub_plan(id)?;
             let SubPlanTarget::Reference { interface } = sub.target else {
@@ -409,7 +465,31 @@ impl Schema<'_> {
                         .get(&ExportFieldId(id.0))
                         .ok_or(UnknownInput(id))?
                         .ty;
-                    self.binding_type(self.binding(binding, row, bound)?, expected)?;
+                    let actual = self.binding(binding, row, bound)?;
+                    if let (
+                        TypeDef::Reference {
+                            kind:
+                                RefKind::Writable {
+                                    row_type: a,
+                                    field: x,
+                                },
+                        },
+                        TypeDef::Reference {
+                            kind:
+                                RefKind::Writable {
+                                    row_type: b,
+                                    field: y,
+                                },
+                        },
+                    ) = (self.ty(actual)?, self.ty(expected.ty)?)
+                    {
+                        require(
+                            self.row_field(*a, *x)? == self.row_field(*b, *y)?,
+                            InvalidBinding,
+                        )?;
+                    } else {
+                        self.binding_type(actual, expected)?;
+                    }
                 }
             }
             SubPlanTarget::Plan { hash } => {
@@ -766,6 +846,67 @@ impl Schema<'_> {
         Ok(())
     }
 
+    fn direct_projection(&self, query: &QueryDef, field: FieldId, row_only: bool) -> Check<bool> {
+        let (id, arguments, source_count, item) =
+            match &query.nodes[query.output.node.0 as usize].operator {
+                Operator::ApplyWithArguments {
+                    function,
+                    arguments,
+                    sources,
+                    ..
+                } => (*function, arguments, sources.len(), false),
+                Operator::Project {
+                    function,
+                    arguments,
+                    sources,
+                    ..
+                } => (*function, arguments, sources.len(), true),
+                _ => return Ok(false),
+            };
+        let block = &self.function(id)?.body;
+        let op = |value: ValueId| {
+            block
+                .instructions
+                .get((value.0 as usize).checked_sub(block.parameters.len())?)
+                .map(|i| &i.operation)
+        };
+        let Exit::Return {
+            value: Some(result),
+        } = block.exit
+        else {
+            return Ok(false);
+        };
+        let result = match op(result) {
+            Some(Operation::ArrayNew { elements }) if elements.len() == 1 => elements[0],
+            _ => result,
+        };
+        let Some(Operation::RecordNew { fields }) = op(result) else {
+            return Ok(false);
+        };
+        let value = fields
+            .iter()
+            .find(|v| v.field == field.0)
+            .ok_or(InvalidBinding)?
+            .value;
+        let parameter = |v: ValueId| (v.0 as usize) < block.parameters.len();
+        if item && let Some(Operation::RowGet { row, .. }) = op(value) {
+            let row = match op(*row) {
+                Some(Operation::RowResolve { row, .. }) => *row,
+                _ => *row,
+            };
+            return Ok(parameter(row) && row.0 as usize == block.parameters.len() - 1);
+        }
+        if row_only {
+            return Ok(item && parameter(value) && value.0 as usize == block.parameters.len() - 1);
+        }
+        let Some(index) = (value.0 as usize).checked_sub(source_count) else {
+            return Ok(false);
+        };
+        Ok(
+            matches!(arguments.get(index),Some(QueryArgument::Parameter{id}) if query.parameters.iter().any(|p|p.id==*id && matches!(p.source,ParameterSource::Input{..}))),
+        )
+    }
+
     fn template_node(
         &self,
         (template_id, template): (TemplateId, &TemplateDef),
@@ -1016,7 +1157,53 @@ impl Schema<'_> {
                 require(*key != ElementIdentity::Untraced, QueryIdentity)?;
             }
             TemplateNode::Application { sub_plan, bindings } => {
-                self.sub_bindings(self.sub_plan(*sub_plan)?, bindings, Some(row), bound)?
+                let sub = self.sub_plan(*sub_plan)?;
+                if let SubPlanTarget::Reference { interface } = sub.target {
+                    if !self.plan.interface.ref_sites.contains_key(sub_plan) {
+                        let SubPlanMode::PerRow { query } = sub.mode else {
+                            return Err(InvalidReferenceOrigin);
+                        };
+                        let applied = self.plan.queries.values().flat_map(|q| &q.nodes).any(|node| {
+                            matches!(node.operator,Operator::PerRowRef{sub_plan:id,..} if id==*sub_plan)
+                        });
+                        require(
+                            query == self.view(template.view)?.query && applied,
+                            InvalidReferenceOrigin,
+                        )?;
+                        return self.sub_bindings(sub, bindings, Some(row), bound);
+                    }
+                    let Some(Binding::Column { field }) =
+                        self.plan.interface.ref_sites.get(sub_plan)
+                    else {
+                        return Err(InvalidReferenceOrigin);
+                    };
+                    let ty = self.row_field(row, *field)?.ty;
+                    let ty = match self.ty(ty)? {
+                        TypeDef::Optional { value } => *value,
+                        _ => ty,
+                    };
+                    let query_id = self.view(template.view)?.query;
+                    let query = self.query(query_id)?;
+                    require(
+                        matches!(self.reference(ty)?, RefKind::PatternRef {interface:i} if *i==interface)
+                            && self.direct_projection(query, *field, false)?
+                            && match sub.mode {
+                                SubPlanMode::Once => !matches!(
+                                    query.nodes[query.output.node.0 as usize].operator,
+                                    Operator::Project { .. }
+                                ),
+                                SubPlanMode::PerRow { query } => query == query_id,
+                            },
+                        InvalidReferenceOrigin,
+                    )?;
+                    require(
+                        self.interface(interface)?.inputs.iter().all(|(id, input)| {
+                            input.ty.optional || bindings.contains_key(&InputId(id.0))
+                        }),
+                        InvalidBinding,
+                    )?;
+                }
+                self.sub_bindings(sub, bindings, Some(row), bound)?
             }
             TemplateNode::MemberView {
                 member,
@@ -1057,7 +1244,51 @@ impl Schema<'_> {
     ) -> Check {
         let argument = self.row(event.argument_row_type)?;
         let handler = match &event.target {
-            EventBindingTarget::Handler { handler } => {
+            EventBindingTarget::Handler { handler }
+            | EventBindingTarget::Reviewed { handler, .. } => {
+                // RULING-PENDING(LANG-122) Check the arguments independently of the compiler.
+                let reviewed = self.plan.interface.reviewed_writers.contains(handler);
+                require(
+                    reviewed == matches!(event.target, EventBindingTarget::Reviewed { .. }),
+                    InvalidEventBinding,
+                )?;
+                if let EventBindingTarget::Reviewed {
+                    node, discloses, ..
+                } = &event.target
+                {
+                    require(
+                        event.prediction == Prediction::ConfirmedOnly
+                            && template
+                                .reviewed(*node)
+                                .is_some_and(|first| std::ptr::eq(event, first)),
+                        InvalidEventBinding,
+                    )?;
+                    let mut columns = PlanKeys::new();
+                    for hole in discloses {
+                        let def = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
+                        require(template.root.shows(*hole), InvalidEventBinding)?;
+                        columns.insert(def.field);
+                    }
+                    for argument in event.arguments.values() {
+                        require(
+                            match argument {
+                                EventArgument::Payload { .. } | EventArgument::Constant { .. } => {
+                                    true
+                                }
+                                EventArgument::Column { field } => {
+                                    columns.contains(field)
+                                        || self.direct_projection(
+                                            self.query(self.view(template.view)?.query)?,
+                                            *field,
+                                            true,
+                                        )?
+                                }
+                                _ => false,
+                            },
+                            InvalidEventBinding,
+                        )?;
+                    }
+                }
                 bound.insert(*handler);
                 let handler = self.handler(*handler)?;
                 require(
@@ -1562,6 +1793,7 @@ impl Schema<'_> {
                     | atom_kind::EXPIRES
                     | atom_kind::TTL
                     | atom_kind::HANDLER
+                    | atom_kind::REVIEWED_HANDLER
                     | atom_kind::AUTHORED_BY
                     | atom_kind::REPRESENTS_PRINCIPAL
                     | atom_kind::POLICY_CERTIFIED
@@ -1603,7 +1835,7 @@ impl Schema<'_> {
                 InvalidPolicy,
             )?;
         }
-        if atom.kind == atom_kind::HANDLER {
+        if matches!(atom.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER) {
             let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
                 return Err(InvalidPolicy);
             };

@@ -71,6 +71,7 @@ interface List {
 }
 
 interface Mounted {
+  readonly shown: Map<HoleId, string>;
   readonly instance: InstanceRef;
   readonly templateKey: TemplateKey;
   readonly first: DomNode;
@@ -147,7 +148,18 @@ interface Destination {
 
 /** Browser callbacks for declared gestures and core-side refusals. */
 export interface RendererOptions {
+  readonly onReview?: (target: {
+    planHash: string;
+    templateHash: string;
+    handler: number;
+    node: number;
+    owningRow?: string;
+    disclosed: Record<string, string>;
+  }) => ((event: RenderEvent) => void) | undefined;
   readonly onEvent?: (event: RenderEvent) => void;
+  readonly onUnavailable?: (
+    change: Extract<Change, { kind: "SlotError" }>,
+  ) => void;
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
   /** Receives rejected writes flushed after an IME composition ends. */
   readonly onDeferredIssue?: (issue: SinkIssue) => void;
@@ -272,6 +284,12 @@ export class Renderer {
     switch (change.kind) {
       case "Mount":
         return this.#mount(change, report);
+      case "SlotError":
+        if (!this.#instance(change.instance)?.slots[change.slot]) {
+          return "unknown-target";
+        }
+        this.#options.onUnavailable?.(change);
+        return;
       case "Minimum": {
         const slot = this.#instance(change.instance)?.slots[change.slot];
         if (!slot?.anchor.parentNode) return "unknown-target";
@@ -474,13 +492,37 @@ export class Renderer {
       anchor: atPath(fragment, path),
     }));
     for (
-      const [bindingIndex, { path, eventType, handles, payload }] of blueprint
-        .events
-        .entries()
+      const [bindingIndex, { path, eventType, handles, payload, review }]
+        of blueprint
+          .events
+          .entries()
     ) {
       const element = atPath(fragment, path) as DomElement;
       const editor = this.#bindEditor(element, eventType, cleanups);
+      let challenge: ((event: RenderEvent) => void) | undefined;
+      const focus = () => {
+        if (!review || challenge || this.#disposed || this.#applying) return;
+        let owner: Mounted | undefined = mounted;
+        while (owner && !owner.item) owner = owner.owner;
+        const disclosed: Record<string, string> = {};
+        for (const id of review.discloses) {
+          const value = mounted.shown.get(id);
+          if (value === undefined) return;
+          disclosed[id] = value;
+        }
+        challenge = this.#options.onReview?.({
+          ...review,
+          planHash: templateKey.planHash,
+          owningRow: owner?.item?.key.toString(),
+          disclosed,
+        });
+      };
+      if (review) {
+        element.addEventListener("focusin", focus);
+        cleanups.push(() => element.removeEventListener("focusin", focus));
+      }
       const listener: EventListener = (event) => {
+        if (review) focus();
         this.#dispatch(
           instance,
           element,
@@ -489,6 +531,13 @@ export class Renderer {
           handles,
           payload,
           editor,
+          review
+            ? (event) => {
+              const send = challenge;
+              challenge = undefined;
+              send?.(event);
+            }
+            : this.#options.onEvent,
         );
       };
       element.addEventListener(eventType, listener);
@@ -519,7 +568,8 @@ export class Renderer {
     const last = this.#document.createComment("");
     fragment.insertBefore(first, fragment.childNodes[0] ?? null);
     fragment.insertBefore(last, null);
-    const mounted = {
+    const mounted: Mounted = {
+      shown: new Map(),
       instance,
       templateKey,
       first,
@@ -628,6 +678,12 @@ export class Renderer {
       if (!write(value)) accepted = false;
     }
     if (!accepted) report(issue);
+    if (
+      accepted &&
+      ["boolean", "string", "number", "bigint"].includes(typeof value)
+    ) {
+      mounted.shown.set(hole, String(value));
+    } else mounted.shown.delete(hole);
   }
 
   /** Applies the latest suspended value for each editing destination. */
@@ -816,6 +872,7 @@ export class Renderer {
     handleNames: readonly string[],
     payloadNames: readonly string[],
     editor: Editor | undefined,
+    send: RendererOptions["onEvent"],
   ): void {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
@@ -873,7 +930,7 @@ export class Renderer {
         edits.set(gesture, { editor, revision: ++editor.revision, value });
       }
     }
-    this.#options.onEvent?.(gesture);
+    send?.(gesture);
   }
 }
 

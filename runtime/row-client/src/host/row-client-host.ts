@@ -1,9 +1,10 @@
 /** Coordinates a row session's transport, browser core, and renderer. */
 
+import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
+import type { Review, SignedGesture } from "../trusted/review.ts";
 import { CollaborativeEditor } from "../bindings/collaborative.ts";
 import {
   type Bytes,
-  decodeServerMessage,
   encodeMessage,
   encodeTextEdit,
   type EventMessage,
@@ -55,7 +56,7 @@ import {
   type Clock,
   type FrameScheduler,
 } from "./scheduler.ts";
-import type { RowTransport } from "./transport.ts";
+import { decodeRowDelivery, type RowTransport } from "./transport.ts";
 
 /** The application-independent identity and parameters of a mounted view. */
 export type ViewSubscription = Omit<
@@ -74,7 +75,8 @@ export interface RowClientHostOptions {
   readonly entryCounter: EntryCounter;
   readonly clock?: Clock;
   readonly scheduler?: FrameScheduler;
-  readonly renderer?: Omit<RendererOptions, "onEvent">;
+  readonly renderer?: Omit<RendererOptions, "onEvent" | "onReview">;
+  readonly confirmReview?: (review: Review) => Promise<SignedGesture>;
   /** Reports the number of changes applied at the end of a frame. */
   readonly onTick?: (changes: number) => void;
 
@@ -202,6 +204,10 @@ export class RowClientHost {
   #sessionId?: string;
   #recoveryEpoch = 0;
   #awaitingRecoveryAnchor = false;
+  readonly #reviews = new Map<
+    number,
+    (reply?: Extract<SpaceReply, { kind: "nonce" }>) => void
+  >();
   #nextRequest = 0;
   #heldPlanHashes: readonly string[] = [];
   #dirty = false;
@@ -232,6 +238,7 @@ export class RowClientHost {
     this.#renderer = new Renderer(options.document, options.root, {
       bindEditor: (...args) => this.#bindEditor(...args),
       ...options.renderer,
+      onReview: (target) => this.#review(target),
       onEvent: (event) => this.submit(event),
     });
     this.#removeTransportListener = options.transport.listen({
@@ -353,8 +360,84 @@ export class RowClientHost {
     });
   }
 
+  /** Pin the displayed row and positions at focus. Confirmation signs only this challenge. */
+  #review(target: Parameters<NonNullable<RendererOptions["onReview"]>>[0]) {
+    const confirm = this.#options.confirmReview;
+    const sub = this.#subscriptions.values().next().value;
+    if (
+      !confirm || !this.#connected || this.#subscriptions.size !== 1 ||
+      !sub?.view.instance || !sub.positions
+    ) return;
+    const { space, instance } = sub.view;
+    const { positions } = sub;
+    const owningRow = target.owningRow ?? instance;
+    const requestId = ++this.#nextRequest;
+    const reply = Promise.withResolvers<
+      Extract<SpaceReply, { kind: "nonce" }> | undefined
+    >();
+    const bytes = encodeSpaceMessage({
+      kind: "review",
+      requestId,
+      space,
+      instance,
+      verbId: target.handler,
+      action: {
+        owningRow,
+        templateHash: target.templateHash,
+        actionNode: target.node,
+        positions,
+      },
+    });
+    this.#reviews.set(requestId, reply.resolve);
+    if (!this.#options.transport.send(bytes)) {
+      this.#reviews.delete(requestId);
+      return;
+    }
+    const epoch = this.#recoveryEpoch;
+    return (event: RenderEvent) => {
+      void reply.promise.then(async (challenge) => {
+        if (
+          !challenge || this.#closing || epoch !== this.#recoveryEpoch ||
+          this.#subscriptions.get(sub.view.subId) !== sub
+        ) return;
+        const values = Object.fromEntries(
+          Object.entries(event.payload ?? {}).map(([k, v]) => [k, String(v)]),
+        );
+        const proof = await confirm({
+          plan_hash: target.planHash,
+          template_hash: target.templateHash,
+          action_node: String(target.node),
+          instance,
+          owning_row: owningRow,
+          positions: {
+            space: Number(positions.space),
+            ...(positions.user === undefined
+              ? {}
+              : { user: Number(positions.user) }),
+          },
+          disclosed_bindings: target.disclosed,
+          inputs: Object.keys(values),
+          decision: { values, proposal: { instance, row: owningRow } },
+          nonce: challenge.nonce,
+        });
+        if (
+          epoch === this.#recoveryEpoch &&
+          this.#subscriptions.get(sub.view.subId) === sub
+        ) {
+          this.submit(event, new TextEncoder().encode(JSON.stringify(proof)));
+        }
+      }).catch(() =>
+        this.#options.renderer?.onRefused?.({
+          kind: "Refused",
+          event: undefined,
+          reason: { class: "evidence" },
+        })
+      );
+    };
+  }
+
   /** Enters the core once for a gesture and applies its result on return. */
-  submit(event: RenderEvent): void {
+  submit(event: RenderEvent, evidence?: Bytes): void {
     if (this.#closing) return;
     this.#enqueue(() => {
       const { core, codec } = this.#options;
@@ -377,7 +460,10 @@ export class RowClientHost {
         const result = codec.decodeSubmit(payload);
         if (result.event) {
           if (!this.#subscriptions.has(result.subId)) return;
-          this.#pending.add(result.subId, result.event);
+          this.#pending.add(
+            result.subId,
+            evidence ? { ...result.event, evidence } : result.event,
+          );
         }
         trackEditReply(event, result.changes);
         this.#apply(result);
@@ -586,9 +672,9 @@ export class RowClientHost {
 
   #receive(bytes: Bytes): void {
     if (this.#closing || !this.#connected) return;
-    let message: KnownServerMessage;
+    let message: KnownServerMessage | Extract<SpaceReply, { kind: "nonce" }>;
     try {
-      const decoded = decodeServerMessage(bytes);
+      const decoded = decodeRowDelivery(bytes);
       if (decoded.kind === "unknown") return;
       message = decoded;
     } catch (error) {
@@ -604,6 +690,24 @@ export class RowClientHost {
       return;
     }
     this.#lastSeq = message.seq;
+    if (
+      message.kind === "nonce" ||
+      (message.kind === "refusal" && message.subId === 0 &&
+        this.#reviews.has(message.requestId))
+    ) {
+      this.#reviews.get(message.requestId)?.(
+        message.kind === "nonce" ? message : undefined,
+      );
+      this.#reviews.delete(message.requestId);
+      if (message.kind === "refusal") {
+        this.#options.renderer?.onRefused?.({
+          kind: "Refused",
+          event: undefined,
+          reason: { class: "evidence" },
+        });
+      }
+      return;
+    }
     if (message.kind === "saved" || message.kind === "bundle") {
       this.#sourceReply(message);
       return;
@@ -892,7 +996,10 @@ export class RowClientHost {
     return false;
   }
 
-  #recover(gap: KnownServerMessage, deliveryBytes: number): void {
+  #recover(
+    gap: KnownServerMessage | Extract<SpaceReply, { kind: "nonce" }>,
+    deliveryBytes: number,
+  ): void {
     this.#cancelSources("Row session sequence gap");
     if (this.#subscriptions.size === 0) {
       this.#fail(
@@ -1104,6 +1211,8 @@ export class RowClientHost {
 
   /** Discards unsatisfied requests and any delayed save snapshots. */
   #cancelSources(reason: string): void {
+    for (const resolve of this.#reviews.values()) resolve();
+    this.#reviews.clear();
     for (const pending of this.#sourceRequests.values()) {
       if (pending.kind === "save") pending.cancelRetry?.();
       pending.reject(new Error(reason));

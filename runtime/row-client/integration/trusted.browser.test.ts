@@ -10,7 +10,9 @@ import {
   ReviewBook,
   type SignedGesture,
 } from "../src/trusted/mod.ts";
-import { chrome, root, run, serve, unitOnly } from "./browser.ts";
+import { fromFileUrl, join } from "@std/path";
+import { buildFixture } from "../scripts/native-fixture.ts";
+import { chrome, root, run, serve, unitOnly, withServer } from "./browser.ts";
 
 /** Loads a shell on loopback and records any guest network request. */
 async function open(runPage: (page: Page, origin: string) => Promise<void>) {
@@ -43,6 +45,93 @@ async function open(runPage: (page: Page, origin: string) => Promise<void>) {
 }
 
 describe("shell boundaries", { ignore: unitOnly }, () => {
+  it("T-CLIENT-24 confirms a live template action by Enter and click", async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      await Deno.mkdir(join(dir, "public"));
+      const { fixture } = await buildFixture(
+        dir,
+        fromFileUrl(new URL("./review.rs", import.meta.url)),
+      );
+      const wasm = join(dir, "review.wasm");
+      await run(
+        "bash",
+        ["wasm/build-browser.sh", wasm],
+        new URL("runtime/core/", root),
+      );
+      const bundle = await run(Deno.execPath(), [
+        "bundle",
+        "--platform",
+        "browser",
+        "runtime/row-client/integration/live-review.ts",
+      ]);
+      await withServer(
+        fixture,
+        [dir],
+        async (addr) =>
+          await chrome(async (page) => {
+            const origin = "http://" + addr;
+            page.on("console", (m) => {
+              if (m.type() === "error") console.error(m.text());
+            });
+            await page.route(
+              origin + "/review.js",
+              (route) =>
+                route.fulfill({ contentType: "text/javascript", body: bundle }),
+            );
+            await page.route(
+              origin + "/review.wasm",
+              (route) =>
+                route.fulfill({ contentType: "application/wasm", path: wasm }),
+            );
+            await page.route(
+              origin + "/room.json",
+              (route) =>
+                route.fulfill({
+                  contentType: "application/json",
+                  path: join(dir, "room.json"),
+                }),
+            );
+            // Establish the directory's loopback origin before loading the test bundle.
+            await page.goto(origin + "/.well-known/cf-server");
+            await page.setContent(
+              '<!doctype html><main></main><script type="module" src="/review.js"></script>',
+            );
+            const input = page.locator("cf-submit-input input");
+            const main = page.locator("main");
+            for (const [index, note] of ["Plant roses", "Sow peas"].entries()) {
+              await input.fill(note, { timeout: 10000 });
+              expect(await main.getAttribute("data-request")).toBe("review");
+              expect(await main.getAttribute("data-events")).toBe(
+                index === 0 ? null : "1",
+              );
+              if (index === 0) await input.press("Enter");
+              else await page.locator("cf-submit-input button").click();
+              const dialog = page.locator("dialog");
+              expect(await dialog.innerText({ timeout: 5000 })).toContain(
+                "Garden room",
+              );
+              expect(await dialog.innerText()).toContain(note);
+              await dialog.getByText("Confirm").click();
+              await page.locator("main p", { hasText: note }).waitFor({
+                timeout: 5000,
+              });
+              expect(await main.getAttribute("data-events")).toBe(
+                String(index + 1),
+              );
+              expect(await main.getAttribute("data-outcome")).toBe("committed");
+            }
+            expect((await page.locator("main p").allTextContents()).sort())
+              .toEqual([
+                "Plant roses",
+                "Sow peas",
+              ]);
+          }),
+      );
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
   for (const trigger of ["blur", "expiry", "composition"]) {
     it(
       "discards a debounced change after an equal reset on " + trigger,

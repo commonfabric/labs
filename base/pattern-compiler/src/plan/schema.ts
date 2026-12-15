@@ -913,6 +913,7 @@ const sinkClass = tagged({
 export type SinkClass = Value<typeof sinkClass>;
 
 const eventBindingTarget = tagged({
+  Reviewed: [3, { handler: u32, node: u32, discloses: set(u32) }],
   Handler: [0, { handler: u32 }],
   VerbRef: [1, { reference: lazy<Binding>(() => binding) }],
   FieldRef: [2, { reference: lazy<Binding>(() => binding) }],
@@ -1834,6 +1835,8 @@ const interfaceExports = record({
 const collectionReadSites = map(digest, collectionRead);
 const relationWorkSites = map(digest, workCounts);
 const senderHandlers = set(u32);
+const refSites = map(u32, binding);
+const refOutputs = map(u32, u32);
 
 /** Interface definition, including work at authored expression sites. */
 export interface InterfaceDef extends Value<typeof interfaceExports> {
@@ -1842,6 +1845,10 @@ export interface InterfaceDef extends Value<typeof interfaceExports> {
 
   /** Handlers that admit the `sender` role. Other handlers require `writer`. */
   readonly senderHandlers?: ReadonlySet<HandlerId>;
+  readonly reviewedWriters?: ReadonlySet<HandlerId>;
+  readonly refSites?: Value<typeof refSites>;
+  readonly refOutputs?: Value<typeof refOutputs>;
+  readonly refInputs?: Value<typeof refOutputs>;
 }
 
 const interfaceDef: Codec<InterfaceDef> = {
@@ -1855,6 +1862,16 @@ const interfaceDef: Codec<InterfaceDef> = {
     if (value.senderHandlers?.size) {
       writer.tag(0xfd);
       senderHandlers.write(writer, value.senderHandlers);
+    }
+    if (
+      value.reviewedWriters?.size || value.refSites?.size ||
+      value.refInputs?.size
+    ) {
+      writer.tag(0xf9);
+      senderHandlers.write(writer, value.reviewedWriters ?? new Set());
+      refSites.write(writer, value.refSites ?? new Map());
+      refOutputs.write(writer, value.refOutputs ?? new Map());
+      refOutputs.write(writer, value.refInputs ?? new Map());
     }
   },
   read(reader) {
@@ -1879,7 +1896,24 @@ const interfaceDef: Codec<InterfaceDef> = {
       if (!handlers.size) {
         reader.fail("InvalidInteger", "empty sender handler set");
       }
-      return { ...exports, senderHandlers: handlers };
+      exports = { ...exports, senderHandlers: handlers };
+    }
+    if (reader.peekTag() === 0xf9) {
+      reader.tag();
+      const writers = senderHandlers.read(reader);
+      const sites = refSites.read(reader);
+      const outputs = refOutputs.read(reader);
+      const inputs = refOutputs.read(reader);
+      if (!writers.size && !sites.size && !inputs.size) {
+        reader.fail("InvalidInteger", "empty slot extension");
+      }
+      return {
+        ...exports,
+        reviewedWriters: writers,
+        refSites: sites,
+        refOutputs: outputs,
+        refInputs: inputs,
+      };
     }
     return exports;
   },

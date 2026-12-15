@@ -185,6 +185,8 @@ export async function mountPattern(
       core: worker.core,
       releaseCore: worker.close,
       codec: browserCoreCodec,
+      confirmReview: (review) =>
+        device.reviewPattern(() => Promise.resolve(review)),
       renderer: {
         components: componentBindings,
         // Reconciled events carry only a rollback marker in the render

@@ -3,9 +3,9 @@
 
 use super::{Peer, create::Live};
 use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
-use commonfabric_core_abi::space::{Nonce, Review};
+use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
 use commonfabric_core_exec::{cfc::ReviewTarget, client};
-use commonfabric_core_ir::plan::{PlanHash, Scope, VerbId, atom_kind};
+use commonfabric_core_ir::plan::{HandlerId, PlanHash, Scope, VerbId, atom_kind};
 use commonfabric_core_kernel::trusted::{
     self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
 };
@@ -35,24 +35,80 @@ impl Live {
         peer: &Peer,
         m: &Review,
         instance: [u8; 32],
-        surfaces: &[Surface],
+        action: Option<commonfabric_core_abi::space::TemplateReview>,
+        settings: &super::CreationPolicy,
     ) -> Option<Vec<u8>> {
         let installed = self.instance_plan(peer, instance, None)?;
-        let surface = surfaces
-            .iter()
-            .find(|s| s.matches(installed.hash, m.verb_id))?;
-        let verb = installed.plan.interface.verbs.get(&VerbId(m.verb_id))?;
-        let name = String::from_utf16(&verb.name.current.to_utf16()).ok()?;
-        if peer.session.acts_for
-            || !peer
+        let surface = settings.reviewed_actions.iter().find(|s| {
+            s.matches(installed.hash, m.verb_id)
+                && action.is_none_or(|a| {
+                    s.template == hex(&a.template_hash) && s.action == a.action_node.to_string()
+                })
+        })?;
+        if action.is_some() && !peer.engine {
+            return None;
+        }
+        let bound = HandlerId(m.verb_id);
+        let template_handler = action.is_some()
+            && installed.plan.interface.reviewed_writers.contains(&bound)
+            && peer.verified.unrestricted();
+        let verb = installed
+            .plan
+            .interface
+            .verbs
+            .get(&VerbId(m.verb_id))
+            .filter(|_| !template_handler);
+        let handler = if let Some(verb) = verb {
+            let name = String::from_utf16(&verb.name.current.to_utf16()).ok()?;
+            if !peer
                 .verified
                 .permits(installed.plan.header.lineage.0, &name)
-            || peer.access(self)? < crate::describe::verb_role(&installed.plan, verb.handler)
+            {
+                return None;
+            }
+            verb.handler
+        } else {
+            if action.is_none() || !peer.engine || !peer.verified.unrestricted() {
+                return None;
+            }
+            HandlerId(m.verb_id)
+        };
+        if peer.session.acts_for
+            || !installed.plan.handlers.contains_key(&handler)
+            || peer.access(self)? < crate::describe::verb_role(&installed.plan, handler)
+            || installed.plan.interface.reviewed_writers.contains(&handler) != action.is_some()
         {
             return None;
         }
+        let mut positions = [(
+            "space".to_owned(),
+            self.reader
+                .borrow_mut()
+                .read(|s| Ok(s.image_positions()?.space_position))
+                .ok()?,
+        )]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+        let mut disclosed_bindings = Values::new();
         let mut owning_row = instance;
-        if installed
+        if let Some(a) = action {
+            let state =
+                self.template_action(peer, instance, handler, &a, &mut Default::default())?;
+            if a.positions.space > state.positions.space
+                || a.positions
+                    .user
+                    .is_some_and(|u| state.positions.user.is_none_or(|v| u > v))
+                || state.inputs != surface.inputs
+            {
+                return None;
+            }
+            positions.insert("space".into(), a.positions.space);
+            if let Some(user) = a.positions.user {
+                positions.insert("user".into(), user);
+            }
+            owning_row = a.owning_row;
+            disclosed_bindings = state.disclosed;
+        } else if installed
             .plan
             .policies
             .values()
@@ -71,13 +127,13 @@ impl Live {
                 &commonfabric_core_kernel::LabelDictionary::new().public(),
             )?;
             if let Some((relation, contract)) =
-                ReviewTarget::resolve(&installed.plan, verb.handler, |input| {
+                ReviewTarget::resolve(&installed.plan, handler, |input| {
                     policy.inputs.get(&input).cloned()
                 })
                 .ok()?
             {
                 if surface.action != contract.action
-                    || surface.template != ReviewTarget::template_hash(verb.handler, &contract)
+                    || surface.template != ReviewTarget::template_hash(handler, &contract)
                 {
                     return None;
                 }
@@ -108,20 +164,23 @@ impl Live {
             plan_hash: surface.plan.clone(),
             template_hash: surface.template.clone(),
             action_node: surface.action.clone(),
-            positions: [(
-                "space".into(),
-                self.reader
-                    .borrow_mut()
-                    .read(|s| Ok(s.image_positions()?.space_position))
-                    .ok()?,
-            )]
-            .into(),
-            disclosed_bindings: Values::new(),
+            positions,
+            disclosed_bindings,
         };
         let mut reviews = peer.reviews.lock().ok()?;
         reviews.retain(|_, r| r.expires_at >= issued_at);
-        if reviews.len() >= 64 {
-            return None;
+        if reviews.len() >= settings.max_unspent_reviews.unwrap_or(64) {
+            use crate::protocol::{RefusalMessage, ServerMessage};
+            return ServerMessage::Refusal(RefusalMessage {
+                seq: 1,
+                sub_id: 0,
+                request_id: m.request_id,
+                reason: crate::protocol::Refusal::Busy {
+                    retry_after_ms: 1000,
+                },
+            })
+            .encode()
+            .ok();
         }
         reviews.insert(record.nonce.clone(), record);
         Nonce {
@@ -134,6 +193,29 @@ impl Live {
     }
 }
 
+/// Resolves the row and action exclusively from the outstanding challenge.
+pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateReview> {
+    let signed: SignedGesture = serde_json::from_slice(message.evidence.as_deref()?).ok()?;
+    let evidence: trusted::Evidence = serde_json::from_str(&signed.payload).ok()?;
+    let records = peer.reviews.lock().ok()?;
+    let r = records.get(&evidence.nonce)?;
+    if r.claim_class != message.handler
+        || r.instance != hex(&message.instance)
+        || r.expires_at <= now()
+    {
+        return None;
+    }
+    Some(TemplateReview {
+        owning_row: crate::auth::decode_hex(&r.owning_row)?,
+        template_hash: crate::auth::decode_hex(&r.template_hash)?,
+        action_node: r.action_node.parse().ok()?,
+        positions: crate::protocol::Positions {
+            space: *r.positions.get("space")?,
+            user: r.positions.get("user").copied(),
+        },
+    })
+}
+
 pub(super) fn verify_gesture(
     reader: &mut commonfabric_core_store::binding::Reader,
     peer: &Peer,
@@ -141,12 +223,18 @@ pub(super) fn verify_gesture(
     surface: Option<&Surface>,
     session: &mut commonfabric_core_exec::cfc::Session,
     target: Option<ReviewTarget>,
+    template: Option<(
+        &super::application::TemplateAction,
+        PlanHash,
+        HandlerId,
+        u64,
+    )>,
 ) -> Result<Option<[u8; 32]>, Refusal> {
     if m.evidence.is_none() && surface.is_none() && target.is_none() {
         return Ok(None);
     }
     let surface = surface.ok_or(Refusal::Endorsement)?;
-    if peer.session.acts_for || m.owning_row.is_some() {
+    if peer.session.acts_for || (template.is_none() && m.owning_row.is_some()) {
         return Err(Refusal::Session);
     }
     let signed: SignedGesture =
@@ -172,6 +260,7 @@ pub(super) fn verify_gesture(
         surface,
         position,
         arguments: &m.arguments,
+        template: template.map(|t| t.0),
     };
     let request = trusted::Request {
         session: &reviewer,
@@ -183,7 +272,9 @@ pub(super) fn verify_gesture(
         gesture: Some(&signed),
         presence: None,
     };
-    if let Some(target) = target {
+    if let Some((_, plan, handler, ingress)) = template {
+        session.verify_template(&ReviewCrypto, &mut tx, request, (plan, handler, ingress))?;
+    } else if let Some(target) = target {
         session.verify_review(&ReviewCrypto, &mut tx, request, target)?;
     } else {
         trusted::commit(&ReviewCrypto, &mut tx, request)?;
@@ -198,6 +289,7 @@ struct Approval<'a> {
     surface: &'a Surface,
     position: u64,
     arguments: &'a [u8],
+    template: Option<&'a super::application::TemplateAction>,
 }
 
 impl Transaction for Approval<'_> {
@@ -210,14 +302,26 @@ impl Transaction for Approval<'_> {
             .filter(|r| r.claim_class == self.surface.verb)
             .cloned()
     }
-    fn current(&self, _: &NonceRecord) -> Option<ReviewState> {
+    fn current(&self, record: &NonceRecord) -> Option<ReviewState> {
+        let mut positions = std::collections::BTreeMap::from([("space".into(), self.position)]);
+        if let Some(current) = self.template {
+            if current.inputs != self.surface.inputs {
+                return None;
+            }
+            if let Some(user) = current.positions.user {
+                positions.insert("user".into(), user);
+            }
+        }
         let s = self.surface;
         Some(ReviewState {
             plan_hash: s.plan.clone(),
             template_hash: s.template.clone(),
             action_node: s.action.clone(),
-            positions: [("space".into(), self.position)].into(),
-            disclosed_bindings: Values::new(),
+            positions,
+            disclosed_bindings: self.template.map_or_else(
+                || record.disclosed_bindings.clone(),
+                |t| t.disclosed.clone(),
+            ),
             inputs: s.inputs.values().cloned().collect(),
             arguments: s
                 .inputs
@@ -238,6 +342,25 @@ impl Transaction for Approval<'_> {
             .iter()
             .map(|(&id, key)| (id, Value::text(&action.arguments[key].as_str().into())))
             .collect();
+        if let Some(current) = self.template {
+            let Some(supplied) = commonfabric_core_abi::event_arguments(
+                self.arguments,
+                &commonfabric_core_kernel::LabelDictionary::new().public(),
+            ) else {
+                return false;
+            };
+            use commonfabric_core_exec::Value as Runtime;
+            let Runtime::Record(args) = &*supplied.value else {
+                return false;
+            };
+            let known = args
+                .keys()
+                .all(|id| current.captures.contains_key(id) || current.inputs.contains_key(id));
+            let confirmed = current.inputs.iter().all(|(id,key)| {
+                args.get(id).is_some_and(|v| matches!(&*v.value, Runtime::Text(text) if text == &action.arguments[key].as_str().into()))
+            });
+            return self.peer.active() && known && confirmed;
+        }
         self.peer.active()
             && commonfabric_core_abi::space::arguments(&fields).as_deref() == Some(self.arguments)
     }

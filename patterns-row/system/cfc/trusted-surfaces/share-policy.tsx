@@ -8,7 +8,7 @@ import {
   handler,
   pattern,
   type PatternState,
-  type TrustedActionWrite,
+  type TrustedActionWriteWithIntegrity,
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
@@ -30,11 +30,12 @@ export type TrustedSharePolicySurfaceInput = {
   policyScope: Default<string, "">;
 
   /** Snapshot committed by `saveSharePolicy`. */
-  savedSharePolicy: TrustedActionWrite<
+  savedSharePolicy: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof saveTrustedSharePolicy,
     typeof SAVE_SHARE_POLICY_ACTION,
-    typeof TRUSTED_SHARE_POLICY_SURFACE
+    typeof TRUSTED_SHARE_POLICY_SURFACE,
+    [typeof TRUSTED_SHARE_POLICY_SURFACE]
   >;
 };
 

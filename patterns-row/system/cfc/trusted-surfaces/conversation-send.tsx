@@ -8,7 +8,7 @@ import {
   handler,
   pattern,
   type PatternState,
-  type TrustedActionWrite,
+  type TrustedActionWriteWithIntegrity,
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
@@ -34,11 +34,12 @@ export type TrustedConversationSendSurfaceInput = {
   messageDraft: Default<string, "">;
 
   /** Snapshot committed by `sendMessage`. */
-  sentMessage: TrustedActionWrite<
+  sentMessage: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof commitTrustedConversationSend,
     typeof CONVERSATION_SEND_ACTION,
-    typeof TRUSTED_CONVERSATION_SEND_SURFACE
+    typeof TRUSTED_CONVERSATION_SEND_SURFACE,
+    [typeof TRUSTED_CONVERSATION_SEND_SURFACE]
   >;
 };
 

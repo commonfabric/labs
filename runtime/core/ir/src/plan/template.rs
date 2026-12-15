@@ -71,6 +71,30 @@ tagged! {
 }
 
 impl TemplateNode {
+    /// Checks the rendered text and property sinks of this template only.
+    pub fn shows(&self, id: HoleId) -> bool {
+        match self {
+            Self::Hole { hole } => *hole == id,
+            Self::Element {
+                attributes,
+                children,
+                ..
+            }
+            | Self::Component {
+                properties: attributes,
+                children,
+                ..
+            } => {
+                attributes
+                    .values()
+                    .any(|a| matches!(a,Attribute::Hole{hole} if *hole == id))
+                    || children.iter().any(|child| child.shows(id))
+            }
+            Self::Fragment { children } => children.iter().any(|child| child.shows(id)),
+            _ => false,
+        }
+    }
+
     /// Reports whether the browser uses native property rules for this node.
     pub fn uses_native_properties(&self) -> bool {
         match self {
@@ -124,6 +148,7 @@ tagged! {
         0 => Handler { handler: HandlerId },
         1 => VerbRef { reference: Binding },
         2 => FieldRef { reference: Binding },
+        3 => Reviewed { handler: HandlerId, node: u32, discloses: PlanKeys<HoleId> },
     }
 }
 
@@ -149,5 +174,32 @@ tagged! {
         0 => ConfirmedOnly,
         1 => Predict { holes: PlanKeys<HoleId> },
         2 => SessionLocal,
+    }
+}
+
+impl TemplateDef {
+    /// Returns the event at a reviewed action of this template.
+    pub fn reviewed(&self, node: u32) -> Option<&EventBinding> {
+        let mut pending = vec![&self.root];
+        while let Some(item) = pending.pop() {
+            match item {
+                TemplateNode::Element {
+                    events, children, ..
+                }
+                | TemplateNode::Component {
+                    events, children, ..
+                } => {
+                    if let Some(binding) = events.values().find(
+                        |e| matches!(e.target,EventBindingTarget::Reviewed {node:n,..} if n==node),
+                    ) {
+                        return Some(binding);
+                    }
+                    pending.extend(children);
+                }
+                TemplateNode::Fragment { children } => pending.extend(children),
+                _ => {}
+            }
+        }
+        None
     }
 }

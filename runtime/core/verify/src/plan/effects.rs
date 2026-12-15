@@ -53,6 +53,47 @@ impl Schema<'_> {
                 }
             }
             self.effect_summary(&handler.effects, parameters, false)?;
+            let check_writer = |policy: Option<PolicyId>| -> Check {
+                if let Some(writers) = policy
+                    .and_then(|p| self.plan.policies.get(&p))
+                    .and_then(|p| p.authorized_writers.as_ref())
+                {
+                    for clause in &writers.clauses {
+                        // Ordinary writer restrictions are checked at commit. A
+                        // reviewed writer must also have a valid static binding.
+                        if !clause
+                            .alternatives
+                            .iter()
+                            .any(|a| a.kind == atom_kind::REVIEWED_HANDLER)
+                        {
+                            continue;
+                        }
+                        require(
+                            clause.alternatives.iter().any(|a| {
+                                !matches!(a.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER)
+                                    || a.parameters
+                                        == [AtomParameter::Int {
+                                            value: i64::from(id.0),
+                                        }]
+                            }),
+                            InvalidPolicy,
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+            for field in &handler.effects.writes {
+                let relation = &self.plan.relations[&field.relation];
+                check_writer(relation.fields[&field.field].write_ceiling)?;
+            }
+            for relation in handler
+                .effects
+                .creates
+                .iter()
+                .chain(&handler.effects.removes)
+            {
+                check_writer(self.plan.relations[relation].policies.authorized_writers)?;
+            }
             cover(
                 self,
                 &handler.effects,

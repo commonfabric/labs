@@ -340,10 +340,14 @@ impl Live {
                     seed,
                 );
                 let limits = BatchLimits::default();
-                let surface = settings
-                    .reviewed_actions
-                    .iter()
-                    .find(|a| a.matches(installed.hash, message.handler));
+                let challenge = crate::directory::gesture::challenge(peer, message);
+                let surface = settings.reviewed_actions.iter().find(|a| {
+                    a.matches(installed.hash, message.handler)
+                        && challenge.is_none_or(|c| {
+                            crate::auth::decode_hex::<32>(&a.template) == Some(c.template_hash)
+                                && a.action == c.action_node.to_string()
+                        })
+                });
                 let prepared = if queued.byte_len() > limits.max_bytes {
                     Err(ReasonClass::Budget)
                 } else if branch.is_some() && (surface.is_some() || message.evidence.is_some()) {
@@ -585,6 +589,7 @@ impl Live {
         let (handler, required) = if peer.engine
             && (branch.is_some()
                 || crate::exec_core::is_refresh(m)
+                || m.plan.is_some() && installed.plan.interface.reviewed_writers.contains(&bound)
                 || !installed
                     .plan
                     .interface
@@ -754,7 +759,23 @@ impl Execution<'_> {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
         let mut claim = None;
+        let mut template = None;
         if let Input::Verb(peer, message, _, surface) = input {
+            if plan.interface.reviewed_writers.contains(&handler) {
+                // An exported verb invocation does not carry a mounted binding.
+                if installed.ui.is_none() {
+                    return Err(ReasonClass::Evidence);
+                }
+                let action = crate::directory::gesture::challenge(peer, message)
+                    .ok_or(ReasonClass::Evidence)?;
+                template = Some(
+                    self.live
+                        .and_then(|live| {
+                            live.template_action(peer, instance, handler, &action, &mut labels)
+                        })
+                        .ok_or(ReasonClass::Evidence)?,
+                );
+            }
             use commonfabric_core_exec::cfc::ReviewTarget;
             caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
             let target = if plan
@@ -790,6 +811,9 @@ impl Execution<'_> {
                     surface,
                     &mut caller,
                     target,
+                    template
+                        .as_ref()
+                        .map(|t| (t, installed.hash, handler, event.ingress)),
                 )
                 .map_err(|_| ReasonClass::Evidence)?
                 .ok_or(ReasonClass::Evidence)?;
@@ -828,9 +852,10 @@ impl Execution<'_> {
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
         {
-            if m.owning_row
-                .as_deref()
-                .is_some_and(|id| !evaluator.may_name_owner(id, &mut labels))
+            if template.is_none()
+                && m.owning_row
+                    .as_deref()
+                    .is_some_and(|id| !evaluator.may_name_owner(id, &mut labels))
             {
                 return Err(ReasonClass::NotFound);
             }
@@ -876,13 +901,19 @@ impl Execution<'_> {
                 activation.argument(self, viewer, &mut labels, &mut fuel)?
             }
             Input::Verb(_, m, ..) => {
-                let argument = commonfabric_core_abi::event_arguments(
+                let mut argument = commonfabric_core_abi::event_arguments(
                     &m.arguments,
                     &labels
                         .intern(logged_label(0)?)
                         .map_err(|_| ReasonClass::Policy)?,
                 )
                 .ok_or(ReasonClass::Invalid)?;
+                if let Some(template) = template {
+                    let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
+                        return Err(ReasonClass::Invalid);
+                    };
+                    fields.extend(template.captures);
+                }
                 client::event_relations(plan, definition.argument_row_type, &argument)
                     .ok_or(ReasonClass::Invalid)?;
                 argument

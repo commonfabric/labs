@@ -1072,6 +1072,18 @@ impl QueryCheck<'_, '_> {
                     trace,
                 )?;
                 if let Operator::PerRowRef { pattern, .. } = node.operator {
+                    let mut edge = from;
+                    loop {
+                        match &self.query.nodes[edge.node.0 as usize].operator {
+                            Operator::Scan { .. }
+                            | Operator::Input { .. }
+                            | Operator::PointRead { .. } => break,
+                            Operator::Filter { from, .. }
+                            | Operator::Window { from, .. }
+                            | Operator::Sort { from, .. } => edge = from,
+                            _ => return Err(InvalidReferenceOrigin),
+                        }
+                    }
                     let pattern = s.row_field(owner, pattern)?;
                     require(
                         matches!((s.reference(pattern.ty)?, &sub.target),

@@ -23,6 +23,7 @@ interface ConstantTarget extends Target {
 }
 
 interface EventTarget {
+  readonly review?: Extract<EventBinding["target"], { kind: "Reviewed" }>;
   readonly path: Path;
   readonly eventType: string;
   readonly handles: readonly string[];
@@ -288,5 +289,9 @@ function eventInputs(binding: EventBinding) {
       if (argument.kind === "Payload") payload.add(argument.name);
     }
   }
-  return { handles: [...handles], payload: [...payload] };
+  return {
+    handles: [...handles],
+    payload: [...payload],
+    review: binding.target.kind === "Reviewed" ? binding.target : undefined,
+  };
 }

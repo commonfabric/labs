@@ -63,6 +63,8 @@ pub struct CreationPolicy {
     pub preview_rate: Option<u32>,
     #[serde(default)]
     pub reviewed_actions: Vec<super::Surface>,
+    #[serde(default)]
+    pub max_unspent_reviews: Option<usize>,
     /// CALL-15 ceilings keyed by the hex-encoded invocation target.
     #[serde(default)]
     pub outcome_policies: BTreeMap<String, crate::exec_core::OutcomePolicy>,
@@ -439,7 +441,12 @@ impl Directory {
                     .is_none_or(|hash| hex(&hash) != surface.template)
                 || surface.action.is_empty()
                 || surface.purpose.is_empty()
-                || !actions.insert((&surface.plan, surface.verb))
+                || !actions.insert((
+                    &surface.plan,
+                    surface.verb,
+                    &surface.template,
+                    &surface.action,
+                ))
                 || surface.inputs.values().any(String::is_empty)
                 || surface
                     .inputs

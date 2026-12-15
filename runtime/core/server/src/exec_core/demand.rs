@@ -101,12 +101,21 @@ impl Demand {
                     | TemplateNode::Component { children, .. } => nodes.extend(children),
                     TemplateNode::Application { sub_plan, bindings } => {
                         let sub = &plan.sub_plans[sub_plan];
-                        children_plans.insert(match sub.target {
-                            SubPlanTarget::Plan { hash } => hash,
-                            SubPlanTarget::Reference { interface } => {
-                                assets.provider(interface).ok_or("Unresolved application")?
-                            }
-                        });
+                        if plan.interface.ref_sites.contains_key(sub_plan) {
+                            children_plans.extend(plan.sub_plans.values().filter_map(|s| {
+                                match s.target {
+                                    SubPlanTarget::Plan { hash } => Some(hash),
+                                    _ => None,
+                                }
+                            }));
+                        } else {
+                            children_plans.insert(match sub.target {
+                                SubPlanTarget::Plan { hash } => hash,
+                                SubPlanTarget::Reference { interface } => {
+                                    assets.provider(interface).ok_or("Unresolved application")?
+                                }
+                            });
+                        }
                         for binding in sub.bindings.values().chain(bindings.values()) {
                             if let Binding::Output { view, .. } = binding
                                 && plan.views.contains_key(view)

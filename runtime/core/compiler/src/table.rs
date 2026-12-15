@@ -167,7 +167,7 @@ pub fn language() -> Table {
         ("TextSearchOptions", "interface", &[1][..]),
         ("TextSearchResult", "interface", &[1][..]),
         ("TrustedActionUiContract", "type", &[4][..]),
-        ("TrustedActionWrite", "type", &[4][..]),
+        ("TrustedActionWrite", "type", &[2][..]),
         ("TrustedActionWriteWithIntegrity", "type", &[5][..]),
         ("UI", "const", &[0][..]),
         ("Unavailable", "type", &[1][..]),

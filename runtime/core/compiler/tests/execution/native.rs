@@ -3844,3 +3844,214 @@ fn t_view_25_distinct_collections_and_nested_windows() {
         .collect::<PlanKeys<_>>();
     assert_eq!(keys.len(), 3);
 }
+
+#[test]
+fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() {
+    use commonfabric_core_exec::{
+        Reference,
+        client::{BrowserCore, BrowserPolicy, Gesture},
+        render::{Command, InstanceRef},
+    };
+    let mut host = Survey::source(
+        r#"import {pattern,UI,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
+        type Input={editor:PatternRef<{},{title:string}>};
+        export const Composer=pattern((s:PatternState<Input>)=>{
+            const current=s.editor({});
+            return {[UI]:<div>before{current.title}<s.editor/><s.editor/>after</div>};
+        });"#,
+    );
+    let mut plans = vec![];
+    let mut policy = BrowserPolicy::default();
+    for n in 1..=3 {
+        let child=Survey::source(&r#"import {pattern,UI,handler,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
+            type State={flag:PerSession<Default<boolean,false>>};
+            const toggle=handler<void,State>((_,s)=>{s.flag=!s.flag;});
+            export const Editor=pattern((s:PatternState<State>)=>({title:"Editor",[UI]:<button onClick={toggle(s)}>{s.flag?"on":"off"}</button>}));"#
+            .replace("Editor",&format!("Editor{n}")).replace("title:",if n==3 {"other:"}else{"title:"}));
+        let hash = executable_hash(&child.plan).unwrap();
+        plans.push(PlanBytes {
+            hash,
+            bytes: encode_executable(&child.plan).unwrap(),
+        });
+        let mut inputs = PlanTable::new();
+        for (id, (key, field)) in &child.world.inputs {
+            inputs.insert(
+                *id,
+                FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                },
+            );
+        }
+        policy.children.insert(hash, inputs);
+        host.plan.sub_plans.insert(
+            SubPlanUseId(100 + n),
+            SubPlanUse {
+                mode: SubPlanMode::Once,
+                site: SiteId([n as u8; 32]),
+                target: SubPlanTarget::Plan { hash },
+                bindings: Default::default(),
+            },
+        );
+    }
+    let installed = plans
+        .iter()
+        .map(|p| InstalledPlan::install_with_imports(&p.bytes, p.hash, &[]).unwrap())
+        .collect::<Vec<_>>();
+    let imports = installed.iter().collect::<Vec<_>>();
+    let hash = executable_hash(&host.plan).unwrap();
+    let view = ViewId(host.lock.views.active[&format!("{}.[UI]", host.root)]);
+    plans.push(PlanBytes {
+        hash,
+        bytes: encode_executable(&host.plan).unwrap(),
+    });
+    let mut core = BrowserCore::default();
+    for (index, n) in [1, 2, 3, 1].into_iter().enumerate() {
+        host.set_input(
+            "editor",
+            Value::Reference(Reference::Pattern {
+                use_id: SubPlanUseId(100 + n),
+                bindings: Default::default(),
+            }),
+        );
+        let verified = verify_plan_with_imports(&host.plan, &imports).unwrap();
+        assert_eq!(verified.hash(), hash);
+        let session = host.session();
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &verified,
+            &host.world,
+            &session,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        let output = eval
+            .query(
+                host.plan.views[&view].query,
+                &[],
+                &mut host.labels,
+                100000,
+                &mut EvalCounters::default(),
+            )
+            .unwrap();
+        let image = [(
+            (view, 0),
+            views::pack(&eval, session.clearance(), view, &output, &mut host.labels).unwrap(),
+        )]
+        .into();
+        let changes = views::diff(&Default::default(), &image);
+        core.first_with_views(
+            First {
+                request_id: index as u32 + 1,
+                sequence: index as u64 + 1,
+                policy: policy.clone(),
+                session: BrowserSession {
+                    id: vec![1],
+                    principal: "alice".into(),
+                },
+                subscription: BrowserSubscription {
+                    id: 1,
+                    space: vec![1],
+                    instance: vec![2; 32],
+                    plan: hash,
+                    view,
+                    params: vec![],
+                    window: Default::default(),
+                },
+                space_position: index as u64 + 1,
+                user_position: None,
+                rows: vec![],
+                plans: plans.clone(),
+            },
+            vec![],
+            vec![],
+            changes,
+        )
+        .unwrap();
+        let batch = core.tick_composed(index as f64).unwrap();
+        let mounts = batch
+            .children
+            .iter()
+            .filter_map(|c| {
+                if let Command::MountSlot { instance, plan, .. } = c {
+                    Some((*instance, *plan))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        if n == 3 {
+            assert!(mounts.is_empty());
+            assert_eq!(
+                batch
+                    .children
+                    .iter()
+                    .filter(|c| matches!(c, Command::SlotError { .. }))
+                    .count(),
+                3
+            );
+            continue;
+        }
+        assert_eq!(mounts.len(), 2);
+        let expected = text(&format!("Editor{n}"));
+        assert!(batch.children.iter().any(
+            |c| matches!(c, Command::Minimum { text:Some(title), .. } if *title.value==expected)
+        ));
+        assert!(mounts.iter().all(|m| m.1 == plans[n as usize - 1].hash));
+        let texts = batch
+            .children
+            .iter()
+            .filter_map(|c| {
+                if let Command::Render(render::Change::SetHole { value, .. }) = c {
+                    Some((*value.value).clone())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            [text(if index == 3 { "on" } else { "off" }), text("off")]
+        );
+        if index == 0 {
+            let result = core
+                .submit(
+                    Gesture {
+                        instance: InstanceRef::Explicit(mounts[0].0),
+                        binding: 0,
+                        event_type: "click".into(),
+                        handles: Default::default(),
+                        payload: Default::default(),
+                    },
+                    0.,
+                )
+                .unwrap();
+            assert!(result.event.is_none());
+        }
+    }
+}
+
+#[test]
+fn t_label_38_neither_writer_can_commit_without_a_reviewed_event() {
+    let mut room = Survey::source(
+        r#"import {pattern,handler,UI,type PatternState,type TrustedActionWrite,type WritePolicyAnyOf} from "@commonfabric/pattern-language";
+        type Note={text:string};
+        type State={notes:WritePolicyAnyOf<Note[],[TrustedActionWrite<unknown,typeof addNote>,TrustedActionWrite<unknown,typeof other>]>};
+        const addNote=handler<void,State>((_,s)=>{s.notes.push({text:"one"});});
+        const other=handler<void,State>((_,s)=>{s.notes.push({text:"two"});});
+        export const Room=pattern((s:PatternState<State>)=>({[UI]:<div>
+            <button onClick={addNote(s)}>One</button><button onClick={other(s)}>Two</button>
+        </div>}));"#,
+    );
+    let count = room.world.rows.len();
+    for name in ["addNote", "other"] {
+        assert!(matches!(
+            room.invoke(name, room.record(vec![]), room.labels.public()),
+            Err(RunFault::WriteRefused(_))
+        ));
+        assert_eq!(room.world.rows.len(), count);
+    }
+}

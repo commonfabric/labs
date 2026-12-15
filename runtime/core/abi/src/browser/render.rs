@@ -102,6 +102,11 @@ pub(super) fn commands(
                 instance(write, &parent.instance)?;
                 write.u32(parent.slot)?;
             }
+            Command::SlotError { parent } => {
+                write.byte(10)?;
+                instance(write, &parent.instance)?;
+                write.u32(parent.slot)?;
+            }
             Command::Minimum { parent, text } => {
                 write.byte(9)?;
                 instance(write, &parent.instance)?;
@@ -207,7 +212,8 @@ fn registration(write: &mut Writer, registration: &Registration) -> Result<()> {
     write.bytes(&registration.plan.0)?;
     write.u32(registration.id.0)?;
     write.u32(registration.definition.view.0)?;
-    node(write, &registration.definition.root)?;
+    let hash = template_hash(&registration.definition).map_err(|_| Error::Encoding)?;
+    node(write, &registration.definition.root, &hash)?;
     super::count(write, registration.definition.holes.len())?;
     for (id, hole) in &registration.definition.holes {
         write.u32(id.0)?;
@@ -239,7 +245,7 @@ fn registration(write: &mut Writer, registration: &Registration) -> Result<()> {
     Ok(())
 }
 
-fn node(write: &mut Writer, node: &TemplateNode) -> Result<()> {
+fn node(write: &mut Writer, node: &TemplateNode, hash: &[u8; 32]) -> Result<()> {
     match node {
         TemplateNode::Element {
             tag,
@@ -276,9 +282,9 @@ fn node(write: &mut Writer, node: &TemplateNode) -> Result<()> {
             super::count(write, events.len())?;
             for (name, binding) in events {
                 write.text(&name.to_utf16())?;
-                event(write, binding)?;
+                event(write, binding, hash)?;
             }
-            child_nodes(write, children)
+            child_nodes(write, children, hash)
         }
         TemplateNode::Text { value } => {
             write.byte(1)?;
@@ -313,7 +319,7 @@ fn node(write: &mut Writer, node: &TemplateNode) -> Result<()> {
         }
         TemplateNode::Fragment { children } => {
             write.byte(6)?;
-            child_nodes(write, children)
+            child_nodes(write, children, hash)
         }
         TemplateNode::MemberView {
             member,
@@ -328,19 +334,33 @@ fn node(write: &mut Writer, node: &TemplateNode) -> Result<()> {
     }
 }
 
-fn child_nodes(write: &mut Writer, children: &[TemplateNode]) -> Result<()> {
+fn child_nodes(write: &mut Writer, children: &[TemplateNode], hash: &[u8; 32]) -> Result<()> {
     super::count(write, children.len())?;
     for child in children {
-        node(write, child)?;
+        node(write, child, hash)?;
     }
     Ok(())
 }
 
-fn event(write: &mut Writer, binding: &EventBinding) -> Result<()> {
+fn event(write: &mut Writer, binding: &EventBinding, hash: &[u8; 32]) -> Result<()> {
     match binding.target {
         EventBindingTarget::Handler { handler } => {
             write.byte(0)?;
             write.u32(handler.0)?;
+        }
+        EventBindingTarget::Reviewed {
+            handler,
+            node,
+            ref discloses,
+        } => {
+            write.byte(3)?;
+            write.u32(handler.0)?;
+            write.u32(node)?;
+            write.bytes(hash)?;
+            super::count(write, discloses.len())?;
+            for id in discloses {
+                write.u32(id.0)?;
+            }
         }
         EventBindingTarget::VerbRef { .. } => write.byte(1)?,
         EventBindingTarget::FieldRef { .. } => write.byte(2)?,
