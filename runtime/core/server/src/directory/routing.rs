@@ -321,7 +321,11 @@ impl Shared {
         }
         drop(turn);
         Ok(Some(Work::Save(super::source::compile(
-            compiler, peer, bundle, *lock_mode,
+            compiler,
+            peer,
+            bundle,
+            *lock_mode,
+            &options.edits,
         ))))
     }
 

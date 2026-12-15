@@ -83,9 +83,17 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const activeOffers = state.offers.filter((row) =>
     viewer === state.owner && !state.choices.some((c) => c.delivery === row)
   );
+  const first = viewer !== state.owner || state.defaultProfile !== ""
+    ? undefined
+    : state.profiles.find((row) => !row.retired);
+  const profileName = state.defaultProfile !== ""
+    ? state.defaultProfile
+    : first === undefined
+    ? ""
+    : first.name;
   return {
-    profile: viewer === state.owner && state.defaultProfile !== ""
-      ? { principal: viewer, name: state.defaultProfile }
+    profile: viewer === state.owner && profileName !== ""
+      ? { principal: viewer, name: profileName }
       : undefined,
     spaces: state.spaces.filter((row) =>
       viewer === state.owner && row.membershipId !== ""

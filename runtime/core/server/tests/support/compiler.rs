@@ -49,6 +49,7 @@ pub fn request(source: &str) -> CompileRequest {
         entry: "main.ts".into(),
         modules: [("main.ts".into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     }

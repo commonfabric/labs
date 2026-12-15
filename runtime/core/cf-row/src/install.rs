@@ -46,7 +46,10 @@ pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Valu
     let space = address(&args.space)?;
     let path = args.lock.as_deref();
     let mut lock = read_lock(path)?;
-    if (check || args.revision.is_some()) && path.is_some() && lock.is_none() {
+    if (check || args.revision.is_some() || !args.rename.is_empty() || !args.retire.is_empty())
+        && path.is_some()
+        && lock.is_none()
+    {
         return Err(usage("Missing input lock").into());
     }
     let mut revision = args.revision;
@@ -105,6 +108,7 @@ pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Valu
                 &space,
                 Save {
                     condition: revision.map_or(Condition::First, Condition::Revision),
+                    edits: args.rename.iter().chain(&args.retire).cloned().collect(),
                     update_lock: lock.is_some() && (args.update_lock || args.watch),
                     bundle,
                     check,
@@ -195,6 +199,7 @@ pub async fn home(client: &mut Client, entry: &Path, path: Option<&Path>) -> Res
                         bundle,
                         condition: Condition::First,
                         check: false,
+                        edits: vec![],
                         update_lock: false,
                         event_id: random()?,
                     },
@@ -255,6 +260,7 @@ async fn home_root(client: &mut Client, entry: &Path, path: Option<&Path>) -> Re
     let request = CompileRequest {
         entry: source.entry.clone(),
         modules: source.modules.clone(),
+        edits: Default::default(),
         lock_mode: if lock.is_some() {
             LockMode::Check
         } else {
@@ -293,6 +299,7 @@ async fn home_root(client: &mut Client, entry: &Path, path: Option<&Path>) -> Re
                     bundle: source,
                     condition: Condition::First,
                     check: false,
+                    edits: vec![],
                     update_lock: false,
                     event_id: random()?,
                 },

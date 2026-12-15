@@ -36,6 +36,7 @@ fn counter_writes_render_and_confidential_events_cannot_write_public_state() {
         entry: "counter.tsx".into(),
         modules: [("counter.tsx".into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     };
@@ -263,6 +264,7 @@ impl Survey {
             entry: entry.into(),
             modules,
             lock: None,
+            edits: Default::default(),
             lock_mode: LockMode::Init,
             limits: Default::default(),
         };
@@ -1465,6 +1467,7 @@ impl Survey {
             entry: "entry.tsx".into(),
             modules: [("entry.tsx".into(), source.into())].into(),
             lock: None,
+            edits: Default::default(),
             lock_mode: LockMode::Init,
             limits: Default::default(),
         })
@@ -3095,6 +3098,7 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     });
@@ -3150,6 +3154,7 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     });

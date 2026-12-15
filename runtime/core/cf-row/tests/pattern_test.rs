@@ -40,6 +40,21 @@ fn prints_the_default_seed_without_a_writable_temp_directory() {
 }
 
 #[test]
+fn a_directory_runs_both_test_extensions_in_name_order() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("another.test.tsx"),
+        TEST.replace("a vote is counted once", "another vote"),
+    )
+    .unwrap();
+    let output = run(dir.path(), &["."], 0);
+    assert_eq!(
+        output,
+        "seed 0\nPASS another vote\nPASS a vote is counted once\n"
+    );
+}
+
+#[test]
 fn reports_the_failed_step_and_continues_with_the_next_file() {
     let dir = fixture();
     fs::write(

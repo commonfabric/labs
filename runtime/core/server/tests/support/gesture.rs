@@ -40,6 +40,7 @@ pub fn compile(source: &str) -> CompiledPlan {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     }) {

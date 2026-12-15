@@ -505,7 +505,10 @@ const filterKind = handler<{ kind: string }, Pick<HomeInput, "owner" | "kind">>(
   },
 );
 type Picker = Pick<HomeInput, "owner" | "profiles" | "defaultProfile">;
-const createProfile = handler<{ name: string }, Picker>(
+const createProfile = handler<
+  { name: string },
+  Picker & Pick<HomeInput, "profileName">
+>(
   ({ name }, state, { issuer, time }) => {
     requireOwner(state.owner, issuer);
     const label = name.trim();
@@ -514,6 +517,7 @@ const createProfile = handler<{ name: string }, Picker>(
     }
     if (state.profiles.length === 0) state.defaultProfile = label;
     state.profiles.push({ name: label, lastUsed: time, retired: false });
+    state.profileName = "";
   },
 );
 

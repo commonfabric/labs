@@ -67,6 +67,7 @@ impl<'a> Lower<'a, '_> {
         );
         let mut args = (0..f.types.len() as u32).map(ValueId).collect::<Vec<_>>();
         let mut inner = self.branch_frame(f, 0)?;
+        inner.in_loop = true;
         inner.branch.extend(array.trace.clone());
         inner.block.result = initial.as_ref().map(|v| v.ty);
         // A reducer may capture its seed as well as use it as the first

@@ -92,6 +92,7 @@ async fn root_lock(
         entry: bundle.entry.clone(),
         modules: bundle.modules.clone(),
         lock: None,
+        edits: Default::default(),
         lock_mode: commonfabric_core_compiler::LockMode::Init,
         limits: Default::default(),
     };

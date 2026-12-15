@@ -279,6 +279,7 @@ async fn main() {
         entry: trace.entry,
         modules: trace.modules,
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     };

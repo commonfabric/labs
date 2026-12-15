@@ -184,7 +184,8 @@ impl Work {
                         modules: bundle.modules,
                         lock: bundle.lock,
                     };
-                    let result = wait(compile(pool, peer, &source, wire::LockMode::Check)).await;
+                    let result =
+                        wait(compile(pool, peer, &source, wire::LockMode::Check, &[])).await;
                     results.replays.insert(hash.0, result);
                 }
             }
@@ -198,6 +199,7 @@ pub(super) fn compile(
     peer: &Peer,
     bundle: &wire::SourceBundle,
     mode: wire::LockMode,
+    decisions: &[commonfabric_core_abi::administration::LockEdit],
 ) -> Submitted {
     let lock = bundle
         .lock
@@ -209,10 +211,19 @@ pub(super) fn compile(
                 .ok_or(CompileError::InvalidRequest)
         })
         .transpose()?;
+    let mut edits = std::collections::BTreeMap::<_, commonfabric_core_compiler::lock::Edits>::new();
+    for edit in decisions {
+        let scope = edits.entry(edit.section.clone()).or_default();
+        match &edit.rename_to {
+            Some(to) => scope.renames.push((edit.name.clone(), to.clone())),
+            None => scope.retire.push(edit.name.clone()),
+        }
+    }
     let request = CompileRequest {
         entry: bundle.entry.clone(),
         modules: bundle.modules.clone(),
         lock,
+        edits,
         lock_mode: match mode {
             wire::LockMode::Check => LockMode::Check,
             wire::LockMode::Init => LockMode::Init,

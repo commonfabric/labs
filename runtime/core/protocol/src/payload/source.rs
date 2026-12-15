@@ -167,6 +167,9 @@ impl SourceMessage {
             Self::SavePatternResult { .. } => 10,
             Self::SourceReply { .. } => 11,
         };
+        if !self.accepts_edits(options) {
+            return None;
+        }
         let mut w = Writer::message(kind);
         self.write(&mut w).ok()?;
         options.write(kind, w)
@@ -180,7 +183,22 @@ impl SourceMessage {
     pub fn decode_with(bytes: &[u8]) -> Option<(Self, Options)> {
         let (kind, mut r) = Reader::message(bytes).ok()?;
         let message = Self::read(kind, &mut r).ok()?;
-        Some((message, Options::read(kind, r)?))
+        let options = Options::read(kind, r)?;
+        if !message.accepts_edits(&options) {
+            return None;
+        }
+        Some((message, options))
+    }
+
+    fn accepts_edits(&self, options: &Options) -> bool {
+        options.edits.is_empty()
+            || matches!(
+                self,
+                Self::SavePattern {
+                    lock_mode: LockMode::Update,
+                    ..
+                }
+            )
     }
 
     fn write(&self, w: &mut Writer) -> Result<()> {
@@ -398,7 +416,7 @@ fn positive<T: From<u8> + Ord>(value: T) -> Result<T> {
         .ok_or(Error::Arguments)
 }
 
-fn string(r: &mut Reader) -> Result<String> {
+pub(crate) fn string(r: &mut Reader) -> Result<String> {
     let value = String::from_utf16(&wire::text(r.text_bytes()?)).map_err(|_| Error::Encoding)?;
     if value.is_empty() {
         return Err(Error::Encoding);
@@ -406,7 +424,7 @@ fn string(r: &mut Reader) -> Result<String> {
     Ok(value)
 }
 
-fn write_string(w: &mut Writer, value: &str) -> Result<()> {
+pub(crate) fn write_string(w: &mut Writer, value: &str) -> Result<()> {
     if value.is_empty() || value.len() > 4 * 32_768 {
         return Err(Error::Arguments);
     }

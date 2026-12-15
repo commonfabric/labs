@@ -54,6 +54,8 @@ to stderr.
 
 `cf-row test PATH... [--seed N] [--json] [--store-dir DIR]` compiles
 `.test.ts` and `.test.tsx` files and runs each test in an isolated space.
+A directory such as `cf-row test patterns-row/system/home` selects its
+immediate test files in filename order. An empty selection is an error.
 It needs no deployment, credentials, or browser. The human-readable report
 prints the seed (default `0`), each result, and the source and field
 differences for a failing step. Use `--json` for one report on stdout and
@@ -114,7 +116,8 @@ cf-row read "$app/count"
   principal as first owner. The reply includes `address` and `space_instance`.
   A regular space gets a fresh key. `--home` uses the principal's own key.
 - `save SPACE ENTRY [--first | --revision N] [--root DIR] [--lock FILE]
-  [--update-lock] [--watch]` walks local TypeScript and TSX imports under
+  [--update-lock] [--rename SECTION:OLD=NEW] [--retire SECTION:NAME]
+  [--watch]` walks local TypeScript and TSX imports under
   the entry directory or the specified root. With `--lock FILE` it reads an
   existing lock, selects the installed revision or a first save and atomically
   writes the returned lock on commit. A rejected edit leaves the file intact.
@@ -128,6 +131,28 @@ cf-row read "$app/count"
   `--watch`. Inspect `diagnostics` for each compile error and `changes`
   for the proposed changes. For example,
   `cf-row check "$space" main.tsx --revision 1 --lock pattern.lock`.
+- When an update removes and adds names in the same section, `PLAN-11`
+  lists the missing and added names. Use the exact section and names
+  printed, including any prefixes. Sections are `relations`,
+  `fields/<relation ID>`, `derivedSites`, `handlers`, `views`, `templates`,
+  `exports` and `policies`. Both `save` and `check` accept repeated
+  `--rename SECTION:OLD=NEW` to keep the old ID or `--retire SECTION:NAME`
+  to reserve it permanently and give the new declaration a fresh ID.
+  Each decision needs an existing `--lock FILE`, `--update-lock` and a
+  server offering `lock-edits`. Apply the decisions once before starting
+  `--watch`. The server still checks upgrade compatibility.
+
+  For example, if `principal` replaces `profile` with a different meaning,
+  preview and commit the retirement with the same flags. Substitute the
+  relation ID from your own diagnostic.
+
+  ```sh
+  cf-row check "$space" main.tsx --lock poll.lock --update-lock --retire fields/4252057499:profile
+  cf-row save "$space" main.tsx --lock poll.lock --update-lock --retire fields/4252057499:profile
+  ```
+
+  For a change in spelling that preserves the field's identity, use
+  `--rename fields/4252057499:profile=principal` instead.
 - `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
   lock and compiler information directly. It needs no running instance or
   subscription. A plan without source returns `no-source`.

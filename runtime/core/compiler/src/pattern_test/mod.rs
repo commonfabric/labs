@@ -165,6 +165,7 @@ pub fn compile_test_file(path: impl AsRef<Path>) -> std::result::Result<TestPlan
         modules,
         limits: Default::default(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
     })
     .map_err(|errors| {
@@ -318,6 +319,7 @@ impl Module<'_> {
                 modules,
                 limits: request.limits,
                 lock: None,
+                edits: Default::default(),
                 lock_mode: LockMode::InitWithLineage(commonfabric_core_ir::bundle::content_hash(
                     path.as_bytes(),
                 )),

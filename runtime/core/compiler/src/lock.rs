@@ -98,7 +98,7 @@ pub struct Declarations {
 }
 
 /// An explicit decision for a removal paired with an addition (LIFE-3).
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Edits {
     pub renames: Vec<(String, String)>,
     pub retire: Vec<String>,
@@ -115,7 +115,11 @@ pub struct Diff {
 pub enum LockError {
     Invalid(String),
     Changes(Diff),
-    Ambiguous(String),
+    Ambiguous {
+        section: String,
+        missing: Vec<String>,
+        added: Vec<String>,
+    },
 }
 
 impl From<serde_json::Error> for LockError {
@@ -411,7 +415,7 @@ impl LockMode {
         previous: Option<&PlanLock>,
         lineage: &str,
         declarations: &Declarations,
-        mut edits: BTreeMap<String, Edits>,
+        edits: &BTreeMap<String, Edits>,
     ) -> Result<(PlanLock, Diff), LockError> {
         self.validate(previous)?;
         require(
@@ -428,7 +432,7 @@ impl LockMode {
             reserved: lock.normalize()?,
             diff: Diff::default(),
             mode: self,
-            edits: &mut edits,
+            edits: edits.clone(),
         };
         let relations: BTreeMap<_, _> = declarations
             .relations
@@ -482,7 +486,7 @@ struct Reconcile<'a> {
     lineage: &'a str,
     reserved: BTreeSet<u32>,
     mode: LockMode,
-    edits: &'a mut BTreeMap<String, Edits>,
+    edits: BTreeMap<String, Edits>,
     diff: Diff,
 }
 
@@ -500,11 +504,16 @@ impl Reconcile<'_> {
                 "empty or duplicate declaration",
             )?;
         }
+        // A field label records the spelling for describe. It cannot rename
+        // an export or carry its ID across edits. Retire its own ID on change.
+        let label = |name: &str| key == "exports" && interface_name(name);
         let mut edits = self.edits.remove(key).unwrap_or_default();
         edits.renames.sort();
         for (from, to) in edits.renames {
             require(
-                !declared.contains(&from)
+                !label(&from)
+                    && !label(&to)
+                    && !declared.contains(&from)
                     && declared.contains(&to)
                     && !scope.active.contains_key(&to),
                 "invalid rename",
@@ -525,23 +534,32 @@ impl Reconcile<'_> {
                 "invalid retirement",
             )?;
         }
-        // A field label records the spelling for describe. It cannot rename
-        // an export or carry its ID across edits. Retire its own ID on change.
-        let label = |name: &str| key == "exports" && interface_name(name);
-        let adding = declared
-            .iter()
-            .any(|n| !label(n) && !scope.active.contains_key(n));
+        if self.mode != LockMode::Check {
+            let missing: Vec<_> = scope
+                .active
+                .keys()
+                .filter(|n| !label(n) && !declared.contains(*n) && !confirmed.contains(*n))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                let added: Vec<_> = declared
+                    .iter()
+                    .filter(|n| !label(n) && !scope.active.contains_key(*n))
+                    .cloned()
+                    .collect();
+                if !added.is_empty() {
+                    return Err(LockError::Ambiguous {
+                        section: key.into(),
+                        missing,
+                        added,
+                    });
+                }
+            }
+        }
         for (name, id) in std::mem::take(&mut scope.active) {
             if declared.remove(&name) {
                 scope.active.insert(name, id);
             } else {
-                if self.mode != LockMode::Check
-                    && adding
-                    && !label(&name)
-                    && !confirmed.contains(&name)
-                {
-                    return Err(LockError::Ambiguous(key.into()));
-                }
                 scope.retired.push(id);
                 self.diff.retired.push((key.into(), name, id));
             }
