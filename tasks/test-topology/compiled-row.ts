@@ -5,9 +5,11 @@
 
 const native = [
   "base/pattern-language/test/table-parity.test.ts",
-  "base/pattern-compiler/test/flow.test.ts",
-  "base/pattern-compiler/test/topics.test.ts",
+  "base/pattern-compiler/test/",
   "runtime/row-client/",
+  "runtime/shell/test/row-assets.test.ts",
+  "runtime/shell/test/row-entry.test.ts",
+  "runtime/shell/test/row-shell-browser.test.ts",
   "runtime/transition/test/",
   "runtime/state-inspector/row/",
   "runtime/fuse/row-mount/live.test.ts",

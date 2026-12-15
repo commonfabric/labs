@@ -1,7 +1,5 @@
 /** Exercises the compiled module through two independent Chrome sessions. */
 
-import { parseArgs } from "@std/cli/parse-args";
-
 import { chromium } from "playwright-core";
 
 import { parseDid } from "../src/identity/mod.ts";
@@ -89,17 +87,7 @@ async function exercise(origin: string) {
   }
 }
 
-const usage = "Expected --compiler=ts or --compiler=rust";
-const { compiler } = parseArgs(Deno.args, {
-  string: ["compiler"],
-  default: { compiler: "ts" },
-  unknown() {
-    throw new Error(usage);
-  },
-});
-if (compiler !== "ts" && compiler !== "rust") {
-  throw new Error(usage);
-}
+if (Deno.args.length) throw new Error("Expected no arguments.");
 const dir = await Deno.makeTempDir();
 try {
   const [cmd, ...args] = await build(
@@ -107,9 +95,6 @@ try {
     dir,
     "127.0.0.1:0",
     "runtime/row-client/demo/lunch-poll.json",
-    false,
-    undefined,
-    compiler,
   );
   // HTTP serves the original file with debug data. First deliveries contain
   // only executable bytes, and both must identify the same installed plan.

@@ -2,7 +2,7 @@
 
 import { expect } from "@std/expect";
 
-import { createPatternProgram } from "../../../pattern-compiler/src/lower/source.ts";
+import { createPatternProgram } from "../../../pattern-compiler/src/plain-eval/program.ts";
 import {
   fixtureView,
   runPlainProbe,

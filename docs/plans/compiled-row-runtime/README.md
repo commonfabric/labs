@@ -55,10 +55,8 @@ milestones 0 to 6.
       The result is recorded, and a person decides whether the work
       continues.
 - [ ] [The language lane](language-lane.md), beside M0 to M6. The language
-      survey, the transition checker and its static flow check, with
-      their diagnostics for patterns on today's runtime, the compiler's
-      own checker in Rust, and the language's definition. It emits no
-      plans before Gate A.
+      survey, the rewrite inventory, the native checker and the language's
+      definition. It emits no plans before Gate A.
 - [ ] [The contracts lane](contracts-lane.md), beside M3 to M11. What a
       client other than the browser connects through: sessions and
       features, addresses, describing and reading, outcomes, spaces and

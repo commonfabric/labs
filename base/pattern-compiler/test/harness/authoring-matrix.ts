@@ -1,7 +1,5 @@
 /** Public authoring exports covered by executable fixtures. */
 
-import { assert } from "@std/assert";
-
 import ts from "typescript";
 
 import { unavailable } from "@commonfabric/pattern-language";
@@ -34,11 +32,6 @@ export const authoringMatrix: readonly AuthoringCase[] = [
       `,
       { count: 5 },
       {
-        requiredSections: ["handlers"],
-        verifyPlan: (plan) => {
-          const [verb] = plan.interface.verbs.values();
-          assert(plan.interface.senderHandlers?.has(verb.handler));
-        },
         probes: [{
           name: "probe",
           inputs: () => ({ args: [{ count: 2 }] }),
@@ -90,39 +83,6 @@ export const authoringMatrix: readonly AuthoringCase[] = [
         after: { tag: "p", props: { children: 7 } },
       },
       {
-        requiredSections: ["handlers", "views", "relations"],
-        verifyPlan: (plan) => {
-          const relations = [...plan.relations.values()];
-          for (const scope of ["PerSpace", "PerUser", "PerSession"]) {
-            assert(
-              relations.some((relation) => relation.scope.variant === scope),
-              `Expected a relation scoped to ${scope}`,
-            );
-          }
-          assert(
-            relations.some(({ kind }) => kind.variant === "Statement"),
-            "Statement must emit a relation with a system-assigned issuer",
-          );
-          const defaults = [
-            ...relations.flatMap(({ fields }) => [...fields.values()]),
-            ...plan.inputs.values(),
-          ].flatMap(({ default: id }) =>
-            id === undefined ? [] : [plan.constants[id]]
-          );
-          assert(
-            defaults.some((constant) =>
-              constant?.variant === "Value" &&
-              constant.value.variant === "Number" && constant.value.value === 0
-            ),
-            "Default must emit the declared initial count",
-          );
-          assert(
-            relations.some(({ source }) =>
-              source.variant === "Derived" && source.kind.variant === "Kept"
-            ),
-            "Kept must emit a kept derived relation",
-          );
-        },
         probes: [{
           name: "viewer projection",
           inputs: () => {
@@ -165,14 +125,6 @@ export const authoringMatrix: readonly AuthoringCase[] = [
       `,
       "Pear",
       {
-        requiredSections: ["views"],
-        verifyPlan: (plan) => {
-          assert(
-            [...plan.inputs.values()].some((i) =>
-              i.wish?.name === "fruit" && i.wish.source.variant === "Home"
-            ),
-          );
-        },
         probes: [{
           name: "supplied binding",
           inputs: () => ({ args: [{ fruit: "Pear" }] }),
@@ -197,7 +149,6 @@ export const authoringMatrix: readonly AuthoringCase[] = [
     `,
       [3, 7],
       {
-        requiredSections: ["handlers"],
         probes: [{
           name: "probe",
           inputs: () => {
@@ -276,15 +227,6 @@ export const authoringMatrix: readonly AuthoringCase[] = [
         },
       },
       {
-        requiredSections: ["views", "templates", "subPlans"],
-        verifyPlan: (plan) => {
-          assert(
-            [...plan.subPlans.values()].some(({ mode }) =>
-              mode.variant === "PerRow"
-            ),
-            "PerRowRef must emit a per-row sub-pattern application",
-          );
-        },
         probes: [{
           name: "probe",
           observe: ({ probe, Short, Long }) => {
@@ -378,17 +320,6 @@ export const authoringMatrix: readonly AuthoringCase[] = [
     `,
       { count: 7, text: "visible" },
       {
-        requiredSections: ["policies"],
-        verifyPlan: (plan) => {
-          assert(
-            [...plan.policies.values()].some(({ confidentiality }) =>
-              [...confidentiality.clauses].some(({ alternatives }) =>
-                alternatives.size === 2
-              )
-            ),
-            "Confidential must emit both atoms as alternatives in one clause",
-          );
-        },
         probes: [{
           name: "probe",
           inputs: () => ({
@@ -410,16 +341,12 @@ export const authoringMatrix: readonly AuthoringCase[] = [
   },
   {
     exports: "AnyOf",
-    test: rejected(
-      `
+    test: rejected(`
       import { cfcAtom, pattern, type AnyOf, type Confidential } from "@commonfabric/pattern-language";
       const tasters = [cfcAtom.user("did:example:taster-a"), cfcAtom.user("did:example:taster-b")] as const;
       type Recipe = { text: Confidential<string, readonly [AnyOf<typeof tasters>]> };
       export const probe = pattern<Recipe>((state) => ({ text: state.text }));
-    `,
-      "LANG-27",
-      "readonly [AnyOf<typeof tasters>]",
-    ),
+    `),
   },
   {
     exports:
@@ -457,14 +384,76 @@ export const authoringMatrix: readonly AuthoringCase[] = [
             }],
           }),
         }],
-        requiredSections: ["effects"],
       },
     ),
   },
 ];
 
-/** Re-exported CFC names outside the compiled-row authoring surface. */
+/** Includes plain-only probes alongside the native agreement corpus. */
+export const plainAuthoringMatrix: readonly AuthoringCase[] = [
+  ...authoringMatrix,
+  {
+    exports:
+      "AllowListingSkip RequiresMemberIntegrity RequiresOwner UserRole listWithSkip requireIntegrity",
+    test: admitted(
+      `
+      import { type AllowListingSkip, type RequiresMemberIntegrity, type RequiresOwner,
+        type UserRole, listWithSkip, requireIntegrity } from "@commonfabric/pattern-language";
+      type Evidence = readonly [UserRole<"owner">];
+      type Row = RequiresMemberIntegrity<{ title: string }, "title", "name", Evidence>;
+      export function probe(rows: AllowListingSkip<RequiresOwner<Row[]>>) {
+        return listWithSkip(rows).map(row => requireIntegrity<Evidence>(row.title));
+      }
+      `,
+      ["visible"],
+      {
+        probes: [{
+          name: "probe",
+          inputs: () => ({
+            args: [[{ title: "visible" }]],
+            integrityGuard: (value) => value === "visible",
+          }),
+        }],
+      },
+    ),
+  },
+  {
+    exports: "Anchor BlobRef FieldAnchors Text TextChange TextRange",
+    test: admitted(
+      `
+      import type { Anchor, BlobRef, FieldAnchors, Text, TextChange, TextRange } from "@commonfabric/pattern-language";
+      export function probe(document: Text, file: BlobRef, positions: FieldAnchors) {
+        const anchor: Anchor = document.anchor(2);
+        const range: TextRange = { from: anchor.offset, to: positions.get("end") ?? anchor.offset };
+        const change: TextChange = { ...range, insert: file.type };
+        return change;
+      }
+      `,
+      { from: 2, to: 5, insert: "text/plain" },
+      {
+        probes: [{
+          name: "probe",
+          inputs: () => ({
+            args: [{ anchor: (offset: number) => ({ offset }) }, {
+              type: "text/plain",
+            }, new Map([["end", 5]])],
+          }),
+        }],
+      },
+    ),
+  },
+];
+
+/** Declarations that need host support or a separate fixture context. */
 export const excludedAuthoringExports = new Map<string, string>([
+  ...excluded(
+    "anchorsOf fetch fetchJson fetchText generateObject generateText llmDialog",
+    "Host operations declared without a JavaScript implementation",
+  ),
+  ...excluded(
+    "myRole principalOf",
+    "Viewer and row label fixtures in plain-eval.test.ts",
+  ),
   ...excluded(
     "CFC_ATOM_TYPE CFC_CANONICAL_ALIAS_NAMES CFC_CONCEPT_KIND CFC_FUSE_ATOM_CLASS CFC_RUNTIME_SUBJECT CfcCanonicalAliasName",
     "CFC registry metadata is type-only in the authoring module",

@@ -29,7 +29,7 @@ const declarationFiles = [
   "jsx.d.ts",
 ];
 
-/** Resolves virtual modules using the same strict authoring libraries as the CLI. */
+/** Resolves fixture modules against the pinned authoring declarations. */
 export function createPatternProgram(
   files: Readonly<Record<string, string>>,
   entry: string,

@@ -238,7 +238,7 @@ export async function launch(
       join(root, "base/pattern-language/survey", survey, "main.tsx"),
       dir,
       "127.0.0.1:" + Number(port),
-      () => bootstrap(rows),
+      bootstrap(rows),
       args["cache-assets"],
       pattern,
     );

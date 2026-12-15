@@ -7,7 +7,7 @@ import type { Page } from "playwright-core";
 import {
   decodeExecutablePlan,
   encodeExecutablePlan,
-} from "@commonfabric/pattern-compiler";
+} from "@commonfabric/pattern-compiler/plan";
 
 import { build } from "../scripts/build-browser.ts";
 import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
@@ -31,11 +31,13 @@ const workloads = {
 };
 
 /** Checks the emitted private bundle independently of native installation. */
-export async function checkBundle(survey: string) {
+export async function checkBundle(survey: "home" | "fabrichat") {
   const dir = await Deno.makeTempDir();
   try {
     const entry = new URL(
-      "base/pattern-language/survey/" + survey + "/main.tsx",
+      survey === "home"
+        ? "patterns/system/home/main.tsx"
+        : "base/pattern-language/fidelity/fabrichat/portable.tsx",
       root,
     );
     await build(fromFileUrl(entry), dir);
@@ -45,7 +47,7 @@ export async function checkBundle(survey: string) {
     const config = JSON.parse(await Deno.readTextFile(dir + "/demo.json"));
     const [main, ...children] = manifest.plans;
     expect(main.hash).toBe(manifest.root);
-    expect(children).toHaveLength(2);
+    expect(children).toHaveLength(survey === "home" ? 4 : 2);
     expect(new Set(children.map((child: { hash: string }) => child.hash)))
       .toEqual(
         new Set(main.links.map((link: { hash: string }) => link.hash)),
@@ -63,9 +65,9 @@ export async function checkBundle(survey: string) {
         inputs.push([input, relation, field]);
       }
     }
-    expect(new Set(paths).size).toBe(3);
-    expect(config.plans).toEqual([paths[0]]);
-    expect(config.libraries).toEqual(paths.slice(1));
+    expect(new Set(paths).size).toBe(manifest.plans.length);
+    expect(config.plans).toEqual(paths);
+    expect(config.libraries).toEqual([]);
     expect(config.bootstrap.inputs).toEqual(inputs);
     if (survey === "home") {
       expect(inputs.length).toBeGreaterThan(main.inputs.length);

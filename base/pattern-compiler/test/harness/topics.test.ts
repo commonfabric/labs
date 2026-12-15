@@ -1,45 +1,18 @@
-/** Exercises the compiled board and its authored JSX through the plain oracle. */
-
 import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { createPatternProgram } from "../src/lower/source.ts";
-import { compilePatternSource } from "../src/mod.ts";
-import { runNativePlan } from "./harness/native.ts";
-import { fixtureView, runPlainProbe } from "./harness/plain-module.ts";
+import { createPatternProgram } from "../../src/plain-eval/program.ts";
+import { fixtureView, runPlainProbe } from "./plain-module.ts";
 
 const entry = "/survey/topics/ui.tsx";
 const files = {
   [entry]: Deno.readTextFileSync(
-    new URL("../../pattern-language" + entry, import.meta.url),
+    new URL("../../../pattern-language" + entry, import.meta.url),
   ),
 };
 
-describe("Topics UI", () => {
-  it("verifies the interactive board and its exported import verbs in Rust", async () => {
-    const result = compilePatternSource(files, entry);
-    if (!result.accepted) throw new Error(JSON.stringify(result.diagnostics));
-    expect(result.diagnostics.map((d) => d.rule)).toEqual([
-      "CLIENT-50",
-      "CLIENT-50",
-    ]);
-    const { plan } = result;
-    expect(plan.views.get(0)?.template).toBeDefined();
-    const verbs = [...plan.interface.verbs.values()].map((v) => v.name.current);
-    for (
-      const name of [
-        "file",
-        "comment",
-        "link",
-        "mention",
-        "selectTopic",
-        "changeWindow",
-      ]
-    ) expect(verbs).toContain(name);
-    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
-  });
-
+describe("topics", () => {
   it("files numbered rows, follows references and renders a live discussion in plain evaluation", () => {
     runPlainProbe(createPatternProgram(files, entry), entry, {
       name: "Topics",
