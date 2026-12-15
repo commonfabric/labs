@@ -870,6 +870,20 @@ impl Store {
         self.record_keyed(session, events, None, Some(turn), captures, true)
     }
 
+    /// Appends events that belong to the run of the turn `turn` only while
+    /// that run is in flight: a request to cancel it is one (AGENT-18). The
+    /// events are refused with [`StoreError::RunEnded`] where the run's
+    /// terminal event has its position already, as
+    /// [`Store::record_message`] refuses parts.
+    pub fn record_in_flight(
+        &self,
+        session: &SessionId,
+        turn: &TurnId,
+        events: Vec<NewEvent>,
+    ) -> Result<Vec<Event>, StoreError> {
+        self.record_keyed(session, events, None, Some(turn), &[], true)
+    }
+
     /// The turn that was started with the capture `capture`, where one was
     /// and its start is durable (AGENT-50).
     pub fn capture_turn(&self, capture: &str) -> Result<Option<TurnId>, StoreError> {

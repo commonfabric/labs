@@ -4,11 +4,11 @@
 use std::fs;
 
 use harness_records::{
-    Attribution, ContextReplaced, ContextReplacement, CredentialBinding, Disposition,
-    EnforcementMode, EventBody, EventKind, HandleEntry, HandleSource, IdempotencyKey, InputSummary,
-    Label, Limits, ModelChoice, ModelMessage, ModelSnapshot, NetworkPosture, Profile, Referent,
-    ReplacementMethod, RunEnded, RunOutcome, RunUsage, SessionOpened, ShownOutcome, ShownView,
-    TerminalReport, ToolCallOutcome, ToolCallRecord, TurnStarted, UsageTotal,
+    Attribution, CancelRequested, ContextReplaced, ContextReplacement, CredentialBinding,
+    Disposition, EnforcementMode, EventBody, EventKind, HandleEntry, HandleSource, IdempotencyKey,
+    InputSummary, Label, Limits, ModelChoice, ModelMessage, ModelSnapshot, NetworkPosture, Profile,
+    Referent, ReplacementMethod, RunEnded, RunOutcome, RunUsage, SessionOpened, ShownOutcome,
+    ShownView, TerminalReport, ToolCallOutcome, ToolCallRecord, TurnStarted, UsageTotal,
     usage::{CostGap, CostTotal, EstimateTotal},
 };
 use serde_json::Map;
@@ -828,7 +828,7 @@ async fn agent_50_a_capture_authorizes_one_turn_for_the_whole_store() {
 }
 
 #[tokio::test]
-async fn agent_11_parts_for_a_turn_whose_run_is_not_in_flight_are_refused() {
+async fn agent_11_parts_and_a_cancel_for_a_turn_whose_run_is_not_in_flight_are_refused() {
     let root = work_root();
     {
         let store = open(root.path());
@@ -845,14 +845,20 @@ async fn agent_11_parts_for_a_turn_whose_run_is_not_in_flight_are_refused() {
         // The turn in flight takes parts, and another turn does not.
         assert_eq!(send("turn-1", "b").unwrap()[0].position, 2);
         assert_eq!(send("turn-0", "c"), Err(StoreError::RunEnded));
+        // So does a request to cancel it.
+        let cancel = || new_event(EventBody::CancelRequested(CancelRequested {}));
+        let requested = store.record_in_flight(&one, &"turn-1".into(), vec![cancel()]);
+        assert_eq!(requested.unwrap()[0].position, 3);
         // The run's terminal event has its position, durable or not, and
-        // parts that arrive after it are refused.
+        // what arrives after it is refused.
         store
             .record(&one, vec![run_ended("one", "turn-1", "run-1")])
             .unwrap();
         assert_eq!(send("turn-1", "d"), Err(StoreError::RunEnded));
+        let late = store.record_in_flight(&one, &"turn-1".into(), vec![cancel()]);
+        assert_eq!(late, Err(StoreError::RunEnded));
         store.sync().await.unwrap();
-        assert_eq!(store.events(&one, 0, 100).unwrap().len(), 4);
+        assert_eq!(store.events(&one, 0, 100).unwrap().len(), 5);
         // A capture that was presented with refused parts is not used.
         assert_eq!(store.capture_turn("b").unwrap(), Some("turn-1".into()));
         for unused in ["a", "c", "d"] {
