@@ -5,11 +5,11 @@
 use harness_records::{
     Attachment, Awaited, CallContext, CallInFlight, Check, Class, Content, Cut, Decision,
     DecisionBasis, DescribedTool, Disposition, EffectClass, Ending, EnforcementMode, EventBody,
-    FinishInput, HandleSource, HeldValue, Label, LabelRole, LimitName, LoopClass, LoopTool,
-    ModelView, Notice, NoticeBody, Referent, ReportProgressInput, ResponseId, ShownOutcome,
-    ShownView, Span, Subject, Timestamp, ToolCallOutcome, ToolCallRaw, ToolCallRecord,
-    ToolDescribed, ToolEffect, ToolOutcome, TrustKind, UsageRecord, Verdict, run::ComparedLabel,
-    usage::UsageSource,
+    FinishInput, HELD_KIND, HandleSource, HeldValue, Label, LabelRole, LimitName, LoopClass,
+    LoopTool, ModelView, Notice, NoticeBody, Referent, ReportProgressInput, ResponseId,
+    ShownOutcome, ShownView, Span, Subject, Timestamp, ToolCallOutcome, ToolCallRaw,
+    ToolCallRecord, ToolDescribed, ToolEffect, ToolOutcome, TrustKind, UsageRecord, Verdict,
+    run::ComparedLabel, usage::UsageSource,
 };
 use serde_json::{Value, json};
 
@@ -17,8 +17,7 @@ use crate::{
     child::ChildPlan,
     config::Notices,
     failure::{self, Step, Stop},
-    handles::{self, HELD_KIND, held_identity},
-    labels,
+    handles, labels,
     provider::{Call, Progress, Reference},
     run::{ResponseCall, Run, owed_text},
     schema_check,
@@ -35,8 +34,9 @@ const NO_FLOW: &str =
     "The call's input would leave the deployment, and this conversation may not be sent there.";
 const INTERRUPTED: &str = "The call was interrupted, and whether it took effect is not known.";
 const TIMED_OUT: &str = "The call was pending and reached its deadline.";
-const WITHHELD: &str = "The outcome is withheld from this conversation.";
 const TURN_ENDED: &str = "The turn has ended.";
+const OVERTAKEN: &str =
+    "The turn did not end, because a message of the caller arrived first. The message follows.";
 const RESULT_ACCEPTED: &str = "The result was accepted.";
 const NO_RESULT_OWED: &str = "This run owes no result.";
 const PROGRESS_SENT: &str = "The message was sent.";
@@ -146,11 +146,13 @@ impl Progress for CallProgress<'_> {
 ///
 /// An unvouched entry with no default label opens no session under an
 /// enforcing mode, so there the outcome of an unvouched provider always has
-/// one. `passed` are the labels of what the call was passed by handle. A
-/// provider that is not a mediator is not trusted to label what it returns
-/// with what it was given, so the loop joins them itself: a value the model
-/// may not be shown does not come back within the ceiling by way of a tool
-/// that repeats its input (AGENT-38, TOOL-9).
+/// one. `passed` are the labels of what the call was passed by handle: the
+/// outcome of a call passed a value by handle carries that value's label,
+/// unless its provider is a mediator (AGENT-38). A provider that is not a
+/// mediator is not trusted to label what it returns with what it was given,
+/// so the loop joins them itself, and a value the model may not be shown
+/// does not come back within the ceiling by way of a tool that repeats its
+/// input (TOOL-9).
 fn assign(
     trust: TrustKind,
     outcome: &ToolOutcome,
@@ -767,6 +769,13 @@ impl Run {
                     Some(finish) if finish.how == Ending::Completed && !owed.is_empty() => {
                         Shown::failed(LoopClass::Owed.into(), true, owed_text(&owed))
                     }
+                    // A run does not complete while a message it stored has
+                    // been in no request (AGENT-11). A message that arrives
+                    // after this test and before the run's terminal event
+                    // is found where the run ends.
+                    _ if self.unsent_message() => {
+                        Shown::failed(LoopClass::NotRun.into(), true, OVERTAKEN)
+                    }
                     _ => Shown::ok(TURN_ENDED),
                 }
             }
@@ -1023,39 +1032,33 @@ impl Run {
                 class.clone(),
             ));
             if verdict == Verdict::Withheld {
-                let mut text = String::from(WITHHELD);
-                if let Some(label) = &assigned {
-                    // The session holds the value, and the model may pass it
-                    // on by its handle without being shown it.
-                    let held = json!({ "view": view, "referents": outcome.referents });
-                    let handle = self.handles.mint(
-                        Referent {
-                            identity: held_identity(call.as_str()),
-                            kind: HELD_KIND.into(),
-                            space: None,
-                            label: Some(label.clone()),
-                            shape: "a withheld outcome".into(),
-                        },
-                        HandleSource::Outcome(call.clone()),
-                        Some(HeldValue {
-                            label: label.clone(),
-                            content: self.content(&held).await?,
-                        }),
-                    )?;
-                    text.push_str(&format!(
-                        " The session holds it as {handle}, which a tool may be given where it \
-                         takes a reference."
-                    ));
-                }
+                // The session holds a labeled value, and the model may pass
+                // it on by its handle without being shown it. The handle is
+                // derived from the call, so it says nothing of the value.
+                let held = match &assigned {
+                    Some(label) => {
+                        let held = json!({ "view": view, "referents": outcome.referents });
+                        Some(self.handles.mint(
+                            Referent {
+                                identity: HeldValue::identity(&call),
+                                kind: HELD_KIND.into(),
+                                space: None,
+                                label: Some(label.clone()),
+                                shape: "a withheld outcome".into(),
+                            },
+                            HandleSource::Outcome(call.clone()),
+                            Some(HeldValue {
+                                label: label.clone(),
+                                content: self.content(&held).await?,
+                            }),
+                        )?)
+                    }
+                    None => None,
+                };
                 return Ok(Mediated {
                     shown: ShownOutcome {
                         disposition: Disposition::Withheld { class },
-                        view: Some(ShownView {
-                            text,
-                            fields: None,
-                            attachments: Vec::new(),
-                            cut: None,
-                        }),
+                        view: Some(ShownView::withheld(held.as_ref())),
                     },
                     label: assigned,
                     raise: None,

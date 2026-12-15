@@ -239,9 +239,9 @@ async fn agent_19_the_threshold_is_measured_on_what_the_model_service_counted() 
     // more than the threshold, so nothing is replaced.
     let world = World::new(replacing(200, 0.25), tools());
     let counted = |reply: Reply, tokens: u64| match reply {
-        Reply::Respond(response) => Reply::Respond(ModelResponse {
+        Reply::Respond(response) => respond(ModelResponse {
             context_tokens: Some(tokens),
-            ..response
+            ..*response
         }),
         other => other,
     };
@@ -278,7 +278,7 @@ async fn agent_19_a_service_that_compacts_returns_what_the_adapter_sends_back() 
     world.script.support.lock().unwrap().compacts = true;
     world.script.push([
         calls(&[("look", json!({}))]),
-        Reply::Respond(ModelResponse {
+        respond(ModelResponse {
             continuation: Some(json!({ "compacted": "opaque" })),
             ..ModelResponse::default()
         }),

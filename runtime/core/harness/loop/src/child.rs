@@ -486,11 +486,20 @@ impl Run {
         record.state = Some(terminal(&report.outcome));
         self.child_usage
             .insert(session.clone(), report.usage.with_children.clone());
-        self.push(
-            EventBody::ChildCompleted(ChildCompleted { child: record }),
-            None,
-        );
-        self.flush()?;
+        // The child's end is recorded once, also by a run resumed after it
+        // was durable and before the call's outcome was (AGENT-47).
+        let recorded = self
+            .state
+            .children
+            .iter()
+            .any(|child| child.call == call && child.state.is_some());
+        if !recorded {
+            self.push(
+                EventBody::ChildCompleted(ChildCompleted { child: record }),
+                None,
+            );
+            self.flush()?;
+        }
         if self.flight.canceled.is_canceled() {
             return Err(Stop::Cancel);
         }

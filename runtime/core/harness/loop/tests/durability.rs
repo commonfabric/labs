@@ -8,9 +8,11 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use harness_loop::TurnStart;
+use harness_loop::{ModelResponse, NativeTool};
 use harness_records::{
-    Class, Disposition, Event, EventBody, EventKind, Label, MessageSource, Owed, PromptRole,
-    RunOutcome, RunStatus, SessionId, SessionStatus, ToolEffect, TrustKind,
+    CallId, Check, Class, Disposition, EnforcementMode, Event, EventBody, EventId, EventKind,
+    Label, LoopTool, MessageSource, Owed, PromptPart, PromptRole, RunOutcome, RunStatus, SessionId,
+    SessionStatus, Subject, ToolEffect, ToolName, TrustKind, Usage, Verdict, usage::TokenCounts,
 };
 use harness_store::Store;
 use serde_json::json;
@@ -89,6 +91,95 @@ async fn resume(world: &mut World, session: &SessionId) -> RunOutcome {
         SessionStatus::Open
     );
     world.harness.drive(session).await.unwrap().outcome
+}
+
+/// Yields to the other tasks of the test until `done` holds.
+async fn until(done: impl Fn() -> bool) {
+    while !done() {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_resumes() {
+    // The request to cancel arrives while the model answers, or while a
+    // call is in flight. The process is killed once the request is
+    // durable, before its run has a terminal state.
+    for in_a_call in [false, true] {
+        let wait = KitTool {
+            descriptor: descriptor("wait", ToolEffect::Read),
+            label: Some(Label::default()),
+            behavior: Behavior::Hang,
+        };
+        let mut world = World::new(profile(), vec![wait]);
+        // The session's opening, the turn's start, the response with its
+        // attempt where a call is in flight, and the request to cancel.
+        let before: usize = if in_a_call { 4 } else { 2 };
+        world.restart(Some(before as u64 + 1));
+        world.script.push([if in_a_call {
+            calls(&[("wait", json!({}))])
+        } else {
+            Reply::Hang
+        }]);
+        let session = world.open("one").await;
+        let start = TurnStart {
+            parts: vec![part(PromptRole::Context, "go")],
+            ..TurnStart::default()
+        };
+        world.harness.start(&session, start).await.unwrap();
+
+        let (killed, answered) = tokio::join!(world.harness.drive(&session), async {
+            until(|| {
+                if in_a_call {
+                    !world.kit.received.lock().unwrap().is_empty()
+                } else {
+                    !world.script.seen().is_empty()
+                }
+            })
+            .await;
+            world.harness.cancel(&session).await
+        });
+
+        // The process ended before it answered the request and before its
+        // run ended. The request is the log's last event.
+        assert_eq!(killed.unwrap_err().class.as_str(), "store", "{in_a_call}");
+        assert_eq!(answered.unwrap_err().class.as_str(), "store", "{in_a_call}");
+        let events = world.events(&session);
+        assert_eq!(events.len(), before + 1);
+        let EventBody::CancelRequested(_) = &events[before].body else {
+            panic!("the last event is {:?}", events[before].body.kind());
+        };
+        assert_eq!(events[before].turn, events[1].turn);
+        assert_eq!(events[before].run, events[1].run);
+
+        // The process that resumes the run cancels it: it sends no request
+        // and no call.
+        world.script.push([says("never sent")]);
+        let outcome = resume(&mut world, &session).await;
+
+        assert_eq!(outcome, RunOutcome::Cancelled, "{in_a_call}");
+        assert_eq!(world.script.seen().len(), 1, "{in_a_call}");
+        let received = world.kit.received.lock().unwrap().len();
+        assert_eq!(received, usize::from(in_a_call));
+        let mut expected = vec![EventKind::SessionOpened, EventKind::TurnStarted];
+        if in_a_call {
+            expected.extend([EventKind::ModelAttempt, EventKind::ModelMessage]);
+        }
+        expected.push(EventKind::CancelRequested);
+        if in_a_call {
+            // The call that had no outcome is closed as canceled.
+            expected.push(EventKind::ToolCallOutcome);
+            assert_eq!(
+                world.outcomes(&session)[0].record.outcome.disposition,
+                Disposition::Failed {
+                    class: Class::new("cancelled").unwrap(),
+                    correctable: false
+                }
+            );
+        }
+        expected.push(EventKind::RunCancelled);
+        assert_eq!(kinds(&world.events(&session)), expected, "{in_a_call}");
+    }
 }
 
 /// The events of the turn that no kill interrupts.
@@ -758,4 +849,350 @@ async fn agent_52_a_session_identifier_that_names_a_path_is_refused() {
             .unwrap()
             .starts_with(world.root())
     );
+}
+
+/// The tools of the run that AGENT-47 resumes: a read, a change that may be
+/// sent again within a minute, a change that may not, and the child's read.
+fn resumable_tools() -> Vec<KitTool> {
+    let mut change = tool("change", ToolEffect::Change, "changed");
+    change.descriptor.repeatable_for_ms = Some(60_000);
+    vec![
+        tool("look", ToolEffect::Read, "seen"),
+        change,
+        tool("send", ToolEffect::Change, "sent"),
+        tool("peek", ToolEffect::Read, "peeked"),
+    ]
+}
+
+/// `reply` with the usage the service reports for it, and the more specific
+/// name of the model it reports.
+fn reported(reply: Reply) -> Reply {
+    let Reply::Respond(response) = reply else {
+        return reply;
+    };
+    respond(ModelResponse {
+        model: Some("model-2026-12".into()),
+        usage: Some(Usage {
+            model: "model".into(),
+            tokens: TokenCounts {
+                input: Some(100),
+                output: Some(20),
+                ..TokenCounts::default()
+            },
+            reported_cost: None,
+            estimated_cost: None,
+            estimate_gap: None,
+            observed_model: None,
+        }),
+        ..*response
+    })
+}
+
+/// A world for the run that AGENT-47 resumes, whose writer stops after
+/// `halt_after_events` events of the store, the parent's and the child's
+/// together. The parent's model reads, then makes two changes in one
+/// response, then delegates to a child that reads and returns, and then
+/// stops; the child's model reads and then returns. Each process's model
+/// answers by what its request holds.
+fn resumable(halt_after_events: Option<u64>) -> World {
+    let mut parent = profile();
+    parent.loop_tools = vec![LoopTool::Finish, LoopTool::Delegate];
+    parent.child_profiles = vec!["helper".into()];
+    let mut helper = profile();
+    helper.providers[0].tools = vec![ToolName::new("peek").unwrap()];
+    helper.working_directory = "/helper".into();
+    let mut world = World::with(parent, resumable_tools(), |config| {
+        config.profiles.insert("helper".into(), helper);
+    });
+    if halt_after_events.is_some() {
+        world.restart(halt_after_events);
+    }
+    let script = world.script.clone();
+    *world.script.on_request.lock().unwrap() = Some(Box::new(move |seen| {
+        let child = seen.session.as_str().starts_with("child-");
+        script.push([reported(
+            match (child, shown_outcomes(&seen.context).len()) {
+                (false, 0) => calls(&[("look", json!({}))]),
+                (false, 1) => calls(&[("change", json!({})), ("send", json!({}))]),
+                (false, 3) => calls(&[(
+                    "delegate",
+                    json!({ "goal": "count the files", "profile": "helper", "handles": [] }),
+                )]),
+                (true, 0) => calls(&[("peek", json!({}))]),
+                (true, _) => says("three files"),
+                (false, _) => says("done"),
+            },
+        )]);
+    }));
+    world
+}
+
+/// The turn of the run that AGENT-47 resumes. Its command's capture is
+/// named, so that each world's turn is recorded alike.
+fn resumable_turn() -> TurnStart {
+    TurnStart {
+        parts: vec![PromptPart {
+            evidence: Some(captured("console", "change it and send it", "capture-1")),
+            ..command("change it and send it")
+        }],
+        idempotency_key: Some("turn-1".into()),
+        ..TurnStart::default()
+    }
+}
+
+/// Every session's durable events, by session, in the order the store
+/// created the sessions.
+fn logs(world: &World) -> Vec<(SessionId, Vec<Event>)> {
+    world
+        .store
+        .sessions()
+        .unwrap()
+        .into_iter()
+        .map(|listed| {
+            let events = world.events(&listed.id);
+            (listed.id, events)
+        })
+        .collect()
+}
+
+/// The log `whole` as a resumed run records it where it did not send the
+/// call `call` again: the call's outcome is `interrupted`, no label of an
+/// outcome the call never returned is checked, and the events that follow
+/// take the positions and the identifiers that are then theirs.
+fn with_interrupted(whole: &[Event], call: &CallId, interrupted: &Event) -> Vec<Event> {
+    let mut expected: Vec<Event> = Vec::new();
+    for event in whole {
+        let event = match &event.body {
+            EventBody::Decision(decision)
+                if decision.check == Check::Ceiling
+                    && decision.subject == Subject::Call(call.clone()) =>
+            {
+                continue;
+            }
+            EventBody::ToolCallOutcome(outcome) if outcome.record.call == *call => {
+                interrupted.clone()
+            }
+            _ => event.clone(),
+        };
+        let position = expected.len() as u64;
+        expected.push(Event {
+            id: EventId(format!("{}-e{position}", event.session)),
+            position,
+            ..event
+        });
+    }
+    expected
+}
+
+/// The logs of every session, by session.
+type Logs = Vec<(SessionId, Vec<Event>)>;
+
+/// Opens the session `one` of the world `world` makes, and carries the turn
+/// `turn` to its terminal state with no halt. Returns the world, the
+/// session, the run's report, and the logs.
+async fn never_halted(
+    world: fn(Option<u64>) -> World,
+    turn: fn() -> TurnStart,
+) -> (World, SessionId, harness_records::TerminalReport, Logs) {
+    let world = world(None);
+    let session = world.open("one").await;
+    world.harness.start(&session, turn()).await.unwrap();
+    let report = world.harness.drive(&session).await.unwrap();
+    assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+    let logs = logs(&world);
+    // An event's identifier is its session's and its position.
+    for (session, events) in &logs {
+        for event in events {
+            assert_eq!(event.id.as_str(), format!("{session}-e{}", event.position));
+        }
+    }
+    (world, session, report, logs)
+}
+
+/// Opens the session `one` of the world `world` makes with its writer
+/// stopped after `halt` events of the store, and carries the turn `turn` as
+/// far as the store lets it. What is durable then is the start of each log
+/// of `whole`, the logs of the run no halt interrupted. Then a new process
+/// opens the store, restores the session, starts the turn again where its
+/// caller was not told it started, and resumes the run to its terminal
+/// state. Returns that world, what was durable at the halt, and the logs.
+async fn halted_and_resumed(
+    world: fn(Option<u64>) -> World,
+    turn: fn() -> TurnStart,
+    halt: u64,
+    whole: &Logs,
+) -> (World, Logs, Logs) {
+    let mut world = world(Some(halt));
+    let session = world.open("one").await;
+    let started = world.harness.start(&session, turn()).await;
+    if started.is_ok() {
+        world.harness.drive(&session).await.unwrap_err();
+    }
+    // What is durable is the start of each log, with no partial event.
+    let durable = logs(&world);
+    for ((session, events), (_, expected)) in durable.iter().zip(whole) {
+        assert_eq!(*events, expected[..events.len()], "{halt}: {session}");
+    }
+
+    world.restart(None);
+    for (session, _) in &durable {
+        world.store.verify(session).unwrap();
+    }
+    // Restoring the session stores nothing.
+    world.harness.restore(&session, None).await.unwrap();
+    assert_eq!(logs(&world), durable, "{halt}");
+    // A caller that was not told the turn started starts it again, under
+    // its key.
+    if started.is_err() {
+        world.harness.start(&session, turn()).await.unwrap();
+    }
+    // The process resumes the session it holds a run of. A child is
+    // resumed by its parent's run.
+    let in_flight: Vec<SessionId> = world
+        .store
+        .sessions_in_flight()
+        .unwrap()
+        .into_iter()
+        .filter(|listed| listed.parent.is_none())
+        .map(|listed| listed.id)
+        .collect();
+    if !in_flight.is_empty() {
+        assert_eq!(in_flight, std::slice::from_ref(&session), "{halt}");
+        let report = world.harness.drive(&session).await.unwrap();
+        assert!(
+            matches!(report.outcome, RunOutcome::Completed { .. }),
+            "{halt}"
+        );
+    }
+    let resumed = logs(&world);
+    (world, durable, resumed)
+}
+
+#[tokio::test]
+async fn agent_47_a_run_halted_at_any_event_and_resumed_records_the_log_of_one_never_halted() {
+    let (world, session, report, whole) = never_halted(resumable, resumable_turn).await;
+    // The run made each kind of call, and started a child, whose usage its
+    // report counts.
+    assert_eq!(whole.len(), 2);
+    for tool in ["look", "change", "send", "peek"] {
+        assert_eq!(world.kit.invoked_of(tool).len(), 1, "{tool}");
+    }
+    assert_eq!(report.usage.direct.records, 4);
+    assert_eq!(report.usage.with_children.records, 6);
+    let send = world.outcomes(&session)[2].record.call.clone();
+    let total: usize = whole.iter().map(|(_, events)| events.len()).sum();
+
+    // The same run, with the process killed once the store has written
+    // `halt` events, and a new process resuming it from the log.
+    let mut interrupted_at = Vec::new();
+    for halt in 1..total as u64 {
+        let (world, durable, resumed) =
+            halted_and_resumed(resumable, resumable_turn, halt, &whole).await;
+
+        // The logs are those of the run no halt interrupted, with their
+        // identifiers and their times. No change took effect twice.
+        assert_eq!(world.kit.invoked_of("change").len(), 1, "{halt}");
+        let interrupted = world.outcomes(&session).into_iter().find(|outcome| {
+            outcome.record.outcome.disposition
+                == Disposition::Failed {
+                    class: Class::interrupted(),
+                    correctable: false,
+                }
+        });
+        let Some(interrupted) = interrupted else {
+            assert_eq!(resumed, whole, "{halt}");
+            assert_eq!(world.kit.invoked_of("send").len(), 1, "{halt}");
+            continue;
+        };
+        // Apart from the outcome of a call that is not repeatable and that
+        // the process killed had not sent: the process that resumed did not
+        // send it either, and told the model it was interrupted.
+        interrupted_at.push(halt);
+        assert_eq!(interrupted.record.call, send, "{halt}");
+        assert!(world.kit.invoked_of("send").is_empty(), "{halt}");
+        assert_eq!(interrupted.raw.as_ref().unwrap().outcome, None);
+        let (_, parent) = &durable[0];
+        let EventBody::ToolCallOutcome(last) = &parent.last().unwrap().body else {
+            panic!("{halt}: the last durable event is not an outcome");
+        };
+        assert_eq!(last.record.tool, "change", "{halt}");
+        let event = resumed[0]
+            .1
+            .iter()
+            .find(|event| {
+                matches!(&event.body, EventBody::ToolCallOutcome(outcome)
+                    if outcome.record.call == send)
+            })
+            .unwrap();
+        assert_eq!(
+            resumed[0].1,
+            with_interrupted(&whole[0].1, &send, event),
+            "{halt}"
+        );
+        assert_eq!(resumed[1], whole[1], "{halt}");
+    }
+    // One halt fell between the outcome of `change` and the start of `send`.
+    assert_eq!(interrupted_at.len(), 1);
+}
+
+/// A world whose profile observes, and turns on a native tool that sends a
+/// request's content where only what anyone may read may go. The model
+/// reads what only alice may read, so its next request is recorded as a gap
+/// and sent; then it stops.
+fn observing(halt_after_events: Option<u64>) -> World {
+    let mut profile = profile();
+    profile.enforcement = EnforcementMode::Observe;
+    profile.ceiling = secret("alice");
+    profile.model.native_tools = vec!["web_search".into()];
+    let read = tool_with(descriptor("read", ToolEffect::Read), |_| {
+        Ok(outcome("alice's notes", Some(secret("alice"))))
+    });
+    let mut world = World::new(profile, vec![read]);
+    {
+        let mut support = world.script.support.lock().unwrap();
+        support.service = secret("alice");
+        support.native_tools = vec![NativeTool {
+            name: "web_search".into(),
+            destination: Label::default(),
+        }];
+    }
+    if halt_after_events.is_some() {
+        world.restart(halt_after_events);
+    }
+    let script = world.script.clone();
+    *world.script.on_request.lock().unwrap() = Some(Box::new(move |seen| {
+        script.push([if shown_outcomes(&seen.context).is_empty() {
+            calls(&[("read", json!({}))])
+        } else {
+            says("done")
+        }]);
+    }));
+    world
+}
+
+fn observing_turn() -> TurnStart {
+    TurnStart {
+        parts: vec![part(PromptRole::Context, "read the notes")],
+        idempotency_key: Some("turn-1".into()),
+        ..TurnStart::default()
+    }
+}
+
+#[tokio::test]
+async fn agent_47_a_resumed_request_records_its_destinations_gap_once() {
+    let (world, session, _, whole) = never_halted(observing, observing_turn).await;
+    let gaps: Vec<_> = world
+        .decisions(&session)
+        .into_iter()
+        .filter(|decision| matches!(decision.subject, Subject::ModelRequest(_)))
+        .collect();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].verdict, Verdict::Gap);
+    let total: usize = whole.iter().map(|(_, events)| events.len()).sum();
+
+    for halt in 1..total as u64 {
+        let (_, _, resumed) = halted_and_resumed(observing, observing_turn, halt, &whole).await;
+
+        assert_eq!(resumed, whole, "{halt}");
+    }
 }

@@ -222,23 +222,27 @@ pub struct ModelResponse {
     pub context_tokens: Option<u64>,
 }
 
-/// An attempt that returned no message.
+/// An attempt that returned no message. Its detail and its usage are
+/// boxed, so that a result of [`Gateway::send`] stays small whichever it
+/// holds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GatewayFailure {
-    /// The class of the failure.
+    /// The class of the failure. The adapter states it, and a class the
+    /// loop does not name is the adapter's own.
     pub class: Class,
     /// What failed, in words a caller may be shown.
     pub message: String,
     /// The operator's detail, which no model and no caller is shown.
-    pub detail: Option<String>,
+    pub detail: Option<Box<str>>,
     /// Whether the request may be sent again, and after how many
     /// milliseconds. An adapter states it where the connection failed,
     /// where the stream ended before its last event, and where the service
     /// answered with status 408, 429, or 500 or above. Any other failure
-    /// states `None` and fails the run at once (AGENT-17).
+    /// states `None` and fails the run at once (AGENT-17). A response cut at
+    /// the service's limit on output is such a failure: it is not sent
+    /// again (AGENT-20).
     pub retry_after_ms: Option<u64>,
-    /// The usage the model service reported before the attempt failed. It
-    /// is boxed so that a result with this failure stays small.
+    /// The usage the model service reported before the attempt failed.
     pub usage: Option<Box<Usage>>,
 }
 

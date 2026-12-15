@@ -829,7 +829,7 @@ async fn t_agent_11_a_child_fails_at_its_own_limit_and_its_usage_is_counted_once
     helper.limits.model_requests = 3;
     let world = world(parent(), helper, kit_tools());
     let costing = |calls: Vec<RequestedCall>, text: Option<&str>| {
-        Reply::Respond(ModelResponse {
+        respond(ModelResponse {
             text: text.map(Into::into),
             calls,
             usage: Some(Usage {
@@ -924,7 +924,7 @@ async fn t_agent_15_canceling_a_run_cancels_its_child() {
         while child_requests(&world).is_empty() {
             tokio::task::yield_now().await;
         }
-        world.harness.cancel(&session);
+        world.harness.cancel(&session).await.unwrap();
     });
 
     assert_eq!(report.unwrap().outcome, RunOutcome::Cancelled);

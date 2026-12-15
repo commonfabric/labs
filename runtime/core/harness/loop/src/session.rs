@@ -10,14 +10,14 @@ use std::{
 };
 
 use harness_records::{
-    Attribution, CallInFlight, CallerRecord, Check, Class, Decision, DecisionBasis, DescribedTool,
-    EnforcementMode, Event, EventBody, EventLabels, Failure, IdempotencyKey, Label, LabelRole,
-    LoopClass, LoopTool, MessageSource, ModelSnapshot, NetworkPosture, ParentRef, Profile,
-    ProfileChoice, ProfileOwed, PromptEvidence, PromptPart, PromptRole, ProviderName,
-    ProviderSnapshot, ProviderState, RecordedPart, RecordedPartRaw, ReducedAssurance, RunId,
-    RunStatus, SecretDigest, SessionClosed, SessionId, SessionOpened, SessionStatus, Snapshot,
-    SnapshotProfile, Stamp, Subject, TerminalReport, ToolDescriptor, ToolEffect, TrustKind, TurnId,
-    TurnMessage, TurnStarted, Verdict, run::ComparedLabel,
+    Attribution, CallInFlight, CallerRecord, CancelRequested, Check, Class, Decision,
+    DecisionBasis, DescribedTool, EnforcementMode, Event, EventBody, EventLabels, Failure,
+    IdempotencyKey, Label, LabelRole, LoopClass, LoopTool, MessageSource, ModelSnapshot,
+    NetworkPosture, ParentRef, Profile, ProfileChoice, ProfileOwed, PromptEvidence, PromptPart,
+    PromptRole, ProviderName, ProviderSnapshot, ProviderState, RecordedPart, RecordedPartRaw,
+    ReducedAssurance, RunId, RunStatus, SecretDigest, SessionClosed, SessionId, SessionOpened,
+    SessionStatus, Snapshot, SnapshotProfile, Stamp, Subject, TerminalReport, ToolDescriptor,
+    ToolEffect, TrustKind, TurnId, TurnMessage, TurnStarted, Verdict, run::ComparedLabel,
 };
 use harness_store::{Created, NewEvent, NewSession, StoreError, StoredSession, digest};
 
@@ -1126,9 +1126,7 @@ impl Harness {
         default_label: &Label,
     ) -> Result<(), Failure> {
         let live = self.live(session)?;
-        let flight = lock(&live.flight)
-            .clone()
-            .ok_or_else(|| caller(Class::not_found(), "The session has no run in flight."))?;
+        let flight = lock(&live.flight).clone().ok_or_else(no_run)?;
         let store = &self.setup().store;
         self.images(&live, &parts)?;
         let mut used: Vec<String> = Vec::new();
@@ -1180,6 +1178,8 @@ impl Harness {
                     break decisions;
                 }
                 Err(StoreError::CaptureUsed(captures)) => used.extend(captures),
+                // The run's terminal event took its position first.
+                Err(StoreError::RunEnded) => return Err(no_run()),
                 Err(error) => return Err(failure::store(error)),
             }
         };
@@ -1187,15 +1187,48 @@ impl Harness {
         store.sync().await.map_err(failure::store)
     }
 
-    /// Cancels the session's run in flight. The task that carries the run
-    /// forward stops its model request, cancels its providers' calls and its
-    /// children, and records `cancelled` (AGENT-18).
-    pub fn cancel(&self, session: &SessionId) {
-        if let Ok(live) = self.live(session)
-            && let Some(flight) = lock(&live.flight).as_ref()
+    /// Cancels the session's run in flight. The request is an event of the
+    /// session, durable when this returns, so a run whose process ends
+    /// after this returned is canceled when it is resumed, and is not
+    /// continued. The task that carries the run forward stops its model
+    /// request, cancels its providers' calls and its children, and records
+    /// `cancelled` (AGENT-18).
+    ///
+    /// A request that arrives where the session has no run in flight, or
+    /// after the run's terminal event took its position, is refused with
+    /// the class `ended`, and stores nothing.
+    pub async fn cancel(&self, session: &SessionId) -> Result<(), Failure> {
+        let live = self.live(session)?;
+        let flight = lock(&live.flight).clone().ok_or_else(no_run)?;
+        let store = &self.setup().store;
         {
-            flight.canceled.cancel();
+            // The run records its terminal event while it holds this lock,
+            // so the request is before that event in the log, and the run
+            // sees the signal, or the store refuses the request.
+            let _inbox = lock(&flight.inbox);
+            if !flight.canceled.is_canceled() {
+                let requested = store.record_in_flight(
+                    session,
+                    &flight.turn,
+                    vec![NewEvent {
+                        time: self.setup().clock.now(),
+                        turn: Some(flight.turn.clone()),
+                        run: Some(flight.run.clone()),
+                        body: EventBody::CancelRequested(CancelRequested {}),
+                        labels: Some(EventLabels {
+                            event: None,
+                            conversation: lock(&live.conversation).clone(),
+                        }),
+                    }],
+                );
+                match requested {
+                    Ok(_) => flight.canceled.cancel(),
+                    Err(StoreError::RunEnded) => return Err(no_run()),
+                    Err(error) => return Err(failure::store(error)),
+                }
+            }
         }
+        store.sync().await.map_err(failure::store)
     }
 
     /// Fails the session's run in flight with the class `interrupted`, for
@@ -1258,6 +1291,12 @@ impl Harness {
     pub fn conversation(&self, session: &SessionId) -> Option<Label> {
         Some(lock(&self.live(session).ok()?.conversation).clone())
     }
+}
+
+/// The refusal of a message or of a request to cancel that arrives for a
+/// session with no run in flight (AGENT-11, AGENT-18).
+fn no_run() -> Failure {
+    caller(LoopClass::Ended.into(), "The session has no run in flight.")
 }
 
 /// A profile with the digest of each secret in the secret's place, as a

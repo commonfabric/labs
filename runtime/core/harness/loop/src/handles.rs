@@ -10,18 +10,9 @@ use harness_records::{
 use harness_store::{Store, StoreError, digest};
 use serde_json::Value;
 
-/// The kind of the referent that names a value the session holds and its
-/// model may not be shown (AGENT-38).
-pub(crate) const HELD_KIND: &str = "held-value";
-
 /// What takes the place of an identifier that names no referent of the
 /// view, such as the locator of a resource (AGENT-32).
 pub(crate) const REMOVED: &str = "[removed]";
-
-/// The identity of the value held for a call's withheld outcome.
-pub(crate) fn held_identity(call: &str) -> String {
-    format!("held:{call}")
-}
 
 /// A session's handle table as a run uses it: the store's durable entries,
 /// and the entries this run has minted, which are durable with the run's

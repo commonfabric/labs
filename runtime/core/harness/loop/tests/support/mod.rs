@@ -42,15 +42,20 @@ pub fn secret(user: &str) -> Label {
 
 /// What the scripted gateway does with one attempt.
 pub enum Reply {
-    Respond(ModelResponse),
+    Respond(Box<ModelResponse>),
     Fail(GatewayFailure),
     /// Waits until the request's run is canceled.
     Hang,
 }
 
+/// A response the scripted gateway returns.
+pub fn respond(response: ModelResponse) -> Reply {
+    Reply::Respond(Box::new(response))
+}
+
 /// A response with text and no call.
 pub fn says(text: &str) -> Reply {
-    Reply::Respond(ModelResponse {
+    respond(ModelResponse {
         text: Some(text.into()),
         ..ModelResponse::default()
     })
@@ -58,7 +63,7 @@ pub fn says(text: &str) -> Reply {
 
 /// A response that calls tools.
 pub fn calls(calls: &[(&str, Value)]) -> Reply {
-    Reply::Respond(ModelResponse {
+    respond(ModelResponse {
         calls: calls
             .iter()
             .map(|(tool, input)| RequestedCall {
@@ -93,6 +98,9 @@ pub struct Seen {
     pub attribution: Attribution,
     /// Everything of the request a model is shown, as text.
     pub shown: String,
+    /// The bytes of each attachment the context names, in order, as the
+    /// gateway read them from the request.
+    pub attached: Vec<Vec<u8>>,
 }
 
 /// What a test runs when an attempt arrives.
@@ -170,6 +178,19 @@ impl Gateway for Script {
                     "{:?}\n{:?}\n{:#?}",
                     request.instructions, request.tools, request.context
                 ),
+                attached: request
+                    .context
+                    .iter()
+                    .flat_map(|item| match item {
+                        ContextItem::Prompt { attachments, .. } => attachments.as_slice(),
+                        ContextItem::Outcome { outcome, .. } => outcome
+                            .view
+                            .as_ref()
+                            .map_or(&[][..], |view| view.attachments.as_slice()),
+                        ContextItem::Model { .. } | ContextItem::Summary { .. } => &[],
+                    })
+                    .map(|attachment| request.attachments.read(&attachment.digest).unwrap())
+                    .collect(),
             };
             if let Some(on_request) = &*self.on_request.lock().unwrap() {
                 on_request(&seen);
@@ -181,7 +202,7 @@ impl Gateway for Script {
                     if let Some(text) = &response.text {
                         parts.text(text);
                     }
-                    Ok(response)
+                    Ok(*response)
                 }
                 Some(Reply::Fail(failure)) => Err(failure),
                 Some(Reply::Hang) => {
@@ -752,6 +773,49 @@ pub fn command(text: &str) -> PromptPart {
         label: None,
         evidence: Some(evidence("console", text)),
     }
+}
+
+/// Starts `future` as a request of a caller that arrives now. The future is
+/// polled once here, so what it does before it first waits is done when
+/// this returns, and a task of the test's runtime carries it to its end.
+pub fn arrive<T: Send + 'static>(
+    future: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let mut future = Box::pin(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(value) => tokio::spawn(async move { value }),
+        std::task::Poll::Pending => tokio::spawn(future),
+    }
+}
+
+/// The tasks that carry a caller's messages, each with what the harness
+/// answered.
+pub type Messages = Arc<Mutex<Vec<tokio::task::JoinHandle<Result<(), harness_records::Failure>>>>>;
+
+/// Sends `parts` to the session's run in flight when the scripted gateway
+/// receives its next request: after that request was built, and before the
+/// run reads the response. Returns the tasks that carry the messages.
+pub fn message_at_next_request(
+    world: &World,
+    session: &SessionId,
+    parts: Vec<PromptPart>,
+) -> Messages {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let tasks = sent.clone();
+    let harness = world.harness.clone();
+    let session = session.clone();
+    let parts = Mutex::new(Some(parts));
+    *world.script.on_request.lock().unwrap() = Some(Box::new(move |_| {
+        let Some(parts) = parts.lock().unwrap().take() else {
+            return;
+        };
+        let (harness, session) = (harness.clone(), session.clone());
+        tasks.lock().unwrap().push(arrive(async move {
+            harness.message(&session, parts, &Label::default()).await
+        }));
+    }));
+    sent
 }
 
 /// A harness over a store in a directory of its own.

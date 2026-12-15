@@ -107,6 +107,11 @@ impl Context {
         }
     }
 
+    /// Whether a caller's parts are stored that no request has held.
+    pub(crate) fn has_queued(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
     /// The position after the last event whose parts are queued, where any
     /// are. A request built now holds the parts of every event before it.
     pub(crate) fn queued_through(&self) -> Option<u64> {
