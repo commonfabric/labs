@@ -1624,19 +1624,18 @@ export default pattern(() => {
       );
       // Written as a client that bypasses the piece's projection writes
       // it: a link carrying its schema.
-      await served("seed", async (pieces) => {
-        const piece = await pieces.get(created.pieceId);
-        const value = (await (await pieces.get(linked.pieceId)).result
-          .getCell()).key("value");
-        const input = await piece.input.getCell();
-        const write = await pieces.runtime.editWithRetry((tx) => {
-          input.withTx(tx).key("mode").setRawUntyped(value.getAsLink({
-            base: input,
-            includeSchema: true,
-          }));
-        });
-        expect(write.error).toBeUndefined();
+      const client = await clientPieces();
+      const value = (await (await client.get(linked.pieceId)).result
+        .getCell()).key("value");
+      const input = await (await client.get(created.pieceId)).input.getCell();
+      const write = await client.runtime.editWithRetry((tx) => {
+        input.withTx(tx).key("mode").setRawUntyped(value.getAsLink({
+          base: input,
+          includeSchema: true,
+        }));
       });
+      expect(write.error).toBeUndefined();
+      await client.synced();
 
       const refusal = await refusalOf(
         setSource(created.pieceId, {
@@ -1648,7 +1647,10 @@ export default pattern(() => {
       expect(refusal.message).toMatch(
         /^piece source is incompatible with retained input: /,
       );
-      expect(await spacePattern(created.pieceId)).toEqual(created.pattern);
+      const unchanged = await clientPieces();
+      expect(
+        getPatternIdentityRef((await unchanged.get(created.pieceId)).getCell()),
+      ).toEqual(created.pattern);
     });
 
     it("refuses a piece the space does not hold, and an address that names none", async () => {
