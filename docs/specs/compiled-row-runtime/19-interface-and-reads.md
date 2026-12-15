@@ -190,7 +190,7 @@ struct Export {
   the `history` and `branches` views, a read on a branch made at an earlier
   position, and `undo`
   ([LIFE-68](13-lifecycle-and-migration.md#administration)).
-- **READ-19.** A read or a subscription that reaches a bound of the server
+- **READ-20.** A read or a subscription that reaches a bound of the server
   is refused, and the space answers the next request. Which bound was
   reached depends on everything the evaluation read
   ([LABEL-34](08-labels-and-policy.md#observations)). A session that may
