@@ -573,40 +573,203 @@ async fn a_sign_in_service_that_cannot_be_reached_may_be_tried_again() {
     ));
 }
 
-#[tokio::test]
-async fn a_token_the_gateway_refuses_fails_the_attempt_and_is_renewed_for_the_next_run() {
-    let refuse = Respond::Status(StatusReply {
-        code: 401,
+fn refuse(code: u16) -> Respond {
+    Respond::Status(StatusReply {
+        code,
         body: json!({ "error": { "code": "token_expired", "message": "Sign in again." } }),
-    });
-    let signed = signed_in(vec![refuse, done()], sign_in_service()).await;
+    })
+}
+
+fn header_of(kit: &Kit, request: usize, name: &str) -> String {
+    kit.recorded()[request]
+        .headers
+        .iter()
+        .find(|(header, _)| header.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+        .unwrap()
+}
+
+/// An attempt of a run, by its number.
+fn attempt(number: u32) -> Ask {
+    Ask {
+        number,
+        ..Ask::default()
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_token_the_gateway_refuses_is_renewed_and_the_request_is_sent_once_more() {
+    let replies = vec![refuse(401), done(), refuse(401), done()];
+    let signed = signed_in(replies, sign_in_service()).await;
     let gateway = signed.gateways.gateway(&model(), None).unwrap();
     let first = secrets_of(signed.home.path());
-    let failure = Ask::default().send(&*gateway).await.unwrap_err();
+
+    // The first attempt is refused. The sign-in is renewed, and the
+    // failure says the request may be sent again at once (AGENT-17).
+    let failure = attempt(1).send(&*gateway).await.unwrap_err();
     assert_eq!(failure.class, Class::gateway());
-    // A refused credential is not retried (AGENT-17).
-    assert_eq!(failure.retry_after_ms, None);
+    assert_eq!(failure.retry_after_ms, Some(0), "{failure:?}");
+    assert_eq!(
+        failure.message,
+        "The model gateway refused the token of the sign-in, and the sign-in was renewed."
+    );
+    let seen = signed.service.seen();
+    assert_eq!(seen.len(), 2);
+    let renewal = form(&seen[1].body);
+    assert_eq!(renewal["grant_type"], "refresh_token");
+    assert_eq!(renewal["refresh_token"], first[1]);
+    let second = secrets_of(signed.home.path());
+    assert_ne!(second[0], first[0]);
+    for secret in first.iter().chain(&second) {
+        assert!(
+            !failure_text(&failure).contains(secret.as_str()),
+            "{failure:?}"
+        );
+    }
+
+    // The second attempt goes to the same gateway with the renewed token
+    // of the same account, and is taken.
+    attempt(2).send(&*gateway).await.unwrap();
+    assert_eq!(signed.kit.recorded().len(), 2);
+    assert_eq!(bearer(&signed.kit, 0), first[0]);
+    assert_eq!(bearer(&signed.kit, 1), second[0]);
+    assert_eq!(second[2], first[2]);
+    for request in 0..2 {
+        assert_eq!(
+            header_of(&signed.kit, request, "chatgpt-account-id"),
+            first[2]
+        );
+        assert_eq!(
+            header_of(&signed.kit, request, "host"),
+            signed.kit.url().trim_start_matches("http://")
+        );
+    }
+
+    // The gateway took the renewed token, so a refusal of it later is a
+    // first refusal again, and is renewed in its turn.
+    let failure = attempt(1).send(&*gateway).await.unwrap_err();
+    assert_eq!(failure.retry_after_ms, Some(0), "{failure:?}");
+    assert_eq!(signed.service.seen().len(), 3);
+    attempt(2).send(&*gateway).await.unwrap();
+    let third = secrets_of(signed.home.path());
+    assert_eq!(bearer(&signed.kit, 3), third[0]);
+    assert_ne!(third[0], second[0]);
+}
+
+#[tokio::test]
+async fn a_renewed_token_the_gateway_refuses_in_its_turn_fails_the_run() {
+    let signed = signed_in(vec![refuse(401), refuse(401)], sign_in_service()).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let failure = attempt(1).send(&*gateway).await.unwrap_err();
+    assert_eq!(failure.retry_after_ms, Some(0), "{failure:?}");
+    let renewed = secrets_of(signed.home.path());
+
+    // The second attempt is made by a gateway selected anew, as a run may
+    // do. What the first learned holds for it.
+    let again = signed.gateways.gateway(&model(), None).unwrap();
+    let failure = attempt(2).send(&*again).await.unwrap_err();
+    assert_eq!(failure.class, Class::gateway());
+    assert_eq!(failure.retry_after_ms, None, "{failure:?}");
     assert_eq!(failure.message, "The model gateway refused the credential.");
     assert!(
         failure
             .detail
             .as_deref()
             .unwrap()
-            .contains("renewed after the refusal")
+            .contains("was not renewed again"),
+        "{failure:?}"
     );
-    for secret in &first {
-        assert!(
-            !failure_text(&failure).contains(secret.as_str()),
-            "{failure:?}"
-        );
-    }
-    assert_eq!(signed.kit.recorded().len(), 1);
+    assert_eq!(bearer(&signed.kit, 1), renewed[0]);
+    // One exchange of the sign-in and one renewal: the second refusal
+    // spent no refresh token.
     assert_eq!(signed.service.seen().len(), 2);
-    // The next run's request carries the renewed token.
-    Ask::default().send(&*gateway).await.unwrap();
-    let second = secrets_of(signed.home.path());
-    assert_ne!(second[0], first[0]);
-    assert_eq!(bearer(&signed.kit, 1), second[0]);
+    assert_eq!(secrets_of(signed.home.path()), renewed);
+}
+
+#[tokio::test]
+async fn a_token_renewed_before_its_request_and_refused_fails_the_run() {
+    let signed = signed_in(vec![refuse(401)], sign_in_service()).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let first = secrets_of(signed.home.path());
+    // The token is about to expire, so it is renewed before the request.
+    *signed.environment.now_ms.lock().unwrap() = NOW + 3_600_000;
+    let failure = attempt(1).send(&*gateway).await.unwrap_err();
+    assert_eq!(failure.retry_after_ms, None, "{failure:?}");
+    assert_eq!(failure.message, "The model gateway refused the credential.");
+    let renewed = secrets_of(signed.home.path());
+    assert_ne!(renewed[0], first[0]);
+    assert_eq!(bearer(&signed.kit, 0), renewed[0]);
+    assert_eq!(signed.service.seen().len(), 2);
+}
+
+#[tokio::test]
+async fn a_refused_token_is_renewed_for_the_same_account_or_not_at_all() {
+    // The sign-in service returns another account's tokens for the
+    // renewal.
+    let service = Server::start(|number, _| {
+        let account = if number == 0 {
+            "made-up-account"
+        } else {
+            "another-account"
+        };
+        json_response(200, &tokens(account, &number.to_string(), 3600))
+    });
+    let signed = signed_in(vec![refuse(401)], service).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let before = file_text(signed.home.path());
+    let failure = attempt(1).send(&*gateway).await.unwrap_err();
+    assert_eq!(failure.class, Class::gateway());
+    assert_eq!(failure.retry_after_ms, None, "{failure:?}");
+    assert!(failure.message.contains("another account"), "{failure:?}");
+    // The other account's tokens are not kept and were sent nowhere.
+    assert_eq!(file_text(signed.home.path()), before);
+    assert_eq!(signed.kit.recorded().len(), 1);
+    assert!(!failure_text(&failure).contains("another-account"));
+
+    // A sign-in service that cannot be reached leaves the refusal one
+    // that may be tried again, after the entry's delay.
+    let service = Server::start(|number, _| match number {
+        0 => json_response(200, &tokens("made-up-account", "0", 3600)),
+        _ => json_response(503, &json!({ "error": "temporarily_unavailable" })),
+    });
+    let signed = signed_in(vec![refuse(401)], service).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let failure = attempt(1).send(&*gateway).await.unwrap_err();
+    assert_eq!(failure.retry_after_ms, Some(10), "{failure:?}");
+    assert_eq!(failure.message, "The sign-in could not be renewed.");
+
+    // A sign-in service that no longer accepts the refresh token ends the
+    // run, and the file says a person has to sign in again.
+    let service = Server::start(|number, _| match number {
+        0 => json_response(200, &tokens("made-up-account", "0", 3600)),
+        _ => json_response(400, &json!({ "error": "invalid_grant" })),
+    });
+    let signed = signed_in(vec![refuse(401)], service).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let failure = attempt(1).send(&*gateway).await.unwrap_err();
+    assert_eq!(failure.retry_after_ms, None, "{failure:?}");
+    assert!(matches!(
+        signed.gateways.credential_state(GATEWAY, "alice").unwrap(),
+        CredentialState::SignIn {
+            sign_in_again: true,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_status_of_403_renews_nothing_and_fails_the_run() {
+    let signed = signed_in(vec![refuse(403), refuse(403)], sign_in_service()).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let before = file_text(signed.home.path());
+    for number in 1..=2 {
+        let failure = attempt(number).send(&*gateway).await.unwrap_err();
+        assert_eq!(failure.class, Class::gateway());
+        assert_eq!(failure.retry_after_ms, None, "{failure:?}");
+        assert_eq!(failure.message, "The model gateway refused the credential.");
+    }
+    assert_eq!(signed.service.seen().len(), 1);
+    assert_eq!(file_text(signed.home.path()), before);
 }
 
 #[tokio::test]

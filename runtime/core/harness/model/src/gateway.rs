@@ -5,7 +5,11 @@
 //! request is sent again is the loop's decision, from the failure this
 //! returns (AGENT-17).
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use harness_loop::{
     BoxFuture, Gateway, GatewayFailure, ModelRequest, ModelResponse, ModelSupport, NativeTool,
@@ -72,6 +76,24 @@ const RENEWAL_MARGIN_MS: u64 = 60_000;
 /// states no time, in milliseconds.
 const UNSTATED_LIFETIME_MS: u64 = 3_600_000;
 
+/// The access tokens that came from a renewal and that their gateway has
+/// not accepted yet, by the name of the gateway's entry and the owner of
+/// the sign-in. The gateways of one configuration share it, so it holds
+/// across the attempts of a run whichever gateway object makes them.
+///
+/// A token a gateway refuses is renewed once. A token that came from a
+/// renewal and is refused in its turn is not renewed again, so a gateway
+/// that refuses every token ends the run and spends no more refresh tokens
+/// (AGENT-17).
+#[derive(Clone, Default)]
+pub(crate) struct Unproven(Arc<Mutex<BTreeMap<(String, String), Secret>>>);
+
+impl Unproven {
+    fn tokens(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, String), Secret>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// The sign-in a gateway sends requests with, and what renewing it needs.
 #[derive(Clone)]
 pub(crate) struct Held {
@@ -87,6 +109,7 @@ pub(crate) struct Held {
     pub(crate) account: Secret,
     pub(crate) service: SignIn,
     pub(crate) environment: Arc<dyn Environment>,
+    pub(crate) unproven: Unproven,
 }
 
 fn unusable(file: &CredentialFile, error: &CredentialError) -> GatewayFailure {
@@ -152,6 +175,9 @@ impl Held {
             .map_err(|error| unusable(&self.file, &error))?;
         let stored = self.stored(&locked.contents)?.clone();
         if stored.access_token != seen {
+            // Another attempt or another process renewed the sign-in
+            // meanwhile, and its token is as new as one made here.
+            self.renewed(&stored.access_token);
             return Ok(stored);
         }
         let tokens = match self.service.refresh(&stored.refresh_token).await {
@@ -203,7 +229,63 @@ impl Held {
             ..stored
         };
         self.store(&mut locked, renewed.clone())?;
+        self.renewed(&renewed.access_token);
         Ok(renewed)
+    }
+
+    fn key(&self) -> (String, String) {
+        (self.gateway.clone(), self.owner.clone())
+    }
+
+    /// Notes that `token` came from a renewal.
+    fn renewed(&self, token: &Secret) {
+        self.unproven.tokens().insert(self.key(), token.clone());
+    }
+
+    /// Notes that the gateway took a request with `token`: it responded
+    /// with something other than a refusal of the credential.
+    fn accepted(&self, token: &Secret) {
+        let mut tokens = self.unproven.tokens();
+        if tokens.get(&self.key()) == Some(token) {
+            tokens.remove(&self.key());
+        }
+    }
+
+    /// The failure of an attempt whose token the gateway refused with a
+    /// status of 401. The sign-in is renewed, and the request may be sent
+    /// once more, as one of the run's attempts. A token that itself came
+    /// from a renewal is not renewed again, and its refusal fails the run
+    /// (AGENT-17). The renewal is of the same account or it is refused
+    /// (AGENT-22).
+    async fn refused(&self, sent: &Secret, refusal: GatewayFailure, wait: u64) -> GatewayFailure {
+        let detail = refusal.detail.clone().unwrap_or_default();
+        if self.unproven.tokens().get(&self.key()) == Some(sent) {
+            return GatewayFailure {
+                detail: Some(format!(
+                    "{detail} The token came from a renewal of the sign-in, so the sign-in was \
+                     not renewed again."
+                )),
+                ..refusal
+            };
+        }
+        match self.renew(sent, wait).await {
+            Ok(_) => GatewayFailure {
+                message: "The model gateway refused the token of the sign-in, and the sign-in \
+                          was renewed."
+                    .into(),
+                // The renewed token is there, so nothing is waited for.
+                retry_after_ms: Some(0),
+                ..refusal
+            },
+            Err(renewal) => GatewayFailure {
+                detail: Some(format!(
+                    "{detail} After the refusal: {}",
+                    renewal.detail.as_deref().unwrap_or(&renewal.message)
+                )),
+                usage: refusal.usage,
+                ..renewal
+            },
+        }
     }
 
     /// Renews the tokens in a task of its own. A renewal spends the refresh
@@ -682,19 +764,6 @@ impl ModelGateway {
         result
     }
 
-    /// After the gateway refused the tokens of a sign-in: renews them, so
-    /// that the next run does not fail the same way. The attempt still
-    /// fails, because a refused credential is not retried (AGENT-17).
-    async fn after_refusal(&self, held: &Held, sent: &Secret, wait: u64) -> String {
-        match held.renew(sent, wait).await {
-            Ok(_) => " The sign-in was renewed after the refusal.".into(),
-            Err(renewal) => format!(
-                " The sign-in could not be renewed after the refusal: {}",
-                renewal.message
-            ),
-        }
-    }
-
     async fn attempt(
         &self,
         request: ModelRequest<'_>,
@@ -751,6 +820,9 @@ impl ModelGateway {
             .await
         {
             Ok(read) => {
+                if let (Credential::SignIn(held), Some(sent)) = (&self.credential, &sent) {
+                    held.accepted(sent);
+                }
                 let reported = reported(read.usage.as_ref());
                 Ok(ModelResponse {
                     text: read.text,
@@ -769,11 +841,15 @@ impl ModelGateway {
             Err(failed) => {
                 let mut failure = failed.failure;
                 failure.usage = reported(failed.usage.as_ref()).map(|reported| reported.usage);
-                if failed.status == Some(401)
-                    && let (Credential::SignIn(held), Some(sent)) = (&self.credential, &sent)
-                {
-                    let renewal = self.after_refusal(held, sent, wait).await;
-                    failure.detail = Some(failure.detail.unwrap_or_default() + &renewal);
+                if let (Credential::SignIn(held), Some(sent)) = (&self.credential, &sent) {
+                    match failed.status {
+                        Some(401) => failure = held.refused(sent, failure, wait).await,
+                        // A status of 403 says the account may not do
+                        // this, which no renewal changes. No status says
+                        // nothing of the token.
+                        Some(403) | None => {}
+                        Some(_) => held.accepted(sent),
+                    }
                 }
                 Err(failure)
             }

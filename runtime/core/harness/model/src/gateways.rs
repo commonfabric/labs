@@ -13,7 +13,7 @@ use crate::{
     config::{Adapter, Configuration, CredentialSource, Entry, ModelEntry, WireFormat},
     credentials::{Bound, CredentialError, CredentialFile, Stored, StoredSignIn},
     failure::configuration,
-    gateway::{Credential, Environment, Held, ModelGateway},
+    gateway::{Credential, Environment, Held, ModelGateway, Unproven},
     http::{self, Client},
     recording::Tap,
     responses,
@@ -50,6 +50,7 @@ pub struct ModelGateways {
     environment: Arc<dyn Environment>,
     tls: Arc<ClientConfig>,
     tap: Option<Arc<dyn Tap>>,
+    unproven: Unproven,
 }
 
 fn file_fault(file: &CredentialFile, error: &CredentialError) -> Fault {
@@ -148,6 +149,7 @@ impl ModelGateways {
             environment,
             tls,
             tap: None,
+            unproven: Unproven::default(),
         })
     }
 
@@ -365,6 +367,7 @@ impl ModelGateways {
                         account: stored.account,
                         service,
                         environment: self.environment.clone(),
+                        unproven: self.unproven.clone(),
                     })),
                     binding,
                 ))
