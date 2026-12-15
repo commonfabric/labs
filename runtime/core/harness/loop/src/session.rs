@@ -798,7 +798,10 @@ impl Harness {
                 });
             }
         }
+        // A later description is decided again by the function that
+        // decided it during the run, so a tool it withdrew stays withdrawn.
         for event in store.described_events(&stored.id)? {
+            let stated = event.labels.and_then(|labels| labels.event);
             if let EventBody::ToolDescribed(described) = event.body
                 && let Some(tool) = tools.iter_mut().find(|tool| {
                     tool.descriptor.name == described.descriptor.name
@@ -806,6 +809,16 @@ impl Harness {
                             if assembled.providers[place].name == described.provider)
                 })
             {
+                let Source::Provider(place) = tool.source else {
+                    continue;
+                };
+                let described = DescribedTool {
+                    descriptor: described.descriptor,
+                    label: stated,
+                };
+                let entry = assembled.providers[place].entry;
+                let (offered, _) = offering(&snapshot.profile, entry, &described);
+                tool.offered = tool.offered && offered;
                 tool.descriptor = described.descriptor;
             }
         }

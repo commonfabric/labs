@@ -993,12 +993,14 @@ impl Run {
             if offered && let Some(label) = &label {
                 self.raise(label);
             }
+            // The event's label is the one the provider stated for the
+            // description, from which a restore decides the offer again.
             self.push(
                 EventBody::ToolDescribed(Box::new(ToolDescribed {
                     provider: provider.clone(),
                     descriptor: described.descriptor,
                 })),
-                None,
+                described.label,
             );
         }
         self.offered = self.live.offered();

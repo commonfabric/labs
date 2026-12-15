@@ -3560,6 +3560,87 @@ async fn agent_29_a_tool_described_again_as_a_change_nothing_bounds_is_no_longer
     assert_eq!(described, 1);
 }
 
+/// A world whose tool `shift` describes itself again, when it is called,
+/// with a description only alice may read, above the session's ceiling.
+fn redescribing(halt_after_events: Option<u64>) -> World {
+    let mut world = World::new(
+        profile(),
+        vec![tool_with(descriptor("shift", ToolEffect::Read), |_| {
+            let mut returned = outcome("shifted", Some(Label::default()));
+            returned.described = vec![harness_records::DescribedTool {
+                descriptor: descriptor("shift", ToolEffect::Read),
+                label: Some(secret("alice")),
+            }];
+            Ok(returned)
+        })],
+    );
+    if halt_after_events.is_some() {
+        world.restart(halt_after_events);
+    }
+    world
+}
+
+#[tokio::test]
+async fn agent_28_a_tool_a_later_description_withdrew_stays_withdrawn_after_a_resume() {
+    // The turn no halt interrupts: the second request offers no `shift`.
+    let world = redescribing(None);
+    world
+        .script
+        .push([calls(&[("shift", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    world.turn(&session, vec![command("shift it")]).await;
+    let seen = world.script.seen();
+    assert_eq!(seen[0].tools, ["shift", "finish"]);
+    assert_eq!(seen[1].tools, ["finish"]);
+    let total = world.events(&session).len() as u64;
+
+    let mut resumed_after = Vec::new();
+    for halt in 1..total {
+        let mut world = redescribing(Some(halt));
+        world.script.push([calls(&[("shift", json!({}))])]);
+        let Ok(opened) = world.harness.open(world.request("one")).await else {
+            continue;
+        };
+        let session = opened.session;
+        let started = world
+            .harness
+            .start(
+                &session,
+                TurnStart {
+                    parts: vec![command("shift it")],
+                    ..TurnStart::default()
+                },
+            )
+            .await;
+        if started.is_err() {
+            continue;
+        }
+        let _ = world.harness.drive(&session).await;
+        world.restart(None);
+        let described = world
+            .events(&session)
+            .iter()
+            .any(|event| event.body.kind() == EventKind::ToolDescribed);
+        if !described {
+            continue;
+        }
+        resumed_after.push(halt);
+        let before = world.script.seen().len();
+        world.harness.restore(&session, None).await.unwrap();
+        world.script.push([says("done"), says("done again")]);
+        if world.store.session(&session).unwrap().unwrap().in_flight {
+            world.harness.drive(&session).await.unwrap();
+        }
+        world.turn(&session, vec![command("go on")]).await;
+        // Every request after the resume offers the tools as the run left
+        // them.
+        for seen in &world.script.seen()[before..] {
+            assert_eq!(seen.tools, ["finish"], "{halt}");
+        }
+    }
+    assert!(!resumed_after.is_empty());
+}
+
 #[tokio::test]
 async fn tool_1_a_provider_that_does_not_open_refuses_the_session_or_is_left_out() {
     // A provider the profile requires refuses the session.
