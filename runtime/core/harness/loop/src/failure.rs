@@ -12,14 +12,15 @@ pub(crate) enum Stop {
     Fail(Failure),
     /// The run was canceled.
     Cancel,
-    /// The store failed, so the run can record nothing more. A later process
-    /// resumes it from what is durable.
-    Store(StoreError),
+    /// The store failed, in the run or in a child the run carries, so the
+    /// run records nothing more. A later process resumes it from what is
+    /// durable (AGENT-43, AGENT-47). The failure states the store's.
+    Store(Failure),
 }
 
 impl From<StoreError> for Stop {
     fn from(error: StoreError) -> Self {
-        Self::Store(error)
+        Self::Store(store(error))
     }
 }
 

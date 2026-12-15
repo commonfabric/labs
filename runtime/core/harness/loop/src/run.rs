@@ -628,7 +628,7 @@ impl Run {
                 Ok(outcome) => outcome,
                 Err(Stop::Fail(failure)) => RunOutcome::Failed { failure },
                 Err(Stop::Cancel) => RunOutcome::Cancelled,
-                Err(Stop::Store(error)) => return Err(failure::store(error)),
+                Err(Stop::Store(failure)) => return Err(failure),
             };
             if let Some(report) = self.end(outcome).await? {
                 return Ok(report);
@@ -1288,7 +1288,7 @@ impl Run {
         let ended = self.close(outcome).await;
         match ended {
             Ok(report) => Ok(report),
-            Err(Stop::Store(error)) => Err(failure::store(error)),
+            Err(Stop::Store(failure)) => Err(failure),
             Err(Stop::Fail(failure)) => Err(failure),
             Err(Stop::Cancel) => Err(failure::corrupt("a run was canceled while it ended")),
         }

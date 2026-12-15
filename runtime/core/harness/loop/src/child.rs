@@ -7,8 +7,8 @@ use std::{
 };
 
 use harness_records::{
-    Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode, EventBody,
-    HandleSource, LoopClass, ModelView, ParentRef, Profile, ProfileChoice, ProfileName,
+    Boundary, Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode, EventBody,
+    Failure, HandleSource, LoopClass, ModelView, ParentRef, Profile, ProfileChoice, ProfileName,
     ProfileOwed, PromptPart, PromptRole, RunOutcome, SessionId, SnapshotProfile, Span, Subject,
     ToolDescriptor, ToolOutcome, Verdict,
     event::{ChildCompleted, ChildStarted},
@@ -398,7 +398,10 @@ impl Run {
                 .err(),
             None => self.h.restore(&session, None).await.err(),
         };
-        if opened.is_some() {
+        if let Some(failure) = opened {
+            if of_store(&failure) {
+                return Err(Stop::Store(failure));
+            }
             return failed();
         }
         let Some(stored) = store.session(&session)? else {
@@ -451,8 +454,11 @@ impl Run {
                 .h
                 .start_with(&session, turn, self.flight.canceled.clone())
                 .await;
-            if started.is_err() {
+            if let Err(failure) = started {
                 self.h.forget(&session).await;
+                if of_store(&failure) {
+                    return Err(Stop::Store(failure));
+                }
                 return failed();
             }
         } else {
@@ -491,7 +497,11 @@ impl Run {
             let driven = Box::pin(self.h.drive_with(&session, Some(grant))).await;
             if let Err(failure) = driven {
                 self.h.forget(&session).await;
-                return Err(Stop::Fail(failure));
+                return Err(if of_store(&failure) {
+                    Stop::Store(failure)
+                } else {
+                    Stop::Fail(failure)
+                });
             }
         }
         self.h.forget(&session).await;
@@ -594,6 +604,13 @@ impl Run {
 }
 
 /// A decision of a test of a child's bounds.
+/// Whether a failure of a child is a failure of the store, which stops
+/// the parent as a failure of the store in the parent does: the parent
+/// records nothing more, and a later process resumes it (AGENT-43).
+fn of_store(failure: &Failure) -> bool {
+    failure.boundary == Boundary::Store
+}
+
 fn decision(
     subject: Subject,
     verdict: Verdict,

@@ -8,11 +8,12 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use harness_loop::TurnStart;
-use harness_loop::{ModelResponse, NativeTool};
+use harness_loop::{ModelResponse, NativeTool, Options};
 use harness_records::{
-    CallId, Check, Class, Disposition, EnforcementMode, Event, EventBody, EventId, EventKind,
-    Label, LoopTool, MessageSource, Owed, PromptPart, PromptRole, RunOutcome, RunStatus, SessionId,
-    SessionStatus, Subject, ToolEffect, ToolName, TrustKind, Usage, Verdict, usage::TokenCounts,
+    Boundary, CallId, Check, Class, Disposition, EnforcementMode, Event, EventBody, EventId,
+    EventKind, Label, LoopClass, LoopTool, MessageSource, Owed, PromptPart, PromptRole, RunOutcome,
+    RunStatus, SessionId, SessionStatus, Subject, ToolEffect, ToolName, TrustKind, Usage, Verdict,
+    usage::TokenCounts,
 };
 use harness_store::Store;
 use serde_json::json;
@@ -895,6 +896,12 @@ fn reported(reply: Reply) -> Reply {
 /// stops; the child's model reads and then returns. Each process's model
 /// answers by what its request holds.
 fn resumable(halt_after_events: Option<u64>) -> World {
+    resumable_with(halt_after_events, Options::default().inline_bytes)
+}
+
+/// The world of [`resumable`] in which every input and output larger than
+/// `inline_bytes` is a file beside the store.
+fn resumable_with(halt_after_events: Option<u64>, inline_bytes: u64) -> World {
     let mut parent = profile();
     parent.loop_tools = vec![LoopTool::Finish, LoopTool::Delegate];
     parent.child_profiles = vec!["helper".into()];
@@ -903,6 +910,7 @@ fn resumable(halt_after_events: Option<u64>) -> World {
     helper.working_directory = "/helper".into();
     let mut world = World::with(parent, resumable_tools(), |config| {
         config.profiles.insert("helper".into(), helper);
+        config.options.inline_bytes = inline_bytes;
     });
     if halt_after_events.is_some() {
         world.restart(halt_after_events);
@@ -1133,6 +1141,91 @@ async fn agent_47_a_run_halted_at_any_event_and_resumed_records_the_log_of_one_n
     }
     // One halt fell between the outcome of `change` and the start of `send`.
     assert_eq!(interrupted_at.len(), 1);
+}
+
+/// The world of [`resumable`] in which every input and output is a file.
+fn filed(halt_after_events: Option<u64>) -> World {
+    resumable_with(halt_after_events, 0)
+}
+
+#[tokio::test]
+async fn agent_43_a_failure_of_the_store_in_a_child_stops_its_parent_as_one_in_the_parent_does() {
+    let (_, session, _, whole) = never_halted(filed, resumable_turn).await;
+    let total: usize = whole.iter().map(|(_, events)| events.len()).sum();
+
+    let mut stopped_at = Vec::new();
+    for halt in 1..total as u64 {
+        // The process is killed while the child's run is in flight and its
+        // log holds a response whose call's input is a file.
+        let mut world = filed(Some(halt));
+        let session = world.open("one").await;
+        if world
+            .harness
+            .start(&session, resumable_turn())
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        world.harness.drive(&session).await.unwrap_err();
+        world.restart(None);
+        let child = world
+            .store
+            .sessions_in_flight()
+            .unwrap()
+            .into_iter()
+            .find(|listed| listed.parent.is_some())
+            .map(|listed| listed.id);
+        let Some(child) = child else {
+            continue;
+        };
+        let filed = world.events(&child).iter().any(|event| {
+            matches!(&event.body, EventBody::ModelMessage(message)
+                if !message.calls.is_empty())
+        });
+        if !filed {
+            continue;
+        }
+        stopped_at.push(halt);
+        let durable = logs(&world);
+
+        // A new process finds the child's file gone: the store fails in the
+        // child's run and in no other.
+        let files = world.store.directory(&child).unwrap();
+        let aside = world.root().join("aside");
+        std::fs::rename(&files, &aside).unwrap();
+        world.harness.restore(&session, None).await.unwrap();
+        let failure = world.harness.drive(&session).await.unwrap_err();
+
+        // The parent stops as a failure of the store in its own run stops
+        // it: its drive returns the store's failure, it records nothing,
+        // and its run is still in flight.
+        assert_eq!(failure.boundary, Boundary::Store, "{halt}");
+        assert_eq!(failure.class, Class::from(LoopClass::Store), "{halt}");
+        assert_eq!(logs(&world), durable, "{halt}");
+        let in_flight: Vec<SessionId> = world
+            .store
+            .sessions_in_flight()
+            .unwrap()
+            .into_iter()
+            .map(|listed| listed.id)
+            .collect();
+        assert!(in_flight.contains(&session), "{halt}");
+
+        // Once the store holds the file again, the run is resumed to the
+        // log of a run no failure interrupted.
+        std::fs::rename(&aside, &files).unwrap();
+        let report = world.harness.drive(&session).await.unwrap();
+        assert!(
+            matches!(report.outcome, RunOutcome::Completed { .. }),
+            "{halt}"
+        );
+        assert_eq!(logs(&world), whole, "{halt}");
+    }
+    // The child's run was in flight with such a response at more than one
+    // halt.
+    assert!(stopped_at.len() > 1, "{stopped_at:?}");
+    assert_eq!(whole[0].0, session);
 }
 
 /// A world whose profile observes, and turns on a native tool that sends a
