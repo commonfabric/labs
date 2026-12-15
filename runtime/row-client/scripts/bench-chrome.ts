@@ -174,11 +174,21 @@ function arm(
   }
   state.paint = new Promise((resolve) => {
     const content = (node: Element) => {
-      if (node.localName !== "cf-markdown" || !node.shadowRoot) {
-        return node.textContent;
+      if (node.localName === "cf-markdown" && node.shadowRoot) {
+        observer.observe(node.shadowRoot, options);
+        return node.shadowRoot.querySelector("[part=content]")?.textContent ??
+          "";
       }
-      observer.observe(node.shadowRoot, options);
-      return node.shadowRoot.querySelector("[part=content]")?.textContent;
+      const parts = [node.textContent ?? ""];
+      for (const md of node.querySelectorAll("cf-markdown")) {
+        if (md.shadowRoot) {
+          observer.observe(md.shadowRoot, options);
+          parts.push(
+            md.shadowRoot.querySelector("[part=content]")?.textContent ?? "",
+          );
+        }
+      }
+      return parts.join("\n");
     };
     const check = () => {
       const editor = document.querySelector("cf-code-editor")?.shadowRoot;

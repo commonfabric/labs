@@ -115,7 +115,7 @@ describe("large-relations", () => {
     );
     const term = "Destination";
     let root!: Demo["root"];
-    await space.seed(async (url) => {
+    const prepared = await space.seed(async (url) => {
       const origin = url + "/spaces/" + space.space;
       if (name === "topics") {
         await seed(
@@ -146,6 +146,7 @@ describe("large-relations", () => {
     });
     return {
       ...space,
+      prepared,
       root,
       name,
       key: name,

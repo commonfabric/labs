@@ -85,7 +85,9 @@ impl Live {
                 return Ok(SettledState::Found(receipt));
             }
         }
-        self.application.receipts.query(key, &peer.verified)
+        self.application
+            .receipts
+            .query_in(self.core.store(), key, &peer.verified)
     }
 
     fn branch_receipt(

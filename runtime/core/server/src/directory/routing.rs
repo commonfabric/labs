@@ -1191,8 +1191,10 @@ impl Shared {
                         event,
                     };
                     if peer.retries.lock().unwrap().contains(&key)
-                        && let crate::protocol::SettledState::Found(receipt) =
-                            live.application.receipts.query(key, &peer.verified)?
+                        && let crate::protocol::SettledState::Found(receipt) = live
+                            .application
+                            .receipts
+                            .query_in(live.core.store(), key, &peer.verified)?
                     {
                         let outcome = EventOutcome {
                             client_event_id: m.client_event_id.clone(),

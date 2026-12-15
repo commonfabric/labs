@@ -559,7 +559,8 @@ impl Live {
         outcome: &mut Outcome,
     ) -> HostResult<()> {
         if let Outcome::Receipt(receipt) = outcome {
-            self.application.receipts.deliver(
+            self.application.receipts.deliver_in(
+                self.core.store(),
                 &peer.verified,
                 m.instance.as_slice().try_into()?,
                 m.outcome_target().ok_or("Invalid invocation site")?,
