@@ -13,8 +13,8 @@ use crate::{binding, schema::key::Kind};
 type Hash = [u8; 32];
 
 /// Bounds both cached payload bytes and index entries under the space budget.
-const MAX_ENTRIES: usize = 16_384;
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ENTRIES: usize = 65_536;
+const MAX_BYTES: usize = 48 * 1024 * 1024;
 
 struct Entry {
     hash: Hash,
@@ -170,7 +170,11 @@ impl Blobs {
         let value = kind.load(&bytes)?;
         let len = bytes.len();
         let limit = arena.budget_bytes();
-        let capacity = MAX_BYTES.min(limit / 4);
+        let capacity = if limit <= 4 * 1024 * 1024 {
+            limit / 4
+        } else {
+            MAX_BYTES.min(limit / 2)
+        };
         if len <= capacity {
             let target = MemoryAccounting::usable(limit) - len;
             while !cache.index.is_empty()
