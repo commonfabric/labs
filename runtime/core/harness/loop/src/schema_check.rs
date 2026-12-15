@@ -6,7 +6,9 @@
 //! [`unsupported`] finds it, so that a session is not offered a tool whose
 //! inputs the loop could not hold to their schema.
 
-use serde_json::Value;
+use std::cmp::Ordering;
+
+use serde_json::{Number, Value};
 
 /// The keywords the check applies. A `$ref` is followed where it names a
 /// place in its own schema.
@@ -80,6 +82,9 @@ pub(crate) fn unsupported(schema: &Value) -> Option<String> {
         };
         for (keyword, value) in object {
             let below = format!("{at}/{keyword}");
+            if !well_formed(keyword, value) {
+                return Some(format!("{below}: the keyword's value is not of its form"));
+            }
             let found = match keyword.as_str() {
                 "properties" => members(root, value, &below),
                 keyword if DEFINITIONS.contains(&keyword) => members(root, value, &below),
@@ -105,6 +110,78 @@ pub(crate) fn unsupported(schema: &Value) -> Option<String> {
         None
     }
     walk(schema, schema, "")
+}
+
+/// Whether the value of a keyword the check applies has the form the
+/// keyword takes. A keyword of another form constrains nothing the check
+/// could hold a value to, so a schema that holds one is unsupported.
+fn well_formed(keyword: &str, value: &Value) -> bool {
+    let schema = |value: &Value| value.is_object() || value.is_boolean();
+    match keyword {
+        "type" => match value {
+            Value::String(_) => true,
+            Value::Array(names) => names.iter().all(Value::is_string),
+            _ => false,
+        },
+        "enum" => value.is_array(),
+        "properties" => value
+            .as_object()
+            .is_some_and(|members| members.values().all(schema)),
+        "required" => value
+            .as_array()
+            .is_some_and(|names| names.iter().all(Value::is_string)),
+        "additionalProperties" | "items" | "not" => schema(value),
+        "minProperties" | "maxProperties" | "minItems" | "maxItems" | "minLength" | "maxLength" => {
+            value.is_u64()
+        }
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => value.is_number(),
+        "anyOf" | "oneOf" | "allOf" => value
+            .as_array()
+            .is_some_and(|members| !members.is_empty() && members.iter().all(schema)),
+        "$ref" => value.is_string(),
+        keyword if DEFINITIONS.contains(&keyword) => value
+            .as_object()
+            .is_some_and(|members| members.values().all(schema)),
+        _ => true,
+    }
+}
+
+/// The order of two JSON numbers, compared exactly: an integer is not
+/// rounded to the nearest float, so integers above 2^53 that differ
+/// compare as different.
+fn compare(a: &Number, b: &Number) -> Option<Ordering> {
+    let integer = |number: &Number| {
+        number
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| number.as_u64().map(i128::from))
+    };
+    match (integer(a), integer(b)) {
+        (Some(a), Some(b)) => Some(a.cmp(&b)),
+        (Some(a), None) => against_float(a, b.as_f64()?),
+        (None, Some(b)) => against_float(b, a.as_f64()?).map(Ordering::reverse),
+        (None, None) => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
+}
+
+/// The order of the integer `integer` and the float `float`, exactly.
+fn against_float(integer: i128, float: f64) -> Option<Ordering> {
+    if float.is_nan() {
+        return None;
+    }
+    // Every i128 lies strictly between these two floats.
+    const ABOVE: f64 = 1.8e38;
+    if float >= ABOVE {
+        return Some(Ordering::Less);
+    }
+    if float <= -ABOVE {
+        return Some(Ordering::Greater);
+    }
+    let floor = float.floor();
+    match integer.cmp(&(floor as i128)) {
+        Ordering::Equal if float > floor => Some(Ordering::Less),
+        order => Some(order),
+    }
 }
 
 /// Checks `value` against `schema`, and returns what does not match, each
@@ -193,21 +270,28 @@ impl Check<'_> {
         {
             found.push(format!("{place}: is not the one value allowed"));
         }
-        let bound = |keyword: &str| object.get(keyword).and_then(Value::as_f64);
-        if let Some(number) = value.as_f64() {
-            if bound("minimum").is_some_and(|minimum| number < minimum)
-                || bound("exclusiveMinimum").is_some_and(|minimum| number <= minimum)
+        if let Value::Number(number) = value {
+            let order = |keyword: &str| {
+                object
+                    .get(keyword)
+                    .and_then(Value::as_number)
+                    .and_then(|bound| compare(number, bound))
+            };
+            if order("minimum") == Some(Ordering::Less)
+                || order("exclusiveMinimum").is_some_and(|order| order != Ordering::Greater)
             {
                 found.push(format!("{place}: is below the minimum"));
             }
-            if bound("maximum").is_some_and(|maximum| number > maximum)
-                || bound("exclusiveMaximum").is_some_and(|maximum| number >= maximum)
+            if order("maximum") == Some(Ordering::Greater)
+                || order("exclusiveMaximum").is_some_and(|order| order != Ordering::Less)
             {
                 found.push(format!("{place}: is above the maximum"));
             }
         }
+        // A count is compared as a whole number.
+        let bound = |keyword: &str| object.get(keyword).and_then(Value::as_u64);
         if let Some(text) = value.as_str() {
-            let length = text.chars().count() as f64;
+            let length = text.chars().count() as u64;
             if bound("minLength").is_some_and(|minimum| length < minimum) {
                 found.push(format!("{place}: is shorter than the least length"));
             }
@@ -216,7 +300,7 @@ impl Check<'_> {
             }
         }
         if let Some(items) = value.as_array() {
-            let length = items.len() as f64;
+            let length = items.len() as u64;
             if bound("minItems").is_some_and(|minimum| length < minimum) {
                 found.push(format!("{place}: holds fewer items than the least number"));
             }
@@ -232,7 +316,7 @@ impl Check<'_> {
             }
         }
         if let Some(members) = value.as_object() {
-            let length = members.len() as f64;
+            let length = members.len() as u64;
             if bound("minProperties").is_some_and(|minimum| length < minimum) {
                 found.push(format!(
                     "{place}: holds fewer members than the least number"
@@ -411,5 +495,42 @@ mod tests {
             .unwrap_err(),
             ["the value: the schema's reference cannot be followed"]
         );
+    }
+
+    #[test]
+    fn numbers_are_compared_exactly() {
+        let at_least = json!({ "type": "integer", "minimum": 9007199254740993_u64 });
+        assert!(check(&at_least, &json!(9007199254740992_u64)).is_err());
+        assert_eq!(check(&at_least, &json!(9007199254740993_u64)), Ok(()));
+        let below = json!({ "exclusiveMaximum": 9007199254740993_u64 });
+        assert!(check(&below, &json!(9007199254740993_u64)).is_err());
+        assert_eq!(check(&below, &json!(9007199254740992_u64)), Ok(()));
+        // An integer and a float compare as numbers.
+        assert!(check(&json!({ "minimum": 1.5 }), &json!(1)).is_err());
+        assert_eq!(check(&json!({ "minimum": 1.5 }), &json!(2)), Ok(()));
+        assert!(check(&json!({ "maximum": 2 }), &json!(2.25)).is_err());
+        assert!(check(&json!({ "exclusiveMinimum": -1 }), &json!(-1.0)).is_err());
+    }
+
+    #[test]
+    fn a_keyword_whose_value_is_not_of_its_form_is_unsupported() {
+        for schema in [
+            json!({ "anyOf": "bad" }),
+            json!({ "oneOf": [] }),
+            json!({ "allOf": [1] }),
+            json!({ "properties": "bad" }),
+            json!({ "properties": { "a": 1 } }),
+            json!({ "required": [1] }),
+            json!({ "type": 1 }),
+            json!({ "enum": "a" }),
+            json!({ "minLength": -1 }),
+            json!({ "maxItems": 1.5 }),
+            json!({ "minimum": "1" }),
+            json!({ "items": 1 }),
+            json!({ "$defs": { "a": 1 } }),
+            json!({ "properties": { "a": { "anyOf": "bad" } } }),
+        ] {
+            assert!(unsupported(&schema).is_some(), "{schema}");
+        }
     }
 }
