@@ -16,7 +16,8 @@ pending-event work can start after Gate A.
 M8.1 first. M8.2, M8.4 to M8.6, and M8.8 own different modules and run at
 the same time. M8.3 needs M8.8, and M8.8 needs nothing from M8.3.
 M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
-[M7.12](m7-compiler.md). M8.7 last.
+[M7.12](m7-compiler.md). M8.12 needs M8.4 and M8.9. M8.13 needs M8.3,
+M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 
 ### M8.1 Tests in browsers
 
@@ -97,23 +98,20 @@ M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
   the browser's network record and not from a bundle built for the test,
   and it runs in continuous integration.
 
-### M8.6 Trusted actions and guest frames
+### M8.6 Trusted actions
 
 - [ ] **Goal.** A trusted action's arguments are built by the server from
       what it showed, and its gesture evidence comes from something the
-      server did not construct. A guest frame is an opaque function with
-      declared inputs and outputs.
+      server did not construct.
 - **Needs.** Nothing more. The rulings on verifying a trusted action, on
-  gesture evidence, on the check in the browser, and on guest frames are in
+  gesture evidence, and on the check in the browser are in
   [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
-- **Read first.** Client and rendering: "Trusted actions", "Guest frames".
-  Labels and policy: LABEL-25 to LABEL-28.
+- **Read first.** Client and rendering: "Trusted actions". Labels and
+  policy: LABEL-25 to LABEL-28.
 - **Files owned.** `runtime/row-client/src/trusted/` and the matching
   checks in `runtime/core/kernel/`, under the correspondence gate.
-- **Tests.** T-CLIENT-16, in a browser: a guest that tries to fetch a URL
-  is blocked by the browser. After a confidential value is delivered to a
-  guest, a message from it to a less restricted destination is refused. A
-  guest that sends events faster than the cap is held to the cap.
+- **Tests.** T-LABEL-11, T-CLIENT-24, and T-CLIENT-27, and the cases of
+  T-CLIENT-20 and T-LABEL-38 for evidence.
 
 ### M8.8 The UI package and the shell without the replaced packages
 
@@ -188,6 +186,49 @@ M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
 - **Files owned.** `runtime/row-client/src/source/`.
 - **Tests.** T-CLIENT-22.
 
+### M8.12 Presence
+
+- [ ] **Goal.** A presence field of a compiled pattern: the client applies
+      and publishes a session's own value with no event, the server host
+      relays each room's entries within its bounds, and a view's last
+      stage reads them. The text field's room of M8.9 becomes one room
+      among these.
+- **Needs.** M8.4 for predictions, and M8.9 for the relay it generalizes.
+- **Read first.** Client and rendering: "Presence". Server host:
+  "Presence". Labels and policy: LABEL-106. Pattern language: LANG-130 to
+  LANG-132.
+- **Files owned.** `runtime/row-client/src/presence/`, and the relay in
+  `runtime/core/server/src/presence/`, which M8.9 hands over.
+- **Rules.** The relay holds nothing but the latest value of each entry,
+  and keeps a set of changed entries for each receiver and no queue.
+- **Tests.** T-CLIENT-28, T-LABEL-41, and T-SERVER-17.
+
+### M8.13 Guest frames
+
+- [ ] **Goal.** A guest declared with a contract runs in a sandboxed
+      frame: the host builds the frame from the bundle's files, speaks
+      version 1 of the bridge, keeps the frame's label, and gives the
+      guest its inputs, rows through windows, verbs with outcomes,
+      presence, and, where the contract asks, the viewer and the
+      participants. The authoring package ships the guest module and a
+      host for tests.
+- **Needs.** M8.3, M8.4, M8.12, and [M7.10](m7-compiler.md) for files in
+  a bundle.
+- **Read first.** Client and rendering: "Guest frames". Pattern language:
+  LANG-133 to LANG-135. Compiler and plan: PLAN-104. Labels and policy:
+  LABEL-107.
+- **Files owned.** `runtime/row-client/src/guest/`, the guest module and
+  the host for tests under `base/pattern-language/guest/`, and the
+  file route in `runtime/core/server/src/files/`. Changes to
+  `runtime/ui/src/v2/components/cf-iframe/` are limited to what the
+  frame's construction needs.
+- **Rules.** Nothing of the earlier bridge is kept: no cell, no path, no
+  SQLite. The gate that holds a committed guest script to its source,
+  `deno task check-iframe-bundles`, covers the guests of compiled
+  patterns in this repository, and each is built with the guest module.
+- **Tests.** T-CLIENT-16, T-CLIENT-29, and T-CLIENT-30, in each supported
+  browser.
+
 ### M8.7 The figures
 
 - [ ] **Goal.** Every end-to-end target, on compiled patterns, in browsers,
@@ -203,6 +244,8 @@ M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
 - M8.9 is merged with T-CLIENT-21 passing, and the shared-text targets
   hold with five people typing.
 - M8.11 is merged with T-CLIENT-22 passing.
+- M8.12 is merged with T-CLIENT-28 and T-SERVER-17 passing.
+- M8.13 is merged with T-CLIENT-16, T-CLIENT-29, and T-CLIENT-30 passing.
 - The three end-to-end rows of
   [the mixed-kind targets](../../specs/compiled-row-runtime/01-targets-and-measurement.md#mixed-kind-targets)
   hold in browsers on the mixed list and the mixed board. These two run
@@ -217,4 +260,4 @@ M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
 - The WebAssembly build is within its size and start budget, and the
   JavaScript loaded before the first screen is under its ceiling
   (T-CLIENT-15).
-- M8.6 is merged with T-CLIENT-16 passing in a browser.
+- M8.6 is merged with T-CLIENT-24 and T-CLIENT-27 passing in a browser.

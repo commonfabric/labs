@@ -147,8 +147,9 @@ has parts that need different providers, each package names its part.
 - **Files owned.** `runtime/core/harness/store/`,
   `runtime/core/harness/loop/`.
 - **Rules.** The gateway's trait and the provider's trait are merged
-  first, so that H.4 can start. The loop crate's manifest lists the records crate,
-  the store crate, and the kernel (AGENT-2). A label operation is a call
+  first, so that H.4 can start. The loop crate's manifest lists the
+  records crate, the store crate, and the kernel (AGENT-2). A label
+  operation is a call
   of the kernel (AGENT-3). The loop holds no text for a named tool. The
   crates are tested here by unit tests with a provider and a gateway
   written in the tests. The kit's scenarios run from H.5, when a binary

@@ -107,9 +107,10 @@ and 22. 13 depends on these as well. 25 depends on 08, 12, 13, 21, and 22. 24
 states no requirement and maps each surface's needs onto 09 to 23 and 25.
 
 26 to 29 specify the agent harness as a program. 26 depends on 08, 10, 19,
-20, and 22, and lists what it needs from them that they do not yet state. 27 depends on 26, and on 19, 20, and 22 for the provider that
-reaches the engine. 28 depends on 26 and 27, and on 10 for requests from
-patterns. 29 states what 26 to 28 are held to and depends on 01 and 14.
+20, and 22, and lists what it needs from them that they do not yet state.
+27 depends on 26, and on 19, 20, and 22 for the provider that reaches the
+engine. 28 depends on 26 and 27, and on 10 for requests from patterns. 29
+states what 26 to 28 are held to and depends on 01 and 14.
 
 These documents sit beside the specification:
 

@@ -83,8 +83,14 @@ export async function reviewSend(
   const { root, chat, space, signers } = demo;
   if (!chat) throw new Error("Expected an endorsed room");
   const { instanceId: instance, planHash } = root;
-  const { send: { verb, template, action }, session, draft, rows, holes } =
-    chat;
+  const {
+    send: { verb, template, action },
+    session,
+    draft,
+    editing,
+    rows,
+    holes,
+  } = chat;
   const response = receive(socket);
   socket.send(
     encodeSpaceMessage({
@@ -132,13 +138,19 @@ export async function reviewSend(
   );
   return (body: string): EventMessage => {
     const writer = new FrameWriter("payload");
-    writer.u32(1);
+    const row = Uint8Array.fromHex(rows[user]);
+    writer.u32(2);
     writer.u8(10);
     writer.u32(session);
-    writer.bytes(Uint8Array.fromHex(rows[user]));
+    writer.bytes(row);
     writer.u32(draft);
     writer.u8(4);
     writer.text(body);
+    writer.u8(10);
+    writer.u32(session);
+    writer.bytes(row);
+    writer.u32(editing);
+    writer.u8(0);
     return {
       kind: "event",
       space,
