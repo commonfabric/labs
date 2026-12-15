@@ -6114,22 +6114,14 @@ export class PieceController<T = unknown> {
               validateArgumentLinks: options?.dangerouslyAllowIncompatibleSchema
                 ? undefined
                 : (argumentCell, argumentSchema) =>
-                  assertSuppliedLinkSchemasCompatible(
-                    suppliedLinks(argumentCell.getRaw()),
-                    argumentSchema,
+                  assertPieceSourceRetainedLinksCompatible(
                     argumentCell,
+                    argumentSchema,
                     this.#pieces,
-                    {
-                      // Same narrowing as the assertion above: this validator
-                      // arm exists only without the flag, where the load
-                      // succeeded.
-                      priorArgumentSchema: previousPattern!.argumentSchema,
-                      // `applySetupState` rewrites the argument from
-                      // `getRaw()`, so every retained link's envelope is
-                      // written back unchanged. Anything newly staged still
-                      // faces the full rebuild rules.
-                      linksPreservedVerbatim: true,
-                    },
+                    // Same narrowing as the assertion above: this validator
+                    // arm exists only without the flag, where the load
+                    // succeeded.
+                    previousPattern!.argumentSchema,
                   ),
               repository: options?.repository,
               sourceTransition: transition,
@@ -6464,6 +6456,16 @@ async function loadSourceRoot(
   }
 }
 
+/**
+ * Validate the links a piece's retained argument holds against a candidate's
+ * argument schema, as a source update and its check both do. The refusal
+ * opens with `RETAINED_INPUT_COMPATIBILITY_PREFIX`, which
+ * {@link isPieceSourceCompatibilityRefusal} reads as a compatibility refusal.
+ * The links are proved as kept verbatim: an update's `applySetupState`
+ * rewrites the argument from `getRaw()`, so every retained link's envelope is
+ * written back unchanged. Anything newly staged still faces the full rebuild
+ * rules.
+ */
 function assertPieceSourceRetainedLinksCompatible(
   argumentCell: Cell<unknown>,
   candidateSchema: JSONSchema,
