@@ -741,10 +741,11 @@ fn t_run_6_a_sent_event_is_the_stored_event_without_what_a_caller_is_never_sent(
         kinds.insert(event.body.kind());
 
         // The members the stored record has and the sent one lacks: the
-        // labels, each raw record, how a resource is found, and the stamps
-        // of the event and of a report in it.
+        // labels, each raw record, how a resource is found, the operator's
+        // detail of a failure, and the stamps of the event and of a report
+        // in it.
         let mut expected = document.clone();
-        without_members(&mut expected, &["raw", "labels", "locator"]);
+        without_members(&mut expected, &["raw", "labels", "locator", "detail"]);
         expected.as_object_mut().unwrap().remove("schema");
         if let Some(report) = expected.pointer_mut("/body/report") {
             report.as_object_mut().unwrap().remove("schema");
@@ -922,7 +923,8 @@ fn t_run_6_no_message_of_the_control_protocol_can_hold_what_an_export_alone_hold
         assert!(!asked.contains(*name), "a request can hold a `{name}`");
     }
     // Nothing the harness sends can hold a profile, and so none can hold a
-    // mount, how a tool endpoint is reached, or a secret.
+    // mount, how a tool endpoint is reached, or a secret. None can hold a
+    // stored failure, which has the operator's detail (AGENT-14).
     for name in [
         "Profile",
         "Mount",
@@ -930,6 +932,8 @@ fn t_run_6_no_message_of_the_control_protocol_can_hold_what_an_export_alone_hold
         "EndpointAddress",
         "Secret",
         "PromptEvidence",
+        "Failure",
+        "RunOutcome",
     ] {
         assert!(
             !sent.contains(name),
@@ -946,6 +950,10 @@ fn t_run_6_no_message_of_the_control_protocol_can_hold_what_an_export_alone_hold
         );
         assert!(!asked_members.contains(member), "a request has `{member}`");
     }
+    assert!(
+        !sent_members.contains("detail"),
+        "a message the harness sends has `detail`"
+    );
 
     // The one label the harness sends is the session's ceiling (RUN-10).
     assert_eq!(sent_labels, ["SessionState.ceiling"]);

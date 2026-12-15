@@ -5108,6 +5108,47 @@
       ],
       "description": "A stored event as a caller is sent it (RUN-10)."
     },
+    "SentFailure": {
+      "description": "A failure of a run as a caller is sent it: without the operator's detail, which is free text and stays in the store and in an export (AGENT-14, RUN-10).",
+      "properties": {
+        "boundary": {
+          "$ref": "#/$defs/Boundary",
+          "description": "The boundary that failed."
+        },
+        "class": {
+          "$ref": "#/$defs/Class",
+          "description": "The class of the failure."
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LimitName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The limit the run ended at (AGENT-10)."
+        },
+        "message": {
+          "description": "What failed, in words a caller may be shown.",
+          "type": "string"
+        },
+        "owed": {
+          "description": "What the run still owed when it failed for owing it (AGENT-15).",
+          "items": {
+            "$ref": "#/$defs/Owed"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "class",
+        "boundary",
+        "message"
+      ],
+      "type": "object"
+    },
     "SentModelMessage": {
       "description": "A complete message of a model as a caller is sent it: its text, and a summary of the input of each tool call.",
       "properties": {
@@ -5159,7 +5200,7 @@
       "type": "object"
     },
     "SentReport": {
-      "description": "The terminal report of a run as a caller is sent it (RUN-10). It names each resource by its kind, how long it is kept, and how it is removed.",
+      "description": "The terminal report of a run as a caller is sent it (RUN-10). It names each resource by its kind, how long it is kept, and how it is removed, and a failure without the operator's detail.",
       "properties": {
         "children": {
           "description": "The run's children.",
@@ -5177,7 +5218,7 @@
           "description": "The session's enforcement mode (AGENT-33)."
         },
         "outcome": {
-          "$ref": "#/$defs/RunOutcome",
+          "$ref": "#/$defs/SentRunOutcome",
           "description": "How the run ended."
         },
         "reduced_assurance": {
@@ -5262,6 +5303,65 @@
         "report"
       ],
       "type": "object"
+    },
+    "SentRunOutcome": {
+      "description": "How a run ended, as a caller is sent it.",
+      "oneOf": [
+        {
+          "description": "The run completed.",
+          "properties": {
+            "message": {
+              "description": "The model's last message.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "result": {
+              "description": "The result the run supplied with `submit_result`."
+            },
+            "state": {
+              "const": "completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The run failed.",
+          "properties": {
+            "failure": {
+              "$ref": "#/$defs/SentFailure",
+              "description": "The failure."
+            },
+            "state": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "failure"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The run was canceled.",
+          "properties": {
+            "state": {
+              "const": "cancelled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "SentToolCall": {
       "description": "The record of a tool call as a caller is sent it (AGENT-51): what the model was shown of the outcome, and what was decided about the call.",

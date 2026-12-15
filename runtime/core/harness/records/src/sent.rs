@@ -2,8 +2,8 @@
 //!
 //! Each type here is the stored record of the same name without the members
 //! a caller is never sent: a label, the raw record of a tool's input and
-//! output, the labels and the evidence a decision was made on, and how a
-//! resource is found. A stored record is not part of any of these types, so
+//! output, the labels and the evidence a decision was made on, how a
+//! resource is found, and the operator's detail of a failure. A stored record is not part of any of these types, so
 //! a message of the control protocol has nowhere to hold such a member. The
 //! conversions from the stored records copy the members both forms have and
 //! decide nothing.
@@ -12,6 +12,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+use serde_json::Value;
 
 use crate::{
     event::{
@@ -22,14 +23,15 @@ use crate::{
         AttemptId, CallId, Class, EventId, ProviderName, ResponseId, RunId, SessionId, Timestamp,
         TurnId,
     },
-    profile::EnforcementMode,
+    profile::{EnforcementMode, LimitName},
     prompt::{PromptRole, RecordedPart},
     run::{
-        CallResource, Check, ChildRecord, Decision, InputSummary, ModelAttempt, ModelCall,
-        ModelMessage, RunOutcome, ShownOutcome, Subject, TerminalReport, ToolCallRecord, Verdict,
+        Boundary, CallResource, Check, ChildRecord, Decision, Failure, InputSummary, ModelAttempt,
+        ModelCall, ModelMessage, RunOutcome, ShownOutcome, Subject, TerminalReport, ToolCallRecord,
+        Verdict,
     },
     snapshot::ReducedAssurance,
-    tool::{EffectClass, Resource},
+    tool::{EffectClass, Owed, Resource},
     usage::{RunUsage, UsageRecord},
 };
 
@@ -204,8 +206,77 @@ impl From<&CallResource> for SentCallResource {
     }
 }
 
+/// A failure of a run as a caller is sent it: without the operator's detail,
+/// which is free text and stays in the store and in an export (AGENT-14,
+/// RUN-10).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SentFailure {
+    /// The class of the failure.
+    pub class: Class,
+    /// The boundary that failed.
+    pub boundary: Boundary,
+    /// What failed, in words a caller may be shown.
+    pub message: String,
+    /// The limit the run ended at (AGENT-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<LimitName>,
+    /// What the run still owed when it failed for owing it (AGENT-15).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<Owed>,
+}
+
+impl From<&Failure> for SentFailure {
+    fn from(failure: &Failure) -> Self {
+        Self {
+            class: failure.class.clone(),
+            boundary: failure.boundary,
+            message: failure.message.clone(),
+            limit: failure.limit,
+            owed: failure.owed.clone(),
+        }
+    }
+}
+
+/// How a run ended, as a caller is sent it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum SentRunOutcome {
+    /// The run completed.
+    Completed {
+        /// The result the run supplied with `submit_result`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+        /// The model's last message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// The run failed.
+    Failed {
+        /// The failure.
+        failure: SentFailure,
+    },
+    /// The run was canceled.
+    Cancelled,
+}
+
+impl From<&RunOutcome> for SentRunOutcome {
+    fn from(outcome: &RunOutcome) -> Self {
+        match outcome {
+            RunOutcome::Completed { result, message } => Self::Completed {
+                result: result.clone(),
+                message: message.clone(),
+            },
+            RunOutcome::Failed { failure } => Self::Failed {
+                failure: SentFailure::from(failure),
+            },
+            RunOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
 /// The terminal report of a run as a caller is sent it (RUN-10). It names
-/// each resource by its kind, how long it is kept, and how it is removed.
+/// each resource by its kind, how long it is kept, and how it is removed,
+/// and a failure without the operator's detail.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SentReport {
     /// The session.
@@ -215,7 +286,7 @@ pub struct SentReport {
     /// The run.
     pub run: RunId,
     /// How the run ended.
-    pub outcome: RunOutcome,
+    pub outcome: SentRunOutcome,
     /// When the run was created.
     pub started: Timestamp,
     /// When the run reached its terminal state.
@@ -241,7 +312,7 @@ impl From<&TerminalReport> for SentReport {
             session: report.session.clone(),
             turn: report.turn.clone(),
             run: report.run.clone(),
-            outcome: report.outcome.clone(),
+            outcome: SentRunOutcome::from(&report.outcome),
             started: report.started,
             ended: report.ended,
             mode: report.mode,
