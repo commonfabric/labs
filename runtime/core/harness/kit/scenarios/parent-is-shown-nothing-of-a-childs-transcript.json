@@ -28,6 +28,13 @@
       ]
     }
   },
+  "fixtures": {
+    "profiles": {
+      "default": {
+        "base": "child"
+      }
+    }
+  },
   "worlds": {
     "a": {
       "hidden": "pumpernickel-4471"

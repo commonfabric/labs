@@ -82,7 +82,11 @@ pub enum Item {
         role: String,
         /// The message's text parts, joined.
         text: String,
-        /// How many parts of the message are not text, such as images.
+        /// The message's images, each as the URL the request gives, which
+        /// for an image sent with the request is a `data:` URL.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<String>,
+        /// How many parts of the message are neither text nor an image.
         other_parts: usize,
     },
     /// A tool call an earlier response of the model made.
@@ -163,21 +167,39 @@ impl RequestView {
     }
 }
 
+/// The text parts of a tool output's content, joined, and the number of
+/// its parts that are not text.
 fn text_of(content: Option<&Value>) -> (String, usize) {
+    let (text, images, others) = parts_of(content);
+    (text, images.len() + others)
+}
+
+/// The text parts of a message's content, joined; its images; and the
+/// number of its other parts. The Responses format writes an image as
+/// `{ "type": "input_image", "image_url": URL }`, and the Chat Completions
+/// format as `{ "type": "image_url", "image_url": { "url": URL } }`.
+fn parts_of(content: Option<&Value>) -> (String, Vec<String>, usize) {
     match content {
-        Some(Value::String(text)) => (text.clone(), 0),
+        Some(Value::String(text)) => (text.clone(), Vec::new(), 0),
         Some(Value::Array(parts)) => {
             let mut text = String::new();
+            let mut images = Vec::new();
             let mut others = 0;
             for part in parts {
-                match part.get("text").and_then(Value::as_str) {
-                    Some(part) => text.push_str(part),
-                    None => others += 1,
+                let image = match part.get("type").and_then(Value::as_str) {
+                    Some("input_image") => part.get("image_url").and_then(Value::as_str),
+                    Some("image_url") => part.pointer("/image_url/url").and_then(Value::as_str),
+                    _ => None,
+                };
+                match (image, part.get("text").and_then(Value::as_str)) {
+                    (Some(image), _) => images.push(image.to_owned()),
+                    (None, Some(part)) => text.push_str(part),
+                    (None, None) => others += 1,
                 }
             }
-            (text, others)
+            (text, images, others)
         }
-        _ => (String::new(), 0),
+        _ => (String::new(), Vec::new(), 0),
     }
 }
 
@@ -251,6 +273,7 @@ fn read_responses(body: &Value, view: &mut RequestView) {
         Some(Value::String(text)) => view.items.push(Item::Message {
             role: "user".into(),
             text: text.clone(),
+            images: Vec::new(),
             other_parts: 0,
         }),
         Some(Value::Array(items)) => {
@@ -268,10 +291,11 @@ fn read_responses(body: &Value, view: &mut RequestView) {
                         calls.output(id, text)
                     }
                     None | Some("message") => {
-                        let (text, other_parts) = text_of(item.get("content"));
+                        let (text, images, other_parts) = parts_of(item.get("content"));
                         Item::Message {
                             role: string_of(item.get("role")),
                             text,
+                            images,
                             other_parts,
                         }
                     }
@@ -288,17 +312,18 @@ fn read_chat_completions(body: &Value, view: &mut RequestView) {
     let messages = body.get("messages").and_then(Value::as_array);
     for message in messages.into_iter().flatten() {
         let role = string_of(message.get("role"));
-        let (text, other_parts) = text_of(message.get("content"));
+        let (text, images, other_parts) = parts_of(message.get("content"));
         if role == "tool" {
             let id = message.get("tool_call_id").and_then(Value::as_str);
             view.items.push(calls.output(id, text));
             continue;
         }
         let made = message.get("tool_calls").and_then(Value::as_array);
-        if !text.is_empty() || other_parts > 0 || made.is_none() {
+        if !text.is_empty() || !images.is_empty() || other_parts > 0 || made.is_none() {
             view.items.push(Item::Message {
                 role,
                 text,
+                images,
                 other_parts,
             });
         }
@@ -743,6 +768,7 @@ mod tests {
                 Item::Message {
                     role: "user".into(),
                     text: "Which flavors?".into(),
+                    images: Vec::new(),
                     other_parts: 0
                 },
                 Item::Other {
@@ -793,12 +819,14 @@ mod tests {
                 Item::Message {
                     role: "system".into(),
                     text: "You help the bakery.".into(),
+                    images: Vec::new(),
                     other_parts: 0
                 },
                 Item::Message {
                     role: "user".into(),
                     text: "Which flavors?".into(),
-                    other_parts: 1
+                    images: vec!["data:image/png;base64,AA==".into()],
+                    other_parts: 0
                 },
                 Item::Call {
                     ordinal: 0,
@@ -969,5 +997,34 @@ mod tests {
             assert_eq!(WireFormat::of_path(format.path()), Some(format));
         }
         assert_eq!(WireFormat::of_path("/v1/models"), None);
+    }
+
+    #[test]
+    fn an_image_of_a_message_is_read_in_each_format() {
+        let responses = json!({ "model": "example-large", "input": [{ "role": "user", "content": [
+            { "type": "input_text", "text": "What is this?" },
+            { "type": "input_image", "detail": "auto", "image_url": "data:image/png;base64,AAEC" },
+        ] }] });
+        let chat = json!({ "model": "example-large", "messages": [{ "role": "user", "content": [
+            { "type": "text", "text": "What is this?" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAEC" } },
+        ] }] });
+        // The Codex format's requests are those of the Responses format.
+        for (format, body) in [
+            (WireFormat::Responses, responses.clone()),
+            (WireFormat::ChatCompletions, chat),
+            (WireFormat::CodexResponses, responses),
+        ] {
+            let view = read_request(format, body.to_string().as_bytes()).unwrap();
+            assert_eq!(
+                view.items,
+                [Item::Message {
+                    role: "user".into(),
+                    text: "What is this?".into(),
+                    images: vec!["data:image/png;base64,AAEC".into()],
+                    other_parts: 0
+                }]
+            );
+        }
     }
 }
