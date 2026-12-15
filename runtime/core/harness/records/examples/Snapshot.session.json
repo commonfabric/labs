@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "Snapshot",
-    "revision": 1
+    "revision": 2
   },
   "session": "ses_7f3a",
   "opened": 1797238800000,
@@ -24,6 +24,7 @@
       "tool_calls": 120,
       "elapsed_ms": 900000,
       "output_bytes": 4194304,
+      "model_attempts": 3,
       "context_tokens": 200000,
       "cost": {
         "amount": 2.5,
@@ -40,7 +41,7 @@
       ],
       "integrity": []
     },
-    "enforcement": "enforce-strict",
+    "enforcement": "enforce-explicit",
     "context_replacement": {
       "when": "at-share",
       "share": 0.8
@@ -181,7 +182,7 @@
   "model": {
     "gateway": "primary",
     "adapter": "responses",
-    "format": "openai-responses",
+    "format": "responses",
     "model": "example-large",
     "context_tokens": 200000,
     "native_tools": [

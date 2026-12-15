@@ -15,6 +15,20 @@ use crate::{
     tool::ToolDescriptor,
 };
 
+/// The wire format a gateway adapter speaks to its gateway (AGENT-21). A
+/// session's configuration states it, and it is never inferred from a
+/// model's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireFormat {
+    /// The OpenAI Responses format.
+    Responses,
+    /// The OpenAI chat completions format.
+    ChatCompletions,
+    /// The Codex Responses stream.
+    CodexResponses,
+}
+
 /// The model a session uses, with what the adapter reports of it (AGENT-20,
 /// AGENT-21).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -24,7 +38,7 @@ pub struct ModelSnapshot {
     /// The gateway adapter.
     pub adapter: String,
     /// The wire format the adapter speaks to the gateway.
-    pub format: String,
+    pub format: WireFormat,
     /// The model's name.
     pub model: String,
     /// The model's context size in tokens, where the adapter reports one.

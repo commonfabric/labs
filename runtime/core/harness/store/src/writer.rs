@@ -86,6 +86,10 @@ pub(crate) enum Command {
         rows: Vec<Row>,
         marks: Vec<Mark>,
         turn_key: Option<(String, String, String)>,
+        /// The turn the events belong to, and the captures of commands it
+        /// was started with, which are committed with the events
+        /// (AGENT-50).
+        captures: Option<(String, Vec<String>)>,
     },
     Handles {
         no: i64,
@@ -230,6 +234,7 @@ impl Writer {
                     rows,
                     marks,
                     turn_key,
+                    captures,
                 } => {
                     if events_left.is_some_and(|left| left < rows.len() as u64) {
                         events_left = Some(0);
@@ -255,6 +260,15 @@ impl Writer {
                              VALUES (?1, ?2, ?3, ?4)",
                             params![no, turn_key, turn, run],
                         )?;
+                    }
+                    if let Some((turn, captures)) = captures {
+                        for capture in captures {
+                            transaction.execute(
+                                "INSERT OR IGNORE INTO capture (id, session, turn)
+                                 VALUES (?1, ?2, ?3)",
+                                params![capture, no, turn],
+                            )?;
+                        }
                     }
                     owed.push(Owed::Durable(id, last + 1));
                 }

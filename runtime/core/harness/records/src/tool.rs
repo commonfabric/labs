@@ -4,6 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use commonfabric_core_kernel as kernel;
+
 use crate::{
     ids::{CallId, Class, Digest, RunId, SessionId, Timestamp, ToolName},
     label::Label,
@@ -29,7 +31,13 @@ pub enum TrustKind {
 }
 
 /// The effect class of one call (TOOL-2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+///
+/// The classes are ordered by how far a call's effect reaches: `read`, then
+/// `change`, then `external`. A call passes under a class when its own class
+/// is not greater (AGENT-55).
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum EffectClass {
     /// The call changes nothing.
@@ -53,6 +61,19 @@ pub enum ToolEffect {
     /// The class depends on the input, and the provider states it for each
     /// call before the gate.
     ByInput,
+}
+
+impl ToolEffect {
+    /// The widest class a call of the tool can have: the class the
+    /// descriptor states, and `external` for a tool whose class depends on
+    /// the input.
+    pub fn widest(self) -> EffectClass {
+        match self {
+            Self::Read => EffectClass::Read,
+            Self::Change => EffectClass::Change,
+            Self::External | Self::ByInput => EffectClass::External,
+        }
+    }
 }
 
 /// Where a tool runs (TOOL-11).
@@ -306,6 +327,115 @@ pub struct Resource {
     pub removal: String,
 }
 
+/// Where content came from, as a provider states it: the origin the kernel
+/// reads for an external ingest (TOOL-8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum IngestSource {
+    /// A message of a channel.
+    Channel {
+        /// The channel.
+        channel: String,
+        /// Who the channel delivers to.
+        audience: String,
+        /// Who sent the message.
+        sender: String,
+    },
+    /// A fetch of a URL.
+    UrlFetch {
+        /// The URL that was asked for.
+        url: String,
+        /// The URL that answered, after every redirect.
+        final_url: String,
+    },
+    /// A revision of a repository.
+    Pinned {
+        /// The repository's URL.
+        url: String,
+        /// The commit.
+        commit_sha: String,
+    },
+    /// A tool of a skill.
+    Tool {
+        /// The skill.
+        skill: String,
+        /// The endpoint that answered.
+        endpoint: String,
+        /// Who the endpoint answers.
+        audience: String,
+    },
+}
+
+impl From<IngestSource> for kernel::IngestOrigin {
+    fn from(source: IngestSource) -> Self {
+        match source {
+            IngestSource::Channel {
+                channel,
+                audience,
+                sender,
+            } => Self::Channel {
+                channel,
+                audience,
+                sender,
+            },
+            IngestSource::UrlFetch { url, final_url } => Self::UrlFetch { url, final_url },
+            IngestSource::Pinned { url, commit_sha } => {
+                Self::Pinned(kernel::PinnedSource { url, commit_sha })
+            }
+            IngestSource::Tool {
+                skill,
+                endpoint,
+                audience,
+            } => Self::Tool {
+                skill,
+                endpoint,
+                audience,
+            },
+        }
+    }
+}
+
+/// The origin a provider states for an outcome's content. The loop reads it
+/// for a provider whose trust kind is labeled by origin, and assigns the
+/// label the kernel gives an external ingest of it (TOOL-8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StatedOrigin {
+    /// Where the content came from.
+    pub origin: IngestSource,
+    /// The origin the provider authenticated, which the kernel compares with
+    /// `origin`. A fetch of a URL authenticates none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticated: Option<IngestSource>,
+    /// When the provider received the content, as RFC 3339 in UTC.
+    pub received_at: String,
+    /// The SHA-256 digest of the content.
+    pub value_digest: Digest,
+}
+
+/// A tool as a provider describes it: the descriptor's members, and the
+/// label of the description. A description enters the model's context, so
+/// its label joins the conversation's, and a tool whose description is above
+/// the ceiling is not offered (AGENT-28).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DescribedTool {
+    /// The descriptor.
+    #[serde(flatten)]
+    pub descriptor: ToolDescriptor,
+    /// The label of the description. What the loop does with it depends on
+    /// the provider's trust kind, as for an outcome's label (TOOL-8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<Label>,
+}
+
+impl From<ToolDescriptor> for DescribedTool {
+    fn from(descriptor: ToolDescriptor) -> Self {
+        Self {
+            descriptor,
+            label: None,
+        }
+    }
+}
+
 /// The outcome of a tool call, as a provider returns it (TOOL-6).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolOutcome {
@@ -330,6 +460,38 @@ pub struct ToolOutcome {
     /// Anything durable the call created outside the session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<Resource>,
+    /// The origin the provider states for the outcome's content, which the
+    /// loop reads for a provider that is labeled by origin and for no other
+    /// (TOOL-8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<StatedOrigin>,
+    /// The receipts the outcome supplies, by name. A run that owed one of
+    /// them owes it no longer (AGENT-15).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<String>,
+    /// The tools of the session that the provider describes again, because
+    /// the plan behind them changed (TOOL-18). The loop ignores one whose
+    /// name the session does not hold from this provider (TOOL-4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub described: Vec<DescribedTool>,
+}
+
+impl ToolOutcome {
+    /// An outcome with the disposition `disposition` and nothing else.
+    pub fn of(disposition: Disposition) -> Self {
+        Self {
+            disposition,
+            view: None,
+            raw: None,
+            label: None,
+            referents: Vec::new(),
+            usage: None,
+            resources: Vec::new(),
+            origin: None,
+            receipts: Vec::new(),
+            described: Vec::new(),
+        }
+    }
 }
 
 /// Whether what a provider depends on is reachable (TOOL-10).

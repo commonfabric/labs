@@ -1,9 +1,9 @@
 //! The failures the loop itself states, and what stops a run.
 
-use harness_records::{Boundary, Class, Failure, LimitName, Owed};
+use harness_records::{Boundary, Class, Failure, LimitName, LoopClass, Owed};
 use harness_store::StoreError;
 
-use crate::{owed_to_records::class, provider::Fault};
+use crate::provider::Fault;
 
 /// What stops a run before its model has finished the turn.
 #[derive(Debug)]
@@ -63,7 +63,11 @@ pub(crate) fn caller(class: Class, message: impl Into<String>) -> Failure {
 pub(crate) fn store(error: StoreError) -> Failure {
     Failure {
         detail: Some(error.to_string()),
-        ..failure(class::store(), Boundary::Store, "The store failed.")
+        ..failure(
+            LoopClass::Store.into(),
+            Boundary::Store,
+            "The store failed.",
+        )
     }
 }
 
@@ -72,8 +76,8 @@ pub(crate) fn limit(name: LimitName) -> Failure {
     Failure {
         limit: Some(name),
         ..failure(
-            class::limit(),
-            Boundary::Configuration,
+            LoopClass::Limit.into(),
+            Boundary::Run,
             "The run reached one of its limits.",
         )
     }
@@ -84,8 +88,8 @@ pub(crate) fn owed(owed: Vec<Owed>) -> Failure {
     Failure {
         owed,
         ..failure(
-            class::owed(),
-            Boundary::Configuration,
+            LoopClass::Owed.into(),
+            Boundary::Run,
             "The model stopped while the run owed something.",
         )
     }
@@ -96,7 +100,7 @@ pub(crate) fn corrupt(what: impl Into<String>) -> Failure {
     Failure {
         detail: Some(what.into()),
         ..failure(
-            class::store(),
+            LoopClass::Store.into(),
             Boundary::Store,
             "A record of the session cannot be read.",
         )

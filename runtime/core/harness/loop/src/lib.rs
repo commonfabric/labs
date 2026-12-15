@@ -20,7 +20,6 @@ mod failure;
 pub mod gateway;
 mod handles;
 mod labels;
-pub mod owed_to_records;
 pub mod provider;
 mod run;
 mod schema_check;
@@ -33,8 +32,6 @@ pub use gateway::{
     Attachments, ContextCall, ContextItem, Gateway, GatewayFailure, Gateways, ModelRequest,
     ModelResponse, ModelSupport, NativeTool, OfferedTool, Parts, Purpose, RequestedCall,
 };
-pub use provider::{
-    Call, Fault, Files, Opening, Progress, Provider, Providers, Reference, Returned,
-};
+pub use provider::{Call, Fault, Files, Opening, Progress, Provider, Providers, Reference};
 pub use session::{Harness, OpenRequest, Opened, RunView, Started, TurnStart};
 pub use signal::{BoxFuture, Canceled, Clock};

@@ -6,7 +6,6 @@
 
 mod support;
 
-use harness_loop::Returned;
 use harness_records::{
     Class, Content, Disposition, FieldReferent, HandleSource, Label, PromptRole, ReferencePosition,
     Referent, Resource, Span, ToolEffect, ToolOutcome,
@@ -365,7 +364,8 @@ async fn agent_38_a_withheld_value_passes_by_handle_to_a_tool_that_may_hold_it()
                 // The tool is given the value with its label.
                 let held = call.references[0].held.as_ref().unwrap();
                 let text = format!("held under {:?}", held.label);
-                let returned: Returned = outcome(&text, Some(Label::default())).into();
+                let returned: harness_records::ToolOutcome =
+                    outcome(&text, Some(Label::default())).into();
                 Ok(returned)
             }),
         ],

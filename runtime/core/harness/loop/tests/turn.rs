@@ -9,12 +9,13 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use commonfabric_core_kernel as kernel;
-use harness_loop::{ContextItem, Fault, ModelResponse, TurnStart, owed_to_records::StatedOrigin};
+use harness_loop::{ContextItem, Fault, ModelResponse, TurnStart};
 use harness_records::{
     Attachment, Attribution, AttributionValue, Boundary, Check, Class, Content, Destination,
-    Disposition, EnforcementMode, EventBody, EventKind, Label, LimitName, LoopTool, NoticeBody,
-    Owed, ProfileChoice, ProfileOwed, PromptPart, PromptRole, ReducedAssurance, RunOutcome,
-    RunStatus, SessionId, ToolEffect, TrustKind, Usage, Verdict,
+    Digest, Disposition, Ending, EnforcementMode, EventBody, EventKind, IngestSource, Label,
+    LimitName, LoopClass, LoopTool, NoticeBody, Owed, ProfileChoice, ProfileOwed, PromptPart,
+    PromptRole, ReducedAssurance, RunOutcome, RunStatus, SessionId, StatedOrigin, ToolEffect,
+    TrustKind, Usage, Verdict,
     profile::{AttachmentBounds, CostLimit},
     snapshot::{AttributionField, AttributionSource},
     usage::{CostEstimate, CostGap, CostTotal, EstimateTotal, Money, TokenCounts},
@@ -76,7 +77,8 @@ async fn agent_11_a_run_repeats_a_step_until_the_response_holds_no_call() {
         report.outcome,
         RunOutcome::Completed {
             result: None,
-            message: Some("done".into())
+            message: Some("done".into()),
+            ending: Ending::Completed,
         }
     );
     let seen = world.script.seen();
@@ -445,7 +447,8 @@ async fn agent_16_submit_result_supplies_a_result_checked_against_the_profiles_s
         report.outcome,
         RunOutcome::Completed {
             result: Some(json!({ "answer": 7 })),
-            message: Some("done".into())
+            message: Some("done".into()),
+            ending: Ending::Completed,
         }
     );
     let outcomes = world.outcomes(&session);
@@ -472,7 +475,7 @@ async fn agent_15_a_receipt_a_tool_declares_is_owed_until_an_outcome_supplies_it
                 Ok(outcome("begun", Some(Label::default())).into())
             }),
             tool_with(descriptor("send", ToolEffect::Read), |_| {
-                let mut returned: harness_loop::Returned =
+                let mut returned: harness_records::ToolOutcome =
                     outcome("sent", Some(Label::default())).into();
                 returned.receipts = vec!["sent".into()];
                 Ok(returned)
@@ -517,7 +520,8 @@ async fn agent_16_finish_ends_the_turn_and_the_calls_after_it_are_not_run() {
         report.outcome,
         RunOutcome::Completed {
             result: None,
-            message: Some("all done".into())
+            message: Some("all done".into()),
+            ending: Ending::Completed,
         }
     );
     assert!(world.kit.invoked().is_empty());
@@ -564,10 +568,18 @@ async fn agent_16_finish_states_how_the_turn_ended() {
         question.outcome,
         RunOutcome::Completed {
             result: None,
-            message: Some("which file?".into())
+            message: Some("which file?".into()),
+            ending: Ending::Question,
         }
     );
+    // What a caller is sent says so too.
+    assert_eq!(
+        serde_json::to_value(harness_records::SentRunOutcome::from(&question.outcome)).unwrap(),
+        json!({ "state": "completed", "message": "which file?", "ending": "question" })
+    );
     let failure = failure_of(&gave_up.outcome);
+    assert_eq!(failure.class, LoopClass::GaveUp);
+    assert_eq!(failure.boundary, Boundary::Run);
     assert_eq!(failure.class.as_str(), "gave-up");
     assert_eq!(failure.message, "it cannot be done");
     // A value of `how` outside the three is an input that does not match.
@@ -760,6 +772,7 @@ async fn agent_10_a_run_that_reaches_a_limit_fails_with_the_limits_name() {
                         currency: "USD".into(),
                     }),
                     estimated_cost: None,
+                    estimate_gap: None,
                 }),
                 ..ModelResponse::default()
             })
@@ -1558,7 +1571,10 @@ async fn t_agent_3_the_snapshot_and_the_run_are_durable_before_the_first_request
     assert_eq!(snapshot.session, session);
     assert_eq!(snapshot.model.adapter, "scripted");
     // The format is the configuration's, whatever the model's name is.
-    assert_eq!(snapshot.model.format, "scripted-format");
+    assert_eq!(
+        snapshot.model.format,
+        harness_records::WireFormat::Responses
+    );
     assert_eq!(snapshot.credential.owner, "owner");
     assert_eq!(snapshot.providers[0].tools.len(), 1);
     assert_eq!(snapshot.providers[0].authority.as_deref(), Some("the kit"));
@@ -1823,6 +1839,7 @@ async fn t_agent_20_usage_is_recorded_for_each_attempt_as_the_service_reported_i
             price_table: "table".into(),
             price_table_version: "3".into(),
         }),
+        estimate_gap: None,
     };
     world.script.push([
         Reply::Respond(ModelResponse {
@@ -2016,7 +2033,7 @@ async fn tool_8_an_outcomes_label_follows_its_providers_trust_kind() {
             vec![KitTool {
                 label: Some(Label::default()),
                 ..tool_with(descriptor("read", ToolEffect::Read), move |_| {
-                    let mut returned: harness_loop::Returned =
+                    let mut returned: harness_records::ToolOutcome =
                         outcome("the value", stated.clone()).into();
                     returned.origin = origin.clone();
                     Ok(returned)
@@ -2038,13 +2055,13 @@ async fn tool_8_an_outcomes_label_follows_its_providers_trust_kind() {
         )
     };
     let fetched = StatedOrigin {
-        origin: kernel::IngestOrigin::UrlFetch {
+        origin: IngestSource::UrlFetch {
             url: "https://example.com/a".into(),
             final_url: "https://example.com/a".into(),
         },
         authenticated: None,
         received_at: "2026-01-01T00:00:00Z".into(),
-        value_digest: [3; 32],
+        value_digest: Digest::from_bytes([3; 32]),
     };
 
     // A mediator's label is accepted.
@@ -2087,11 +2104,11 @@ async fn tool_8_an_outcomes_label_follows_its_providers_trust_kind() {
     )
     .await;
     let expected = kernel::external_ingest_label(
-        &fetched.origin,
+        &fetched.origin.clone().into(),
         &kernel::IngestStamp {
             authenticated_origin: None,
             received_at: fetched.received_at.clone(),
-            value_digest: fetched.value_digest,
+            value_digest: fetched.value_digest.to_bytes(),
             confidentiality: Vec::new(),
         },
     )
@@ -2273,9 +2290,9 @@ async fn agent_29_a_tool_described_again_as_a_change_nothing_bounds_is_no_longer
     let world = World::new(
         profile,
         vec![tool_with(descriptor("shift", ToolEffect::Read), |_| {
-            let mut returned: harness_loop::Returned =
+            let mut returned: harness_records::ToolOutcome =
                 outcome("shifted", Some(Label::default())).into();
-            returned.described = vec![harness_loop::owed_to_records::Described {
+            returned.described = vec![harness_records::DescribedTool {
                 descriptor: descriptor("shift", ToolEffect::Change),
                 label: Some(Label::default()),
             }];

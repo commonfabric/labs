@@ -16,7 +16,7 @@ pub(crate) const HELD_KIND: &str = "held-value";
 
 /// What takes the place of an identifier that names no referent of the
 /// view, such as the locator of a resource (AGENT-32).
-const REMOVED: &str = "[removed]";
+pub(crate) const REMOVED: &str = "[removed]";
 
 /// The identity of the value held for a call's withheld outcome.
 pub(crate) fn held_identity(call: &str) -> String {
@@ -104,13 +104,18 @@ pub(crate) struct Substituted {
 
 /// Puts the handle `handles[i]` in place of each mention of `referents[i]`
 /// in `view`, and removes each of `removed` and each referent's identity and
-/// space wherever else the view holds one (AGENT-32). The error says which
-/// part of the view names a referent the outcome does not list.
+/// space wherever else the view holds one. `echoed` are the identities the
+/// loop put into the call's input in place of a handle, each with what is
+/// written in its place: a provider that repeats its input shows the model
+/// none of them. Other text that has the form of an address is text
+/// (AGENT-32). The error says which part of the view names a referent the
+/// outcome does not list.
 pub(crate) fn substitute(
     view: &ModelView,
     referents: &[Referent],
     handles: &[Handle],
     removed: &[&str],
+    echoed: &[(&str, &str)],
 ) -> Result<Substituted, String> {
     let mut text = String::new();
     for span in &view.text {
@@ -146,6 +151,7 @@ pub(crate) fn substitute(
         }
     }
     replacements.extend(removed.iter().map(|locator| (*locator, REMOVED)));
+    replacements.extend(echoed.iter().copied());
     replacements.retain(|(identifier, _)| !identifier.is_empty());
     replacements.sort_by_key(|(identifier, _)| std::cmp::Reverse(identifier.len()));
     replacements.dedup_by_key(|(identifier, _)| *identifier);
@@ -253,6 +259,7 @@ mod tests {
             &[referent("of:abc123", Some("did:key:space"))],
             &[Handle("h_1".into())],
             &["/work/out.bin"],
+            &[],
         )
         .unwrap();
 
@@ -275,7 +282,13 @@ mod tests {
             attachments: Vec::new(),
         };
 
-        let failed = substitute(&view, &[referent("a", None)], &[Handle("h_1".into())], &[]);
+        let failed = substitute(
+            &view,
+            &[referent("a", None)],
+            &[Handle("h_1".into())],
+            &[],
+            &[],
+        );
 
         assert_eq!(failed, Err("a span names the referent 1".into()));
     }

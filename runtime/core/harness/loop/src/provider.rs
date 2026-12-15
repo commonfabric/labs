@@ -8,16 +8,13 @@
 use std::sync::Arc;
 
 use harness_records::{
-    Boundary, CallContext, CallId, Class, Digest, EffectClass, Failure, FileRef, Health, HeldValue,
-    ParentRef, ProviderEntry, Referent, SecretDigest, SessionId, SnapshotProfile, ToolName,
-    ToolOutcome,
+    Boundary, CallContext, CallId, Class, DescribedTool, Digest, EffectClass, Failure, FileRef,
+    Health, HeldValue, ParentRef, ProviderEntry, Referent, SecretDigest, SessionId,
+    SnapshotProfile, ToolName, ToolOutcome,
 };
 use serde_json::Value;
 
-use crate::{
-    owed_to_records::{Described, StatedOrigin},
-    signal::{BoxFuture, Canceled},
-};
+use crate::signal::{BoxFuture, Canceled};
 
 /// A failure that is not an outcome: of a provider in its setup, its
 /// containment, its mediation, or its persistence, or of a gateway's
@@ -130,37 +127,6 @@ pub struct Call<'a> {
     pub progress: &'a dyn Progress,
 }
 
-/// What a provider returns for a call: the outcome of TOOL-6, with the
-/// members that [`crate::owed_to_records`] lists as missing from it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Returned {
-    /// The outcome.
-    pub outcome: ToolOutcome,
-    /// The origin the provider states for the outcome's content. The loop
-    /// reads it for a provider whose trust kind is labeled by origin, and
-    /// for no other (TOOL-8).
-    pub origin: Option<StatedOrigin>,
-    /// The receipts the outcome supplies, by name. A run that owed one of
-    /// them owes it no longer (AGENT-15).
-    pub receipts: Vec<String>,
-    /// The descriptors of tools of the session that the provider describes
-    /// again, because the plan behind them changed. A descriptor of a name
-    /// the session does not hold from this provider is ignored (TOOL-18,
-    /// TOOL-4).
-    pub described: Vec<Described>,
-}
-
-impl From<ToolOutcome> for Returned {
-    fn from(outcome: ToolOutcome) -> Self {
-        Self {
-            outcome,
-            origin: None,
-            receipts: Vec::new(),
-            described: Vec::new(),
-        }
-    }
-}
-
 /// A tool provider, made for one session (TOOL-1).
 ///
 /// A provider holds its own state. It reads no other provider's state, no
@@ -172,7 +138,8 @@ pub trait Provider: Send + Sync {
     /// It is called once when the session is accepted, and again when the
     /// session's providers are opened for a later turn or for a resume
     /// (TOOL-1).
-    fn open<'a>(&'a self, opening: Opening<'a>) -> BoxFuture<'a, Result<Vec<Described>, Fault>>;
+    fn open<'a>(&'a self, opening: Opening<'a>)
+    -> BoxFuture<'a, Result<Vec<DescribedTool>, Fault>>;
 
     /// Whether what the provider depends on is reachable (TOOL-10).
     fn health(&self) -> BoxFuture<'_, Health>;
@@ -186,10 +153,14 @@ pub trait Provider: Send + Sync {
     /// (TOOL-4).
     fn effect_of(&self, tool: &ToolName, input: &Value) -> EffectClass;
 
-    /// Runs a call and returns its outcome, which may be `pending`. An
-    /// error is a failure of the provider's setup, containment, mediation,
-    /// or persistence, and fails the run (AGENT-14).
-    fn invoke<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<Returned, Fault>>;
+    /// Runs a call and returns its outcome, which may be `pending`. The
+    /// outcome states, beside what TOOL-6 lists, the origin of its content
+    /// for a provider that is labeled by origin (TOOL-8), the receipts it
+    /// supplies (AGENT-15), and the tools the provider describes again
+    /// (TOOL-18). An error is a failure of the provider's setup,
+    /// containment, mediation, or persistence, and fails the run
+    /// (AGENT-14).
+    fn invoke<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<ToolOutcome, Fault>>;
 
     /// The outcome of a call made earlier, by its identifier, or `None`
     /// where the provider holds none. The loop passes the call again as it
@@ -197,13 +168,13 @@ pub trait Provider: Send + Sync {
     /// an outcome for every repeatable tool while the tool's stated time
     /// lasts, and for every call it returned `pending` for (TOOL-12,
     /// AGENT-47).
-    fn outcome<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<Option<Returned>, Fault>>;
+    fn outcome<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<Option<ToolOutcome>, Fault>>;
 
     /// Completes when a call the provider returned `pending` for has another
     /// outcome, and returns it. The loop waits on it while the run is
     /// `awaiting`, and stops waiting when the run is canceled or the
     /// profile's deadline for a pending call passes (TOOL-12).
-    fn settled<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<Returned, Fault>>;
+    fn settled<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<ToolOutcome, Fault>>;
 
     /// Cancels a call, and completes when every process the call started
     /// has ended (AGENT-18).

@@ -455,6 +455,11 @@
           "const": "caller",
           "description": "The caller.",
           "type": "string"
+        },
+        {
+          "const": "run",
+          "description": "The run itself: it ended at a limit, it ended while it owed something, or its model said the work cannot be done (AGENT-10, AGENT-15, AGENT-16).",
+          "type": "string"
         }
       ]
     },
@@ -953,6 +958,17 @@
           "$ref": "#/$defs/ReplacementMethod",
           "description": "How it was replaced."
         },
+        "raw": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContextReplacedRaw"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What only the run's raw records hold of the replacement."
+        },
         "summary": {
           "description": "The summary the context now holds as context, where the method made one the harness can read.",
           "type": [
@@ -964,6 +980,15 @@
       "required": [
         "method"
       ],
+      "type": "object"
+    },
+    "ContextReplacedRaw": {
+      "description": "The parts of a replacement of the context that only the run's raw records hold.",
+      "properties": {
+        "continuation": {
+          "description": "What the model service returned in place of the context it compacted, in the adapter's own form. The adapter sends it back with the next request, and the harness does not read it (AGENT-19)."
+        }
+      },
       "type": "object"
     },
     "ContextReplacement": {
@@ -1257,6 +1282,31 @@
       },
       "type": "object"
     },
+    "DelegateInput": {
+      "description": "The input of `delegate` (AGENT-16, AGENT-40).",
+      "properties": {
+        "goal": {
+          "description": "What the child is to do. It becomes the child's prompt, as context (AGENT-55).",
+          "type": "string"
+        },
+        "handles": {
+          "description": "The handles the child is to hold.",
+          "items": {
+            "$ref": "#/$defs/Handle"
+          },
+          "type": "array"
+        },
+        "profile": {
+          "$ref": "#/$defs/ProfileName",
+          "description": "The name of the child's profile."
+        }
+      },
+      "required": [
+        "goal",
+        "profile"
+      ],
+      "type": "object"
+    },
     "DescribeParams": {
       "description": "The parameters of `describe`.",
       "properties": {
@@ -1341,6 +1391,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "model_attempts": {
+          "description": "How many times one model request is sent before the run fails.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
         "model_requests": {
           "description": "The greatest number of model requests.",
           "format": "uint64",
@@ -1364,7 +1420,8 @@
         "model_requests",
         "tool_calls",
         "elapsed_ms",
-        "output_bytes"
+        "output_bytes",
+        "model_attempts"
       ],
       "type": "object"
     },
@@ -1419,6 +1476,91 @@
           "type": "object"
         }
       ]
+    },
+    "DescribedTool": {
+      "description": "A tool as a provider describes it: the descriptor's members, and the label of the description. A description enters the model's context, so its label joins the conversation's, and a tool whose description is above the ceiling is not offered (AGENT-28).",
+      "properties": {
+        "concurrent": {
+          "description": "Whether a call may run beside other reads (AGENT-13).",
+          "type": "boolean"
+        },
+        "description": {
+          "description": "The description for the model. It reaches a model as quoted material (AGENT-8).",
+          "type": "string"
+        },
+        "effect": {
+          "$ref": "#/$defs/ToolEffect",
+          "description": "The effect class."
+        },
+        "input_schema": {
+          "description": "The JSON Schema of the input."
+        },
+        "label": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Label"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The label of the description. What the loop does with it depends on the provider's trust kind, as for an outcome's label (TOOL-8)."
+        },
+        "name": {
+          "$ref": "#/$defs/ToolName",
+          "description": "The tool's name."
+        },
+        "owes": {
+          "description": "What a run that uses the tool comes to owe.",
+          "items": {
+            "$ref": "#/$defs/Owed"
+          },
+          "type": "array"
+        },
+        "references": {
+          "description": "The positions of the input that are references.",
+          "items": {
+            "$ref": "#/$defs/ReferencePosition"
+          },
+          "type": "array"
+        },
+        "repeatable_for_ms": {
+          "description": "For how many milliseconds a call is repeatable: sending it again with the same identifier in that time causes its effect once. Absent for a tool that is not repeatable.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "runs_in": {
+          "$ref": "#/$defs/RunsIn",
+          "description": "Where the tool runs."
+        },
+        "title": {
+          "description": "A title for a person.",
+          "type": "string"
+        },
+        "view_bytes": {
+          "description": "The bound on the size of a model view, in bytes (AGENT-53).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "title",
+        "description",
+        "input_schema",
+        "effect",
+        "concurrent",
+        "runs_in"
+      ],
+      "type": "object"
     },
     "Destination": {
       "description": "Where a tool's input goes when it leaves the deployment (AGENT-56).",
@@ -1573,7 +1715,7 @@
       ]
     },
     "EffectClass": {
-      "description": "The effect class of one call (TOOL-2).",
+      "description": "The effect class of one call (TOOL-2).\n\nThe classes are ordered by how far a call's effect reaches: `read`, then `change`, then `external`. A call passes under a class when its own class is not greater (AGENT-55).",
       "oneOf": [
         {
           "const": "read",
@@ -1588,6 +1730,26 @@
         {
           "const": "external",
           "description": "The call changes something outside the deployment.",
+          "type": "string"
+        }
+      ]
+    },
+    "Ending": {
+      "description": "How a turn ended, as the model states it with `finish` (AGENT-16).",
+      "oneOf": [
+        {
+          "const": "completed",
+          "description": "The model did what the turn asked.",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "The model asks the caller a question and waits for the next turn.",
+          "type": "string"
+        },
+        {
+          "const": "gave-up",
+          "description": "The model could not do what the turn asked.",
           "type": "string"
         }
       ]
@@ -2586,6 +2748,24 @@
       ],
       "type": "object"
     },
+    "FinishInput": {
+      "description": "The input of `finish` (AGENT-16).",
+      "properties": {
+        "how": {
+          "$ref": "#/$defs/Ending",
+          "description": "How the turn ended."
+        },
+        "message": {
+          "description": "A message for the caller.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message",
+        "how"
+      ],
+      "type": "object"
+    },
     "Handle": {
       "description": "A short token by which a model names something the session holds (AGENT-35). A model is shown handles and never addresses.",
       "type": "string"
@@ -2737,6 +2917,113 @@
     "IdempotencyKey": {
       "description": "A key a caller states so that a request delivered twice starts one session or one turn (RUN-4).",
       "type": "string"
+    },
+    "IngestSource": {
+      "description": "Where content came from, as a provider states it: the origin the kernel reads for an external ingest (TOOL-8).",
+      "oneOf": [
+        {
+          "description": "A message of a channel.",
+          "properties": {
+            "audience": {
+              "description": "Who the channel delivers to.",
+              "type": "string"
+            },
+            "channel": {
+              "description": "The channel.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "channel",
+              "type": "string"
+            },
+            "sender": {
+              "description": "Who sent the message.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "channel",
+            "audience",
+            "sender"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A fetch of a URL.",
+          "properties": {
+            "final_url": {
+              "description": "The URL that answered, after every redirect.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "url-fetch",
+              "type": "string"
+            },
+            "url": {
+              "description": "The URL that was asked for.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url",
+            "final_url"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A revision of a repository.",
+          "properties": {
+            "commit_sha": {
+              "description": "The commit.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "pinned",
+              "type": "string"
+            },
+            "url": {
+              "description": "The repository's URL.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url",
+            "commit_sha"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A tool of a skill.",
+          "properties": {
+            "audience": {
+              "description": "Who the endpoint answers.",
+              "type": "string"
+            },
+            "endpoint": {
+              "description": "The endpoint that answered.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "tool",
+              "type": "string"
+            },
+            "skill": {
+              "description": "The skill.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "skill",
+            "endpoint",
+            "audience"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "InputSummary": {
       "description": "A summary of a tool call's input, within a stated bound (AGENT-51).",
@@ -3052,6 +3339,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "model_attempts": {
+          "description": "How many times one model request is sent before the run fails: the first attempt and each retry (AGENT-17).",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
         "model_requests": {
           "description": "The greatest number of model requests.",
           "format": "uint64",
@@ -3075,9 +3368,80 @@
         "model_requests",
         "tool_calls",
         "elapsed_ms",
-        "output_bytes"
+        "output_bytes",
+        "model_attempts"
       ],
       "type": "object"
+    },
+    "LoopClass": {
+      "description": "A class the loop gives a failure of a run, a refusal of a call or of a request, or a withheld outcome, beside the classes that are constants of `Class`. It is written as its name, and a `Class` holds it as the same text.",
+      "oneOf": [
+        {
+          "const": "limit",
+          "description": "A run ended at one of its limits (AGENT-10).",
+          "type": "string"
+        },
+        {
+          "const": "owed",
+          "description": "A run ended while it owed something (AGENT-15).",
+          "type": "string"
+        },
+        {
+          "const": "gave-up",
+          "description": "The model ended the turn and said it could not do the work (AGENT-16).",
+          "type": "string"
+        },
+        {
+          "const": "ceiling",
+          "description": "A label is above the ceiling it was tested against (AGENT-27, AGENT-39, AGENT-50).",
+          "type": "string"
+        },
+        {
+          "const": "unlabeled",
+          "description": "An outcome has no label where its provider's trust kind requires one (TOOL-8).",
+          "type": "string"
+        },
+        {
+          "const": "handle",
+          "description": "A reference position holds something that is not a handle of the session (AGENT-36).",
+          "type": "string"
+        },
+        {
+          "const": "destination",
+          "description": "The conversation's label does not flow to a destination (AGENT-56).",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "A call was canceled with its run (AGENT-18).",
+          "type": "string"
+        },
+        {
+          "const": "not-run",
+          "description": "A call of a response was not run, because its run ended first.",
+          "type": "string"
+        },
+        {
+          "const": "child",
+          "description": "A child run did not complete (AGENT-42).",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A turn was started while the session's run was in flight (RUN-3).",
+          "type": "string"
+        },
+        {
+          "const": "store",
+          "description": "The store failed (AGENT-45).",
+          "type": "string"
+        },
+        {
+          "const": "closed",
+          "description": "The session is closed or failed (RUN-7).",
+          "type": "string"
+        }
+      ]
     },
     "LoopTool": {
       "description": "One of the four tools the loop implements itself (AGENT-16).",
@@ -3124,6 +3488,21 @@
         }
       ],
       "description": "A message of the control protocol (RUN-6). On a Unix socket and on standard input and output there is one message per line."
+    },
+    "MessageSource": {
+      "description": "Who wrote the parts of a `turn.message` event.",
+      "oneOf": [
+        {
+          "const": "caller",
+          "description": "A caller sent them with `turn.message` (RUN-7).",
+          "type": "string"
+        },
+        {
+          "const": "loop",
+          "description": "The loop wrote them: a reminder of what the run owes, or the notice that two model requests remain (AGENT-15, AGENT-10). Such a part is context, and no caller sent it.",
+          "type": "string"
+        }
+      ]
     },
     "ModelAttempt": {
       "description": "One attempt of a model request (AGENT-17, AH-LIFE-5).",
@@ -3291,6 +3670,15 @@
             "$ref": "#/$defs/Content"
           },
           "type": "array"
+        },
+        "through": {
+          "description": "The position after the last `turn.message` event of a caller whose parts were in the request this message answers. A part that arrived later enters the context after this message, so a context read from the log is the context the model was sent (RUN-7, AGENT-47). Absent where the request held no such part that an earlier request did not hold.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -3321,8 +3709,8 @@
           "type": "object"
         },
         "format": {
-          "description": "The wire format the adapter speaks to the gateway.",
-          "type": "string"
+          "$ref": "#/$defs/WireFormat",
+          "description": "The wire format the adapter speaks to the gateway."
         },
         "gateway": {
           "description": "The gateway entry.",
@@ -3873,7 +4261,7 @@
           "description": "The network posture."
         },
         "owed_reminders": {
-          "description": "How many times the loop reminds a model that stops while its run owes something. Absent, the loop reminds it twice (AGENT-15).",
+          "description": "How many times the loop reminds a model that stops while its run owes something. Absent, the loop reminds it `DEFAULT_OWED_REMINDERS` times (AGENT-15).",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -4657,6 +5045,19 @@
         }
       ]
     },
+    "ReportProgressInput": {
+      "description": "The input of `report_progress` (AGENT-16).",
+      "properties": {
+        "message": {
+          "description": "A message for the caller.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
     "Request": {
       "description": "A request: an identifier, a method, and parameters (RUN-6). The parameters of a method the protocol lists are that method's. A request of any other method is refused with the class `unsupported`.",
       "oneOf": [
@@ -4938,6 +5339,10 @@
         {
           "description": "The run completed.",
           "properties": {
+            "ending": {
+              "$ref": "#/$defs/Ending",
+              "description": "How the turn ended, as the model stated it with `finish`. A run whose model stopped without calling `finish` ended `completed` (AGENT-16)."
+            },
             "message": {
               "description": "The model's last message.",
               "type": [
@@ -4954,7 +5359,8 @@
             }
           },
           "required": [
-            "state"
+            "state",
+            "ending"
           ],
           "type": "object"
         },
@@ -5325,6 +5731,26 @@
       ],
       "type": "object"
     },
+    "SentContextReplaced": {
+      "description": "The body of the event that a session's context was replaced, as a caller is sent it: without what the model service returned in place of the context.",
+      "properties": {
+        "method": {
+          "$ref": "#/$defs/ReplacementMethod",
+          "description": "How it was replaced."
+        },
+        "summary": {
+          "description": "The summary the context now holds as context, where the method made one the harness can read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object"
+    },
     "SentDecision": {
       "description": "A decision as a caller is sent it: what was decided, and not what it was decided on (AGENT-34).",
       "properties": {
@@ -5574,6 +6000,10 @@
         {
           "description": "The run completed.",
           "properties": {
+            "ending": {
+              "$ref": "#/$defs/Ending",
+              "description": "How the turn ended, as the model stated it with `finish` (AGENT-16)."
+            },
             "message": {
               "description": "The model's last message.",
               "type": [
@@ -5590,7 +6020,8 @@
             }
           },
           "required": [
-            "state"
+            "state",
+            "ending"
           ],
           "type": "object"
         },
@@ -5692,6 +6123,13 @@
           ],
           "description": "The provider of the tool, where the session has the tool."
         },
+        "receipts": {
+          "description": "The receipts the call supplied, by name (AGENT-15).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "response": {
           "$ref": "#/$defs/ResponseId",
           "description": "The response that made the call."
@@ -5739,9 +6177,14 @@
             "$ref": "#/$defs/SentPart"
           },
           "type": "array"
+        },
+        "source": {
+          "$ref": "#/$defs/MessageSource",
+          "description": "Who wrote the parts."
         }
       },
       "required": [
+        "source",
         "parts"
       ],
       "type": "object"
@@ -6359,7 +6802,7 @@
           "description": "The session's context was replaced.",
           "properties": {
             "body": {
-              "$ref": "#/$defs/ContextReplaced"
+              "$ref": "#/$defs/SentContextReplaced"
             },
             "kind": {
               "const": "context-replaced",
@@ -6704,7 +7147,7 @@
           "description": "The network posture."
         },
         "owed_reminders": {
-          "description": "How many times the loop reminds a model that stops while its run owes something. Absent, the loop reminds it twice (AGENT-15).",
+          "description": "How many times the loop reminds a model that stops while its run owes something. Absent, the loop reminds it `DEFAULT_OWED_REMINDERS` times (AGENT-15).",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -6946,6 +7389,40 @@
         }
       ]
     },
+    "StatedOrigin": {
+      "description": "The origin a provider states for an outcome's content. The loop reads it for a provider whose trust kind is labeled by origin, and assigns the label the kernel gives an external ingest of it (TOOL-8).",
+      "properties": {
+        "authenticated": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IngestSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The origin the provider authenticated, which the kernel compares with `origin`. A fetch of a URL authenticates none."
+        },
+        "origin": {
+          "$ref": "#/$defs/IngestSource",
+          "description": "Where the content came from."
+        },
+        "received_at": {
+          "description": "When the provider received the content, as RFC 3339 in UTC.",
+          "type": "string"
+        },
+        "value_digest": {
+          "$ref": "#/$defs/Digest",
+          "description": "The SHA-256 digest of the content."
+        }
+      },
+      "required": [
+        "origin",
+        "received_at",
+        "value_digest"
+      ],
+      "type": "object"
+    },
     "StatusChanged": {
       "description": "The body of the event that a run's status changed.",
       "properties": {
@@ -7030,6 +7507,18 @@
           "type": "object"
         }
       ]
+    },
+    "SubmitResultInput": {
+      "description": "The input of `submit_result` (AGENT-16).",
+      "properties": {
+        "result": {
+          "description": "The result, which is checked against the schema the run owes."
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "type": "object"
     },
     "SuppliedAttribution": {
       "description": "The attribution a caller supplies when it opens a session. A value over its bound refuses the session.",
@@ -7440,6 +7929,13 @@
           ],
           "description": "The provider of the tool, where the session has the tool."
         },
+        "receipts": {
+          "description": "The receipts the call supplied, by name. A run resumed from the log reads them here, so it owes only what it owed when the process ended (AGENT-15).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "response": {
           "$ref": "#/$defs/ResponseId",
           "description": "The response that made the call."
@@ -7627,12 +8123,12 @@
       "type": "object"
     },
     "ToolList": {
-      "description": "The body `GET /tools` returns: the endpoint's descriptors, which the harness reads once when the session is accepted (TOOL-42).",
+      "description": "The body `GET /tools` returns: the endpoint's descriptors, each with the label of its description where the endpoint states one, which the harness reads once when the session is accepted (TOOL-42).",
       "properties": {
         "tools": {
           "description": "The descriptors.",
           "items": {
-            "$ref": "#/$defs/ToolDescriptor"
+            "$ref": "#/$defs/DescribedTool"
           },
           "type": "array"
         }
@@ -7650,6 +8146,13 @@
     "ToolOutcome": {
       "description": "The outcome of a tool call, as a provider returns it (TOOL-6).",
       "properties": {
+        "described": {
+          "description": "The tools of the session that the provider describes again, because the plan behind them changed (TOOL-18). The loop ignores one whose name the session does not hold from this provider (TOOL-4).",
+          "items": {
+            "$ref": "#/$defs/DescribedTool"
+          },
+          "type": "array"
+        },
         "disposition": {
           "$ref": "#/$defs/Disposition",
           "description": "The disposition."
@@ -7665,6 +8168,17 @@
           ],
           "description": "The label of the model view. What the loop does with it depends on the provider's trust kind (TOOL-8)."
         },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StatedOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The origin the provider states for the outcome's content, which the loop reads for a provider that is labeled by origin and for no other (TOOL-8)."
+        },
         "raw": {
           "anyOf": [
             {
@@ -7675,6 +8189,13 @@
             }
           ],
           "description": "The whole output, for the run's records and not for the model."
+        },
+        "receipts": {
+          "description": "The receipts the outcome supplies, by name. A run that owed one of them owes it no longer (AGENT-15).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "referents": {
           "description": "The things the view names.",
@@ -7945,7 +8466,7 @@
       "type": "string"
     },
     "TurnMessage": {
-      "description": "The body of the event that prompt parts were added to a run in flight with `turn.message`.",
+      "description": "The body of the event that prompt parts were added to a run in flight: by a caller with `turn.message`, or by the loop as a note of its own.",
       "properties": {
         "parts": {
           "description": "The parts, which the model receives with its next request.",
@@ -7953,9 +8474,14 @@
             "$ref": "#/$defs/RecordedPart"
           },
           "type": "array"
+        },
+        "source": {
+          "$ref": "#/$defs/MessageSource",
+          "description": "Who wrote the parts."
         }
       },
       "required": [
+        "source",
         "parts"
       ],
       "type": "object"
@@ -8060,6 +8586,17 @@
     "Usage": {
       "description": "What one model call consumed.",
       "properties": {
+        "estimate_gap": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CostGap"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why the harness estimated no cost, where it estimated none and had a price table to estimate with (AH-USAGE-4)."
+        },
         "estimated_cost": {
           "anyOf": [
             {
@@ -8260,6 +8797,26 @@
         {
           "const": "gap",
           "description": "The check did not pass and the session's mode enforces nothing, so the gap is recorded and the subject went on.",
+          "type": "string"
+        }
+      ]
+    },
+    "WireFormat": {
+      "description": "The wire format a gateway adapter speaks to its gateway (AGENT-21). A session's configuration states it, and it is never inferred from a model's name.",
+      "oneOf": [
+        {
+          "const": "responses",
+          "description": "The OpenAI Responses format.",
+          "type": "string"
+        },
+        {
+          "const": "chat-completions",
+          "description": "The OpenAI chat completions format.",
+          "type": "string"
+        },
+        {
+          "const": "codex-responses",
+          "description": "The Codex Responses stream.",
           "type": "string"
         }
       ]

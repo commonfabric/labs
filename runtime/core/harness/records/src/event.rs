@@ -3,6 +3,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     ids::{
@@ -48,10 +49,24 @@ pub struct TurnStarted {
     pub parts: Vec<RecordedPart>,
 }
 
-/// The body of the event that prompt parts were added to a run in flight
-/// with `turn.message`.
+/// Who wrote the parts of a `turn.message` event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum MessageSource {
+    /// A caller sent them with `turn.message` (RUN-7).
+    Caller,
+    /// The loop wrote them: a reminder of what the run owes, or the notice
+    /// that two model requests remain (AGENT-15, AGENT-10). Such a part is
+    /// context, and no caller sent it.
+    Loop,
+}
+
+/// The body of the event that prompt parts were added to a run in flight:
+/// by a caller with `turn.message`, or by the loop as a note of its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TurnMessage {
+    /// Who wrote the parts.
+    pub source: MessageSource,
     /// The parts, which the model receives with its next request.
     pub parts: Vec<RecordedPart>,
 }
@@ -126,6 +141,24 @@ pub struct ContextReplaced {
     /// one the harness can read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// What only the run's raw records hold of the replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<ContextReplacedRaw>,
+}
+
+/// The parts of a replacement of the context that only the run's raw
+/// records hold.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContextReplacedRaw {
+    /// What the model service returned in place of the context it
+    /// compacted, in the adapter's own form. The adapter sends it back with
+    /// the next request, and the harness does not read it (AGENT-19).
+    #[serde(
+        default,
+        deserialize_with = "crate::raw::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub continuation: Option<Value>,
 }
 
 /// The kind of a stored event (RUN-9).

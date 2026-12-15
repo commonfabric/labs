@@ -4,7 +4,10 @@ use commonfabric_core_kernel as kernel;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::label::{Label, PromptInfluence};
+use crate::{
+    ids::Digest,
+    label::{Label, PromptInfluence},
+};
 
 /// The role of a part of a prompt (AGENT-8). The values are those of the
 /// kernel's `PromptSlotRole`.
@@ -32,6 +35,57 @@ pub struct PromptEvidence {
     pub influence: PromptInfluence,
     /// The label of the captured value.
     pub label: Label,
+}
+
+/// What a surface holds of a command it captured, apart from the command's
+/// bytes (AGENT-50).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedCommand {
+    /// What the command was captured as, such as `prompt`.
+    pub source: String,
+    /// The kernel's name.
+    pub kernel_name: String,
+    /// The surface that captured the command.
+    pub surface: String,
+    /// The subject who gave the command.
+    pub subject: String,
+    /// The identifier of the capture. A capture authorizes one turn.
+    pub capture: String,
+    /// The digest of the slot the command was typed into.
+    pub slot_digest: [u8; 32],
+    /// The label of the captured value.
+    pub label: Label,
+}
+
+impl PromptEvidence {
+    /// The evidence that `text` is the direct command `captured` describes:
+    /// the record with the SHA-256 digest of `text`'s bytes as the value's
+    /// digest. No key is involved. The loop accepts the record only where
+    /// the surface's own capture equals it (AGENT-50).
+    pub fn direct_command(captured: CapturedCommand, text: &str) -> Self {
+        kernel::PromptSlotBound {
+            source: captured.source,
+            influence: kernel::PromptSlotInfluence {
+                role: kernel::PromptSlotRole::DirectCommand,
+                kernel_name: captured.kernel_name,
+                surface: captured.surface,
+                subject: captured.subject,
+                event_id: Some(captured.capture),
+                slot_digest: captured.slot_digest,
+                value_digest: Digest::of(text.as_bytes()).to_bytes(),
+                snapshot_digest: None,
+                target_path: None,
+            },
+            label: captured.label.into(),
+        }
+        .into()
+    }
+
+    /// The identifier of the surface's capture, where the evidence names
+    /// one. Evidence that names none is not accepted (AGENT-50).
+    pub fn capture(&self) -> Option<&str> {
+        self.influence.0.event_id.as_deref()
+    }
 }
 
 impl From<kernel::PromptSlotBound> for PromptEvidence {

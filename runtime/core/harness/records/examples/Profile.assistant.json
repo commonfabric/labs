@@ -15,6 +15,7 @@
     "tool_calls": 120,
     "elapsed_ms": 900000,
     "output_bytes": 4194304,
+    "model_attempts": 3,
     "context_tokens": 200000,
     "cost": {
       "amount": 2.5,
@@ -31,7 +32,7 @@
     ],
     "integrity": []
   },
-  "enforcement": "enforce-strict",
+  "enforcement": "enforce-explicit",
   "context_replacement": {
     "when": "at-share",
     "share": 0.8

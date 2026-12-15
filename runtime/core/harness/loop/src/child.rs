@@ -4,9 +4,10 @@
 use std::path::Path;
 
 use harness_records::{
-    Class, Decision, Disposition, EffectClass, EnforcementMode, EventBody, HandleSource, ModelView,
-    ParentRef, ProfileChoice, ProfileName, ProfileOwed, PromptPart, PromptRole, RunOutcome,
-    SessionId, SnapshotProfile, Span, Subject, ToolDescriptor, ToolEffect, ToolOutcome, Verdict,
+    Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode, EventBody,
+    HandleSource, LoopClass, ModelView, ParentRef, ProfileChoice, ProfileName, ProfileOwed,
+    PromptPart, PromptRole, RunOutcome, SessionId, SnapshotProfile, Span, Subject, ToolDescriptor,
+    ToolOutcome, Verdict,
     event::{ChildCompleted, ChildStarted},
     run::ChildRecord,
 };
@@ -17,7 +18,6 @@ use crate::{
     failure::{self, Step, Stop},
     handles::Handles,
     labels,
-    owed_to_records::{DelegateInput, class},
     provider::Reference,
     run::{Grant, Run, last_report, terminal},
     schema_check,
@@ -46,21 +46,18 @@ pub(crate) struct ChildPlan {
     handles: Vec<(String, Reference)>,
 }
 
-/// The widest effect class among `tools`. A tool whose class depends on its
-/// input counts as the widest.
+/// The widest effect class among `tools`, by the order of the classes. A
+/// tool whose class depends on its input counts as the widest (AGENT-55).
 fn widest<'a>(tools: impl Iterator<Item = &'a ToolDescriptor>) -> EffectClass {
-    let mut widest = EffectClass::Read;
-    for tool in tools {
-        match tool.effect {
-            ToolEffect::Read => {}
-            ToolEffect::Change if widest == EffectClass::Read => widest = EffectClass::Change,
-            ToolEffect::Change => {}
-            ToolEffect::External | ToolEffect::ByInput => widest = EffectClass::External,
-        }
-    }
-    widest
+    tools
+        .map(|tool| tool.effect.widest())
+        .max()
+        .unwrap_or(EffectClass::Read)
 }
 
+/// The place of an enforcement mode in the order from the one that enforces
+/// nothing to the strictest (AGENT-33). A child's mode is not before its
+/// parent's (AGENT-39).
 fn rank(mode: EnforcementMode) -> u8 {
     match mode {
         EnforcementMode::Disabled => 0,
@@ -178,10 +175,10 @@ impl Run {
                     verdict(allowed),
                     Some(value),
                     bound,
-                    class::ceiling(),
+                    LoopClass::Ceiling.into(),
                 ));
                 if !allowed && enforcing(mode) {
-                    return Ok(Err(Shown::refused(class::ceiling(), NOT_WITHIN)));
+                    return Ok(Err(Shown::refused(LoopClass::Ceiling.into(), NOT_WITHIN)));
                 }
             }
             if !no_wider(&child, &parent) && enforcing(mode) {
@@ -209,7 +206,7 @@ impl Run {
                         verdict(false),
                         label,
                         &child.ceiling,
-                        class::ceiling(),
+                        LoopClass::Ceiling.into(),
                     ));
                 }
                 if allowed || !enforcing(mode) {
@@ -251,7 +248,11 @@ impl Run {
                         (Some(draft), class)
                     }
                     Err(_) => {
-                        return Ok(Err(Shown::failed(class::child(), false, NOT_STARTED)));
+                        return Ok(Err(Shown::failed(
+                            LoopClass::Child.into(),
+                            false,
+                            NOT_STARTED,
+                        )));
                     }
                 }
             }
@@ -293,7 +294,7 @@ impl Run {
     ) -> Step<Performed> {
         let failed = || {
             Ok(Performed::Shown(Shown::failed(
-                class::child(),
+                LoopClass::Child.into(),
                 false,
                 NOT_STARTED,
             )))
@@ -434,7 +435,9 @@ impl Run {
                 ProfileOwed::Receipt { .. } => None,
             });
         Ok(match report.outcome {
-            RunOutcome::Completed { result, message } => {
+            RunOutcome::Completed {
+                result, message, ..
+            } => {
                 let size = message.as_ref().map_or(0, String::len)
                     + result.as_ref().map_or(0, |result| result.to_string().len());
                 let matches = schema.is_none_or(|schema| {
@@ -451,30 +454,25 @@ impl Run {
                     // passes the parent's check as any outcome does.
                     Performed::Labeled {
                         outcome: Box::new(ToolOutcome {
-                            disposition: Disposition::Ok,
                             view: Some(ModelView {
                                 text: vec![Span::Text(message.unwrap_or_default())],
                                 fields: result,
                                 field_referents: Vec::new(),
                                 attachments: Vec::new(),
                             }),
-                            raw: None,
-                            label: None,
-                            referents: Vec::new(),
-                            usage: None,
-                            resources: Vec::new(),
+                            ..ToolOutcome::of(Disposition::Ok)
                         }),
                         label: conversation,
                     }
                 }
             }
             RunOutcome::Failed { failure } => Performed::Shown(Shown::failed(
-                class::child(),
+                LoopClass::Child.into(),
                 false,
                 format!("The child run failed with the class `{}`.", failure.class),
             )),
             RunOutcome::Cancelled => Performed::Shown(Shown::failed(
-                class::cancelled(),
+                LoopClass::Cancelled.into(),
                 false,
                 "The child run was canceled.",
             )),

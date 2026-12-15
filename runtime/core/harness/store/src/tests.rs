@@ -35,6 +35,7 @@ fn snapshot(id: &str, key: Option<&str>) -> Snapshot {
                 tool_calls: 10,
                 elapsed_ms: 1000,
                 output_bytes: 1000,
+                model_attempts: std::num::NonZeroU32::MIN,
                 context_tokens: None,
                 cost: None,
             },
@@ -57,7 +58,7 @@ fn snapshot(id: &str, key: Option<&str>) -> Snapshot {
         model: ModelSnapshot {
             gateway: "gateway".into(),
             adapter: "adapter".into(),
-            format: "format".into(),
+            format: harness_records::WireFormat::Responses,
             model: "model".into(),
             context_tokens: None,
             native_tools: Vec::new(),
@@ -135,6 +136,7 @@ fn outcome(bytes: usize) -> NewEvent {
             ended: Timestamp(3),
             decisions: Vec::new(),
             delegate: None,
+            receipts: Vec::new(),
         },
         raw: None,
     })))
@@ -164,6 +166,7 @@ fn run_ended(session: &str, turn: &str, run: &str) -> NewEvent {
             outcome: RunOutcome::Completed {
                 result: None,
                 message: None,
+                ending: harness_records::Ending::Completed,
             },
             started: Timestamp(2),
             ended: Timestamp(3),
@@ -178,6 +181,17 @@ fn run_ended(session: &str, turn: &str, run: &str) -> NewEvent {
             resources: Vec::new(),
         },
     })))
+}
+
+/// A directory of this user alone, as a work root is (AGENT-37).
+fn work_root() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().unwrap()
 }
 
 fn open(root: &Path) -> Store {
@@ -199,7 +213,7 @@ async fn opened(store: &Store, id: &str) -> SessionId {
 
 #[tokio::test]
 async fn positions_rise_by_one_and_events_read_back_as_recorded() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let store = open(root.path());
     let session = opened(&store, "one").await;
 
@@ -219,7 +233,7 @@ async fn positions_rise_by_one_and_events_read_back_as_recorded() {
 
 #[tokio::test]
 async fn a_reopened_store_continues_a_log_at_its_next_position() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let session = {
         let store = open(root.path());
         let session = opened(&store, "one").await;
@@ -237,7 +251,7 @@ async fn a_reopened_store_continues_a_log_at_its_next_position() {
 
 #[tokio::test]
 async fn agent_46_one_commit_serves_every_session_that_waits() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let store = open(root.path());
     let mut sessions = Vec::new();
     for index in 0..20 {
@@ -266,7 +280,7 @@ async fn agent_46_one_commit_serves_every_session_that_waits() {
 
 #[tokio::test]
 async fn run_8_a_follower_is_told_of_an_event_only_once_it_is_durable() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let store = open(root.path());
     let session = opened(&store, "one").await;
     let mut durable = store.durable(&session).unwrap();
@@ -287,7 +301,7 @@ async fn run_8_a_follower_is_told_of_an_event_only_once_it_is_durable() {
 
 #[tokio::test]
 async fn run_16_a_second_opening_of_the_same_root_is_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let _store = open(root.path());
 
     let second = Store::open(root.path(), StoreOptions::default());
@@ -297,7 +311,7 @@ async fn run_16_a_second_opening_of_the_same_root_is_refused() {
 
 #[tokio::test]
 async fn agent_52_an_identifier_that_names_a_path_is_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let store = open(root.path());
 
     for id in ["", "..", "../outside", "a/b", "a.b", ".hidden", "a b"] {
@@ -318,7 +332,7 @@ async fn agent_52_an_identifier_that_names_a_path_is_refused() {
 
 #[tokio::test]
 async fn run_4_a_second_creation_with_the_same_key_returns_the_first_session() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let store = open(root.path());
 
     let first = store.create(new_session("one", Some("key"))).await.unwrap();
@@ -339,7 +353,7 @@ async fn run_4_a_second_creation_with_the_same_key_returns_the_first_session() {
 
 #[tokio::test]
 async fn agent_48_a_file_is_named_by_the_digest_of_its_content_and_never_changed() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let store = open(root.path());
     let session = opened(&store, "one").await;
 
@@ -376,7 +390,7 @@ async fn agent_48_a_file_is_named_by_the_digest_of_its_content_and_never_changed
 
 #[tokio::test]
 async fn agent_47_a_log_with_an_event_removed_is_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let session: SessionId = "one".into();
     {
         let store = open(root.path());
@@ -408,7 +422,7 @@ async fn agent_47_a_log_with_an_event_removed_is_refused() {
 
 #[tokio::test]
 async fn agent_47_an_event_that_does_not_parse_is_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let session: SessionId = "one".into();
     {
         let store = open(root.path());
@@ -430,7 +444,7 @@ async fn agent_47_an_event_that_does_not_parse_is_refused() {
 
 #[tokio::test]
 async fn a_halted_writer_keeps_the_events_before_the_halt_and_nothing_after() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let session: SessionId = "one".into();
     {
         let store = Store::open(
@@ -470,7 +484,7 @@ async fn a_halted_writer_keeps_the_events_before_the_halt_and_nothing_after() {
 
 #[tokio::test]
 async fn the_session_row_states_the_run_in_flight() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let store = open(root.path());
     let session = opened(&store, "one").await;
     opened(&store, "two").await;
@@ -481,6 +495,7 @@ async fn the_session_row_states_the_run_in_flight() {
             &session,
             turn_started("turn-1", "run-1"),
             Some(&"key".into()),
+            &[],
         )
         .unwrap();
     store.sync().await.unwrap();
@@ -512,13 +527,14 @@ async fn the_session_row_states_the_run_in_flight() {
 
 #[tokio::test]
 async fn agent_19_the_context_is_read_from_the_last_replacement_with_the_turns_prompts() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let store = open(root.path());
     let session = opened(&store, "one").await;
     let replaced = || {
         new_event(EventBody::ContextReplaced(ContextReplaced {
             method: ReplacementMethod::Summary,
             summary: Some("summary".into()),
+            raw: None,
         }))
     };
     store
@@ -554,7 +570,7 @@ async fn agent_19_the_context_is_read_from_the_last_replacement_with_the_turns_p
 
 #[tokio::test]
 async fn agent_37_handles_are_read_back_in_the_order_they_were_minted() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let entry = |handle: &str| HandleEntry {
         handle: handle.into(),
         referent: Referent {
@@ -616,7 +632,7 @@ async fn log_growth(store: &Store, session: &SessionId, steps: usize) -> Vec<u64
 
 #[tokio::test]
 async fn t_agent_13_a_step_writes_the_same_bytes_at_the_100th_and_the_2000th_step() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     // The log is never moved into the SQLite file, so the bytes it grows by
     // are the bytes the store wrote.
     let store = Store::open(
@@ -647,7 +663,7 @@ async fn t_agent_13_a_step_writes_the_same_bytes_at_the_100th_and_the_2000th_ste
 
 #[tokio::test]
 async fn agent_45_a_step_writes_the_same_bytes_among_30_sessions_and_among_600() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let store = Store::open(
         root.path(),
         StoreOptions {
@@ -685,7 +701,7 @@ async fn agent_45_a_step_writes_the_same_bytes_among_30_sessions_and_among_600()
 
 #[tokio::test]
 async fn the_writer_moves_the_log_into_the_file_past_the_configured_size() {
-    let root = tempfile::tempdir().unwrap();
+    let root = work_root();
     let store = Store::open(
         root.path(),
         StoreOptions {
@@ -710,4 +726,220 @@ async fn the_writer_moves_the_log_into_the_file_past_the_configured_size() {
         .len();
     assert!(log < 16 * 4120, "the log holds {log} bytes");
     assert_eq!(store.events(&session, 0, 100).unwrap().len(), 21);
+}
+
+fn captures(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+#[tokio::test]
+async fn agent_50_a_capture_authorizes_one_turn_for_the_whole_store() {
+    let root = work_root();
+    {
+        let store = open(root.path());
+        let one = opened(&store, "one").await;
+        let two = opened(&store, "two").await;
+        store
+            .record_turn(
+                &one,
+                turn_started("turn-1", "run-1"),
+                None,
+                &captures(&["a", "b"]),
+            )
+            .unwrap();
+
+        // A turn of another session that presents one of them is not
+        // started, and nothing of it is recorded.
+        let refused = store.record_turn(
+            &two,
+            turn_started("turn-1", "run-1"),
+            None,
+            &captures(&["c", "a"]),
+        );
+        assert_eq!(refused, Err(StoreError::CaptureUsed(captures(&["a"]))));
+        store.sync().await.unwrap();
+        let stored = store.session(&two).unwrap().unwrap();
+        assert_eq!(
+            (stored.turns, stored.in_flight, stored.next_position),
+            (0, false, 1)
+        );
+        assert_eq!(store.capture_turn("c").unwrap(), None);
+
+        // A later turn of the same session is refused it as well.
+        store
+            .record(&one, vec![run_ended("one", "turn-1", "run-1")])
+            .unwrap();
+        let again = store.record_turn(
+            &one,
+            turn_started("turn-2", "run-2"),
+            None,
+            &captures(&["b"]),
+        );
+        assert_eq!(again, Err(StoreError::CaptureUsed(captures(&["b"]))));
+
+        // The turn that was started with a capture may present it again.
+        let message = message(10);
+        store
+            .record_turn(
+                &two,
+                turn_started("turn-1", "run-1"),
+                None,
+                &captures(&["c"]),
+            )
+            .unwrap();
+        store
+            .record_message(
+                &two,
+                &"turn-1".into(),
+                vec![message],
+                &captures(&["c", "d"]),
+            )
+            .unwrap();
+        store.sync().await.unwrap();
+        assert_eq!(store.capture_turn("a").unwrap(), Some("turn-1".into()));
+        assert_eq!(store.capture_turn("d").unwrap(), Some("turn-1".into()));
+    }
+
+    // A process that opens the store later refuses them too.
+    let store = open(root.path());
+    let three = opened(&store, "three").await;
+    for used in ["a", "b", "c", "d"] {
+        let refused = store.record_turn(
+            &three,
+            turn_started("turn-1", "run-1"),
+            None,
+            &captures(&[used]),
+        );
+        assert_eq!(
+            refused,
+            Err(StoreError::CaptureUsed(captures(&[used]))),
+            "{used}"
+        );
+    }
+    store
+        .record_turn(
+            &three,
+            turn_started("turn-1", "run-1"),
+            None,
+            &captures(&["e"]),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn agent_50_a_capture_is_durable_with_the_start_of_its_turn_and_not_before() {
+    let root = work_root();
+    {
+        // The store halts after the event that opens the session, so the
+        // start of the turn is never written.
+        let store = Store::open(
+            root.path(),
+            StoreOptions {
+                sync: false,
+                halt_after_events: Some(1),
+                ..StoreOptions::default()
+            },
+        )
+        .unwrap();
+        let one = opened(&store, "one").await;
+        // The writer may have stopped already, and then the turn is refused
+        // here and not at the sync.
+        let started = store.record_turn(
+            &one,
+            turn_started("turn-1", "run-1"),
+            None,
+            &captures(&["a"]),
+        );
+        assert!(matches!(started, Ok(_) | Err(StoreError::Halted)));
+        assert_eq!(store.sync().await, Err(StoreError::Halted));
+    }
+    let store = open(root.path());
+    let one: SessionId = "one".into();
+    assert_eq!(store.session(&one).unwrap().unwrap().turns, 0);
+    assert_eq!(store.capture_turn("a").unwrap(), None);
+    // The turn was not started, so the capture still authorizes one.
+    store
+        .record_turn(
+            &one,
+            turn_started("turn-1", "run-1"),
+            None,
+            &captures(&["a"]),
+        )
+        .unwrap();
+    store.sync().await.unwrap();
+    assert_eq!(store.capture_turn("a").unwrap(), Some("turn-1".into()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_37_the_store_creates_its_directories_and_files_for_its_user_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("work").join("store");
+    let store = open(&root);
+    let session = opened(&store, "one").await;
+    store.record(&session, vec![message(10)]).unwrap();
+    store.sync().await.unwrap();
+    store
+        .put_file(&session, b"an output".to_vec(), None)
+        .await
+        .unwrap();
+
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let mut seen = 0;
+    let mut pending = vec![root.parent().unwrap().to_path_buf()];
+    while let Some(path) = pending.pop() {
+        seen += 1;
+        if path.is_dir() {
+            assert_eq!(mode(&path), 0o700, "{}", path.display());
+            pending.extend(
+                fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else {
+            assert_eq!(mode(&path), 0o600, "{}", path.display());
+        }
+    }
+    // The two directories above, the lock, the database with its log, the
+    // session's directory, and the file in it.
+    assert!(seen >= 6, "{seen}");
+    assert!(root.join(STORE_FILE).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_37_a_root_that_another_user_can_reach_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("store");
+    fs::create_dir(&root).unwrap();
+    let options = || StoreOptions {
+        sync: false,
+        ..StoreOptions::default()
+    };
+    for mode in [0o750, 0o705, 0o770, 0o707, 0o710, 0o701, 0o755, 0o777] {
+        fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+        let refused = Store::open(&root, options()).err();
+        assert_eq!(refused, Some(StoreError::Exposed(root.clone())), "{mode:o}");
+        // Nothing was written into the directory that was refused.
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "{mode:o}");
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(Store::open(&root, options()).unwrap());
+    // A store that was private and is no longer is refused when it is
+    // opened again.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o750)).unwrap();
+    assert_eq!(
+        Store::open(&root, options()).err(),
+        Some(StoreError::Exposed(root.clone()))
+    );
+
+    // A directory of another user is refused whatever its mode.
+    assert!(files::is_private(501, 0o40700, 501));
+    assert!(!files::is_private(0, 0o40700, 501));
+    assert!(!files::is_private(501, 0o40700, 0));
+    assert!(!files::is_private(501, 0o40740, 501));
 }

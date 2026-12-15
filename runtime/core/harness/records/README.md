@@ -17,6 +17,7 @@ this crate (RUN-17 in
 | `profile`  | A profile and everything it holds                                                                    |
 | `snapshot` | The snapshot of a session                                                                            |
 | `tool`     | Tool descriptors, the context of a call, tool outcomes, trust kinds                                  |
+| `loop_tools` | The loop's four tools: their descriptors and inputs, and the classes the loop gives a failure |
 | `usage`    | Usage records and totals                                                                             |
 | `run`      | Failures, decisions, model attempts and messages, tool call records, handles, child records, reports |
 | `event`    | Stored events and notices                                                                            |
@@ -29,7 +30,11 @@ this crate (RUN-17 in
 | `schema`   | The name and revision of a schema, and the stamp a record carries                                    |
 
 The crate holds no behavior beyond encoding and decoding. A type may refuse a
-malformed value when it decodes, and may offer a constructor. A stored record
+malformed value when it decodes, and may offer a constructor. What two crates
+must agree on is stated here once: the order of the effect classes
+(`EffectClass`), the descriptors of the loop's tools (`LoopTool::descriptor`),
+the header and the scheme of a tool endpoint's secret, and the digest of some
+bytes (`Digest::of`). A stored record
 converts to the form a caller is sent, and the conversion copies members and
 decides nothing. A check, a decision, a default that depends on a session, and
 anything that reads a file or a clock belong to the crate that uses the record.

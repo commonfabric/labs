@@ -608,6 +608,7 @@ async fn t_agent_11_a_child_fails_at_its_own_limit_and_its_usage_is_counted_once
                     currency: "USD".into(),
                 }),
                 estimated_cost: None,
+                estimate_gap: None,
             }),
             ..ModelResponse::default()
         })
@@ -714,9 +715,9 @@ async fn agent_55_a_child_makes_no_call_of_a_class_wider_than_its_delegate_call_
     // provider describes it again as a change during the child's run.
     let mut tools = kit_tools();
     tools.push(tool_with(descriptor("shift", ToolEffect::Read), |_| {
-        let mut returned: harness_loop::Returned =
+        let mut returned: harness_records::ToolOutcome =
             outcome("shifted", Some(Label::default())).into();
-        returned.described = vec![harness_loop::owed_to_records::Described {
+        returned.described = vec![harness_records::DescribedTool {
             descriptor: descriptor("shift", ToolEffect::Change),
             label: Some(Label::default()),
         }];

@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "UsageLedger",
-    "revision": 1
+    "revision": 2
   },
   "session": "ses_b20c",
   "runs": [

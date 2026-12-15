@@ -1,7 +1,7 @@
 //! What the binary gives the loop: the store, the factories of providers
 //! and gateways, the configuration the loop reads, and its bounds.
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::sync::Arc;
 
 use commonfabric_core_kernel as kernel;
 use harness_records::{
@@ -53,11 +53,12 @@ pub trait Notices: Send + Sync {
     fn notice(&self, notice: Notice);
 }
 
-/// The loop's bounds that no profile states.
+/// The loop's bounds that a deployment's configuration states and no
+/// profile does. What a profile states is in the profile: how many times a
+/// model request is sent is `Limits::model_attempts`, and how many times a
+/// model is reminded of what its run owes is `Profile::owed_reminders`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
-    /// The greatest number of attempts of one model request (AGENT-17).
-    pub model_attempts: NonZeroU32,
     /// The bound on the summary of a call's input in an event (AGENT-51).
     pub input_summary_bytes: u64,
     /// The bound on a model view whose tool states none (AGENT-53).
@@ -67,9 +68,6 @@ pub struct Options {
     pub inline_bytes: u64,
     /// The bound on what a child returns (AGENT-42).
     pub child_return_bytes: u64,
-    /// How many times a model that stops while its run owes something is
-    /// reminded, where the profile states no number (AGENT-15).
-    pub owed_reminders: u32,
     /// The bytes of context the loop counts as one token where the model
     /// service has not counted them (AGENT-19).
     pub bytes_per_token: u64,
@@ -78,12 +76,10 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            model_attempts: NonZeroU32::new(3).expect("3 is not zero"),
             input_summary_bytes: 256,
             view_bytes: 64 * 1024,
             inline_bytes: 64 * 1024,
             child_return_bytes: 64 * 1024,
-            owed_reminders: 2,
             bytes_per_token: 4,
         }
     }

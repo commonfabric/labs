@@ -62,6 +62,10 @@ pub struct Usage {
     /// The cost the harness estimated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost: Option<CostEstimate>,
+    /// Why the harness estimated no cost, where it estimated none and had
+    /// a price table to estimate with (AH-USAGE-4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_gap: Option<CostGap>,
 }
 
 /// What consumed the usage of a record, and who reported it.

@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "UsageLedger",
-    "revision": 1
+    "revision": 2
   },
   "session": "ses_7f3a",
   "runs": [
@@ -46,7 +46,8 @@
             "tokens": {
               "input": 310,
               "output": 44
-            }
+            },
+            "estimate_gap": "unsupported-pricing"
           }
         },
         {

@@ -14,7 +14,7 @@
       ],
       "integrity": []
     },
-    "mode": "enforce-strict",
+    "mode": "enforce-explicit",
     "reduced_assurance": [
       {
         "reason": "unvouched-provider",

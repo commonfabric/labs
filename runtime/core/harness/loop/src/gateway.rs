@@ -9,7 +9,7 @@ use std::{num::NonZeroU32, sync::Arc};
 
 use harness_records::{
     AttemptId, Attribution, CallId, Class, CredentialBinding, Digest, Label, ModelChoice,
-    PromptRole, RunId, SessionId, ShownOutcome, ToolName, Usage,
+    PromptRole, RunId, SessionId, ShownOutcome, ToolName, Usage, WireFormat,
 };
 use serde_json::Value;
 
@@ -38,7 +38,7 @@ pub struct ModelSupport {
     pub adapter: String,
     /// The wire format the adapter speaks to the gateway, which the
     /// configuration states (AGENT-21).
-    pub format: String,
+    pub format: WireFormat,
     /// The model's context size in tokens, where the adapter knows it.
     pub context_tokens: Option<u64>,
     /// The model service's own tools the model supports.

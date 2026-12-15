@@ -4,6 +4,7 @@ use std::{borrow::Cow, fmt};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 /// Declares an identifier: a string the harness assigns and never changes
 /// (RUN-4, AH-INT-1).
@@ -270,6 +271,34 @@ formed_string!(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
 );
+
+impl Digest {
+    /// The SHA-256 digest of `bytes`.
+    pub fn of(bytes: &[u8]) -> Self {
+        Self::from_bytes(Sha256::digest(bytes).into())
+    }
+
+    /// The digest whose 32 bytes are `bytes`.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut text = String::with_capacity(64);
+        for byte in bytes {
+            text.push(DIGITS[usize::from(byte >> 4)] as char);
+            text.push(DIGITS[usize::from(byte & 15)] as char);
+        }
+        Self(text)
+    }
+
+    /// The digest's 32 bytes.
+    pub fn to_bytes(&self) -> [u8; 32] {
+        let value = |digit: u8| match digit {
+            b'0'..=b'9' => digit - b'0',
+            _ => digit - b'a' + 10,
+        };
+        let digits = self.0.as_bytes();
+        std::array::from_fn(|index| value(digits[2 * index]) << 4 | value(digits[2 * index + 1]))
+    }
+}
 
 impl Class {
     fn named(name: &'static str) -> Self {

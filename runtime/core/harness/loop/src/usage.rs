@@ -179,6 +179,7 @@ mod tests {
                     currency: "USD".into(),
                 }),
                 estimated_cost: None,
+                estimate_gap: None,
             },
         }
     }

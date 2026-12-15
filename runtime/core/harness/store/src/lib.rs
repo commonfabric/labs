@@ -123,6 +123,13 @@ pub enum StoreError {
         /// The digest.
         digest: Digest,
     },
+    /// The work root is not private to the user the store runs as: another
+    /// user owns it, or its mode lets another user read, write, or search
+    /// it (AGENT-37).
+    Exposed(PathBuf),
+    /// A turn presented captures of commands that another turn was started
+    /// with (AGENT-50). Nothing was recorded.
+    CaptureUsed(Vec<String>),
     /// The writer stopped at the event count the store was opened with.
     Halted,
     /// SQLite or the file system failed, with the operator's detail.
@@ -160,6 +167,16 @@ impl fmt::Display for StoreError {
             Self::MissingFile { session, digest } => {
                 write!(formatter, "session `{session}` holds no file `{digest}`")
             }
+            Self::Exposed(root) => write!(
+                formatter,
+                "the store's directory `{}` is not private to the user the harness runs as",
+                root.display()
+            ),
+            Self::CaptureUsed(captures) => write!(
+                formatter,
+                "{} captured commands were presented that another turn was started with",
+                captures.len()
+            ),
             Self::Halted => formatter.write_str("the store's writer has stopped"),
             Self::Failed(detail) => write!(formatter, "the store failed: {detail}"),
         }
@@ -271,6 +288,10 @@ struct Shared {
     halted: AtomicBool,
     /// The failure that stopped the writer.
     failure: Mutex<Option<String>>,
+    /// The captures of commands that turns were started with since the
+    /// store was opened, and those read from the store since: for each, the
+    /// session's number and the turn (AGENT-50).
+    captures: Mutex<HashMap<String, (i64, String)>>,
 }
 
 /// The end of one session's log.
@@ -417,14 +438,30 @@ CREATE TABLE IF NOT EXISTS turn_key (
     run TEXT NOT NULL,
     PRIMARY KEY (session, key)
 ) WITHOUT ROWID;
+-- The captures of commands that turns were started with, for the whole
+-- store: a capture authorizes one turn (AGENT-50).
+CREATE TABLE IF NOT EXISTS capture (
+    id TEXT PRIMARY KEY,
+    session INTEGER NOT NULL,
+    turn TEXT NOT NULL
+) WITHOUT ROWID;
 ";
 
 impl Store {
     /// Opens the store under `root`, and creates it where there is none.
     /// A second process that opens the same root is refused (RUN-16).
+    ///
+    /// The store holds handle tables, accepted evidence, and snapshots, and
+    /// a resume trusts what it reads there. On Unix the root and every
+    /// directory under it are created with mode `0700` and every file with
+    /// mode `0600`, and a root that another user owns, or whose mode gives
+    /// any other user any access, is refused with `Exposed` before anything
+    /// in it is read or written. On another system the store creates its
+    /// directories and files with that system's defaults and checks
+    /// nothing, so the operator makes the work root private (AGENT-37).
     pub fn open(root: &Path, options: StoreOptions) -> Result<Self, StoreError> {
-        fs::create_dir_all(root)?;
-        let lock_file = File::options()
+        files::private_directory(root)?;
+        let lock_file = files::private_file()
             .create(true)
             .truncate(false)
             .write(true)
@@ -434,6 +471,13 @@ impl Store {
         }
 
         let path = root.join(STORE_FILE);
+        // SQLite gives its write-ahead log and its shared-memory file the
+        // mode of the database file, so the file is made first.
+        files::private_file()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
         let connection = Connection::open(&path)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(
@@ -457,6 +501,7 @@ impl Store {
             commits: AtomicU64::new(0),
             halted: AtomicBool::new(false),
             failure: Mutex::new(None),
+            captures: Mutex::new(HashMap::new()),
         });
         let (commands, queue) = mpsc::channel();
         let writer = writer::spawn(
@@ -760,19 +805,62 @@ impl Store {
         session: &SessionId,
         events: Vec<NewEvent>,
     ) -> Result<Vec<Event>, StoreError> {
-        self.record_keyed(session, events, None)
+        self.record_keyed(session, events, None, None, &[])
     }
 
     /// Appends the event that starts a turn, with the idempotency key the
-    /// turn was started with (RUN-4).
+    /// turn was started with (RUN-4) and the captures of the commands whose
+    /// evidence the turn's parts were accepted with (AGENT-50).
+    ///
+    /// A capture authorizes one turn, for the whole store. Where another
+    /// turn was started with one of `captures`, nothing is recorded and the
+    /// error is `CaptureUsed` with those captures. Otherwise the captures
+    /// are committed with the event, so a later process refuses them too.
     pub fn record_turn(
         &self,
         session: &SessionId,
         started: NewEvent,
         key: Option<&IdempotencyKey>,
+        captures: &[String],
     ) -> Result<Event, StoreError> {
-        let mut events = self.record_keyed(session, vec![started], key)?;
+        let turn = match &started.body {
+            EventBody::TurnStarted(started) => Some(started.turn.clone()),
+            _ => started.turn.clone(),
+        };
+        let mut events = self.record_keyed(session, vec![started], key, turn.as_ref(), captures)?;
         Ok(events.pop().expect("one event was recorded"))
+    }
+
+    /// Appends the events of prompt parts that arrived for the turn `turn`
+    /// in flight, with the captures of the commands whose evidence the
+    /// parts were accepted with. The captures are tested and committed as
+    /// [`Store::record_turn`] does it, and one the same turn was started
+    /// with is the turn's own (AGENT-50, RUN-7).
+    pub fn record_message(
+        &self,
+        session: &SessionId,
+        turn: &TurnId,
+        events: Vec<NewEvent>,
+        captures: &[String],
+    ) -> Result<Vec<Event>, StoreError> {
+        self.record_keyed(session, events, None, Some(turn), captures)
+    }
+
+    /// The turn that was started with the capture `capture`, where one was
+    /// and its start is durable (AGENT-50).
+    pub fn capture_turn(&self, capture: &str) -> Result<Option<TurnId>, StoreError> {
+        Ok(self.capture_owner(capture)?.map(|(_, turn)| TurnId(turn)))
+    }
+
+    fn capture_owner(&self, capture: &str) -> Result<Option<(i64, String)>, StoreError> {
+        let reader = lock(&self.inner.reader);
+        Ok(reader
+            .query_row(
+                "SELECT session, turn FROM capture WHERE id = ?1",
+                params![capture],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?)
     }
 
     fn record_keyed(
@@ -780,8 +868,40 @@ impl Store {
         session: &SessionId,
         events: Vec<NewEvent>,
         key: Option<&IdempotencyKey>,
+        turn: Option<&TurnId>,
+        captures: &[String],
     ) -> Result<Vec<Event>, StoreError> {
         self.stopped()?;
+        // The captures are tested and claimed under one lock, which is held
+        // until the events are queued, so two turns that present the same
+        // capture at the same time cannot both be started with it.
+        let mut claims = Vec::new();
+        let mut held = None;
+        if let Some(turn) = turn.filter(|_| !captures.is_empty()) {
+            let claimed = held.insert(lock(&self.inner.shared.captures));
+            let no = self.number(session)?;
+            let mut used = Vec::new();
+            for capture in captures {
+                let owner = match claimed.get(capture) {
+                    Some(owner) => Some(owner.clone()),
+                    None => self.capture_owner(capture)?,
+                };
+                match owner {
+                    Some(owner) if owner != (no, turn.as_str().to_owned()) => {
+                        used.push(capture.clone());
+                    }
+                    Some(_) => {}
+                    None => claims.push(capture.clone()),
+                }
+            }
+            if !used.is_empty() {
+                return Err(StoreError::CaptureUsed(used));
+            }
+            for capture in &claims {
+                claimed.insert(capture.clone(), (no, turn.as_str().to_owned()));
+            }
+        }
+        let captures = turn.map(|turn| (turn.as_str().to_owned(), claims));
         self.with_tail(session, |tail| {
             let mut recorded = Vec::with_capacity(events.len());
             let mut rows = Vec::with_capacity(events.len());
@@ -835,6 +955,7 @@ impl Store {
                 rows,
                 marks,
                 turn_key,
+                captures,
             })?;
             tail.next += recorded.len() as u64;
             Ok(recorded)

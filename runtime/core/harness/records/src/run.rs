@@ -13,6 +13,7 @@ use crate::{
         Timestamp, TurnId,
     },
     label::Label,
+    loop_tools::Ending,
     profile::{EnforcementMode, LimitName},
     prompt::PromptEvidence,
     schema::Stamp,
@@ -91,6 +92,10 @@ pub enum Boundary {
     Store,
     /// The caller.
     Caller,
+    /// The run itself: it ended at a limit, it ended while it owed
+    /// something, or its model said the work cannot be done (AGENT-10,
+    /// AGENT-15, AGENT-16).
+    Run,
 }
 
 /// A failure of a run, and what `cf-harness run` prints on standard error as
@@ -300,6 +305,14 @@ pub struct ModelMessageRaw {
         skip_serializing_if = "Option::is_none"
     )]
     pub continuation: Option<Value>,
+    /// The position after the last `turn.message` event of a caller whose
+    /// parts were in the request this message answers. A part that arrived
+    /// later enters the context after this message, so a context read from
+    /// the log is the context the model was sent (RUN-7, AGENT-47). Absent
+    /// where the request held no such part that an earlier request did not
+    /// hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<u64>,
 }
 
 /// A complete message of a model (AGENT-25).
@@ -398,6 +411,11 @@ pub struct ToolCallRecord {
     /// call of a child that is not a read (AGENT-55).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegate: Option<CallId>,
+    /// The receipts the call supplied, by name. A run resumed from the log
+    /// reads them here, so it owes only what it owed when the process ended
+    /// (AGENT-15).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<String>,
 }
 
 /// The parts of a tool call that only the run's raw records hold (AGENT-51,
@@ -517,6 +535,10 @@ pub enum RunOutcome {
         /// The model's last message.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        /// How the turn ended, as the model stated it with `finish`. A run
+        /// whose model stopped without calling `finish` ended `completed`
+        /// (AGENT-16).
+        ending: Ending,
     },
     /// The run failed.
     Failed {

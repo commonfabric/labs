@@ -14,13 +14,14 @@ use std::{
 
 use harness_records::{
     AttemptId, AttemptResult, Awaited, CallId, CallResource, Check, ChildRecord, Class, Content,
-    ContextReplaced, ContextReplacement, Decision, DecisionBasis, Digest, Disposition,
-    EnforcementMode, Event, EventBody, EventLabels, Failure, FileRef, InputSummary, Label,
-    LabelRole, LimitName, LoopTool, ModelAttempt, ModelCall, ModelMessage, Notice, NoticeBody,
-    Owed, PromptEvidence, PromptRole, RecordedPart, ReplacementMethod, ResponseId, RunEnded,
-    RunOutcome, RunStatus, SessionId, ShownOutcome, ShownView, Stamp, StatusChanged, Subject,
-    TerminalReport, TerminalState, Timestamp, ToolCallOutcome, ToolCallRaw, ToolCallRecord,
-    TurnMessage, Usage, UsageRecord, UsageTotal, Verdict,
+    ContextReplaced, ContextReplacedRaw, ContextReplacement, DEFAULT_OWED_REMINDERS, Decision,
+    DecisionBasis, Digest, Disposition, Ending, EnforcementMode, Event, EventBody, EventLabels,
+    Failure, FileRef, FinishInput, InputSummary, Label, LabelRole, LimitName, LoopClass, LoopTool,
+    MessageSource, ModelAttempt, ModelCall, ModelMessage, Notice, NoticeBody, Owed, PromptEvidence,
+    PromptRole, RecordedPart, ReplacementMethod, ResponseId, RunEnded, RunOutcome, RunStatus,
+    SessionId, ShownOutcome, ShownView, Stamp, StatusChanged, Subject, TerminalReport,
+    TerminalState, Timestamp, ToolCallOutcome, ToolCallRaw, ToolCallRecord, TurnMessage, Usage,
+    UsageRecord, UsageTotal, Verdict,
     run::{ComparedLabel, ModelMessageRaw},
     usage::UsageSource,
 };
@@ -34,7 +35,6 @@ use crate::{
     gateway::{Attachments, ModelRequest, ModelResponse, OfferedTool, Parts, Purpose},
     handles::Handles,
     labels,
-    owed_to_records::{FinishHow, FinishInput, class, loop_tool_name},
     provider::{Fault, Files},
     session::{Flight, Harness, Live, enforcing, evidence_of, lock},
     signal::BoxFuture,
@@ -90,6 +90,16 @@ pub(crate) struct RunState {
     pub(crate) started: Option<Timestamp>,
     /// The evidence of the turn's direct commands (AGENT-30).
     pub(crate) evidence: Vec<PromptEvidence>,
+    /// The evidence of the parts a caller added that no response of the
+    /// model has followed yet, each with the position of its event. A
+    /// command authorizes the calls of a response to a request that held
+    /// it, and of no earlier one (RUN-7, AGENT-30).
+    pub(crate) arrived: Vec<(u64, PromptEvidence)>,
+    /// The position of the last `turn.message` event of a caller the run
+    /// has taken.
+    pub(crate) last_message: Option<u64>,
+    /// The receipts the run's outcomes have supplied (AGENT-15).
+    pub(crate) receipts: HashSet<String>,
     /// How many responses the run's model has given.
     pub(crate) step: u64,
     /// The failed attempts of the request in flight (AGENT-17).
@@ -148,18 +158,26 @@ impl RunState {
                 self.started = Some(event.time);
                 self.evidence.extend(evidence_of(&started.parts));
             }
-            EventBody::TurnMessage(message) => {
-                self.evidence.extend(evidence_of(&message.parts));
-                // A part with no raw record is the loop's own note.
-                for note in message.parts.iter().filter(|part| part.raw.is_none()) {
-                    if note.text == LIMIT_NOTE {
-                        self.warned = true;
-                    } else {
-                        self.reminders += 1;
-                        self.reminded_at = self.step;
+            EventBody::TurnMessage(message) => match message.source {
+                MessageSource::Caller => {
+                    self.last_message = Some(event.position);
+                    self.arrived.extend(
+                        evidence_of(&message.parts)
+                            .into_iter()
+                            .map(|evidence| (event.position, evidence)),
+                    );
+                }
+                MessageSource::Loop => {
+                    for note in &message.parts {
+                        if note.text == LIMIT_NOTE {
+                            self.warned = true;
+                        } else {
+                            self.reminders += 1;
+                            self.reminded_at = self.step;
+                        }
                     }
                 }
-            }
+            },
             EventBody::ModelAttempt(attempt) => {
                 let failed = matches!(attempt.result, AttemptResult::Failed { .. });
                 if of_summary(attempt.attempt.as_str()) {
@@ -183,6 +201,15 @@ impl RunState {
                         input: read(input)?,
                         summary: call.input.clone(),
                     });
+                }
+                if let Some(through) = raw.through {
+                    let held = self
+                        .arrived
+                        .iter()
+                        .take_while(|(position, _)| *position < through)
+                        .count();
+                    self.evidence
+                        .extend(self.arrived.drain(..held).map(|(_, evidence)| evidence));
                 }
                 self.step += 1;
                 self.failed_attempts = 0;
@@ -213,6 +240,7 @@ impl RunState {
                 {
                     response.outcomes = response.outcomes.max(record.ordinal as usize + 1);
                 }
+                self.receipts.extend(record.receipts.iter().cloned());
                 let raw = outcome.raw.as_ref();
                 for resource in raw
                     .and_then(|raw| raw.outcome.as_ref())
@@ -237,9 +265,9 @@ impl RunState {
                 if record.provider.is_none()
                     && let Some(raw) = raw
                 {
-                    if record.tool == loop_tool_name(LoopTool::Finish) {
+                    if record.tool == LoopTool::name(LoopTool::Finish) {
                         self.finish = serde_json::from_value(read(&raw.input)?).ok();
-                    } else if record.tool == loop_tool_name(LoopTool::SubmitResult) {
+                    } else if record.tool == LoopTool::name(LoopTool::SubmitResult) {
                         self.result = read(&raw.input)?.get("result").cloned();
                     }
                 }
@@ -286,7 +314,7 @@ pub(crate) struct SessionFiles {
 fn file_fault(error: harness_store::StoreError) -> Fault {
     Fault {
         boundary: harness_records::Boundary::Store,
-        class: class::store(),
+        class: LoopClass::Store.into(),
         message: "A file of the session could not be read or written.".into(),
         detail: Some(error.to_string()),
     }
@@ -358,8 +386,10 @@ pub(crate) struct Run {
     /// this task took the run, so that any of them may have started
     /// (AGENT-47).
     pub(crate) resumed: bool,
-    /// The receipts the run's outcomes have supplied (AGENT-15).
-    pub(crate) receipts: HashSet<String>,
+    /// The position after the last `turn.message` event whose parts the
+    /// request being made holds, where it holds any that no earlier request
+    /// held (RUN-7).
+    through: Option<u64>,
     /// When the limit on the run's elapsed time is reached (AGENT-10).
     pub(crate) deadline: Timestamp,
     /// The usage of each child that has ended, with its own children's.
@@ -401,7 +431,7 @@ impl Run {
             state: RunState::default(),
             grant,
             resumed: false,
-            receipts: HashSet::new(),
+            through: None,
             deadline: Timestamp(0),
             child_usage: HashMap::new(),
             pending: Vec::new(),
@@ -621,7 +651,7 @@ impl Run {
         for item in declared {
             let supplied = match &item {
                 Owed::Result { .. } => self.state.result.is_some(),
-                Owed::Receipt { name } => self.receipts.contains(name),
+                Owed::Receipt { name } => self.state.receipts.contains(name),
             };
             if !supplied && !owed.contains(&item) {
                 owed.push(item);
@@ -635,13 +665,19 @@ impl Run {
     fn after_step(&mut self) -> Step<Option<RunOutcome>> {
         if let Some(finish) = &self.state.finish {
             return match finish.how {
-                FinishHow::Completed | FinishHow::Question => Ok(Some(RunOutcome::Completed {
-                    result: self.state.result.clone(),
-                    message: Some(finish.message.clone()),
-                })),
-                FinishHow::GaveUp => Err(Stop::Fail(failure::failure(
-                    class::gave_up(),
-                    harness_records::Boundary::Tool,
+                ending @ (Ending::Completed | Ending::Question) => {
+                    Ok(Some(RunOutcome::Completed {
+                        result: self.state.result.clone(),
+                        message: Some(finish.message.clone()),
+                        ending,
+                    }))
+                }
+                // A model that says the work cannot be done has not done
+                // it, so the run fails, with the model's message as the
+                // failure's.
+                Ending::GaveUp => Err(Stop::Fail(failure::failure(
+                    LoopClass::GaveUp.into(),
+                    harness_records::Boundary::Run,
                     finish.message.clone(),
                 ))),
             };
@@ -658,6 +694,7 @@ impl Run {
             return Ok(Some(RunOutcome::Completed {
                 result: self.state.result.clone(),
                 message: response.text.clone(),
+                ending: Ending::Completed,
             }));
         }
         if self.state.reminded_at == self.state.step {
@@ -667,7 +704,7 @@ impl Run {
             .live
             .profile()
             .owed_reminders
-            .unwrap_or(self.h.setup().options.owed_reminders);
+            .unwrap_or(DEFAULT_OWED_REMINDERS);
         if self.state.reminders >= allowed {
             return Err(Stop::Fail(failure::owed(owed)));
         }
@@ -680,6 +717,7 @@ impl Run {
     fn note(&mut self, text: String) -> Step<()> {
         self.push(
             EventBody::TurnMessage(TurnMessage {
+                source: MessageSource::Loop,
                 parts: vec![RecordedPart {
                     role: PromptRole::Context,
                     text,
@@ -691,30 +729,28 @@ impl Run {
         self.flush()
     }
 
-    /// Records the parts that arrived for the run since its last request
-    /// (RUN-7).
+    /// Takes the parts that arrived for the run since its last request.
+    /// Each is an event already, recorded when it arrived, so a run resumed
+    /// from the log finds the same parts there (RUN-7).
     fn deliver(&mut self) -> Step<()> {
         let arrived = std::mem::take(&mut *lock(&self.flight.inbox));
-        if arrived.is_empty() {
-            return Ok(());
-        }
-        let mut label: Option<Label> = None;
-        for part in &arrived {
-            label = Some(match &label {
-                Some(label) => labels::join(label, &part.label),
-                None => part.label.clone(),
+        for event in &arrived {
+            // The log this run was read from may hold the event already.
+            if self
+                .state
+                .last_message
+                .is_some_and(|last| last >= event.position)
+            {
+                continue;
+            }
+            let applied = self.fold(event).and_then(|()| {
+                let files = &self.files;
+                self.context.apply(event, &|content| files.value(content))
             });
+            applied.map_err(|what| Stop::Fail(failure::corrupt(what)))?;
         }
-        if let Some(label) = &label {
-            self.raise(label);
-        }
-        self.push(
-            EventBody::TurnMessage(TurnMessage {
-                parts: arrived.into_iter().map(|part| part.recorded).collect(),
-            }),
-            label,
-        );
-        self.flush()
+        self.through = self.context.queued_through();
+        Ok(())
     }
 
     /// What the run and its children have cost in `currency`.
@@ -873,7 +909,7 @@ impl Run {
                 } else {
                     Verdict::Gap
                 },
-                class: Some(class::destination()),
+                class: Some(LoopClass::Destination.into()),
                 raw: Some(DecisionBasis {
                     labels: vec![
                         ComparedLabel {
@@ -893,7 +929,7 @@ impl Run {
         self.flush()?;
         if enforcing(mode) {
             return Err(Stop::Fail(failure::failure(
-                class::destination(),
+                LoopClass::Destination.into(),
                 harness_records::Boundary::Gateway,
                 "The conversation's label does not flow to the model service.",
             )));
@@ -909,6 +945,12 @@ impl Run {
         purpose: Purpose,
     ) -> Step<Result<ModelResponse, crate::gateway::GatewayFailure>> {
         let profile = self.live.profile();
+        // A summary is of the context the model has responded to. A step
+        // also holds the parts that arrived since.
+        let context = match purpose {
+            Purpose::Step => self.context.request(),
+            Purpose::Summary => std::borrow::Cow::Borrowed(&self.context.items[..]),
+        };
         let request = ModelRequest {
             session: &self.live.id,
             run: &self.flight.run,
@@ -921,7 +963,7 @@ impl Run {
                 Purpose::Step => &self.offered,
                 Purpose::Summary => &[],
             },
-            context: &self.context.items,
+            context: &context,
             attribution: &self.live.snapshot.attribution,
             attachments: &self.files,
             canceled: &self.flight.canceled,
@@ -990,26 +1032,16 @@ impl Run {
                     ReplacementMethod::Summary
                 },
                 summary: response.text,
-            }),
-            Some(conversation.clone()),
-        );
-        if let Some(continuation) = response.continuation {
-            // What the model service compacted the context into is a
-            // message of the model that the adapter sends back.
-            self.push(
-                EventBody::ModelMessage(ModelMessage {
-                    response: id,
-                    attempt,
-                    text: None,
-                    calls: Vec::new(),
-                    raw: Some(ModelMessageRaw {
-                        inputs: Vec::new(),
+                // What the model service compacted the context into is
+                // opaque to the harness, and the adapter sends it back.
+                raw: response
+                    .continuation
+                    .map(|continuation| ContextReplacedRaw {
                         continuation: Some(continuation),
                     }),
-                }),
-                Some(conversation),
-            );
-        }
+            }),
+            Some(conversation),
+        );
         self.sync().await
     }
 
@@ -1018,7 +1050,7 @@ impl Run {
     /// attempt that fails is an event (AGENT-17).
     async fn attempts(&mut self) -> Step<(AttemptId, u32, Timestamp, ModelResponse)> {
         let step = self.state.step + 1;
-        let allowed = self.h.setup().options.model_attempts.get();
+        let allowed = self.live.profile().limits.model_attempts.get();
         loop {
             let number = self.state.failed_attempts + 1;
             if number > allowed {
@@ -1094,6 +1126,7 @@ impl Run {
         // What a model writes follows from everything in its context, so
         // its message has the conversation's label.
         let conversation = self.conversation();
+        let through = self.through.take();
         self.push(
             EventBody::ModelMessage(ModelMessage {
                 response: id,
@@ -1103,6 +1136,7 @@ impl Run {
                 raw: Some(ModelMessageRaw {
                     inputs,
                     continuation: response.continuation,
+                    through,
                 }),
             }),
             Some(conversation),
@@ -1148,6 +1182,7 @@ impl Run {
                 ended: now,
                 decisions: Vec::new(),
                 delegate: self.grant.as_ref().map(|grant| grant.delegate.clone()),
+                receipts: Vec::new(),
             },
             raw: Some(ToolCallRaw {
                 input,
@@ -1185,9 +1220,9 @@ impl Run {
                 .collect(),
             None => Vec::new(),
         };
-        let class = match outcome {
-            RunOutcome::Cancelled => class::cancelled(),
-            _ => class::not_run(),
+        let class: Class = match outcome {
+            RunOutcome::Cancelled => LoopClass::Cancelled.into(),
+            _ => LoopClass::NotRun.into(),
         };
         for (response, ordinal, call) in open {
             let input = self.content(&call.input).await?;

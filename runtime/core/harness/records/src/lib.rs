@@ -20,6 +20,7 @@ pub mod export;
 pub mod external;
 pub mod ids;
 pub mod label;
+pub mod loop_tools;
 pub mod profile;
 pub mod prompt;
 pub mod raw;
@@ -37,6 +38,7 @@ pub use export::*;
 pub use external::*;
 pub use ids::*;
 pub use label::{Label, PromptInfluence};
+pub use loop_tools::*;
 pub use profile::*;
 pub use prompt::*;
 pub use raw::*;
@@ -119,16 +121,16 @@ macro_rules! records {
 
 records!(
     // The control protocol.
-    Message = 1,
-    Request = 1,
-    Response = 1,
-    EventFrame = 1,
+    Message = 2,
+    Request = 2,
+    Response = 2,
+    EventFrame = 2,
     NoticeFrame = 1,
     ConnectParams = 1,
     ConnectResult = 1,
-    DescribeParams = 1,
-    CapabilityDescription = 1,
-    SessionOpenParams = 1,
+    DescribeParams = 2,
+    CapabilityDescription = 2,
+    SessionOpenParams = 2,
     SessionParams = 1,
     SessionListParams = 1,
     SessionResult = 1,
@@ -137,7 +139,7 @@ records!(
     TurnMessageParams = 1,
     TurnResult = 1,
     EventsReadParams = 1,
-    EventsReadResult = 1,
+    EventsReadResult = 2,
     EventsFollowParams = 1,
     EventsFollowResult = 1,
     EventsStopParams = 1,
@@ -145,28 +147,34 @@ records!(
     ExportParams = 1,
     ExportResult = 1,
     // Events and notices.
-    Event = 1,
-    SentEvent = 1,
+    Event = 2,
+    SentEvent = 2,
     Notice = 1,
     // The records of a session.
-    Snapshot = 1,
-    TerminalReport = 1,
-    Failure = 1,
+    Snapshot = 2,
+    TerminalReport = 2,
+    Failure = 2,
     HandleTable = 1,
-    UsageLedger = 1,
+    UsageLedger = 2,
     TranscriptEntry = 1,
     SessionRemoval = 1,
     // Profiles.
-    Profile = 1,
-    ProfileSet = 1,
+    Profile = 2,
+    ProfileSet = 2,
     // Tools and the external tools protocol.
     ToolDescriptor = 1,
     CallContext = 1,
-    ToolOutcome = 1,
+    ToolOutcome = 2,
     Health = 1,
-    ToolList = 1,
+    ToolList = 2,
     CallRequest = 1,
     EndpointError = 1,
+    // The loop's tools and its classes.
+    FinishInput = 1,
+    SubmitResultInput = 1,
+    ReportProgressInput = 1,
+    DelegateInput = 1,
+    LoopClass = 1,
     // The worker.
     WorkerClaim = 1,
     WorkerResult = 1,
