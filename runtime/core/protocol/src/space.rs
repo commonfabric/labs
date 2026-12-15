@@ -184,6 +184,20 @@ impl Created {
 }
 
 impl Review {
+    /// A pattern review includes its instance so its verb ID cannot be
+    /// mistaken for a reserved space verb.
+    pub fn encode_pattern(&self, instance: [u8; 32]) -> Option<Vec<u8>> {
+        if self.request_id == 0 {
+            return None;
+        }
+        Writer::message(REVIEW).tagged(&[
+            &self.request_id.to_le_bytes(),
+            &self.space_id,
+            &self.verb_id.to_le_bytes(),
+            &instance,
+        ])
+    }
+
     pub fn encode(&self) -> Option<Vec<u8>> {
         if self.request_id == 0 || !matches!(self.verb_id, 1 | 2 | 4..=6) {
             return None;

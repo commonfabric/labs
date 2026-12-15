@@ -52,6 +52,7 @@ describe("tools", () => {
     kind: "verb",
     event,
     result: ref.type,
+    needsPerson: false,
     callable: "atCommit",
   } as const;
   const described: Described = {
@@ -95,6 +96,14 @@ describe("tools", () => {
       },
     ],
   };
+
+  it("requires proposals for reviewed verbs regardless of name", () => {
+    const tools = buildToolsFromDescribed({
+      ...described,
+      exports: [{ ...verb, name: "choose", needsPerson: true }],
+    });
+    expect(tools[0].toolClass).toBe("proposal-required");
+  });
 
   it("preserves structural types, labels, descriptions and commit-time requirements", () => {
     const tools = buildToolsFromDescribed(described);

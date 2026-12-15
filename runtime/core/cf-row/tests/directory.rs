@@ -1808,8 +1808,25 @@ fn unified_server_installs_a_live_root_and_bounds_each_creator() {
     let again = s.ok(&setup);
     assert_eq!(again["status"], "found");
     assert_eq!(first["instance"], again["instance"]);
+    let inbox = first["proposals"].as_str().unwrap();
+    assert_eq!(again["proposals"], inbox);
+    assert_eq!(
+        s.ok(&["read", &format!("{inbox}/proposals")])["status"],
+        "first"
+    );
     let base = first["address"].as_str().unwrap();
     let root = format!("{base}/~root");
+    let offer = json!({
+        "proposalId":"first", "summary":"Review a change", "delegate":did(1),
+        "target":root, "verb":"edit", "args":"{}"
+    });
+    assert_eq!(
+        s.ok(&["call", &format!("{inbox}/propose"), &offer.to_string()])["status"],
+        "committed"
+    );
+    let pending = s.ok(&["read", &format!("{inbox}/proposals")]);
+    assert!(pending["edits"].to_string().contains("pending"));
+    assert_eq!(s.ok(&setup)["proposals"], inbox);
     assert_eq!(s.ok(&["resolve", &root])["address"], first["instance"]);
     for view in ["pendingRuns", "spaces", "activeOffers"] {
         assert_eq!(

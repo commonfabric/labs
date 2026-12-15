@@ -124,6 +124,14 @@ struct Export {
 }
 ```
 
+- **READ-19.** Each described verb reports `needs_person` (`needsPerson`
+  in TypeScript). It is true for a person-only operation or one requiring
+  confirmation or gesture evidence, even when the caller meets the role
+  requirement. Tools use this bit to propose the action under EFFECT-54.
+  The server still checks evidence at invocation. Tag 6 of `described`
+  carries one boolean per verb in export order, omitting non-verbs. A
+  missing tag defaults to false for older descriptions.
+
 ### Reading
 
 - **READ-10.** A `subscribe` with the flag `once` is a _read_. The server
@@ -252,6 +260,10 @@ struct Export {
 - **T-READ-8. Descriptions.** A bundle is saved again with only a comment
   changed: the plan hash is equal, `described` carries the new
   description, and no instance is upgraded.
+
+- **T-READ-9. Person evidence.** Rust and TypeScript decode and re-encode
+  shared descriptions with both values. A live Home instance marks its
+  reviewed decisions true and its delegable proposal verb false.
 
 ## Interfaces to other modules
 

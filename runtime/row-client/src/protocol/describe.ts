@@ -67,6 +67,8 @@ export type InterfaceExport =
     readonly kind: "verb";
     readonly event: StructuralType;
     readonly result: StructuralType;
+    /** Whether invocation requires evidence from the person. */
+    readonly needsPerson: boolean;
     readonly callable: typeof calls[number];
   } | {
     readonly kind: "view" | "query" | "output";
@@ -170,7 +172,7 @@ function writeType(w: FrameWriter, t: StructuralType, depth = 0): void {
   }
 }
 
-function readExport(r: FrameReader): InterfaceExport {
+function readExport(r: FrameReader, evidence?: FrameReader): InterfaceExport {
   const id = r.u32(), name = r.text(), kind = kinds[r.u8()];
   if (!kind) throw new TypeError("Invalid export kind");
   const description = r.bool() ? { description: r.text() } : {};
@@ -180,6 +182,7 @@ function readExport(r: FrameReader): InterfaceExport {
       kind,
       event: readType(r),
       result: readType(r),
+      needsPerson: evidence?.bool() ?? false,
       callable: calls[r.u8()],
     } as const
     : { kind, rows: readType(r) } as const;
@@ -258,6 +261,13 @@ export function encodeDescription(m: Describe | Described): Bytes {
     });
     fields.push([4, body.finish()]);
     if (m.existence) fields.push([5, writeObservation(m.existence)]);
+    const verbs = m.exports.filter((e) => e.kind === "verb");
+    if (verbs.length) {
+      fields.push([
+        6,
+        Uint8Array.from(verbs, (v) => Number(v.needsPerson)),
+      ]);
+    }
   }
   return w.finishMessage(fields, m.session);
 }
@@ -274,7 +284,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   let branch: bigint | undefined;
   const route = r.endMessage((tag, b) => {
     if (kind === 22 && tag === 6) branch = readBranch(b, branch);
-    if (tag < 1 || tag > (kind === 23 ? 5 : 3)) return;
+    if (tag < 1 || tag > (kind === 23 ? 6 : 3)) return;
     if (fields.has(tag)) throw new TypeError("Duplicate interface field");
     fields.set(tag, b);
   });
@@ -299,7 +309,13 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   const payload = fields.get(4);
   if (!payload) throw new TypeError("Missing exports");
   const entries = new FrameReader(payload, "payload");
-  const exports = unique(entries.list(() => readExport(entries)), exportKey);
+  const flags = fields.get(6);
+  const evidence = flags && new FrameReader(flags, "payload");
+  const exports = unique(
+    entries.list(() => readExport(entries, evidence)),
+    exportKey,
+  );
+  evidence?.end();
   entries.end();
   return {
     ...route,

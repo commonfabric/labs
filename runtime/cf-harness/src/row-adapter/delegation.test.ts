@@ -177,6 +177,7 @@ describe("delegation", () => {
       parameters: [],
       effects: ["write"],
       work,
+      needsPerson: false,
       callable: "meets",
       requirements: ["writer"],
       event: { kind: "record", fields: [] },

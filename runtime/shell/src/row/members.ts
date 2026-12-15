@@ -108,7 +108,7 @@ export function committed(outcome: EventOutcome) {
 }
 
 /** Reads every page in view order for a membership review. */
-async function* reviewRows(
+export async function* reviewRows(
   driver: DeviceConnection["driver"],
   description: Described,
   instance: string,

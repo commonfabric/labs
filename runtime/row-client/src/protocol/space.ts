@@ -40,6 +40,13 @@ export type SpaceRequest =
       readonly space: string;
       readonly verbId: ReviewedVerb;
     }
+    | {
+      readonly kind: "review";
+      readonly requestId: number;
+      readonly space: string;
+      readonly instance: string;
+      readonly verbId: number;
+    }
   );
 
 /** Replies share the delivery sequence of all spaces in the session. */
@@ -185,6 +192,13 @@ export function encodeSpaceMessage(m: SpaceRequest | SpaceReply): Bytes {
       })]);
     }
     case "review":
+      if ("instance" in m) {
+        return queryFields(w, m, [
+          hash(m.space),
+          field((v) => v.u32(m.verbId)),
+          hash(m.instance),
+        ]);
+      }
       return queryFields(w, m, [
         hash(m.space),
         field((v) => v.u32(verb(m.verbId))),
@@ -208,6 +222,7 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
   const { requestId, fields, route } = readQueryFields(
     r,
     kind === kinds.create ? 6 : kind === kinds.created ? 2 : 3,
+    kind === kinds.review ? 4 : undefined,
   );
   const fixed = (tag: number, width = 32) => {
     const v = fields.get(tag)!;
@@ -230,6 +245,16 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
     };
   }
   if (kind === kinds.review) {
+    if (fields.has(4)) {
+      return {
+        ...route,
+        kind: "review",
+        requestId,
+        space: fixed(2).toHex(),
+        verbId: new FrameReader(fixed(3, 4), "payload").u32(),
+        instance: fixed(4).toHex(),
+      };
+    }
     return {
       ...route,
       kind: "review",

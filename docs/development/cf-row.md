@@ -39,7 +39,10 @@ cf-row home setup patterns-row/system/home/main.tsx --lock home.lock
 
 `home setup ENTRY [--lock FILE]` compiles locally to identify the root,
 creates the personal space, saves the source and installs the root with its
-owner binding and initial state. Repeating setup returns the existing root.
+owner binding and initial state. It installs the bundled proposals pattern as
+a separate instance and returns its address in `proposals`. Repeating setup
+reuses both instances. In the personal space the shell shows pending agent
+proposals and asks for a signed decision on the selected proposal.
 Use `save` to update the source.
 
 Use `cf-row --help` or `cf-row COMMAND --help`

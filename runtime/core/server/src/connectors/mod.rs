@@ -1,5 +1,7 @@
 //! Drives the durable outbox from host ticks and connector notifications.
 
+mod harness;
+pub use harness::Harness;
 pub mod http;
 pub mod model;
 
@@ -86,6 +88,7 @@ pub struct SinkBinding {
 /// configuration. Requests and attempts always come from its own store.
 #[derive(Default)]
 pub struct Registry {
+    harnesses: BTreeMap<SinkId, Harness>,
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
     bindings: BTreeMap<
@@ -106,8 +109,17 @@ impl Registry {
         bindings: Vec<SinkBinding>,
     ) -> HostResult<()> {
         let id = spec.sink_id;
-        if id != connector.sink_id() || self.specs.contains_key(&id) || spec.max_response_bytes == 0
-        {
+        if id != connector.sink_id() {
+            return Err("Mismatched connector".into());
+        }
+        self.register_sites(spec, bindings)?;
+        self.connectors.insert(id, Mutex::new(Box::new(connector)));
+        Ok(())
+    }
+
+    fn register_sites(&mut self, spec: SinkSpec, bindings: Vec<SinkBinding>) -> HostResult<()> {
+        let id = spec.sink_id;
+        if self.specs.contains_key(&id) || spec.max_response_bytes == 0 {
             return Err("Invalid or duplicate connector".into());
         }
         let mut sites = self
@@ -131,7 +143,6 @@ impl Registry {
             }
         }
         self.specs.insert(id, spec);
-        self.connectors.insert(id, Mutex::new(Box::new(connector)));
         for binding in bindings {
             self.bindings
                 .insert((binding.plan, binding.effect), (id, binding));
@@ -187,6 +198,7 @@ pub struct OutboxDispatcher {
     outbox: Outbox,
     sinks: BTreeMap<SinkId, SinkSpec>,
     active: BTreeMap<RequestId, InFlight>,
+    publications: std::collections::BTreeSet<[u8; 32]>,
 }
 
 impl OutboxDispatcher {
@@ -205,6 +217,7 @@ impl OutboxDispatcher {
             outbox,
             sinks,
             active: BTreeMap::new(),
+            publications: Default::default(),
         })
     }
 
@@ -216,11 +229,13 @@ impl OutboxDispatcher {
             outbox,
             sinks,
             active,
+            publications,
         } = self;
         let mut store = outbox.into_store();
         let block = crate::runtime::browser::ingress(&mut store)?;
         let mut dispatcher = Self::open(store, sinks)?;
         dispatcher.active = active;
+        dispatcher.publications = publications;
         Ok((dispatcher, block))
     }
 
@@ -450,7 +465,9 @@ impl OutboxDispatcher {
             if !self.active.contains_key(&id)
                 && let Some(request) = recover(&mut self.outbox, id, &self.sinks)?
             {
-                if registry.connectors.contains_key(&request.sink_id) {
+                if let Some(target) = registry.harnesses.get(&request.sink_id) {
+                    self.harness(target, request, now)?;
+                } else if registry.connectors.contains_key(&request.sink_id) {
                     wake.wake_by_ref();
                 } else {
                     self.outbox

@@ -158,6 +158,16 @@ describe("codec", () => {
     expect(signed.subarray(offset, offset + 32).toHex()).toBe(v.inviteDigest);
   });
   describe("space messages", () => {
+    it("binds a pattern review to the instance and full verb ID", () => {
+      const request = {
+        kind: "review",
+        space: "55".repeat(32),
+        instance: "42".repeat(32),
+        verbId: 0xf000_0001,
+        requestId: 31,
+      } as const;
+      expect(decodeSpaceMessage(encodeSpaceMessage(request))).toEqual(request);
+    });
     it("preserves the signed facts and canonical tags across Rust and TypeScript", () => {
       for (const v of [...corpus.spaces.accepted, ...corpus.spaces.skipped]) {
         const m = decodeSpaceMessage(Uint8Array.fromHex(v.hex));
