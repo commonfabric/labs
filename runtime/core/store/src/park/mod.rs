@@ -49,6 +49,9 @@ pub struct ParkedSpace {
 
     /// Submission bounds for the next wake.
     pub batch: BatchLimits,
+
+    /// Limit on the space's resident image and large-value cache.
+    pub memory_budget: usize,
 }
 
 impl ParkedSpace {
@@ -59,9 +62,32 @@ impl ParkedSpace {
             generation: None,
             admission: AdmissionConfig::default(),
             batch: BatchLimits::default(),
+            memory_budget: image::DEFAULT_MEMORY_BUDGET,
         }
     }
 }
+
+/// A pass refused by the space budget or a failed durable read.
+#[derive(Debug)]
+pub enum LoadError {
+    BudgetExceeded {
+        relation: RelationKey,
+        budget: usize,
+        resident: usize,
+    },
+    Store(binding::Error),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BudgetExceeded { .. } => image::Error::BUDGET_EXCEEDED.fmt(f),
+            Self::Store(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
 
 /// A wake can fail in either the durable binding or the label dictionary.
 #[derive(Debug)]
@@ -185,7 +211,7 @@ impl<'journal> SpaceLifecycle<'journal> {
                     (store, Head::Reading { head, read })
                 }
             };
-            let image = image_at_head(head.durable());
+            let image = image_at_head(head.durable(), self.descriptor.memory_budget)?;
             let admission =
                 EventAdmission::open(store, self.descriptor.admission, journal_bound, journal)?;
             admission.store().finish_wake_accounting()?;
@@ -211,6 +237,7 @@ impl<'journal> SpaceLifecycle<'journal> {
         record_schedule: impl FnOnce(&ParkSchedule) -> binding::Result<()>,
     ) -> binding::Result<()> {
         if let Some(open) = &mut self.open {
+            open.image.accounting().close_blob_reader();
             open.admission.store_mut().park_lease()?;
             record_schedule(schedule)?;
             #[cfg(all(test, unix))]
@@ -267,6 +294,7 @@ impl OpenSpace<'_> {
     /// Finish promotion under the original lock before issuing a write.
     fn ensure_writer(&mut self) -> binding::Result<()> {
         if let Head::Reading { head, .. } = &self.head {
+            self.image.accounting().close_blob_reader();
             let writer = start_writer(self.admission.store_mut(), self.limits)?;
             self.admission.store().finish_wake_accounting()?;
             if writer.durable() != head {
@@ -297,11 +325,16 @@ impl OpenSpace<'_> {
         &self,
         query: impl FnOnce(&Snapshot<'_>) -> binding::Result<T>,
     ) -> binding::Result<(T, Work)> {
-        let connection = match self.head {
+        self.admission
+            .store()
+            .read_request(self.connection(), query)
+    }
+
+    fn connection(&self) -> ReadConnection {
+        match self.head {
             Head::Reading { read, .. } => read,
             Head::Writing(_) => ReadConnection::Independent,
-        };
-        self.admission.store().read_request(connection, query)
+        }
     }
 
     /// Loads label metadata on first use and keeps it until the space parks.
@@ -316,7 +349,7 @@ impl OpenSpace<'_> {
     pub fn install_plan(&mut self, plan: &ExecutablePlan) -> binding::Result<()> {
         self.ensure_writer()?;
         self.admission.store_mut().install_plan(plan)?;
-        self.image = image_at_head(self.head.durable());
+        self.image = image_at_head(self.head.durable(), self.image.accounting().budget_bytes())?;
         Ok(())
     }
 
@@ -331,7 +364,7 @@ impl OpenSpace<'_> {
         self.admission
             .store_mut()
             .install_plans_with_source(plans, record, files)?;
-        self.image = image_at_head(self.head.durable());
+        self.image = image_at_head(self.head.durable(), self.image.accounting().budget_bytes())?;
         Ok(())
     }
 
@@ -380,21 +413,40 @@ impl OpenSpace<'_> {
         })
     }
 
-    /// Materializes a relation on explicit request at the current head.
+    /// Loads a relation for a pass. Indexed reads use `read` independently.
     pub fn load_relation(
         &mut self,
         key: RelationKey,
         columns: &RelationColumnSpec,
-    ) -> binding::Result<()> {
-        if self.image.sequenced().relation(key).is_none() {
-            let arena = self.image.accounting();
-            let (loaded, _) =
-                self.read(|snapshot| arena.load_relation_from_snapshot(snapshot, key, columns))?;
-            self.image
-                .install_loaded_relation(loaded, &[])
-                .map_err(image_error)?;
+    ) -> Result<(), LoadError> {
+        if self.image.sequenced().relation(key).is_some() {
+            return Ok(());
         }
+        let connection = self.connection();
+        let image = &mut self.image;
+        self.admission
+            .store()
+            .read_request(connection, |snapshot| {
+                image.load_relation(snapshot, key, columns)
+            })
+            .map_err(|error| match error {
+                binding::Error::Format("budget") => LoadError::BudgetExceeded {
+                    relation: key,
+                    budget: image.accounting().budget_bytes(),
+                    resident: image.total_bytes(),
+                },
+                other => LoadError::Store(other),
+            })?;
         Ok(())
+    }
+
+    /// Retires idle relations before the host considers parking this space.
+    pub fn drop_unused_relations(
+        &mut self,
+        now: u64,
+        grace: u64,
+    ) -> image::Result<Vec<RelationKey>> {
+        self.image.drop_unused_relations(now, grace)
     }
 
     /// Returns a row from a materialized relation, when present.
@@ -404,17 +456,21 @@ impl OpenSpace<'_> {
     }
 }
 
-fn image_at_head(head: &SpacePositions) -> MemoryImage {
-    MemoryImage::new(image::Positions {
-        generation: head.generation,
-        batch: head.batch,
-        space_position: head.space_position,
-        partitions: head
-            .partition_positions
-            .iter()
-            .map(|(&key, &value)| (key, value))
-            .collect(),
-    })
+fn image_at_head(head: &SpacePositions, budget: usize) -> binding::Result<MemoryImage> {
+    MemoryImage::with_budget(
+        image::Positions {
+            generation: head.generation,
+            batch: head.batch,
+            space_position: head.space_position,
+            partitions: head
+                .partition_positions
+                .iter()
+                .map(|(&key, &value)| (key, value))
+                .collect(),
+        },
+        budget,
+    )
+    .map_err(image_error)
 }
 
 impl OpenSpace<'_> {
@@ -425,7 +481,7 @@ impl OpenSpace<'_> {
 
     /// Allows the host to measure the arena after the lease has ended.
     pub fn image_accounting(&self) -> image::MemoryAccounting {
-        self.image.accounting()
+        self.image.accounting().meter()
     }
 }
 

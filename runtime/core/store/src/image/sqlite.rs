@@ -4,12 +4,15 @@ use std::sync::Arc;
 
 use crate::{
     binding::{self, Snapshot},
-    schema::RelationKey,
+    schema::{
+        RelationKey, Schema,
+        packed::{Layout, Slot as Packed},
+    },
 };
 
 use super::{
-    DeltaBatch, Error, MemoryAccounting, MemoryImage, Positions, ReferenceLabels,
-    RelationColumnSpec, RelationImage, Row, RowLabels,
+    DeltaBatch, Error, Map, MemoryAccounting, MemoryImage, Positions, ReferenceLabels,
+    RelationColumnSpec, RelationImage, Row, RowId, RowLabels, Slot,
 };
 
 impl Snapshot<'_> {
@@ -39,31 +42,315 @@ impl Snapshot<'_> {
     }
 }
 
-impl MemoryAccounting {
-    /// Returns the scanned rows and the durable position of the same SQLite snapshot.
+/// A space's ordinary image loader. The binding's observed bulk reader takes
+/// the underlying meter directly because it also owes its caller decoded rows.
+#[derive(Clone)]
+pub struct SpaceArena(pub(super) MemoryAccounting);
+
+impl std::ops::Deref for SpaceArena {
+    type Target = MemoryAccounting;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+fn convert(error: Error) -> binding::Error {
+    crate::sequencer::image_error(error)
+}
+
+type Loaded = (Positions, Arc<RelationImage>);
+
+/// A snapshot's physical table can change with the installed generation.
+struct Scan {
+    schema: Schema,
+    table: String,
+    estimate: usize,
+}
+
+impl Scan {
+    /// Estimates a slot map node, dense header, visibility and field widths
+    /// per row. A variable slot contributes an end offset and a hash. The
+    /// builder checks actual capacities as sparse and inline values arrive.
+    fn plan(
+        snapshot: &Snapshot<'_>,
+        key: RelationKey,
+        spec: &RelationColumnSpec,
+    ) -> binding::Result<Self> {
+        let db = snapshot.db();
+        let bytes = db
+            .query(
+                "SELECT schema FROM relation_schema WHERE lineage = ? AND relation = ?",
+                rusqlite::params![key.lineage.0, key.relation.0],
+                |row| row.get::<_, Vec<u8>>(0),
+            )?
+            .pop()
+            .ok_or(binding::Error::Format("Missing relation schema"))?;
+        let schema: Schema = rmp_serde::from_slice(&bytes)
+            .map_err(|_| binding::Error::Format("Invalid relation schema"))?;
+        let table = schema.table(key);
+        let count = db.query(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get::<_, usize>(0)
+        })?[0];
+        let estimate = spec.estimated_bytes(count);
+        Ok(Self {
+            schema,
+            table,
+            estimate,
+        })
+    }
+
+    fn load(
+        &self,
+        arena: &MemoryAccounting,
+        snapshot: &Snapshot<'_>,
+        key: RelationKey,
+        spec: &RelationColumnSpec,
+        observed: bool,
+    ) -> binding::Result<Loaded> {
+        arena.check_room(self.estimate).map_err(convert)?;
+        let positions = snapshot.image_positions()?;
+        let path = snapshot
+            .db()
+            .run(|conn| Ok(conn.path().unwrap_or_default().to_owned()))?;
+        let mut loaded = RelationImage::new::<true>(arena, key, spec).map_err(convert)?;
+        // A superseded transaction can hold the last copy of a retired blob.
+        // A private memory database has no path for an independent reader.
+        let detached = path.is_empty() || positions.batch < arena.batch();
+        if !detached {
+            loaded.attach_blobs(&path, &self.schema).map_err(convert)?;
+        }
+        arena.check_room(0).map_err(convert)?;
+        let mut ids = Vec::new();
+        let mut append = |row, hashes: Vec<(u32, [u8; 32])>| -> binding::Result<()> {
+            loaded.append_sorted(&mut ids, &[row]).map_err(convert)?;
+            let slot = ids.last().expect("Appended row").1;
+            for (field, hash) in hashes {
+                loaded.set_hash(slot, field, &hash).map_err(convert)?;
+            }
+            arena
+                .check_room(ids.len() * Map::<RowId, Slot>::node_bytes())
+                .map_err(convert)
+        };
+
+        if observed || detached {
+            let schema = &self.schema;
+            snapshot.scan_batches(key, |batch| {
+                for row in batch {
+                    let mut row = Row::from(row);
+                    let mut hashes = Vec::new();
+                    if !detached {
+                        for (&id, value) in &row.fields {
+                            let def = &schema.fields[&id];
+                            if (!def.column || def.kind.external_column())
+                                && def.kind.fixed_width().is_none()
+                                && let Some(hash) = binding::external_hash(&def.kind.store(value)?)
+                            {
+                                hashes.push((id, hash));
+                            }
+                        }
+                        for (id, _) in &hashes {
+                            row.fields.remove(id);
+                        }
+                    }
+                    append(row, hashes)?;
+                }
+                Ok(())
+            })?;
+        } else {
+            self.stream(snapshot, append)?;
+        }
+        loaded.finish_sorted(&ids).map_err(convert)?;
+        arena.check_room(0).map_err(convert)?;
+        Ok((positions, Arc::new(loaded)))
+    }
+
+    /// Streams the stored fields directly so a pass never decodes the blob
+    /// payloads or collects the complete set of raw rows.
+    fn stream(
+        &self,
+        snapshot: &Snapshot<'_>,
+        mut append: impl FnMut(Row, Vec<(u32, [u8; 32])>) -> binding::Result<()>,
+    ) -> binding::Result<()> {
+        let Self { schema, table, .. } = self;
+        let mut layouts = std::collections::BTreeMap::new();
+        for (id, bytes) in snapshot.db().query(
+            "SELECT layout, fields FROM layouts WHERE relation = ?",
+            [table],
+            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )? {
+            let layout: Layout = rmp_serde::from_slice(&bytes)
+                .map_err(|_| binding::Error::Format("Invalid packed layout"))?;
+            layouts.insert(id, layout);
+        }
+        let sql = format!(
+            "SELECT {} FROM {table} ORDER BY id",
+            schema.value_columns().join(", ")
+        );
+        snapshot.db().scan(&sql, [], |raw| {
+            let mut row = Row {
+                id: raw.get(0)?,
+                partition: raw.get(1)?,
+                owner: raw.get(2)?,
+                issuer: raw.get(3)?,
+                labels: RowLabels {
+                    declared: raw.get(4)?,
+                    derived: raw.get(5)?,
+                    integrity: raw.get(6)?,
+                    existence: raw.get(7)?,
+                    link: raw.get(8)?,
+                },
+                expiry: raw.get(9)?,
+                version: raw.get(10)?,
+                occurrence: raw.get(11)?,
+                ..Default::default()
+            };
+            let payload: Vec<u8> = raw.get(12)?;
+            let layout = layouts
+                .get(&Layout::payload_layout(&payload)?)
+                .ok_or(binding::Error::Format("Unknown packed layout"))?;
+            let mut hashes = Vec::new();
+            let mut decoded = Ok(());
+            layout.slots(&payload, |field, kind, offset, value| match value {
+                Packed::External(hash) => hashes.push((field, *hash)),
+                Packed::Inline(bytes) => match kind.load(bytes) {
+                    Ok(value) => {
+                        row.fields.insert(field, value);
+                    }
+                    Err(_) => {
+                        decoded = Err(binding::Error::BlobDecode {
+                            offset,
+                            check: "Invalid inline value",
+                        })
+                    }
+                },
+            })?;
+            decoded?;
+            let mut at = crate::schema::HEADER.len();
+            for (&field, def) in &schema.fields {
+                if def.column {
+                    if let Some(bytes) = raw.get::<_, Option<Vec<u8>>>(at)? {
+                        if def.kind.external_column() && bytes.len() > binding::BLOB_THRESHOLD + 1 {
+                            let hash = binding::column_hash(&bytes[1..])?;
+                            if binding::column_key(&bytes[1..], Some(hash)) != bytes {
+                                return Err(binding::Error::Format("Invalid external column"));
+                            }
+                            hashes.push((field, hash));
+                        } else {
+                            let data = if def.kind.external_column() {
+                                binding::load_column(
+                                    snapshot.db(),
+                                    &mut binding::BlobCache::default(),
+                                    &bytes,
+                                )?
+                                .to_vec()
+                            } else {
+                                bytes
+                            };
+                            row.fields.insert(field, def.kind.load(&data)?);
+                        }
+                    }
+                    at += 1;
+                }
+                if let Some(label) = raw.get(at)? {
+                    row.field_labels.insert(field, label);
+                }
+                at += 1;
+                if def.reference {
+                    if let Some(bytes) = raw.get::<_, Option<[u8; 12]>>(at)? {
+                        let word = |n: usize| {
+                            u32::from_be_bytes(bytes[n..n + 4].try_into().expect("Label width"))
+                        };
+                        row.reference_labels.insert(
+                            field,
+                            ReferenceLabels {
+                                link: word(0),
+                                supplier: word(4),
+                                requirement: word(8),
+                            },
+                        );
+                    }
+                    at += 1;
+                }
+            }
+            for name in schema.indexes.keys() {
+                row.visibility
+                    .insert(crate::schema::index_id(name), raw.get(at)?);
+                at += 1;
+            }
+            append(row, hashes)?;
+            Ok(true)
+        })
+    }
+}
+
+impl SpaceArena {
+    /// Streams the image at the snapshot's durable position.
     pub fn load_relation_from_snapshot(
         &self,
         snapshot: &Snapshot<'_>,
-        relation: RelationKey,
+        key: RelationKey,
         spec: &RelationColumnSpec,
-    ) -> binding::Result<(Positions, Arc<RelationImage>)> {
-        let positions = snapshot.image_positions()?;
-        let convert = |error| match error {
-            Error::InvalidValue => binding::Error::from(crate::schema::key::InvalidKey),
-            Error::Format(message) => binding::Error::Format(message),
-        };
-        let mut loaded = RelationImage::new::<true>(self, relation, spec).map_err(convert)?;
-        let mut ids = Vec::new();
-        snapshot.scan_batches(relation, |batch| {
-            let rows = batch.into_iter().map(Row::from).collect::<Vec<_>>();
-            loaded.append_sorted(&mut ids, &rows).map_err(convert)
-        })?;
-        loaded.finish_sorted(&ids);
-        Ok((positions, Arc::new(loaded)))
+    ) -> binding::Result<Loaded> {
+        Scan::plan(snapshot, key, spec)?.load(self, snapshot, key, spec, false)
+    }
+
+    /// Returns a meter that can outlive this image.
+    pub fn meter(&self) -> MemoryAccounting {
+        self.0.clone()
+    }
+}
+
+impl MemoryAccounting {
+    /// The binding's scan observer requests each fully decoded row as well.
+    pub(crate) fn load_relation_from_snapshot(
+        &self,
+        snapshot: &Snapshot<'_>,
+        key: RelationKey,
+        spec: &RelationColumnSpec,
+    ) -> binding::Result<Loaded> {
+        Scan::plan(snapshot, key, spec)?.load(self, snapshot, key, spec, true)
     }
 }
 
 impl MemoryImage {
+    /// Makes room in the next root before starting a synchronous pass.
+    /// Accesses since the last load protect a relation for this turn.
+    pub fn load_relation(
+        &mut self,
+        snapshot: &Snapshot<'_>,
+        key: RelationKey,
+        spec: &RelationColumnSpec,
+    ) -> binding::Result<()> {
+        self.require_durable().map_err(convert)?;
+        if self.sequenced().relation(key).is_some() {
+            return Ok(());
+        }
+        let scan = Scan::plan(snapshot, key, spec)?;
+        let tick = self.arena.tick();
+        if self.arena.check_room(scan.estimate).is_err() {
+            self.drop_unused_relations(tick, 1).map_err(convert)?;
+        }
+        let load = |image: &mut Self| {
+            let loaded = scan.load(&image.arena, snapshot, key, spec, false)?;
+            image.install_loaded_relation(loaded, &[]).map_err(convert)
+        };
+        match load(self) {
+            // Inline values and sparse chunks can exceed the estimate.
+            Err(binding::Error::Format("budget"))
+                if !self
+                    .drop_unused_relations(tick, 1)
+                    .map_err(convert)?
+                    .is_empty() =>
+            {
+                load(self)?
+            }
+            result => result?,
+        }
+        self.advance_tick(tick.saturating_add(1));
+        Ok(())
+    }
+
     /// Installs a SQLite load after checking its observed position against the durable deltas.
     pub fn install_loaded_relation(
         &mut self,
