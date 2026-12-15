@@ -102,62 +102,95 @@ jobs:
         with:
           cache: false
 
+      # The runner's own OpenSSH reaches the bastion over a hybrid post-quantum
+      # key exchange and trusts only the host keys BASTION_HOST_KEYS lists.
+      # docs/development/deploying.md, "Reaching the bastion".
+      - name: 🔑 Pin the bastion's host keys
+        id: bastion
+        env:
+          BASTION_HOST: ${{ secrets.BASTION_HOST }}
+          BASTION_HOST_KEYS: ${{ vars.BASTION_HOST_KEYS }}
+          BASTION_SSH_PRIVATE_KEY: ${{ secrets.BASTION_SSH_PRIVATE_KEY }}
+        run: |
+          kex=$(printf '%s\n' mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com |
+            grep -xFf <(ssh -Q kex) | paste -sd, -)
+          [[ -n "$kex" ]] || { echo "::error::The runner's OpenSSH implements no hybrid post-quantum key exchange."; exit 1; }
+          [[ -n "$BASTION_HOST_KEYS" ]] || { echo "::error::The BASTION_HOST_KEYS variable must list the bastion's host public keys."; exit 1; }
+          dir=$RUNNER_TEMP/bastion
+          umask 077
+          mkdir -p "$dir"
+          printf '%s\n' "$BASTION_SSH_PRIVATE_KEY" > "$dir/key"
+          sed 's/^/bastion /' <<< "$BASTION_HOST_KEYS" > "$dir/known_hosts"
+          cat > "$dir/config" <<EOF
+          Host bastion
+            HostName $BASTION_HOST
+            User bastion
+            IdentityFile "$dir/key"
+            IdentitiesOnly yes
+            BatchMode yes
+            HostKeyAlias bastion
+            UserKnownHostsFile "$dir/known_hosts"
+            GlobalKnownHostsFile /dev/null
+            StrictHostKeyChecking yes
+            ServerAliveInterval 60
+            KexAlgorithms $kex
+          EOF
+          ssh -F "$dir/config" -v bastion true 2> "$dir/check.log" || { cat "$dir/check.log"; exit 1; }
+          grep -E '^debug1: (kex: algorithm|kex: host key algorithm|Server host key): ' "$dir/check.log" ||
+            cat "$dir/check.log"
+
       - name: 🚀 Deploy application to Estuary (Production)
         if: ${{ !inputs.verify_only }}
         id: deployment
-        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
-        with:
-          host: ${{ secrets.BASTION_HOST }}
-          username: bastion
-          key: ${{ secrets.BASTION_SSH_PRIVATE_KEY }}
-          script: /opt/cf/deploy.sh ${{ vars.DEPLOYMENT_ENVIRONMENT }} ${{ steps.resolve.outputs.sha }}
+        env:
+          DEPLOYMENT_ENVIRONMENT: ${{ vars.DEPLOYMENT_ENVIRONMENT }}
+          DEPLOY_SHA: ${{ steps.resolve.outputs.sha }}
+        run: ssh -F "$RUNNER_TEMP/bastion/config" bastion /opt/cf/deploy.sh "${DEPLOYMENT_ENVIRONMENT@Q}" "${DEPLOY_SHA@Q}"
 
       - name: 🔎 Verify every Estuary worker and HTTPS
         id: evidence
-        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         env:
           DEPLOY_SHA: ${{ steps.resolve.outputs.sha }}
-        with:
-          host: ${{ secrets.BASTION_HOST }}
-          username: bastion
-          key: ${{ secrets.BASTION_SSH_PRIVATE_KEY }}
-          envs: DEPLOY_SHA
-          capture_stdout: true
-          script: |
-            set -eu
-            ssh -i /home/bastion/.ssh/id_ed25519 -o BatchMode=yes deploy@estuary.saga-castor.ts.net python3 - "$DEPLOY_SHA" <<'PY'
-            import base64, concurrent.futures, datetime, json, sys, urllib.request
-            expected = sys.argv[1]
-            host = "estuary.saga-castor.ts.net"
-            # Infra records the Toolshed layout the host last completed; a host without the file runs 5+16.
-            marker = "/opt/cf/releases/toolshed-capacity.json"
-            layouts = [{"api": 5, "storage": 16}, {"api": 4, "storage": 12}]
-            try:
-                with open(marker) as file:
-                    capacity = json.load(file)
-            except FileNotFoundError:
-                capacity = layouts[0]
-            if capacity not in layouts:
-                raise ValueError(f"{marker} records an unsupported Toolshed layout: {capacity!r}")
-            ports = list(range(8001, 8001 + capacity["api"] + capacity["storage"]))
-            def read_meta(url):
-                with urllib.request.urlopen(url) as response:
-                    if response.status != 200 or response.geturl() != url:
-                        raise ValueError("Unexpected HTTP status: " + str(response.status))
-                    body = json.load(response)
-                if body.get("gitSha") != expected:
-                    raise ValueError("Wrong Labs revision from " + url)
-                return body["gitSha"]
-            def worker(port):
-                return {"host": host, "port": port, "git_sha": read_meta(f"http://127.0.0.1:{port}/api/meta")}
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(ports)) as pool:
-                workers = list(pool.map(worker, ports))
-            url = "https://estuary.saga-castor.ts.net/api/meta"
-            proof = {"labs_sha": expected, "capacity": capacity, "expected_workers": {host: ports}, "workers": workers,
-                     "https": {"url": url, "git_sha": read_meta(url)},
-                     "verified_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
-            print("ESTUARY_RECEIPT:" + base64.b64encode(json.dumps(proof).encode()).decode())
-            PY
+        run: |
+          set -o pipefail
+          ssh -F "$RUNNER_TEMP/bastion/config" bastion bash -s "${DEPLOY_SHA@Q}" <<'BASTION' | tee "$RUNNER_TEMP/remote-output"
+          set -eu
+          ssh -i /home/bastion/.ssh/id_ed25519 -o BatchMode=yes deploy@estuary.saga-castor.ts.net python3 - "$1" <<'PY'
+          import base64, concurrent.futures, datetime, json, sys, urllib.request
+          expected = sys.argv[1]
+          host = "estuary.saga-castor.ts.net"
+          # Infra records the Toolshed layout the host last completed; a host without the file runs 5+16.
+          marker = "/opt/cf/releases/toolshed-capacity.json"
+          layouts = [{"api": 5, "storage": 16}, {"api": 4, "storage": 12}]
+          try:
+              with open(marker) as file:
+                  capacity = json.load(file)
+          except FileNotFoundError:
+              capacity = layouts[0]
+          if capacity not in layouts:
+              raise ValueError(f"{marker} records an unsupported Toolshed layout: {capacity!r}")
+          ports = list(range(8001, 8001 + capacity["api"] + capacity["storage"]))
+          def read_meta(url):
+              with urllib.request.urlopen(url) as response:
+                  if response.status != 200 or response.geturl() != url:
+                      raise ValueError("Unexpected HTTP status: " + str(response.status))
+                  body = json.load(response)
+              if body.get("gitSha") != expected:
+                  raise ValueError("Wrong Labs revision from " + url)
+              return body["gitSha"]
+          def worker(port):
+              return {"host": host, "port": port, "git_sha": read_meta(f"http://127.0.0.1:{port}/api/meta")}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=len(ports)) as pool:
+              workers = list(pool.map(worker, ports))
+          url = "https://estuary.saga-castor.ts.net/api/meta"
+          proof = {"labs_sha": expected, "capacity": capacity, "expected_workers": {host: ports}, "workers": workers,
+                   "https": {"url": url, "git_sha": read_meta(url)},
+                   "verified_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+          print("ESTUARY_RECEIPT:" + base64.b64encode(json.dumps(proof).encode()).decode())
+          PY
+          BASTION
+          delimiter=$(openssl rand -hex 16)
+          printf 'stdout<<%s\n%s\n%s\n' "$delimiter" "$(< "$RUNNER_TEMP/remote-output")" "$delimiter" >> "$GITHUB_OUTPUT"
 
       - name: 🔎 Validate and save the Estuary receipt
         env:

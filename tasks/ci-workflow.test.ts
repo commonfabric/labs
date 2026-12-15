@@ -119,12 +119,6 @@ function stepNames(contents: string): string[] {
   return [...contents.matchAll(/^ *- name: (.+)$/gm)].map((match) => match[1]);
 }
 
-function deployInvocations(contents: string): string[] {
-  return [...contents.matchAll(/^ +script: (\/opt\/cf\/deploy\.sh.*)$/gm)].map(
-    (match) => match[1],
-  );
-}
-
 function workflowTriggers(contents: string): string {
   const triggerEnd = contents.indexOf("\npermissions:");
   if (triggerEnd >= 0) return contents.slice(0, triggerEnd);
@@ -2119,6 +2113,7 @@ test("Deploy steps call the bastion wrapper the way it accepts", async () => {
   // would look just as much like a revision here and fail on the bastion, so
   // the expressions whose value is a full SHA are named.
   const revisions = ["${{ github.sha }}", "${{ steps.resolve.outputs.sha }}"];
+  const ssh = 'ssh -F "$RUNNER_TEMP/bastion/config" bastion ';
 
   const callers: string[] = [];
   for (const name of await workflowNames()) {
@@ -2127,27 +2122,38 @@ test("Deploy steps call the bastion wrapper the way it accepts", async () => {
     if (mentions === 0) continue;
     callers.push(name);
 
-    // Invocations are found by their one-line `script:` value. Counting the
-    // mentions of the script separately catches a call site written some other
-    // way, which would otherwise go unchecked.
-    const invocations = deployInvocations(contents);
+    // Invocations are the steps whose whole `run:` is one call through the
+    // bastion's SSH configuration. Counting the mentions of the script
+    // separately catches a call site written some other way, which would
+    // otherwise go unchecked.
+    const invocations = Object.values((await parsedWorkflow(name)).jobs)
+      .flatMap((job) => job.steps ?? [])
+      .flatMap(({ run, env = {} }) =>
+        run?.startsWith(`${ssh}/opt/cf/deploy.sh `) ? [{ run, env }] : []
+      );
     assertEquals(
       invocations.length,
       mentions,
-      `${name}: every deploy.sh call belongs on a single script: line`,
+      `${name}: every deploy.sh call belongs on a single run: line`,
     );
 
-    for (const invocation of invocations) {
-      const args = commandWords(invocation).slice(1);
-      assertEquals(args.length, 2, `${name}: wrong arity in \`${invocation}\``);
+    for (const { run, env } of invocations) {
+      const words = commandWords(run.slice(ssh.length));
+      // Each argument is a variable the step's env sets, quoted for the
+      // bastion's shell, so the expression it reads is what is checked.
+      const args = words.slice(1).map((word) => {
+        const name = word.match(/^"\$\{([A-Z_]+)@Q\}"$/)?.[1];
+        return name === undefined ? word : env[name] ?? word;
+      });
+      assertEquals(args.length, 2, `${name}: wrong arity in \`${run}\``);
       assert(
         args[0].startsWith("${{") || environments.includes(args[0]),
-        `${name}: unknown environment in \`${invocation}\``,
+        `${name}: unknown environment in \`${run}\``,
       );
       assert(
         revisions.includes(args[1]),
         `${name}: \`${args[1]}\` is not known to be a full SHA, in ` +
-          `\`${invocation}\``,
+          `\`${run}\``,
       );
     }
   }
