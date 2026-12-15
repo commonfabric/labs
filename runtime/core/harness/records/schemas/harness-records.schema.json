@@ -8768,7 +8768,7 @@
           "description": "The cost the harness estimated."
         },
         "model": {
-          "description": "The model that was called: the one the session selected.",
+          "description": "The model that was called, as its reporter names it: for an attempt of the session's own, the one the session selected; for a model call inside a tool provider, the one the provider states.",
           "type": "string"
         },
         "observed_model": {

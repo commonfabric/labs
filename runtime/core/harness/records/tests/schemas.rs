@@ -1812,6 +1812,13 @@ fn t_run_14_an_example_snapshot_describes_every_tool_it_offers() {
 fn usage_total(records: &[&Value]) -> Value {
     let mut sources: Vec<(Value, u64, BTreeMap<String, u64>)> = Vec::new();
     for record in records {
+        // A record that states no counter adds no source.
+        if record["usage"]["tokens"]
+            .as_object()
+            .is_none_or(|tokens| tokens.is_empty())
+        {
+            continue;
+        }
         let source = &record["source"];
         let key = match source["kind"].as_str().unwrap() {
             "attempt" => json!({ "adapter": source["adapter"] }),
@@ -1838,7 +1845,13 @@ fn usage_total(records: &[&Value]) -> Value {
         let Some(first) = costs.first() else {
             return json!({ "absent": "no-records" });
         };
-        if costs.iter().any(|cost| cost.is_null()) {
+        // The first record with no cost says why, where it states why it
+        // has no estimate (AH-USAGE-4).
+        if let Some(index) = costs.iter().position(|cost| cost.is_null()) {
+            let gap = &records[index]["usage"]["estimate_gap"];
+            if member == "estimated_cost" && gap.is_string() {
+                return json!({ "absent": gap });
+            }
             return json!({ "absent": "incomplete-coverage" });
         }
         if costs

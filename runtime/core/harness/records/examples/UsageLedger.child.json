@@ -43,7 +43,7 @@
             "absent": "incomplete-coverage"
           },
           "estimated_cost": {
-            "absent": "incomplete-coverage"
+            "absent": "unsupported-pricing"
           }
         },
         "tool_calls": {
@@ -73,7 +73,7 @@
             "absent": "incomplete-coverage"
           },
           "estimated_cost": {
-            "absent": "incomplete-coverage"
+            "absent": "unsupported-pricing"
           }
         }
       }

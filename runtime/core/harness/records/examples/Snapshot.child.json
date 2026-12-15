@@ -44,6 +44,7 @@
           "confidentiality": [],
           "integrity": []
         },
+        "mediator": "web-forms",
         "destination": {
           "kind": "open-internet"
         }

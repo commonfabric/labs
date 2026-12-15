@@ -22,12 +22,32 @@
   ],
   "usage": {
     "direct": {
-      "records": 0,
+      "records": 1,
+      "tokens": [
+        {
+          "source": {
+            "adapter": "chat"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 510,
+            "output": 28
+          }
+        }
+      ],
       "reported_cost": {
-        "absent": "no-records"
+        "total": {
+          "amount": 0.0005,
+          "currency": "USD"
+        }
       },
       "estimated_cost": {
-        "absent": "no-records"
+        "total": {
+          "amount": 0.00051,
+          "currency": "USD",
+          "price_table": "deployment-prices",
+          "price_table_version": "2026-12-01"
+        }
       }
     },
     "tool_calls": {
@@ -40,12 +60,32 @@
       }
     },
     "with_children": {
-      "records": 0,
+      "records": 1,
+      "tokens": [
+        {
+          "source": {
+            "adapter": "chat"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 510,
+            "output": 28
+          }
+        }
+      ],
       "reported_cost": {
-        "absent": "no-records"
+        "total": {
+          "amount": 0.0005,
+          "currency": "USD"
+        }
       },
       "estimated_cost": {
-        "absent": "no-records"
+        "total": {
+          "amount": 0.00051,
+          "currency": "USD",
+          "price_table": "deployment-prices",
+          "price_table_version": "2026-12-01"
+        }
       }
     }
   }

@@ -52,7 +52,9 @@ pub struct CostEstimate {
 /// What one model call consumed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
-    /// The model that was called: the one the session selected.
+    /// The model that was called, as its reporter names it: for an attempt
+    /// of the session's own, the one the session selected; for a model call
+    /// inside a tool provider, the one the provider states.
     pub model: String,
     /// The model the service says answered, where it says so. A service
     /// often reports a more specific name than the one selected, and a name
