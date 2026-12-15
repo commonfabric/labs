@@ -10,7 +10,7 @@ use tokio_rustls::rustls::ClientConfig;
 
 use crate::{
     chat,
-    config::{Adapter, Configuration, CredentialSource, Entry, Format, ModelEntry},
+    config::{Adapter, Configuration, CredentialSource, Entry, Format, GatewayEntry, ModelEntry},
     credentials::{Bound, CredentialError, CredentialFile, Stored, StoredSignIn},
     failure::configuration,
     gateway::{Credential, Environment, Held, ModelGateway, Unproven},
@@ -182,6 +182,32 @@ impl ModelGateways {
                 format!("The configuration names no gateway `{gateway}`."),
                 None,
             )
+        })
+    }
+
+    /// The entry of a gateway, as the configuration states it.
+    pub(crate) fn configured(&self, gateway: &str) -> Option<&GatewayEntry> {
+        self.entries.get(gateway).map(|entry| &entry.config)
+    }
+
+    /// The secrets a request to a gateway would be sent with now, of every
+    /// kind and length.
+    pub(crate) fn secrets(
+        &self,
+        gateway: &str,
+        credential_owner: Option<&str>,
+    ) -> Result<Vec<Secret>, Fault> {
+        let entry = self.entry(gateway)?;
+        let (credential, binding) = self.credential(entry, credential_owner)?;
+        Ok(match credential {
+            Credential::None => Vec::new(),
+            Credential::Key(key) => vec![key],
+            Credential::SignIn(_) => match self.stored(entry, &binding.owner)?.stored {
+                Stored::SignIn(stored) => {
+                    vec![stored.access_token, stored.refresh_token, stored.account]
+                }
+                Stored::ApiKey { key } => vec![key],
+            },
         })
     }
 

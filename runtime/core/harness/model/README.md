@@ -101,10 +101,12 @@ file, or a `sign-in` whose tokens are in the credential file. The credential
 file holds, for each owner and each entry, one credential and the origin it may
 be sent to. The file, its lock, and their directory belong to the user the
 harness runs as. No other user may open the file or change the directory, and
-none of the three is a link. One that is otherwise is refused. A credential is
-sent to its origin alone, over a connection that follows no redirect and that is
-encrypted unless the address is the loopback address or the entry states
-`plaintext` (AGENT-22).
+none of the three is a link. One that is otherwise is refused. On a system other
+than Unix the harness cannot check this and refuses every credential file. A
+gateway whose credential is `none` or comes from a variable never opens the file
+and works on any system. A credential is sent to its origin alone, over a
+connection that follows no redirect and that is encrypted unless the address is
+the loopback address or the entry states `plaintext` (AGENT-22).
 
 A request carries the session's attribution as headers only when its entry
 states `"attribution": true`. An entry that does not state it sends none,
@@ -268,6 +270,7 @@ cargo run -p harness-model --example record -- \
 The program checks its options, the request, and the configuration before it
 sends anything, and takes the recording's `entry` from the configuration. The
 secrets of the attempt are removed from the exchange, with the identifiers and
-times of the response (HTEST-16). An exchange with no response, or with a
-response that repeats the credential, is not written. Read the file before
-committing it: it holds whatever the model wrote.
+times of the response (HTEST-16). A request that holds the credential is refused
+before it is sent, whatever the credential's length. An exchange with no
+response, or with a response that repeats the credential, is not written. Read
+the file before committing it: it holds whatever the model wrote.
