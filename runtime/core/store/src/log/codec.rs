@@ -16,6 +16,7 @@ use crate::{LabelClassId, binding::ReferenceLabels, schema::Index};
 use super::{BatchRecord, EventOutcome, Header, PriorFieldValue, PriorRowState, Value};
 
 const BATCH_PREFIX: &[u8] = b"CFBL\x01";
+const EXTERNAL_PREFIX: &[u8] = b"CFBL\x02";
 const OUTCOME_PREFIX: &[u8] = b"CFEO\x01";
 
 /// A failed format check at a zero-based byte offset in the record.
@@ -42,7 +43,9 @@ impl From<CodecError> for crate::binding::Error {
 /// Decodes just the positions at the front of a batch record.
 pub(super) fn decode_header(input: &mut (impl Read + Seek)) -> Result<Header, CodecError> {
     let mut prefix = [0; BATCH_PREFIX.len()];
-    if input.read_exact(&mut prefix).is_err() || prefix != BATCH_PREFIX {
+    if input.read_exact(&mut prefix).is_err()
+        || (prefix != BATCH_PREFIX && prefix != EXTERNAL_PREFIX)
+    {
         return Err(CodecError {
             offset: 0,
             check: "Invalid batch record prefix".into(),
@@ -60,6 +63,22 @@ pub(super) fn decode_header(input: &mut (impl Read + Seek)) -> Result<Header, Co
             check: source.to_string(),
         }
     })
+}
+
+pub(super) fn encode_external(record: &BatchRecord) -> Result<Vec<u8>, CodecError> {
+    let bytes = encode(EXTERNAL_PREFIX, record)?;
+    record.validate(&bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn decode_stored(bytes: &[u8]) -> Result<(BatchRecord, bool), CodecError> {
+    if bytes.starts_with(EXTERNAL_PREFIX) {
+        let record: BatchRecord = decode(EXTERNAL_PREFIX, bytes)?;
+        record.validate(bytes)?;
+        Ok((record, true))
+    } else {
+        Ok((BatchRecord::decode(bytes)?, false))
+    }
 }
 
 impl BatchRecord {

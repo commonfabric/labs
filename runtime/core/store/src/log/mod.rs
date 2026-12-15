@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod arguments;
 mod codec;
 mod history;
 
@@ -57,6 +58,8 @@ pub enum RefusalReason {
     Denied(Reason),
     Fault,
     Undisclosed,
+    /// The physical WAL frame guard rolled back the event (STORE-83).
+    CommitPages,
 }
 
 impl RefusalReason {
@@ -68,6 +71,9 @@ impl RefusalReason {
     pub fn disposition(self) -> Disposition {
         match self {
             Self::Denied(reason) => Disposition::Refused { reason },
+            Self::CommitPages => Disposition::Refused {
+                reason: Reason::new(ReasonClass::Budget),
+            },
             Self::Fault => Disposition::Fault,
             Self::Undisclosed => Disposition::Undisclosed,
         }

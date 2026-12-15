@@ -46,6 +46,7 @@ impl Writer<'_> {
     /// Starts rebuilding an index. Until finished, the caller uses the scan
     /// evaluator. The caller can populate it through multiple bounded batches.
     pub fn begin_text_rebuild(&self, index: Index) -> Result<()> {
+        self.finish_text_appends()?;
         self.write_op(|db| {
             db.run(|connection| {
                 fts5::register(connection)?;
@@ -78,6 +79,7 @@ impl Writer<'_> {
     /// Compacts posting segments in a separate maintenance batch. Run this
     /// periodically during backfill and while the index is active.
     pub fn merge_text_index(&self, index: Index) -> Result<()> {
+        self.finish_text_appends()?;
         self.write_op(|db| {
             db.run(|connection| {
                 if index.format(connection)?.is_none() {
@@ -102,11 +104,55 @@ impl Writer<'_> {
         old: Option<&Document<'_>>,
         new: Option<&Document<'_>>,
     ) -> Result<()> {
-        self.write_op(|db| db.run(|connection| index.change(connection, old, new)))
+        if old.is_some() {
+            self.finish_text_appends()?;
+        }
+        self.write_op(|db| {
+            db.run(|connection| {
+                if let Some(indices) = self.text_appends.borrow_mut().as_mut()
+                    && let std::collections::btree_map::Entry::Vacant(slot) =
+                        indices.entry(index.id)
+                    && new.is_some()
+                {
+                    index.append_only(connection, true)?;
+                    slot.insert(index);
+                }
+                index.change(connection, old, new)
+            })
+        })
+    }
+
+    /// Flushes pending inserts before any replacement, removal or commit.
+    pub(crate) fn finish_text_appends(&self) -> Result<()> {
+        if let Some(indices) = self.text_appends.take() {
+            self.write_op(|db| {
+                db.run(|connection| {
+                    for index in indices.into_values() {
+                        index.append_only(connection, false)?;
+                    }
+                    Ok(())
+                })
+            })?;
+        }
+        Ok(())
     }
 }
 
 impl Index {
+    // FTS5 probes older segments for possible deletes even on pure inserts
+    // with long position lists. A fresh membership has no postings to erase.
+    // Changing the setting flushes the previous mode's pending postings.
+    // SQLite page erasure stays on throughout the transaction.
+    fn append_only(self, db: &Connection, enable: bool) -> Result<()> {
+        fts5::register(db)?;
+        let table = self.table();
+        db.execute(
+            &format!("INSERT INTO {table}({table}, rank) VALUES('secure-delete', ?)"),
+            [!enable],
+        )?;
+        Ok(())
+    }
+
     fn create(self, db: &Connection, ready: bool) -> Result<()> {
         self.validate()?;
         fts5::register(db)?;
@@ -158,9 +204,11 @@ impl Index {
     }
 
     pub(super) fn format(self, db: &Connection) -> rusqlite::Result<Option<bool>> {
-        db.query_row(
+        db.prepare_cached(
             "SELECT ready FROM search_formats
              WHERE idx = ? AND fields = ? AND format = ? AND sqlite = ?",
+        )?
+        .query_row(
             params![self.id, self.fields, FORMAT, sqlite_version()],
             |row| row.get(0),
         )
@@ -310,19 +358,24 @@ impl Index {
         );
         let header = fts5::header(part);
         let mut values = vec![Value::Integer(number)];
-        let mut stats = db.prepare_cached(
-            "INSERT INTO search_stats VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (part, field) DO UPDATE SET n_rows = n_rows + ?3, n_tokens = n_tokens + ?4
-             RETURNING n_rows >= 0 AND n_tokens >= 0 AND (n_rows > 0 OR n_tokens = 0)",
-        )?;
+        // RETURNING takes a statement savepoint that flushes pending FTS5
+        // postings. Check the new totals in the update predicate so inserts
+        // can share a segment until the transaction syncs.
+        let mut stats = db.prepare_cached(if direction > 0 {
+            "INSERT INTO search_stats VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT (part, field) DO UPDATE SET n_rows = n_rows + 1, n_tokens = n_tokens + ?3
+             WHERE n_rows >= 0 AND n_tokens >= 0"
+        } else {
+            "UPDATE search_stats SET n_rows = n_rows - 1, n_tokens = n_tokens - ?3
+             WHERE part = ?1 AND field = ?2 AND n_rows >= 1 AND n_tokens >= ?3
+             AND (n_rows > 1 OR n_tokens = ?3)"
+        })?;
         for (field, text) in row.fields.iter().enumerate() {
             let tokens = tokenize::tokenize(text, &mut Fuel::new(u64::MAX))
                 .map_err(|_| Error::Format("Cannot tokenize text search field"))?;
             let length = i64::try_from(tokens.len())
                 .map_err(|_| Error::Format("Text search field is too large"))?;
-            if !stats.query_row(params![part, field, direction, direction * length], |row| {
-                row.get::<_, bool>(0)
-            })? {
+            if stats.execute(params![part, field, length])? != 1 {
                 return Err(Error::Format(
                     "Text search statistics do not match the prior row",
                 ));

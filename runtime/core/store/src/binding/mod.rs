@@ -61,9 +61,13 @@ const WAL_BATCH_FRAMES: i32 = 512;
 // Plans can name a source bundle and a debug section.
 const FORMAT: &[u8] = b"6";
 
-/// Maximum WAL pages for request-length readers and batches of up to 512 WAL
-/// frames. The writer applies backpressure before beginning at 512 frames.
-pub const WAL_PAGE_BOUND: u64 = 1024;
+/// Sequenced commits have room for an 8 MiB argument, its rows, ordered
+/// keys, FTS postings and history. The guard counts actual WAL frames,
+/// including sector padding. At 4 KiB per page the ceiling is 48 MiB.
+pub const COMMIT_PAGES: i32 = 12_288;
+
+/// Recovery must accept the largest commit starting just below high water.
+pub const WAL_PAGE_BOUND: u64 = 2 * COMMIT_PAGES as u64;
 
 /// Errors from the store's schema, codec, or SQLite binding.
 #[derive(Debug)]
@@ -122,7 +126,7 @@ impl fmt::Display for Error {
                 formatter.write_str("A failed row operation aborted the write batch")
             }
             Self::WalBudgetExceeded => {
-                formatter.write_str("A write transaction exceeded the 512-frame WAL budget")
+                formatter.write_str("A write transaction exceeded its WAL frame budget")
             }
             Self::CommitOutcomeIndeterminate => {
                 formatter.write_str("The commit outcome is indeterminate after WAL cleanup failed")
@@ -540,7 +544,7 @@ impl Store {
         if managed && current_metadata(db)? {
             return validate(db);
         }
-        if wal_bytes_read >= wal_high_water_bytes(page_size) {
+        if wal_bytes_read >= wal_high_water_bytes(page_size, BACKPRESSURE_PAGES) {
             checkpointer.truncate()?;
         }
         Self::initialize(db, page_size, validate)
@@ -765,14 +769,31 @@ impl Store {
 
     /// Commits a batch of relation writes atomically.
     pub fn write<T>(&mut self, write: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
+        self.write_bounded(WAL_BATCH_FRAMES, write)
+    }
+
+    /// Applies the sequencer's frame ceiling to a batch or its history trim.
+    pub(crate) fn write_batch<T>(
+        &mut self,
+        write: impl FnOnce(&Writer<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.write_bounded(COMMIT_PAGES, write)
+    }
+
+    fn write_bounded<T>(
+        &mut self,
+        frames: i32,
+        write: impl FnOnce(&Writer<'_>) -> Result<T>,
+    ) -> Result<T> {
         let reference_publisher = self.reference_publisher.clone();
         let members = self.members.clone();
         let mut publication = None;
-        let result = self.transact(|db, catalog| {
+        let result = self.transact_bounded(frames, |db, catalog| {
             let writer = Writer {
                 db,
                 catalog,
                 installed: OnceCell::new(),
+                text_appends: RefCell::default(),
                 membership: RefCell::default(),
                 failed: Cell::new(false),
                 release: Cell::new(None),
@@ -780,6 +801,7 @@ impl Store {
                 enqueued_internal: RefCell::new(BTreeSet::new()),
             };
             let value = write(&writer)?;
+            writer.finish_text_appends()?;
             if writer.failed.get() {
                 return Err(Error::WritePoisoned);
             }
@@ -969,7 +991,7 @@ impl Store {
     }
 
     fn wal_at_high_water(&self) -> Result<bool> {
-        Ok(self.wal_bytes()? >= wal_high_water_bytes(self.page_size))
+        Ok(self.wal_bytes()? >= wal_high_water_bytes(self.page_size, BACKPRESSURE_PAGES))
     }
 
     fn reset_wal(&self) -> Result<()> {
@@ -978,13 +1000,31 @@ impl Store {
     }
 
     fn transact<T>(&mut self, f: impl FnOnce(&Database, &Catalog) -> Result<T>) -> Result<T> {
+        self.transact_bounded(WAL_BATCH_FRAMES, f)
+    }
+
+    fn transact_bounded<T>(
+        &mut self,
+        frames: i32,
+        f: impl FnOnce(&Database, &Catalog) -> Result<T>,
+    ) -> Result<T> {
         self.ensure_writable_connection()?;
-        if self.wal_at_high_water()? {
+        // A single bulk event can cross the ordinary checkpoint threshold
+        // many times. Leave room for a full commit while the checkpointer
+        // drains the preceding frames on its own connection.
+        let bulk = frames == COMMIT_PAGES;
+        let (checkpoint, high_water) = if bulk {
+            (COMMIT_PAGES as u32 * 2 / 3, COMMIT_PAGES as u32)
+        } else {
+            (CHECKPOINT_PAGES, BACKPRESSURE_PAGES)
+        };
+        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, high_water) {
             self.reset_wal()?;
         }
         probe::take_wal_frames();
-        let result = transaction(&self.db, self.page_size, |db| f(db, &self.catalog));
-        if probe::take_wal_frames() >= CHECKPOINT_PAGES {
+        let result =
+            bounded_transaction(&self.db, self.page_size, frames, |db| f(db, &self.catalog));
+        if probe::take_wal_frames() >= checkpoint {
             self.checkpointer
                 .as_mut()
                 .expect("writer connection")
@@ -1014,8 +1054,8 @@ fn wal_bound_bytes(page_size: u64) -> u64 {
     WAL_HEADER + WAL_PAGE_BOUND * (page_size + WAL_FRAME_HEADER)
 }
 
-fn wal_high_water_bytes(page_size: u64) -> u64 {
-    WAL_HEADER + u64::from(BACKPRESSURE_PAGES) * (page_size + WAL_FRAME_HEADER)
+fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
+    WAL_HEADER + u64::from(pages) * (page_size + WAL_FRAME_HEADER)
 }
 
 /// Legacy sparse heads can write a verified position during validation.
@@ -1070,6 +1110,7 @@ pub struct Writer<'a> {
     catalog: &'a Catalog,
     // A schema change becomes visible only after its transaction commits.
     installed: OnceCell<Catalog>,
+    pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
     pub(crate) membership: RefCell<Vec<crate::members::Change>>,
     failed: Cell<bool>,
     pub(crate) release: Cell<Option<[u8; 32]>>,
@@ -1294,6 +1335,15 @@ fn transaction<T>(
     page_size: u64,
     f: impl FnOnce(&Database) -> Result<T>,
 ) -> Result<T> {
+    bounded_transaction(db, page_size, WAL_BATCH_FRAMES, f)
+}
+
+fn bounded_transaction<T>(
+    db: &Database,
+    page_size: u64,
+    frames: i32,
+    f: impl FnOnce(&Database) -> Result<T>,
+) -> Result<T> {
     let tx = db.run(|connection| {
         Ok(Transaction::new_unchecked(
             connection,
@@ -1303,7 +1353,7 @@ fn transaction<T>(
     let page_size =
         i32::try_from(page_size).map_err(|_| Error::Format("Invalid SQLite page size"))?;
     let budget = (!db.memory)
-        .then(|| probe::WalBudget::start(&db.db, page_size, WAL_BATCH_FRAMES))
+        .then(|| probe::WalBudget::start(&db.db, page_size, frames))
         .transpose()?;
     let result = match f(db) {
         Ok(output) => {
