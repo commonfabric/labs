@@ -519,4 +519,4 @@ from the two commands of G-081.
   stays a Deno program." D35 as proposed keeps the harness on the TypeScript
   row client. On 2026-12-14 the owner asked for a specification of the
   harness in Rust, with the deployment and CFS changing at the same time.
-- Answered by: D43.
+- Answered by: D47.

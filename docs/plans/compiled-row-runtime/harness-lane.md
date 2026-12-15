@@ -404,20 +404,20 @@ today's harness before it.
 ## Changes this asks of the specification and the plan
 
 This lane's pull request adds modules 26 to 29 to the specification's
-module table and to its catalog of tests, adds D43 as proposed, names
+module table and to its catalog of tests, adds D47 as proposed, names
 ledger G beside the other ledgers, and lists this lane in the plan. It makes
 no other change. These remain to be made:
 
 - **The nine rows of H.16.** Each needs a package in the lane that owns
   its module, and eight of them add a requirement to a module of the
   engine.
-- **The decision register.** Give D43 a row, with what it replaces.
+- **The decision register.** Give D47 a row, with what it replaces.
 - **D35.** Its last sentence keeps the agent harness on the TypeScript row
-  client. With D43 ruled, the sentence names the mount and the shell
+  client. With D47 ruled, the sentence names the mount and the shell
   alone.
 - **[The launch path](launch-path.md), "Deno when the harness runs".** It
   records the ruling of 2026-12-13 that the harness stays a Deno program.
-  With D43 ruled, it records that ruling as replaced, and its commands
+  With D47 ruled, it records that ruling as replaced, and its commands
   start the binary. The settings it names are kept (RUN-21), and the
   directory it gives to proposals goes away with H.16's row.
 - **The specification's table of what is replaced and kept.** The row for

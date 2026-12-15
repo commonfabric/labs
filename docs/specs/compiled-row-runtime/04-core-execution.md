@@ -410,14 +410,28 @@ branch label, and what the callee adds stays after it returns.
   handler then writes. A reference names one row and a row's identifier
   never changes, so the answer cannot depend on another row. A row has no
   identifier field (DATA-1), so a reference is the one value that names
-  it. A lookup by any field, including one declared unique, is a query
-  under CORE-56, because which row holds a value depends on every row's
-  field.
+  it. A lookup by any field, including one whose values a handler keeps
+  distinct (LANG-38), is a query under CORE-56, because which row holds a
+  value depends on every row's field.
 - **CORE-104.** A handler that reaches rows of a collection only through
   references and point reads has those rows as its read set and its write
   set, and the collection is not among its inputs for the flow analysis
   (PLAN-82) or for conflict detection. Binding a collection to a handler
   adds nothing by itself: what counts is what the handler reads.
+- **CORE-110.** A lookup by the values of fields in a handler (LANG-126)
+  is answered by a seek in the index the plan declares for it, whose
+  visibility class is that of the fields the lookup compares (PLAN-101):
+  the image's index when the relation is loaded, and the SQLite index when
+  it is not (STORE-38). It loads no relation. Its charge is a fixed amount
+  for the seek and the charge of CORE-69 for each row it returns. Its
+  label is the label CORE-56 gives. The rows considered are every row of
+  the collection, and the join of their existence labels and of the
+  compared fields' labels is the join of the index's visibility classes
+  that hold a row (STORE-73), which the store counts for each index. So
+  the label is computed without reading a row the lookup does not return.
+  The handler's read set holds the key range it looked up, so a commit
+  that adds, removes, or changes a row in that range conflicts with it,
+  and a commit elsewhere in the collection does not.
 - **CORE-57.** A write, a creation, an outbox entry, and a sent event are
   staged in the run and carry the join of their value's label and the branch
   label. The commit check of
@@ -536,6 +550,18 @@ run's inputs and of nothing else.
   set so that a run at the fuel limit takes at most a stated time on the
   reference hardware and at most the memory limit. A test runs adversarial
   functions at the limit and asserts both bounds.
+- **CORE-111.** A handler's fuel limit is a base, which is a constant of
+  the profile, plus a stated amount for each byte of the event's
+  arguments. An event can therefore pay for decoding, checking, and
+  storing what it carries, and a handler's other work is bounded by the
+  base at every size of event. The time bound of CORE-74 holds for the
+  base, and the time a run takes beyond it is proportional to the bytes
+  the event carries. A read's fuel limit has no such part.
+- **CORE-112.** The size limit of a value is the one bound on the length
+  of a string. No encoding of an argument, a row, a frame, or a stored
+  value has a smaller bound on a string's length, so a string that a
+  handler may hold can be sent in an event, stored in a row, and sent in
+  a frame.
 - **CORE-75.** Pattern code cannot read fuel. Fuel used, counts of work, and
   timings reach a caller only under LABEL-34.
 
@@ -870,6 +896,24 @@ which CORE-20, CORE-21, and CORE-61 remove.
   the client milestone on, the shipped build is within its ceiling and
   equals the pinned one.
 
+- **T-CORE-18. A lookup in a handler.** A handler's lookup by a field in
+  a collection of 1,000,000 rows reads one key range, loads no relation,
+  and is charged the same as in a collection of 1,000 rows. Its result
+  carries the join of the labels of every row's existence and compared
+  field, in a collection whose rows are of three classes, and equals the
+  label the recomputing evaluator gives. In two worlds that differ in a
+  row of a class the caller may not read, a lookup that does not return
+  that row gives results with the same label.
+
+- **T-CORE-19. An event pays for what it carries.** A handler that stores
+  each record of its argument runs to completion at an argument of 1 KiB
+  and at one of the largest event's size, and the fuel it uses beyond the
+  base is at most CORE-111's amount for the argument's bytes. A handler
+  that loops without reading its argument faults at the base at both
+  sizes. A string of the value size limit is sent as an argument, stored,
+  read back in a frame, and equal at each step, and a string one unit
+  longer is refused with the bound `value-bytes`.
+
 ## Interfaces to other modules
 
 - [Compiler and plan](03-compiler-and-plan.md) defines the bytes that the
@@ -920,7 +964,10 @@ verifier admits the derivation.
   of a value, the call depth limit, and the verifier's size limits are set
   from measurement in the first milestone that has an executor. Proposed
   starting points are a run of at most one millisecond on the reference
-  hardware, 16 MiB per run, and 4 MiB per value.
+  hardware, 16 MiB per run, and 4 MiB per value. The large-store
+  targets need one value of at least 1 MiB and one event of at least
+  8 MiB, so the memory limit of a run is at least the largest event plus
+  the base, and CORE-111's amount per byte is set with it.
 - **Rows in the browser.** CORE-16 leaves SQLite out of the browser build.
   Whether a browser keeps rows across page loads is a question for
   [Client and rendering](09-client-and-rendering.md).
