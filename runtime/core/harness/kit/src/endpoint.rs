@@ -13,7 +13,7 @@ use std::{
 };
 
 use harness_records::{
-    CallId, CallRequest, Class, Disposition, EndpointError, Health, Span, ToolDescriptor, ToolList,
+    CallId, CallRequest, Class, DescribedTool, Disposition, EndpointError, Health, Span, ToolList,
     ToolName, ToolOutcome,
 };
 use serde::{Deserialize, Serialize};
@@ -76,12 +76,13 @@ pub struct EndpointScript {
     pub name: String,
     /// The secret the endpoint requires.
     pub secret: String,
-    /// The descriptors `GET /tools` returns.
-    pub tools: Vec<ToolDescriptor>,
+    /// The tools `GET /tools` returns, each a descriptor with the label of
+    /// its description where the scenario states one (AGENT-28).
+    pub tools: Vec<DescribedTool>,
     /// The descriptors `GET /tools` returns from its second request on,
     /// where they differ (TOOL-42).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub later_tools: Option<Vec<ToolDescriptor>>,
+    pub later_tools: Option<Vec<DescribedTool>>,
     /// What `GET /health` returns. Absent means reachable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<Health>,
@@ -599,7 +600,7 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(10);
 
-    fn descriptor(name: &str, effect: &str) -> ToolDescriptor {
+    fn descriptor(name: &str, effect: &str) -> DescribedTool {
         decode(json!({
             "name": name,
             "title": name,
@@ -918,7 +919,7 @@ mod tests {
         let directory = TempDir::new("endpoint").unwrap();
         let endpoint = Endpoint::start(script(), Bind::Unix(directory.path().join("e"))).unwrap();
         let list: ToolList = read(&ask(&endpoint, "GET", "/tools", b""));
-        assert_eq!(list.tools[0].name.as_str(), "list_flavors");
+        assert_eq!(list.tools[0].descriptor.name.as_str(), "list_flavors");
     }
 
     #[test]

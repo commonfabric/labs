@@ -52,6 +52,10 @@ use crate::{
     wire::WireFormat,
 };
 
+/// How many times today's harness sends one model request: the first
+/// attempt and its three retries of a transient failure.
+const TODAY_MODEL_ATTEMPTS: u32 = 4;
+
 /// How long the adapter waits for a response of the chat service. The first
 /// start in a checkout fetches and compiles the harness's modules.
 const RESPONSE_LIMIT: Duration = Duration::from_secs(300);
@@ -158,6 +162,11 @@ fn policy_of(
     }
     if profile.instructions.is_some() {
         return unsupported("a profile's instructions");
+    }
+    // Today's harness sends one model request at most four times, the first
+    // included, and takes no other number from its caller (AGENT-17).
+    if profile.limits.model_attempts.get() != TODAY_MODEL_ATTEMPTS {
+        return unsupported("a number of model attempts other than today's four");
     }
     // The limit on model requests is an option of the process. Today's
     // harness takes no other limit, no table of mounts, and no working
@@ -1024,6 +1033,7 @@ mod tests {
                 as &dyn Fn(&mut Value),
             &|profile| profile["limits"]["elapsed_ms"] = json!(5),
             &|profile| profile["limits"]["output_bytes"] = json!(10),
+            &|profile| profile["limits"]["model_attempts"] = json!(2),
             &|profile| profile["limits"]["context_tokens"] = json!(1000),
             &|profile| profile["mounts"][0]["writable"] = json!(false),
             &|profile| profile["working_directory"] = json!("/workspace/sub"),
