@@ -27,17 +27,19 @@
 mod record {
     use std::{
         collections::BTreeMap,
+        fs::File,
+        io::Write as _,
         num::NonZeroU32,
+        path::PathBuf,
         sync::{Arc, Mutex},
     };
 
     use harness_loop::{Attachments, Canceled, Fault, Gateways, ModelRequest, Parts, Purpose};
     use harness_model::{
-        Configuration, CredentialFile, Exchange, Format, ModelGateways, ProcessEnvironment, Tap,
-        recording::{Expected, Origin, RecordedResponse, Recording},
+        Configuration, CredentialFile, Exchange, ModelGateways, ProcessEnvironment, Tap,
+        recording::{Recorder, Recording},
     };
     use harness_records::{AttemptId, Boundary, Class, Digest, RunId, SessionId};
-    use serde_json::Value;
 
     #[derive(Default)]
     struct Kept(Mutex<Vec<Exchange>>);
@@ -71,19 +73,83 @@ mod record {
         }
     }
 
-    fn arguments() -> Result<BTreeMap<String, String>, String> {
+    /// The options of the program, each with whether it has to be given.
+    const OPTIONS: [(&str, bool); 6] = [
+        ("configuration", true),
+        ("credentials", true),
+        ("request", true),
+        ("source", true),
+        ("out", true),
+        ("owner", false),
+    ];
+
+    /// Reads the options. Every one that has to be given is, and no other
+    /// is taken, so the program stops before it sends anything.
+    fn options(
+        mut arguments: impl Iterator<Item = String>,
+    ) -> Result<BTreeMap<String, String>, String> {
         let mut read = BTreeMap::new();
-        let mut arguments = std::env::args().skip(1);
-        while let Some(name) = arguments.next() {
-            let Some(name) = name.strip_prefix("--") else {
-                return Err(format!("`{name}` is not an option"));
-            };
+        while let Some(argument) = arguments.next() {
+            let name = argument
+                .strip_prefix("--")
+                .filter(|name| OPTIONS.iter().any(|(option, _)| option == name))
+                .ok_or_else(|| format!("`{argument}` is not an option"))?;
             let value = arguments
                 .next()
+                .filter(|value| !value.is_empty())
                 .ok_or_else(|| format!("`--{name}` has no value"))?;
-            read.insert(name.to_owned(), value);
+            if read.insert(name.to_owned(), value).is_some() {
+                return Err(format!("`--{name}` is given twice"));
+            }
+        }
+        for (name, needed) in OPTIONS {
+            if needed && !read.contains_key(name) {
+                return Err(format!("`--{name}` is not given"));
+            }
         }
         Ok(read)
+    }
+
+    /// A file beside `out` that the recording is written to, and that is
+    /// then renamed to it. It is made before the request is sent, so a
+    /// place that cannot be written to costs nothing.
+    struct Out {
+        path: PathBuf,
+        temporary: PathBuf,
+        file: File,
+    }
+
+    impl Out {
+        fn new(path: &str) -> Result<Self, String> {
+            let path = PathBuf::from(path);
+            let Some(name) = path.file_name().filter(|_| !path.is_dir()) else {
+                return Err(format!("{} is not the path of a file", path.display()));
+            };
+            let mut temporary = name.to_owned();
+            temporary.push(".new");
+            let temporary = path.with_file_name(temporary);
+            let file = File::create_new(&temporary)
+                .map_err(|error| format!("{}: {error}", temporary.display()))?;
+            Ok(Self {
+                path,
+                temporary,
+                file,
+            })
+        }
+
+        fn write(mut self, text: &str) -> Result<(), String> {
+            self.file
+                .write_all(text.as_bytes())
+                .and_then(|()| std::fs::rename(&self.temporary, &self.path))
+                .map_err(|error| format!("{}: {error}", self.path.display()))
+        }
+    }
+
+    impl Drop for Out {
+        fn drop(&mut self) {
+            // After the rename there is nothing left to remove.
+            let _ = std::fs::remove_file(&self.temporary);
+        }
     }
 
     fn read_json<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
@@ -92,35 +158,29 @@ mod record {
     }
 
     pub async fn run() -> Result<(), String> {
-        let arguments = arguments()?;
-        let argument = |name: &str| {
-            arguments
-                .get(name)
-                .ok_or_else(|| format!("`--{name}` is not given"))
-        };
-        let configuration: Configuration = read_json(argument("configuration")?)?;
-        let mut recording: Recording = read_json(argument("request")?)?;
+        // Everything the program is given is checked before the request is
+        // sent, because the request is billed.
+        let options = options(std::env::args().skip(1))?;
+        let option = |name: &str| options[name].as_str();
+        let configuration: Configuration = read_json(option("configuration"))?;
+        let recorder = Recorder::new(
+            read_json::<Recording>(option("request"))?,
+            &configuration,
+            option("source"),
+        )?;
         let kept = Arc::new(Kept::default());
         let gateways = ModelGateways::new(
             &configuration,
-            CredentialFile::new(argument("credentials")?),
+            CredentialFile::new(option("credentials")),
             Arc::new(ProcessEnvironment),
         )
         .map_err(|fault| fault.message)?
         .with_tap(kept.clone());
-        let request = &recording.request;
+        let request = recorder.request();
         let gateway = gateways
-            .gateway(&request.model, arguments.get("owner").map(String::as_str))
+            .gateway(&request.model, options.get("owner").map(String::as_str))
             .map_err(|fault| fault.message)?;
-        let support = gateway.support();
-        if support.format != recording.format {
-            return Err(format!(
-                "the recording is of the format `{}` and the gateway `{}` speaks `{}`",
-                recording.format.name(),
-                request.model.gateway,
-                support.format.name()
-            ));
-        }
+        let out = Out::new(option("out"))?;
 
         let (session, run) = (
             SessionId::from(request.session.as_str()),
@@ -160,19 +220,63 @@ mod record {
                 Ok(_) => "no request was sent".into(),
             });
         };
-        recording.origin = Origin::Recorded;
-        recording.source = argument("source")?.clone();
-        recording.path.clone_from(&exchange.path);
-        recording.sent = serde_json::from_slice(&exchange.request_body).unwrap_or(Value::Null);
-        recording.response = RecordedResponse::of(exchange);
-        recording.expect = Expected::of(&result, &heard.0.lock().unwrap());
+        let recording = recorder.finish(exchange, &result, &heard.0.lock().unwrap())?;
         let mut text =
             serde_json::to_string_pretty(&recording).map_err(|error| error.to_string())?;
         text.push('\n');
-        let out = argument("out")?;
-        std::fs::write(out, text).map_err(|error| format!("{out}: {error}"))?;
-        println!("Wrote {out}. Read it before committing it.");
+        out.write(&text)?;
+        println!("Wrote {}. Read it before committing it.", option("out"));
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn read(arguments: &[&str]) -> Result<BTreeMap<String, String>, String> {
+            options(arguments.iter().map(|argument| (*argument).to_owned()))
+        }
+
+        #[test]
+        fn every_option_is_checked_before_anything_is_sent() {
+            let whole = [
+                "--configuration",
+                "a",
+                "--credentials",
+                "b",
+                "--request",
+                "c",
+                "--source",
+                "d",
+                "--out",
+                "e",
+            ];
+            assert_eq!(read(&whole).unwrap()["out"], "e");
+            for given in 0..5 {
+                let mut lacking = whole.to_vec();
+                lacking.drain(given * 2..given * 2 + 2);
+                let problem = read(&lacking).unwrap_err();
+                assert_eq!(problem, format!("`{}` is not given", whole[given * 2]));
+            }
+            assert!(read(&["--other", "x"]).unwrap_err().contains("--other"));
+            assert!(read(&["--out"]).unwrap_err().contains("no value"));
+            assert!(read(&["--out", ""]).unwrap_err().contains("no value"));
+            let twice = [&whole[..], &["--out", "f"]].concat();
+            assert!(read(&twice).unwrap_err().contains("twice"));
+        }
+
+        #[test]
+        fn a_place_that_cannot_be_written_to_is_refused_and_nothing_is_left() {
+            let home = tempfile::tempdir().unwrap();
+            let path = |name: &str| home.path().join(name).to_str().unwrap().to_owned();
+            assert!(Out::new(home.path().to_str().unwrap()).is_err());
+            assert!(Out::new(&path("missing/a.json")).is_err());
+            drop(Out::new(&path("a.json")).unwrap());
+            assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+            Out::new(&path("a.json")).unwrap().write("{}").unwrap();
+            assert_eq!(std::fs::read_to_string(path("a.json")).unwrap(), "{}");
+            assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1);
+        }
     }
 }
 

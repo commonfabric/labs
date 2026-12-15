@@ -17,10 +17,18 @@ use harness_records::{
     WireFormat,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+use crate::{
+    config::{Configuration, Format},
+    secret::Redactor,
+};
 
 /// One request an adapter sent and the response it got, as a [`Tap`] sees
 /// them.
+///
+/// The secrets of the attempt are removed from every part of it, because a
+/// gateway may repeat the credential it was sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exchange {
     /// The path the request was sent to, under the gateway's address.
@@ -36,6 +44,28 @@ pub struct Exchange {
     pub response_headers: Vec<(String, String)>,
     /// The response's body, as far as it arrived.
     pub response_body: Vec<u8>,
+    /// Whether the response repeated a secret of the attempt, which was
+    /// removed here. What the adapter read from it may still hold one.
+    pub repeats_secret: bool,
+}
+
+impl Exchange {
+    /// Removes the secrets of the attempt from everything a tap is shown.
+    pub(crate) fn redact(&mut self, redactor: &Redactor) {
+        self.path = redactor.redact(&self.path);
+        for (_, value) in &mut self.request_headers {
+            *value = redactor.redact(value);
+        }
+        self.request_body = redactor.redact_body(&self.request_body);
+        for (_, value) in &mut self.response_headers {
+            let redacted = redactor.redact(value);
+            self.repeats_secret |= redacted != *value;
+            *value = redacted;
+        }
+        let redacted = redactor.redact_body(&self.response_body);
+        self.repeats_secret |= redacted != self.response_body;
+        self.response_body = redacted;
+    }
 }
 
 /// Receives each exchange of the gateways it is given to. The tool that
@@ -322,6 +352,101 @@ impl RecordedRequest {
     }
 }
 
+/// The context a recording is made from, checked before its request is
+/// sent.
+pub struct Recorder {
+    recording: Recording,
+}
+
+impl Recorder {
+    /// Prepares a recording of the request that `request` holds, to be sent
+    /// to its gateway in `configuration`. `source` names the service and
+    /// the date. The recording's entry is taken from the configuration, so
+    /// a replay reads the response as it was read here. The error says what
+    /// cannot be used.
+    pub fn new(
+        mut request: Recording,
+        configuration: &Configuration,
+        source: &str,
+    ) -> Result<Self, String> {
+        if source.trim().is_empty() {
+            return Err("the source of the recording is empty".into());
+        }
+        let model = &request.request.model;
+        let Some(entry) = configuration.gateways.get(&model.gateway) else {
+            return Err(format!(
+                "the configuration names no gateway `{}`",
+                model.gateway
+            ));
+        };
+        if entry.format != request.format {
+            return Err(format!(
+                "the recording is of the format `{}` and the gateway `{}` speaks `{}`",
+                request.format.name(),
+                model.gateway,
+                entry.format.name()
+            ));
+        }
+        let Some(of_model) = entry.models.get(&model.model) else {
+            return Err(format!(
+                "the gateway `{}` has no model `{}`",
+                model.gateway, model.model
+            ));
+        };
+        request.request.tools()?;
+        let written = |value| serde_json::to_value(value).map_err(|error| error.to_string());
+        let whole = written(entry)?;
+        let mut kept = Map::new();
+        // What of an entry decides the request the adapter writes and what
+        // it reads. The address, the credential, and the label of the
+        // service do not, and name the deployment.
+        for name in ["stream", "prices", "cache_counters", "bounds"] {
+            if let Some(value) = whole.get(name) {
+                kept.insert(name.into(), value.clone());
+            }
+        }
+        let mut models = Map::new();
+        models.insert(
+            model.model.clone(),
+            serde_json::to_value(of_model).map_err(|error| error.to_string())?,
+        );
+        kept.insert("models".into(), models.into());
+        request.entry = kept.into();
+        request.origin = Origin::Recorded;
+        request.source = source.to_owned();
+        Ok(Self { recording: request })
+    }
+
+    /// What the adapter is to be asked to send.
+    pub fn request(&self) -> &RecordedRequest {
+        &self.recording.request
+    }
+
+    /// The recording of an exchange, with what the adapter read from it.
+    /// An exchange with no response is none, and neither is one whose
+    /// response repeated the credential: what the adapter read holds what
+    /// the exchange no longer does.
+    pub fn finish(
+        mut self,
+        exchange: &Exchange,
+        result: &Result<ModelResponse, GatewayFailure>,
+        parts: &[String],
+    ) -> Result<Recording, String> {
+        if exchange.status.is_none() {
+            return Err("the gateway returned no response".into());
+        }
+        if exchange.repeats_secret {
+            return Err("the gateway's response repeats the credential it was sent".into());
+        }
+        self.recording.path.clone_from(&exchange.path);
+        self.recording.sent = serde_json::from_slice(&exchange.request_body)
+            .map_err(|_| "the request holds the credential, so it cannot be kept")?;
+        self.recording.response = RecordedResponse::of(exchange)?;
+        self.recording.expect = Expected::of(result, parts);
+        Ok(self.recording)
+    }
+}
+
 impl Expected {
     /// What an attempt returned, and the parts its followers received, in
     /// the form a recording keeps.
@@ -416,14 +541,16 @@ pub fn scrub(value: &mut Value) {
 
 impl RecordedResponse {
     /// Reads the response of an exchange into the form a recording keeps,
-    /// with identifiers and times left out.
-    pub fn of(exchange: &Exchange) -> Self {
+    /// with identifiers and times left out. An exchange with no status has
+    /// no response.
+    pub fn of(exchange: &Exchange) -> Result<Self, String> {
+        let status = exchange.status.ok_or("the gateway returned no response")?;
         let headers: BTreeMap<String, String> = exchange.response_headers.iter().cloned().collect();
         let streamed = headers
             .get("content-type")
-            .is_some_and(|kind| kind.starts_with("text/event-stream"));
+            .is_some_and(|kind| crate::http::is_event_stream(kind));
         let mut response = Self {
-            status: exchange.status.unwrap_or(0),
+            status,
             headers,
             json: None,
             events: None,
@@ -449,7 +576,7 @@ impl RecordedResponse {
         } else {
             response.text = Some(String::from_utf8_lossy(&exchange.response_body).into_owned());
         }
-        response
+        Ok(response)
     }
 
     /// The content type and the bytes of the response's body, for a replay.
@@ -526,8 +653,9 @@ mod tests {
             response_body:
                 b"data: {\"id\":\"chatcmpl-1\",\"created\":5,\"choices\":[]}\n\ndata: [DONE]\n\n"
                     .to_vec(),
+            repeats_secret: false,
         };
-        let response = RecordedResponse::of(&exchange);
+        let response = RecordedResponse::of(&exchange).unwrap();
         assert_eq!(
             response.events,
             Some(vec![json!({ "choices": [] }), json!("[DONE]")])
@@ -549,9 +677,89 @@ mod tests {
             status: Some(502),
             response_headers: vec![("content-type".into(), "text/html".into())],
             response_body: b"<html>bad gateway</html>".to_vec(),
+            repeats_secret: false,
         };
-        let response = RecordedResponse::of(&exchange);
+        let response = RecordedResponse::of(&exchange).unwrap();
         assert_eq!(response.text.as_deref(), Some("<html>bad gateway</html>"));
         assert_eq!(response.body().0, "text/html");
+    }
+
+    fn prepared(change: Value, source: &str) -> Result<Recorder, String> {
+        let mut entry = json!({
+            "adapter": "openai-compatible", "format": "responses",
+            "address": "https://gateway.example", "stream": false,
+            "service": { "confidentiality": [], "integrity": [] },
+            "credential": { "kind": "none" },
+            "models": { "example-large": { "compaction": true }, "example-small": {} },
+            "bounds": { "retry_delay_ms": 7 },
+        });
+        for (name, value) in change.as_object().unwrap() {
+            entry[name] = value.clone();
+        }
+        let configuration =
+            serde_json::from_value(json!({ "gateways": { "main": entry } })).unwrap();
+        let request = serde_json::from_value(json!({
+            "about": "A message.", "origin": "constructed", "source": "a test",
+            "format": "responses", "entry": { "stream": true },
+            "request": { "session": "s", "context": [],
+                "model": { "gateway": "main", "model": "example-large" } },
+            "path": "/v1/responses", "sent": null, "response": { "status": 200 }, "expect": {},
+        }))
+        .unwrap();
+        Recorder::new(request, &configuration, source)
+    }
+
+    #[test]
+    fn a_recordings_entry_is_the_one_its_request_is_sent_with() {
+        let recorder = prepared(json!({}), "a gateway, 2026-12-15").unwrap();
+        let entry = &recorder.recording.entry;
+        assert_eq!(entry["stream"], false);
+        assert_eq!(entry["bounds"]["retry_delay_ms"], 7);
+        assert_eq!(
+            entry["models"],
+            json!({ "example-large": { "compaction": true } })
+        );
+        assert_eq!(entry.get("address"), None);
+        assert_eq!(entry.get("credential"), None);
+        assert_eq!(recorder.recording.origin, Origin::Recorded);
+        assert_eq!(recorder.recording.source, "a gateway, 2026-12-15");
+    }
+
+    #[test]
+    fn a_recording_that_cannot_be_made_is_refused_before_its_request() {
+        let refused = |change: Value, source: &str| prepared(change, source).err().unwrap();
+        assert!(refused(json!({}), " ").contains("source"));
+        assert!(refused(json!({ "format": "chat-completions" }), "x").contains("chat-completions"));
+        assert!(refused(json!({ "models": {} }), "x").contains("example-large"));
+    }
+
+    #[test]
+    fn an_exchange_without_a_response_or_with_the_credential_is_no_recording() {
+        let exchange = Exchange {
+            path: "/v1/responses".into(),
+            request_headers: Vec::new(),
+            request_body: b"{}".to_vec(),
+            status: Some(200),
+            response_headers: Vec::new(),
+            response_body: b"{}".to_vec(),
+            repeats_secret: false,
+        };
+        let result = Ok(ModelResponse::default());
+        let finish = |exchange: &Exchange| {
+            prepared(json!({}), "x")
+                .unwrap()
+                .finish(exchange, &result, &[])
+        };
+        assert_eq!(finish(&exchange).unwrap().response.status, 200);
+        let silent = Exchange {
+            status: None,
+            ..exchange.clone()
+        };
+        assert!(finish(&silent).unwrap_err().contains("no response"));
+        let repeating = Exchange {
+            repeats_secret: true,
+            ..exchange
+        };
+        assert!(finish(&repeating).unwrap_err().contains("credential"));
     }
 }

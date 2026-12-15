@@ -810,6 +810,134 @@ async fn no_text_of_a_failure_or_of_a_refused_configuration_holds_the_credential
 }
 
 #[tokio::test]
+async fn a_long_statement_is_cut_after_the_credential_is_removed_from_it() {
+    // The credential stands across the place where the detail is cut.
+    let before = "x".repeat(2000);
+    let server = Server::start(move |number, _| {
+        let pad = &before[..1950 + number * 5];
+        json_response(
+            400,
+            &json!({ "error": { "message": format!("{pad}{KEY} and on") } }),
+        )
+    });
+    let gateway = select(WireFormat::Responses, &server.url(), json!({}));
+    for _ in 0..10 {
+        let failure = checked(Ask::default().send(&*gateway).await.unwrap_err());
+        let detail = failure.detail.unwrap();
+        assert!(detail.len() <= 2048);
+        assert!(!detail.contains(&KEY[..4]), "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn a_content_type_is_read_without_regard_to_case() {
+    let server = Server::start(|_, _| {
+        let last = json!({ "type": "response.completed", "response": {
+            "status": "completed", "output": [{ "type": "message", "content": [
+                { "type": "output_text", "text": "Done." }] }] } });
+        whole(
+            200,
+            &[("content-type", "Text/Event-Stream; charset=utf-8")],
+            &format!("data: {last}\n\n"),
+        )
+    });
+    let gateway = select(WireFormat::Responses, &server.url(), json!({}));
+    let response = Ask::default().send(&*gateway).await.unwrap();
+    assert_eq!(response.text.as_deref(), Some("Done."));
+}
+
+#[tokio::test]
+async fn a_tap_is_shown_nothing_of_a_credential_the_gateway_repeats() {
+    let (head, tail) = KEY.split_at(9);
+    let text = |text: &str| json!({ "type": "response.output_text.delta", "output_index": 0, "delta": text });
+    let last = |text: &str| {
+        json!({ "type": "response.completed", "response": { "status": "completed",
+            "model": text,
+            "output": [{ "type": "message", "content": [
+                { "type": "output_text", "text": text }] }] } })
+    };
+    let bytes = event(&last(KEY));
+    let Act::Write(bytes) = bytes else {
+        unreachable!()
+    };
+    let cut = String::from_utf8_lossy(&bytes).find(KEY).unwrap() + 5;
+    let (first, second) = bytes.split_at(cut);
+    let headers = [("x-request-id", KEY), ("content-type", "application/json")];
+    let exchanges = vec![
+        // A response that is whole, with the key in a header too.
+        whole(200, &headers, &last(KEY)["response"].to_string()),
+        // A stream with the key cut by the connection's own chunks.
+        vec![
+            stream_head(),
+            Act::Write(first.to_vec()),
+            Act::Wait(Duration::from_millis(50)),
+            Act::Write(second.to_vec()),
+        ],
+        // A stream with the key cut by its events, and no last event.
+        vec![stream_head(), event(&text(head)), event(&text(tail))],
+        // The same, with a last event.
+        vec![
+            stream_head(),
+            event(&text(head)),
+            event(&text(tail)),
+            event(&last("Done.")),
+        ],
+        // Refusals: as it is, and with an escape of JSON.
+        whole(
+            400,
+            &headers,
+            &json!({ "error": { "message": KEY } }).to_string(),
+        ),
+        whole(
+            401,
+            &headers,
+            &format!("{{\"error\":{{\"message\":\"\\u0073{}\"}}}}", &KEY[1..]),
+        ),
+        whole(503, &headers, KEY),
+        whole(302, &[("location", KEY)], KEY),
+    ];
+    let count = exchanges.len();
+    let exchanges = std::sync::Mutex::new(exchanges.into_iter());
+    let server = Server::start(move |_, _| exchanges.lock().unwrap().next().unwrap());
+    let kept = std::sync::Arc::new(Kept::default());
+    let home = tempfile::tempdir().unwrap();
+    let gateways = gateways_in(
+        home.path(),
+        entry(WireFormat::Responses, &server.url(), json!({})),
+        keyed(),
+    )
+    .with_tap(kept.clone());
+    let gateway = harness_loop::Gateways::gateway(&gateways, &model(), None).unwrap();
+    for _ in 0..count {
+        // The request holds the key too: a person may have written it.
+        let ask = Ask {
+            context: vec![command(&format!("What is {KEY}?"))],
+            ..Ask::default()
+        };
+        if let Ok(response) = ask.send(&*gateway).await {
+            assert_ne!(response.model.as_deref(), Some(KEY));
+        }
+    }
+    let shown = kept.0.lock().unwrap().clone();
+    assert_eq!(shown.len(), count);
+    for (number, exchange) in shown.iter().enumerate() {
+        let text = [
+            exchange.path.clone(),
+            format!("{:?}", exchange.request_headers),
+            String::from_utf8_lossy(&exchange.request_body).into_owned(),
+            format!("{:?}", exchange.response_headers),
+            String::from_utf8_lossy(&exchange.response_body).into_owned(),
+        ]
+        .concat();
+        assert!(!text.contains(KEY), "{number}: {text}");
+        assert!(!text.contains(tail), "{number}: {text}");
+        assert!(text.contains("What is [redacted]?"), "{number}: {text}");
+        assert!(exchange.repeats_secret, "{number}: {text}");
+        assert!(exchange.status.is_some());
+    }
+}
+
+#[tokio::test]
 async fn a_tap_is_shown_each_exchange_without_the_credential() {
     let kit = scripted(
         WireFormat::Responses,
@@ -838,6 +966,7 @@ async fn a_tap_is_shown_each_exchange_without_the_credential() {
     assert_eq!(exchange.status, Some(200));
     assert_eq!(exchange.request_body, kit.recorded()[0].body);
     assert!(String::from_utf8_lossy(&exchange.response_body).contains("response.completed"));
+    assert!(!exchange.repeats_secret);
     assert!(!format!("{exchange:?}").contains(KEY));
     assert!(
         exchange

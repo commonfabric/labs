@@ -539,8 +539,7 @@ fn settled(response: &Value, wait: u64) -> Result<Vec<Value>, GatewayFailure> {
         }
         Some(other) => {
             return Err(failure::unreadable(format!(
-                "the response has the status `{}`, which the format does not define",
-                other.chars().take(64).collect::<String>()
+                "the response has the status `{other}`, which the format does not define"
             )));
         }
     }

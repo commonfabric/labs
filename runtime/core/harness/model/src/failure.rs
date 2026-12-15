@@ -15,7 +15,7 @@ use serde_json::Value;
 pub(crate) struct Stated {
     pub(crate) kind: Option<String>,
     pub(crate) code: Option<String>,
-    pub(crate) message: String,
+    pub(crate) message: Option<String>,
 }
 
 /// The kinds a service states for a failure that waiting can clear: no
@@ -38,21 +38,20 @@ const TRANSIENT_CODES: [&str; 6] = [
     "timeout",
 ];
 
-/// The longest text of a service that a detail holds.
-const STATED_BOUND: usize = 2048;
+/// The longest detail of an attempt's failure.
+const DETAIL_BOUND: usize = 2048;
 
-fn bounded(text: &str) -> String {
-    let mut end = text.len().min(STATED_BOUND);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
+/// The detail of a failure, cut to its bound. It is cut after the secrets
+/// are removed from it and never before: a cut inside a secret would leave
+/// a part of it that is no longer found.
+pub(crate) fn bounded(text: &str) -> &str {
+    &text[..text.floor_char_boundary(DETAIL_BOUND)]
 }
 
 impl Stated {
     /// Reads what a payload states: its `error` member where it has one,
-    /// and otherwise the payload itself. A payload with no message states
-    /// nothing.
+    /// and otherwise the payload itself. A payload with no kind, no code,
+    /// and no message states nothing.
     pub(crate) fn of(payload: &Value) -> Option<Self> {
         let nested = payload.get("error").filter(|error| error.is_object());
         let source = nested.unwrap_or(payload);
@@ -61,14 +60,18 @@ impl Stated {
                 .get(name)
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
+                .map(str::to_owned)
         };
-        let message = bounded(text("message")?);
         // The `type` of an event that states an error is `error`, which is
         // the event's type and not the failure's.
-        let kind = text("type").filter(|kind| nested.is_some() || *kind != "error");
+        let kind = text("type").filter(|kind| nested.is_some() || kind != "error");
+        let (code, message) = (text("code"), text("message"));
+        if kind.is_none() && code.is_none() && message.is_none() {
+            return None;
+        }
         Some(Self {
-            kind: kind.map(bounded),
-            code: text("code").map(bounded),
+            kind,
+            code,
             message,
         })
     }
@@ -91,11 +94,12 @@ impl Stated {
             .into_iter()
             .flatten()
             .collect();
-        if named.is_empty() {
-            self.message.clone()
-        } else {
-            format!("{}: {}", named.join(" / "), self.message)
-        }
+        let named = (!named.is_empty()).then(|| named.join(" / "));
+        let said: Vec<&str> = [named.as_deref(), self.message.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        said.join(": ")
     }
 }
 
@@ -123,11 +127,19 @@ fn http_date(text: &str) -> Option<i64> {
     let day: i64 = fields.next()?.parse().ok()?;
     let month = fields.next()?;
     let month = MONTHS.iter().position(|name| *name == month)? as i64 + 1;
+    // A year of more than four digits is no date of this form, and the
+    // seconds to it could leave the range of the number.
     let year: i64 = fields.next()?.parse().ok()?;
     let mut clock = fields.next()?.split(':');
     let mut part = || clock.next()?.parse::<i64>().ok();
     let (hour, minute, second) = (part()?, part()?, part()?);
     (fields.next()? == "GMT").then_some(())?;
+    let in_range = (0..=9999).contains(&year)
+        && (1..=31).contains(&day)
+        && (0..24).contains(&hour)
+        && (0..60).contains(&minute)
+        && (0..=60).contains(&second);
+    in_range.then_some(())?;
     Some(days_from_epoch(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
@@ -148,7 +160,7 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<u64> {
     }
     let until = http_date(stated)?;
     let now = http_date(header("date")?)?;
-    Some(u64::try_from(until - now).unwrap_or(0) * 1000)
+    Some(u64::try_from(until - now).unwrap_or(0).saturating_mul(1000))
 }
 
 /// A failure after which the run fails at once.
@@ -232,10 +244,7 @@ pub(crate) fn filtered() -> GatewayFailure {
 pub(crate) fn stopped(reason: &str) -> GatewayFailure {
     fails(
         "The model's response stopped before it was complete.",
-        Some(format!(
-            "The model service stated the reason: {}",
-            reason.chars().take(64).collect::<String>()
-        )),
+        Some(format!("The model service stated the reason: {reason}")),
     )
 }
 
@@ -314,7 +323,13 @@ mod tests {
         assert_eq!(flat.kind, None);
         assert_eq!(flat.describe(), "bad: No.");
         assert!(!flat.transient());
-        assert_eq!(Stated::of(&json!({ "error": { "code": "bad" } })), None);
+        // A kind or a code with no message is a statement too.
+        let code = Stated::of(&json!({ "error": { "code": "bad" } })).unwrap();
+        assert_eq!(code.describe(), "bad");
+        let kind = Stated::of(&json!({ "error": { "type": "rate_limit_error" } })).unwrap();
+        assert!(kind.transient());
+        assert_eq!(Stated::of(&json!({ "error": { "message": "" } })), None);
+        assert_eq!(Stated::of(&json!({ "type": "error" })), None);
     }
 
     #[test]
@@ -354,6 +369,25 @@ mod tests {
             ])),
             Some(0)
         );
+    }
+
+    #[test]
+    fn a_date_out_of_range_states_no_wait() {
+        for year in ["100000000000", "9223372036854775807", "-1"] {
+            let stated = format!("Sun, 06 Nov {year} 08:49:47 GMT");
+            let date = ("date", "Sun, 06 Nov 1994 08:49:37 GMT");
+            assert_eq!(
+                retry_after(&headers(&[("retry-after", stated.as_str()), date])),
+                None,
+                "{year}"
+            );
+        }
+        assert_eq!(http_date("Sun, 99 Nov 1994 08:49:47 GMT"), None);
+        assert_eq!(
+            http_date("Sun, 06 Nov 1994 9223372036854775807:0:0 GMT"),
+            None
+        );
+        assert!(http_date("Fri, 31 Dec 9999 23:59:59 GMT").is_some());
     }
 
     #[test]

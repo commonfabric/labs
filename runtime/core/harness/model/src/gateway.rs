@@ -23,7 +23,7 @@ use crate::{
     config::{Adapter, Entry, Format, ModelEntry},
     credentials::{Bound, Contents, CredentialError, CredentialFile, Locked, Stored, StoredSignIn},
     failure::{self, Stated},
-    http::{Client, Header, HttpError},
+    http::{self, Client, Header, HttpError},
     recording::{Exchange, SHOWN_RESPONSE_HEADERS, Tap},
     render,
     responses::{self, Dialect, FailedRead, Read, ServiceReport},
@@ -346,6 +346,15 @@ enum Reading {
     Compaction,
 }
 
+/// The request of an attempt, as it is written to the gateway.
+struct Outgoing<'a> {
+    path: &'a str,
+    headers: &'a [Header],
+    body: Vec<u8>,
+    /// How its response is read.
+    reading: Reading,
+}
+
 /// The reader of a stream of either format.
 enum Reader {
     Responses(responses::Stream),
@@ -637,7 +646,7 @@ impl ModelGateway {
         let model = self.model_name.as_str();
         let streamed = reply
             .header("content-type")
-            .is_some_and(|kind| kind.trim_start().starts_with("text/event-stream"));
+            .is_some_and(http::is_event_stream);
         if !streamed {
             let body = reply.collect(bound).await.map_err(transport)?;
             if self.tap.is_some() {
@@ -688,14 +697,18 @@ impl ModelGateway {
 
     async fn exchange(
         &self,
-        path: &str,
-        headers: &[Header],
-        body: Vec<u8>,
-        reading: Reading,
+        outgoing: Outgoing<'_>,
         parts: &dyn Parts,
         wait: u64,
+        redactor: &Redactor,
     ) -> Result<Read, Failed> {
         let bounds = &self.entry.config.bounds;
+        let Outgoing {
+            path,
+            headers,
+            body,
+            reading,
+        } = outgoing;
         let mut seen = Exchange {
             path: path.to_owned(),
             request_headers: headers
@@ -711,6 +724,7 @@ impl ModelGateway {
             status: None,
             response_headers: Vec::new(),
             response_body: Vec::new(),
+            repeats_secret: false,
         };
         let result = async {
             let mut reply = self
@@ -740,6 +754,7 @@ impl ModelGateway {
         }
         .await;
         if let Some(tap) = &self.tap {
+            seen.redact(redactor);
             tap.exchange(&seen);
         }
         result
@@ -792,12 +807,15 @@ impl ModelGateway {
         };
         match self
             .exchange(
-                path,
-                &headers,
-                body.to_string().into_bytes(),
-                reading,
+                Outgoing {
+                    path,
+                    headers: &headers,
+                    body: body.to_string().into_bytes(),
+                    reading,
+                },
                 parts,
                 wait,
+                redactor,
             )
             .await
         {
@@ -805,12 +823,15 @@ impl ModelGateway {
                 if let (Credential::SignIn(held), Some(sent)) = (&self.credential, &sent) {
                     held.accepted(sent);
                 }
-                let reported = reported(read.usage.as_ref(), read.reported_model.as_deref());
+                // The name is written to the usage record, which holds no
+                // credential a service repeats (RUN-21).
+                let model = read.reported_model.map(|model| redactor.redact(&model));
+                let reported = reported(read.usage.as_ref(), model.as_deref());
                 Ok(ModelResponse {
                     text: read.text,
                     calls: read.calls,
                     continuation: read.continuation,
-                    model: read.reported_model,
+                    model,
                     native_evidence: read.evidence,
                     // The usage of a compaction is the cost of making it,
                     // and says nothing of the size of what replaced the
@@ -825,7 +846,11 @@ impl ModelGateway {
             Err(failed) => {
                 let mut failure = failed.failure;
                 let service = failed.reported;
-                failure.usage = reported(service.usage.as_ref(), service.model.as_deref())
+                failure.detail = failure
+                    .detail
+                    .map(|detail| failure::bounded(&redactor.redact(&detail)).into());
+                let model = service.model.map(|model| redactor.redact(&model));
+                failure.usage = reported(service.usage.as_ref(), model.as_deref())
                     .map(|reported| Box::new(reported.usage));
                 if let (Credential::SignIn(held), Some(sent)) = (&self.credential, &sent) {
                     match failed.status {

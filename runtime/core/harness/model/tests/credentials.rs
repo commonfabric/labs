@@ -831,6 +831,66 @@ async fn a_token_renewed_before_its_request_and_refused_fails_the_run() {
 }
 
 #[tokio::test]
+async fn a_tap_is_shown_nothing_of_a_sign_in_the_gateway_repeats() {
+    // The gateway repeats what it was sent: the token and the account.
+    let echo = Server::start(|number, seen| {
+        let said = format!(
+            "{} {}",
+            seen.header("authorization").unwrap(),
+            seen.header("chatgpt-account-id").unwrap()
+        );
+        match number {
+            0 => json_response(403, &json!({ "error": { "message": said } })),
+            1 => vec![
+                stream_head(),
+                event(&json!({ "type": "response.completed", "response": {
+                    "status": "completed", "output": [{ "type": "message", "content": [
+                        { "type": "output_text", "text": said }] }] } })),
+            ],
+            _ => {
+                let (head, tail) = said.split_at(said.len() - 8);
+                let delta = |text: &str| {
+                    event(
+                        &json!({ "type": "response.output_text.delta", "output_index": 0,
+                        "delta": text }),
+                    )
+                };
+                vec![stream_head(), delta(head), delta(tail)]
+            }
+        }
+    });
+    let service = sign_in_service();
+    let home = tempfile::tempdir().unwrap();
+    let kept = Arc::new(Kept::default());
+    let gateways = gateways_in(
+        home.path(),
+        codex_entry(&echo.url(), &service.url(), json!({})),
+        keyed(),
+    )
+    .with_tap(kept.clone());
+    sign_in(&gateways, "alice").await;
+    let secrets = secrets_of(home.path());
+    let gateway = gateways.gateway(&model(), None).unwrap();
+    for _ in 0..3 {
+        let _ = Ask::default().send(&*gateway).await;
+    }
+    let shown = kept.0.lock().unwrap().clone();
+    assert_eq!(shown.len(), 3);
+    for exchange in &shown {
+        let text = format!(
+            "{:?} {:?} {}",
+            exchange.request_headers,
+            exchange.response_headers,
+            String::from_utf8_lossy(&exchange.response_body)
+        );
+        for secret in &secrets {
+            assert!(!text.contains(secret.as_str()), "{text}");
+        }
+        assert!(exchange.repeats_secret);
+    }
+}
+
+#[tokio::test]
 async fn a_refused_token_is_renewed_for_the_same_account_or_not_at_all() {
     // The sign-in service returns another account's tokens for the
     // renewal.
