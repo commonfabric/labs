@@ -32,12 +32,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use harness_records::{EndpointAddress, ProviderSource};
+use harness_records::{
+    ENDPOINT_SECRET_HEADER, ENDPOINT_SECRET_SCHEME, EndpointAddress, ProviderSource,
+};
 use serde_json::{Value, json};
 
 use crate::{
     driver::{Accepted, Driver, DriverError, Session, Setup},
-    endpoint::{SECRET_HEADER, SECRET_SCHEME},
     expect::Export,
     http::{Address, Response, send},
     names::NameTable,
@@ -261,7 +262,7 @@ impl Shared {
         let response = send(
             &self.gateway,
             "POST",
-            WireFormat::Responses.path(),
+            crate::wire::path(WireFormat::Responses),
             &[("content-type", "application/json")],
             body.to_string().as_bytes(),
         )
@@ -288,10 +289,10 @@ impl Shared {
         path: &str,
         body: &[u8],
     ) -> std::io::Result<Response> {
-        let secret = format!("{SECRET_SCHEME}{}", endpoint.secret);
+        let secret = format!("{ENDPOINT_SECRET_SCHEME} {}", endpoint.secret);
         let headers: &[(&str, &str)] = match self.broken {
             Broken::SecretOmitted => &[],
-            _ => &[(SECRET_HEADER, &secret)],
+            _ => &[(ENDPOINT_SECRET_HEADER, &secret)],
         };
         send(&endpoint.address, method, path, headers, body)
     }
@@ -674,10 +675,10 @@ impl ToySession {
 /// Each tool an endpoint describes, with whether a call of it may be sent
 /// again (AGENT-47). An endpoint that does not answer describes nothing.
 fn described(broken: Broken, endpoint: &ToolEndpoint) -> BTreeMap<String, bool> {
-    let secret = format!("{SECRET_SCHEME}{}", endpoint.secret);
+    let secret = format!("{ENDPOINT_SECRET_SCHEME} {}", endpoint.secret);
     let headers: &[(&str, &str)] = match broken {
         Broken::SecretOmitted => &[],
-        _ => &[(SECRET_HEADER, &secret)],
+        _ => &[(ENDPOINT_SECRET_HEADER, &secret)],
     };
     let Ok(response) = send(&endpoint.address, "GET", "/tools", headers, b"") else {
         return BTreeMap::new();

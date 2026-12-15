@@ -357,7 +357,7 @@ impl Shared {
 
 impl Handler for Shared {
     fn handle(&self, request: Request, peer: &Peer<'_>) -> Reply {
-        let format = WireFormat::of_path(request.path());
+        let format = crate::wire::format_at(request.path());
         let mut state = self.lock();
         let index = state.recorded.len();
         state.recorded.push(Recorded {
@@ -404,7 +404,7 @@ impl Handler for Shared {
                     request.method,
                     request.target,
                     step + 1,
-                    wanted.path()
+                    crate::wire::path(wanted)
                 ),
             );
         }

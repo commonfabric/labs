@@ -15,44 +15,37 @@ use serde_json::{Map, Value, json};
 
 use crate::http::{Body, Response};
 
-/// A wire format of a model service (AGENT-21).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WireFormat {
-    /// The OpenAI Responses format, at `POST /v1/responses`.
-    Responses,
-    /// The chat completions format, at `POST /v1/chat/completions`.
-    ChatCompletions,
-    /// The Codex Responses stream, at `POST /backend-api/codex/responses`:
-    /// the Responses request, answered as a stream of server-sent events.
-    CodexResponses,
+pub use harness_records::WireFormat;
+
+/// Every format, in the order AGENT-21 names them.
+pub const FORMATS: [WireFormat; 3] = [
+    WireFormat::Responses,
+    WireFormat::ChatCompletions,
+    WireFormat::CodexResponses,
+];
+
+/// The path a request of `format` is sent to. The Codex Responses stream
+/// takes the Responses request and answers it as a stream of server-sent
+/// events.
+pub fn path(format: WireFormat) -> &'static str {
+    match format {
+        WireFormat::Responses => "/v1/responses",
+        WireFormat::ChatCompletions => "/v1/chat/completions",
+        WireFormat::CodexResponses => "/backend-api/codex/responses",
+    }
 }
 
-impl WireFormat {
-    /// Every format, in the order AGENT-21 names them.
-    pub const ALL: [Self; 3] = [Self::Responses, Self::ChatCompletions, Self::CodexResponses];
+/// The format whose requests are sent to `at`.
+pub fn format_at(at: &str) -> Option<WireFormat> {
+    FORMATS.into_iter().find(|format| path(*format) == at)
+}
 
-    /// The path a request of this format is sent to.
-    pub fn path(self) -> &'static str {
-        match self {
-            Self::Responses => "/v1/responses",
-            Self::ChatCompletions => "/v1/chat/completions",
-            Self::CodexResponses => "/backend-api/codex/responses",
-        }
-    }
-
-    /// The format whose requests are sent to `path`.
-    pub fn of_path(path: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|format| format.path() == path)
-    }
-
-    /// The format's name as a scenario writes it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Responses => "responses",
-            Self::ChatCompletions => "chat-completions",
-            Self::CodexResponses => "codex-responses",
-        }
+/// The format's name as a scenario writes it.
+pub fn name(format: WireFormat) -> &'static str {
+    match format {
+        WireFormat::Responses => "responses",
+        WireFormat::ChatCompletions => "chat-completions",
+        WireFormat::CodexResponses => "codex-responses",
     }
 }
 
@@ -993,10 +986,10 @@ mod tests {
 
     #[test]
     fn each_format_is_found_by_its_path() {
-        for format in WireFormat::ALL {
-            assert_eq!(WireFormat::of_path(format.path()), Some(format));
+        for format in FORMATS {
+            assert_eq!(format_at(path(format)), Some(format));
         }
-        assert_eq!(WireFormat::of_path("/v1/models"), None);
+        assert_eq!(format_at("/v1/models"), None);
     }
 
     #[test]
