@@ -12,7 +12,9 @@
       "TOOL-4",
       "RUN-13"
     ],
-    "tests": []
+    "tests": [
+      "T-TOOL-2"
+    ]
   },
   "profile": {
     "base": "base",

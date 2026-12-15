@@ -6,8 +6,7 @@
   },
   "checks": {
     "clauses": [
-      "AH-INT-5",
-      "AH-LIFE-3"
+      "AH-INT-5"
     ],
     "requirements": [
       "RUN-7",

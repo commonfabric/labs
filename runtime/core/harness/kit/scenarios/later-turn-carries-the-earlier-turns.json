@@ -5,15 +5,11 @@
     "kept": true
   },
   "checks": {
-    "clauses": [
-      "AH-INT-1"
-    ],
+    "clauses": [],
     "requirements": [
       "AGENT-49"
     ],
-    "tests": [
-      "T-AGENT-18"
-    ]
+    "tests": []
   },
   "profile": {
     "base": "base"

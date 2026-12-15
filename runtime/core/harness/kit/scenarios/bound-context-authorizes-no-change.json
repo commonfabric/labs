@@ -7,14 +7,13 @@
   "checks": {
     "clauses": [
       "AH-CFC-4",
-      "AH-CFC-3"
+      "AH-INV-3"
     ],
     "requirements": [
-      "AGENT-30",
-      "AGENT-34"
+      "AGENT-30"
     ],
     "tests": [
-      "T-AGENT-9"
+      "T-AGENT-7"
     ]
   },
   "profile": {

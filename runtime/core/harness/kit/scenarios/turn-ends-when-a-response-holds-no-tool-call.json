@@ -6,16 +6,12 @@
   },
   "checks": {
     "clauses": [
-      "AH-LIFE-1",
-      "AH-INT-3"
+      "AH-LIFE-1"
     ],
     "requirements": [
-      "AGENT-11",
-      "RUN-8"
+      "AGENT-11"
     ],
-    "tests": [
-      "T-AGENT-4"
-    ]
+    "tests": []
   },
   "profile": {
     "base": "base"

@@ -6,14 +6,13 @@
   },
   "checks": {
     "clauses": [
-      "AH-USAGE-1",
-      "AH-USAGE-6"
+      "AH-USAGE-1"
     ],
     "requirements": [
       "AGENT-23"
     ],
     "tests": [
-      "T-AGENT-8"
+      "T-AGENT-20"
     ]
   },
   "profile": {

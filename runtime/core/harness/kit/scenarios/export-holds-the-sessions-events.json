@@ -1,0 +1,57 @@
+{
+  "title": "The export of a session is one directory that holds the session's events and its terminal report",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "RUN-18"
+    ],
+    "does": "Writes a run's artifacts as it goes, in its own layout, and has no export request."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "RUN-18"
+    ],
+    "tests": [
+      "T-RUN-8"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Hello."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "export": {
+        "contains": [
+          "run-completed",
+          "Say hello."
+        ]
+      }
+    }
+  ]
+}

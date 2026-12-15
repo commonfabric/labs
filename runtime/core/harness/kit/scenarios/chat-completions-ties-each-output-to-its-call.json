@@ -5,16 +5,13 @@
     "kept": true
   },
   "checks": {
-    "clauses": [
-      "AH-TOOL-3"
-    ],
+    "clauses": [],
     "requirements": [
       "AGENT-11",
-      "AGENT-12"
+      "AGENT-12",
+      "AGENT-21"
     ],
-    "tests": [
-      "T-AGENT-4"
-    ]
+    "tests": []
   },
   "profile": {
     "base": "base",

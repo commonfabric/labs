@@ -1,21 +1,19 @@
 {
-  "title": "A direct command a named surface bound authorizes the call that ends the turn",
+  "title": "A call of `finish` in a turn that holds a direct command ends the turn",
   "tier": 1,
   "today": {
     "kept": true
   },
   "checks": {
     "clauses": [
-      "AH-CFC-3",
-      "AH-LIFE-1"
+      "AH-TOOL-4"
     ],
     "requirements": [
       "AGENT-16",
-      "AGENT-30",
-      "AGENT-50"
+      "AGENT-30"
     ],
     "tests": [
-      "T-AGENT-9"
+      "T-AGENT-7"
     ]
   },
   "profile": {

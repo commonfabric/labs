@@ -7,7 +7,7 @@
   "checks": {
     "clauses": [
       "AH-TOOL-4",
-      "AH-CFC-3",
+      "AH-CFC-4",
       "AH-CFC-11"
     ],
     "requirements": [
@@ -15,7 +15,7 @@
       "AGENT-34"
     ],
     "tests": [
-      "T-AGENT-9"
+      "T-AGENT-7"
     ]
   },
   "profile": {

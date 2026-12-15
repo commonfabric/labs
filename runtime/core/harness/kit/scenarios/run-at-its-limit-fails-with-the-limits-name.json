@@ -1,0 +1,103 @@
+{
+  "title": "A run that reaches its limit on model requests fails, and the failure names the limit",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-10"
+    ],
+    "does": "Keeps the last request for an answer with no tools, and ends the turn as completed with the outcome `gave-up`."
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-4"
+    ],
+    "requirements": [
+      "AGENT-10"
+    ],
+    "tests": [
+      "T-AGENT-16"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "limits": {
+        "model_requests": 3
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {
+                  "n": 1
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {
+                  "n": 2
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {
+                  "n": 3
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Keep calling."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "run": {
+        "state": "failed",
+        "limit": "model-requests",
+        "class": "limit"
+      }
+    }
+  ]
+}

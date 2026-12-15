@@ -10,11 +10,10 @@
       "AH-INT-5"
     ],
     "requirements": [
-      "AGENT-18",
-      "RUN-7"
+      "AGENT-18"
     ],
     "tests": [
-      "T-AGENT-12"
+      "T-AGENT-15"
     ]
   },
   "profile": {
