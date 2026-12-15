@@ -35,6 +35,8 @@ pub use image::{
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
 pub struct BrowserPolicy {
+    /// Authenticated effective role for this viewer and space.
+    pub viewer_role: Option<commonfabric_core_store::schema::Role>,
     /// Owning space authenticated by the host when resolving module policies.
     pub policy_space: Option<[u8; 32]>,
     /// Checked views for each visible directory application or member slot.
@@ -1934,7 +1936,8 @@ impl BrowserPolicy {
                 self.partition.to_le_bytes().to_vec(),
                 browser.id.clone(),
                 now.try_into().map_err(|_| Refusal::InvalidInput)?,
-            ),
+            )
+            .with_role(self.viewer_role),
             display,
         ))
     }

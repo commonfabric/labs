@@ -14,6 +14,7 @@ import {
 } from "@commonfabric/pattern-compiler";
 import {
   hasIntegrity,
+  myRole,
   type Principal,
   principalOf,
 } from "@commonfabric/pattern-language";
@@ -22,6 +23,30 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
 describe("plain-eval", () => {
+  it("T-LANG-26 uses the current fixture for the viewer and ten room references", () => {
+    const rooms = Array.from({ length: 10 }, (_, id) => ({ id }));
+    const roles = ["sender", "reader", "writer", "owner"] as const;
+    const context = createPlainEvalContext({
+      rowLabels: new Map(),
+      meetsIntegrity: () => false,
+      role: (ref) =>
+        ref
+          ? roles[rooms.findIndex((r) => r === ref) % roles.length]
+          : "writer",
+    });
+    const read = () =>
+      evaluatePlainSource(
+        [rooms, myRole],
+        "(rooms, role) => [role(), ...rooms.map(room => role(room))]",
+        context.integrityGuard(() => undefined),
+      );
+    expect(read()).toEqual([
+      "writer",
+      ...rooms.map((r) => roles[r.id % roles.length]),
+    ]);
+    expect(() => myRole()).toThrow("viewer role");
+  });
+
   it("T-LANG-25 reads one principal from the selected field or projected row", () => {
     const a = Object.assign({} as Principal, { id: 1 });
     const b = Object.assign({} as Principal, { id: 2 });

@@ -127,7 +127,9 @@ impl Schema<'_> {
             require(self.relation(id)?.allow_skip, QueryRowSetMode)?;
         }
         let mut trace = Correspondence::default();
+        let mut role_queries = PlanSet::new();
         for (&id, query) in &self.plan.queries {
+            self.role_query.set(false);
             if query.row_set_mode == RowSetMode::Skip
                 && !self.plan.interface.listing_reads.contains_key(&id)
             {
@@ -182,6 +184,25 @@ impl Schema<'_> {
                     || matches!(self.ty(*p), Ok(TypeDef::Available { value }) if *value == ty)),
                     FunctionSignature)?;
                 check.function_dependencies(guard.consumer)?;
+            }
+            if self.role_query.get() {
+                role_queries.insert(id);
+            }
+        }
+        if !role_queries.is_empty() {
+            for rule in self.plan.rules.values() {
+                require(!role_queries.contains(&rule.query), InvalidRule)?;
+            }
+            for handler in self.plan.handlers.values() {
+                require(
+                    handler
+                        .effects
+                        .reads
+                        .queries
+                        .iter()
+                        .all(|id| !role_queries.contains(id)),
+                    InvalidBinding,
+                )?;
             }
         }
         for (&id, view) in &self.plan.views {
@@ -448,6 +469,10 @@ impl QueryCheck<'_, '_> {
 
     fn function_dependencies(&self, id: FunctionId) -> Check {
         let (parameters, _) = self.schema.function_signature(id)?;
+        if self.schema.role_reads[id.0 as usize] {
+            self.input(ViewInput::Viewer)?;
+            self.schema.role_query.set(true);
+        }
         self.schema.charge(parameters.len())?;
         // Query operands carry no proof of the input that supplied a reference.
         for (index, &ty) in parameters.iter().enumerate() {

@@ -1,13 +1,11 @@
 /** Routes canonical locations to the authenticated directory and space views. */
 
 import {
-  type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
   newSpace,
   type RowDriver,
   type RowSession,
-  spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import type { ViewSubscription } from "@commonfabric/row-client";
 import { parseAddressStrict } from "@commonfabric/row-client/address";
@@ -33,42 +31,17 @@ import {
 } from "./leave.ts";
 import { type RowLocation, rowLocation } from "./location.ts";
 import { committed, membersPanel } from "./members.ts";
-import { membershipTarget, openDirectory } from "./membership.ts";
+import {
+  type Connect,
+  directoryFor,
+  localSpace,
+  membershipTarget,
+} from "./membership.ts";
 import { proposalsPanel } from "./proposals.ts";
+import { resumeSpaceAct } from "./space-act.ts";
 import { projectedRows } from "./projected-rows.ts";
 
-/** Connects each space under the same device and deployment. */
-export type Connect = (did: string) => Promise<DeviceConnection>;
-
-/** Rejects cross-deployment addresses before sending anything to this socket. */
-export function localSpace(address: string) {
-  const parsed = parseAddressStrict(address);
-  if (!parsed.space || !address.startsWith("cf://" + location.host + "/")) {
-    throw new Error("Open this address on its own deployment.");
-  }
-  return parsed.space;
-}
-
-/** Resolves the permanent instance without creating a space or a root. */
-export async function directoryFor(
-  connect: Connect,
-  principal: string,
-  did = principal,
-) {
-  const { driver } = await connect(did);
-  const result = await driver.resolve(`cf://${location.host}/${did}/~root`);
-  if (
-    result.kind !== "found" || result.target.kind !== "instance" ||
-    result.space !== spaceDigest(did)
-  ) {
-    throw new Error(
-      result.kind === "unavailable"
-        ? "Directory unavailable"
-        : "Personal directory not installed",
-    );
-  }
-  return openDirectory(driver, principal, result.entity);
-}
+export { type Connect, directoryFor, localSpace } from "./membership.ts";
 
 /** Displays released exports and upgrades by saving an earlier source against the current head. */
 function inspect(
@@ -226,6 +199,14 @@ export async function displayPanels(
   }
   try {
     const personal = await directory();
+    if (!state.embed && self === top) {
+      for (const pending of await personal.pendingSpaceActs()) {
+        action(sidebar, "Resume space action", async () => {
+          await resumeSpaceAct(device, connect, personal, pending);
+          location.reload();
+        });
+      }
+    }
     for (const run of await personal.pending()) {
       try {
         const status = await resumeRun(

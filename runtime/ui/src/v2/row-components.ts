@@ -15,6 +15,7 @@ import { RowCFIframe as CFIframe } from "./components/cf-iframe/row.ts";
 import { RowCFInput as CFInput } from "./components/cf-input/row.ts";
 import { RowCFMarkdown as CFMarkdown } from "./components/cf-markdown/row.ts";
 import { CFPrincipal, CFPrincipalInput } from "./components/principal.ts";
+import { CFSpaceAct } from "./components/space-act.ts";
 import { CFScreen } from "./components/cf-screen/cf-screen.ts";
 import { RowCFSelect as CFSelect } from "./components/cf-select/row.ts";
 import { RowCFTextarea as CFTextarea } from "./components/cf-textarea/row.ts";
@@ -39,6 +40,7 @@ export function registerRowComponents() {
     "cf-markdown": CFMarkdown,
     "cf-principal": CFPrincipal,
     "cf-principal-input": CFPrincipalInput,
+    "cf-space-act": CFSpaceAct,
     "cf-screen": CFScreen,
     "cf-select": CFSelect,
     "cf-textarea": CFTextarea,

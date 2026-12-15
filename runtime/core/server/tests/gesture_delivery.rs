@@ -697,6 +697,31 @@ export default pattern((s: PatternState<Reader>) => {
 });
 "#;
 
+#[tokio::test]
+async fn t_share_13_forwarded_verbs_require_the_actors_ownership() {
+    let source = MEMBERS
+        .replace(
+            "type InstanceRef, type Verb",
+            "type RequiresOwner, type InstanceRef, type Verb",
+        )
+        .replace("handler<void, Pin>", "handler<RequiresOwner<void>, Pin>");
+    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    let result = app.fire(1, click("Note")).await;
+    assert_eq!(
+        result.outcome,
+        Some(Outcome::Refused {
+            reason: Reason::new(ReasonClass::Policy)
+        })
+    );
+    assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");
+    assert!(matches!(
+        app.fire(0, click("Note")).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(app.view(1).one("nav").text, "PinnedNotePollPoll");
+    app.shutdown().await;
+}
+
 async fn mounted_members() -> Harness {
     let app = Harness::members(compile(MEMBERS), &[1, 2], None).await;
     assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");
@@ -1362,4 +1387,18 @@ async fn signed_socket(addr: std::net::SocketAddr, signer: u8) -> socket::Socket
         Control::Welcome { .. }
     ));
     socket
+}
+
+#[tokio::test]
+async fn t_lang_26_owner_and_writer_receive_different_controls() {
+    let source = COUNTER
+        .replace("handler, pattern", "myRole, handler, pattern")
+        .replace(
+            "<span>{s.count}</span>",
+            "<span>{myRole() === 'owner' ? 'Owner controls' : 'Writer'}</span>",
+        );
+    let app = Harness::install(compile(&source), &[1, 2]).await;
+    assert_eq!(app.view(0).one("span").text, "Owner controls");
+    assert_eq!(app.view(1).one("span").text, "Writer");
+    app.shutdown().await;
 }

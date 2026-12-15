@@ -42,9 +42,33 @@ A handler body finishes synchronously and returns `void` or `undefined`.
 
 The plan requires `writer` by default. To declare that a verb also admits
 `sender`, use `handler<AdmitsSender<Event>, State>` and export the bound handler
-as `Verb<Event>`. The compiler recognizes aliases of `AdmitsSender` and requires
-it to be outermost on the handler's event type. The declaration leaves the event
-fields and their labels unchanged.
+as `Verb<Event>`. Use `handler<RequiresOwner<Event>, State>` to require an
+owner. The compiler recognizes aliases of either wrapper. Use only one, as the
+outermost type of the handler's event. The declaration leaves the event fields
+and their labels unchanged.
+
+In a view or derived value, `myRole()` reads the viewer's role in this space.
+Pass a row or instance reference to `myRole(ref)` to read the role in its space.
+Only the viewer receives the result. A missing role is `refused`. Use
+`myRole() === "owner"` to choose which controls to show and `RequiresOwner` to
+control who can send a verb. Handlers and rules cannot read `myRole`. A plain
+evaluation supplies a `role` function in its fixture.
+
+Use `<cf-space-act act="grant" subject={person} role="writer" verb="record" />`
+to propose a membership change. The shell shows its own confirmation. The
+exported verb named by `verb` receives `{ role: string; subject: Principal }`
+for a grant or a revocation and no arguments for leave or delete. The optional
+`space` is an address on this deployment. A result event carries ordinary client
+input and cannot establish that an act took place.
+
+For `act="create"`, supply the address of an installed instance as `root`, an
+array of `{ id, value }` input bindings using the compiler lock's input IDs, and
+an array of `{ subject, role }` entries as `subjects`. The shell installs the
+same plan from a release or readable source. The result verb receives the new
+root address and the granted subjects as `{ root, subjects }`. The creator's
+Home keeps the unfinished run. A second device can resume it from My Spaces and
+review any remaining grants. Each destination Home must admit the creator to its
+offer verb.
 
 TSX sources use `@jsxImportSource` and `@jsxImportSourceTypes` with the
 package's JSX declarations. Put an instance from `Members<Interface>` in JSX as

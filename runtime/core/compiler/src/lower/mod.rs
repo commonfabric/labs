@@ -370,6 +370,9 @@ fn build(
                     break;
                 }
             }
+            if l.graph.facts.owner_handlers.contains(&key) {
+                l.plan.interface.owner_handlers.insert(id);
+            }
             if l.graph.facts.sender_handlers.contains(&key) {
                 l.plan.interface.sender_handlers.insert(id);
             }

@@ -117,8 +117,8 @@ export function personalDirectory(port: DirectoryPort) {
     return result;
   }
 
-  async function begin(name: string, args: Bytes) {
-    const { minted } = await write(name, args);
+  async function begin(name: string, args: Bytes, eventId?: string) {
+    const { minted } = await write(name, args, eventId);
     const pending = await list("pendingRuns");
     const run = minted.find((item) =>
       pending.some((row) => field(row, 6, "ref") === item.id)
@@ -137,6 +137,26 @@ export function personalDirectory(port: DirectoryPort) {
         role: field(row, 3, "text"),
       }));
     },
+    async pendingSpaceActs() {
+      if (
+        !port.description.exports.some((v) => v.name === "pendingSpaceActs")
+      ) return [];
+      return (await list("pendingSpaceActs")).map((row) => ({
+        proposal: field(row, 0, "text"),
+        runId: field(row, 1, "text"),
+      }));
+    },
+    async receipts(runId: string) {
+      return new Set(
+        (await list("spaceActReceipts")).filter((row) =>
+          field(row, 0, "text") === runId
+        ).map((row) => field(row, 1, "text")),
+      );
+    },
+    startSpaceAct: (runId: string, proposal: string) =>
+      write("startSpaceAct", payload(proposal, runId), runId),
+    acknowledge: (runId: string, step: string, id: string) =>
+      write("acknowledgeSpaceAct", payload(runId, step), id),
     async pending(): Promise<Run[]> {
       return (await list("pendingRuns")).map((row) => {
         const kind = field(row, 3, "text");
@@ -166,9 +186,15 @@ export function personalDirectory(port: DirectoryPort) {
       instance: string,
       invitationId: string,
       needsSecret: boolean,
-    ) => begin("join", payload(did, instance, invitationId, needsSecret)),
-    leave: (did: string, instance: string, membershipId: string) =>
-      begin("leave", payload(did, instance, membershipId)),
+      eventId?: string,
+    ) =>
+      begin("join", payload(did, instance, invitationId, needsSecret), eventId),
+    leave: (
+      did: string,
+      instance: string,
+      membershipId: string,
+      eventId?: string,
+    ) => begin("leave", payload(did, instance, membershipId), eventId),
     accept: (id: string) =>
       begin("acceptOffer", payload({ relation: offers, id })),
     dismiss: (id: string) =>
@@ -178,7 +204,8 @@ export function personalDirectory(port: DirectoryPort) {
       instance: string,
       invitationId: string,
       note: string,
-    ) => write("offer", payload(did, instance, invitationId, note)),
+      id?: string,
+    ) => write("offer", payload(did, instance, invitationId, note), id),
     record: (run: Run, entry: Membership, id: string) =>
       write(
         "recordSpace",

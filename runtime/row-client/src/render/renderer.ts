@@ -151,6 +151,12 @@ interface Destination {
 
 /** Browser callbacks for declared gestures and core-side refusals. */
 export interface RendererOptions {
+  /** Receives only the values written to this control by its template. */
+  readonly onSpaceAct?: (
+    proposal: Readonly<Record<string, unknown>>,
+    plan: string,
+  ) => Promise<void>;
+
   readonly onReview?: (target: {
     planHash: string;
     templateHash: string;
@@ -443,6 +449,41 @@ export class Renderer {
       blueprint.tree.cloneNode(true);
     const holes = new Map<HoleId, readonly HoleWriter[]>();
     const components = this.#options.components;
+    const proposals = new Map<DomNode, Record<string, unknown>>();
+    for (const path of blueprint.spaceActs) {
+      const element = atPath(fragment, path) as DomElement;
+      const proposal: Record<string, unknown> = Object.create(null);
+      proposals.set(element, proposal);
+      const act = this.#options.onSpaceAct;
+      if (!act) continue;
+      Reflect.set(element, "active", true);
+      let pending = false;
+      const invoke: EventListener = (event) => {
+        if (
+          !event.isTrusted || pending || this.#disposed || this.#applying ||
+          !this.#root.contains(element)
+        ) return;
+        pending = true;
+        void act(structuredClone(proposal), templateKey.planHash).finally(() =>
+          pending = false
+        );
+      };
+      element.addEventListener("click", invoke);
+      cleanups.push(() => element.removeEventListener("click", invoke));
+    }
+    function proposed(node: DomNode, name?: string) {
+      const values = proposals.get(node);
+      if (!values || !name) return;
+      return {
+        dispose: undefined,
+        write(value: unknown) {
+          values[name] = value;
+          if (name === "act") Reflect.set(node, name, value);
+          return true;
+        },
+      };
+    }
+
     if (this.#options.bindEditor) {
       for (const [hole, targets] of blueprint.holes) {
         for (const { path, component, name } of targets) {
@@ -471,7 +512,7 @@ export class Renderer {
               const row = owner ? String(owner.item!.key) : "0".repeat(64);
               return { view, row, column: definition.holes.get(hole)!.field };
             })
-            : makeWriter(
+            : proposed(node, name) ?? makeWriter(
               node,
               name,
               sink,
@@ -580,13 +621,14 @@ export class Renderer {
       cleanups.push(() => form.removeEventListener("submit", preventSubmit));
     }
     for (const { path, name, sink, component, value } of blueprint.constants) {
-      const { write, dispose } = makeWriter(
-        atPath(fragment, path),
-        name,
-        sink,
-        components,
-        component,
-      );
+      const { write, dispose } = proposed(atPath(fragment, path), name) ??
+        makeWriter(
+          atPath(fragment, path),
+          name,
+          sink,
+          components,
+          component,
+        );
       if (dispose) cleanups.push(dispose);
       if (!write(value)) report({ kind: "sink-violation", templateKey });
     }

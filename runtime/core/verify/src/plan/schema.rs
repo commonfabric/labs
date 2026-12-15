@@ -53,6 +53,8 @@ pub(super) fn contract(plan: &ExecutablePlan, id: InterfaceId) -> Check<&Minimum
 pub(super) struct Schema<'a> {
     pub budget: &'a Budget,
     pub callers: Vec<Vec<FunctionId>>,
+    pub role_reads: Vec<bool>,
+    pub role_query: Cell<bool>,
     pub runtime_reads: Vec<Cell<bool>>,
     pub parameter_reads: Vec<Cell<u64>>,
     pub imports: PlanMap<PlanHash, &'a ExecutablePlan>,
@@ -89,6 +91,8 @@ impl<'a> Schema<'a> {
         let mut schema = Self {
             budget,
             callers: vec![Vec::new(); plan.functions.len()],
+            role_reads: vec![false; plan.functions.len()],
+            role_query: Cell::new(false),
             runtime_reads: vec![Cell::new(false); plan.functions.len()],
             parameter_reads: vec![Cell::new(0); plan.functions.len()],
             imports: PlanMap::from_entries(imported),

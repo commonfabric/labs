@@ -6,6 +6,7 @@ import {
   type Bytes,
   type Challenge,
   type CoreSupport,
+  type Genesis,
   genesisSigningBytes,
   type Open,
   type ReviewedVerb,
@@ -47,9 +48,10 @@ export function spaceDigest(did: string) {
 export { didFromDigest, RowDriver };
 
 /** Creates a new key for a space, retaining only its signed genesis. */
-export function newSpace(principal: string) {
+export function newSpace(principal: string, root?: string) {
   const key = new SigningKey();
   const genesis = {
+    ...(root ? { root } : {}),
     space: spaceDigest(key.did),
     firstOwner: spaceDigest(principal),
     createdAtMs: BigInt(Date.now()),
@@ -301,38 +303,82 @@ export class DeviceIdentity {
       request: Extract<SpaceRequest, { kind: "review" }>,
     ) => Promise<SpaceReply>,
   ) {
-    const { space, verbId, requestId } = action;
-    const args = action.arguments.slice();
-    const description = describe(verbId, args.slice());
-    if (!description.trim()) throw new Error("Missing review details");
-    const reply = await exchange({ kind: "review", space, verbId, requestId });
-    if (
-      reply.kind !== "nonce" || reply.requestId !== requestId ||
-      reply.expiresAtMs <= this.#now()
-    ) {
-      throw new Error("Invalid review challenge");
+    const [proof] = await this.reviewBatch(
+      [action],
+      "Confirm space action — " + actions[action.verbId],
+      action.space + "\n" + describe(action.verbId, action.arguments.slice()),
+      exchange,
+    );
+    return proof;
+  }
+
+  /** A single trusted gesture can cover several separately challenged grants. */
+  async reviewBatch(
+    actions: readonly {
+      space: string;
+      verbId: ReviewedVerb;
+      requestId: number;
+      arguments: Bytes;
+    }[],
+    title: string,
+    details: string,
+    exchange: (
+      request: Extract<SpaceRequest, { kind: "review" }>,
+    ) => Promise<SpaceReply>,
+    genesis?: Genesis,
+  ) {
+    if (!details.trim()) throw new Error("Missing review details");
+    const frozen = actions.map((action) => ({
+      ...action,
+      arguments: action.arguments.slice(),
+    }));
+    const challenges = [];
+    const nonces = new Set<string>();
+    for (const action of frozen) {
+      const { space, verbId, requestId } = action;
+      const reply = await exchange({
+        kind: "review",
+        space,
+        verbId,
+        requestId,
+        ...(genesis && { genesis }),
+      });
+      if (
+        reply.kind !== "nonce" || reply.requestId !== requestId ||
+        reply.expiresAtMs <= this.#now() || nonces.has(reply.nonce)
+      ) {
+        throw new Error("Invalid review challenge");
+      }
+      nonces.add(reply.nonce);
+      challenges.push({
+        action,
+        nonce: reply.nonce,
+        expiresAtMs: reply.expiresAtMs,
+      });
     }
-    const { nonce, expiresAtMs } = reply;
     const gestureTimeMs = await confirmInShell(
-      "Confirm space action — " + actions[verbId],
-      space + "\n" + description,
+      title,
+      details,
       () => this.#now(),
     );
-    if (gestureTimeMs >= expiresAtMs) throw new Error("Review expired");
-    const signed = spaceReviewSigningBytes({
-      space,
-      verbId,
-      arguments: args,
-      nonce,
-      gestureTimeMs,
-      surface: "shell",
+    return challenges.map(({ action, nonce, expiresAtMs }) => {
+      if (gestureTimeMs >= expiresAtMs) throw new Error("Review expired");
+      const { space, verbId, arguments: args } = action;
+      const signed = spaceReviewSigningBytes({
+        space,
+        verbId,
+        arguments: args,
+        nonce,
+        gestureTimeMs,
+        surface: "shell",
+      });
+      return {
+        space,
+        handler: verbId,
+        arguments: args,
+        evidence: spaceReviewEvidence(signed, this.#key.sign(signed)),
+      };
     });
-    return {
-      space,
-      handler: verbId,
-      arguments: args,
-      evidence: spaceReviewEvidence(signed, this.#key.sign(signed)),
-    };
   }
 
   /** Releases the transient signer before any public statement is recorded. */

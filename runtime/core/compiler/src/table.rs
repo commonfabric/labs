@@ -67,6 +67,7 @@ pub fn language() -> Table {
     for (name, kind, arities) in [
         ("AddIntegrity", "type", &[2][..]),
         ("AdmitsSender", "type", &[1][..]),
+        ("RequiresOwner", "type", &[1][..]),
         ("AllowListingSkip", "type", &[1][..]),
         ("UserRole", "type", &[1][..]),
         ("AnyOf", "type", &[1][..]),
@@ -199,6 +200,7 @@ pub fn language() -> Table {
         ("handler", "function", &[2][..]),
         ("hasError", "function", &[0][..]),
         ("principalOf", "function", &[0][..]),
+        ("myRole", "function", &[0][..]),
         ("hasIntegrity", "function", &[1][..]),
         ("isObsolete", "function", &[0][..]),
         ("isPending", "function", &[0][..]),
@@ -457,6 +459,31 @@ pub fn language() -> Table {
                 ("resourceKinds", RESOURCE_KINDS),
                 ("script", "?string"),
                 ("src", "string"),
+            ]),
+        },
+    );
+    components.insert(
+        "cf-space-act",
+        Component {
+            element: "CFSpaceAct",
+            attributes: Names::from([
+                (
+                    "act",
+                    r#""create" | "grant" | "revoke" | "leave" | "delete""#,
+                ),
+                ("verb", "string"),
+                ("space", "?string"),
+                ("subject", "?Principal"),
+                ("role", "?string"),
+                ("root", "?string"),
+                (
+                    "bindings",
+                    "?readonly { id: number; value: string | number | boolean }[]",
+                ),
+                (
+                    "subjects",
+                    "?readonly { role: string; subject: Principal }[]",
+                ),
             ]),
         },
     );

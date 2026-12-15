@@ -90,6 +90,7 @@ pub(crate) enum Ty {
     Verb(Rc<Ty>),
     // Alias expansion preserves admission until the handler consumes it.
     AdmitsSender(Rc<Ty>),
+    RequiresOwner(Rc<Ty>),
     Handler(Rc<Ty>, Rc<Ty>),
     Writer(Key),
     ReviewedWriter(Key),
@@ -267,7 +268,7 @@ impl Ty {
                 items.dedup();
                 format!("{kind}<{}>", items.join(","))
             }
-            T::AdmitsSender(t) => t.shape_in_union(tagged),
+            T::AdmitsSender(t) | T::RequiresOwner(t) => t.shape_in_union(tagged),
             T::Optional(t) | T::Nullable(t) | T::Array(t, _) | T::Writable(t) | T::Set(t) => {
                 format!("{kind}<{}>", t.shape())
             }
@@ -304,7 +305,7 @@ impl Ty {
             Self::Handler(..) | Self::Writer(_) | Self::ReviewedWriter(_) => "Handler",
             Self::Pattern(..) => "PatternRef",
             Self::Verb(_) => "Verb",
-            Self::AdmitsSender(t) => t.plan(),
+            Self::AdmitsSender(t) | Self::RequiresOwner(t) => t.plan(),
             Self::Instance(_) => "InstanceRef",
             Self::View => "Template",
             Self::Vector(_) => "Vector",
@@ -430,6 +431,7 @@ pub(crate) struct Facts<'a> {
     pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
     pub decorated_records: Set<(String, u32)>,
     pub sender_handlers: Set<(String, u32)>,
+    pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
 }
 
@@ -653,6 +655,7 @@ impl<'a> Checker<'a, '_> {
                 | T::Instance(x)
                 | T::Verb(x)
                 | T::AdmitsSender(x)
+                | T::RequiresOwner(x)
                 | T::Set(x)
                 | T::Method(x, _) => c.charge_type(x)?,
                 T::Literal(s) => c.budget.charge(&c.file, s.index_key().len())?,

@@ -41,6 +41,7 @@ export interface RowReadOptions<Requirement> {
 
 /** Fixture labels and the kernel comparison used to check them. */
 export interface PlainEvalOptions<Row extends object, Label, Requirement> {
+  readonly role?: PlainEvalIntegrityGuard["role"];
   readonly rowLabels: RowLabelTable<Row, Label>;
   readonly principals?: (
     label: Label,
@@ -68,7 +69,7 @@ export interface PlainEvalContext<Row extends object, Requirement> {
 
 /** Supplies integrity checks and row modes for a fixture's viewer-readable rows. */
 export function createPlainEvalContext<Row extends object, Label, Requirement>(
-  { rowLabels, meetsIntegrity, principals }: PlainEvalOptions<
+  { rowLabels, meetsIntegrity, principals, role }: PlainEvalOptions<
     Row,
     Label,
     Requirement
@@ -124,6 +125,7 @@ export function createPlainEvalContext<Row extends object, Label, Requirement>(
         const origin = read ?? check;
         return hasIntegrity(origin.row, origin.field, check.requirement);
       };
+      if (role) guard.role = role;
       if (principals) {
         guard.principals = function* (value, kind, read) {
           const target = labels.get(value);

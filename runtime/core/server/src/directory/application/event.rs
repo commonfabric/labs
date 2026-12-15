@@ -60,6 +60,17 @@ impl Live {
         else {
             return Ok((self, rejected(ReasonClass::NotFound), false));
         };
+        if peer.access(&self).is_none_or(|r| r < required)
+            || !self.core.admits_verb(actor, Some(required))
+        {
+            let class =
+                if required == Role::Owner && peer.access(&self).is_some_and(Role::can_write) {
+                    ReasonClass::Policy
+                } else {
+                    ReasonClass::NotFound
+                };
+            return Ok((self, rejected(class), false));
+        }
         use crate::directory::system::{PROPOSALS, REQUESTS};
         let proposals = installed.hash == PROPOSALS.hash();
         let queue = registry.harness_target(instance);
@@ -624,13 +635,6 @@ impl Live {
         } else {
             verb_access(peer, m.handler, &installed.plan, Some(&self.core))?
         };
-        if peer.access(self)? < required
-            || !self
-                .core
-                .admits_verb(peer.session.principal, Some(required))
-        {
-            return None;
-        }
         Some((instance, installed, handler, required))
     }
 }
@@ -700,7 +704,7 @@ impl Execution<'_> {
             Input::Response(_) | Input::Demand(..) => (
                 None,
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
-                Role::Writer,
+                verb_role(plan, handler).max(Role::Writer),
             ),
         };
         let Projection {
@@ -1102,7 +1106,7 @@ impl Execution<'_> {
                 )
                 .map_err(|_| ReasonClass::Policy)?;
             world = frame.world;
-            (id, &*forwarded, role, recipient.policy)
+            (id, &*forwarded, required.max(role), recipient.policy)
         } else {
             (instance, installed, required, policy)
         };

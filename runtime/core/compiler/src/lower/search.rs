@@ -258,6 +258,42 @@ impl<'a> Lower<'a, '_> {
         args: &[&'a Expression<'a>],
         name: &str,
     ) -> Result<Value> {
+        if name == "myRole" {
+            let viewer = f
+                .context
+                .get("viewer")
+                .filter(|_| f.pure)
+                .ok_or_else(|| {
+                    self.graph.error(
+                        &f.file,
+                        c.span,
+                        "LANG-125",
+                        "myRole is available only in views and derived values",
+                    )
+                })?
+                .id;
+            let mut trace = Trace::new();
+            trace.insert(self.influence(f, "viewer", c.span, None, true));
+            let reference = if let [arg] = args {
+                match self.binding(f, arg) {
+                    Some(Binding::Row(_, id)) => Some(id),
+                    _ => {
+                        let value = self.expr(f, arg)?;
+                        let value = if self.is_instance(value.ty) {
+                            self.instance(f, value)?.0
+                        } else {
+                            value
+                        };
+                        trace.extend(value.trace);
+                        Some(value.id)
+                    }
+                }
+            } else {
+                None
+            };
+            let ty = self.ty(viewer_role_type());
+            return Ok(f.push(ty, Operation::MyRole { viewer, reference }, trace));
+        }
         if name == "principalOf" {
             let source = match self.binding(f, args[0]) {
                 Some(Binding::Row(relation, id)) => Value {
@@ -343,6 +379,28 @@ impl<'a> Lower<'a, '_> {
             });
         }
         if matches!(name, "isReady" | "isUnavailable" | "isRefused") {
+            if matches!(name, "isRefused" | "isReady")
+                && let Expression::CallExpression(call) = args[0].get_inner_expression()
+                && matches!(self.graph.facts.calls.get(&(f.file.clone(), call.span.start, call.span.end)), Some((_,Ty::Author(name),_)) if name == "myRole")
+            {
+                let role = self.expr(f, args[0])?;
+
+                let boolean = self.ty(TypeDef::Bool);
+                let missing = f.push(
+                    boolean,
+                    Operation::Library {
+                        op: LibraryOpId::UNAVAILABLE,
+                        arguments: vec![role.id],
+                        regex: None,
+                    },
+                    role.trace,
+                );
+                return Ok(if name == "isReady" {
+                    f.push(boolean, Operation::Not { value: missing.id }, missing.trace)
+                } else {
+                    missing
+                });
+            }
             if name == "isUnavailable"
                 && !matches!(self.binding(f,args[0]),Some(Binding::Field(ref n)) if f.slots.contains_key(&format!("?{n}")))
             {

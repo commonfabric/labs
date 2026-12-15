@@ -2,7 +2,11 @@
 
 import ts from "typescript";
 
-import { hasIntegrity, principalOf } from "@commonfabric/pattern-language";
+import {
+  hasIntegrity,
+  myRole,
+  principalOf,
+} from "@commonfabric/pattern-language";
 import {
   checkPlainEvalIntegrity,
   type PlainEvalIntegrityGuard,
@@ -368,6 +372,7 @@ export function evaluatePlainSource<Inputs extends readonly unknown[]>(
       add,
       compare,
       sortArguments,
+      myRole,
       principalOf,
       fieldPrincipal: (
         { value, origin }: FieldValue,

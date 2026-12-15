@@ -119,6 +119,43 @@ export const List = pattern((s:PatternState<State>)=>({add:add(s),edit:edit(s)})
     assert_eq!(accepted(&req).0.updated_lock, lock);
 }
 
+// T-SHARE-13
+#[test]
+fn ownership_follows_the_imported_event_wrapper_only() {
+    let source = COUNTER.replacen("handler<void", "handler<Restricted<void>", 1);
+    for declaration in [
+        "import type { RequiresOwner as Restricted } from '@commonfabric/pattern-language';",
+        "import type { RequiresOwner } from '@commonfabric/pattern-language'; type Restricted<T> = RequiresOwner<T>;",
+    ] {
+        let (compiled, plan) = accepted(&request(&format!("{declaration}\n{source}")));
+        let handler = commonfabric_core_ir::plan::HandlerId(
+            compiled.updated_lock.handlers.active["entry#increment"],
+        );
+        assert!(plan.interface.owner_handlers.contains(&handler));
+        assert_eq!(plan.interface.owner_handlers.len(), 1);
+    }
+    let local = source.replace("Restricted", "RequiresOwner");
+    assert!(
+        accepted(&request(&format!("type RequiresOwner<T> = T;\n{local}")))
+            .1
+            .interface
+            .owner_handlers
+            .is_empty()
+    );
+    for (event, code) in [
+        ("RequiresOwner<AdmitsSender<void>>", "SHARE-22"),
+        ("AdmitsSender<RequiresOwner<void>>", "SHARE-23"),
+    ] {
+        let body = source.replace("Restricted<void>", event);
+        refused(
+            &request(&format!(
+                "import type {{ RequiresOwner, AdmitsSender }} from '@commonfabric/pattern-language';\n{body}"
+            )),
+            code,
+        );
+    }
+}
+
 #[test]
 fn sender_admission_follows_the_declaration_and_changes_only_the_interface() {
     let (writer, mut expected) = accepted(&request(COUNTER));
@@ -4292,4 +4329,43 @@ fn t_lang_24_slots_once_and_per_row() {
             "{bad}"
         );
     }
+}
+
+// T-LANG-26
+#[test]
+fn viewer_role_is_private_to_view_evaluation() {
+    let control = COUNTER.replace(
+        "<span>{doubled}</span>",
+        r#"<cf-space-act act="delete" verb="reset"/>"#,
+    );
+    accepted(&request(&control));
+
+    let (_, references) = accepted(&request(
+        r#"
+        import {pattern, myRole, isRefused, type PatternState, type Members} from "@commonfabric/pattern-language";
+        interface Room { title:string }
+        export default pattern((s:PatternState<{rooms:Members<Room>}>) => ({
+            roles:s.rooms.map(room => ({role:myRole(room),removed:isRefused(myRole(room))}))
+        }));"#,
+    ));
+    assert!(references.queries.values().any(|q| q.viewer_dependent));
+    let import = "import { myRole } from '@commonfabric/pattern-language';";
+    let view = COUNTER.replace(
+        "{doubled}</span>",
+        "{myRole() === 'owner' ? 'Remove' : 'Read'}</span>",
+    );
+    let (_, plan) = accepted(&request(&format!("{import}\n{view}")));
+    assert!(plan.queries.values().any(|q| q.viewer_dependent));
+    let body = COUNTER.replace("s.count=0;", "if (myRole() === 'owner') s.count=0;");
+    refused(&request(&format!("{import}\n{body}")), "LANG-125");
+    refused(
+        &request(
+            r#"import { pattern, generateText, myRole, type PatternState } from "@commonfabric/pattern-language";
+    export default pattern((s:PatternState<{path:string}>)=>{
+        const text=generateText({prompt:myRole()});
+        return {pending:text.pending};
+    });"#,
+        ),
+        "LANG-125",
+    );
 }

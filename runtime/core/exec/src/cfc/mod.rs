@@ -29,6 +29,7 @@ use crate::{Datum, Refusal, Value, World};
 /// Facts supplied by the authenticated host for one execution or delivery.
 #[derive(Clone)]
 pub struct Session {
+    pub(crate) viewer_role: Option<commonfabric_core_store::schema::Role>,
     principal: Datum,
     session_key: Text,
     owner: Option<Text>,
@@ -53,6 +54,7 @@ impl Session {
         time: i64,
     ) -> Self {
         Self {
+            viewer_role: None,
             session_key: principal.clone(),
             principal: Datum::new(Value::Principal(principal), principal_label),
             owner: None,
@@ -70,6 +72,26 @@ impl Session {
     /// RULING-PENDING(IDENT-4) A delegated session authenticates a separate signing key.
     pub fn bind_session_key(&mut self, key: Text) {
         self.session_key = key;
+    }
+
+    pub(crate) fn with_role(mut self, role: Option<commonfabric_core_store::schema::Role>) -> Self {
+        self.viewer_role = role;
+        self
+    }
+
+    pub(crate) fn viewer_label(
+        &self,
+        labels: &mut LabelDictionary,
+    ) -> Result<TimedLabel, KernelFault> {
+        let Value::Principal(name) = &*self.principal.value else {
+            unreachable!()
+        };
+        labels.intern(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![Atom::User(
+                String::from_utf8_lossy(name.index_key()).into_owned(),
+            )]],
+            integrity: vec![],
+        })
     }
 
     /// Binds the owner recorded by the authenticated host for this instance.

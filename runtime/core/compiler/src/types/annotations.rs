@@ -86,6 +86,15 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn data_type(&self, ty: Ty, span: Span) -> Result<Ty> {
+        if matches!(ty, T::RequiresOwner(_)) {
+            return Err(Diagnostic::at(
+                &self.file,
+                self.source().program.source_text,
+                span.start as usize,
+                "SHARE-23",
+                "Use `RequiresOwner<T>` only as the outermost event type of a handler",
+            ));
+        }
         if matches!(ty, T::AdmitsSender(_)) {
             return Err(Diagnostic::at(
                 &self.file,
@@ -716,6 +725,7 @@ impl<'a> Checker<'a, '_> {
             Origin::Author(n) => Ok(match (n.as_str(), args) {
                 ("JSX.Element", []) => T::View,
                 ("AdmitsSender", [event]) => T::AdmitsSender(event.clone().into()),
+                ("RequiresOwner", [event]) => T::RequiresOwner(event.clone().into()),
                 ("UserRole", [T::Literal(input)]) => T::record([
                     (
                         "type",

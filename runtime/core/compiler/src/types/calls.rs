@@ -137,6 +137,12 @@ impl<'a> Checker<'a, '_> {
                 let before = self.attributes.len();
                 let ty = if i == 0 && matches!(&callee, T::Author(n) if n == "handler") {
                     match self.outer_annotation(node)? {
+                        T::RequiresOwner(event) => {
+                            self.facts
+                                .owner_handlers
+                                .insert((self.file.clone(), s.start));
+                            (*event).clone()
+                        }
                         T::AdmitsSender(event) => {
                             self.facts
                                 .sender_handlers
@@ -469,6 +475,23 @@ impl<'a> Checker<'a, '_> {
             ) => {
                 self.expr(x, None)?;
                 T::Bool
+            }
+            ("myRole", [], [] | [_]) => {
+                if let [reference] = args
+                    && !matches!(
+                        self.expr(reference, None)?,
+                        T::Instance(_) | T::Ref(_) | T::Row(..)
+                    )
+                {
+                    return Err(self.error(s, "myRole expects a row or instance reference"));
+                }
+                self.union(
+                    ["sender", "reader", "writer", "owner"]
+                        .into_iter()
+                        .map(|r| T::Literal(r.into()))
+                        .collect(),
+                    s,
+                )?
             }
             ("principalOf", [], [value, kind]) => {
                 self.expr(value, None)?;

@@ -645,11 +645,12 @@ async fn installed_verbs_use_their_declared_roles() {
     const DECLARED: &str = r#"
 import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State = {items:Default<{title:string}[],[]>};
-import type {AdmitsSender} from '@commonfabric/pattern-language';
+import type {AdmitsSender,RequiresOwner} from '@commonfabric/pattern-language';
+const manage = handler<RequiresOwner<{}>,State>((_,s)=>{s.items.push({title:"managed"});});
 const add = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"sent"});});
 const edit = handler<{},State>((_,s)=>{s.items.push({title:"edited"});});
 export const List = pattern((s:PatternState<State>)=>({
-  edit:edit(s),add:add(s),count:s.items.length
+  manage:manage(s),edit:edit(s),add:add(s),count:s.items.length
 }));
 "#;
     let dir = tempfile::tempdir().unwrap();
@@ -721,6 +722,34 @@ export const List = pattern((s:PatternState<State>)=>({
         m.handler = export(name).id;
         m
     };
+    // T-SHARE-13. Description and admission use the same installed requirement.
+    assert_eq!(export("manage").requirements, ["owner"]);
+    commit(
+        &mut owner,
+        target,
+        7,
+        SpaceVerb::Grant(person(3), Role::Writer),
+    )
+    .await;
+    let mut writer = server.connect(3).await;
+    let description = Described::decode(&exchange(&mut writer, describe.clone()).await).unwrap();
+    let verb = description
+        .exports
+        .iter()
+        .find(|v| v.name == "manage")
+        .unwrap();
+    assert_eq!(
+        verb.callable,
+        Some(commonfabric_core_abi::describe::Callable::DoesNotMeet)
+    );
+    assert!(
+        matches!(&invoke(&mut writer, call(8,"manage")).await.outcomes[0].kind,
+        Outcome::Refused{reason} if reason.class() == ReasonClass::Policy)
+    );
+    assert!(matches!(
+        invoke(&mut owner, call(9, "manage")).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
     let scope = Scope {
         role: Ceiling::Reader,
         reads: Some(vec![]),

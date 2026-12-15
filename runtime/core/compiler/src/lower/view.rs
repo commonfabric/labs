@@ -157,6 +157,7 @@ impl<'a> Lower<'a, '_> {
 
     fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {
         if self.plan.interface.reviewed_writers.contains(&id)
+            || self.plan.interface.owner_handlers.contains(&id)
             || self.plan.interface.trusted_actions.contains_key(&id)
             || self.plan.interface.event_floors.contains_key(&id)
             || self.plan.interface.member_requirements.contains_key(&id)
@@ -1522,6 +1523,16 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("use the supplied pattern context"));
             }
             f.bind(&param.pattern, Binding::Context)?;
+        }
+        // A role read implicitly uses the viewer. Compaction removes unused parameters.
+        if body.params.items.len() > 1
+            || self
+                .graph
+                .facts
+                .calls
+                .values()
+                .any(|(_, t, _)| matches!(t, Ty::Author(name) if name == "myRole"))
+        {
             for (name, definition, source, input) in [
                 (
                     "viewer",
@@ -2399,6 +2410,12 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         | UnionGet { union: value, .. }
         | UnionNew { value, .. }
         | ArrayReverse { array: value } => visit(value),
+        MyRole { viewer, reference } => {
+            visit(viewer);
+            if let Some(reference) = reference {
+                visit(reference);
+            }
+        }
         PrincipalOf {
             values: elements, ..
         }
