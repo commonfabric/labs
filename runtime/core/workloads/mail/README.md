@@ -173,3 +173,56 @@ messages, and its time still grows: a profile at 10,000 puts it in the commit
 and in admission, and not in the handler's run. Every other figure has the
 status it had: a window, a search, and a write by key are still refused from
 10,000 messages.
+
+### At `f5ebd8b857`, an event syncs once
+
+[Header-only rows](figures/f5ebd8b857-headers.jsonl) at 1,000, 10,000, and
+40,000 messages, and [the same run](figures/7f221eb9ed-headers.jsonl) on the
+commit before it, taken one after the other. The one-minute load average was 7
+at the start of the earlier run and 8 at the start of the later one. Each cell
+is the earlier median and then the later one.
+
+| Target                                  | Target at 1,000,000 messages                  | 1,000           | 10,000                           | 40,000                             |
+| --------------------------------------- | --------------------------------------------- | --------------- | -------------------------------- | ---------------------------------- |
+| Read one number                         | Flat, and at most 2 times the floor plus 1 ms | 1.5, then 1.7   | 1.6, then 1.2                    | 1.4, then 1.3                      |
+| One event, durable, an unrelated value  | 1.5                                           | 40.3, then 22.1 | 44.0, then 26.9                  | 42.0, then 23.3                    |
+| One event, durable, a new key           | 1.5                                           | 49.6, then 33.3 | refused, then refused            | refused, then refused              |
+| One event, durable, a stored key        | 1.5                                           | 47.8, then 30.0 | 93.2, then 79.3, one sample each | 246.9, then 230.3, one sample each |
+| A new record until a subscriber has it  | 10                                            |                 |                                  | no result, then no result          |
+| Bulk write, header-only rows per second | 400, the same at the end as at the start      | 688, then 747   | 461, then 692                    | 228, then 324                      |
+
+An event that writes an unrelated value takes the same time at each size, on
+both commits. The growth the section above records did not repeat in separate
+runs at one size each on the earlier commit (41.4, 39.5, 41.7, and 45.5 at
+1,000, 10,000, 20,000, and 40,000 messages) and followed the load of the machine
+within a run. A second pair of runs gave 47.5, 42.6, and 108.0 on the earlier
+commit and 29.2, 28.7, and 23.6 on the later one.
+
+The later commit removes four of the five syncs the server made for one event.
+The server's own time for this event, taken with a timer that is not in the
+tree, is 6.1 at 1,000 messages and 6.2 at 40,000, and 10.2 for the one event in
+ten whose commit also starts a new write-ahead log. The rest of the 22 to 27 the
+client measures is the client's journal, which syncs a file and its directory,
+and a resolve and a describe before the call. The target of 1.5 is missed at
+every size. The floor for one durable insert in this run is 4.1, so the target
+is below what one sync costs on this machine.
+
+Every other figure has the status it had. An event that adds a message is
+refused from 10,000 messages with `fuel` and 1,000,000. An event that updates a
+stored message commits one sample and is then refused the same way, and the time
+of that sample grows with the store: the event reads every message. A window, a
+search, and the newest row for each key are refused from 10,000 messages with
+`elements` and 4,096, and the rows with one key at 40,000 with `value-bytes` and
+33,554,432. The freshness figure has no result, because its subscriber receives
+no first delivery within 30 seconds. Reading one number is unchanged, and is
+above the 1 ms its bound allows over a floor this run does not take. The bulk
+write is above 400 rows per second at 1,000 and 10,000 messages in the later run
+and below it at 40,000, where it is slower at the end of the store than at its
+start: 471 rows per second in the first tenth and 247 in the last. At 1,000
+messages the bulk figure of the earlier commit was 131 in one run and 688 in the
+other, so the pair does not show whether the bulk write changed.
+
+The floor in the later run, at 40,000 rows: a 50-row window 0.010, the rows with
+one key 0.004, one row by key 0.003, the newest of each key 0.026, search 0.03
+for a rare term and 0.25 for common words, an insert 4.1, an update by key 3.9,
+and a bulk write of 8,904 rows per second.
