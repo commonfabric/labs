@@ -948,11 +948,18 @@ async function registered(
   const replaced = await installedKey(deps);
   if (replaced?.private_key_id !== key.revoke) return { works, reason };
   const old = await keyStanding(deps, replaced);
-  return old.works === false ? { works, reason } : {
-    works: false,
-    reason: "Google accepts the key, and still accepts the one it replaces, " +
-      `${key.revoke}, which the minting run revokes next.`,
-  };
+  if (old.works === false) return { works, reason };
+  return old.works === undefined
+    ? {
+      works: undefined,
+      reason: "Google could not be asked about the key it replaces, " +
+        `${key.revoke}: ${old.reason}`,
+    }
+    : {
+      works: false,
+      reason: "Google accepts the key, and still accepts the one it " +
+        `replaces, ${key.revoke}, which the minting run revokes next.`,
+    };
 }
 
 /** What `registered` says of a key Google refuses. */

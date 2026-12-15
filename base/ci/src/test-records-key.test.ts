@@ -802,6 +802,21 @@ describe("test-records-key", () => {
         );
         expect((await read(keyFile())).private_key_id).toBe(id);
 
+        // Google could not say whether the old key is still accepted.
+        const inner = deps.fetchImpl;
+        deps.fetchImpl = (input, init) => {
+          const assertion = new URLSearchParams(String(init?.body))
+            .get("assertion");
+          return assertion !== null &&
+              JSON.parse(atob(assertion.split(".")[0]!)).kid === id
+            ? Promise.reject(new TypeError("no route to the oven"))
+            : inner(input, init);
+        };
+        await expect(collectCommand(deps)).rejects.toThrow(
+          `could not be asked about the key it replaces, ${id}`,
+        );
+        deps.fetchImpl = inner;
+
         world.keys.delete(id);
         await collectCommand(deps);
         expect((await read(keyFile())).private_key_id).toBe(replacement);

@@ -237,8 +237,8 @@ export const KEYS_PER_ACCOUNT = 10;
  * request that fails before that costs the machine nothing; the machine
  * still holds the old key, and installs the new one once Google refuses
  * the old. After a leak every key goes first, so that Google accepting the
- * new key shows they are gone, and asking again for a key the account
- * already holds does nothing, sparing keys made since. An account holds at
+ * new key shows they are gone. Asking again for a key the account already
+ * holds revokes again what it names, sparing keys made since. An account holds at
  * most `KEYS_PER_ACCOUNT` keys, so a full one first loses keys that are
  * going anyway, and then its oldest.
  */
@@ -258,10 +258,6 @@ export async function registerKey(
     name.endsWith(`/keys/${id}`);
   const held = keys.some(isKey(keyId));
   const everywhere = revoke === "all";
-  if (held && everywhere) {
-    console.log(`${email} already holds key ${keyId}`);
-    return keyId;
-  }
   const others = keys.filter((key) => !isKey(keyId)(key));
   // A request left waiting is not to take a key made since with it.
   const made = new Date(new X509Certificate(certificate).validFrom);

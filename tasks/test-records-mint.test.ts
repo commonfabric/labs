@@ -466,10 +466,10 @@ describe("test-records-mint", () => {
           key("before"),
           key("since", "2026-12-15T00:00:01Z"),
         ];
-        // After a leak, a key held shows the rest went before it was
-        // added, and a key made since is not to go.
+        // Asked again, the keys made before it go again, and a key made
+        // since is not to go.
         expect(await registered(keys, "all"))
-          .toEqual({ revoked: [], uploads: 0, first: [] });
+          .toEqual({ revoked: ["before"], uploads: 0, first: [] });
         expect(await registered(keys, "none"))
           .toEqual({ revoked: [], uploads: 0, first: [] });
         expect(await registered(keys, "since"))
