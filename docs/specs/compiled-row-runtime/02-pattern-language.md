@@ -182,7 +182,11 @@ State is declared by TypeScript types, and by nothing else.
   a profile for a name to show. No expression reads its text, builds one
   from a string, or turns one into a string, so a record such as a
   membership holds who the member is without holding an identifier as text
-  or a copy of a name.
+  or a copy of a name. `String(p)`, a template literal that holds a
+  principal, and a comparison of one with a string are compile errors. A
+  view shows a principal's identifier, and takes one that a person types,
+  through the two controls of CLIENT-91, and neither gives the pattern's
+  code its text.
 - **LANG-10.** A field typed as another row type is a reference to that row.
   A reference is obtained from an input, from a row the code read, or from a
   row the code created. No expression builds one from a string, a number, or
@@ -842,6 +846,26 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   no guard needs none: it waits or propagates, and the view shows nothing
   at that position. A guard is how a view shows "Loading" or an error. The
   spellings are placeholders.
+- **LANG-123.** `principalOf(value, kind)` gives the principal that the
+  label of `value` attests, or `undefined`. `kind` is the literal
+  `"authored-by"` or `"represents-principal"`. The result is the
+  principal `p` for which the value carries the atom of that kind with
+  the subject `p`, as `hasIntegrity` would test it (LANG-91), where one
+  principal and no second does. `value` is a field, a row, or a
+  reference, in this space or in another, and the label is the one the
+  value has at the read (LABEL-92), so a row's label is over the fields
+  that the reader's type names. A value that is unavailable gives a
+  result that is unavailable for the same reason (VIEW-80). A handler and
+  a derived value both call it, and a derived value is computed again
+  when the label changes. It is how a pattern learns whose profile a
+  reference names: a handler compares
+  `principalOf(profile, "represents-principal")` with `issuer`, or with a
+  principal an event names, before it acts on the profile (LANG-34). The
+  core writes these atoms, for the acting principal, on a field declared
+  `AuthoredByCurrentUser` or `RepresentsCurrentUser`, and no code of a
+  pattern supplies a subject. A statement's author is also its `issuer`
+  (LANG-15). The spelling is a placeholder, and this requirement is
+  proposed with LABEL-104.
 - **LANG-64.** A pattern that returns a record built from its inputs, its
   stored fields, and its derived values exports each as an output. A reader
   of an output does not declare whether the field behind it is stored,
@@ -1344,6 +1368,20 @@ implementation plan sets out.
   rest of the view drawn. The editor's handler writes `text`, and the
   write is refused at commit when the host passed the field with a
   requirement the editor's plan does not carry.
+- **T-LANG-25. Whose profile.** A room's handler takes a profile
+  reference and a principal in its event, and adds the member only where
+  `principalOf(profile, "represents-principal")` is that principal. It
+  refuses a profile that represents another principal, one that
+  represents none, and one whose fields attest two. A profile kept in
+  another person's space is read through its reference with the same
+  results, and while that space cannot be reached the handler is not run.
+  A view that shows `principalOf(message, "authored-by")` beside each
+  message changes when a message is written again by another principal.
+  `String(viewer)`, a template literal that holds a principal, and
+  `JSON.stringify` of a row that holds one each fail to compile, and the
+  diagnostic names the control that shows an identifier. In plain
+  evaluation `principalOf` reads the labels the harness holds and gives
+  the engine's results.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored

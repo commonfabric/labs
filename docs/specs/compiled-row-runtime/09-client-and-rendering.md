@@ -508,6 +508,19 @@ the server and in the browser.
 
 ### What a client is sent
 
+- **CLIENT-91.** The component library has two controls for a principal,
+  and they are the only places where a principal's identifier is text.
+  `cf-principal` takes a `Principal` and shows its identifier in the text
+  format of [IDENT-1](22-identity-and-delegation.md#principals), with an
+  action that copies it. `cf-principal-input` takes text that a person
+  types or pastes, and its event carries the `Principal` the host parsed
+  from it. It sends no event for text that is not an identifier. The
+  first control's hole has the sink class of text and is checked as any
+  hole is (CLIENT-62). The principal in the second control's event is an
+  argument a client supplied: it proves nothing about the person it
+  names (LANG-32), and a handler that addresses or admits someone by it
+  checks it as LANG-34 says. No hole and no event gives a pattern's code
+  the identifier as a string (LANG-81). The names are placeholders.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
@@ -813,6 +826,13 @@ process, with the registered `cf-*` components.
   row than the nonce's record runs on the record's row. A session over
   its bound of unspent nonces is answered `busy`, and a lapsed nonce is
   refused after a restart.
+- **T-CLIENT-25. A principal in a view.** `cf-principal` bound to the
+  viewer shows the identifier IDENT-1 gives and copies that text.
+  `cf-principal-input` sends an event that carries a `Principal` for a
+  valid identifier and sends none for other text. A principal the viewer
+  may not read is refused in the first control as in any hole. The plan
+  of a pattern that uses both controls holds no string operation over a
+  principal.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,

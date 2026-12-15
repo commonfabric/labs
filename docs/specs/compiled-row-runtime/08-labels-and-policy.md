@@ -425,6 +425,17 @@ timing the engine reports, and an audit record.
   writes it is itself a release under the declared policies, as sending
   a message releases its author's profile to the conversation, and that
   release is checked as the release of any labeled value is.
+- **LABEL-104.** The result of `principalOf` (LANG-123) is computed by the
+  kernel from the label the value has at the read. It carries the
+  confidentiality of the value it was asked about, as the outcome of an
+  integrity test does (LABEL-92), and, where the value was reached
+  through a reference, the reference's link-carried label (DATA-12). It
+  carries no integrity: a principal read from a label is data, and a
+  write that depends on it is checked as any write is. An atom whose
+  record the reader may not learn (XSPACE-41) attests nothing to that
+  reader, so a label the reader cannot observe and a label that holds no
+  such atom give one result. This requirement is proposed, and is a row
+  of [Rulings needed](#rulings-needed).
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
@@ -844,6 +855,14 @@ requirements are changed to say so when this engine implements D13.
   does not admit the other's write. A plan no trust statement endorses
   commits no such write. An upgrade that drops the policy is refused
   under LABEL-86.
+- **T-LABEL-39. A principal read from a label.** In two worlds that
+  differ only in whom a confidential profile represents, a viewer who may
+  not read the profile observes nothing different from a view and from a
+  handler that call `principalOf` on it. A handler that writes the result
+  into a field every reader of the space may read is refused, at compile
+  time where the profile's declared label decides it and at commit where
+  a row's label does. A label record redacted for the reader gives
+  `undefined`, in equal bytes with a profile that represents no one.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is
@@ -1026,6 +1045,7 @@ proposed.
 | Who reads the member list | SPACE-16 gives the list and the record of its changes to owners, and gives each member its own role. Not stated. |
 | The surface a trusted-action write names | LANG-121 and LABEL-103 name the handler and no surface: the surface is any endorsed template of the handler's own plan that binds the handler, and the action is that binding. §8.15.9 has a contract that names the trusted surface and the action. |
 | The arguments of a reviewed action | LANG-122 lets an argument read the rows of the lists the action sits in, disclosed values, and what the person entered, and nothing else. §3.8.4 requires integrity of the parameters of an intent and does not say which rendered values a parameter may be computed from. |
+| A principal read from a label | LANG-123 and LABEL-104 let a pattern read the subject of an `authored-by` or a `represents-principal` atom as a value, which carries the confidentiality of the labeled value and no integrity. §4.6.4.1 permits a bounded inspection of confidentiality labels and says nothing of reading an integrity atom's subject. |
 | The members of a home space | SPACE-13 fixes a home space's owner and admits no `reader` or `writer`. §3.6.4 says a personal space has fixed membership and also that it can be converted. |
 | The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |
 | A profile that acts as itself | IDENT-11 and IDENT-12 let a person open a session as a profile through the profile's control statement, with no access of the person's. Not stated. |

@@ -139,6 +139,10 @@ of the specification is named neither by a work package nor here.
 | T-CORE-14 | The package that first adds a compiled function. No milestone of this plan adds one, so the test is written with that change. |
 | T-SERVER-12 | M3.6, with the setup tool that seeds the slice |
 | T-LABEL-11 | M8.6 |
+| T-LANG-25 | The language lane's L.11 for the compile errors, L.7 for plain evaluation, M5.6 for the read of a label, and M6.2 for a profile in another space |
+| T-LABEL-39 | M5.6, with the paired worlds of M3.4's harness |
+| T-CLIENT-25 | M8.3 |
+| T-XSPACE-15 | M6.2 on one server, and M10 for the server that is stopped |
 | T-LABEL-38 | The language lane's L.8 for the compile error, M7.7 for the verifier, and M8.6 for the commit check |
 | T-CLIENT-24 | M7.5 for the mark and the compile errors, and M8.6 for the nonce and the evidence |
 | T-LABEL-18 | M3.4 for the slice's policies, and M5.1 for the rest, until M12 removes today's runtime |
