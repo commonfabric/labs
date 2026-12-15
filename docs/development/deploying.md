@@ -94,7 +94,12 @@ without cancelling an in-progress run.
 
 After deployment, or immediately in verification-only mode, the workflow uses
 the existing bastion connection to read `/api/meta` from every Estuary worker
-and from `https://estuary.saga-castor.ts.net/api/meta`. Which workers those are
+and from `https://estuary.saga-castor.ts.net/api/meta`. From the bastion it
+signs in to Estuary as `deploy` with whichever of OpenSSH's default key files
+the `bastion` account holds, such as `~/.ssh/id_ecdsa` and `~/.ssh/id_ed25519`,
+which OpenSSH tries in that order. Infra can therefore replace the bastion's
+key without a change here, as long as the new key has a default name or an
+`IdentityFile` line in that account's SSH configuration. Which workers those are
 comes from the host: infra records the Toolshed layout Estuary last completed
 in `/opt/cf/releases/toolshed-capacity.json`, as an object of `api` and
 `storage` instance counts, and the workers listen on consecutive ports from
