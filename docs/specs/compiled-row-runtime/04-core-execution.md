@@ -419,7 +419,8 @@ branch label, and what the callee adds stays after it returns.
   (PLAN-82) or for conflict detection. Binding a collection to a handler
   adds nothing by itself: what counts is what the handler reads.
 - **CORE-110.** A lookup by the values of fields in a handler (LANG-117)
-  is answered by a seek in the index the plan declares for it (PLAN-100):
+  is answered by a seek in the index the plan declares for it, whose
+  visibility class is that of the fields the lookup compares (PLAN-100):
   the image's index when the relation is loaded, and the SQLite index when
   it is not (STORE-38). It loads no relation. Its charge is a fixed amount
   for the seek and the charge of CORE-69 for each row it returns. Its

@@ -292,21 +292,30 @@ declares one only where the author asks.
   the order that chose them, where the groups are the distinct values of
   that field in the same relation, is answered by walking the relation's
   index on the order keys, in the classes the viewer may read (VIEW-14). A
-  row the walk reaches is the first of its group exactly when a seek in
-  the index on the grouping field and the order keys finds no row of its
-  group before it, so the walk keeps those rows and stops at the window's
-  count. Each group is non-empty, so no group is missed, and VIEW-87
-  gives each kept row. A maintained window of this form is brought
-  current, at a commit that writes a row in the range it walked, by
-  walking again. The walk stores nothing, and its work is the rows it
-  passes: the window's count where each group's rows are few, and more
-  where one group holds many of the rows the order puts first. It
+  row the walk reaches is the first of its group exactly when a seek in the
+  index on the grouping field and the order keys finds no row of its group
+  before it, so the walk keeps those rows and stops at the window's count.
+  Each group is non-empty, so no group is missed, and VIEW-87 gives each
+  kept row. Two kept rows whose order keys compare equal stand in the order
+  of their groups, which is the order in which each group's value first
+  occurs in the relation (VIEW-2, LANG-118), and the walk reaches them in
+  the order of the two rows, which can differ. The walk therefore reads to
+  the end of a run of rows whose order keys compare equal before it stops,
+  and where a run holds more than one kept row it finds the first occurrence
+  of each one's group by reading that group's entries in the index on the
+  grouping field and the order keys, whose key holds each row's occurrence
+  (VIEW-2), and orders the run's kept rows by it. A maintained window of
+  this form is brought current, at a commit that writes a row in the range
+  it walked, by walking again. The walk stores nothing, and its work is the
+  rows it passes and the entries it reads to order a run: the window's count
+  where each group's rows are few and no two first rows compare equal, and
+  more where one group holds many of the rows the order puts first. It
   therefore has the budget of VIEW-30, a stated multiple of the window. A
   walk that spends it stops, and the engine then keeps a grouped derived
-  relation with each group's first row and an index in the window's
-  order, maintained at each commit that changes a group's first row, held
-  by demand, and dropped when no viewer reads it. VIEW-11 names the query
-  in the plan's interface as one whose first read may build that relation.
+  relation with each group's first row and an index in the window's order,
+  maintained at each commit that changes a group's first row, held by
+  demand, and dropped when no viewer reads it. VIEW-11 names the query in
+  the plan's interface as one whose first read may build that relation.
 
 ### A view's inputs
 
@@ -859,9 +868,11 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   the first rows of 50 groups reads the rows VIEW-88 states and gives the
   rows the recomputing evaluator gives, for groups of one row, for one
   group that holds the 10,000 rows the order puts first, where the walk
-  spends its budget and the derived relation is built, and for rows of
-  three classes of which the viewer reads two. After a commit that gives
-  a group a new first row, the next read holds it.
+  spends its budget and the derived relation is built, for rows of three
+  classes of which the viewer reads two, and for two groups whose first
+  rows compare equal in the order, where the group whose value occurs
+  first in the relation holds the later of the two rows. After a commit
+  that gives a group a new first row, the next read holds it.
 
 ## Interfaces to other modules
 

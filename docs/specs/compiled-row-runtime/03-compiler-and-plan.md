@@ -391,8 +391,13 @@ an `Apply`.
   | A first-row aggregate | The grouping field, then the order keys |
   | A lookup of rows by a reference they hold | The reference column, which is the inverse index of STORE-6 |
 
-  Where one declaration's key is a prefix of another's, the plan declares
-  the longer one and both read it. The plan's interface lists each index
+  Where one declaration's key is a prefix of another's, and the plan
+  shows that the two keys give every row the same visibility class
+  (STORE-73), the plan declares the longer one and both read it.
+  Otherwise it declares both: the class of the longer key holds the
+  labels of fields the shorter one does not compare, and a reader of the
+  shorter key would be refused, or would miss, a row it may find
+  (LABEL-37). The plan's interface lists each index
   with the expression that asked for it, and the results script reports
   the bytes it adds for each row (STORE-33). A filter that compares no
   field for equality, and an order over a computed value, declare no index
@@ -1036,8 +1041,10 @@ rewrite of those patterns is.
 
 - **T-PLAN-25. Declared indexes.** For each row of PLAN-100's table, a
   source that has the shape compiles to a plan that declares the index
-  the row states and no other, two shapes whose keys nest declare one
-  index, and the plan's interface names each with its expression. A
+  the row states and no other, and the plan's interface names each with
+  its expression. Two shapes whose keys nest declare one index where the
+  further fields of the longer key carry the labels of the shorter one's,
+  and two where a further field has a label of its own. A
   source whose filter compares no field for equality declares none and
   carries the notice of VIEW-11.
 
