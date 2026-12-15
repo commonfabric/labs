@@ -1162,7 +1162,9 @@ impl Run {
                     cut,
                 }),
             },
-            raise: Some(assigned.clone().unwrap_or_default()),
+            // An outcome shown with no label, as observing and disabled
+            // modes show one, is recorded with none: it is not public.
+            raise: assigned.clone(),
             label: assigned,
             kept: Some(kept),
         })

@@ -2276,6 +2276,38 @@ async fn t_agent_5_a_mediator_that_returns_no_label_is_withheld_when_enforcing_a
 }
 
 #[tokio::test]
+async fn agent_27_an_outcome_shown_with_no_label_is_recorded_with_none() {
+    for mode in [EnforcementMode::Observe, EnforcementMode::Disabled] {
+        let mut profile = profile();
+        profile.enforcement = mode;
+        let world = World::new(
+            profile,
+            vec![tool_with(descriptor("bare", ToolEffect::Read), |_| {
+                Ok(outcome("no label came with this", None))
+            })],
+        );
+        world
+            .script
+            .push([calls(&[("bare", json!({}))]), says("done")]);
+        let session = world.open("one").await;
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+
+        let event = world
+            .events(&session)
+            .into_iter()
+            .find(|event| event.body.kind() == EventKind::ToolCallOutcome)
+            .unwrap();
+        assert_eq!(event.labels.unwrap().event, None, "{mode:?}");
+        assert_eq!(
+            world.outcomes(&session)[0].raw.as_ref().unwrap().label,
+            None
+        );
+    }
+}
+
+#[tokio::test]
 async fn t_agent_2_whether_a_result_is_shown_is_what_the_kernel_returns() {
     let users = |clauses: &[&[&str]]| {
         Label(kernel::Label {
