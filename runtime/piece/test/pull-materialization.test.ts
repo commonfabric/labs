@@ -2261,6 +2261,53 @@ describe("piece pull materialization", () => {
     expect(await updateOver(labeled, candidate)).toThrow(
       /topics\.0\.createdBy/,
     );
+
+    // A row holding malformed link bytes is refused as incompatible rather than
+    // falling back to the reader's prior contract, even when the destination
+    // matches the prior contract (plain value or retained Cell handle).
+    const malformed = runtime.getCell(
+      pieces.getSpace(),
+      "topic-row-malformed-" + crypto.randomUUID(),
+    ) as Cell<unknown>;
+    const writeMalformed = runtime.edit();
+    writeMalformed.writeOrThrow(
+      {
+        space: pieces.getSpace(),
+        scope: "space",
+        id: malformed.getAsNormalizedFullLink().id,
+        path: ["value"],
+      },
+      { "/": { "link@1": { path: 5 } } } as never,
+    );
+    expect((await writeMalformed.commit().settled).error).toBeUndefined();
+    expect(await updateOver(malformed, prior)).toThrow(
+      /input link at topics\.0 schema is not compatible/,
+    );
+    const handleArgument: JSONSchema = {
+      type: "object",
+      properties: {
+        topics: {
+          type: "array",
+          items: {
+            type: "object",
+            asCell: ["readonly"],
+            properties: { createdBy: priorAuthor },
+            required: ["createdBy"],
+          },
+        },
+      },
+      required: ["topics"],
+    };
+    const rawMalformed = base.getRaw() as { topics: unknown[] };
+    expect(() =>
+      assertSuppliedLinkSchemasCompatible(
+        [{ path: ["topics", 0], value: rawMalformed.topics[0] }],
+        handleArgument,
+        base,
+        pieces,
+        { priorArgumentSchema: handleArgument, linksPreservedVerbatim: true },
+      )
+    ).toThrow(/input link at topics\.0 schema is not compatible/);
   });
 
   it("names the producer a row passes on to in the evidence a confirmation is held to", async () => {
