@@ -149,12 +149,14 @@ Other settings take effect at startup.
 
 Set `CF_ROW_WORK_LOG` to a file path to record the store work of each request to
 a space. The server appends one JSON line for each request: its kind
-(`subscribe`, `window`, `event` or `other`), the `rows_read`, `rows_decoded` and
-`pages_read` that the store binding counted on the space's projection reader
-while the request was served, and under `writer` the `rows_read`, `pages_read`,
-`bytes_read`, `bytes_written`, `syncs` and `transactions` it counted on the
-space's writer connection. A line holds counts only. The setting has no field in
-the configuration file and is read once at startup.
+(`subscribe`, `window`, `event` or `other`), its time in `micros` from entering
+the directory to its outcome, which includes waking the space, the `rows_read`,
+`rows_decoded` and `pages_read` that the store binding counted on the space's
+projection reader while the request was served, and under `writer` the
+`rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
+`transactions` it counted on the space's writer connection. A line holds no
+content of the space. The setting has no field in the configuration file and is
+read once at startup.
 
 Set `CF_ROW_CHECK_LOADS` to any value to check that a read loads everything its
 result depends on. A read of a row client loads only the relations its view

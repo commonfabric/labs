@@ -5,9 +5,12 @@
 //! space's projection reader read for it, and under `writer` what the
 //! space's writer connection read, wrote and synced for it. The counts are
 //! the store binding's own (TGT-5), taken around the request, so the code
-//! that serves the request does not report its own work.
+//! that serves the request does not report its own work. `micros` is the
+//! time from the request's entry into the directory, with its space's turn
+//! held, to its outcome, which is a server figure's endpoint (TGT-2). It
+//! includes waking the space.
 
-use std::{fs::OpenOptions, io::Write, path::PathBuf, sync::OnceLock};
+use std::{fs::OpenOptions, io::Write, path::PathBuf, sync::OnceLock, time::Duration};
 
 use commonfabric_core_store::binding::Work;
 
@@ -32,17 +35,18 @@ pub(super) fn kind(request: &Request) -> Option<&'static str> {
 
 /// Appends one request's line. A failure to write it does not fail the
 /// request.
-pub(super) fn record(kind: &str, work: Work, writer: Work) {
+pub(super) fn record(kind: &str, elapsed: Duration, work: Work, writer: Work) {
     let Some(path) = path() else {
         return;
     };
     let line = format!(
         concat!(
-            "{{\"request\":\"{}\",\"rows_read\":{},\"rows_decoded\":{},\"pages_read\":{},",
+            "{{\"request\":\"{}\",\"micros\":{},\"rows_read\":{},\"rows_decoded\":{},\"pages_read\":{},",
             "\"writer\":{{\"rows_read\":{},\"pages_read\":{},\"bytes_read\":{},",
             "\"bytes_written\":{},\"syncs\":{},\"transactions\":{}}}}}\n"
         ),
         kind,
+        elapsed.as_micros(),
         work.rows_read,
         work.rows_decoded,
         work.pages_read,

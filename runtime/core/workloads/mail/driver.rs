@@ -110,6 +110,8 @@ impl Server {
         let mut child = Command::new(cf_row)
             .arg("serve")
             .arg(deployment)
+            // The server's own time and store work for each request.
+            .env("CF_ROW_WORK_LOG", work_log(deployment))
             .stdout(log.try_clone()?)
             .stderr(Stdio::piped())
             .spawn()?;
@@ -192,9 +194,18 @@ fn run(cf_row: &Path, env: &[(&str, &str)], args: &[&str]) -> Result<Value> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-/// What a request came to: its time in milliseconds and its reply or refusal.
+/// Where the server records each request's time and store work.
+fn work_log(deployment: &Path) -> PathBuf {
+    deployment.join("../work.jsonl")
+}
+
+/// What a request came to: its time in milliseconds at the client and in the
+/// server, and its reply or refusal.
 struct Sample {
     ms: f64,
+    /// From the request's entry into the space's turn to its outcome (TGT-2),
+    /// as the server recorded it.
+    server_ms: Option<f64>,
     reply: std::result::Result<Value, Value>,
 }
 
@@ -209,7 +220,11 @@ impl Sample {
             Ok(failure) => failure.0,
             Err(error) => json!({"status": "error", "message": error.to_string()}),
         });
-        Self { ms, reply }
+        Self {
+            ms,
+            server_ms: None,
+            reply,
+        }
     }
 
     /// Whether the request ended without a reply from the server.
@@ -222,6 +237,7 @@ impl Sample {
 #[derive(Default)]
 struct Series {
     ms: Vec<f64>,
+    server_ms: Vec<f64>,
     refusal: Option<Value>,
     wrong: Option<String>,
 }
@@ -231,6 +247,7 @@ impl Series {
         match &sample.reply {
             Ok(_) => {
                 self.ms.push(sample.ms);
+                self.server_ms.extend(sample.server_ms);
                 true
             }
             Err(refusal) => {
@@ -247,11 +264,20 @@ impl Series {
     }
 
     fn percentile(&self, fraction: f64) -> Option<f64> {
-        let mut ordered = self.ms.clone();
-        ordered.sort_by(f64::total_cmp);
-        let at = ((ordered.len() as f64 * fraction) as usize).min(ordered.len().checked_sub(1)?);
-        Some(ordered[at])
+        percentile(&self.ms, fraction)
     }
+
+    /// The server's times, where it recorded one for every sample.
+    fn server(&self) -> Option<&[f64]> {
+        (!self.ms.is_empty() && self.server_ms.len() == self.ms.len()).then_some(&self.server_ms)
+    }
+}
+
+fn percentile(ms: &[f64], fraction: f64) -> Option<f64> {
+    let mut ordered = ms.to_vec();
+    ordered.sort_by(f64::total_cmp);
+    let at = ((ordered.len() as f64 * fraction) as usize).min(ordered.len().checked_sub(1)?);
+    Some(ordered[at])
 }
 
 /// A target of the brief, in milliseconds.
@@ -264,12 +290,20 @@ fn report(figure: &str, rows: u64, series: &Series, target: Target, floor: Optio
     let p95 = (series.ms.len() >= 300)
         .then(|| series.percentile(0.95))
         .flatten();
+    // A target is a server figure, so it is judged on the server's time
+    // where the server recorded one, and on the client's otherwise.
+    let server = series.server();
+    let server_median = server.and_then(|ms| percentile(ms, 0.5));
+    let server_p95 = server
+        .filter(|ms| ms.len() >= 300)
+        .and_then(|ms| percentile(ms, 0.95));
+    let judged = server_median.or(median);
     let status = if series.refusal.is_some() {
         "refused"
     } else if series.wrong.is_some() {
         "wrong"
     } else {
-        match (median, target.0) {
+        match (judged, target.0) {
             (Some(found), Some(wanted)) if found <= wanted => "met",
             (Some(_), Some(_)) => "missed",
             _ => "measured",
@@ -285,6 +319,9 @@ fn report(figure: &str, rows: u64, series: &Series, target: Target, floor: Optio
             "median": round(median),
             "p95": round(p95),
             "max": round(series.percentile(1.0)),
+            "server_median": round(server_median),
+            "server_p95": round(server_p95),
+            "judged_on": if server_median.is_some() { "server" } else { "client" },
             "target_median": target.0,
             "target_p95": target.1,
             "floor_median": floor.and_then(|f| round(f.percentile(0.5))),
@@ -355,6 +392,8 @@ struct Mail {
     written: u64,
     text_bytes: u64,
     extra: u64,
+    /// How far into the server's work log `served` has read.
+    work_read: u64,
 }
 
 impl Mail {
@@ -367,11 +406,13 @@ impl Mail {
 
     async fn call(&mut self, verb: &str, args: Value) -> Result<Sample> {
         let address = self.address(verb)?;
-        let sample = Sample::of(
+        self.mark();
+        let mut sample = Sample::of(
             self.client
                 .call(&address, args, random()?, &mut |_| Ok(false)),
         )
         .await;
+        sample.server_ms = self.served(&["event"]).await;
         // The client keeps each request and its receipt as files.
         for entry in self.journal.read_dir()? {
             std::fs::remove_file(entry?.path())?;
@@ -381,16 +422,29 @@ impl Mail {
         }
         Ok(match sample.reply {
             Ok(reply) if reply["status"] != "committed" => Sample {
-                ms: sample.ms,
                 reply: Err(reply),
+                ..sample
             },
             _ => sample,
         })
     }
 
     async fn read(&mut self, export: &str, count: u32) -> Result<Sample> {
+        self.mark();
+        self.read_since_mark(export, count, &["subscribe", "window"])
+            .await
+    }
+
+    /// A read whose server time is that of the requests of `kinds` since the
+    /// caller's mark. With no kinds it is that of every request.
+    async fn read_since_mark(
+        &mut self,
+        export: &str,
+        count: u32,
+        kinds: &[&str],
+    ) -> Result<Sample> {
         let address = self.address(export)?;
-        let sample = Sample::of(self.client.read(
+        let mut sample = Sample::of(self.client.read(
             &address,
             Read {
                 count: Some(count),
@@ -398,10 +452,49 @@ impl Mail {
             },
         ))
         .await;
+        sample.server_ms = self.served(kinds).await;
         if sample.lost() {
             self.reconnect().await?;
         }
         Ok(sample)
+    }
+
+    /// Skips what the server has recorded so far, before a timed request.
+    fn mark(&mut self) {
+        self.work_read =
+            std::fs::metadata(work_log(&self.server.deployment)).map_or(0, |file| file.len());
+    }
+
+    /// The server's time for the requests of `kinds` it has recorded since
+    /// the last mark, in milliseconds, or `None` where it recorded none. The
+    /// server writes a request's line after its outcome exists, which can be
+    /// after the client has the reply, so this waits a short time for it.
+    async fn served(&mut self, kinds: &[&str]) -> Option<f64> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let path = work_log(&self.server.deployment);
+        let mut micros = None;
+        for _ in 0..50 {
+            let mut text = String::new();
+            let mut file = std::fs::File::open(&path).ok()?;
+            file.seek(SeekFrom::Start(self.work_read)).ok()?;
+            file.read_to_string(&mut text).ok()?;
+            // A line still being written is read on the next pass.
+            let whole = text.rfind('\n').map_or(0, |end| end + 1);
+            self.work_read += whole as u64;
+            for line in text[..whole].lines() {
+                let Ok(line) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if kinds.is_empty() || kinds.iter().any(|kind| line["request"] == *kind) {
+                    *micros.get_or_insert(0.0) += line["micros"].as_f64()?;
+                }
+            }
+            if micros.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        micros.map(|micros| micros / 1000.0)
     }
 
     async fn reconnect(&mut self) -> Result<()> {
@@ -792,8 +885,12 @@ impl Mail {
             let mut series = Series::default();
             for _ in 0..self.options.samples.min(10) {
                 self.server.restart()?;
+                // The request that wakes the space can come before the
+                // read, so the server's time is that of every request
+                // since the restart.
+                self.mark();
                 self.reconnect().await?;
-                let sample = self.read(export, count).await?;
+                let sample = self.read_since_mark(export, count, &[]).await?;
                 if !series.add(&sample) {
                     break;
                 }
@@ -1139,6 +1236,7 @@ async fn measure(options: Options) -> Result<()> {
         written: 0,
         text_bytes: 0,
         extra: 0,
+        work_read: 0,
     };
     for size in mail.options.sizes.clone() {
         let filled = mail.fill(size).await?;

@@ -352,6 +352,8 @@ impl Shared {
         extensions: Options,
         compiled: super::source::Compilations,
     ) -> HostResult<()> {
+        // The work log's time for a request includes waking its space.
+        let entered = std::time::Instant::now();
         let actor = peer.session.principal;
         if let Request::CreationReview(m) = &request {
             let g = &m.genesis;
@@ -519,6 +521,7 @@ impl Shared {
         {
             super::work::record(
                 kind,
+                entered.elapsed(),
                 live.reader.borrow().take_work(),
                 live.core.store().take_work(),
             );

@@ -44,11 +44,17 @@ conversation otherwise. All of the data is synthetic.
 
 ## What is measured
 
-Each timed figure runs from the row client's request to its reply, over a
-loopback socket. A call's reply follows the durable commit. A read or a call
-through the client is a resolve, a describe, and the operation, and a call also
-syncs the client's journal, so each figure includes those. The server's own
-figure for the operation is smaller. The driver does not yet read it.
+Each timed figure is taken twice. `median` runs from the row client's request to
+its reply, over a loopback socket. A call's reply follows the durable commit. A
+read or a call through the client is a resolve, a describe, and the operation,
+and a call also syncs the client's journal, so `median` includes those.
+`server_median` is the server's own time for the operation, from the request's
+entry into the directory to its outcome, which the server records for each
+request when `CF_ROW_WORK_LOG` is set
+([the server's settings](../../server/README.md)). The driver sets it. A target
+is a server figure, so `status` compares `server_median` with the target, and
+`judged_on` says which of the two it compared. The first read after a restart
+counts every request since the restart, so that it includes waking the space.
 
 | Figure                                              | What it times                                                                                                    |
 | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
