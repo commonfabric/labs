@@ -8,9 +8,9 @@ use std::{
 
 use harness_records::{
     Boundary, Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode, EventBody,
-    Failure, HandleSource, LoopClass, ModelView, ParentRef, Profile, ProfileChoice, ProfileName,
-    ProfileOwed, PromptPart, PromptRole, RunOutcome, SessionId, SnapshotProfile, Span, Subject,
-    ToolDescriptor, ToolOutcome, Verdict,
+    Failure, HandleSource, Limits, LoopClass, ModelView, ParentRef, Profile, ProfileChoice,
+    ProfileName, ProfileOwed, PromptPart, PromptRole, RunOutcome, SessionId, SnapshotProfile, Span,
+    Subject, ToolDescriptor, ToolOutcome, Verdict,
     event::{ChildCompleted, ChildStarted},
     run::ChildRecord,
 };
@@ -78,19 +78,31 @@ fn rank(mode: EnforcementMode) -> u8 {
 /// enforcement mode are wider than its parent's, or `None` where none is
 /// (AGENT-39).
 fn wider<S, T>(child: &Profile<S>, parent: &Profile<T>) -> Option<&'static str> {
-    let (limits, bound) = (&child.limits, &parent.limits);
+    // Every member of the limits is named here, so that a member added to
+    // them is compared too, or the build fails.
+    let Limits {
+        model_requests,
+        tool_calls,
+        elapsed_ms,
+        output_bytes,
+        model_attempts,
+        context_tokens,
+        cost,
+    } = &child.limits;
+    let bound = &parent.limits;
     let counted = [
         (
             "limits.model_requests",
-            limits.model_requests,
+            *model_requests,
             bound.model_requests,
         ),
-        ("limits.tool_calls", limits.tool_calls, bound.tool_calls),
-        ("limits.elapsed_ms", limits.elapsed_ms, bound.elapsed_ms),
+        ("limits.tool_calls", *tool_calls, bound.tool_calls),
+        ("limits.elapsed_ms", *elapsed_ms, bound.elapsed_ms),
+        ("limits.output_bytes", *output_bytes, bound.output_bytes),
         (
-            "limits.output_bytes",
-            limits.output_bytes,
-            bound.output_bytes,
+            "limits.model_attempts",
+            u64::from(model_attempts.get()),
+            u64::from(bound.model_attempts.get()),
         ),
     ];
     if let Some((field, ..)) = counted.iter().find(|(_, limit, bound)| limit > bound) {
@@ -100,14 +112,12 @@ fn wider<S, T>(child: &Profile<S>, parent: &Profile<T>) -> Option<&'static str> 
     // would run without it.
     if bound
         .context_tokens
-        .is_some_and(|bound| limits.context_tokens.is_none_or(|limit| limit > bound))
+        .is_some_and(|bound| context_tokens.is_none_or(|limit| limit > bound))
     {
         return Some("limits.context_tokens");
     }
     if bound.cost.as_ref().is_some_and(|bound| {
-        limits
-            .cost
-            .as_ref()
+        cost.as_ref()
             .is_none_or(|limit| limit.currency != bound.currency || limit.amount > bound.amount)
     }) {
         return Some("limits.cost");
@@ -249,7 +259,15 @@ impl Run {
         let resolved = self.h.child_profile(&self.live, &input.profile);
         let child: SnapshotProfile = match (&stored, &resolved) {
             (Some(stored), _) => stored.snapshot.profile.clone(),
-            (None, Some((profile, _))) => crate::session::digests(profile),
+            (None, Some((profile, _))) => {
+                // The profile is checked against the parent's snapshot at the
+                // call as well as at open: the configuration's profile of the
+                // name may have changed since (AGENT-39).
+                if wider(profile, &parent).is_some() || !inside_mounts(profile) {
+                    return Ok(Err(Shown::refused(LoopClass::Child.into(), NOT_WITHIN)));
+                }
+                crate::session::digests(profile)
+            }
             (None, None) => {
                 return Ok(Err(Shown::failed(
                     Class::not_found(),

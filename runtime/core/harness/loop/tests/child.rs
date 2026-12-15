@@ -14,7 +14,7 @@ use harness_records::{
     ToolName, Usage, Verdict,
     usage::{CostTotal, Money, TokenCounts},
 };
-use harness_records::{ProfileChoice, ProfileName};
+use harness_records::{LoopClass, ProfileChoice, ProfileName};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use support::*;
@@ -422,6 +422,10 @@ async fn agent_39_a_profile_that_names_a_child_profile_wider_than_itself_refuses
         (
             "limits.output_bytes",
             wider(&|child| child.limits.output_bytes += 1),
+        ),
+        (
+            "limits.model_attempts",
+            wider(&|child| child.limits.model_attempts = std::num::NonZeroU32::new(4).unwrap()),
         ),
         (
             "limits.context_tokens",
@@ -1104,4 +1108,35 @@ async fn run_13_a_child_profile_neither_the_session_nor_the_configuration_holds_
     assert_eq!(refused.field.as_deref(), Some("child_profiles.helper"));
     assert_eq!(world.kit.instances.load(Ordering::SeqCst), 0);
     assert!(world.store.sessions().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn agent_39_a_child_profile_the_configuration_widened_after_its_parent_opened_is_refused_at_the_call()
+ {
+    let mut world = world(parent(), helper(&["peek"]), kit_tools());
+    let session = world.open("one").await;
+    world.reconfigure(|config| {
+        let helper = config
+            .profiles
+            .get_mut(&ProfileName::from("helper"))
+            .unwrap();
+        helper.limits.tool_calls += 1;
+    });
+    world.harness.restore(&session, None).await.unwrap();
+    world
+        .script
+        .push([delegate("count the files"), says("done")]);
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert!(child_requests(&world).is_empty());
+    assert!(child_of(&world, &session).is_none());
+    assert_eq!(
+        world.outcomes(&session)[0].record.outcome.disposition,
+        Disposition::Refused {
+            class: LoopClass::Child.into()
+        }
+    );
 }
