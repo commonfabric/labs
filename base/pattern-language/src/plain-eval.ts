@@ -1,6 +1,6 @@
 /** Synchronous runtime binding for the authored integrity guard. */
 
-import type { Principal } from "./authoring.ts";
+import type { members, Principal } from "./authoring.ts";
 
 /** The originating row and field path of an authored read. */
 export interface PlainFieldRead {
@@ -16,6 +16,7 @@ export type PlainEvalIntegrityGuard =
   ) => boolean)
   & {
     principals?: PlainPrincipalReader;
+    members?: typeof members;
     role?: (ref?: object) => "sender" | "reader" | "writer" | "owner";
   };
 
@@ -39,6 +40,14 @@ export function readPlainPrincipal(
 }
 
 let activeGuard: PlainEvalIntegrityGuard | undefined;
+
+/** Resolves the current member relation supplied for this read. */
+export function readPlainMembers(ref?: object): ReturnType<typeof members> {
+  if (!activeGuard?.members) {
+    throw new Error("members requires a member list in plain evaluation");
+  }
+  return activeGuard.members(ref);
+}
 
 /** Resolves a role from the fixture for the current viewer only. */
 export function readPlainRole(ref?: object) {

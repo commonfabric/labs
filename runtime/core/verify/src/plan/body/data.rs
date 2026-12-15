@@ -135,6 +135,37 @@ impl InstructionCheck<'_, '_, '_> {
                 arguments,
                 regex,
             } => {
+                if matches!(
+                    *op,
+                    LibraryOpId::SPACE_MEMBERS | LibraryOpId::VIEWER_MEMBERS
+                ) {
+                    require(regex.is_none(), OperandType)?;
+                    let args = if *op == LibraryOpId::VIEWER_MEMBERS {
+                        let (reader, rest) = arguments.split_first().ok_or(OperandType)?;
+                        self.operand(*reader, &TypeDef::Principal)?;
+                        rest
+                    } else {
+                        arguments.as_slice()
+                    };
+                    require(args.len() <= 1, OperandType)?;
+                    if let Some(id) = args.first() {
+                        require(
+                            matches!(
+                                self.ty(*id)?,
+                                TypeDef::Row { .. }
+                                    | TypeDef::Reference {
+                                        kind: RefKind::Instance { .. } | RefKind::RowRef { .. }
+                                    }
+                            ),
+                            InvalidReferenceKind,
+                        )?;
+                    }
+                    let TypeDef::Array { element } = self.outcome()? else {
+                        return Err(InvalidBinding);
+                    };
+                    s.member_record(*element)?;
+                    return Ok(0);
+                }
                 if *op == LibraryOpId::UNAVAILABLE {
                     let [arg] = arguments.as_slice() else {
                         return Err(OperandType);

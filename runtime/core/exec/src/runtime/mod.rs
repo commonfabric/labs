@@ -3,6 +3,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod invocation;
 mod machine;
+mod membership;
+pub use membership::{MemberSnapshot, SpaceMember};
 mod observe;
 pub use observe::{Projected, Visible, VisibleRun};
 pub(crate) mod numeric;

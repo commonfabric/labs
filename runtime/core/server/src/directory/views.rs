@@ -1,5 +1,5 @@
 //! The reserved instance uses the ordinary structural description, row
-//! projection and edit order. No installed plan sees membership data.
+//! projection and edit order. The member list is readable at reader clearance.
 
 use commonfabric_core_abi::{
     describe::{Callable, Described, Export, ExportKind, Field, Type},
@@ -72,7 +72,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("createdAtMs", "int"),
             ("generation", "int"),
         ],
-        3 => &[("subject", "bytes"), ("role", "enum"), ("changedAt", "int")],
+        3 => &[("subject", "bytes"), ("role", "enum"), ("entryId", "bytes")],
         4 => &[
             ("at", "int"),
             ("by", "bytes"),
@@ -204,8 +204,7 @@ pub(super) fn describe(
         };
         if id == 14 && !home
             || !role.can_read() && !matches!(id, 1 | 13)
-            || (matches!(id, 3 | 4 | 6..=11)
-                && (!role.is_owner() || !peer.verified.owner_metadata()))
+            || (matches!(id, 4 | 6..=11) && (!role.is_owner() || !peer.verified.owner_metadata()))
             || (id == 5 && (peer.session.acts_for || !peer.verified.owner_metadata()))
         {
             continue;
@@ -836,7 +835,7 @@ impl Demand {
         };
         if !matches!(self.view, 5 | 16)
             && (!access?.can_read() && !matches!(self.view, 1 | 13)
-                || matches!(self.view, 3 | 4 | 6..=11 | 15 | 17)
+                || matches!(self.view, 4 | 6..=11 | 15 | 17)
                     && (!access?.is_owner() || !peer.verified.owner_metadata()))
         {
             return None;
@@ -1016,16 +1015,14 @@ impl Demand {
             }
             3 => {
                 for member in live.core.members(actor).ok()? {
-                    let key = match member.subject {
-                        Subject::Principal(p) => content_hash(&p.0),
-                        Subject::Everyone => content_hash(b"everyone"),
-                    };
+                    let entry = live.core.store().members().entry(member.subject)?;
+                    let key = content_hash(&entry.id);
                     add(
                         key,
                         vec![
                             Some(subject(member.subject)),
                             Some(role(member.role)),
-                            Some(Value::Int(member.changed_at as i64)),
+                            bytes(entry.id),
                         ],
                     );
                 }

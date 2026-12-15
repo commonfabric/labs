@@ -251,6 +251,25 @@ impl<'a> Lower<'a, '_> {
         Ok(out)
     }
 
+    pub(super) fn space_member_type(&mut self) -> TypeId {
+        let role = self.ty(viewer_role_type());
+        let subject = self.ty(TypeDef::Principal);
+        self.record_type(
+            vec!["role".into(), "subject".into()],
+            [
+                (0, field_type(role)),
+                (
+                    1,
+                    FieldType {
+                        optional: true,
+                        ..field_type(subject)
+                    },
+                ),
+            ]
+            .into(),
+        )
+    }
+
     pub(super) fn search(
         &mut self,
         f: &mut Frame,
@@ -258,22 +277,30 @@ impl<'a> Lower<'a, '_> {
         args: &[&'a Expression<'a>],
         name: &str,
     ) -> Result<Value> {
-        if name == "myRole" {
-            let viewer = f
-                .context
-                .get("viewer")
-                .filter(|_| f.pure)
-                .ok_or_else(|| {
+        if matches!(name, "myRole" | "members") {
+            let viewer = f.context.get("viewer").filter(|_| f.pure).map(|v| v.id);
+            if name == "myRole" {
+                viewer.ok_or_else(|| {
                     self.graph.error(
                         &f.file,
                         c.span,
                         "LANG-125",
                         "myRole is available only in views and derived values",
                     )
-                })?
-                .id;
+                })?;
+            }
             let mut trace = Trace::new();
-            trace.insert(self.influence(f, "viewer", c.span, None, true));
+            trace.insert(self.influence(
+                f,
+                if name == "myRole" {
+                    "viewer"
+                } else {
+                    "members"
+                },
+                c.span,
+                None,
+                true,
+            ));
             let reference = if let [arg] = args {
                 match self.binding(f, arg) {
                     Some(Binding::Row(_, id)) => Some(id),
@@ -291,6 +318,24 @@ impl<'a> Lower<'a, '_> {
             } else {
                 None
             };
+            if name == "members" {
+                let element = self.space_member_type();
+                let ty = self.ty(TypeDef::Array { element });
+                return Ok(f.push(
+                    ty,
+                    Operation::Library {
+                        op: if viewer.is_some() {
+                            LibraryOpId::VIEWER_MEMBERS
+                        } else {
+                            LibraryOpId::SPACE_MEMBERS
+                        },
+                        arguments: viewer.into_iter().chain(reference).collect(),
+                        regex: None,
+                    },
+                    trace,
+                ));
+            }
+            let viewer = viewer.unwrap();
             let ty = self.ty(viewer_role_type());
             return Ok(f.push(ty, Operation::MyRole { viewer, reference }, trace));
         }
@@ -381,7 +426,7 @@ impl<'a> Lower<'a, '_> {
         if matches!(name, "isReady" | "isUnavailable" | "isRefused") {
             if matches!(name, "isRefused" | "isReady")
                 && let Expression::CallExpression(call) = args[0].get_inner_expression()
-                && matches!(self.graph.facts.calls.get(&(f.file.clone(), call.span.start, call.span.end)), Some((_,Ty::Author(name),_)) if name == "myRole")
+                && matches!(self.graph.facts.calls.get(&(f.file.clone(), call.span.start, call.span.end)), Some((_,Ty::Author(name),_)) if name == "myRole" || name == "members")
             {
                 let role = self.expr(f, args[0])?;
 

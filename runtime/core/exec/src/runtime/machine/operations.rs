@@ -198,6 +198,13 @@ impl Machine<'_, '_, '_> {
             NumberNegate { .. } | IntNegate { .. } | DecimalNegate { .. } => {
                 numeric::negate(&value.value, &mut self.fuel)?
             }
+            // A collection's length is lowered as an integer followed by
+            // conversion to Number. Preserve an unavailable length per row.
+            Convert {
+                from: NumericType::Int,
+                to: NumericType::Number,
+                ..
+            } if matches!(*value.value, Value::Reason(_)) => (*value.value).clone(),
             Convert { from, to, loss, .. } => {
                 numeric::convert(from, to, &value.value, loss, &mut self.fuel)?
             }
@@ -402,6 +409,34 @@ impl Machine<'_, '_, '_> {
             | DecimalCompare { left, right, .. } => {
                 self.binary(frame, &instruction.operation, *left, *right)?
             }
+            Library { op, arguments, .. }
+                if matches!(
+                    *op,
+                    LibraryOpId::SPACE_MEMBERS | LibraryOpId::VIEWER_MEMBERS
+                ) =>
+            {
+                let mut args = arguments.iter();
+                if *op == LibraryOpId::VIEWER_MEMBERS {
+                    self.arg(frame, *args.next().ok_or_else(Failure::invalid_plan)?)?;
+                }
+                let reference = args.next().map(|id| self.arg(frame, *id)).transpose()?;
+                match self.environment.world.space_members(
+                    self.environment.session,
+                    reference.as_ref().map(|d| d.value.as_ref()),
+                ) {
+                    Ok(list) => {
+                        self.use_read_label(&list.label)?;
+                        if list.rows.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
+                            return Err(Failure::limit());
+                        }
+                        self.charge(list.rows.len() as u64)?;
+                        self.allocate(std::mem::size_of_val(&*list.rows))?;
+                        Value::Array(list.rows.iter().map(|(_, row)| row.clone()).collect())
+                    }
+                    Err(_) if self.handler.is_some() => return Err(Failure::read_refused()),
+                    Err(reason) => Value::Reason(reason),
+                }
+            }
             Library {
                 op,
                 arguments,
@@ -540,7 +575,6 @@ impl Machine<'_, '_, '_> {
                 Value::Bool(unavailable.is_some_and(|r| reason.is_none_or(|wanted| wanted == r)))
             }
             MyRole { viewer, reference } => {
-                use commonfabric_core_store::schema::Role;
                 if self.handler.is_some() {
                     return Err(Failure::invalid_plan());
                 }
@@ -575,12 +609,7 @@ impl Machine<'_, '_, '_> {
                     session.viewer_role
                 };
                 match role {
-                    Some(role) => Value::Enum(match role {
-                        Role::Owner => 0,
-                        Role::Reader => 1,
-                        Role::Sender => 2,
-                        Role::Writer => 3,
-                    }),
+                    Some(role) => crate::runtime::membership::role_value(role),
                     None => Value::Reason(UnavailableReason::Refused),
                 }
             }
