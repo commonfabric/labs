@@ -44,7 +44,8 @@ The store is laid out as the specification lays out a space:
   that message's time, written in the transaction of each message. It
   exists only to compare a kept relation with a walk.
 - An FTS5 table over the subject, the body, and the sender that holds no
-  copy of the text.
+  copy of the text. It has `secure-delete` set and does not use
+  `contentless_delete`, as SEARCH-18 requires.
 
 The messages are generated from a seed. No real store was read. A body is
 drawn from 4,000 paragraphs of 60 to 140 words each, over a vocabulary of
@@ -64,10 +65,13 @@ so the most frequent sender holds about one message in nine.
   included.
 - The machine was an Apple M5 Max with 18 cores and 128 GiB, on macOS
   27.2.1, with SQLite 3.46.0 through rusqlite 0.32.1. It ran other work
-  throughout, with load averages between 50 and 100, which the last table
-  gives for each run. The times are therefore higher than an idle run
-  gives, and a comparison between two rows of one table is worth more than
-  either figure. Every write ends in a sync that reaches stable media
+  throughout. The one-minute load average after each run was between 19
+  and 41, and the last table gives all three averages for each. The times
+  are therefore higher than an idle run gives, and a comparison between two
+  rows of one table is worth more than either figure. The three smallest
+  stores were first run under load averages above 100. Those runs were
+  discarded and the three run again, so the five columns come from two
+  sittings on one day. Every write ends in a sync that reaches stable media
   (`fullfsync`), which takes about 4 ms on this machine and is most of
   each small write.
 - The text is synthetic. Every body shares its paragraphs with others, so
@@ -84,58 +88,83 @@ alone where fewer were taken.
 
 | Read, by messages stored | 1,000 | 10,000 | 100,000 | 215,000 | 1,000,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| The 50 newest messages, by the index on the time | 0.012 / 0.014 | 0.012 / 0.042 | 0.013 / 0.014 | 0.013 / 0.022 | 0.012 / 0.029 |
-| The same with each message's body | 0.068 / 0.266 | 0.079 / 2.078 | 0.065 / 0.197 | 0.076 / 0.578 | 0.081 / 0.150 |
-| The 50 newest messages of one sender, by one index on sender and time | 0.013 / 0.024 (122 hold the key) | 0.013 / 0.025 (1,164 hold the key) | 0.015 / 0.427 (11,530 hold the key) | 0.014 / 0.015 (25,008 hold the key) | 0.011 / 0.026 (116,301 hold the key) |
-| The same by an index on the sender alone, then a sort | 0.104 | 1.031 | 19.6 | 28.7 | 383 |
-| One conversation with its bodies | 0.006 / 0.011 | 0.008 / 0.023 | 0.013 / 0.055 | 0.011 / 0.019 | 0.020 / 0.416 |
-| One message by its key | 0.002 / 0.003 | 0.003 / 0.009 | 0.006 / 0.017 | 0.005 / 0.007 | 0.007 / 0.125 |
-| The newest message of each of the 50 newest conversations, by walking the time index and probing the conversation index | 0.018 / 0.025 | 0.019 / 0.019 | 0.023 / 0.482 | 0.022 / 0.022 | 0.025 / 0.039 |
-| The same from a kept table of conversations with an index on the newest time | 0.015 / 0.023 | 0.015 / 0.016 | 0.019 / 0.020 | 0.019 / 0.020 | 0.020 / 0.024 |
-| The same by grouping every row | 0.200 | 0.846 | 14.0 | 24.2 | 92.0 |
-| Opening the file on a new connection and reading the 50 newest messages | 0.673 / 6.477 | 8.507 / 26.2 | 0.652 / 8.235 | 1.509 / 14.3 | 0.296 / 0.538 |
+| The 50 newest messages, by the index on the time | 0.013 / 0.025 | 0.011 / 0.012 | 0.017 / 0.030 | 0.013 / 0.024 | 0.013 / 0.034 |
+| The same with each message's body | 0.065 / 0.147 | 0.076 / 0.142 | 0.069 / 0.144 | 0.063 / 0.172 | 0.094 / 0.186 |
+| The 50 newest messages of one sender, by one index on sender and time | 0.012 / 0.020 (122 hold the key) | 0.013 / 0.019 (1,164 hold the key) | 0.015 / 0.020 (11,530 hold the key) | 0.013 / 0.026 (25,008 hold the key) | 0.014 / 0.015 (116,301 hold the key) |
+| The same by an index on the sender alone, then a sort | 0.099 | 1.141 | 14.7 | 27.2 | 288 |
+| One conversation with its bodies | 0.006 / 0.012 | 0.007 / 0.022 | 0.011 / 0.024 | 0.008 / 0.015 | 0.023 / 0.425 |
+| One message by its key | 0.002 / 0.003 | 0.003 / 0.010 | 0.005 / 0.008 | 0.004 / 0.010 | 0.007 / 0.063 |
+| The newest message of each of the 50 newest conversations, by walking the time index and probing the conversation index | 0.018 / 0.020 | 0.018 / 0.022 | 0.024 / 0.031 | 0.019 / 0.085 | 0.025 / 0.049 |
+| The same from a kept table of conversations with an index on the newest time | 0.016 / 0.037 | 0.015 / 0.018 | 0.020 / 0.025 | 0.016 / 0.049 | 0.022 / 0.066 |
+| The same by grouping every row | 0.207 | 0.822 | 8.876 | 16.4 | 90.8 |
+| Opening the file on a new connection and reading the 50 newest messages | 0.626 / 6.410 | 4.764 / 37.1 | 0.492 / 6.190 | 1.192 / 9.672 | 0.728 / 46.4 |
 
 ### Text search
 
 Milliseconds for a 50-row window, as median / 95th percentile where 300
-samples were taken, with the rows that match.
+samples were taken, with the rows that match. A row of this table matches
+when it holds every word of the query, which is the default of a search.
 
 | Search, by messages stored | 1,000 | 10,000 | 100,000 | 215,000 | 1,000,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| One token that one message holds, ranked | 0.017 / 0.019 | 0.024 / 0.060 | 0.042 / 0.157 | 0.051 / 0.238 | 0.054 / 0.231 |
-| The first three words of a stored subject, ranked | 0.160 (median 11 match, most 651) | 2.574 (median 166 match, most 9,900) | 12.8 (median 1,109 match, most 99,077) | 24.2 (median 12,440 match, most 205,771) | 95.9 (median 14,910 match, most 527,974) |
-| The same, the first 50 matches unranked | 0.040 | 0.094 | 0.247 | 0.304 | 0.536 |
-| Three of the most frequent words, ranked | 2.153 (867 match) | 24.5 (8,532 match) | 931 (85,713 match) | 603 (184,152 match) | 4,353 (888,665 match) |
-| The same, the first 50 matches unranked | 0.030 | 0.036 | 0.068 | 0.063 | 0.056 |
-| A prefix that 1,000 tokens begin with, ranked | 0.553 | 0.665 | 0.882 | 0.596 | 0.766 |
+| One token that one message holds, ranked | 0.017 / 0.049 | 0.023 / 0.053 | 0.042 / 0.065 | 0.029 / 0.056 | 0.054 / 0.149 |
+| The first three words of a stored subject, ranked | 0.166 (median 11 match, most 651) | 0.775 (median 166 match, most 9,900) | 6.511 (median 1,109 match, most 99,077) | 15.0 (median 12,440 match, most 205,771) | 85.9 (median 14,910 match, most 527,974) |
+| The same, the first 50 matches unranked | 0.041 | 0.095 | 0.233 | 0.326 | 0.398 |
+| Three of the most frequent words, ranked | 2.765 (867 match) | 23.1 (8,532 match) | 263 (85,713 match) | 614 (184,152 match) | 5,875 (888,665 match) |
+| The same, the first 50 matches unranked | 0.025 | 0.036 | 0.164 | 0.067 | 0.092 |
+| A prefix that 1,000 tokens begin with, ranked | 0.615 | 0.663 | 0.763 | 0.728 | 0.873 |
+| The first three words of a stored subject, the 1,000 best rows | 0.133 | 0.977 | 9.438 | 34.1 | 138 |
+| Three of the most frequent words, the 1,000 best rows | 2.908 | 23.6 | 269 | 650 | 6,387 |
+| Three of the most frequent words, the best 50 of the newest 1,000 matches | 2.308 | 2.915 | 9.807 | 19.0 | 148 |
+| The same, of the newest 10,000 matches | 2.394 | 19.5 | 63.9 | 41.0 | 216 |
+
+### A search for any of its words
+
+Milliseconds for the scores of the best rows among those that hold any word
+of the query, as the median of 20 queries. The second row of each pair
+reads the whole list of a word only where the word can change the best
+rows, and gives the same scores as the first.
+
+| Search, by messages stored | 1,000 | 10,000 | 100,000 | 215,000 | 1,000,000 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| The first three words of a stored subject, the 50 best rows, every match scored | 0.865 (median 998 match) | 11.1 (median 9,978 match) | 262 (median 99,827 match) | 305 (median 214,883 match) | 2,302 (median 982,893 match) |
+| The same, the lists of frequent words skipped | 0.820 (1.9 of 3 lists read whole) | 3.298 (1.4 of 3 lists read whole) | 41.7 (1.2 of 3 lists read whole) | 85.0 (1.2 of 3 lists read whole) | 201 (1.1 of 3 lists read whole) |
+| The first three words of a stored subject, the 1,000 best rows, every match scored | 1.598 (median 998 match) | 12.9 (median 9,978 match) | 146 (median 99,827 match) | 290 (median 214,883 match) | 2,585 (median 982,893 match) |
+| The same, the lists of frequent words skipped | 2.997 (2.9 of 3 lists read whole) | 10.5 (2.0 of 3 lists read whole) | 45.6 (1.4 of 3 lists read whole) | 80.6 (1.4 of 3 lists read whole) | 199 (1.1 of 3 lists read whole) |
+| Three of the most frequent words, the 50 best rows, every match scored | 2.552 | 26.4 | 300 | 656 | 4,953 |
+| The same, the lists of frequent words skipped | 2.822 (1.0 of 3 lists read whole) | 34.0 (1.0 of 3 lists read whole) | 303 (1.0 of 3 lists read whole) | 646 (1.0 of 3 lists read whole) | 5,185 (1.0 of 3 lists read whole) |
 
 ### Writes
 
 Each transaction ends with one sync that reaches stable media (`fullfsync`).
+A rate is the median of four rounds. The rounds alternate between the rows
+they compare, so that a change in the machine's load reaches each of them,
+and the result files hold every round with its number.
 
 | Write, by messages stored | 1,000 | 10,000 | 100,000 | 215,000 | 1,000,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| One message with its body, its text index entries, and its conversation's kept row, in milliseconds | 8.916 / 21.9 | 14.1 / 64.6 | 13.6 / 60.0 | 11.7 / 44.5 | 4.074 / 18.1 |
-| One field of a row found by its key, in milliseconds | 6.769 / 15.1 | 10.2 / 27.1 | 9.708 / 25.5 | 6.610 / 16.1 | 3.030 / 4.649 |
-| The same where the field is in the text index | 8.757 / 24.0 | 12.9 / 50.0 | 12.4 / 60.1 | 8.266 / 41.0 | 3.807 / 18.1 |
-| One transaction of 1,000 records found or not found by key, 500 changed and 500 created, in milliseconds | 832 | 1,142 | 1,935 | 324 | 661 |
-| One message whose body is 1 MiB, in milliseconds | 43.3 | 105 | 141 | 34.0 | 36.7 |
-| Reading that body back, in milliseconds | 0.319 | 0.261 | 0.262 | 0.158 | 0.228 |
-| 1 message per transaction: messages a second | 72.0 | 44.5 | 45.0 | 74.5 | 172 |
-| 1 message per transaction: MB of text a second | 0.657 | 0.412 | 0.390 | 0.607 | 1.688 |
-| 1 message per transaction: milliseconds per transaction | 13.9 | 22.6 | 22.2 | 14.1 | 5.860 |
-| 10 messages per transaction: messages a second | 360 | 212 | 176 | 360 | 510 |
-| 10 messages per transaction: MB of text a second | 2.771 | 1.644 | 1.316 | 2.770 | 5.293 |
-| 10 messages per transaction: milliseconds per transaction | 28.1 | 49.7 | 56.8 | 28.3 | 19.7 |
-| 100 messages per transaction: messages a second | 786 | 338 | 400 | 394 | 739 |
-| 100 messages per transaction: MB of text a second | 6.082 | 2.546 | 3.026 | 3.062 | 7.640 |
-| 100 messages per transaction: milliseconds per transaction | 134 | 297 | 255 | 271 | 135 |
-| 1,000 messages per transaction: messages a second | 1,375 | 668 | 745 | 950 | 742 |
-| 1,000 messages per transaction: MB of text a second | 10.4 | 5.088 | 5.782 | 7.396 | 7.569 |
-| 1,000 messages per transaction: milliseconds per transaction | 727 | 1,514 | 1,343 | 1,086 | 1,358 |
-| 100 per transaction, everything kept: messages a second | 452 | 294 | 354 | 552 | 473 |
-| 100 per transaction, no kept table of conversations | 644 | 282 | 306 | 828 | 576 |
-| 100 per transaction, no text index | 766 | 1,004 | 1,474 | 2,105 | 2,404 |
+| One message with its body, its text index entries, and its conversation's kept row, in milliseconds | 7.974 / 20.9 | 12.5 / 36.0 | 6.686 / 27.9 | 12.4 / 99.7 | 8.944 / 34.0 |
+| One field of a row found by its key, in milliseconds | 6.909 / 15.0 | 10.2 / 22.3 | 7.808 / 16.8 | 13.8 / 35.2 | 8.686 / 18.0 |
+| The same where the field is in the text index, removing and writing that field's entries | 7.408 / 13.3 | 11.1 / 20.8 | 7.961 / 14.2 | 14.1 / 32.6 | 10.0 / 17.8 |
+| The same, removing and writing the entries of every field of the row | 19.3 / 58.1 | 29.4 / 127 | 41.3 / 167 | 50.3 / 286 | 76.0 / 357 |
+| One transaction of 1,000 records found or not found by key, 500 changed and 500 created, in milliseconds | 316 | 373 | 387 | 883 | 907 |
+| One message whose body is 1 MiB, in milliseconds | 55.1 | 60.1 | 70.8 | 99.0 | 103 |
+| Reading that body back, in milliseconds | 0.159 | 0.240 | 0.216 | 0.224 | 0.217 |
+| 1 message per transaction: messages a second | 83.5 | 110 | 118 | 52.5 | 83.0 |
+| 1 message per transaction: MB of text a second | 0.772 | 0.962 | 1.018 | 0.477 | 0.817 |
+| 1 message per transaction: milliseconds per transaction | 12.0 | 9.040 | 8.504 | 19.0 | 12.5 |
+| 10 messages per transaction: messages a second | 440 | 390 | 574 | 175 | 374 |
+| 10 messages per transaction: MB of text a second | 3.324 | 3.135 | 4.304 | 1.337 | 3.912 |
+| 10 messages per transaction: milliseconds per transaction | 22.7 | 26.4 | 17.4 | 58.2 | 26.8 |
+| 100 messages per transaction: messages a second | 1,133 | 790 | 1,225 | 325 | 532 |
+| 100 messages per transaction: MB of text a second | 8.564 | 6.093 | 9.520 | 2.452 | 5.611 |
+| 100 messages per transaction: milliseconds per transaction | 88.5 | 127 | 82.7 | 309 | 188 |
+| 1,000 messages per transaction: messages a second | 1,442 | 2,032 | 2,214 | 508 | 663 |
+| 1,000 messages per transaction: MB of text a second | 11.0 | 15.7 | 17.3 | 3.955 | 6.897 |
+| 1,000 messages per transaction: milliseconds per transaction | 694 | 492 | 452 | 2,030 | 1,566 |
+| 100 per transaction, everything kept: messages a second | 676 | 1,077 | 1,206 | 543 | 563 |
+| 100 per transaction, no kept table of conversations | 1,004 | 1,164 | 1,164 | 447 | 615 |
+| 100 per transaction, no text index | 2,396 | 2,781 | 2,502 | 1,200 | 2,210 |
 
 ### Writing the store
 
@@ -144,46 +173,45 @@ or the megabytes of text divided by the time inside the transactions.
 
 | Writing the store, by messages stored | 1,000 | 10,000 | 100,000 | 215,000 | 1,000,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Messages a second, whole store | 705 | 763 | 598 | 597 | 1,139 |
-| MB of text a second, whole store | 5.584 | 5.848 | 4.578 | 4.565 | 11.8 |
-| Messages a second, first tenth | 705 | 608 | 1,053 | 801 | 1,491 |
-| Messages a second, last tenth |  | 943 | 599 | 701 | 1,329 |
-| Messages a second, slowest tenth | 705 | 608 | 353 | 379 | 774 |
+| Messages a second, whole store | 903 | 2,235 | 1,807 | 639 | 494 |
+| MB of text a second, whole store | 7.150 | 17.1 | 13.8 | 4.889 | 5.113 |
+| Messages a second, first tenth | 903 | 2,243 | 1,906 | 918 | 624 |
+| Messages a second, last tenth |  | 1,249 | 1,434 | 1,182 | 619 |
+| Messages a second, slowest tenth | 903 | 1,249 | 1,371 | 376 | 350 |
 
 ### Disk and memory
 
 | By messages stored | 1,000 | 10,000 | 100,000 | 215,000 | 1,000,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Text held, MB | 8 | 77 | 765 | 1,644 | 10,340 |
-| File, MB | 14 | 124 | 1,224 | 2,624 | 16,069 |
+| File, MB | 14 | 124 | 1,224 | 2,624 | 16,066 |
 | File as a multiple of the text | 1.74 | 1.62 | 1.60 | 1.60 | 1.55 |
 | of which the bodies | 1.05 | 1.05 | 1.05 | 1.05 | 1.04 |
 | of which the text index | 0.55 | 0.49 | 0.48 | 0.47 | 0.46 |
 | of which the rows, their five indexes, and the kept table | 0.07 | 0.07 | 0.07 | 0.07 | 0.05 |
-| Resident memory of the reading process after the windows and lookups, MB | 7 | 11 | 50 | 88 | 88 |
-| after grouping every row, MB | 7 | 11 | 51 | 88 | 88 |
-| after the searches, MB | 19 | 40 | 398 | 793 | 740 |
+| Resident memory of the reading process after the windows and lookups, MB | 7 | 12 | 50 | 88 | 88 |
+| after grouping every row, MB | 7 | 12 | 51 | 88 | 88 |
+| after the searches, MB | 19 | 43 | 902 | 1,115 | 850 |
 
 ### The runs
 
 | By messages stored | 1,000 | 10,000 | 100,000 | 215,000 | 1,000,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Seconds for `fill`, and the machine's load averages after it | 2, 75.67 75.97 75.86 | 14, 57.60 68.93 73.09 | 169, 101.53 89.37 81.03 | 365, 86.83 96.56 90.66 | 971, 38.29 51.09 63.12 |
-| Seconds for `read`, and the machine's load averages after it | 1, 75.67 75.97 75.86 | 6, 54.67 68.13 72.79 | 24, 115.41 93.62 82.81 | 29, 89.21 96.46 90.84 | 102, 60.11 56.17 63.82 |
-| Seconds for `write`, and the machine's load averages after it | 111, 54.19 68.92 73.16 | 166, 94.51 78.71 76.18 | 160, 118.33 102.09 87.97 | 108, 57.67 82.16 85.87 | 95, 59.31 56.68 63.18 |
-
+| Seconds for `fill`, and the machine's load averages after it | 2, 32.14 24.98 27.41 | 4, 24.49 24.18 26.90 | 57, 27.69 25.78 27.11 | 340, 35.32 60.13 91.63 | 2112, 21.81 26.42 31.67 |
+| Seconds for `read`, and the machine's load averages after it | 1, 32.14 24.98 27.41 | 7, 26.19 24.54 26.99 | 28, 41.36 29.40 28.39 | 52, 31.14 55.21 88.01 | 465, 24.21 24.24 28.35 |
+| Seconds for `write`, and the machine's load averages after it | 72, 23.32 23.94 26.83 | 86, 24.17 24.54 26.77 | 74, 26.40 27.45 27.73 | 187, 31.04 44.19 76.80 | 152, 18.70 21.81 26.68 |
 ## What the figures show
 
 **A read by an index does not grow with the store.** The 50 newest messages,
 the 50 newest of one sender, one conversation, one message by its key, and
 the newest message of each of the 50 newest conversations take the same time
 at 1,000 messages and at 1,000,000, to within the noise of a loaded machine.
-Reading 50 bodies with a window costs about six times the window alone at
-every size.
+Reading 50 bodies with a window costs four to seven times the window alone
+at every size.
 
 **A window over the rows of one key needs one index on the key and the
 order.** With an index on the key alone, the rows that hold the key are read
-and sorted, and the time grows with them: it is tens of thousands of times
+and sorted, and the time grows with them: it is about twenty thousand times
 the indexed window where 116,301 rows hold the key.
 
 **The newest row of each group needs no stored state.** Walking the index on
@@ -191,48 +219,100 @@ the time and keeping each row that a probe of the index on conversation and
 time shows to be its conversation's newest reads in the same time as a kept
 table of conversations, at every size. The kept table costs a write in each
 insert. The last three rows of the write table put that between nothing and
-a third of the rate, and the machine's load moved both rows by as much.
-Grouping every row grows with the store. In this data a conversation's
-newest messages are few. A store in which one group holds thousands of the
-newest rows makes the walk longer, and the kept table does not have that
-case.
+a third of the rate, and at two sizes the rate with the kept table was the
+higher, so the machine's load moved both rows by as much. Grouping every
+row grows with the store. In this data a conversation's newest messages are
+few. A store in which one group holds thousands of the newest rows makes
+the walk longer, and the kept table does not have that case.
 
-**A ranked text search costs what it matches.** A search for one rare token
-is flat. A search for the first three words of a subject grows with the
-messages that hold them, and a search for three frequent words, which most
-messages hold here, takes seconds at 1,000,000. The first 50 matches of the
-same query, unranked, are read in a time that does not grow. A prefix that
-1,000 tokens begin with is flat.
+**A ranked text search costs what it matches, and not what it returns.** A
+search for one rare token is flat. A search for the first three words of a
+subject grows with the messages that hold them, and a search for three
+frequent words, which most messages hold here, takes seconds at 1,000,000.
+The first 50 matches of the same queries, unranked, are read in under half
+a millisecond at every size. A prefix that 1,000 tokens begin with is flat.
+Asking for the 1,000 best rows in place of the 50 best costs the same for
+the frequent words and up to a little over twice as much for the words of a
+subject, because every match is scored for either.
+
+**A search for any of its words can skip the lists of its frequent words,
+and gains nothing where every word is frequent.** The second row of each
+pair in that table scores the rows that hold the query's rarest word, and
+adds the list of a more frequent word only while that word's largest
+possible score could change the best rows. It gives the same scores as
+scoring every match. For the 50 best rows of a query made of a subject's
+words it takes a third to a twelfth of the time from 10,000 messages on,
+and for the 1,000 best rows a third to a thirteenth from 100,000 on. At
+1,000 messages, where the 1,000 best rows are every row, it is the slower
+of the two. For three frequent words the rarest word's list is already most
+of the store, and the two rows take the same time. The skipping search
+still grows with the store, from under 1 ms to 200 ms, because it reads the
+rarest word's list and FTS5 counts the rows that hold each word by reading
+that word's list.
+
+**Scoring only the newest matches bounds the scoring and not the count.**
+The best 50 of the newest 1,000 matches of three frequent words take a
+fortieth of the time of ranking every match at 1,000,000 messages. The time
+still grows with the store, from 2 ms to 148 ms, for the reason above: FTS5
+reads each word's whole list to count its rows before it scores the first
+one. A search whose cost is to be flat needs those counts kept.
 
 **The memory of a process that searches is not bounded by the page cache.**
 After the windows and lookups, the process holds its 64 MiB page cache and
 little else, at every size. A pass that groups every row adds nothing,
 because SQLite streams it through the same cache. After the searches the
-process holds several hundred megabytes from 100,000 messages on.
+process holds 850 MB to 1.1 GB from 100,000 messages on.
 
 **The file is about 1.6 times the text.** The bodies are the text once, the
 text index is about half of it again, and the rows, five indexes, and the
 kept table are a twentieth. Nothing here holds the text a second time.
 
-**A bulk write holds the target's rate at every size, and one large
-transaction takes about a second.** Writing the store at 1,000 messages to a
-transaction gives several hundred to more than a thousand messages a second
-and 4 to 12 MB of text a second, and the last tenth of each store is written
-at a rate within the spread of the others. The text index is most of the
-cost: without it the rate is two to five times higher. One transaction of
-1,000 messages takes 0.7 to 1.5 seconds, one of 100 takes 0.13 to 0.3
-seconds, and one of 10 takes 20 to 57 ms. One message alone takes 4 to 14
-ms, of which the sync is about 4.
+**A bulk write holds the target's rate at every size, and its rate does
+not fall as one store grows.** Writing the store at 1,000 messages to a
+transaction gives 494 to 2,235 messages a second and 4.9 to 17.1 MB of text
+a second. Within the largest store, the first tenth, which is its first
+100,000 messages, was written at 624 messages a second and the last tenth
+at 619. The tenths of one store differ by up to a factor of three with no
+trend from first to last: the last tenth was written at 0.56, 0.75, 1.29,
+and 0.99 of the rate of the first, in the order of the sizes from 10,000
+up, and a tenth of the smallest of those is one transaction. The text index
+merges its segments at intervals, and the machine's load changed during the
+longer runs. The rates of the five stores differ by more than that, and the
+difference is the sitting and not the size: the store of 100,000 messages
+was written at 1,807 messages a second, and the first 100,000 messages of
+the largest store at 624, with bodies a third longer. The text index is
+most of the cost of a write: without it the rate is two to four times
+higher. One transaction of 1,000 messages takes 0.45 to 2.0 seconds, one of
+100 takes 83 to 309 ms, and one of 10 takes 17 to 58 ms. One message alone
+takes 7 to 13 ms, of which the sync is about 4.
 
-**A body of 1 MiB is written in 34 to 141 ms and read back in a fraction of
-one.**
+**A change to a row found by its key costs one small write, and a change to
+one searched field need not write the others' entries.** Changing one field
+of a row found by a unique index takes 7 to 14 ms, as one message does.
+Where the field is in the text index, removing that field's old entries and
+writing its new ones takes the same time to within 15%. Removing and
+writing the entries of every field of the row, the body included, takes
+2.6 to 7.6 times as long. The index has secure deletion on, as the
+specification requires, so each removal rewrites the lists it touches. One
+transaction that finds 1,000 records by key, changes 500, and creates 500
+takes 0.3 to 0.9 seconds.
+
+**A body of 1 MiB is written in 55 to 103 ms and read back in 0.16 to
+0.24 ms.**
 
 ## What they do not show
 
-The 95th percentiles of the small reads moved by an order of magnitude from
-run to run with the machine's load, so none is a figure for a target. The
-time to open the file and read a window varied more than any other figure
-and is not a floor for a wake, which has to start in a fresh process with a
-cold file cache. The largest store was written and read under the lowest
-load of the five, and its write figures are the best of the five for that
-reason and not for its size.
+The 95th percentiles of the small reads moved by several times from run to
+run with the machine's load, so none is a figure for a target. The time to
+open the file and read a window varied more than any other figure and is
+not a floor for a wake, which has to start in a fresh process with a cold
+file cache. The stores of 215,000 and 1,000,000 messages were written and
+read under a higher or a longer load than the three smaller ones, so a
+difference between those two groups of columns in the write tables is the
+load's and not the size's. The searches are FTS5's own ranking and not the
+specification's score, which differs in how it weighs a word that most rows
+hold, so the search figures bound the cost of reading and scoring the
+lists and say nothing about which rows either ranking puts first.
+
+The directory `discarded/` holds the output of the three runs that were
+set aside, for the record of what the load did to them.

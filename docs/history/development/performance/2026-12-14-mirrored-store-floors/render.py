@@ -26,10 +26,10 @@ def head(first):
     print("| " + first + " | " + " | ".join(n(s) for s in sizes) + " |")
     print("| --- | " + " | ".join("---:" for _ in sizes) + " |")
 
-def timed(label, figure, extra=None):
+def timed(label, figure, extra=None, **where):
     cells = []
     for s in sizes:
-        r = one(s, figure)
+        r = one(s, figure, **where)
         if not r: cells.append("not run"); continue
         r = r[0]
         cell = ms(r["median_ms"])
@@ -53,7 +53,7 @@ timed("The same by grouping every row", "read.newest_per_key.group_every_row")
 timed("Opening the file on a new connection and reading the 50 newest messages", "wake.window")
 
 print("\n### Text search\n")
-print("Milliseconds for a 50-row window, as median / 95th percentile where 300\nsamples were taken, with the rows that match.\n")
+print("Milliseconds for a 50-row window, as median / 95th percentile where 300\nsamples were taken, with the rows that match. A row of this table matches\nwhen it holds every word of the query, which is the default of a search.\n")
 head("Search, by messages stored")
 timed("One token that one message holds, ranked", "search.one_match")
 timed("The first three words of a stored subject, ranked", "search.subject_words.ranked", lambda r: "median " + n(r["matches_median"]) + " match, most " + n(r["matches_max"]))
@@ -61,13 +61,29 @@ timed("The same, the first 50 matches unranked", "search.subject_words.first_50_
 timed("Three of the most frequent words, ranked", "search.common_words.ranked", lambda r: n(r["matches"]) + " match")
 timed("The same, the first 50 matches unranked", "search.common_words.first_50_unranked")
 timed("A prefix that 1,000 tokens begin with, ranked", "search.prefix.ranked")
+timed("The first three words of a stored subject, the 1,000 best rows", "search.subject_words.ranked_1000")
+timed("Three of the most frequent words, the 1,000 best rows", "search.common_words.ranked_1000")
+timed("Three of the most frequent words, the best 50 of the newest 1,000 matches", "search.common_words.newest_scored", scored=1000)
+timed("The same, of the newest 10,000 matches", "search.common_words.newest_scored", scored=10000)
+
+print("\n### A search for any of its words\n")
+print("Milliseconds for the scores of the best rows among those that hold any word\nof the query, as the median of 20 queries. The second row of each pair\nreads the whole list of a word only where the word can change the best\nrows, and gives the same scores as the first.\n")
+head("Search, by messages stored")
+def lists(r):
+    return f"{r['lists_read_whole_mean']:.1f} of 3 lists read whole"
+for limit in (50, 1000):
+    timed(f"The first three words of a stored subject, the {n(limit)} best rows, every match scored", "search.any.subject_words.every_match", lambda r: "median " + n(r["matches_median"]) + " match", limit=limit)
+    timed("The same, the lists of frequent words skipped", "search.any.subject_words.frequent_words_skipped", lists, limit=limit)
+timed("Three of the most frequent words, the 50 best rows, every match scored", "search.any.common_words.every_match", limit=50)
+timed("The same, the lists of frequent words skipped", "search.any.common_words.frequent_words_skipped", lists, limit=50)
 
 print("\n### Writes\n")
-print("Each transaction ends with one sync that reaches stable media (`fullfsync`).\n")
+print("Each transaction ends with one sync that reaches stable media (`fullfsync`).\nA rate is the median of four rounds. The rounds alternate between the rows\nthey compare, so that a change in the machine's load reaches each of them,\nand the result files hold every round with its number.\n")
 head("Write, by messages stored")
 timed("One message with its body, its text index entries, and its conversation's kept row, in milliseconds", "write.one_message")
 timed("One field of a row found by its key, in milliseconds", "write.update_by_key.row_only")
-timed("The same where the field is in the text index", "write.update_by_key.with_text_index")
+timed("The same where the field is in the text index, removing and writing that field's entries", "write.update_by_key.with_text_index.changed_field")
+timed("The same, removing and writing the entries of every field of the row", "write.update_by_key.with_text_index.every_field")
 timed("One transaction of 1,000 records found or not found by key, 500 changed and 500 created, in milliseconds", "write.upsert_1000_records")
 timed("One message whose body is 1 MiB, in milliseconds", "write.one_text_of_1_mib")
 timed("Reading that body back, in milliseconds", "read.one_text_of_1_mib")

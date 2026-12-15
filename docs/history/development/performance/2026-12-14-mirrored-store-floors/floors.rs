@@ -3,7 +3,8 @@
 //! Each experiment is one operation written by hand in SQLite, with no
 //! engine, in the layout the specification gives a store: a row table with
 //! the indexes a plan declares, large values in a table of their own, and a
-//! contentless text index. Where the specification leaves a design open, the
+//! contentless text index with secure deletion (SEARCH-18). Where the
+//! specification leaves a design open, the
 //! program runs each candidate and prints them side by side. It prints one
 //! JSON line per figure.
 //!
@@ -20,7 +21,7 @@ use std::{
 };
 
 use generate::{Generator, Message, Shape};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -54,9 +55,10 @@ CREATE TABLE conversations (
 CREATE INDEX conversations_latest ON conversations(latest_at DESC);
 CREATE VIRTUAL TABLE search USING fts5(
     subject, body, sender,
-    content='', contentless_delete=1,
+    content='',
     tokenize='unicode61 remove_diacritics 1'
 );
+INSERT INTO search (search, rank) VALUES ('secure-delete', 1);
 CREATE TABLE meta (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 ";
 
@@ -494,6 +496,125 @@ fn read(options: &Options) -> Result<()> {
     Ok(())
 }
 
+/// The scores of the best `limit` rows of a match expression, best first.
+/// FTS5 gives the better row the lower number.
+fn best(db: &Connection, expression: &str, limit: usize) -> rusqlite::Result<Vec<f64>> {
+    db.prepare_cached("SELECT rank FROM search WHERE search MATCH ? ORDER BY rank LIMIT ?")?
+        .query_map(params![expression, limit as i64], |row| row.get(0))?
+        .collect()
+}
+
+fn any_of(words: &[(String, f64)]) -> String {
+    words
+        .iter()
+        .map(|(word, _)| format!("\"{word}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// Each distinct word with the most it can add to a row's score, rarest
+/// first. FTS5's BM25 gives a word `idf * tf * (k1 + 1) / (tf + ...)`, which
+/// stays below `idf * (k1 + 1)`, and gives a word in more than half the rows
+/// an `idf` of one millionth.
+fn ceilings(db: &Connection, n: u64, words: &[&str]) -> rusqlite::Result<Vec<(String, f64)>> {
+    let mut held = vec![];
+    for word in words {
+        if held.iter().any(|(known, _): &(String, u64)| known == word) {
+            continue;
+        }
+        let rows: Option<u64> = db
+            .prepare_cached("SELECT doc FROM temp.search_vocabulary WHERE term = ?")?
+            .query_row([word], |row| row.get(0))
+            .optional()?;
+        held.push((word.to_string(), rows.unwrap_or(0)));
+    }
+    held.sort_by_key(|(_, rows)| *rows);
+    Ok(held
+        .into_iter()
+        .map(|(word, rows)| {
+            let idf = ((n as f64 - rows as f64 + 0.5) / (rows as f64 + 0.5)).ln();
+            (word, 2.2 * if idf <= 0.0 { 1e-6 } else { idf })
+        })
+        .collect())
+}
+
+/// The best `limit` rows that hold any of the words, without reading the
+/// list of a word that cannot change them. The rows that hold one of the
+/// rarest words are scored in full. Where the last of the best of them
+/// scores above what the other words together can give a row, no row
+/// without a rare word is among the best, and the lists of the other words
+/// were read only at the rows the rare words named. Otherwise the next
+/// word joins the rare ones. Returns the scores and how many words' lists
+/// were read whole.
+fn best_skipping(
+    db: &Connection,
+    words: &[(String, f64)],
+    limit: usize,
+) -> rusqlite::Result<(Vec<f64>, usize)> {
+    for count in 1..words.len() {
+        let (rare, frequent) = words.split_at(count);
+        let (rare, others) = (any_of(rare), any_of(frequent));
+        let mut scores = best(db, &format!("({rare}) AND ({others})"), limit)?;
+        scores.extend(best(db, &format!("({rare}) NOT ({others})"), limit)?);
+        scores.sort_by(f64::total_cmp);
+        scores.truncate(limit);
+        let ceiling = frequent.iter().map(|(_, most)| most).sum::<f64>();
+        if scores.len() == limit && -scores[limit - 1] > ceiling {
+            return Ok((scores, count));
+        }
+    }
+    Ok((best(db, &any_of(words), limit)?, words.len()))
+}
+
+/// What a bound on the rows a search returns buys a search for any of its
+/// words: every match scored, against the lists of the frequent words
+/// skipped. The two give the same scores, which the first queries check.
+fn top(db: &Connection, n: u64, figure: &str, queries: &[Vec<(String, f64)>]) -> Result<()> {
+    let mut counts = queries
+        .iter()
+        .take(10)
+        .map(|words| {
+            db.query_row(
+                "SELECT count(*) FROM search WHERE search MATCH ?",
+                [any_of(words)],
+                |row| row.get::<_, u64>(0),
+            )
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    counts.sort_unstable();
+    let matches = json!({
+        "matches_median": counts[counts.len() / 2],
+        "matches_max": counts[counts.len() - 1],
+    });
+    for limit in [50, 1000] {
+        let mut every = Series::default();
+        let mut skipping = Series::default();
+        let mut whole = 0;
+        for (index, words) in queries.iter().enumerate() {
+            let start = Instant::now();
+            let all = best(db, &any_of(words), limit)?;
+            every.ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            let start = Instant::now();
+            let (kept, lists) = best_skipping(db, words, limit)?;
+            skipping.ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            whole += lists;
+            if index < 10 {
+                let same = all.len() == kept.len()
+                    && all.iter().zip(&kept).all(|(a, b)| (a - b).abs() < 1e-9);
+                if !same {
+                    return Err(format!("The two searches for {words:?} differ").into());
+                }
+            }
+        }
+        let mut extra = matches.clone();
+        extra["limit"] = limit.into();
+        report(&format!("{figure}.every_match"), n, &every, extra.clone());
+        extra["lists_read_whole_mean"] = round(whole as f64 / queries.len() as f64).into();
+        report(&format!("{figure}.frequent_words_skipped"), n, &skipping, extra);
+    }
+    Ok(())
+}
+
 fn search(db: &Connection, n: u64, options: &Options, random: &mut Random) -> Result<()> {
     let ranked = format!(
         "SELECT {COLUMNS} FROM search JOIN messages m ON m.id = search.rowid \
@@ -570,6 +691,62 @@ fn search(db: &Connection, n: u64, options: &Options, random: &mut Random) -> Re
         );
     }
 
+    // The same two searches for the 1,000 best rows.
+    let ranked_1000 = ranked.replace("LIMIT 50", "LIMIT 1000");
+    report(
+        "search.subject_words.ranked_1000",
+        n,
+        &sample(db, &ranked_1000, 20, |index| [subjects[index].clone()])?,
+        json!({}),
+    );
+    report(
+        "search.common_words.ranked_1000",
+        n,
+        &sample(db, &ranked_1000, 5, |_| [common.clone()])?,
+        json!({"matches": held}),
+    );
+
+    // The frequent words again, scoring only the newest matches. The window
+    // is then the best of the rows scored and not the best of the matches.
+    for scored in [1_000, 10_000] {
+        let mut series = Series::default();
+        for _ in 0..20 {
+            let start = Instant::now();
+            let mut scores: Vec<f64> = db
+                .prepare_cached(
+                    "SELECT bm25(search) FROM search WHERE search MATCH ? \
+                     ORDER BY rowid DESC LIMIT ?",
+                )?
+                .query_map(params![common, scored], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            scores.sort_by(f64::total_cmp);
+            scores.truncate(50);
+            std::hint::black_box(&scores);
+            series.ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        report(
+            "search.common_words.newest_scored",
+            n,
+            &series,
+            json!({"matches": held, "scored": scored}),
+        );
+    }
+
+    // A search for any of its words, with and without the bound on the rows
+    // it returns put to use.
+    db.execute_batch(
+        "CREATE VIRTUAL TABLE temp.search_vocabulary USING fts5vocab(main, search, row)",
+    )?;
+    let mut any = vec![];
+    for query in subjects.iter().take(20) {
+        let words = query.split(' ').map(|word| word.trim_matches('"')).collect::<Vec<_>>();
+        any.push(ceilings(db, n, &words)?);
+    }
+    top(db, n, "search.any.subject_words", &any)?;
+    let words = common.split(' ').map(|word| word.trim_matches('"')).collect::<Vec<_>>();
+    let frequent = ceilings(db, n, &words)?;
+    top(db, n, "search.any.common_words", &vec![frequent; 3])?;
+
     // A prefix that 1,000 tokens begin with, each in one message.
     let prefix = |random: &mut Random| {
         let token = Message::rare_token(1 + random.below(n));
@@ -605,7 +782,17 @@ impl Fresh {
     }
 }
 
-fn rate(figure: &str, n: u64, db: &mut Connection, fresh: &mut Fresh, size: usize, rows: usize, upkeep: Upkeep) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn rate(
+    figure: &str,
+    n: u64,
+    db: &mut Connection,
+    fresh: &mut Fresh,
+    size: usize,
+    rows: usize,
+    upkeep: Upkeep,
+    round_of_four: usize,
+) -> Result<()> {
     let (mut seconds, mut text) = (0.0, 0u64);
     for _ in 0..rows / size {
         let batch = fresh.take(size);
@@ -618,6 +805,7 @@ fn rate(figure: &str, n: u64, db: &mut Connection, fresh: &mut Fresh, size: usiz
         figure,
         n,
         json!({
+            "round": round_of_four,
             "rows_per_transaction": size,
             "text_index": upkeep.text,
             "kept_relation": upkeep.conversations,
@@ -652,52 +840,91 @@ fn writes(options: &Options) -> Result<()> {
     }
     report("write.one_message", n, &one, json!({}));
 
-    // A changed subject, found by key. A contentless text index takes the
-    // row's other indexed fields again, so the second form reads the body.
+    // A changed subject, found by key. The text index removes a row's
+    // entries by the text as it was (SEARCH-16). The second form removes and
+    // writes the subject's entries alone. The third does so for every
+    // field, which reads the body, and leaves the token counts FTS5 keeps
+    // for the row complete.
     let mut header = Series::default();
+    let mut changed = Series::default();
     let mut indexed = Series::default();
-    for index in 0..600 {
+    for index in 0..900 {
         let key = format!("msg-{:07}", 1 + random.below(n));
         let subject = format!("changed subject {index}");
         let start = Instant::now();
         let tx = db.transaction()?;
-        if index % 2 == 0 {
+        if index % 3 == 0 {
             tx.prepare_cached("UPDATE messages SET subject = ? WHERE key = ?")?
                 .execute(params![subject, key])?;
         } else {
-            let (id, sender): (u64, String) = tx
-                .prepare_cached("SELECT id, sender FROM messages WHERE key = ?")?
-                .query_row([&key], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            let body: String = tx
-                .prepare_cached("SELECT body FROM bodies WHERE id = ?")?
-                .query_row([id], |row| row.get(0))?;
+            let (id, sender, was): (u64, String, String) = tx
+                .prepare_cached("SELECT id, sender, subject FROM messages WHERE key = ?")?
+                .query_row([&key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
             tx.prepare_cached("UPDATE messages SET subject = ? WHERE id = ?")?
                 .execute(params![subject, id])?;
-            tx.prepare_cached(
-                "UPDATE search SET subject = ?, body = ?, sender = ? WHERE rowid = ?",
-            )?
-            .execute(params![subject, body, sender, id])?;
+            if index % 3 == 1 {
+                tx.prepare_cached(
+                    "INSERT INTO search (search, rowid, subject, body, sender) \
+                     VALUES ('delete', ?, ?, NULL, NULL)",
+                )?
+                .execute(params![id, was])?;
+                tx.prepare_cached("INSERT INTO search (rowid, subject) VALUES (?, ?)")?
+                    .execute(params![id, subject])?;
+            } else {
+                let body: String = tx
+                    .prepare_cached("SELECT body FROM bodies WHERE id = ?")?
+                    .query_row([id], |row| row.get(0))?;
+                tx.prepare_cached(
+                    "INSERT INTO search (search, rowid, subject, body, sender) \
+                     VALUES ('delete', ?, ?, ?, ?)",
+                )?
+                .execute(params![id, was, body, sender])?;
+                tx.prepare_cached(
+                    "INSERT INTO search (rowid, subject, body, sender) VALUES (?, ?, ?, ?)",
+                )?
+                .execute(params![id, subject, body, sender])?;
+            }
         }
         tx.commit()?;
-        let series = if index % 2 == 0 {
-            &mut header
-        } else {
-            &mut indexed
+        let series = match index % 3 {
+            0 => &mut header,
+            1 => &mut changed,
+            _ => &mut indexed,
         };
         series.ms.push(start.elapsed().as_secs_f64() * 1000.0);
     }
     report("write.update_by_key.row_only", n, &header, json!({}));
-    report("write.update_by_key.with_text_index", n, &indexed, json!({}));
+    report(
+        "write.update_by_key.with_text_index.changed_field",
+        n,
+        &changed,
+        json!({}),
+    );
+    report(
+        "write.update_by_key.with_text_index.every_field",
+        n,
+        &indexed,
+        json!({}),
+    );
 
     // The machine's load varies from second to second, so each comparison
     // runs in alternating rounds and every round is printed.
-    for _ in 0..4 {
+    for round_of_four in 1..=4 {
         for (size, rows) in [(1, 100), (10, 500), (100, 2_000), (1_000, 4_000)] {
-            rate("write.rate", n, &mut db, &mut fresh, size, rows, FULL)?;
+            rate(
+                "write.rate",
+                n,
+                &mut db,
+                &mut fresh,
+                size,
+                rows,
+                FULL,
+                round_of_four,
+            )?;
         }
     }
     // What each kept structure costs a bulk write.
-    for _ in 0..4 {
+    for round_of_four in 1..=4 {
         for (figure, text, conversations) in [
             ("write.rate.all_kept", true, true),
             ("write.rate.no_kept_relation", true, false),
@@ -707,7 +934,16 @@ fn writes(options: &Options) -> Result<()> {
                 text,
                 conversations,
             };
-            rate(figure, n, &mut db, &mut fresh, 100, 2_000, upkeep)?;
+            rate(
+                figure,
+                n,
+                &mut db,
+                &mut fresh,
+                100,
+                2_000,
+                upkeep,
+                round_of_four,
+            )?;
         }
     }
 
