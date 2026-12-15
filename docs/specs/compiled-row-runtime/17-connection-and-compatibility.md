@@ -146,6 +146,8 @@ after `open`, and the server reads them only after it has sent `welcome`.
   expiry, a nonce for renewal, the retry window
   ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again)), the
   limits the server applies to the session (the largest message, the
+  largest event and the largest value of
+  [CALL-30](20-invocation-and-outcomes.md#what-an-outcome-holds), the
   largest window, and the rates of
   [SERVER-24](11-server-host.md#the-sequencers-queue)), a keyed token for
   requests outside the socket (CONN-13), and a signature by the
