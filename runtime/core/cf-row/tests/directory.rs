@@ -74,7 +74,14 @@ impl Server {
     /// and ends on a difference.
     fn checking_loads() -> Self {
         let dir = Self::deployed(9, json!({}));
-        Self::launch_with(dir, 9, "in-process", &[("CF_ROW_CHECK_LOADS", "1")])
+        Self::launch_with(dir, 9, "in-process", Some(true))
+    }
+
+    /// A server whose reads load only what their views read, whatever the
+    /// test process was started with, for a test that counts those loads.
+    fn counting_loads() -> Self {
+        let dir = Self::deployed(9, json!({}));
+        Self::launch_with(dir, 9, "in-process", Some(false))
     }
 
     fn deployed(deployment: u8, policy: Value) -> TempDir {
@@ -101,20 +108,27 @@ impl Server {
     }
 
     fn launch_mode(dir: TempDir, deployment: u8, mode: &str) -> Self {
-        Self::launch_with(dir, deployment, mode, &[])
+        Self::launch_with(dir, deployment, mode, None)
     }
 
-    fn launch_with(dir: TempDir, deployment: u8, mode: &str, settings: &[(&str, &str)]) -> Self {
+    /// `check_loads` sets or removes `CF_ROW_CHECK_LOADS` for the server, and
+    /// `None` leaves it as the test process has it.
+    fn launch_with(dir: TempDir, deployment: u8, mode: &str, check_loads: Option<bool>) -> Self {
         let root = dir.path();
+        let mut command = Command::new(binary());
+        match check_loads {
+            Some(true) => command.env("CF_ROW_CHECK_LOADS", "1"),
+            Some(false) => command.env_remove("CF_ROW_CHECK_LOADS"),
+            None => &mut command,
+        };
         let process = Process(
-            Command::new(binary())
+            command
                 .args(["--compile-mode", mode])
                 .arg(root.join("config.json"))
                 .env_remove("CF_ROW_AUTHORITY")
                 .env("TOKIO_WORKER_THREADS", "2")
                 .env("CF_ROW_SIGNING_SEED_FILE", root.join("seed"))
                 .env("CF_ROW_WORK_LOG", root.join("work.jsonl"))
-                .envs(settings.iter().copied())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -1897,7 +1911,7 @@ fn rows_read(s: &Server, kind: &str, step: impl FnOnce()) -> u64 {
 
 #[test]
 fn a_request_reads_only_the_relations_it_names() {
-    let s = Server::start();
+    let s = Server::counting_loads();
     let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
     fs::write(s.dir.path().join("main.tsx"), APART).unwrap();
     let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
