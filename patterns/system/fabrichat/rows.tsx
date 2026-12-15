@@ -45,6 +45,7 @@ interface Body {
   text: AuthoredByCurrentUser<
     WritePolicyAnyOf<string, [
       TrustedActionWrite<unknown, typeof submit>,
+      TrustedActionWrite<unknown, typeof saveEdit>,
       TrustedActionWrite<unknown, typeof obliterate>,
     ]>
   >;
@@ -126,12 +127,26 @@ export interface Chat {
   thread?: PerUser<Message>;
   quote?: PerUser<Message>;
   picked?: PerUser<Card>;
-  editing?: PerUser<Message>;
+  editing?: PerSession<Message>;
   pending?: PerUser<Message>;
   strip: PerUser<Default<boolean, false>>;
   replyDraft: PerSession<Default<string, "">>;
   draft: PerSession<Default<string, "">>;
 }
+
+/** Lists the verified Home profile once, only on an explicit room join. */
+export const joinAsViewer = handler<
+  void,
+  Pick<Chat, "current" | "members" | "profile">
+>((_, s, { issuer }) => {
+  const name = displayName(s.profile, issuer);
+  const room = s.current;
+  if (
+    name === "" ||
+    s.members.some((p) => p.room === room && p.actor === issuer)
+  ) return;
+  s.members.push({ room, actor: issuer, name });
+});
 
 /** A text control supplies its new value under detail. */
 export interface Change {
@@ -247,10 +262,53 @@ type Submission = Pick<
   | "reactions"
   | "picked"
   | "cards"
-  | "members"
   | "quote"
   | "thread"
 >;
+
+/** Closes only the editor for the committed message. */
+export function finishEdit(
+  s: PatternState<Pick<Chat, "editing" | "draft">>,
+  target: Message,
+) {
+  target.edited = true;
+  // The signed template binds the selected row even when its labeled session
+  // reference is absent from the event. Preserve a different open editor.
+  if (s.editing === undefined || s.editing === target) {
+    s.editing = undefined;
+    s.draft = "";
+  }
+}
+
+type EditState = Pick<
+  Chat,
+  "editing" | "draft" | "messages" | "current" | "profile" | "pending"
+>;
+
+/** Binds the signed save to the displayed row even if the selection changes. */
+export const saveEdit: (s: EditState) => Verb<{ message: Message }> = handler<
+  { message: Message },
+  EditState
+>(
+  ({ message }, s, { issuer }) => {
+    if (displayName(s.profile, issuer) === "") {
+      throw new Error("Set a profile first.");
+    }
+    if (s.pending !== undefined) throw new Error("Finish removal first.");
+    const body = message.body;
+    if (
+      body === undefined || body.author !== issuer ||
+      !s.messages.includes(message) || message.room !== s.current ||
+      message.status !== "live"
+    ) throw new Error("Only the author can edit.");
+    if (
+      s.draft.trim() === "" && message.card === undefined &&
+      message.file === undefined
+    ) throw new Error("Empty message.");
+    body.text = s.draft;
+    finishEdit(s, message);
+  },
+);
 
 /** Checks the issuer for every change to an authored message. */
 export const submit: (state: Submission) => Verb<Write> = handler<
@@ -267,9 +325,12 @@ export const submit: (state: Submission) => Verb<Write> = handler<
     if (name.trim() === "") {
       throw new Error("Set a profile first.");
     }
-    const edit = erase ? s.pending : s.editing;
-    if (erase && edit === undefined) throw new Error("Choose a message.");
-    if (edit !== undefined) {
+    if (!erase && s.editing !== undefined) {
+      throw new Error("Finish editing first.");
+    }
+    if (erase) {
+      const edit = s.pending;
+      if (edit === undefined) throw new Error("Choose a message.");
       const body = edit.body;
       if (body === undefined) throw new Error("No author.");
       if (inThread) throw new Error("Finish editing before replying.");
@@ -277,76 +338,62 @@ export const submit: (state: Submission) => Verb<Write> = handler<
         !s.messages.includes(edit) || edit.room !== key ||
         body.author !== issuer || edit.status !== "live"
       ) throw new Error("Only the author can edit.");
-      if (erase) {
-        body.text = "";
-        edit.status = "deleted";
-        edit.card = undefined;
-        if (edit.file !== undefined) s.files.remove(edit.file);
-        edit.file = undefined;
-        edit.quote = undefined;
-        edit.edited = false;
-        s.pending = undefined;
-        for (const reaction of s.reactions.filter((r) => r.message === edit)) {
-          s.reactions.remove(reaction);
-        }
-        return;
+      body.text = "";
+      edit.status = "deleted";
+      edit.card = undefined;
+      if (edit.file !== undefined) s.files.remove(edit.file);
+      edit.file = undefined;
+      edit.quote = undefined;
+      edit.edited = false;
+      s.pending = undefined;
+      for (const reaction of s.reactions.filter((r) => r.message === edit)) {
+        s.reactions.remove(reaction);
       }
-      if (
-        text.trim() === "" && edit.card === undefined && edit.file === undefined
-      ) {
-        throw new Error("Empty message.");
-      }
-      body.text = text;
-      edit.edited = true;
-      s.editing = undefined;
-    } else {
-      const root = inThread ? s.thread : undefined;
-      const quote = inThread ? undefined : s.quote;
-      const card = inThread ? undefined : s.picked;
-      const upload = inThread ? undefined : s.uploads.at(0);
-      if (text.trim() === "" && card === undefined && upload === undefined) {
-        throw new Error("Empty message.");
-      }
-      if (
-        card !== undefined &&
-        (!s.cards.includes(card) || card.room !== key)
-      ) throw new Error("Attachment unavailable.");
-      if (
-        inThread &&
-        (root === undefined || !s.messages.includes(root) ||
-          root.room !== key || root.root !== undefined)
-      ) throw new Error("Unknown thread.");
-      if (
-        quote !== undefined &&
-        (!s.messages.includes(quote) || quote.room !== key ||
-          quote.status !== "live" || (quote !== root && quote.root !== root))
-      ) throw new Error("Invalid quote.");
-      if (!s.members.some((p) => p.room === key && p.actor === issuer)) {
-        s.members.push({ room: key, actor: issuer, name });
-      }
-      if (root !== undefined) root.replies = root.replies + 1;
-      // Read the occurrence created in this transaction to link the timeline row.
-      s.bodies.push({ name, author: issuer, text });
-      const body = s.bodies.at(-1);
-      if (body === undefined) throw new Error("No body.");
-      if (upload !== undefined) {
-        s.files.push({ name: upload.name, file: upload.file });
-        s.uploads.remove(upload);
-      }
-      s.messages.push({
-        file: upload === undefined ? undefined : s.files.at(-1),
-        replies: 0,
-        room: key,
-        body,
-        sent: time,
-        stamp: "Just now",
-        edited: false,
-        status: "live",
-        root,
-        quote,
-        card,
-      });
+      return;
     }
+    const root = inThread ? s.thread : undefined;
+    const quote = inThread ? undefined : s.quote;
+    const card = inThread ? undefined : s.picked;
+    const upload = inThread ? undefined : s.uploads.at(0);
+    if (text.trim() === "" && card === undefined && upload === undefined) {
+      throw new Error("Empty message.");
+    }
+    if (
+      card !== undefined &&
+      (!s.cards.includes(card) || card.room !== key)
+    ) throw new Error("Attachment unavailable.");
+    if (
+      inThread &&
+      (root === undefined || !s.messages.includes(root) ||
+        root.room !== key || root.root !== undefined)
+    ) throw new Error("Unknown thread.");
+    if (
+      quote !== undefined &&
+      (!s.messages.includes(quote) || quote.room !== key ||
+        quote.status !== "live" || (quote !== root && quote.root !== root))
+    ) throw new Error("Invalid quote.");
+    if (root !== undefined) root.replies = root.replies + 1;
+    // Read the occurrence created in this transaction to link the timeline row.
+    s.bodies.push({ name, author: issuer, text });
+    const body = s.bodies.at(-1);
+    if (body === undefined) throw new Error("No body.");
+    if (upload !== undefined) {
+      s.files.push({ name: upload.name, file: upload.file });
+      s.uploads.remove(upload);
+    }
+    s.messages.push({
+      file: upload === undefined ? undefined : s.files.at(-1),
+      replies: 0,
+      room: key,
+      body,
+      sent: time,
+      stamp: "Just now",
+      edited: false,
+      status: "live",
+      root,
+      quote,
+      card,
+    });
     if (!inThread) {
       s.picked = undefined;
       s.quote = undefined;
@@ -424,7 +471,7 @@ export const retitle: (s: TitleState) => Verb<Change> = handler<
 
 type ReactionState = Pick<
   Chat,
-  "current" | "messages" | "reactions" | "members" | "profile"
+  "current" | "messages" | "reactions" | "profile"
 >;
 type ReactionEvent = { message: Message; emoji: string };
 /** Toggles one issuer’s reaction to a live message. */
@@ -448,10 +495,6 @@ export const react: (s: ReactionState) => Verb<ReactionEvent> = handler<
     );
     if (old !== undefined) s.reactions.remove(old);
     else {
-      const key = s.current;
-      if (!s.members.some((p) => p.room === key && p.actor === issuer)) {
-        s.members.push({ room: s.current, actor: issuer, name });
-      }
       s.reactions.push({ message: m, actor: issuer, emoji });
     }
   },
