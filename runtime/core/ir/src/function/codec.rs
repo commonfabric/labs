@@ -1,6 +1,6 @@
 //! Canonical bytes for the pure scalar-function section.
 
-use commonfabric_core_oplib::text::Text;
+use commonfabric_core_oplib::text::{MAX_STRING_UNITS, Text};
 use sha2::{Digest, Sha256};
 
 use crate::integer;
@@ -14,7 +14,6 @@ const HEADER: &[u8] = b"CRSF\x01";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LIST: usize = 1_024;
 const MAX_DEPTH: usize = 32;
-const MAX_STRING: usize = 32_768;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -107,7 +106,7 @@ impl Writer {
             Value::Int(value) => self.unsigned(integer::zigzag_encode(*value)),
             Value::Number(bits) => self.bytes(&number(*bits)?.to_be_bytes()),
             Value::String(units) => {
-                if units.len() > MAX_STRING {
+                if units.len() > MAX_STRING_UNITS {
                     return Err(Error::Size);
                 }
                 let text = Text::from_utf16(units);
@@ -275,13 +274,13 @@ impl<'a> Reader<'a> {
             ))?),
             Type::String => {
                 let bytes = self.unsigned()?;
-                if bytes > (MAX_STRING * 3) as u64 {
+                if bytes > (MAX_STRING_UNITS * 3) as u64 {
                     return Err(Error::Size);
                 }
                 let text =
                     Text::from_index_key(self.bytes(bytes as usize)?).map_err(|_| Error::Text)?;
                 let units = text.to_utf16();
-                if units.len() > MAX_STRING {
+                if units.len() > MAX_STRING_UNITS {
                     return Err(Error::Size);
                 }
                 Value::String(units)

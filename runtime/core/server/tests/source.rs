@@ -2945,3 +2945,182 @@ async fn t_call_23_replays_a_refusal_instead_of_running_corrected_arguments() {
         server.close().await;
     }
 }
+
+#[tokio::test]
+async fn t_server_4_t_core_19_text_value_at_the_limit() {
+    use commonfabric_core_exec::{Datum, Value};
+    use commonfabric_core_kernel::LabelDictionary;
+
+    let source = r#"
+import {pattern,handler,UI,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Item { body: string }
+interface State { needle: Default<string, "quartz">; items: Default<Item[], []> }
+const add = handler<{ text: string }, State>((event, s) => {
+    s.items.push({ body: event.text });
+});
+export const Notes = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    [UI]: <div>{searchText(s.items, s.needle, { fields: r => [r.body] })
+        .slice(0, 10).map(hit => <p>{hit.row.body}</p>)}</div>
+}));
+"#;
+    let request = CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    };
+    let compiled = match commonfabric_core_compiler::compile_in_process(&request) {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            ..
+        } => plan,
+        CompileResponse::Rejected(errors) => panic!("{errors:?}"),
+        _ => panic!("Expected a compiled pattern"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let lock = compiled.updated_lock;
+    let view = lock.views.active["entry#Notes.[UI]"];
+    fs::write(
+        root.join(format!("{}.plan", hex(&hash.0))),
+        compiled.plan_bytes,
+    )
+    .unwrap();
+    installed::create(root, 7, &key(1), &plan);
+    // Half the WAL bound is available to one commit. On small stores, give
+    // the argument log, row blob and search postings 8 MiB in this test space.
+    if commonfabric_core_store::binding::WAL_PAGE_BOUND / 2 * 4096 < 8 * 1024 * 1024 {
+        rusqlite::Connection::open(installed::path(root, 7))
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode=DELETE; PRAGMA page_size=16384; VACUUM;")
+            .unwrap();
+    }
+    installed::seed(
+        root,
+        7,
+        &plan,
+        PlanAssets::catalog(root, hash, &[]).unwrap(),
+        &[1],
+        Bootstrap {
+            inputs: singleton_inputs(&lock),
+            ..Default::default()
+        },
+    );
+    let (addr, stop, task) = installed::serve(root).await;
+    let (mut socket, _) = connect_view(addr, 7, hash, 1, false, view).await;
+    let (&handler, def) = plan
+        .handlers
+        .iter()
+        .find(|(_, h)| h.exported_verb.is_some())
+        .unwrap();
+    let TypeDef::Row { fields } = &plan.types[def.argument_row_type.0 as usize] else {
+        panic!()
+    };
+    let field = fields.keys().next().unwrap().0;
+    let body = format!("{} quartz.", "example ".repeat(1_048_576 / 8 - 1));
+    assert_eq!(body.len(), 1_048_576);
+    let event = |socket: &Socket, id, text: &str| {
+        let mut event = browser_event(socket, 7, hash, &[id; 32]);
+        event.handler = handler;
+        event.arguments = [(
+            field,
+            Datum::new(Value::Text(text.into()), LabelDictionary::new().public()),
+        )]
+        .into();
+        Core::encode_event(&event).unwrap()
+    };
+    let encoded = event(&socket, 1, &body);
+    let ClientMessage::Event(mut oversized) = ClientMessage::decode(&encoded).unwrap() else {
+        panic!()
+    };
+    assert!(
+        oversized.arguments[13..]
+            .iter()
+            .copied()
+            .eq(body.encode_utf16().flat_map(u16::to_le_bytes))
+    );
+    socket.send(Message::Binary(encoded.into())).await.unwrap();
+    let ServerMessage::Frame(frame) = receive(&mut socket).await else {
+        panic!()
+    };
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{:?}",
+        frame.outcomes
+    );
+    // Skip the field count and id. Compare the entire tagged UTF-16 value.
+    let expected = oversized.arguments[8..].to_vec();
+    let needle = expected.as_slice();
+    assert!(
+        frame
+            .deltas
+            .iter()
+            .any(|d| d.delta.windows(needle.len()).any(|w| w == needle))
+    );
+    // Bypass the client-side check to exercise server admission.
+    oversized.client_event_id = vec![2; 32];
+    oversized.arguments[9..13].copy_from_slice(&1_048_577u32.to_le_bytes());
+    oversized.arguments.extend(65u16.to_le_bytes());
+    socket
+        .send(Message::Binary(
+            ClientMessage::Event(oversized).encode().unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let refusal = outcome(&mut socket, &[2; 32]).await;
+    assert!(
+        matches!(&refusal, Outcome::Refused { reason } if reason.class() == ReasonClass::Invalid),
+        "{refusal:?}"
+    );
+    let follow = event(&socket, 3, "unrelated");
+    socket.send(Message::Binary(follow.into())).await.unwrap();
+    assert!(matches!(
+        outcome(&mut socket, &[3; 32]).await,
+        Outcome::Committed { .. }
+    ));
+    drop(socket);
+    // A new subscription searches both rows. Only the last word matches.
+    let (reader, first) = connect_view(addr, 7, hash, 1, true, view).await;
+    let paint = first.changes.as_ref().unwrap();
+    assert!(paint.windows(needle.len() - 1).any(|w| w == &needle[1..]));
+    let other: Vec<_> = "unrelated"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert!(!paint.windows(other.len()).any(|w| w == other));
+    let verified = Core::default().deliver(&ServerMessage::First(first).encode().unwrap());
+    assert!(verified.starts_with(b"CRAB\x01\0"));
+    drop(reader);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let db = rusqlite::Connection::open(installed::path(root, 7)).unwrap();
+    assert!(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blobs WHERE bytes = ?)",
+            [body.as_bytes()],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    drop(db);
+    let store = Store::open(installed::path(root, 7)).unwrap();
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation: RelationId(lock.relations.active["entry#Notes.items"]),
+    };
+    let rows = store
+        .reader()
+        .unwrap()
+        .read(|s| s.scan_relation(key))
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| {
+        row.fields
+            .values()
+            .any(|v| matches!(v, Stored::Text(bytes) if bytes == body.as_bytes()))
+    }));
+}

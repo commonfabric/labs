@@ -13,8 +13,8 @@ code units followed by those little-endian code units. An identifier is a blob
 of one to 65,536 bytes. A list has a u32 element count followed by its elements.
 An optional field has a flag byte and its value if the flag is one. Plan hashes
 and row identities are 32 raw bytes unless specified as blobs. Text is limited
-to 32,768 code units and lists to 65,536 elements. The value and instance codecs
-limit nesting to 32 levels.
+to 1,048,576 code units and lists to 65,536 elements. The value and instance
+codecs limit nesting to 32 levels.
 
 ## Session envelope (CONN-2, CONN-6)
 
@@ -35,6 +35,12 @@ The [view and event vectors](../server/tests/protocol-vectors.hex) cover
 subscribe (0), window (1), unsubscribe (2), event (3), first (4), frame (5),
 refusal (6), stream (7), and designateRoot (12). The
 [source vectors](tests/source.hex) cover the four kinds below.
+
+The first u32 in `welcome` tag 5 gives the message limit in bytes. Optional u32
+tags 10 and 11 give the event budget in sequencer input bytes and the value
+limit, respectively. For text, the value limit counts UTF-16 code units. Each
+unit occupies two wire bytes in addition to the field's four-byte count. A
+missing tag leaves that budget unspecified.
 
 ### Several sessions on one connection (CONN-24)
 
