@@ -1,0 +1,14 @@
+{
+  "class": "configuration",
+  "boundary": "gateway",
+  "message": "The run reached its limit on model requests.",
+  "detail": "40 of 40 requests were sent.",
+  "limit": "model-requests",
+  "owed": [
+    {
+      "receipt": {
+        "name": "order_receipt"
+      }
+    }
+  ]
+}

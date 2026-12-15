@@ -1,0 +1,14 @@
+{
+  "directory": "/var/lib/harness/exports/ses_7f3a",
+  "files": [
+    "snapshot.json",
+    "events.jsonl",
+    "transcript.jsonl",
+    "decisions.jsonl",
+    "handles.json",
+    "usage.json",
+    "reports.jsonl",
+    "outputs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "children/ses_91c2/snapshot.json"
+  ]
+}

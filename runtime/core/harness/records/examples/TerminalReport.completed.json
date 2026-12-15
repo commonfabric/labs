@@ -1,0 +1,83 @@
+{
+  "schema": {
+    "name": "TerminalReport",
+    "revision": 1
+  },
+  "session": "ses_7f3a",
+  "turn": "turn_1",
+  "run": "run_1",
+  "outcome": {
+    "state": "completed",
+    "result": {
+      "order": "Two sourdough loaves for Friday."
+    },
+    "message": "The order is placed and confirmed."
+  },
+  "started": 1797238801000,
+  "ended": 1797238895000,
+  "mode": "enforce-strict",
+  "reduced_assurance": [
+    {
+      "reason": "unvouched-provider",
+      "provider": "bakery"
+    }
+  ],
+  "usage": {
+    "direct": {
+      "records": 2,
+      "tokens": {
+        "input": 2150,
+        "output": 256,
+        "cache_read": 1024,
+        "cache_write": 96,
+        "reasoning": 64
+      },
+      "reported_cost": {
+        "absent": "incomplete-coverage"
+      },
+      "estimated_cost": {
+        "total": {
+          "amount": 0.0131,
+          "currency": "USD"
+        }
+      }
+    },
+    "with_children": {
+      "records": 3,
+      "tokens": {
+        "input": 2460,
+        "output": 300,
+        "cache_read": 1024,
+        "cache_write": 96,
+        "reasoning": 64
+      },
+      "reported_cost": {
+        "absent": "incomplete-coverage"
+      },
+      "estimated_cost": {
+        "absent": "unsupported-pricing"
+      }
+    }
+  },
+  "children": [
+    {
+      "call": "run_1:resp_3:0",
+      "session": "ses_91c2",
+      "run": "run_c1",
+      "profile": "research",
+      "state": "completed",
+      "records": "ses_91c2"
+    }
+  ],
+  "resources": [
+    {
+      "call": "run_1:resp_1:0",
+      "resource": {
+        "kind": "report",
+        "locator": "The file `flavors-2026-12-18.csv` in the endpoint's store.",
+        "retention": "Kept for 30 days.",
+        "removal": "Removed by `DELETE /reports/flavors-2026-12-18.csv`."
+      }
+    }
+  ]
+}

@@ -1,0 +1,89 @@
+{
+  "schema": {
+    "name": "UsageLedger",
+    "revision": 1
+  },
+  "session": "ses_7f3a",
+  "runs": [
+    {
+      "run": "run_1",
+      "records": [
+        {
+          "source": {
+            "attempt": "att_2"
+          },
+          "adapter": "responses",
+          "usage": {
+            "model": "example-large",
+            "tokens": {
+              "input": 1840,
+              "output": 212,
+              "cache_read": 1024,
+              "cache_write": 96,
+              "reasoning": 64
+            },
+            "reported_cost": {
+              "amount": 0.0123,
+              "currency": "USD"
+            },
+            "estimated_cost": {
+              "amount": 0.0131,
+              "currency": "USD",
+              "price_table": "deployment-prices",
+              "price_table_version": "2026-12-01"
+            }
+          }
+        },
+        {
+          "source": {
+            "call": "run_1:resp_1:0"
+          },
+          "usage": {
+            "model": "example-small",
+            "tokens": {
+              "input": 310,
+              "output": 44
+            }
+          }
+        }
+      ],
+      "totals": {
+        "direct": {
+          "records": 2,
+          "tokens": {
+            "input": 2150,
+            "output": 256,
+            "cache_read": 1024,
+            "cache_write": 96,
+            "reasoning": 64
+          },
+          "reported_cost": {
+            "absent": "incomplete-coverage"
+          },
+          "estimated_cost": {
+            "total": {
+              "amount": 0.0131,
+              "currency": "USD"
+            }
+          }
+        },
+        "with_children": {
+          "records": 3,
+          "tokens": {
+            "input": 2460,
+            "output": 300,
+            "cache_read": 1024,
+            "cache_write": 96,
+            "reasoning": 64
+          },
+          "reported_cost": {
+            "absent": "incomplete-coverage"
+          },
+          "estimated_cost": {
+            "absent": "unsupported-pricing"
+          }
+        }
+      }
+    }
+  ]
+}

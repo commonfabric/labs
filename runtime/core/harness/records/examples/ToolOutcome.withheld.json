@@ -1,0 +1,23 @@
+{
+  "disposition": {
+    "state": "withheld"
+  },
+  "raw": {
+    "inline": {
+      "prices": [
+        4.5,
+        5.25
+      ]
+    }
+  },
+  "label": {
+    "confidentiality": [
+      [
+        {
+          "service": "bakery-staff"
+        }
+      ]
+    ],
+    "integrity": []
+  }
+}

@@ -1,0 +1,3 @@
+{"session":"ses_7f3a","run":"run_1","kind":"model-part","body":{"attempt":"att_2","text":"I will look at "}}
+{"session":"ses_7f3a","run":"run_1","kind":"tool-call-started","body":{"call":"run_1:resp_1:0","tool":"list_flavors","input":{"text":"{}","bytes":2,"bound":2048}}}
+{"session":"ses_7f3a","run":"run_1","kind":"tool-progress","body":{"call":"run_1:resp_2:1","message":"Wrote 3 of 12 pages."}}

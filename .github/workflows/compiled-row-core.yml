@@ -96,6 +96,7 @@ jobs:
         run: |
           python3 -B check-test-catalog.py
           python3 -B -m unittest test_results.py floors/test_check_test_catalog.py
+          python3 -B harness/records/read_examples.py
 
       - name: Check formatting
         if: *build

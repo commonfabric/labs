@@ -1,0 +1,343 @@
+{
+  "schema": {
+    "name": "Snapshot",
+    "revision": 1
+  },
+  "session": "ses_7f3a",
+  "opened": 1797238800000,
+  "idempotency_key": "open-4412",
+  "profile_name": "assistant",
+  "profile": {
+    "instructions": "You help the bakery's customers place and track orders.",
+    "model": {
+      "gateway": "primary",
+      "model": "example-large",
+      "controls": {
+        "reasoning_effort": "medium"
+      },
+      "native_tools": [
+        "web_search"
+      ]
+    },
+    "limits": {
+      "model_requests": 40,
+      "tool_calls": 120,
+      "elapsed_ms": 900000,
+      "output_bytes": 4194304,
+      "context_tokens": 200000,
+      "cost": {
+        "amount": 2.5,
+        "currency": "USD"
+      }
+    },
+    "ceiling": {
+      "confidentiality": [
+        [
+          {
+            "user": "did:key:z6MkAda"
+          }
+        ]
+      ],
+      "integrity": []
+    },
+    "enforcement": "enforce-strict",
+    "context_replacement": {
+      "when": "at-share",
+      "share": 0.8
+    },
+    "providers": [
+      {
+        "name": "sandbox",
+        "source": {
+          "built_in": {
+            "provider": "sandbox",
+            "settings": {
+              "image": "default"
+            }
+          }
+        },
+        "trust": "mediator",
+        "required": true,
+        "tools": [
+          "run_command",
+          "read_file"
+        ]
+      },
+      {
+        "name": "bakery",
+        "source": {
+          "tool_endpoint": {
+            "connect": {
+              "unix": "/run/bakery/tools.sock"
+            },
+            "secret": {
+              "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            },
+            "spaces": [
+              "did:key:z6MkBakerySpace"
+            ],
+            "caller": {
+              "shop": "north",
+              "ticket": 4412
+            }
+          }
+        },
+        "trust": "unvouched",
+        "required": false,
+        "tools": [
+          "list_flavors",
+          "confirm_order"
+        ],
+        "default_label": {
+          "confidentiality": [
+            [
+              {
+                "user": "did:key:z6MkAda"
+              }
+            ]
+          ],
+          "integrity": []
+        },
+        "mediator": "bakery-server",
+        "destination": {
+          "kind": "tool-endpoint"
+        }
+      }
+    ],
+    "loop_tools": [
+      "finish",
+      "submit_result",
+      "report_progress",
+      "delegate"
+    ],
+    "child_profiles": [
+      "research"
+    ],
+    "mounts": [
+      {
+        "source": "/srv/bakery/workspace",
+        "target": "/workspace",
+        "writable": true
+      },
+      {
+        "source": "/srv/bakery/prices",
+        "target": "/prices",
+        "writable": false,
+        "label": {
+          "confidentiality": [
+            [
+              {
+                "service": "bakery-staff"
+              }
+            ]
+          ],
+          "integrity": []
+        }
+      }
+    ],
+    "working_directory": "/workspace",
+    "network": {
+      "posture": "constrained",
+      "destinations": [
+        "api.example.com:443"
+      ]
+    },
+    "skills": [
+      "order-forms"
+    ],
+    "owes": [
+      {
+        "result": {
+          "schema": {
+            "type": "object",
+            "properties": {
+              "order": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "order"
+            ]
+          }
+        }
+      },
+      {
+        "receipt": {
+          "name": "order_receipt"
+        }
+      }
+    ],
+    "owed_reminders": 2,
+    "attachments": {
+      "media_types": [
+        "image/png",
+        "image/jpeg"
+      ],
+      "max_bytes": 5242880
+    },
+    "idle_ms": 600000,
+    "pending_ms": 86400000
+  },
+  "model": {
+    "gateway": "primary",
+    "adapter": "responses",
+    "format": "openai-responses",
+    "model": "example-large",
+    "context_tokens": 200000,
+    "native_tools": [
+      "web_search"
+    ],
+    "controls": {
+      "reasoning_effort": "medium"
+    },
+    "compacts": true
+  },
+  "credential": {
+    "owner": "bakery-operations",
+    "source": "the harness's home"
+  },
+  "workspace": "/srv/bakery/workspace",
+  "providers": [
+    {
+      "name": "sandbox",
+      "state": {
+        "state": "opened"
+      },
+      "tools": [
+        {
+          "name": "run_command",
+          "title": "Run a command",
+          "description": "Runs a shell command in the sandbox.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "command": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ]
+          },
+          "effect": "change",
+          "concurrent": false,
+          "runs_in": "sandbox"
+        }
+      ]
+    },
+    {
+      "name": "bakery",
+      "state": {
+        "state": "opened"
+      },
+      "tools": [
+        {
+          "name": "list_flavors",
+          "title": "List flavors",
+          "description": "Lists the breads the bakery sells today.",
+          "input_schema": {
+            "type": "object",
+            "properties": {}
+          },
+          "effect": "read",
+          "concurrent": true,
+          "repeatable_for_ms": 60000,
+          "runs_in": "service"
+        },
+        {
+          "name": "confirm_order",
+          "title": "Confirm an order",
+          "description": "Asks the customer to confirm an order on their own device.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "order": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "order"
+            ]
+          },
+          "effect": "by-input",
+          "references": [
+            {
+              "pointer": "/order",
+              "kind": "order"
+            },
+            {
+              "pointer": "/attachment"
+            }
+          ],
+          "concurrent": false,
+          "runs_in": "service",
+          "owes": [
+            {
+              "receipt": {
+                "name": "order_receipt"
+              }
+            }
+          ],
+          "view_bytes": 16384
+        }
+      ],
+      "authority": "Addresses in the space did:key:z6MkBakerySpace."
+    }
+  ],
+  "tools": [
+    "run_command",
+    "list_flavors",
+    "confirm_order",
+    "finish",
+    "submit_result",
+    "report_progress",
+    "delegate"
+  ],
+  "reduced_assurance": [
+    {
+      "reason": "unvouched-provider",
+      "provider": "bakery"
+    }
+  ],
+  "attribution": {
+    "invoker": {
+      "value": "service",
+      "source": "caller"
+    },
+    "session": {
+      "value": "ses_7f3a",
+      "source": "harness"
+    },
+    "principal": {
+      "value": "host-3",
+      "source": "harness"
+    },
+    "command": {
+      "value": "serve",
+      "source": "harness"
+    },
+    "ci": {
+      "value": "actions:build:1182",
+      "source": "harness"
+    },
+    "dispatch": {
+      "value": "interactive",
+      "source": "caller"
+    },
+    "agent": {
+      "value": "none",
+      "source": "harness"
+    },
+    "service": {
+      "value": "bakery-web",
+      "source": "caller"
+    }
+  },
+  "caller": {
+    "ticket": 4412,
+    "shop": "north"
+  }
+}

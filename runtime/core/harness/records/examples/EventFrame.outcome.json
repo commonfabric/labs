@@ -1,0 +1,55 @@
+{
+  "event": {
+    "schema": {
+      "name": "Event",
+      "revision": 1
+    },
+    "id": "evt_0010",
+    "session": "ses_7f3a",
+    "position": 10,
+    "time": 1797238810000,
+    "turn": "turn_1",
+    "run": "run_1",
+    "kind": "tool-call-outcome",
+    "body": {
+      "record": {
+        "call": "run_1:resp_1:0",
+        "response": "resp_1",
+        "ordinal": 0,
+        "tool": "list_flavors",
+        "provider": "bakery",
+        "effect": "read",
+        "input": {
+          "text": "{}",
+          "bytes": 2,
+          "bound": 2048
+        },
+        "outcome": {
+          "disposition": {
+            "state": "ok"
+          },
+          "view": {
+            "text": "Today's breads: h_k3v9 and rye.",
+            "fields": {
+              "count": 2,
+              "first": "h_k3v9"
+            },
+            "attachments": [
+              {
+                "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "media_type": "image/png",
+                "bytes": 48213
+              }
+            ],
+            "cut": {
+              "shown_bytes": 16384,
+              "whole_bytes": 20112
+            }
+          }
+        },
+        "started": 1797238804000,
+        "ended": 1797238804400
+      }
+    }
+  }
+}

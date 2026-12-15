@@ -1,0 +1,698 @@
+//! The committed schemas and examples of the records crate (T-RUN-8), and
+//! the records crate's parts of T-RUN-7 and T-RUN-14.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+mod support;
+
+use std::{collections::BTreeMap, fs, path::PathBuf};
+
+use commonfabric_core_kernel as kernel;
+use harness_records::{
+    BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, INDEX_FILE, Label, METHODS, Message, Profile,
+    PromptEvidence, PromptRole, RECORDS, Request, Snapshot, bundle, index, label::KERNEL_FORMS,
+    reencode,
+};
+use serde_json::{Value, json};
+use support::{Marks, Validator};
+
+/// The variable that makes the schema test write the generated schemas.
+const WRITE: &str = "HARNESS_RECORDS_WRITE_SCHEMAS";
+
+fn crate_directory() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn committed(file: &str) -> Value {
+    let path = crate_directory().join("schemas").join(file);
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{} cannot be read: {error}", path.display()));
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The text a schema file is committed as.
+fn rendered(schema: &Value) -> String {
+    serde_json::to_string_pretty(schema).unwrap() + "\n"
+}
+
+/// Every committed example: the schema its file is named for, the file's
+/// name with the line for a file of lines, and the document's text.
+fn examples() -> Vec<(String, String, String)> {
+    let directory = crate_directory().join("examples");
+    let mut names: Vec<String> = fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    let mut examples = Vec::new();
+    for name in names {
+        let text = fs::read_to_string(directory.join(&name)).unwrap();
+        let schema = name.split('.').next().unwrap().to_string();
+        if name.ends_with(".jsonl") {
+            for (number, line) in text.lines().enumerate() {
+                examples.push((
+                    schema.clone(),
+                    format!("{name}:{}", number + 1),
+                    line.into(),
+                ));
+            }
+        } else {
+            assert!(name.ends_with(".json"), "{name} is not a JSON example");
+            examples.push((schema, name, text));
+        }
+    }
+    examples
+}
+
+#[test]
+fn t_run_8_generated_schemas_equal_the_committed_ones() {
+    let generated = [(BUNDLE_FILE, bundle()), (INDEX_FILE, index())];
+    if std::env::var_os(WRITE).is_some() {
+        for (file, schema) in &generated {
+            fs::write(
+                crate_directory().join("schemas").join(file),
+                rendered(schema),
+            )
+            .unwrap();
+        }
+        return;
+    }
+    for (file, schema) in &generated {
+        let path = crate_directory().join("schemas").join(file);
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            text == rendered(schema),
+            "`schemas/{file}` is not what the types generate. If the change to the types is \
+             meant, give each changed record its next revision in `src/lib.rs`, then run \
+             `{WRITE}=1 cargo test -p harness-records --test schemas` from `runtime/core` \
+             and commit the files it writes.",
+        );
+    }
+}
+
+#[test]
+fn t_run_8_the_index_lists_every_top_level_schema_of_the_bundle() {
+    let bundle = committed(BUNDLE_FILE);
+    let index = committed(INDEX_FILE);
+    for record in index["records"].as_array().unwrap() {
+        let name = record["name"].as_str().unwrap();
+        assert!(
+            bundle["$defs"].get(name).is_some(),
+            "{name} is not in the bundle"
+        );
+        assert!(record["revision"].as_u64().unwrap() >= 1);
+    }
+    assert_eq!(index["records"].as_array().unwrap().len(), RECORDS.len());
+}
+
+#[test]
+fn t_run_8_every_top_level_schema_has_an_example() {
+    let examples = examples();
+    for (name, _) in RECORDS {
+        assert!(
+            examples.iter().any(|(schema, _, _)| schema == name),
+            "`examples/` holds no `{name}.*.json` or `{name}.*.jsonl`",
+        );
+    }
+}
+
+#[test]
+fn t_run_8_every_example_validates_decodes_and_encodes_back_equal() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    for (schema, file, text) in examples() {
+        let document: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("{file} is not JSON: {error}"));
+        validator
+            .check(&schema, &document)
+            .unwrap_or_else(|refusal| panic!("{file} does not satisfy `{schema}`: {refusal}"));
+        let encoded = reencode(&schema, &text)
+            .unwrap_or_else(|error| panic!("{file} read as `{schema}`: {error}"));
+        let encoded: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(encoded, document, "{file} does not encode back to itself");
+    }
+}
+
+#[test]
+fn t_run_8_each_result_of_an_example_connection_is_its_methods_result() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    let mut methods = BTreeMap::new();
+    let mut results = 0;
+    for (schema, file, text) in examples() {
+        if schema != "Message" {
+            continue;
+        }
+        match serde_json::from_str::<Message>(&text).unwrap() {
+            Message::Request(request) => {
+                methods.insert(request.id.clone(), request.method.clone());
+            }
+            Message::Response(response) => {
+                let Ok(result) = &response.result else {
+                    continue;
+                };
+                let method = methods
+                    .get(&response.id)
+                    .unwrap_or_else(|| panic!("{file} is the response to no request before it"));
+                let method = METHODS.iter().find(|known| known.name == method).unwrap();
+                let document: Value = serde_json::from_str(result.text()).unwrap();
+                validator
+                    .check(method.result, &document)
+                    .unwrap_or_else(|refusal| {
+                        panic!("{file} is no result of `{}`: {refusal}", method.name)
+                    });
+                let encoded = reencode(method.result, result.text())
+                    .unwrap_or_else(|error| panic!("{file} read as `{}`: {error}", method.result));
+                let encoded: Value = serde_json::from_str(&encoded).unwrap();
+                assert_eq!(encoded, document, "{file}");
+                results += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        results,
+        METHODS.len(),
+        "the examples hold a result of every method"
+    );
+}
+
+#[test]
+fn t_run_8_the_examples_exercise_every_field_and_every_alternative() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    let mut exercised = Marks::new();
+    for (schema, _, text) in examples() {
+        let document: Value = serde_json::from_str(&text).unwrap();
+        exercised.extend(validator.check(&schema, &document).unwrap());
+    }
+    let missed: Vec<String> = validator
+        .positions(KERNEL_FORMS)
+        .difference(&exercised)
+        .cloned()
+        .collect();
+    assert!(
+        missed.is_empty(),
+        "no example exercises these positions of the schemas:\n{}",
+        missed.join("\n"),
+    );
+}
+
+//
+// Labels
+//
+
+fn atoms() -> Vec<kernel::Atom> {
+    use kernel::{Atom, RuntimeEnvironment};
+    let policy = kernel::PolicyRef {
+        module: [1; 32],
+        symbol: "release".into(),
+        digest: [2; 32],
+        space: [3; 32],
+    };
+    vec![
+        Atom::User("did:key:ada".into()),
+        Atom::Service("billing".into()),
+        Atom::DisplayableToUser("did:key:ada".into()),
+        Atom::Expires(1_800_000_000),
+        Atom::Ttl(3_600),
+        Atom::ModulePolicy(Box::new(policy)),
+        Atom::SpaceReader {
+            space: [4; 32],
+            principal: "did:key:bea".into(),
+        },
+        Atom::CustodySeal,
+        Atom::Runtime {
+            environment: RuntimeEnvironment::Local {
+                device_id: "laptop".into(),
+                platform: Some("macos".into()),
+                app_id: Some("console".into()),
+                attestation: Some("quote".into()),
+            },
+        },
+        Atom::Runtime {
+            environment: RuntimeEnvironment::Confidential {
+                tee: "sev".into(),
+                provider: "cloud".into(),
+                image_hash: "abc".into(),
+                attestation: "quote".into(),
+            },
+        },
+        Atom::Runtime {
+            environment: RuntimeEnvironment::Server {
+                operator: "ops".into(),
+                image_hash: Some("abc".into()),
+                attestation: Some("quote".into()),
+            },
+        },
+        Atom::Redacted { digest: [5; 32] },
+    ]
+}
+
+/// The name of an atom's variant. The match has no wildcard, so an atom the
+/// kernel adds stops this file from compiling until `atoms()` holds a sample
+/// of it.
+fn atom_variant(atom: &kernel::Atom) -> &'static str {
+    use kernel::Atom;
+    match atom {
+        Atom::User(_) => "user",
+        Atom::Service(_) => "service",
+        Atom::DisplayableToUser(_) => "displayable_to_user",
+        Atom::Expires(_) => "expires",
+        Atom::Ttl(_) => "ttl",
+        Atom::ModulePolicy(_) => "module_policy",
+        Atom::SpaceReader { .. } => "space_reader",
+        Atom::CustodySeal => "custody_seal",
+        Atom::Runtime { .. } => "runtime",
+        Atom::Redacted { .. } => "redacted",
+    }
+}
+
+fn influence() -> kernel::PromptSlotInfluence {
+    kernel::PromptSlotInfluence {
+        role: kernel::PromptSlotRole::DirectCommand,
+        kernel_name: "harness".into(),
+        surface: "console".into(),
+        subject: "did:key:ada".into(),
+        event_id: Some("event-1".into()),
+        slot_digest: [6; 32],
+        value_digest: [7; 32],
+        snapshot_digest: Some([8; 32]),
+        target_path: Some("prompt".into()),
+    }
+}
+
+fn integrity_atoms() -> Vec<kernel::IntegrityAtom> {
+    use kernel::{ExternalIngest, IntegrityAtom};
+    let received_at = || "2026-12-14T09:00:00Z".to_string();
+    // A chain is built by the kernel alone, so the sample is decoded from the
+    // form the kernel writes.
+    let transformed = serde_json::from_value(json!({ "transformed_by": { "chain": [
+        { "verified": { "code_hash": vec![9; 32], "operation": "summarize" } },
+        "custody_seal",
+    ] } }))
+    .unwrap();
+    vec![
+        transformed,
+        IntegrityAtom::PolicyCertified {
+            policy_id: "safety".into(),
+            enforcer: Some(kernel::Atom::Service("gate".into())),
+        },
+        IntegrityAtom::PolicyCertified {
+            policy_id: "safety".into(),
+            enforcer: None,
+        },
+        IntegrityAtom::AuthoredBy {
+            sender: "did:key:ada".into(),
+            message_id: Some("m1".into()),
+        },
+        IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+            channel: "mail".into(),
+            audience: "did:key:ada".into(),
+            received_at: received_at(),
+            value_digest: "aa".into(),
+        }),
+        IntegrityAtom::ExternalIngest(ExternalIngest::Fetch {
+            kind: kernel::IngestKind::Fetch,
+            pinned_source: kernel::PinnedSource {
+                url: "https://example.com/repo".into(),
+                commit_sha: "0123abcd".into(),
+            },
+            received_at: received_at(),
+            value_digest: "bb".into(),
+        }),
+        IntegrityAtom::ExternalIngest(ExternalIngest::UrlFetch {
+            url: "https://example.com/a".into(),
+            final_url: "https://example.com/b".into(),
+            received_at: received_at(),
+            value_digest: "cc".into(),
+        }),
+        IntegrityAtom::ExternalIngest(ExternalIngest::Tool {
+            skill: "search".into(),
+            endpoint: "https://example.com/tool".into(),
+            audience: "did:key:ada".into(),
+            received_at: received_at(),
+            value_digest: "dd".into(),
+        }),
+        IntegrityAtom::RuntimeImage {
+            image_hash: "abc".into(),
+        },
+        IntegrityAtom::RepresentsPrincipal {
+            subject: "did:key:ada".into(),
+        },
+        IntegrityAtom::PromptSlotInfluence(Box::new(influence())),
+    ]
+}
+
+/// The name of an integrity atom's variant, and of the route of an external
+/// ingest. Neither match has a wildcard, for the reason `atom_variant()`
+/// gives.
+fn integrity_variant(atom: &kernel::IntegrityAtom) -> &'static str {
+    use kernel::{ExternalIngest, IntegrityAtom};
+    match atom {
+        IntegrityAtom::TransformedBy(_) => "transformed_by",
+        IntegrityAtom::PolicyCertified { .. } => "policy_certified",
+        IntegrityAtom::AuthoredBy { .. } => "authored_by",
+        IntegrityAtom::ExternalIngest(ingest) => match ingest {
+            ExternalIngest::Channel { .. } => "external_ingest: channel",
+            ExternalIngest::Fetch { .. } => "external_ingest: fetch",
+            ExternalIngest::UrlFetch { .. } => "external_ingest: url_fetch",
+            ExternalIngest::Tool { .. } => "external_ingest: tool",
+        },
+        IntegrityAtom::RuntimeImage { .. } => "runtime_image",
+        IntegrityAtom::RepresentsPrincipal { .. } => "represents_principal",
+        IntegrityAtom::PromptSlotInfluence(_) => "prompt_slot_influence",
+    }
+}
+
+#[test]
+fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    let atoms = atoms();
+    let integrity = integrity_atoms();
+
+    let mut sampled: Vec<&str> = atoms.iter().map(atom_variant).collect();
+    sampled.dedup();
+    assert_eq!(
+        sampled,
+        [
+            "user",
+            "service",
+            "displayable_to_user",
+            "expires",
+            "ttl",
+            "module_policy",
+            "space_reader",
+            "custody_seal",
+            "runtime",
+            "redacted",
+        ],
+    );
+    let mut sampled: Vec<&str> = integrity.iter().map(integrity_variant).collect();
+    sampled.dedup();
+    assert_eq!(
+        sampled,
+        [
+            "transformed_by",
+            "policy_certified",
+            "authored_by",
+            "external_ingest: channel",
+            "external_ingest: fetch",
+            "external_ingest: url_fetch",
+            "external_ingest: tool",
+            "runtime_image",
+            "represents_principal",
+            "prompt_slot_influence",
+        ],
+    );
+
+    let mut exercised = Marks::new();
+    for atom in &atoms {
+        let written = serde_json::to_value(atom).unwrap();
+        exercised.extend(validator.check("Atom", &written).unwrap_or_else(|refusal| {
+            panic!("the kernel writes {written}, which `Atom` refuses: {refusal}")
+        }));
+    }
+    for atom in &integrity {
+        let written = serde_json::to_value(atom).unwrap();
+        exercised.extend(
+            validator
+                .check("IntegrityAtom", &written)
+                .unwrap_or_else(|refusal| {
+                    panic!("the kernel writes {written}, which `IntegrityAtom` refuses: {refusal}")
+                }),
+        );
+    }
+
+    // One label of every atom satisfies the schema, decodes as this crate's
+    // label, and is the kernel's label again.
+    let label = kernel::Label {
+        confidentiality: vec![atoms.clone(), vec![kernel::Atom::CustodySeal]],
+        integrity: integrity.clone(),
+    };
+    let written = serde_json::to_value(&label).unwrap();
+    exercised.extend(validator.check("Label", &written).unwrap());
+    let decoded: Label = serde_json::from_value(written.clone()).unwrap();
+    assert_eq!(decoded.0, label);
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), written);
+
+    // The schema states no member and no alternative that the kernel does
+    // not write.
+    let every_form: Vec<&str> = bundle["$defs"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !KERNEL_FORMS.contains(name))
+        .collect();
+    let missed: Vec<String> = validator
+        .positions(&every_form)
+        .difference(&exercised)
+        .cloned()
+        .collect();
+    assert_eq!(missed, Vec::<String>::new());
+}
+
+#[test]
+fn t_run_8_the_label_schema_refuses_what_the_kernel_refuses() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    for malformed in [
+        json!({ "confidentiality": [], "integrity": [], "extra": 1 }),
+        json!({ "confidentiality": [[{ "user": "ada", "service": "x" }]], "integrity": [] }),
+        json!({ "confidentiality": [[{ "redacted": { "digest": [1, 2, 3] } }]], "integrity": [] }),
+        json!({ "confidentiality": [], "integrity": [{ "authored_by": { "sender": "a", "x": 1 } }] }),
+        json!({ "confidentiality": [], "integrity": [{ "unknown_atom": {} }] }),
+    ] {
+        assert!(serde_json::from_value::<kernel::Label>(malformed.clone()).is_err());
+        assert!(validator.check("Label", &malformed).is_err(), "{malformed}");
+    }
+}
+
+#[test]
+fn prompt_roles_and_evidence_are_the_kernels() {
+    use kernel::PromptSlotRole;
+    for role in [
+        PromptSlotRole::DirectCommand,
+        PromptSlotRole::Context,
+        PromptSlotRole::Quote,
+    ] {
+        let ours = match role {
+            PromptSlotRole::DirectCommand => PromptRole::DirectCommand,
+            PromptSlotRole::Context => PromptRole::Context,
+            PromptSlotRole::Quote => PromptRole::Quote,
+        };
+        assert_eq!(
+            serde_json::to_value(ours).unwrap(),
+            serde_json::to_value(role).unwrap()
+        );
+    }
+
+    let bound = kernel::PromptSlotBound {
+        source: "prompt".into(),
+        influence: influence(),
+        label: kernel::Label::default(),
+    };
+    let evidence = PromptEvidence::from(bound.clone());
+    let written = serde_json::to_string(&evidence).unwrap();
+    let read: PromptEvidence = serde_json::from_str(&written).unwrap();
+    assert_eq!(kernel::PromptSlotBound::from(read), bound);
+}
+
+//
+// Unknown fields, stamps, and the caller's record
+//
+
+fn example(file: &str) -> Value {
+    let text = fs::read_to_string(crate_directory().join("examples").join(file)).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn t_run_14_a_profile_with_a_field_outside_its_schema_is_refused() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    let profile = example("Profile.assistant.json");
+    assert!(serde_json::from_value::<Profile>(profile.clone()).is_ok());
+
+    // The field is refused at the top of a profile and inside each part of
+    // one that the profile holds.
+    let mut places: BTreeMap<&str, Value> = BTreeMap::new();
+    for pointer in [
+        "",
+        "/model",
+        "/limits",
+        "/limits/cost",
+        "/context_replacement",
+        "/network",
+        "/mounts/0",
+        "/providers/0",
+        "/providers/0/source/built_in",
+        "/providers/1/source/tool_endpoint",
+        "/providers/1/destination",
+        "/attachments",
+    ] {
+        let mut changed = profile.clone();
+        let place = changed
+            .pointer_mut(pointer)
+            .unwrap_or_else(|| panic!("{pointer}"));
+        place
+            .as_object_mut()
+            .unwrap()
+            .insert("surprise".into(), json!(true));
+        places.insert(pointer, changed);
+    }
+    for (pointer, changed) in places {
+        let refusal = serde_json::from_value::<Profile>(changed.clone())
+            .expect_err(&format!("an unknown field at {pointer:?} decodes"));
+        assert!(
+            refusal.to_string().contains("surprise"),
+            "{pointer:?}: {refusal}"
+        );
+        assert!(
+            validator.check("Profile", &changed).is_err(),
+            "{pointer:?} validates"
+        );
+    }
+}
+
+/// Decodes `text` as the top-level type named `schema`, and a request's
+/// parameters with it, which a request keeps as text.
+fn decodes(schema: &str, text: &str) -> Result<(), String> {
+    reencode(schema, text).map_err(|error| error.to_string())?;
+    let request = match schema {
+        "Request" => Some(serde_json::from_str::<Request>(text).unwrap()),
+        "Message" => match serde_json::from_str::<Message>(text).unwrap() {
+            Message::Request(request) => Some(request),
+            _ => None,
+        },
+        _ => None,
+    };
+    request.map_or(Ok(()), |request| {
+        request.call().map(drop).map_err(|error| error.to_string())
+    })
+}
+
+/// The JSON Pointer of every object in `value`.
+fn objects(value: &Value, pointer: String, found: &mut Vec<String>) {
+    match value {
+        Value::Object(object) => {
+            for (name, member) in object {
+                let name = name.replace('~', "~0").replace('/', "~1");
+                objects(member, format!("{pointer}/{name}"), found);
+            }
+            found.push(pointer);
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                objects(item, format!("{pointer}/{index}"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn t_run_8_a_reader_skips_an_unknown_field_wherever_the_schemas_allow_one() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    let (mut allowed, mut refused) = (0, 0);
+    for (schema, file, text) in examples() {
+        let document: Value = serde_json::from_str(&text).unwrap();
+        let mut pointers = Vec::new();
+        objects(&document, String::new(), &mut pointers);
+        for pointer in pointers {
+            let mut changed = document.clone();
+            let object = changed
+                .pointer_mut(&pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap();
+            object.insert("x_not_in_any_schema".into(), json!({ "n": 1 }));
+            let valid = validator.check(&schema, &changed);
+            let decoded = decodes(&schema, &changed.to_string());
+            assert_eq!(
+                valid.is_ok(),
+                decoded.is_ok(),
+                "{file}: with an unknown member at {pointer:?}, the schema says {valid:?} and \
+                 the decoder says {decoded:?}",
+            );
+            // A message of the control protocol tolerates one beside its own
+            // members (RUN-6).
+            if schema == "Message" && pointer.is_empty() {
+                assert!(decoded.is_ok(), "{file}: {decoded:?}");
+            }
+            if decoded.is_ok() {
+                allowed += 1
+            } else {
+                refused += 1
+            }
+        }
+    }
+    assert!(
+        allowed > 0 && refused > 0,
+        "{allowed} allowed and {refused} refused"
+    );
+}
+
+#[test]
+fn t_run_8_a_request_of_an_unknown_method_decodes_to_its_identifier() {
+    let request: Request =
+        serde_json::from_str(r#"{"id":"r-9","method":"session.fork","params":{}}"#).unwrap();
+    assert_eq!(request.id.as_str(), "r-9");
+    assert!(
+        matches!(request.call(), Err(CallError::UnknownMethod(method)) if method == "session.fork")
+    );
+}
+
+#[test]
+fn t_run_8_a_record_that_names_another_schema_is_refused() {
+    let mut snapshot = example("Snapshot.session.json");
+    assert!(serde_json::from_str::<Snapshot>(&snapshot.to_string()).is_ok());
+    snapshot["schema"]["name"] = "TerminalReport".into();
+    let refusal = serde_json::from_str::<Snapshot>(&snapshot.to_string()).unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("names the schema `TerminalReport`"),
+        "{refusal}"
+    );
+
+    // A later revision is kept as its writer stated it.
+    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 7 });
+    let later: Snapshot = serde_json::from_str(&snapshot.to_string()).unwrap();
+    assert_eq!(later.schema.revision, 7);
+}
+
+#[test]
+fn t_run_7_a_callers_record_keeps_its_bytes_and_its_bound() {
+    // The spacing, the order of the members, and the escapes are the
+    // caller's, and none of them is what an encoder would write.
+    let record = r#"{ "zeta" : 1,"alpha":"é",  "session" : "not-the-session" }"#;
+    let text =
+        fs::read_to_string(crate_directory().join("examples/Snapshot.session.json")).unwrap();
+    let mut snapshot: Value = serde_json::from_str(&text).unwrap();
+    snapshot.as_object_mut().unwrap().remove("caller");
+    let mut text = snapshot.to_string();
+    text.pop();
+    text.push_str(&format!(r#","caller":{record}}}"#));
+
+    let decoded: Snapshot = serde_json::from_str(&text).unwrap();
+    assert_eq!(decoded.caller.as_ref().unwrap().text(), record);
+    assert!(serde_json::to_string(&decoded).unwrap().contains(record));
+    // A member of the record with the name of a field of the snapshot is not
+    // read as that field.
+    assert_eq!(
+        decoded.session.as_str(),
+        snapshot["session"].as_str().unwrap()
+    );
+
+    let oversized = format!(r#"{{"pad":"{}"}}"#, "x".repeat(CALLER_RECORD_MAX_BYTES));
+    let refused = text.replace(record, &oversized);
+    let refusal = serde_json::from_str::<Snapshot>(&refused).unwrap_err();
+    assert!(refusal.to_string().contains("over the bound"), "{refusal}");
+
+    let refused = text.replace(record, "[1, 2]");
+    assert!(serde_json::from_str::<Snapshot>(&refused).is_err());
+}

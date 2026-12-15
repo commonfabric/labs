@@ -1,0 +1,67 @@
+{
+  "schema": {
+    "name": "CapabilityDescription",
+    "revision": 1
+  },
+  "features": [
+    "events.ceiling",
+    "profile.inline"
+  ],
+  "methods": [
+    "describe",
+    "session.open",
+    "session.get",
+    "session.list",
+    "session.close",
+    "turn.start",
+    "turn.message",
+    "turn.cancel",
+    "events.read",
+    "events.follow",
+    "export"
+  ],
+  "loop_tools": [
+    "finish",
+    "submit_result",
+    "report_progress",
+    "delegate"
+  ],
+  "providers": [
+    "fabric",
+    "sandbox",
+    "web",
+    "skills",
+    "knowledge",
+    "browsing",
+    "external-tools"
+  ],
+  "adapters": [
+    "responses",
+    "chat",
+    "codex-responses"
+  ],
+  "enforcement_modes": [
+    "disabled",
+    "observe",
+    "enforce-explicit",
+    "enforce-strict"
+  ],
+  "repeatable_profile_fields": [
+    "providers",
+    "loop_tools",
+    "child_profiles",
+    "mounts",
+    "skills",
+    "owes"
+  ],
+  "schemas": [
+    {
+      "name": "Snapshot",
+      "revision": 1
+    },
+    {
+      "name": "Event",
+      "revision": 1
+    }
+  ]
+}

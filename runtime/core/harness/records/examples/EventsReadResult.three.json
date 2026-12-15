@@ -1,0 +1,52 @@
+{
+  "events": [
+    {
+      "schema": {
+        "name": "Event",
+        "revision": 1
+      },
+      "id": "evt_0000",
+      "session": "ses_7f3a",
+      "position": 0,
+      "time": 1797238800000,
+      "kind": "session-opened",
+      "body": {
+        "profile": "assistant"
+      }
+    },
+    {
+      "schema": {
+        "name": "Event",
+        "revision": 1
+      },
+      "id": "evt_0001",
+      "session": "ses_7f3a",
+      "position": 1,
+      "time": 1797238801000,
+      "turn": "turn_1",
+      "run": "run_1",
+      "kind": "turn-started",
+      "body": {
+        "turn": "turn_1",
+        "run": "run_1",
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Order two sourdough loaves for Friday."
+          }
+        ]
+      }
+    },
+    {
+      "id": "evt_0017",
+      "session": "ses_7f3a",
+      "position": 17,
+      "time": 1797238817000,
+      "turn": "turn_1",
+      "run": "run_1",
+      "kind": "tool-call-outcome",
+      "withheld": true
+    }
+  ],
+  "next": 3
+}

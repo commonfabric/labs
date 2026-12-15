@@ -1,0 +1,69 @@
+{
+  "disposition": {
+    "state": "ok"
+  },
+  "view": {
+    "text": [
+      {
+        "text": "Today's breads: "
+      },
+      {
+        "referent": 0
+      },
+      {
+        "text": " and rye."
+      }
+    ],
+    "fields": {
+      "count": 2,
+      "first": null
+    },
+    "field_referents": [
+      {
+        "pointer": "/first",
+        "referent": 0
+      }
+    ],
+    "attachments": [
+      {
+        "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "media_type": "image/png",
+        "bytes": 48213
+      }
+    ]
+  },
+  "raw": {
+    "inline": {
+      "flavors": [
+        "flavor:sourdough",
+        "flavor:rye"
+      ]
+    }
+  },
+  "label": {
+    "confidentiality": [],
+    "integrity": []
+  },
+  "referents": [
+    {
+      "identity": "flavor:sourdough",
+      "kind": "flavor",
+      "shape": "A bread."
+    }
+  ],
+  "usage": {
+    "model": "example-small",
+    "tokens": {
+      "input": 310,
+      "output": 44
+    }
+  },
+  "resources": [
+    {
+      "kind": "report",
+      "locator": "The file `flavors-2026-12-18.csv` in the endpoint's store.",
+      "retention": "Kept for 30 days.",
+      "removal": "Removed by `DELETE /reports/flavors-2026-12-18.csv`."
+    }
+  ]
+}

@@ -1,0 +1,121 @@
+{
+  "schema": {
+    "name": "CapabilityDescription",
+    "revision": 1
+  },
+  "features": [
+    "events.ceiling",
+    "profile.inline"
+  ],
+  "methods": [
+    "describe",
+    "session.open",
+    "session.get",
+    "session.list",
+    "session.close",
+    "turn.start",
+    "turn.message",
+    "turn.cancel",
+    "events.read",
+    "events.follow",
+    "export"
+  ],
+  "loop_tools": [
+    "finish",
+    "submit_result",
+    "report_progress",
+    "delegate"
+  ],
+  "providers": [
+    "fabric",
+    "sandbox",
+    "web",
+    "skills",
+    "knowledge",
+    "browsing",
+    "external-tools"
+  ],
+  "adapters": [
+    "responses",
+    "chat",
+    "codex-responses"
+  ],
+  "enforcement_modes": [
+    "disabled",
+    "observe",
+    "enforce-explicit",
+    "enforce-strict"
+  ],
+  "repeatable_profile_fields": [
+    "providers",
+    "loop_tools",
+    "child_profiles",
+    "mounts",
+    "skills",
+    "owes"
+  ],
+  "schemas": [
+    {
+      "name": "Snapshot",
+      "revision": 1
+    },
+    {
+      "name": "Event",
+      "revision": 1
+    }
+  ],
+  "profile": {
+    "tools": [
+      "run_command",
+      "read_file"
+    ],
+    "tools_outside_sandbox": [
+      "list_flavors",
+      "confirm_order",
+      "finish",
+      "submit_result",
+      "report_progress",
+      "delegate"
+    ],
+    "child_profiles": [
+      {
+        "name": "research",
+        "tools": [
+          "fetch",
+          "finish"
+        ],
+        "tools_outside_sandbox": [
+          "fetch",
+          "finish"
+        ],
+        "network": {
+          "posture": "general"
+        },
+        "skills": [
+          "citations"
+        ],
+        "limits": {
+          "model_requests": 3,
+          "tool_calls": 12,
+          "elapsed_ms": 120000,
+          "output_bytes": 65536
+        },
+        "return_schema": {
+          "type": "object",
+          "properties": {
+            "findings": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    ],
+    "native_tools": [
+      "web_search"
+    ],
+    "context_replacement": {
+      "when": "at-share",
+      "share": 0.8
+    }
+  }
+}

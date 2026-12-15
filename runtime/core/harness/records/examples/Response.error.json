@@ -1,0 +1,9 @@
+{
+  "id": "req_13",
+  "error": {
+    "class": "configuration",
+    "message": "The working directory is outside the mounts.",
+    "field": "working_directory",
+    "boundary": "configuration"
+  }
+}
