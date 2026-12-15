@@ -309,8 +309,9 @@ word _provider_ alone always means a tool provider.
   model is shown a _withheld_ outcome: a fixed text, a class, and a handle that
   names the held value (AGENT-38), with nothing of the content (AH-CFC-6). The
   handle is derived from the call's identifier and not from the value, so it is
-  the same whatever the value is. The check is the loop's and runs for every
-  tool provider.
+  the same whatever the value is. An outcome withheld because it has no label is
+  shown with the fixed text and the class and no handle: a value with no label
+  cannot be passed on. The check is the loop's and runs for every tool provider.
 - **AGENT-28.** The _conversation's label_ is the join of the labels of
   everything that has entered the session's model context: prompt parts, the
   descriptions of the session's tools, and the model views of outcomes. A tool
@@ -445,12 +446,12 @@ model never sees an address.
   the parent's check of AGENT-27 as any outcome does (AH-CFC-13). The child's
   transcript, its tools' outputs, and its failures' detail stay in the child's
   records (AH-DEL-3).
-- **AGENT-43.** A child runs as a task of its parent's process, with
-  records of its own. Canceling the parent cancels it. The parent's record
+- **AGENT-43.** A child runs as a task of its parent's process, with records of
+  its own. Canceling the parent cancels it, and a failure of the store in the
+  child stops the parent as a failure of the store does. The parent's record
   names each child's identifier, profile, terminal state, and records
-  (AH-DEL-5). The parent's usage with its children and without them are
-  separate figures, and a child's usage is counted once in the first
-  (AH-USAGE-2).
+  (AH-DEL-5). The parent's usage with its children and without them are separate
+  figures, and a child's usage is counted once in the first (AH-USAGE-2).
 - **AGENT-44.** A profile is data in configuration. The binary holds none.
   Research over documentation and the agents of a browsing task are
   profiles whose tools come from tool providers, and neither is a tool
@@ -485,9 +486,10 @@ _durable_ when the sync that covers it has completed.
   response. A call whose effect class is `read` is sent again whatever its
   descriptor says. Any other call that is not repeatable, or whose time has
   passed, is not sent again, and the model is told that it was interrupted and
-  that its effect is unknown. A resume stores no event of its own, so the events
-  of a run that was resumed are those of a run that was not, apart from those
-  outcomes.
+  that its effect is unknown. Nothing is stored when a call starts, so a call
+  that had not started when the process ended is shown as interrupted too. A
+  resume stores no event of its own, so the events of a run that was resumed are
+  those of a run that was not, apart from those outcomes.
 - **AGENT-48.** An output too large for an event's row, and every
   attachment shown to a model, is a file named by the digest of its
   content, under the work root, and is never changed (AH-OBS-1). An

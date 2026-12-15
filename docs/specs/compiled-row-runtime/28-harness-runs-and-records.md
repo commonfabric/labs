@@ -170,17 +170,20 @@ agent's work
   directory, and the network posture; the skills; and what a run owes. `serve`
   reads named profiles from a file, and a connection that the configuration
   allows may send a profile with `session.open`, together with every child
-  profile it names that the file does not hold.
+  profile it names that the file does not hold. The snapshot holds those child
+  profiles, so a child started after a resume uses the profile the session was
+  opened with.
 - **RUN-14.** A profile is checked against its schema, every provider it names
   is opened and asked for its health, and every tool it allows is matched to a
   descriptor, before the session is accepted (AH-INV-4, TOOL-10). A profile that
   fails its schema, a working directory outside the mounts, a required provider
   that does not open or is not healthy, and an allowed tool no provider
-  describes each refuse the session with a class and the field at fault. A
-  provider the session does not require and that does not open is left out, with
-  its tools, and the snapshot says so. A provider that fails after the session
-  is accepted fails the run in flight (AGENT-14), and the next turn opens it
-  again.
+  describes each refuse the session with a class and the field at fault, which
+  is a member of the failure. A mount or a working directory whose path holds a
+  `..` component is outside every root. A provider the session does not require
+  and that does not open is left out, with its tools, and the snapshot says so.
+  A provider that fails after the session is accepted fails the run in flight
+  (AGENT-14), and the next turn opens it again.
 
 ### The worker
 
