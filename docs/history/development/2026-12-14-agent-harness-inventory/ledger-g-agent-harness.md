@@ -57,7 +57,7 @@ from the two commands of G-081.
 | Binding to a space | G-041 to G-047 | The harness embeds a runtime, compiles and renders patterns, and signs as the person |
 | Labels | G-051 to G-059 | Most enforcement is the harness's own, the label arithmetic is the runner's, and five paths are not covered |
 | Hosts and CFS | G-061 to G-067 | Six programs start a run, three of them in the harness's process, and CFS keeps hand copies of five formats |
-| Performance | G-081 to G-084 | A cold start costs 0.44 s and 195 MiB before a run exists, and the transcript is rewritten whole on every message |
+| Performance | G-081 to G-084 | A first start costs 1.25 s and 440 MiB and each later start 0.44 s and 195 MiB before a run exists, and the transcript is rewritten whole on every message |
 | Tests and gates | G-091 to G-094 | Nearly every test reaches TypeScript internals, and one gate names source paths |
 
 ## Structure
@@ -500,13 +500,15 @@ from the two commands of G-081.
 
 - Found: `audit/` checks clauses AUD-1 to AUD-25 against the files of one
   run. It imports types and three validators from `src/contracts/`. It runs
-  nightly (`.github/workflows/cfc-properties.yml:46-83`). The package's
+  nightly (`.github/workflows/cfc-properties.yml:46-83`, at the root of the
+  repository). The package's
   `README.md:4282-4283` says no job runs it, which the workflow contradicts.
 - Answered by: RUN-19, HTEST-13.
 
 ### G-093 One gate names TypeScript paths
 
-- Found: `tasks/check-cfc-correspondence.ts:115-118` selects the harness's
+- Found: `tasks/check-cfc-correspondence.ts:115-118`, at the root of the
+  repository, selects the harness's
   label code by path: `src/cfc-*.ts`, `contracts/cfc-*.ts`,
   `sandbox/runsc-cfc-result.ts`, and `console/display-ceiling.ts`. The
   repository's `AGENTS.md` lists the same paths.
@@ -519,4 +521,4 @@ from the two commands of G-081.
   stays a Deno program." D35 as proposed keeps the harness on the TypeScript
   row client. On 2026-12-14 the owner asked for a specification of the
   harness in Rust, with the deployment and CFS changing at the same time.
-- Answered by: D47.
+- Answered by: D48.
