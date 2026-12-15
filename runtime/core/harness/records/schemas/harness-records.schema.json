@@ -3706,6 +3706,15 @@
     "ModelMessageRaw": {
       "description": "The parts of a model's message that only the run's raw records hold.",
       "properties": {
+        "context_tokens": {
+          "description": "The size in tokens of the context, this message included, as the model service counted it, where it did. A context read from the log is measured from it as the run that received it was (AGENT-19).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "continuation": {
           "description": "What the adapter needs in order to send the message back to the model service in a later request, in the adapter's own form."
         },

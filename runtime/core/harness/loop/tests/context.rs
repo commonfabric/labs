@@ -383,3 +383,77 @@ async fn agent_19_a_process_that_resumes_reads_the_context_from_the_last_replace
     }
     assert_eq!(shown[0], shown[1]);
 }
+
+/// A world whose service counts 480 tokens for the context its first
+/// response ends, so that the 200 bytes of the read's result pass the
+/// threshold of 500 the service's count is measured against, where the
+/// loop's own estimate of the context would not.
+fn counting(halt_after_events: Option<u64>) -> World {
+    let mut world = World::new(replacing(1000, 0.5), tools());
+    if halt_after_events.is_some() {
+        world.restart(halt_after_events);
+    }
+    world.script.push([
+        respond(ModelResponse {
+            context_tokens: Some(480),
+            ..match calls(&[("look", json!({}))]) {
+                Reply::Respond(response) => *response,
+                _ => unreachable!(),
+            }
+        }),
+        says("A look was taken."),
+        says("done"),
+    ]);
+    world
+}
+
+#[tokio::test]
+async fn agent_19_a_context_read_from_the_log_is_measured_on_the_services_count() {
+    let world = counting(None);
+    let session = world.open("one").await;
+    world
+        .turn(&session, vec![part(PromptRole::Context, "look")])
+        .await;
+    assert_eq!(replacements(&world, &session).len(), 1);
+    let total = world.events(&session).len() as u64;
+
+    let mut resumed_at = Vec::new();
+    for halt in 1..total {
+        let mut world = counting(Some(halt));
+        let Ok(opened) = world.harness.open(world.request("one")).await else {
+            continue;
+        };
+        let session = opened.session;
+        let started = world
+            .harness
+            .start(
+                &session,
+                harness_loop::TurnStart {
+                    parts: vec![part(PromptRole::Context, "look")],
+                    ..harness_loop::TurnStart::default()
+                },
+            )
+            .await;
+        if started.is_err() {
+            continue;
+        }
+        let _ = world.harness.drive(&session).await;
+        world.restart(None);
+        let kinds: Vec<EventKind> = world
+            .events(&session)
+            .iter()
+            .map(|event| event.body.kind())
+            .collect();
+        // The process ended after the counted response and before the
+        // read's outcome.
+        if !kinds.contains(&EventKind::ModelMessage) || kinds.contains(&EventKind::ToolCallOutcome)
+        {
+            continue;
+        }
+        resumed_at.push(halt);
+        world.harness.restore(&session, None).await.unwrap();
+        world.harness.drive(&session).await.unwrap();
+        assert_eq!(replacements(&world, &session).len(), 1, "{halt}");
+    }
+    assert!(!resumed_at.is_empty());
+}

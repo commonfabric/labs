@@ -176,6 +176,7 @@ impl Context {
                     calls,
                     continuation: raw.continuation.clone(),
                 });
+                self.counted(raw.context_tokens);
             }
             EventBody::ToolCallOutcome(outcome) => self.push(ContextItem::Outcome {
                 call: outcome.record.call.clone(),

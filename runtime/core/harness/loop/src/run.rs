@@ -1257,12 +1257,14 @@ impl Run {
                     continuation: response.continuation,
                     native_evidence,
                     through,
+                    context_tokens: response.context_tokens,
                 }),
             }),
             Some(conversation),
         );
+        // The context takes the service's count from the event, as a
+        // context read from the log does.
         self.flush()?;
-        self.context.counted(response.context_tokens);
         self.sync().await
     }
 

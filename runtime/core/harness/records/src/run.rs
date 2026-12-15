@@ -324,6 +324,11 @@ pub struct ModelMessageRaw {
     /// hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through: Option<u64>,
+    /// The size in tokens of the context, this message included, as the
+    /// model service counted it, where it did. A context read from the log
+    /// is measured from it as the run that received it was (AGENT-19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
 }
 
 /// A complete message of a model (AGENT-25).
