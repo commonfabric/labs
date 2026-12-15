@@ -373,7 +373,7 @@ a record: archive it to `docs/history/plans/` following the procedure in
   provider-side stack left standing in the meantime.
 - [Common Fabric identifiers and signing keys](mldsa65-key-as-did-key.md)
   proposes carrying an ML-DSA-65 signer's public key in `did:key` form and
-  deriving a compact `did:cfab` identifier from the raw public key bytes for
+  deriving a compact `did:cf` identifier from the raw public key bytes for
   references to principals and spaces.
 
 ## Concepts not planned for deployment

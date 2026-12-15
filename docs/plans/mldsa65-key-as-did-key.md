@@ -10,14 +10,14 @@ lookup or a Base58 conversion of the public key.
 | What the field carries | Form           | Where it appears                                                  |
 | ---------------------- | -------------- | ----------------------------------------------------------------- |
 | Signing key            | `did:key:ukS…` | `iss` of a signed invocation or delegation                        |
-| Compact identifier     | `did:cfab:1z…` | Audience, subject, space, access list, invite, recorded principal |
+| Compact identifier     | `did:cf:1z…`   | Audience, subject, space, access list, invite, recorded principal |
 | Signature              | 3,309 bytes    | Signature field beside the signed statement                       |
 
 An identifier alone conveys no authority. A signature authenticates a
 statement by the signing key. A verified delegation chain determines whose
 authority the signer may exercise and within what scope.
 
-## Deriving a `did:cfab` identifier
+## Deriving a `did:cf` identifier
 
 Let `K` be the 1,952 raw public key bytes of an ML-DSA-65 key in the
 [`pkEncode` format of FIPS 204](https://doi.org/10.6028/NIST.FIPS.204).
@@ -25,17 +25,17 @@ The proposed rule is
 
 ```text
 digest = SHA-256(K)
-identifier = "did:cfab:1z" || base58btc(digest)
+identifier = "did:cf:1z" || base58btc(digest)
 ```
 
-Here `||` means concatenation. The method name is `cfab`. The digit `1`
+Here `||` means concatenation. The method name is `cf`. The digit `1`
 selects ML-DSA-65 and SHA-256. The `z` is the multibase marker for the Bitcoin
 Base58 alphabet. The encoder writes that marker exactly once.
 
 Hash exactly `K`. Exclude the multicodec tag, any text encoding, and all DID
 prefixes. Encode the 32 digest bytes directly, without a multihash header.
 Preserve each leading zero byte as a leading `1`. The encoded digest has
-32 to 44 characters, so the whole identifier has 43 to 55 ASCII characters.
+32 to 44 characters, so the whole identifier has 41 to 53 ASCII characters.
 
 A reader requires the exact prefix, decodes the suffix as Base58btc, requires
 32 bytes, and checks that re-encoding gives the identical text. It rejects
@@ -69,7 +69,7 @@ performs these checks.
    message. Check the command, audience, challenge, validity interval and
    request fields that the invocation covers. Use the empty ML-DSA context.
    Every signed format must distinguish its purpose in the signed bytes.
-3. Derive the signer's `did:cfab` from `K`. Without a delegation, this is
+3. Derive the signer's `did:cf` from `K`. Without a delegation, this is
    the authenticated principal. With a delegation, verify the chain before
    selecting the acting principal or granting access.
 
@@ -96,7 +96,7 @@ SHA-256(K) in hex
 bdd2bbd7c668739bec721bb93aaf72540f9415f55c4a9d96600e21fa22284076
 
 Compact identifier
-did:cfab:1zDmzRsmLNQjHJCpeMJc1ysn6pVE6jVLcNWVcfFrtFMK8y
+did:cf:1zDmzRsmLNQjHJCpeMJc1ysn6pVE6jVLcNWVcfFrtFMK8y
 ```
 
 The corresponding signer starts with `did:key:ukSRND5rayDxTNlr`. Deriving
@@ -119,7 +119,7 @@ comparison.
    authorize durable changes. Test that a signature for one purpose cannot
    authorize another, including when the protocol signs a digest.
 4. Use compact identifiers consistently in access checks, labels, and storage.
-   A `did:peer:3` digest alone cannot be converted into a `did:cfab` digest.
+   A `did:peer:3` digest alone cannot be converted into a `did:cf` digest.
    A fresh deployment creates new identities. Any retained data needs an
    explicit migration with authenticated keys and a decision about which
    grants to carry forward. Rewriting signed records invalidates signatures.
