@@ -47,12 +47,22 @@ pub(crate) fn failure(class: Class, boundary: Boundary, message: impl Into<Strin
         detail: None,
         limit: None,
         owed: Vec::new(),
+        field: None,
     }
 }
 
 /// A configuration that cannot be used (AGENT-6).
 pub(crate) fn configuration(message: impl Into<String>) -> Failure {
     failure(Class::configuration(), Boundary::Configuration, message)
+}
+
+/// A configuration that cannot be used, for the field `field` of the
+/// profile or of the request to open a session (RUN-14).
+pub(crate) fn configuration_at(field: impl Into<String>, message: impl Into<String>) -> Failure {
+    Failure {
+        field: Some(field.into()),
+        ..configuration(message)
+    }
 }
 
 /// What a caller asked for cannot be done as asked.

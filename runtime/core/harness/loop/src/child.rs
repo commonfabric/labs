@@ -150,14 +150,15 @@ fn inside_mounts<S>(profile: &Profile<S>) -> bool {
 /// Checks a profile that a session is opened from, and every child profile
 /// it names and those name in turn: each working directory is inside its
 /// profile's mounts, and no child profile is wider than the profile that
-/// names it (AGENT-39, RUN-14). The error states the field at fault. A name
-/// the configuration does not hold is left to the `delegate` call that names
-/// it.
-pub(crate) fn check_profiles(profiles: &dyn Profiles, profile: &Profile) -> Result<(), String> {
+/// names it (AGENT-39, RUN-14). The refusal names the field at fault. A
+/// name the configuration does not hold is left to the `delegate` call that
+/// names it.
+pub(crate) fn check_profiles(profiles: &dyn Profiles, profile: &Profile) -> Result<(), Failure> {
     if !inside_mounts(profile) {
-        return Err(
-            "The profile's working directory is outside its mounts, at `working_directory`.".into(),
-        );
+        return Err(failure::configuration_at(
+            "working_directory",
+            "The profile's working directory is outside its mounts.",
+        ));
     }
     let mut seen = BTreeSet::new();
     let mut next = Vec::new();
@@ -175,20 +176,21 @@ fn check_children(
     parent: &Profile,
     seen: &mut BTreeSet<ProfileName>,
     next: &mut Vec<Profile>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     for name in &parent.child_profiles {
         let Some(child) = profiles.profile(name) else {
             continue;
         };
         if let Some(field) = wider(&child, parent) {
-            return Err(format!(
-                "The child profile `{name}` is wider than the profile that names it, at `{field}`."
+            return Err(failure::configuration_at(
+                format!("child_profiles.{name}.{field}"),
+                format!("The child profile `{name}` is wider than the profile that names it."),
             ));
         }
         if !inside_mounts(&child) {
-            return Err(format!(
-                "The child profile `{name}` has its working directory outside its mounts, at \
-                 `working_directory`."
+            return Err(failure::configuration_at(
+                format!("child_profiles.{name}.working_directory"),
+                format!("The child profile `{name}` has its working directory outside its mounts."),
             ));
         }
         if seen.insert(name.clone()) {

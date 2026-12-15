@@ -23,7 +23,7 @@ use harness_store::{Created, NewEvent, NewSession, StoreError, StoredSession, di
 
 use crate::{
     config::Setup,
-    failure::{self, caller, configuration},
+    failure::{self, caller, configuration, configuration_at},
     gateway::{Gateway, ModelSupport, OfferedTool},
     labels,
     provider::{Opening, Provider},
@@ -340,24 +340,30 @@ impl Harness {
     ) -> Result<Draft, Failure> {
         let setup = self.setup();
         if !harness_store::is_session_id(request.session.as_str()) {
-            return Err(configuration("The session's identifier is not one."));
+            return Err(configuration_at(
+                "session",
+                "The session's identifier is not one.",
+            ));
         }
         let (profile_name, profile) = match &request.profile {
             ProfileChoice::Name(name) => {
                 let profile = setup.profiles.profile(name).ok_or_else(|| {
-                    configuration("The configuration holds no profile of that name.")
+                    configuration_at(
+                        "profile",
+                        "The configuration holds no profile of that name.",
+                    )
                 })?;
                 (Some(name.clone()), profile)
             }
             ProfileChoice::Inline(profile) => (None, (**profile).clone()),
         };
         if let Some(refusal) = unlabeled_entry(&profile) {
-            return Err(configuration(refusal));
+            return Err(refusal);
         }
         // A profile that names a child profile wider than itself is refused
         // here, before a provider opens, and not at the `delegate` call
         // (AGENT-39).
-        crate::child::check_profiles(setup.profiles.as_ref(), &profile).map_err(configuration)?;
+        crate::child::check_profiles(setup.profiles.as_ref(), &profile)?;
         let digests = digests(&profile);
         let assembled = self
             .assemble(
@@ -598,7 +604,10 @@ impl Harness {
                         provider.close().await;
                         refused = Some(Failure {
                             detail: health.detail,
-                            ..configuration("A provider the profile requires is not reachable.")
+                            ..configuration_at(
+                                format!("providers.{index}"),
+                                "A provider the profile requires is not reachable.",
+                            )
                         });
                         break;
                     }
@@ -610,7 +619,12 @@ impl Harness {
                     });
                 }
                 Err(fault) if entry.required => {
-                    refused = Some(fault.into());
+                    // The fault's class and message stay the provider's,
+                    // and the field is the entry's (RUN-14).
+                    refused = Some(Failure {
+                        field: Some(format!("providers.{index}")),
+                        ..fault.into()
+                    });
                     break;
                 }
                 Err(fault) => states.push((
@@ -640,13 +654,15 @@ impl Harness {
     fn checked(&self, profile: &SnapshotProfile, assembled: &Assembled) -> Result<(), Failure> {
         let support = &assembled.support;
         if enforcing(profile.enforcement) && !labels::within(&profile.ceiling, &support.service) {
-            return Err(configuration(
+            return Err(configuration_at(
+                "ceiling",
                 "The session's ceiling is not within the label of its model service.",
             ));
         }
-        for name in &profile.model.native_tools {
+        for (index, name) in profile.model.native_tools.iter().enumerate() {
             if !support.native_tools.iter().any(|tool| &tool.name == name) {
-                return Err(configuration(
+                return Err(configuration_at(
+                    format!("model.native_tools.{index}"),
                     "The profile turns on a native tool its model does not support.",
                 ));
             }
@@ -1358,7 +1374,7 @@ fn loop_tools(profile: &SnapshotProfile) -> impl Iterator<Item = Tool> {
 /// `enforce-strict` refuses every unvouched entry, so every label a model's
 /// context depends on came from a mediator or from the kernel (TOOL-8,
 /// AGENT-33).
-fn unlabeled_entry<S>(profile: &Profile<S>) -> Option<&'static str> {
+fn unlabeled_entry<S>(profile: &Profile<S>) -> Option<Failure> {
     let mode = profile.enforcement;
     if !enforcing(mode) {
         return None;
@@ -1366,19 +1382,29 @@ fn unlabeled_entry<S>(profile: &Profile<S>) -> Option<&'static str> {
     profile
         .providers
         .iter()
-        .find_map(|entry| match entry.trust {
-            TrustKind::Unvouched if mode == EnforcementMode::EnforceStrict => {
-                Some("The profile has an unvouched provider, which `enforce-strict` refuses.")
-            }
-            TrustKind::Unvouched if entry.default_label.is_none() => Some(
-                "An unvouched provider of the profile has no default label, which an enforcing \
-             mode requires.",
-            ),
-            TrustKind::LabeledByOrigin if entry.default_label.is_none() => Some(
-                "A provider of the profile that is labeled by origin has no default label for its \
-             descriptions, which an enforcing mode requires.",
-            ),
-            _ => None,
+        .enumerate()
+        .find_map(|(index, entry)| {
+            let (field, message) = match entry.trust {
+                TrustKind::Unvouched if mode == EnforcementMode::EnforceStrict => (
+                    "trust",
+                    "The profile has an unvouched provider, which `enforce-strict` refuses.",
+                ),
+                TrustKind::Unvouched if entry.default_label.is_none() => (
+                    "default_label",
+                    "An unvouched provider of the profile has no default label, which an \
+                     enforcing mode requires.",
+                ),
+                TrustKind::LabeledByOrigin if entry.default_label.is_none() => (
+                    "default_label",
+                    "A provider of the profile that is labeled by origin has no default label \
+                     for its descriptions, which an enforcing mode requires.",
+                ),
+                _ => return None,
+            };
+            Some(configuration_at(
+                format!("providers.{index}.{field}"),
+                message,
+            ))
         })
 }
 
@@ -1445,6 +1471,19 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
     for (place, opened) in assembled.providers.iter().enumerate() {
         let entry = &profile.providers[opened.entry];
         let (_, described, _) = &assembled.states[opened.entry];
+        // Every tool the entry allows is matched to a descriptor before the
+        // session is accepted (RUN-14, TOOL-10).
+        let undescribed = entry.tools.iter().position(|allowed| {
+            !described
+                .iter()
+                .any(|described| &described.descriptor.name == allowed)
+        });
+        if let Some(position) = undescribed {
+            return Err(configuration_at(
+                format!("providers.{}.tools.{position}", opened.entry),
+                "The profile allows a tool its provider does not describe.",
+            ));
+        }
         for described in described {
             let descriptor = &described.descriptor;
             if !entry.tools.is_empty() && !entry.tools.contains(&descriptor.name) {
@@ -1479,7 +1518,8 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
             ));
         }
         if schema_check::unsupported(&tool.descriptor.input_schema).is_some() {
-            return Err(configuration(
+            return Err(configuration_at(
+                "owes",
                 "The schema of the result the profile owes holds a keyword the loop cannot check.",
             ));
         }

@@ -41,6 +41,7 @@ impl From<Fault> for Failure {
             detail: fault.detail,
             limit: None,
             owed: Vec::new(),
+            field: None,
         }
     }
 }

@@ -1672,6 +1672,114 @@ async fn agent_50_a_message_that_presents_a_used_capture_is_context() {
     assert_eq!(message.parts[0].role, PromptRole::Context);
 }
 
+/// The refusal of the session `one` opened from `profile`, with the helper
+/// profile `helper` in the configuration, after `change` changes the world.
+async fn refused_at_open(
+    profile: harness_records::Profile,
+    helper: Option<harness_records::Profile>,
+    change: impl FnOnce(&World),
+) -> harness_records::Failure {
+    let world = World::with(profile, vec![look()], |config| {
+        if let Some(helper) = helper {
+            config.profiles.insert("helper".into(), helper);
+        }
+    });
+    change(&world);
+    let failure = world
+        .harness
+        .open(world.request("one"))
+        .await
+        .expect_err("the session opened");
+    assert!(world.store.sessions().unwrap().is_empty());
+    failure
+}
+
+#[tokio::test]
+async fn run_14_each_refusal_at_open_names_the_field_at_fault() {
+    let unchanged = |_: &World| {};
+    let mut cases: Vec<(&str, harness_records::Failure)> = Vec::new();
+
+    // The schema of the result the profile owes holds a keyword the loop
+    // cannot check.
+    let mut owing = profile();
+    owing.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
+    owing.owes = vec![ProfileOwed::Result {
+        schema: json!({ "type": "object", "unheardOf": true }),
+    }];
+    cases.push(("owes", refused_at_open(owing, None, unchanged).await));
+
+    // A working directory outside the mounts.
+    let mut outside = profile();
+    outside.mounts = vec![harness_records::Mount {
+        source: "/data".into(),
+        target: "/data".into(),
+        writable: false,
+        label: None,
+    }];
+    outside.working_directory = "/data/../etc".into();
+    cases.push((
+        "working_directory",
+        refused_at_open(outside, None, unchanged).await,
+    ));
+
+    // A required provider that does not open, and one that is not healthy.
+    cases.push((
+        "providers.0",
+        refused_at_open(profile(), None, |world| {
+            *world.kit.broken.lock().unwrap() = true;
+        })
+        .await,
+    ));
+    cases.push((
+        "providers.0",
+        refused_at_open(profile(), None, |world| {
+            *world.kit.unreachable.lock().unwrap() = true;
+        })
+        .await,
+    ));
+
+    // An allowed tool no provider describes.
+    let mut allowing = profile();
+    allowing.providers[0].tools = vec![
+        harness_records::ToolName::new("look").unwrap(),
+        harness_records::ToolName::new("gone").unwrap(),
+    ];
+    cases.push((
+        "providers.0.tools.1",
+        refused_at_open(allowing, None, unchanged).await,
+    ));
+
+    // A child profile wider than the profile that names it.
+    let mut parent = profile();
+    parent.loop_tools = vec![LoopTool::Finish, LoopTool::Delegate];
+    parent.child_profiles = vec!["helper".into()];
+    let mut helper = profile();
+    helper.limits.tool_calls += 1;
+    cases.push((
+        "child_profiles.helper.limits.tool_calls",
+        refused_at_open(parent, Some(helper), unchanged).await,
+    ));
+
+    // An entry that would leave an outcome with no label.
+    for (mode, field) in [
+        (
+            EnforcementMode::EnforceExplicit,
+            "providers.0.default_label",
+        ),
+        (EnforcementMode::EnforceStrict, "providers.0.trust"),
+    ] {
+        let mut unvouched = profile();
+        unvouched.enforcement = mode;
+        unvouched.providers[0].trust = TrustKind::Unvouched;
+        cases.push((field, refused_at_open(unvouched, None, unchanged).await));
+    }
+
+    for (field, failure) in cases {
+        assert_eq!(failure.class, Class::configuration(), "{field}");
+        assert_eq!(failure.field.as_deref(), Some(field), "{}", failure.message);
+    }
+}
+
 #[tokio::test]
 async fn tool_8_a_profile_whose_entry_would_leave_an_outcome_unlabeled_opens_no_enforcing_session()
 {

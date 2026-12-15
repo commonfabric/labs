@@ -2704,6 +2704,13 @@
             "null"
           ]
         },
+        "field": {
+          "description": "The field at fault, where one field is: the field of a profile, or of a request to open a session, that refuses the session (RUN-14).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "limit": {
           "anyOf": [
             {

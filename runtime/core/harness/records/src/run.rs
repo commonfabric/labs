@@ -117,6 +117,10 @@ pub struct Failure {
     /// What the run still owed when it failed for owing it (AGENT-15).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owed: Vec<Owed>,
+    /// The field at fault, where one field is: the field of a profile, or
+    /// of a request to open a session, that refuses the session (RUN-14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
 }
 
 //

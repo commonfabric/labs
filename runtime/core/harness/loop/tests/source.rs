@@ -160,9 +160,19 @@ fn t_agent_1_the_source_holds_no_tool_name() {
         "number",
         "integer",
     ];
-    // The fields of a profile that the refusal of a child profile wider
-    // than its parent names (AGENT-39).
-    const PROFILE_FIELDS: &[&str] = &["mounts", "enforcement"];
+    // The fields of a profile, and of a request to open a session, that a
+    // refusal at open names (AGENT-39, RUN-14).
+    const PROFILE_FIELDS: &[&str] = &[
+        "mounts",
+        "enforcement",
+        "working_directory",
+        "session",
+        "profile",
+        "ceiling",
+        "trust",
+        "default_label",
+        "owes",
+    ];
     // The members of a value the session holds for a withheld outcome, and
     // the target the crate is empty on.
     const OTHER: &[&str] = &["view", "referents", "wasm32"];

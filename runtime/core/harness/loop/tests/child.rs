@@ -478,9 +478,11 @@ async fn agent_39_a_profile_that_names_a_child_profile_wider_than_itself_refuses
 
         assert_eq!(refused.class, Class::configuration(), "{field}");
         assert_eq!(refused.boundary, Boundary::Configuration, "{field}");
-        assert!(
-            refused.message.contains(&format!("`{field}`")),
-            "{field}: {}",
+        // The field at fault is a member of the failure (RUN-14).
+        assert_eq!(
+            refused.field.as_deref(),
+            Some(format!("child_profiles.helper.{field}").as_str()),
+            "{}",
             refused.message
         );
         // The refusal came before any provider was opened, and nothing was
@@ -503,11 +505,9 @@ async fn agent_39_a_profile_that_names_a_child_profile_wider_than_itself_refuses
     let mut outside = bounded.clone();
     outside.working_directory = "/elsewhere".into();
     let outside = world(outside, within(), kit_tools());
-    assert!(
-        refused(&outside)
-            .await
-            .message
-            .contains("`working_directory`")
+    assert_eq!(
+        refused(&outside).await.field.as_deref(),
+        Some("working_directory")
     );
 
     // The profiles the child profiles name are checked when the session
@@ -523,8 +523,9 @@ async fn agent_39_a_profile_that_names_a_child_profile_wider_than_itself_refuses
         config.profiles.insert("deep".into(), deep);
     });
     let refused = refused(&nested).await;
-    assert!(
-        refused.message.contains("`deep`") && refused.message.contains("`limits.tool_calls`"),
+    assert_eq!(
+        refused.field.as_deref(),
+        Some("child_profiles.deep.limits.tool_calls"),
         "{}",
         refused.message
     );
@@ -637,7 +638,10 @@ async fn agent_39_a_child_runs_under_a_mode_at_least_as_strict_as_its_parents() 
             Ok(opened) => opened.session,
             Err(refused) => {
                 assert_eq!(refused.class, Class::configuration());
-                assert!(refused.message.contains("`enforcement`"));
+                assert_eq!(
+                    refused.field.as_deref(),
+                    Some("child_profiles.helper.enforcement")
+                );
                 return None;
             }
         };

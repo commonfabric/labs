@@ -349,6 +349,8 @@ pub struct Kit {
     pub forgetful: Mutex<bool>,
     /// Whether opening the provider fails.
     pub broken: Mutex<bool>,
+    /// Whether the provider, once open, says it is not reachable.
+    pub unreachable: Mutex<bool>,
     pub instances: AtomicUsize,
     in_flight: AtomicUsize,
     order: AtomicUsize,
@@ -424,7 +426,7 @@ impl Provider for KitInstance {
     fn health(&self) -> BoxFuture<'_, Health> {
         Box::pin(async {
             Health {
-                reachable: true,
+                reachable: !*self.0.unreachable.lock().unwrap(),
                 detail: None,
             }
         })
