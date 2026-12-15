@@ -1,5 +1,7 @@
 //! The snapshot of a session's configuration (AGENT-7, AH-INV-2).
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -15,6 +17,20 @@ use crate::{
     tool::ToolDescriptor,
 };
 
+/// The wire format a gateway adapter speaks to its gateway (AGENT-21). A
+/// session's configuration states it, and it is never inferred from a
+/// model's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireFormat {
+    /// The OpenAI Responses format.
+    Responses,
+    /// The OpenAI chat completions format.
+    ChatCompletions,
+    /// The Codex Responses stream.
+    CodexResponses,
+}
+
 /// The model a session uses, with what the adapter reports of it (AGENT-20,
 /// AGENT-21).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -24,7 +40,7 @@ pub struct ModelSnapshot {
     /// The gateway adapter.
     pub adapter: String,
     /// The wire format the adapter speaks to the gateway.
-    pub format: String,
+    pub format: WireFormat,
     /// The model's name.
     pub model: String,
     /// The model's context size in tokens, where the adapter reports one.
@@ -48,6 +64,11 @@ pub struct CredentialBinding {
     pub owner: String,
     /// Where the credential came from.
     pub source: String,
+    /// A mark the gateway adapter derives from the account the credential
+    /// belongs to, where it knows the account. The mark tells two accounts
+    /// apart and is never the account's identifier itself (RUN-21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// What became of a provider when the session was accepted (RUN-14).
@@ -228,4 +249,10 @@ pub struct Snapshot {
     /// The caller's record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<CallerRecord>,
+    /// The child profiles the session was opened with beside its profile,
+    /// each with the digest of each secret in the secret's place. A child
+    /// started after a resume uses the profile the session was opened with
+    /// (RUN-13).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_profiles: BTreeMap<ProfileName, SnapshotProfile>,
 }

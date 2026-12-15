@@ -750,7 +750,19 @@ dependencies = [
  "harness-records",
  "serde",
  "serde_json",
- "sha2",
+]
+
+[[package]]
+name = "harness-loop"
+version = "0.0.0"
+dependencies = [
+ "commonfabric-core-kernel",
+ "harness-records",
+ "harness-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -762,6 +774,21 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "harness-store"
+version = "0.0.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "harness-records",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

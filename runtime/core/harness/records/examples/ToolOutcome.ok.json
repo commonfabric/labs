@@ -96,7 +96,8 @@
     "tokens": {
       "input": 310,
       "output": 44
-    }
+    },
+    "estimate_gap": "unsupported-pricing"
   },
   "resources": [
     {

@@ -9,13 +9,14 @@
         "model_requests": 3,
         "tool_calls": 12,
         "elapsed_ms": 120000,
-        "output_bytes": 65536
+        "output_bytes": 65536,
+        "model_attempts": 2
       },
       "ceiling": {
         "confidentiality": [],
         "integrity": []
       },
-      "enforcement": "observe",
+      "enforcement": "enforce-explicit",
       "context_replacement": {
         "when": "never"
       },
@@ -33,6 +34,10 @@
             "fetch",
             "submit_form"
           ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
           "destination": {
             "kind": "open-internet"
           }
@@ -54,6 +59,10 @@
           "tools": [
             "open_page"
           ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
           "destination": {
             "kind": "site",
             "site": "example.com"

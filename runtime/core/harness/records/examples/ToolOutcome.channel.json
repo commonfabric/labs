@@ -1,0 +1,28 @@
+{
+  "disposition": {
+    "state": "ok"
+  },
+  "view": {
+    "text": [
+      {
+        "text": "Ada asked for two loaves."
+      }
+    ]
+  },
+  "origin": {
+    "origin": {
+      "kind": "channel",
+      "channel": "orders",
+      "audience": "bakery-staff",
+      "sender": "did:key:z6MkAda"
+    },
+    "authenticated": {
+      "kind": "channel",
+      "channel": "orders",
+      "audience": "bakery-staff",
+      "sender": "did:key:z6MkAda"
+    },
+    "received_at": "2026-12-14T09:26:40Z",
+    "value_digest": "d010a1a0fbe07d100b4ae6e12c7ebd12e9f9f02c9b2d618d4882279d2d801513"
+  }
+}

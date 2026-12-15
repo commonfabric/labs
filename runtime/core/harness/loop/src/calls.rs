@@ -1,0 +1,1237 @@
+//! The tool calls of one response: handles, the gate, the invocation, the
+//! mediation of each outcome, and its record (AGENT-11 to AGENT-16,
+//! AGENT-27 to AGENT-38, AGENT-47, AGENT-51, AGENT-53).
+
+use harness_records::{
+    Attachment, Awaited, CallContext, CallInFlight, Check, Class, Content, Cut, Decision,
+    DecisionBasis, DescribedTool, Disposition, EffectClass, Ending, EnforcementMode, EventBody,
+    FinishInput, HELD_KIND, HandleSource, HeldValue, Label, LabelRole, LimitName, LoopClass,
+    LoopTool, ModelView, Notice, NoticeBody, Referent, ReportProgressInput, ResponseId,
+    ShownOutcome, ShownView, Span, Subject, Timestamp, ToolCallOutcome, ToolCallRaw,
+    ToolCallRecord, ToolDescribed, ToolEffect, ToolOutcome, TrustKind, UsageRecord, Verdict,
+    run::ComparedLabel, usage::UsageSource,
+};
+use serde_json::{Value, json};
+
+use crate::{
+    child::ChildPlan,
+    config::Notices,
+    failure::{self, Step, Stop},
+    handles, labels,
+    provider::{Call, Progress, Reference},
+    run::{CallFiles, ResponseCall, Run, owed_text},
+    schema_check,
+    session::{Source, Tool, enforcing, lock},
+    signal::{BoxFuture, join_all},
+};
+
+const NO_SUCH_TOOL: &str = "No tool of that name is offered in this session.";
+const NOT_A_HANDLE: &str =
+    "A reference position of the input holds something that is not a handle of this session.";
+const NO_EVIDENCE: &str = "The call changes something, and this turn holds no direct command that \
+     authorizes a change.";
+const NO_FLOW: &str =
+    "The call's input would leave the deployment, and this conversation may not be sent there.";
+const INTERRUPTED: &str = "The call was interrupted, and whether it took effect is not known.";
+const TIMED_OUT: &str = "The call was pending and reached its deadline.";
+const TURN_ENDED: &str = "The turn has ended.";
+const OVERTAKEN: &str =
+    "The turn did not end, because a message of the caller arrived first. The message follows.";
+const RESULT_ACCEPTED: &str = "The result was accepted.";
+const NO_RESULT_OWED: &str = "This run owes no result.";
+const PROGRESS_SENT: &str = "The message was sent.";
+const ATTACHMENT_DROPPED: &str =
+    "\n[An attachment is not shown: its type or its size is outside the bounds of this session.]";
+
+/// An outcome whose text the loop wrote. It holds nothing of a provider's,
+/// so it has no label and passes no check.
+#[derive(Clone)]
+pub(crate) struct Shown {
+    pub(crate) disposition: Disposition,
+    pub(crate) text: String,
+}
+
+impl Shown {
+    pub(crate) fn ok(text: &str) -> Self {
+        Self {
+            disposition: Disposition::Ok,
+            text: text.into(),
+        }
+    }
+
+    /// A failure. `correctable` says whether the model can correct the call
+    /// (AGENT-14).
+    pub(crate) fn failed(class: Class, correctable: bool, text: impl Into<String>) -> Self {
+        Self {
+            disposition: Disposition::Failed { class, correctable },
+            text: text.into(),
+        }
+    }
+
+    pub(crate) fn refused(class: Class, text: &str) -> Self {
+        Self {
+            disposition: Disposition::Refused { class },
+            text: text.into(),
+        }
+    }
+}
+
+/// What the loop does for a call that has passed its checks.
+pub(crate) enum Action {
+    /// Nothing: the call has its outcome.
+    Done(Shown),
+    /// Invokes the provider at this place among the session's. `resume`
+    /// says that the call may have started in an earlier process, so the
+    /// provider is asked for its outcome first (AGENT-47).
+    Invoke { place: usize, resume: bool },
+    /// Runs one of the loop's own tools.
+    Loop(LoopTool),
+    /// Starts or resumes a child run.
+    Delegate(Box<ChildPlan>),
+}
+
+/// A call after its handles are resolved and the gate has decided.
+pub(crate) struct Prepared {
+    pub(crate) ordinal: usize,
+    pub(crate) call: ResponseCall,
+    pub(crate) started: Timestamp,
+    pub(crate) tool: Option<Tool>,
+    pub(crate) effect: Option<EffectClass>,
+    /// The input with the referent's identity at each reference position.
+    pub(crate) resolved: Value,
+    pub(crate) references: Vec<Reference>,
+    pub(crate) decisions: Vec<Decision>,
+    pub(crate) action: Action,
+}
+
+/// What a call returned, before its mediation.
+pub(crate) enum Performed {
+    Shown(Shown),
+    /// A provider's outcome, whose label the provider's trust kind decides.
+    Returned(Box<ToolOutcome>),
+    /// An outcome with a label the loop itself knows: a child's return,
+    /// with the child's conversation label (AGENT-42).
+    Labeled {
+        outcome: Box<ToolOutcome>,
+        label: Label,
+    },
+}
+
+/// The response whose calls are handled.
+pub(crate) struct Head {
+    pub(crate) id: ResponseId,
+    pub(crate) time: Timestamp,
+    pub(crate) conversation: Label,
+}
+
+/// Sends a tool's reports to the callers that follow the run (RUN-8).
+struct CallProgress<'a> {
+    notices: &'a dyn Notices,
+    notice: Notice,
+}
+
+impl Progress for CallProgress<'_> {
+    fn report(&self, message: &str) {
+        let mut notice = self.notice.clone();
+        if let NoticeBody::ToolProgress { message: text, .. } = &mut notice.body {
+            *text = message.into();
+        }
+        self.notices.notice(notice);
+    }
+}
+
+/// The label of a provider's outcome, from what the provider stated and its
+/// trust kind. `None` where the kind requires a label that is missing, so
+/// no outcome is taken as public for want of a label (TOOL-8).
+///
+/// An unvouched entry with no default label opens no session under an
+/// enforcing mode, so there the outcome of an unvouched provider always has
+/// one. `passed` are the labels of what the call was passed by handle: the
+/// outcome of a call passed a value by handle carries that value's label,
+/// unless its provider is a mediator (AGENT-38). A provider that is not a
+/// mediator is not trusted to label what it returns with what it was given,
+/// so the loop joins them itself, and a value the model may not be shown
+/// does not come back within the ceiling by way of a tool that repeats its
+/// input (TOOL-9).
+fn assign(
+    trust: TrustKind,
+    outcome: &ToolOutcome,
+    default: Option<&Label>,
+    passed: &[&Label],
+) -> Option<Label> {
+    let stated = outcome.label.as_ref();
+    let assigned = match trust {
+        TrustKind::Mediator => return stated.cloned(),
+        TrustKind::LabeledByOrigin => outcome
+            .origin
+            .as_ref()
+            .and_then(|origin| labels::ingest(origin, default)),
+        TrustKind::Unvouched => match (stated, default) {
+            (Some(stated), Some(default)) => Some(labels::join(stated, default)),
+            (Some(label), None) | (None, Some(label)) => Some(label.clone()),
+            (None, None) => None,
+        },
+    }?;
+    Some(
+        passed
+            .iter()
+            .fold(assigned, |label, passed| labels::join(&label, passed)),
+    )
+}
+
+/// Cuts a view to `bound` bytes and states the cut in it (AGENT-53).
+fn cut(text: &mut String, fields: &mut Option<Value>, bound: u64) -> Option<Cut> {
+    let whole = text.len() + fields.as_ref().map_or(0, |fields| fields.to_string().len());
+    if whole as u64 <= bound {
+        return None;
+    }
+    *fields = None;
+    let mut end = text.len().min(bound as usize);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(&format!(
+        "\n[The output was cut: {end} of its {whole} bytes are shown.]"
+    ));
+    Some(Cut {
+        shown_bytes: end as u64,
+        whole_bytes: whole as u64,
+    })
+}
+
+/// A decision of the check of a label against the ceiling (AGENT-27).
+fn ceiling_decision(
+    subject: Subject,
+    verdict: Verdict,
+    value: Option<&Label>,
+    ceiling: &Label,
+    class: Class,
+) -> Decision {
+    let mut compared = Vec::new();
+    if let Some(value) = value {
+        compared.push(ComparedLabel {
+            role: LabelRole::Value,
+            label: value.clone(),
+        });
+    }
+    compared.push(ComparedLabel {
+        role: LabelRole::Ceiling,
+        label: ceiling.clone(),
+    });
+    Decision {
+        check: Check::Ceiling,
+        subject,
+        class: (verdict != Verdict::Allowed).then_some(class),
+        verdict,
+        raw: Some(DecisionBasis {
+            labels: compared,
+            evidence: Vec::new(),
+        }),
+    }
+}
+
+impl Run {
+    /// Handles the calls of the last response that have no outcome, in the
+    /// order the response gives. Reads that may run beside others run at
+    /// the same time. A call that is not such a read starts after every
+    /// earlier call has an outcome, and where it is not a read its outcome
+    /// is durable before the next call starts. Every outcome is durable when
+    /// this returns (AGENT-13, AGENT-46).
+    pub(crate) async fn calls(&mut self) -> Step<()> {
+        let Some(response) = &self.state.response else {
+            return Ok(());
+        };
+        let head = Head {
+            id: response.id.clone(),
+            time: response.time,
+            conversation: response.conversation.clone(),
+        };
+        let open: Vec<(usize, ResponseCall)> = response
+            .calls
+            .iter()
+            .cloned()
+            .enumerate()
+            .skip(response.outcomes)
+            .collect();
+        let limit = self.live.profile().limits.tool_calls;
+        // The open calls up to the first that is not a read may have
+        // started before this task took the run.
+        let mut resuming = std::mem::take(&mut self.resumed);
+        let mut group: Vec<Prepared> = Vec::new();
+        for (ordinal, call) in open {
+            if self.state.finish.is_some() {
+                break;
+            }
+            if self.state.calls + group.len() as u64 >= limit {
+                self.settle(&head, group).await?;
+                return Err(Stop::Fail(failure::limit(LimitName::ToolCalls)));
+            }
+            let prepared = self.prepare(&head, ordinal, call, resuming).await?;
+            let read = prepared.effect == Some(EffectClass::Read);
+            let beside = match &prepared.action {
+                Action::Done(_) => true,
+                Action::Invoke { .. } => {
+                    read && prepared
+                        .tool
+                        .as_ref()
+                        .is_some_and(|tool| tool.descriptor.concurrent)
+                }
+                Action::Loop(_) | Action::Delegate(_) => false,
+            };
+            if beside {
+                group.push(prepared);
+                continue;
+            }
+            self.settle(&head, std::mem::take(&mut group)).await?;
+            self.settle(&head, vec![prepared]).await?;
+            if !read {
+                self.sync().await?;
+                resuming = false;
+            }
+        }
+        self.settle(&head, group).await?;
+        self.sync().await
+    }
+
+    fn done(&self, mut prepared: Prepared, shown: Shown) -> Prepared {
+        prepared.action = Action::Done(shown);
+        prepared
+    }
+
+    /// Looks a call's tool up, checks its input, resolves its handles, and
+    /// applies the gate and the check of its destination, in that order. No
+    /// provider is invoked here (AGENT-14, AGENT-30, AGENT-36, AGENT-56).
+    async fn prepare(
+        &mut self,
+        head: &Head,
+        ordinal: usize,
+        call: ResponseCall,
+        resuming: bool,
+    ) -> Step<Prepared> {
+        let mode = self.mode();
+        let mut prepared = Prepared {
+            ordinal,
+            started: self.now(),
+            tool: None,
+            effect: None,
+            resolved: call.input.clone(),
+            references: Vec::new(),
+            decisions: Vec::new(),
+            action: Action::Done(Shown::ok("")),
+            call,
+        };
+        let Some(tool) = self.live.tool(&prepared.call.tool) else {
+            let shown = Shown::failed(Class::not_found(), true, NO_SUCH_TOOL);
+            return Ok(self.done(prepared, shown));
+        };
+        prepared.tool = Some(tool.clone());
+        let descriptor = &tool.descriptor;
+        if let Err(found) = schema_check::check(&descriptor.input_schema, &prepared.call.input) {
+            let mut text = String::from("The input does not match the tool's schema:");
+            for line in found.iter().take(16) {
+                text.push_str("\n- ");
+                text.push_str(line);
+            }
+            let shown = Shown::failed(Class::invalid(), true, text);
+            return Ok(self.done(prepared, shown));
+        }
+
+        // A reference position accepts a handle the session holds and
+        // nothing else, and handles are resolved before the gate.
+        let mut tokens = Vec::new();
+        for position in &descriptor.references {
+            for place in handles::positions(&mut prepared.resolved, &position.pointer) {
+                let entry = match place.value.as_str() {
+                    Some(token) => self
+                        .handles
+                        .find(token)?
+                        .map(|entry| (token.to_owned(), entry)),
+                    None => None,
+                };
+                let entry = entry.filter(|(_, entry)| {
+                    position
+                        .kind
+                        .as_ref()
+                        .is_none_or(|kind| kind == &entry.referent.kind)
+                });
+                let Some((token, entry)) = entry else {
+                    prepared.resolved = prepared.call.input.clone();
+                    prepared.references.clear();
+                    let shown = Shown::refused(LoopClass::Handle.into(), NOT_A_HANDLE);
+                    return Ok(self.done(prepared, shown));
+                };
+                *place.value = Value::String(entry.referent.identity.clone());
+                tokens.push(token);
+                prepared.references.push(Reference {
+                    pointer: place.pointer,
+                    referent: entry.referent,
+                    held: entry.held,
+                });
+            }
+        }
+
+        let action = match tool.source {
+            Source::Provider(place) => Action::Invoke {
+                place,
+                resume: resuming,
+            },
+            Source::Loop(LoopTool::Delegate) => {
+                match self.plan_child(head, &mut prepared, &tokens).await? {
+                    Ok(plan) => Action::Delegate(Box::new(plan)),
+                    Err(shown) => return Ok(self.done(prepared, shown)),
+                }
+            }
+            Source::Loop(tool) => Action::Loop(tool),
+        };
+        let effect = match (&action, descriptor.effect) {
+            (Action::Delegate(plan), _) => plan.class,
+            (_, ToolEffect::Read) => EffectClass::Read,
+            (_, ToolEffect::Change) => EffectClass::Change,
+            (_, ToolEffect::External) => EffectClass::External,
+            (Action::Invoke { place, .. }, ToolEffect::ByInput) => self.live.providers[*place]
+                .provider
+                .effect_of(&descriptor.name, &prepared.resolved),
+            (_, ToolEffect::ByInput) => EffectClass::Read,
+        };
+        prepared.effect = Some(effect);
+        prepared.action = action;
+
+        // The gate: a call that is not a read passes only where the turn
+        // holds accepted evidence of a direct command.
+        if effect != EffectClass::Read && mode != EnforcementMode::Disabled {
+            let evidence = self.evidence();
+            // A child's call passes only as a call of a class its
+            // `delegate` call passed the gate as (AGENT-55).
+            let granted = self
+                .grant
+                .as_ref()
+                .is_none_or(|grant| effect <= grant.class);
+            let allowed = !evidence.is_empty() && granted;
+            prepared.decisions.push(Decision {
+                check: Check::Gate,
+                subject: Subject::Call(prepared.call.call.clone()),
+                verdict: match (allowed, enforcing(mode)) {
+                    (true, _) => Verdict::Allowed,
+                    (false, true) => Verdict::Refused,
+                    (false, false) => Verdict::Gap,
+                },
+                class: (!allowed).then(Class::evidence),
+                raw: Some(DecisionBasis {
+                    labels: Vec::new(),
+                    evidence,
+                }),
+            });
+            if !allowed && enforcing(mode) {
+                return self
+                    .refuse(prepared, Shown::refused(Class::evidence(), NO_EVIDENCE))
+                    .await;
+            }
+        }
+
+        // A call whose input leaves the deployment is sent only where what
+        // it carries flows to the destination's label: the conversation,
+        // joined with the label of every value the call passes by handle,
+        // so a value the model was not shown does not leave by its handle
+        // (AGENT-56, AGENT-38).
+        if let Action::Invoke { place, .. } = &prepared.action
+            && mode != EnforcementMode::Disabled
+        {
+            let entry = &self.live.profile().providers[self.live.providers[*place].entry];
+            if let Some(destination) = &entry.destination {
+                let mut sent = head.conversation.clone();
+                for reference in &prepared.references {
+                    let passed = reference
+                        .held
+                        .as_ref()
+                        .map(|held| &held.label)
+                        .or(reference.referent.label.as_ref());
+                    if let Some(label) = passed {
+                        sent = labels::join(&sent, label);
+                    }
+                }
+                let target = self.h.setup().destinations.label(destination);
+                let allowed = target
+                    .as_ref()
+                    .is_some_and(|target| labels::flows(&sent, target));
+                let mut compared = vec![ComparedLabel {
+                    role: LabelRole::Conversation,
+                    label: sent,
+                }];
+                compared.extend(target.map(|label| ComparedLabel {
+                    role: LabelRole::Destination,
+                    label,
+                }));
+                prepared.decisions.push(Decision {
+                    check: Check::Destination,
+                    subject: Subject::Call(prepared.call.call.clone()),
+                    verdict: match (allowed, enforcing(mode)) {
+                        (true, _) => Verdict::Allowed,
+                        (false, true) => Verdict::Refused,
+                        (false, false) => Verdict::Gap,
+                    },
+                    class: (!allowed).then(|| LoopClass::Destination.into()),
+                    raw: Some(DecisionBasis {
+                        labels: compared,
+                        evidence: Vec::new(),
+                    }),
+                });
+                if !allowed && enforcing(mode) {
+                    return self
+                        .refuse(
+                            prepared,
+                            Shown::refused(LoopClass::Destination.into(), NO_FLOW),
+                        )
+                        .await;
+                }
+            }
+        }
+        Ok(prepared)
+    }
+
+    /// Turns a prepared call into a refused one, and gives up the child it
+    /// had planned.
+    async fn refuse(&mut self, mut prepared: Prepared, shown: Shown) -> Step<Prepared> {
+        if let Action::Delegate(plan) = std::mem::replace(&mut prepared.action, Action::Done(shown))
+        {
+            self.abandon_child(*plan).await;
+        }
+        Ok(prepared)
+    }
+
+    fn call_context(&self, head: &Head, prepared: &Prepared) -> CallContext {
+        CallContext {
+            call: prepared.call.call.clone(),
+            session: self.live.id.clone(),
+            run: self.flight.run.clone(),
+            ceiling: self.live.profile().ceiling.clone(),
+            conversation: head.conversation.clone(),
+            evidence: self.evidence(),
+            delegate: self.grant.as_ref().map(|grant| grant.delegate.clone()),
+            deadline: self.deadline,
+        }
+    }
+
+    fn progress(&self, prepared: &Prepared) -> CallProgress<'_> {
+        CallProgress {
+            notices: &*self.h.setup().notices,
+            notice: Notice {
+                session: self.live.id.clone(),
+                run: self.flight.run.clone(),
+                body: NoticeBody::ToolProgress {
+                    call: prepared.call.call.clone(),
+                    message: String::new(),
+                },
+            },
+        }
+    }
+
+    /// Invokes a call's provider. For a call that may have started in an
+    /// earlier process, the provider is asked for the outcome first. Where
+    /// it holds none, a call whose effect class is `read` is sent again
+    /// whatever its descriptor says, since a read changes nothing. Any
+    /// other call is sent again only while its descriptor's time for
+    /// repeating lasts, counted from the response's event, and otherwise
+    /// the model is told that the call was interrupted (AGENT-47). Nothing
+    /// is stored when a call starts, so a call that had not started when the
+    /// process ended is resumed the same way and may be shown as
+    /// interrupted too (AGENT-47).
+    async fn perform(&self, head: &Head, prepared: &Prepared) -> Step<Performed> {
+        let (place, resume) = match &prepared.action {
+            Action::Invoke { place, resume } => (*place, *resume),
+            Action::Done(shown) => return Ok(Performed::Shown(shown.clone())),
+            Action::Loop(_) | Action::Delegate(_) => {
+                return Err(Stop::Fail(failure::corrupt(
+                    "a tool of the loop was run beside other calls",
+                )));
+            }
+        };
+        let Some(tool) = &prepared.tool else {
+            return Err(Stop::Fail(failure::corrupt("a call has no tool")));
+        };
+        let provider = &self.live.providers[place].provider;
+        let context = self.call_context(head, prepared);
+        let progress = self.progress(prepared);
+        let files = self.call_files(place, prepared);
+        let call = Call {
+            context: &context,
+            tool: &tool.descriptor.name,
+            input: &prepared.resolved,
+            references: &prepared.references,
+            canceled: &self.flight.canceled,
+            files: &files,
+            progress: &progress,
+        };
+        if resume {
+            if let Some(returned) = provider.outcome(call).await? {
+                return Ok(Performed::Returned(Box::new(returned)));
+            }
+            let read = prepared.effect == Some(EffectClass::Read);
+            let repeatable = tool
+                .descriptor
+                .repeatable_for_ms
+                .is_some_and(|lasts| self.now().0 < head.time.0.saturating_add(lasts));
+            if !read && !repeatable {
+                return Ok(Performed::Shown(Shown::failed(
+                    Class::interrupted(),
+                    false,
+                    INTERRUPTED,
+                )));
+            }
+        }
+        Ok(Performed::Returned(Box::new(provider.invoke(call).await?)))
+    }
+
+    /// The files a call of the provider at `place` may use: those it was
+    /// passed by handle, and those the provider's instance stored.
+    fn call_files(&self, place: usize, prepared: &Prepared) -> CallFiles<'_> {
+        let passed = prepared
+            .references
+            .iter()
+            .filter_map(|reference| match &reference.held.as_ref()?.content {
+                Content::File(file) => Some(file.digest.clone()),
+                Content::Inline(_) => None,
+            })
+            .collect();
+        CallFiles {
+            files: &self.files,
+            passed,
+            stored: &self.live.providers[place].stored,
+        }
+    }
+
+    /// Waits for the other outcome of a call its provider returned `pending`
+    /// for, until the deadline the profile gives a pending call (TOOL-12).
+    async fn settled(
+        &self,
+        head: &Head,
+        prepared: &Prepared,
+        until: Option<Timestamp>,
+    ) -> Step<Performed> {
+        let (Action::Invoke { place, .. }, Some(tool)) = (&prepared.action, &prepared.tool) else {
+            return Err(Stop::Fail(failure::corrupt(
+                "a pending call has no provider",
+            )));
+        };
+        let provider = &self.live.providers[*place].provider;
+        let context = self.call_context(head, prepared);
+        let progress = self.progress(prepared);
+        let files = self.call_files(*place, prepared);
+        let call = Call {
+            context: &context,
+            tool: &tool.descriptor.name,
+            input: &prepared.resolved,
+            references: &prepared.references,
+            canceled: &self.flight.canceled,
+            files: &files,
+            progress: &progress,
+        };
+        let deadline = async {
+            match until {
+                Some(until) => self.h.setup().clock.at(until).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            returned = provider.settled(call) => Ok(Performed::Returned(Box::new(returned?))),
+            () = deadline => {
+                provider.cancel(&prepared.call.call).await;
+                Ok(Performed::Shown(Shown::failed(Class::timeout(), false, TIMED_OUT)))
+            }
+        }
+    }
+
+    /// Waits for calls in flight. When the run is canceled or reaches the
+    /// limit on its elapsed time, each call's provider is told to cancel it,
+    /// which completes when every process the call started has ended
+    /// (AGENT-18).
+    async fn attend_calls<'a>(
+        &'a self,
+        group: &'a [Prepared],
+        futures: Vec<BoxFuture<'a, Step<Performed>>>,
+    ) -> Step<Vec<Step<Performed>>> {
+        match self.attend(join_all(futures)).await {
+            Ok(results) => Ok(results),
+            Err(stop) => {
+                for prepared in group {
+                    if let Action::Invoke { place, .. } = &prepared.action {
+                        self.live.providers[*place]
+                            .provider
+                            .cancel(&prepared.call.call)
+                            .await;
+                    }
+                }
+                Err(stop)
+            }
+        }
+    }
+
+    /// Runs a group of calls at the same time, then mediates and records
+    /// their outcomes in the order of the calls (AGENT-13).
+    async fn settle(&mut self, head: &Head, mut group: Vec<Prepared>) -> Step<()> {
+        if group.is_empty() {
+            return Ok(());
+        }
+        let notices = self.h.setup().notices.clone();
+        for prepared in &group {
+            if matches!(prepared.action, Action::Done(_)) {
+                continue;
+            }
+            notices.notice(Notice {
+                session: self.live.id.clone(),
+                run: self.flight.run.clone(),
+                body: NoticeBody::ToolCallStarted {
+                    call: prepared.call.call.clone(),
+                    tool: prepared.call.tool.clone(),
+                    input: prepared.call.summary.clone(),
+                },
+            });
+            lock(&self.flight.view).calls.push(CallInFlight {
+                call: prepared.call.call.clone(),
+                tool: prepared.call.tool.clone(),
+                input: prepared.call.summary.clone(),
+                started: prepared.started,
+                pending: None,
+            });
+        }
+        let performed = self.perform_group(head, &mut group).await;
+        lock(&self.flight.view).calls.clear();
+        for (prepared, performed) in group.into_iter().zip(performed?) {
+            self.record_call(head, prepared, performed?).await?;
+        }
+        Ok(())
+    }
+
+    async fn perform_group(
+        &mut self,
+        head: &Head,
+        group: &mut [Prepared],
+    ) -> Step<Vec<Step<Performed>>> {
+        // A tool of the loop changes the run's own state, so it runs alone.
+        if let [prepared] = group
+            && matches!(prepared.action, Action::Loop(_) | Action::Delegate(_))
+        {
+            let performed =
+                match std::mem::replace(&mut prepared.action, Action::Done(Shown::ok(""))) {
+                    Action::Loop(tool) => self.perform_loop(tool, prepared),
+                    Action::Delegate(plan) => self.run_child(head, prepared, *plan).await,
+                    Action::Done(_) | Action::Invoke { .. } => {
+                        Err(Stop::Fail(failure::corrupt("a call changed while it ran")))
+                    }
+                };
+            return Ok(vec![performed]);
+        }
+
+        let futures = group
+            .iter()
+            .map(|prepared| -> BoxFuture<'_, Step<Performed>> {
+                Box::pin(self.perform(head, prepared))
+            })
+            .collect();
+        let mut performed = self.attend_calls(group, futures).await?;
+
+        // A call whose provider returned `pending` keeps the run awaiting.
+        let pending: Vec<(usize, Awaited)> = performed
+            .iter()
+            .enumerate()
+            .filter_map(|(index, performed)| match performed {
+                Ok(Performed::Returned(returned)) => match returned.disposition {
+                    Disposition::Pending { on } => Some((
+                        index,
+                        Awaited {
+                            call: group[index].call.call.clone(),
+                            on,
+                        },
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        if pending.is_empty() {
+            return Ok(performed);
+        }
+        self.awaiting(pending.iter().map(|(_, awaited)| awaited.clone()).collect())?;
+        {
+            let mut view = lock(&self.flight.view);
+            for (_, awaited) in &pending {
+                if let Some(call) = view.calls.iter_mut().find(|call| call.call == awaited.call) {
+                    call.pending = Some(awaited.on);
+                }
+            }
+        }
+        let until = self
+            .live
+            .profile()
+            .pending_ms
+            .map(|lasts| Timestamp(self.now().0.saturating_add(lasts)));
+        let futures = pending
+            .iter()
+            .map(|(index, _)| -> BoxFuture<'_, Step<Performed>> {
+                Box::pin(self.settled(head, &group[*index], until))
+            })
+            .collect();
+        let settled = self.attend_calls(group, futures).await?;
+        for ((index, _), settled) in pending.iter().zip(settled) {
+            performed[*index] = settled;
+        }
+        self.awaiting(Vec::new())?;
+        Ok(performed)
+    }
+
+    /// Runs `finish`, `submit_result`, or `report_progress` (AGENT-16).
+    /// What each changes in the run is read from the outcome's record, as
+    /// it is after a resume.
+    fn perform_loop(&mut self, tool: LoopTool, prepared: &Prepared) -> Step<Performed> {
+        let input = &prepared.call.input;
+        let shown = match tool {
+            LoopTool::Finish => {
+                let finish: Option<FinishInput> = serde_json::from_value(input.clone()).ok();
+                let owed = self.owed();
+                match finish {
+                    Some(finish) if finish.how == Ending::Completed && !owed.is_empty() => {
+                        Shown::failed(LoopClass::Owed.into(), true, owed_text(&owed))
+                    }
+                    // A run does not complete while a message it stored has
+                    // been in no request (AGENT-11). A message that arrives
+                    // after this test and before the run's terminal event
+                    // is found where the run ends.
+                    _ if self.unsent_message() => {
+                        Shown::failed(LoopClass::NotRun.into(), true, OVERTAKEN)
+                    }
+                    _ => Shown::ok(TURN_ENDED),
+                }
+            }
+            LoopTool::SubmitResult => {
+                let owes_result = self
+                    .live
+                    .profile()
+                    .owes
+                    .iter()
+                    .any(|owed| matches!(owed, harness_records::ProfileOwed::Result { .. }));
+                if owes_result {
+                    Shown::ok(RESULT_ACCEPTED)
+                } else {
+                    Shown::failed(Class::invalid(), true, NO_RESULT_OWED)
+                }
+            }
+            LoopTool::ReportProgress => {
+                if let Ok(report) = serde_json::from_value::<ReportProgressInput>(input.clone()) {
+                    self.progress(prepared).report(&report.message);
+                }
+                Shown::ok(PROGRESS_SENT)
+            }
+            LoopTool::Delegate => {
+                return Err(Stop::Fail(failure::corrupt(
+                    "a child was started with no plan",
+                )));
+            }
+        };
+        Ok(Performed::Shown(shown))
+    }
+
+    /// Mediates a call's outcome and records it with the decisions that
+    /// were made for the call, in one append (AGENT-34, AGENT-51).
+    async fn record_call(
+        &mut self,
+        head: &Head,
+        mut prepared: Prepared,
+        performed: Performed,
+    ) -> Step<()> {
+        let place = match (&prepared.tool, &prepared.action) {
+            (Some(tool), Action::Invoke { .. }) => match tool.source {
+                Source::Provider(place) => Some(place),
+                Source::Loop(_) => None,
+            },
+            _ => None,
+        };
+        let provider = place.map(|place| self.live.providers[place].name.clone());
+        let mut receipts = Vec::new();
+        let mediated = match performed {
+            Performed::Shown(shown) => Mediated {
+                shown: ShownOutcome {
+                    disposition: shown.disposition,
+                    view: Some(ShownView {
+                        text: shown.text,
+                        fields: None,
+                        attachments: Vec::new(),
+                        cut: None,
+                    }),
+                },
+                label: None,
+                raise: None,
+                kept: None,
+            },
+            Performed::Returned(returned) => {
+                let Some(place) = place else {
+                    return Err(Stop::Fail(failure::corrupt("an outcome has no provider")));
+                };
+                let entry = &self.live.profile().providers[self.live.providers[place].entry];
+                if let Disposition::Pending { .. } = returned.disposition {
+                    return Err(Stop::Fail(failure::failure(
+                        Class::fault(),
+                        harness_records::Boundary::Mediator,
+                        "A provider returned no outcome for a call it had settled.",
+                    )));
+                }
+                let passed: Vec<&Label> = prepared
+                    .references
+                    .iter()
+                    .filter_map(|reference| {
+                        reference
+                            .held
+                            .as_ref()
+                            .map(|held| &held.label)
+                            .or(reference.referent.label.as_ref())
+                    })
+                    .collect();
+                let assigned = assign(
+                    entry.trust,
+                    &returned,
+                    entry.default_label.as_ref(),
+                    &passed,
+                );
+                // The raw record keeps the outcome whole, as the provider
+                // returned it.
+                let outcome = *returned;
+                receipts = outcome.receipts.clone();
+                let described = outcome.described.clone();
+                if let (Some(usage), Some(provider)) = (&outcome.usage, &provider) {
+                    self.push(
+                        EventBody::Usage(UsageRecord {
+                            source: UsageSource::Call {
+                                call: prepared.call.call.clone(),
+                                provider: provider.clone(),
+                            },
+                            usage: usage.clone(),
+                        }),
+                        None,
+                    );
+                }
+                self.described(place, described);
+                self.mediate(&mut prepared, outcome, assigned).await?
+            }
+            Performed::Labeled { outcome, label } => {
+                self.mediate(&mut prepared, *outcome, Some(label)).await?
+            }
+        };
+
+        for decision in &prepared.decisions {
+            self.push(EventBody::Decision(decision.clone()), None);
+        }
+        if let Some(label) = &mediated.raise {
+            self.raise(label);
+        }
+        let record = ToolCallRecord {
+            call: prepared.call.call.clone(),
+            response: head.id.clone(),
+            ordinal: prepared.ordinal as u32,
+            tool: prepared.call.tool.clone(),
+            provider,
+            effect: prepared.effect,
+            input: prepared.call.summary.clone(),
+            outcome: mediated.shown,
+            started: prepared.started,
+            ended: self.now(),
+            // A caller that follows is sent what was decided, and not what
+            // it was decided on.
+            decisions: prepared
+                .decisions
+                .iter()
+                .map(|decision| Decision {
+                    raw: None,
+                    ..decision.clone()
+                })
+                .collect(),
+            delegate: self.grant.as_ref().map(|grant| grant.delegate.clone()),
+            // The run reads the receipts from this record, when the call is
+            // made and when the run is resumed, so a receipt supplied
+            // before the process ended is not owed again (AGENT-15).
+            receipts,
+        };
+        let raw = ToolCallRaw {
+            input: self.content(&prepared.resolved).await?,
+            outcome: mediated.kept,
+            label: mediated.label.clone(),
+        };
+        let shown_label = mediated.raise;
+        self.push(
+            EventBody::ToolCallOutcome(Box::new(ToolCallOutcome {
+                record,
+                raw: Some(raw),
+            })),
+            shown_label,
+        );
+        self.flush()
+    }
+
+    /// Takes the descriptors a provider described again (TOOL-18). A tool
+    /// the session holds from the provider takes the new descriptor, which
+    /// is an event. No tool is added.
+    fn described(&mut self, place: usize, described: Vec<DescribedTool>) {
+        if described.is_empty() {
+            return;
+        }
+        let provider = self.live.providers[place].name.clone();
+        let entry = self.live.providers[place].entry;
+        for described in described {
+            let mut tools = lock(&self.live.tools);
+            let Some(tool) = tools.iter_mut().find(|tool| {
+                tool.source == Source::Provider(place)
+                    && tool.descriptor.name == described.descriptor.name
+            }) else {
+                continue;
+            };
+            // A description that arrives during a run passes the tests a
+            // description passes when the session is opened, and a tool
+            // that was not offered stays so.
+            let (offered, label) = crate::session::offering(self.live.profile(), entry, &described);
+            tool.offered = tool.offered && offered;
+            tool.descriptor = described.descriptor.clone();
+            let offered = tool.offered;
+            drop(tools);
+            if offered && let Some(label) = &label {
+                self.raise(label);
+            }
+            // The event's label is the one the provider stated for the
+            // description, from which a restore decides the offer again.
+            self.push(
+                EventBody::ToolDescribed(Box::new(ToolDescribed {
+                    provider: provider.clone(),
+                    descriptor: described.descriptor,
+                })),
+                described.label,
+            );
+        }
+        self.offered = self.live.offered();
+    }
+
+    /// Decides what of an outcome the model is shown (AGENT-27 to AGENT-32,
+    /// AGENT-35, AGENT-38, AGENT-48, AGENT-53).
+    ///
+    /// `assigned` is the outcome's label, or `None` where its provider's
+    /// trust kind requires one that is missing. An outcome within the
+    /// ceiling is shown with a handle in place of each referent, cut to its
+    /// tool's bound. Any other is withheld: the model is shown a fixed text
+    /// and a class, and the session holds a labeled value behind a handle.
+    /// An outcome with no label is shown with no handle.
+    async fn mediate(
+        &mut self,
+        prepared: &mut Prepared,
+        outcome: ToolOutcome,
+        assigned: Option<Label>,
+    ) -> Step<Mediated> {
+        let mode = self.mode();
+        let ceiling = self.live.profile().ceiling.clone();
+        let call = prepared.call.call.clone();
+        let Some(view) = &outcome.view else {
+            return Ok(Mediated {
+                shown: ShownOutcome {
+                    disposition: outcome.disposition.clone(),
+                    view: None,
+                },
+                label: assigned,
+                raise: None,
+                kept: Some(self.keep(outcome, None).await?),
+            });
+        };
+
+        let within = assigned
+            .as_ref()
+            .is_some_and(|label| labels::within(label, &ceiling));
+        if mode != EnforcementMode::Disabled {
+            let verdict = match (within, enforcing(mode)) {
+                (true, _) => Verdict::Allowed,
+                (false, true) => Verdict::Withheld,
+                (false, false) => Verdict::Gap,
+            };
+            let class: Class = if assigned.is_some() {
+                LoopClass::Ceiling.into()
+            } else {
+                LoopClass::Unlabeled.into()
+            };
+            prepared.decisions.push(ceiling_decision(
+                Subject::Call(call.clone()),
+                verdict,
+                assigned.as_ref(),
+                &ceiling,
+                class.clone(),
+            ));
+            if verdict == Verdict::Withheld {
+                // The session holds a labeled value, and the model may pass
+                // it on by its handle without being shown it. The handle is
+                // derived from the call, so it says nothing of the value. A
+                // value with no label cannot be passed on, so none is held
+                // and no handle is minted for it (AGENT-27).
+                let held = match &assigned {
+                    Some(label) => {
+                        let held = json!({ "view": view, "referents": outcome.referents });
+                        Some(self.handles.mint(
+                            Referent {
+                                identity: HeldValue::identity(&call),
+                                kind: HELD_KIND.into(),
+                                space: None,
+                                label: Some(label.clone()),
+                                shape: "a withheld outcome".into(),
+                            },
+                            HandleSource::Outcome(call.clone()),
+                            Some(HeldValue {
+                                label: label.clone(),
+                                content: self.content(&held).await?,
+                            }),
+                        )?)
+                    }
+                    None => None,
+                };
+                return Ok(Mediated {
+                    shown: ShownOutcome {
+                        disposition: Disposition::Withheld { class },
+                        view: Some(ShownView::withheld(held.as_ref())),
+                    },
+                    label: assigned,
+                    raise: None,
+                    kept: Some(self.keep(outcome, None).await?),
+                });
+            }
+        }
+
+        // A handle is minted for each referent the outcome lists, and for
+        // nothing else.
+        let mut minted = Vec::with_capacity(outcome.referents.len());
+        for referent in &outcome.referents {
+            let mut referent = referent.clone();
+            if referent.label.is_none() {
+                referent.label = assigned.clone();
+            }
+            minted.push(
+                self.handles
+                    .mint(referent, HandleSource::Outcome(call.clone()), None)?,
+            );
+        }
+        let locators: Vec<&str> = outcome
+            .resources
+            .iter()
+            .map(|resource| resource.locator.as_str())
+            .collect();
+        // What the loop put into the call's input in place of a handle is
+        // taken out of the view again, with the handle the model wrote
+        // there put back, so a tool that repeats its input shows the model
+        // no address (AGENT-32).
+        let mut echoed: Vec<(&str, &str)> = Vec::new();
+        for reference in &prepared.references {
+            let written = prepared
+                .call
+                .input
+                .pointer(&reference.pointer)
+                .and_then(Value::as_str)
+                .unwrap_or(handles::REMOVED);
+            echoed.push((&reference.referent.identity, written));
+            if let Some(space) = &reference.referent.space {
+                echoed.push((space, handles::REMOVED));
+            }
+        }
+        let substituted =
+            handles::substitute(view, &outcome.referents, &minted, &locators, &echoed).map_err(
+                |what| {
+                    Stop::Fail(harness_records::Failure {
+                        detail: Some(what),
+                        ..failure::failure(
+                            Class::fault(),
+                            harness_records::Boundary::Mediator,
+                            "A provider's outcome could not be mediated.",
+                        )
+                    })
+                },
+            )?;
+        let (mut text, mut fields) = (substituted.text, substituted.fields);
+        let attachments = self.attachments(&view.attachments, &mut text)?;
+        let bound = prepared
+            .tool
+            .as_ref()
+            .and_then(|tool| tool.descriptor.view_bytes)
+            .unwrap_or(self.h.setup().options.view_bytes);
+        let cut = cut(&mut text, &mut fields, bound);
+        let kept = self.keep(outcome.clone(), Some(&text)).await?;
+        Ok(Mediated {
+            shown: ShownOutcome {
+                disposition: outcome.disposition,
+                view: Some(ShownView {
+                    text,
+                    fields,
+                    attachments,
+                    cut,
+                }),
+            },
+            // An outcome shown with no label, as observing and disabled
+            // modes show one, is recorded with none: it is not public.
+            raise: assigned.clone(),
+            label: assigned,
+            kept: Some(kept),
+        })
+    }
+
+    /// The attachments of a view that the model is shown: those whose type
+    /// and size are within the profile's bounds and whose file the session
+    /// holds. The view says so where one is left out (AGENT-48).
+    fn attachments(&self, stated: &[Attachment], text: &mut String) -> Step<Vec<Attachment>> {
+        let bounds = self.live.profile().attachments.as_ref();
+        let mut shown = Vec::new();
+        for attachment in stated {
+            let allowed = bounds.is_some_and(|bounds| {
+                bounds.media_types.contains(&attachment.media_type)
+                    && attachment.bytes <= bounds.max_bytes
+            });
+            let held = self
+                .files
+                .store
+                .file_bytes(&self.live.id, &attachment.digest)?
+                == Some(attachment.bytes);
+            if allowed && held {
+                shown.push(attachment.clone());
+            } else {
+                text.push_str(ATTACHMENT_DROPPED);
+            }
+        }
+        Ok(shown)
+    }
+
+    /// An outcome as the run's raw record keeps it. An output too large for
+    /// an event's row is moved to a file of the session, so the whole output
+    /// stays in the raw record whatever the model was shown (AGENT-48,
+    /// AGENT-53).
+    async fn keep(&self, mut outcome: ToolOutcome, shown: Option<&str>) -> Step<ToolOutcome> {
+        if let Some(Content::Inline(value)) = &outcome.raw {
+            outcome.raw = Some(self.content(value).await?);
+        }
+        let inline = self.h.setup().options.inline_bytes;
+        if let Some(view) = &outcome.view {
+            let whole = serde_json::to_value(view)
+                .map_err(|error| Stop::Fail(failure::corrupt(error.to_string())))?;
+            if whole.to_string().len() as u64 > inline {
+                if outcome.raw.is_none() {
+                    outcome.raw = Some(self.content(&whole).await?);
+                }
+                outcome.view = Some(ModelView {
+                    text: vec![Span::Text(shown.unwrap_or_default().into())],
+                    fields: None,
+                    field_referents: Vec::new(),
+                    attachments: view.attachments.clone(),
+                });
+            }
+        }
+        Ok(outcome)
+    }
+}
+
+/// An outcome after its mediation.
+struct Mediated {
+    /// What the model is shown.
+    shown: ShownOutcome,
+    /// The outcome's label, for the raw record.
+    label: Option<Label>,
+    /// The label that joins the conversation's, where the model is shown the
+    /// outcome's view. A withheld outcome adds nothing (AGENT-28).
+    raise: Option<Label>,
+    /// The outcome as the raw record keeps it.
+    kept: Option<ToolOutcome>,
+}

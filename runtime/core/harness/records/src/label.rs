@@ -17,6 +17,16 @@ use serde_json::{Value, json};
 #[serde(transparent)]
 pub struct Label(pub kernel::Label);
 
+impl Label {
+    /// Whether this is the public label: no confidentiality clause and no
+    /// integrity atom, which is how a label written
+    /// `{"confidentiality": [], "integrity": []}` reads. Content with this
+    /// label may be shown to anyone and nothing vouches for it.
+    pub fn is_public(&self) -> bool {
+        self.0 == kernel::Label::default()
+    }
+}
+
 impl From<kernel::Label> for Label {
     fn from(label: kernel::Label) -> Self {
         Self(label)

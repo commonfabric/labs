@@ -8,12 +8,8 @@
       "confidentiality": [],
       "integrity": []
     },
-    "mode": "observe",
+    "mode": "enforce-explicit",
     "reduced_assurance": [
-      {
-        "reason": "mode",
-        "mode": "observe"
-      },
       {
         "reason": "unvouched-provider",
         "provider": "browser"

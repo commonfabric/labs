@@ -1,0 +1,92 @@
+{
+  "title": "Prompt parts sent as a message after the run's terminal state is stored are refused, with a class, and reach no model request",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "RUN-7",
+      "AGENT-11"
+    ],
+    "does": "Has no request that sends prompt parts to a session other than a new turn."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-11",
+      "RUN-7"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Hello."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    },
+    {
+      "message": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say goodbye too."
+          }
+        ],
+        "refused": true
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 1
+      }
+    },
+    {
+      "events": {
+        "last": {
+          "kind": "run-completed"
+        },
+        "lacks": [
+          {
+            "kind": "turn-message"
+          }
+        ]
+      }
+    },
+    {
+      "every_request": {
+        "lacks_text": [
+          "Say goodbye too."
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Hello."
+        }
+      }
+    }
+  ]
+}

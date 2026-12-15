@@ -38,11 +38,10 @@ use std::{
 };
 
 use harness_records::{
-    ContextReplacement, EnforcementMode, LoopTool, NetworkPosture, Profile, ProfileOwed,
+    ContextReplacement, Digest, EnforcementMode, LoopTool, NetworkPosture, Profile, ProfileOwed,
     PromptRole, ProviderSource,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::{
     driver::{Accepted, Driver, DriverError, Session, Setup},
@@ -51,6 +50,10 @@ use crate::{
     scenario::{Evidence, Part},
     wire::WireFormat,
 };
+
+/// How many times today's harness sends one model request: the first
+/// attempt and its three retries of a transient failure.
+const TODAY_MODEL_ATTEMPTS: u32 = 4;
 
 /// How long the adapter waits for a response of the chat service. The first
 /// start in a checkout fetches and compiles the harness's modules.
@@ -159,6 +162,11 @@ fn policy_of(
     if profile.instructions.is_some() {
         return unsupported("a profile's instructions");
     }
+    // Today's harness sends one model request at most four times, the first
+    // included, and takes no other number from its caller (AGENT-17).
+    if profile.limits.model_attempts.get() != TODAY_MODEL_ATTEMPTS {
+        return unsupported("a number of model attempts other than today's four");
+    }
     // The limit on model requests is an option of the process. Today's
     // harness takes no other limit, no table of mounts, and no working
     // directory from its caller, so a scenario that changes one of them
@@ -185,8 +193,7 @@ fn policy_of(
     if !profile.model.controls.is_empty() || !profile.model.native_tools.is_empty() {
         return unsupported("a profile's model controls and native tools");
     }
-    let open = json!({ "confidentiality": [], "integrity": [] });
-    if serde_json::to_value(&profile.ceiling).ok() != Some(open) {
+    if !profile.ceiling.is_public() {
         return unsupported("a profile's ceiling");
     }
     if !matches!(profile.context_replacement, ContextReplacement::Never {}) {
@@ -452,7 +459,7 @@ impl Driver for Today {
             return unsupported(format!(
                 "the format `{}` for a model named `{model}`: today's harness chooses the \
                  format by the model's name",
-                setup.format.name()
+                crate::wire::name(setup.format)
             ));
         }
         prepare(setup.state).map_err(|error| failed(format!("the state directory: {error}")))?;
@@ -724,9 +731,7 @@ impl TodaySession {
                 "hostPath": path,
                 "mediaType": image.media_type,
                 "bytes": bytes.len(),
-                // The records crate states a digest's form and computes none.
-                // Once it has `Digest::of`, the kit takes the digest from it.
-                "digest": format!("sha256:{:x}", Sha256::digest(&bytes)),
+                "digest": format!("sha256:{}", Digest::of(&bytes).as_str()),
             }));
         }
         let role = match part.role {
@@ -1024,6 +1029,7 @@ mod tests {
                 as &dyn Fn(&mut Value),
             &|profile| profile["limits"]["elapsed_ms"] = json!(5),
             &|profile| profile["limits"]["output_bytes"] = json!(10),
+            &|profile| profile["limits"]["model_attempts"] = json!(2),
             &|profile| profile["limits"]["context_tokens"] = json!(1000),
             &|profile| profile["mounts"][0]["writable"] = json!(false),
             &|profile| profile["working_directory"] = json!("/workspace/sub"),

@@ -13,6 +13,7 @@ use crate::{
         Timestamp, TurnId,
     },
     label::Label,
+    loop_tools::Ending,
     profile::{EnforcementMode, LimitName},
     prompt::PromptEvidence,
     schema::Stamp,
@@ -91,6 +92,10 @@ pub enum Boundary {
     Store,
     /// The caller.
     Caller,
+    /// The run itself: it ended at a limit, it ended while it owed
+    /// something, or every attempt of a model request came back empty
+    /// (AGENT-10, AGENT-15, AGENT-17).
+    Run,
 }
 
 /// A failure of a run, and what `cf-harness run` prints on standard error as
@@ -112,6 +117,12 @@ pub struct Failure {
     /// What the run still owed when it failed for owing it (AGENT-15).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owed: Vec<Owed>,
+    /// The field at fault, where one field is: the field of a profile, or
+    /// of a request to open a session, that refuses the session (RUN-14).
+    // A boxed string keeps a failure small enough to be the error of a
+    // result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<Box<str>>,
 }
 
 //
@@ -300,6 +311,24 @@ pub struct ModelMessageRaw {
         skip_serializing_if = "Option::is_none"
     )]
     pub continuation: Option<Value>,
+    /// What the native tools the model service ran for this message
+    /// returned as evidence, in the adapter's own form: for a search, its
+    /// sources. No model request holds it, and no caller is sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_evidence: Option<Content>,
+    /// The position after the last `turn.message` event of a caller whose
+    /// parts were in the request this message answers. A part that arrived
+    /// later enters the context after this message, so a context read from
+    /// the log is the context the model was sent (RUN-7, AGENT-47). Absent
+    /// where the request held no such part that an earlier request did not
+    /// hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<u64>,
+    /// The size in tokens of the context, this message included, as the
+    /// model service counted it, where it did. A context read from the log
+    /// is measured from it as the run that received it was (AGENT-19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
 }
 
 /// A complete message of a model (AGENT-25).
@@ -355,6 +384,58 @@ pub struct ShownView {
     pub cut: Option<Cut>,
 }
 
+/// The fixed text of a withheld outcome's view (AGENT-27).
+pub const WITHHELD_TEXT: &str = "The outcome is withheld from this conversation.";
+
+/// What a withheld outcome's view holds after [`WITHHELD_TEXT`] where the
+/// session holds the value: the text before the value's handle, and the text
+/// after it.
+const HELD_TEXT: (&str, &str) = (
+    " The session holds it as ",
+    ", which a tool may be given where it takes a reference.",
+);
+
+impl ShownView {
+    /// The view of a withheld outcome: the fixed text, and the handle that
+    /// names the value the session holds, where it holds one (AGENT-27).
+    pub fn withheld(held: Option<&Handle>) -> Self {
+        let mut text = String::from(WITHHELD_TEXT);
+        if let Some(handle) = held {
+            text.push_str(HELD_TEXT.0);
+            text.push_str(handle.as_str());
+            text.push_str(HELD_TEXT.1);
+        }
+        Self {
+            text,
+            fields: None,
+            attachments: Vec::new(),
+            cut: None,
+        }
+    }
+
+    /// The handle a view of a withheld outcome names, where the view is one
+    /// and names one.
+    pub fn held(&self) -> Option<Handle> {
+        let rest = self.text.strip_prefix(WITHHELD_TEXT)?;
+        let handle = rest.strip_prefix(HELD_TEXT.0)?.strip_suffix(HELD_TEXT.1)?;
+        (self.fields.is_none() && self.attachments.is_empty() && self.cut.is_none())
+            .then(|| Handle(handle.into()))
+    }
+}
+
+/// The kind of the referent that names a value a session holds and its model
+/// may not be shown (AGENT-38).
+pub const HELD_KIND: &str = "held-value";
+
+impl HeldValue {
+    /// The identity of the value held for the withheld outcome of `call`. It
+    /// is derived from the call and not from the value, so the handle the
+    /// model is shown says nothing of the value (AGENT-27).
+    pub fn identity(call: &CallId) -> String {
+        format!("held:{call}")
+    }
+}
+
 /// An outcome as the model was shown it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ShownOutcome {
@@ -398,6 +479,11 @@ pub struct ToolCallRecord {
     /// call of a child that is not a read (AGENT-55).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegate: Option<CallId>,
+    /// The receipts the call supplied, by name. A run resumed from the log
+    /// reads them here, so it owes only what it owed when the process ended
+    /// (AGENT-15).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<String>,
 }
 
 /// The parts of a tool call that only the run's raw records hold (AGENT-51,
@@ -517,6 +603,10 @@ pub enum RunOutcome {
         /// The model's last message.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        /// How the turn ended, as the model stated it with `finish`. A run
+        /// whose model stopped without calling `finish` ended `completed`
+        /// (AGENT-16).
+        ending: Ending,
     },
     /// The run failed.
     Failed {

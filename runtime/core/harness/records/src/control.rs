@@ -4,7 +4,7 @@
 //! A message is one JSON object: a request, a response, an event, or a
 //! notice. A reader skips a field it does not know.
 
-use std::{borrow::Cow, fmt};
+use std::{borrow::Cow, collections::BTreeMap, fmt, num::NonZeroU32};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _, de::IgnoredAny};
@@ -17,7 +17,9 @@ use crate::{
         ToolName, TurnId,
     },
     label::Label,
-    profile::{ContextReplacement, EnforcementMode, Limits, NetworkPosture, ProfileChoice, Share},
+    profile::{
+        ContextReplacement, EnforcementMode, Limits, NetworkPosture, Profile, ProfileChoice, Share,
+    },
     prompt::PromptPart,
     raw::{CallerRecord, RawJson},
     run::{Boundary, InputSummary, RunStatus},
@@ -98,6 +100,8 @@ pub struct DescribedLimits {
     pub elapsed_ms: u64,
     /// The greatest number of bytes of output.
     pub output_bytes: u64,
+    /// How many times one model request is sent before the run fails.
+    pub model_attempts: NonZeroU32,
     /// The greatest size of the context, in tokens, where the profile
     /// states one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +118,7 @@ impl From<&Limits> for DescribedLimits {
             tool_calls: limits.tool_calls,
             elapsed_ms: limits.elapsed_ms,
             output_bytes: limits.output_bytes,
+            model_attempts: limits.model_attempts,
             context_tokens: limits.context_tokens,
             cost: limits.cost.as_ref().map(|cost| Money {
                 amount: cost.amount,
@@ -252,6 +257,11 @@ pub struct CapabilityDescription {
 pub struct SessionOpenParams {
     /// The profile's name, or the profile.
     pub profile: ProfileChoice,
+    /// Where the profile is sent with the request: every child profile it
+    /// names that the configuration's profiles do not hold, by name
+    /// (RUN-13).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_profiles: BTreeMap<ProfileName, Profile>,
     /// A key under which a second opening returns the first session and
     /// starts nothing (RUN-4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,8 +270,10 @@ pub struct SessionOpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_owner: Option<String>,
     /// The attribution the caller supplies (AGENT-24).
+    // Boxed, so that a call of the control protocol stays small whichever
+    // method it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attribution: Option<SuppliedAttribution>,
+    pub attribution: Option<Box<SuppliedAttribution>>,
     /// The caller's record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<CallerRecord>,

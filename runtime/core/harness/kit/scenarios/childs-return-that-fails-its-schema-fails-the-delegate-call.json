@@ -1,5 +1,5 @@
 {
-  "title": "A child's return that does not match the schema of the result its profile owes gives the `delegate` call a failed outcome",
+  "title": "A result a child supplies with `submit_result` that does not match the schema its profile owes is refused, and the child that then stops owing it gives the `delegate` call a failed outcome that shows its parent nothing of the value",
   "tier": 1,
   "today": {
     "kept": false,
@@ -54,7 +54,10 @@
               }
             }
           ],
-          "owed_reminders": 0
+          "owed_reminders": 0,
+          "loop_tools": [
+            "submit_result"
+          ]
         }
       }
     }
@@ -80,7 +83,23 @@
       {
         "respond": {
           "message": {
-            "text": "{\"loaf\": \"pumpernickel\"}"
+            "calls": [
+              {
+                "tool": "submit_result",
+                "input": {
+                  "result": {
+                    "loaf": "pumpernickel"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
           }
         }
       },
@@ -113,12 +132,39 @@
   "expect": [
     {
       "requests": {
-        "count": 3
+        "count": 4
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "tools": {
+          "offers": [
+            "submit_result"
+          ]
+        }
       }
     },
     {
       "request": {
         "number": 3,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "submit_result"
+            }
+          },
+          {
+            "output": {
+              "tool": "submit_result"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 4,
         "ends_with": [
           {
             "call": {
@@ -137,16 +183,21 @@
       }
     },
     {
-      "run": {
-        "state": "completed",
-        "message": {
-          "equals": "The child returned nothing I can use."
-        }
-      }
-    },
-    {
       "events": {
         "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "submit_result"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "failed"
+              }
+            ]
+          },
           {
             "kind": "tool-call-outcome",
             "where": [
@@ -160,7 +211,30 @@
               }
             ]
           }
+        ],
+        "lacks": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "submit_result"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
         ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "The child returned nothing I can use."
+        }
       }
     }
   ]

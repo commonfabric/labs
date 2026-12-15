@@ -19,8 +19,16 @@ use serde_json::{Map, Value};
 
 use crate::{
     ids::{Class, ToolName},
-    tool::{CallContext, ToolDescriptor},
+    tool::{CallContext, DescribedTool},
 };
+
+/// The header that carries a tool endpoint's secret with every request
+/// (TOOL-41).
+pub const ENDPOINT_SECRET_HEADER: &str = "Authorization";
+
+/// The scheme the secret's header states before the secret, with one space
+/// between them (TOOL-41).
+pub const ENDPOINT_SECRET_SCHEME: &str = "Bearer";
 
 /// One request of the external tools protocol, with the names of the
 /// schemas of its bodies.
@@ -71,12 +79,13 @@ pub const ENDPOINT_REQUESTS: &[EndpointRequest] = &[
     },
 ];
 
-/// The body `GET /tools` returns: the endpoint's descriptors, which the
+/// The body `GET /tools` returns: the endpoint's descriptors, each with the
+/// label of its description where the endpoint states one, which the
 /// harness reads once when the session is accepted (TOOL-42).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolList {
     /// The descriptors.
-    pub tools: Vec<ToolDescriptor>,
+    pub tools: Vec<DescribedTool>,
 }
 
 /// The body of `POST /calls`: the call's context, a tool's name, and the

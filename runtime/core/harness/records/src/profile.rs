@@ -5,7 +5,7 @@
 //! therefore refuses a field it does not know, unlike the records and the
 //! protocol's messages.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt};
+use std::{borrow::Cow, collections::BTreeMap, fmt, num::NonZeroU32};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,10 @@ use crate::{
     label::Label,
     tool::{Owed, TrustKind},
 };
+
+/// How many times the loop reminds a model that stops while its run owes
+/// something, where the profile states no number (AGENT-15).
+pub const DEFAULT_OWED_REMINDERS: u32 = 2;
 
 /// The fields of a profile that may repeat, which the capability description
 /// lists (RUN-2, AH-CAP-2).
@@ -96,6 +100,9 @@ pub struct Limits {
     pub elapsed_ms: u64,
     /// The greatest number of bytes of output.
     pub output_bytes: u64,
+    /// How many times one model request is sent before the run fails: the
+    /// first attempt and each retry (AGENT-17).
+    pub model_attempts: NonZeroU32,
     /// The greatest size of the context, in tokens. Absent, the limit is the
     /// context size the adapter reports for the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -485,7 +492,8 @@ pub struct Profile<S = SecretValue> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owes: Vec<ProfileOwed>,
     /// How many times the loop reminds a model that stops while its run owes
-    /// something. Absent, the loop reminds it twice (AGENT-15).
+    /// something. Absent, the loop reminds it `DEFAULT_OWED_REMINDERS` times
+    /// (AGENT-15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owed_reminders: Option<u32>,
     /// The bounds on an attachment.

@@ -52,8 +52,15 @@ pub struct CostEstimate {
 /// What one model call consumed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
-    /// The model that was called.
+    /// The model that was called, as its reporter names it: for an attempt
+    /// of the session's own, the one the session selected; for a model call
+    /// inside a tool provider, the one the provider states.
     pub model: String,
+    /// The model the service says answered, where it says so. A service
+    /// often reports a more specific name than the one selected, and a name
+    /// that differs is not a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_model: Option<String>,
     /// The counters the service reported.
     pub tokens: TokenCounts,
     /// The cost the service reported.
@@ -62,6 +69,10 @@ pub struct Usage {
     /// The cost the harness estimated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost: Option<CostEstimate>,
+    /// Why the harness estimated no cost, where it estimated none and had
+    /// a price table to estimate with (AH-USAGE-4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_gap: Option<CostGap>,
 }
 
 /// What consumed the usage of a record, and who reported it.

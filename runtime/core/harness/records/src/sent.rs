@@ -16,15 +16,17 @@ use serde_json::Value;
 
 use crate::{
     event::{
-        ChildCompleted, ChildStarted, ContextReplaced, Event, EventBody, EventKind, RunEnded,
-        SessionClosed, SessionOpened, StatusChanged, ToolDescribed,
+        CancelRequested, ChildCompleted, ChildStarted, ContextReplaced, Event, EventBody,
+        EventKind, MessageSource, ReplacementMethod, RunEnded, SessionClosed, SessionOpened,
+        StatusChanged, ToolDescribed,
     },
     ids::{
         AttemptId, CallId, Class, EventId, ProviderName, ResponseId, RunId, SessionId, Timestamp,
         TurnId,
     },
+    loop_tools::Ending,
     profile::{EnforcementMode, LimitName},
-    prompt::{PromptRole, RecordedPart},
+    prompt::{PartContent, PromptRole, RecordedPart},
     run::{
         Boundary, CallResource, Check, ChildRecord, Decision, Failure, InputSummary, ModelAttempt,
         ModelCall, ModelMessage, RunOutcome, ShownOutcome, Subject, TerminalReport, ToolCallRecord,
@@ -40,20 +42,21 @@ use crate::{
 //
 
 /// One part of a prompt as a caller is sent it: the role the loop gave it,
-/// and its text.
+/// and its text or its image.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SentPart {
     /// The role the loop gave the part.
     pub role: PromptRole,
-    /// The part's text.
-    pub text: String,
+    /// The part's text or its image.
+    #[serde(flatten)]
+    pub content: PartContent,
 }
 
 impl From<&RecordedPart> for SentPart {
     fn from(part: &RecordedPart) -> Self {
         Self {
             role: part.role,
-            text: part.text.clone(),
+            content: part.content.clone(),
         }
     }
 }
@@ -144,6 +147,9 @@ pub struct SentToolCall {
     /// call of a child that is not a read (AGENT-55).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegate: Option<CallId>,
+    /// The receipts the call supplied, by name (AGENT-15).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<String>,
 }
 
 impl From<&ToolCallRecord> for SentToolCall {
@@ -161,6 +167,7 @@ impl From<&ToolCallRecord> for SentToolCall {
             ended: record.ended,
             decisions: record.decisions.iter().map(SentDecision::from).collect(),
             delegate: record.delegate.clone(),
+            receipts: record.receipts.clone(),
         }
     }
 }
@@ -255,6 +262,9 @@ pub enum SentRunOutcome {
         /// The model's last message.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        /// How the turn ended, as the model stated it with `finish`
+        /// (AGENT-16).
+        ending: Ending,
     },
     /// The run failed.
     Failed {
@@ -268,9 +278,14 @@ pub enum SentRunOutcome {
 impl From<&RunOutcome> for SentRunOutcome {
     fn from(outcome: &RunOutcome) -> Self {
         match outcome {
-            RunOutcome::Completed { result, message } => Self::Completed {
+            RunOutcome::Completed {
+                result,
+                message,
+                ending,
+            } => Self::Completed {
                 result: result.clone(),
                 message: message.clone(),
+                ending: *ending,
             },
             RunOutcome::Failed { failure } => Self::Failed {
                 failure: SentFailure::from(failure),
@@ -353,8 +368,32 @@ pub struct SentTurnStarted {
 /// as a caller is sent it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SentTurnMessage {
+    /// Who wrote the parts.
+    pub source: MessageSource,
     /// The parts.
     pub parts: Vec<SentPart>,
+}
+
+/// The body of the event that a session's context was replaced, as a caller
+/// is sent it: without what the model service returned in place of the
+/// context.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SentContextReplaced {
+    /// How it was replaced.
+    pub method: ReplacementMethod,
+    /// The summary the context now holds as context, where the method made
+    /// one the harness can read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl From<&ContextReplaced> for SentContextReplaced {
+    fn from(replaced: &ContextReplaced) -> Self {
+        Self {
+            method: replaced.method,
+            summary: replaced.summary.clone(),
+        }
+    }
 }
 
 /// The body of the event that a run reached a terminal state, as a caller
@@ -394,6 +433,8 @@ pub enum SentEventBody {
     TurnStarted(SentTurnStarted),
     /// Prompt parts were added to a run in flight.
     TurnMessage(SentTurnMessage),
+    /// A caller asked that a run be canceled.
+    CancelRequested(CancelRequested),
     /// A run completed.
     RunCompleted(Box<SentRunEnded>),
     /// A run failed.
@@ -417,7 +458,7 @@ pub enum SentEventBody {
     /// The gate or a check of a label decided something.
     Decision(SentDecision),
     /// The session's context was replaced.
-    ContextReplaced(ContextReplaced),
+    ContextReplaced(SentContextReplaced),
     /// Usage was recorded.
     Usage(UsageRecord),
 }
@@ -435,8 +476,10 @@ impl From<&EventBody> for SentEventBody {
                 parts: parts(&body.parts),
             }),
             EventBody::TurnMessage(body) => Self::TurnMessage(SentTurnMessage {
+                source: body.source,
                 parts: parts(&body.parts),
             }),
+            EventBody::CancelRequested(body) => Self::CancelRequested(body.clone()),
             EventBody::RunCompleted(body) => Self::RunCompleted(ended(body)),
             EventBody::RunFailed(body) => Self::RunFailed(ended(body)),
             EventBody::RunCancelled(body) => Self::RunCancelled(ended(body)),
@@ -452,7 +495,9 @@ impl From<&EventBody> for SentEventBody {
             EventBody::ChildStarted(body) => Self::ChildStarted(body.clone()),
             EventBody::ChildCompleted(body) => Self::ChildCompleted(body.clone()),
             EventBody::Decision(body) => Self::Decision(SentDecision::from(body)),
-            EventBody::ContextReplaced(body) => Self::ContextReplaced(body.clone()),
+            EventBody::ContextReplaced(body) => {
+                Self::ContextReplaced(SentContextReplaced::from(body))
+            }
             EventBody::Usage(body) => Self::Usage(body.clone()),
         }
     }

@@ -1,0 +1,123 @@
+{
+  "title": "A request to cancel is stored as an event when it arrives, before the run's terminal state, and a run whose process ended between the two is cancelled from that event",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-18"
+    ],
+    "does": "Cancels the run and resumes it as cancelled, and sends its caller no event for the request to cancel."
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-3"
+    ],
+    "requirements": [
+      "AGENT-18"
+    ],
+    "tests": [
+      "T-AGENT-15"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Too late."
+          }
+        },
+        "hold": true
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Second turn."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Wait."
+          }
+        ]
+      }
+    },
+    {
+      "await_request": {
+        "count": 1
+      }
+    },
+    {
+      "cancel": {}
+    },
+    {
+      "kill": {}
+    },
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Go on."
+          }
+        ]
+      }
+    },
+    {
+      "release": {
+        "step": 1
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "cancel-requested"
+          },
+          {
+            "kind": "run-cancelled"
+          },
+          {
+            "kind": "turn-started"
+          },
+          {
+            "kind": "run-completed"
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "number": 1,
+        "state": "cancelled"
+      }
+    },
+    {
+      "run": {
+        "number": 2,
+        "state": "completed",
+        "message": {
+          "equals": "Second turn."
+        }
+      }
+    }
+  ]
+}

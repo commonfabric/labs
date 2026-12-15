@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "UsageLedger",
-    "revision": 1
+    "revision": 2
   },
   "session": "ses_91c2",
   "runs": [
@@ -19,7 +19,8 @@
             "tokens": {
               "input": 900,
               "output": 60
-            }
+            },
+            "estimate_gap": "unsupported-pricing"
           }
         }
       ],
@@ -42,7 +43,7 @@
             "absent": "incomplete-coverage"
           },
           "estimated_cost": {
-            "absent": "incomplete-coverage"
+            "absent": "unsupported-pricing"
           }
         },
         "tool_calls": {
@@ -72,7 +73,7 @@
             "absent": "incomplete-coverage"
           },
           "estimated_cost": {
-            "absent": "incomplete-coverage"
+            "absent": "unsupported-pricing"
           }
         }
       }

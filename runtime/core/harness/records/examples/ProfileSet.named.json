@@ -17,6 +17,7 @@
         "tool_calls": 120,
         "elapsed_ms": 900000,
         "output_bytes": 4194304,
+        "model_attempts": 3,
         "context_tokens": 200000,
         "cost": {
           "amount": 2.5,
@@ -33,7 +34,7 @@
         ],
         "integrity": []
       },
-      "enforcement": "enforce-strict",
+      "enforcement": "enforce-explicit",
       "context_replacement": {
         "when": "at-share",
         "share": 0.8
@@ -180,13 +181,14 @@
         "model_requests": 3,
         "tool_calls": 12,
         "elapsed_ms": 120000,
-        "output_bytes": 65536
+        "output_bytes": 65536,
+        "model_attempts": 2
       },
       "ceiling": {
         "confidentiality": [],
         "integrity": []
       },
-      "enforcement": "observe",
+      "enforcement": "enforce-explicit",
       "context_replacement": {
         "when": "never"
       },
@@ -204,6 +206,10 @@
             "fetch",
             "submit_form"
           ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
           "destination": {
             "kind": "open-internet"
           }
@@ -225,6 +231,10 @@
           "tools": [
             "open_page"
           ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
           "destination": {
             "kind": "site",
             "site": "example.com"
@@ -248,7 +258,8 @@
         "model_requests": 5,
         "tool_calls": 0,
         "elapsed_ms": 60000,
-        "output_bytes": 16384
+        "output_bytes": 16384,
+        "model_attempts": 1
       },
       "ceiling": {
         "confidentiality": [],
