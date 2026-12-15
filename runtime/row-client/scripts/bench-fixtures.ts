@@ -223,11 +223,12 @@ export async function prepare(
   Deno.env.set("CARGO_TARGET_DIR", resolve(release, ".."));
   const build = await tools(temp, release, rebuild);
   const server = join(release, "commonfabric-row-server");
-  const poll: SeedRow[] = JSON.parse(
-    await Deno.readTextFile(
-      new URL("../demo/lunch-poll.json", import.meta.url),
-    ),
-  ).rows;
+  const poll: SeedRow[] = [{
+    relation: "/PerUser",
+    fields: {
+      profile: { 0: { context: "subject" }, 1: { context: "principal" } },
+    },
+  }];
   const compiled = new Map<string, Awaited<ReturnType<typeof compile>>>();
   async function create(name: keyof typeof entries, scenario: Scenario) {
     const { kind } = scenario;

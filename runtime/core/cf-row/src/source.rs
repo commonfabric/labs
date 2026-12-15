@@ -1,36 +1,70 @@
-//! Compiler-derived bindings and locks for the authenticated home root.
+//! Compiler-derived input bindings and lineage locks for installed patterns.
 use commonfabric_core_client::{
-    Address, Client, Condition, Failure, Id, Result, Save, SourceBundle, fixed, space,
+    Address, Client, Condition, Failure, Id, Result, Save, SourceBundle, fixed, space, usage,
 };
 use commonfabric_core_compiler::{
     CompileRequest, PlanLock, lock::default_lineage, resolve_bindings,
 };
 use serde_json::{Value as Json, json};
 
-/// Supplies the principal only for the authenticated home root.
-pub async fn root_bindings(
+/// Resolves entry input names to their permanent IDs in the installed lock.
+pub async fn instance_bindings(
     client: &mut Client,
     base: &Address,
     lineage: Id,
-    mut bindings: Json,
+    bindings: Json,
+    root: bool,
 ) -> Result<Json> {
-    if base.space() == Some(client.principal().as_str())
-        && let Some(row) = client.catalog_row(base, "lineages", lineage).await?
-        && row["4"] == true
-    {
-        let hash = fixed(row["2"].as_str().ok_or("Missing plan hash")?)?;
-        let source = client.source(base, hash).await?;
-        if let Some(text) = source["lock"].as_str() {
-            let lock = PlanLock::parse(text).map_err(|_| "Invalid installed lock")?;
-            if let Some(input) = lock.principal_input("owner")
-                && let Some(map) = bindings.as_object_mut()
-            {
-                map.entry(input.to_string())
-                    .or_insert_with(|| json!(client.principal().as_str()));
+    let map = bindings
+        .as_object()
+        .ok_or_else(|| usage("Expected binding object"))?;
+    let home = root && base.space() == Some(client.principal().as_str());
+    let numeric = map.keys().all(|key| key.parse::<u32>().is_ok());
+    if !home && numeric {
+        return Ok(bindings);
+    }
+    let row = client
+        .catalog_row(base, "lineages", lineage)
+        .await?
+        .ok_or_else(|| usage("Unknown lineage"))?;
+    if row["4"] != true {
+        return if numeric {
+            Ok(bindings)
+        } else {
+            Err(usage("No saved source for input names. Use numeric IDs.").into())
+        };
+    }
+    let hash = fixed(row["2"].as_str().ok_or("Missing plan hash")?)?;
+    let source = client.source(base, hash).await?;
+    let lock = PlanLock::parse(source["lock"].as_str().ok_or("Missing installed lock")?)
+        .map_err(|_| "Invalid installed lock")?;
+    let mut resolved = serde_json::Map::new();
+    for (key, value) in map {
+        let id = if let Ok(id) = key.parse::<u32>() {
+            id
+        } else {
+            let mut ids = lock.exports.active.iter().filter_map(|(path, id)| {
+                let (_, name) = path.strip_prefix("input:entry#")?.split_once('.')?;
+                (name == key).then_some(*id)
+            });
+            let id = ids
+                .next()
+                .ok_or_else(|| usage(&format!("Unknown input {key}")))?;
+            if ids.next().is_some() {
+                return Err(usage(&format!("Ambiguous input {key}. Use its numeric ID.")).into());
             }
+            id
+        };
+        if resolved.insert(id.to_string(), value.clone()).is_some() {
+            return Err(usage(&format!("Repeated input {key}")).into());
         }
     }
-    Ok(bindings)
+    if home && let Some(input) = lock.principal_input("owner") {
+        resolved
+            .entry(input.to_string())
+            .or_insert_with(|| json!(client.principal().as_str()));
+    }
+    Ok(Json::Object(resolved))
 }
 
 /// An unlocked first save can use the lineage already named at genesis.

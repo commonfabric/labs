@@ -23,6 +23,7 @@ pub use install::{
     Offer as UpgradeOffer, PatternSpace, UpgradeAuthority, authorize_pattern_upgrade,
 };
 mod projection;
+pub(crate) use projection::restore_editor;
 mod provider;
 pub(crate) use provider::Provider;
 mod text;
@@ -263,6 +264,20 @@ fn private(name: &str) -> Label {
     }
 }
 
+/// Principal-dependent classes needed by both execution paths. Registering
+/// the shape does not supply evidence for a value.
+pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 3] {
+    let name = subject(principal);
+    [
+        private(&name),
+        claim(IntegrityAtom::AuthoredBy {
+            sender: name.clone(),
+            message_id: None,
+        }),
+        claim(IntegrityAtom::RepresentsPrincipal { subject: name }),
+    ]
+}
+
 fn claim(atom: IntegrityAtom) -> Label {
     Label {
         integrity: vec![atom],
@@ -368,13 +383,9 @@ impl BrowserBindings {
                 tx.intern_class(label)?;
             }
             for &principal in &self.principals {
-                let name = subject(principal);
-                tx.intern_class(private(&name))?;
-                tx.intern_class(claim(IntegrityAtom::AuthoredBy {
-                    sender: name.clone(),
-                    message_id: None,
-                }))?;
-                tx.intern_class(claim(IntegrityAtom::RepresentsPrincipal { subject: name }))?;
+                for label in principal_labels(principal) {
+                    tx.intern_class(label)?;
+                }
             }
             Ok(())
         })?;

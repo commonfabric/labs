@@ -154,21 +154,28 @@ pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Re
             bindings,
             root,
         } => {
-            let mut bindings = bindings.clone();
-            if *root {
-                bindings = crate::source::root_bindings(
-                    client,
-                    &address(space)?,
-                    fixed(lineage)?,
-                    bindings,
-                )
-                .await?;
-            }
+            let bindings = crate::source::instance_bindings(
+                client,
+                &address(space)?,
+                fixed(lineage)?,
+                bindings.clone(),
+                *root,
+            )
+            .await?;
             (
                 space,
                 "instantiate",
                 json!({"lineage":lineage,"bindings":bindings,"root":root}),
             )
+        }
+        SetRoot { space, instance } => {
+            return client
+                .set_root(
+                    &address(space)?,
+                    fixed(&row(space, instance)?)?,
+                    event_id(cli)?,
+                )
+                .await;
         }
         Bind {
             space,

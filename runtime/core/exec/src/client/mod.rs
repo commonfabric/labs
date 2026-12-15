@@ -258,6 +258,7 @@ struct Pending {
     time: i64,
     handler: Option<HandlerId>,
     confirmed_mixed: bool,
+    remote_reset: Option<(crate::RowKey, FieldId)>,
     args: Vec<Datum>,
     session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
     template: TemplateId,
@@ -653,6 +654,20 @@ impl BrowserCore {
             {
                 rejected.insert(entry.id);
             } else if completed.contains(&entry.id) {
+                if let Some((key, field)) = &entry.remote_reset {
+                    for overlay in &mut self.session_local {
+                        if overlay.ordinal < entry.ordinal
+                            && overlay.space == entry.space
+                            && overlay.instance == entry.instance
+                            && overlay.plan == entry.plan
+                        {
+                            overlay.edits.retain(|edit| {
+                                !matches!(&edit.change, RowChange::Set(k, f, _) if k == key && f == field)
+                            });
+                        }
+                    }
+                    self.session_local.retain(|state| !state.edits.is_empty());
+                }
                 if let Some(edits) = recovered.remove(&entry.id) {
                     entry.edits = edits;
                 }
@@ -980,13 +995,15 @@ impl BrowserCore {
             &mut self.labels,
             &mut observed,
         )?;
-        // The server reads unbound wishes after admission. The browser only
-        // sends the gesture and the declared session fields.
+        // A checked directory view can omit durable state from the browser.
+        // As with unbound wishes, only the server can resolve that state.
         let remote = match binding.target {
             EventBindingTarget::Handler { handler }
                 if projected
                     || verified.handlers[&handler].state.values().any(|id| {
-                        verified.inputs[id].wish.is_some() && !world.inputs.contains_key(id)
+                        !world.inputs.contains_key(id)
+                            && (verified.inputs[id].wish.is_some()
+                                || verified.inputs[id].default.is_none())
                     }) =>
             {
                 Some(handler)
@@ -1199,6 +1216,9 @@ impl BrowserCore {
                 time: session.event_time(),
                 handler,
                 confirmed_mixed,
+                remote_reset: remote
+                    .filter(|_| !projected)
+                    .and_then(|id| session_reset(&verified, id, &world)),
                 args,
                 session_values: session_values.clone(),
                 template,
@@ -1786,6 +1806,49 @@ fn seconds(now_ms: f64) -> Result<i64, Refusal> {
         return Err(Refusal::InvalidInput);
     }
     Ok((now_ms / 1000.0) as i64)
+}
+
+/// A remote handler cannot be replayed without the durable inputs. When
+/// every successful path ends by restoring a session field's literal default,
+/// its receipt can retire the prior local draft without disclosing those inputs.
+fn session_reset(
+    plan: &ExecutablePlan,
+    id: HandlerId,
+    world: &World,
+) -> Option<(crate::RowKey, FieldId)> {
+    fn returns(block: &Block) -> bool {
+        matches!(block.exit, Exit::Return { .. }) || early_return(block)
+    }
+    fn early_return(block: &Block) -> bool {
+        block.instructions.iter().any(|i| match &i.operation {
+            Operation::Block { arm } => returns(&arm.body),
+            Operation::Loop { body, .. } => returns(body),
+            Operation::If { yes, no, .. } => returns(&yes.body) || returns(&no.body),
+            Operation::Switch { arms, default, .. } => {
+                arms.values().any(|arm| returns(&arm.body))
+                    || default.as_ref().is_some_and(|arm| returns(&arm.body))
+            }
+            _ => false,
+        })
+    }
+    let handler = &plan.handlers[&id];
+    let body = &plan.functions[handler.function.0 as usize].body;
+    let (last, prefix) = body.instructions.split_last()?;
+    let Operation::FieldSet { reference, value } = last.operation else {
+        return None;
+    };
+    let input = handler.state.get(&ParameterId(reference.0))?;
+    let (key, field) = world.inputs.get(input)?;
+    let relation = &plan.relations[&key.relation];
+    if relation.scope != Scope::PerSession {
+        return None;
+    }
+    let default = relation.fields[field].default?;
+    let slot = (value.0 as usize).checked_sub(body.parameters.len())?;
+    let source = prefix.iter().filter(|i| i.result.is_some()).nth(slot)?;
+    (matches!(source.operation, Operation::Constant { constant } if constant == default)
+        && !early_return(body))
+    .then(|| (key.clone(), *field))
 }
 
 /// Resolves session fields read directly or through a bound state parameter.

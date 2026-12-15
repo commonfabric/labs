@@ -176,7 +176,14 @@ impl Evaluator<'_> {
         if self.world.inputs.contains_key(&id) {
             return self.input(id, labels).map_err(|_| Unavailable::Refused);
         }
-        let (shape, mut output) = self.offer(id, labels)?;
+        let def = self.plan.inputs.get(&id).ok_or(Unavailable::Shape)?;
+        let optional = matches!(self.plan.types[def.ty.0 as usize], TypeDef::Optional { .. });
+        let (shape, mut output) = match self.offer(id, labels) {
+            Err(Unavailable::Export | Unavailable::Root) if optional => {
+                return Ok(Datum::new(Value::Undefined, labels.public()));
+            }
+            result => result?,
+        };
         let collection = matches!(
             self.plan.types[self.plan.inputs[&id].ty.0 as usize],
             TypeDef::Array { .. }
@@ -214,10 +221,15 @@ impl Evaluator<'_> {
             value.label = cfc::join(labels, &output.existence, &value.label)
                 .map_err(|_| Unavailable::Refused)?;
         }
-        if !cfc::readable(&value, self.session.clearance(), labels).unwrap_or(false) {
-            return Err(Unavailable::Refused);
+        if !cfc::readable(&value, self.session.clearance(), labels)
+            .map_err(|_| Unavailable::Refused)?
+        {
+            return if optional {
+                Ok(Datum::new(Value::Undefined, labels.public()))
+            } else {
+                Err(Unavailable::Refused)
+            };
         }
-        let def = &self.plan.inputs[&id];
         if !matches!(*value.value, Value::Undefined)
             && let Some(policy) = def.requires_integrity
         {

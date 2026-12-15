@@ -1889,3 +1889,194 @@ fn watched_imports_advance_the_revision_and_preserve_the_last_committed_lock() {
     assert_ne!(second["lock"], lock());
     assert_eq!(third["lock"], lock());
 }
+
+#[test]
+fn fabrichat_accepts_empty_members_by_name_and_permanent_id() {
+    let s = Server::start();
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../patterns-row/system/fabrichat/main.tsx");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let saved = s.ok(&["save", space, entry.to_str().unwrap(), "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+    let id = lock["exports"]["active"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(name, _)| name.starts_with("input:entry#") && name.ends_with(".attachments"))
+        .unwrap()
+        .1
+        .to_string();
+    let duplicate = json!({"attachments":[],(id.clone()):[]}).to_string();
+    let failure = s.run(
+        1,
+        &["instantiate", space, lineage, "--bindings", &duplicate],
+        2,
+    );
+    assert!(failure.to_string().contains("Repeated input"));
+    for key in ["attachments", &id] {
+        let bindings = json!({key:[]}).to_string();
+        assert_eq!(
+            s.ok(&["instantiate", space, lineage, "--bindings", &bindings])["status"],
+            "committed"
+        );
+    }
+}
+
+#[test]
+fn exported_verbs_use_fresh_session_defaults_with_and_without_a_root() {
+    let s = Server::start();
+    for (pattern, verb, args) in [
+        (
+            "habit-tracker",
+            "addHabit",
+            json!({"name":"Walk","icon":"W"}),
+        ),
+        (
+            "shared-note",
+            "addComment",
+            json!({"body":"Good morning","quote":""}),
+        ),
+    ] {
+        let entry = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../../patterns-row/apps/{pattern}/main.tsx"));
+        let entry = entry.to_str().unwrap();
+        let created = s.ok(&["create"]);
+        let space = created["address"].as_str().unwrap();
+        let saved = s.ok(&["save", space, entry, "--first"]);
+        let lineage = saved["lineage"].as_str().unwrap();
+        let lock = s.dir.path().join(pattern);
+        fs::write(&lock, saved["lock"].as_str().unwrap()).unwrap();
+        let root = s.ok(&["create", "--root", lineage]);
+        let rooted = root["address"].as_str().unwrap();
+        s.ok(&[
+            "save",
+            rooted,
+            entry,
+            "--first",
+            "--lock",
+            lock.to_str().unwrap(),
+        ]);
+        for instance in [
+            s.ok(&["instantiate", space, lineage]),
+            s.ok(&["instantiate", rooted, lineage, "--root"]),
+        ] {
+            let app = instance["instance"].as_str().unwrap();
+            let reply = s.ok(&["call", &format!("{app}/{verb}"), &args.to_string()]);
+            assert_eq!(reply["status"], "committed");
+            assert_eq!(reply["minted"].as_array().unwrap().len(), 1);
+            let (output, expected) = if verb == "addHabit" {
+                ("habits", "Walk")
+            } else {
+                ("comments", reply["minted"][0].as_str().unwrap())
+            };
+            let read = s.ok(&["read", &format!("{app}/{output}")]);
+            assert!(read["edits"].to_string().contains(expected), "{read}");
+        }
+    }
+}
+
+#[test]
+fn owner_designates_one_existing_instance_of_the_genesis_lineage() {
+    let s = Server::start();
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns-row/apps/topics/ui.tsx");
+    let entry = source.to_str().unwrap();
+    let staging = s.ok(&["create"]);
+    let plain = staging["address"].as_str().unwrap();
+    let saved = s.ok(&["save", plain, entry, "--first", "--lock", "topics.lock"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", plain, lineage]);
+    let failure = s.run(
+        1,
+        &["set-root", plain, app["instance"].as_str().unwrap()],
+        4,
+    );
+    assert!(
+        failure["message"]
+            .as_str()
+            .unwrap()
+            .contains("root lineage")
+    );
+    let created = s.ok(&["create", "--root", lineage]);
+    let space = created["address"].as_str().unwrap();
+    let root = format!("{space}/~root");
+    let missing = s.run(1, &["resolve", &root], 11);
+    assert!(
+        missing["message"]
+            .as_str()
+            .unwrap()
+            .contains("No root instance")
+    );
+    s.ok(&["save", space, entry, "--first", "--lock", "topics.lock"]);
+    let app = s.ok(&["instantiate", space, lineage]);
+    let instance = app["instance"].as_str().unwrap();
+    s.run(2, &["set-root", space, instance], 4);
+    let selected = s.ok(&["set-root", space, instance]);
+    let other = s.ok(&["instantiate", space, lineage]);
+    s.run(
+        1,
+        &["set-root", space, other["instance"].as_str().unwrap()],
+        4,
+    );
+    assert_eq!(
+        s.ok(&["replay", selected["client_event_id"].as_str().unwrap()])["status"],
+        "committed"
+    );
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    let rebase = |address: &str| address.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let alias = s.ok(&["resolve", &rebase(&root)]);
+    assert_eq!(alias["address"], rebase(instance));
+    s.ok(&["remove", &rebase(space), &rebase(instance)]);
+    let space = rebase(space);
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    let space = space.replace(&host, &s.origin.replace("ws://", "cf://"));
+    assert_eq!(
+        s.run(1, &["instantiate", &space, lineage, "--root"], 26)["class"],
+        "guard"
+    );
+}
+
+#[test]
+fn read_ui_releases_only_the_requested_view_for_nested_templates() {
+    for source in [
+        "apps/topics/ui",
+        "apps/shared-note/main",
+        "showcase/battleship/pass-and-play/main",
+    ] {
+        let s = Server::start();
+        let entry = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../../patterns-row/{source}.tsx"));
+        let staging = s.ok(&["create"]);
+        let initial = s.ok(&[
+            "save",
+            staging["address"].as_str().unwrap(),
+            entry.to_str().unwrap(),
+            "--first",
+            "--lock",
+            "ui.lock",
+        ]);
+        let lineage = initial["lineage"].as_str().unwrap();
+        let root = s.ok(&["create", "--root", lineage]);
+        let space = root["address"].as_str().unwrap();
+        let saved = s.ok(&[
+            "save",
+            space,
+            entry.to_str().unwrap(),
+            "--first",
+            "--lock",
+            "ui.lock",
+        ]);
+        assert_eq!(saved["lineage"], lineage);
+        let app = s.ok(&["instantiate", space, lineage, "--root"]);
+        let view = format!("{}/%5BUI%5D", app["instance"].as_str().unwrap());
+        let read = s.ok(&["read", &view]);
+        assert!(!read["edits"].as_array().unwrap().is_empty());
+        assert!(read.get("plans").is_none());
+    }
+}

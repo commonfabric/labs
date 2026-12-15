@@ -17,7 +17,7 @@ function source(file: string) {
 async function paging() {
   const main = await source("system/fabrichat/main.tsx");
   const rows = await source("system/fabrichat/rows.tsx");
-  const handler = main.match(/^const earlier = handler[^]*?^\);/m)?.[0];
+  const handler = main.match(/^export const earlier = handler[^]*?^\);/m)?.[0];
   const count = rows.match(/^\s*count: PerSession<.*>;/m)?.[0];
   if (!handler || !count) {
     throw new Error("Missing FabriChat paging declarations");
@@ -26,7 +26,7 @@ async function paging() {
 export interface Chat {
 ${count}
 }
-export ${handler}
+${handler}
 `;
 }
 
@@ -48,7 +48,7 @@ export async function patternTests() {
     await Deno.writeTextFile(
       join(dir, "main.tsx"),
       await source("apps/lunch-poll/main.tsx") +
-        "\nexport { type Profile, selectedProfile };\n",
+        "\nexport { type SelectedProfile as Profile, selectedProfile };\n",
     );
     await Deno.writeTextFile(
       join(dir, "ui.tsx"),

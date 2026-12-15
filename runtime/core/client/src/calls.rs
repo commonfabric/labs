@@ -94,6 +94,23 @@ impl Client {
         })
     }
 
+    /// Sets the owner-selected instance of the space's genesis lineage.
+    pub async fn set_root(&mut self, base: &Address, instance: Id, id: Id) -> Result<Json> {
+        self.check_authority(base)?;
+        if self.branch.is_some() || base.entity().is_some() || !base.tokens().is_empty() {
+            return Err(usage("Expected a space address on the main line").into());
+        }
+        let address = at(base, Entity::Row(instance), vec![])?;
+        let request = ClientMessage::DesignateRoot {
+            client_event_id: id.to_vec(),
+            space: space(base)?.to_vec(),
+            instance: Some(instance.to_vec()),
+        }
+        .encode()?;
+        self.submit(id, &address, "set-root", json!({}), request, true)
+            .await
+    }
+
     /// Submits an exported verb by its described argument record.
     pub async fn call(
         &mut self,

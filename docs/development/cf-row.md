@@ -130,8 +130,19 @@ cf-row read "$app/count"
   subscription. A plan without source returns `no-source`.
 - `lineages SPACE` and `instances SPACE` read the two catalogs.
   `instantiate SPACE LINEAGE [--bindings JSON] [--root]` creates an instance
-  with optional input bindings keyed by decimal input ID. `--root` makes it
-  the root. `bind SPACE INSTANCE INPUT VALUE` sets one input to a JSON
+  with optional input bindings keyed by decimal input ID or by input name.
+  Resolving names requires access to the saved source lock. Use numeric IDs
+  when the lock is unavailable. For an empty collection, pass `[]`. For
+  example, FabriChat accepts `--bindings '{"attachments":[]}'` or, when its
+  lock assigns that input ID 1807219663, `--bindings '{"1807219663":[]}'`.
+  `--root` makes the new instance the root.
+- `set-root SPACE INSTANCE` lets an owner designate an existing top-level
+  instance on the main line. The instance must match the lineage signed
+  with `create --root LINEAGE`. A space can make its root only once, even
+  if the owner removes it. A space created without a root lineage uses
+  explicit instance addresses. Open the `instance` returned by
+  `instantiate`, or select one from `instances SPACE`.
+- `bind SPACE INSTANCE INPUT VALUE` sets one input to a JSON
   scalar. Use `{"int":7}` for an integer binding. `remove SPACE INSTANCE`
   removes an instance. `forget SPACE LINEAGE` forgets an unused lineage.
 - `delete SPACE` requests reviewed deletion of the space.
@@ -224,12 +235,17 @@ which principal reads it.
   An `update` carries decoded `fields` keyed by numeric field ID and a
   `removed` list of field IDs. References appear as canonical addresses.
   A delta contains only changes. Use `describe` to look up field names.
+  For a described `[UI]` view, `cf-row read "$app/%5BUI%5D"` returns the
+  outer view's rows. Nested windows participate in projection checks. The
+  reply excludes the browser template, handlers and nested window data.
+  Open the instance address in a browser to interact with the UI.
 - `call VERB [JSON]` sends an argument record, defaulting to `{}`. Match
   the field names or numeric IDs from `describe`. For example, for a verb
   whose text field has ID 1, use `cf-row call "$app/add" '{"1":"milk"}'`.
   Bytes use hex, decimals use `{"coefficient":125,"scale":2}`, and a row
   reference takes an object with a numeric `relation` and a same-space
-  `address`. The response includes `client_event_id` and `outcome_target`.
+  `address`. Each call starts with the session defaults. Draft resets stay
+  local to that call. The response includes `client_event_id` and `outcome_target`.
 
 ## Recover a lost reply
 

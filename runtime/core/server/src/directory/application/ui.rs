@@ -83,26 +83,7 @@ impl Ui {
         }
         let name = did(&actor.0);
         for (&id, definition) in &plan.policies {
-            let mut label = Label::default();
-            for clause in &definition.confidentiality.clauses {
-                let mut alternatives = vec![];
-                for mut atom in clause.alternatives.iter().cloned() {
-                    for parameter in &mut atom.parameters {
-                        if matches!(
-                            parameter,
-                            AtomParameter::Context {
-                                value: ContextValue::Principal
-                            }
-                        ) {
-                            *parameter = AtomParameter::Principal {
-                                value: Text::from(name.as_str()),
-                            };
-                        }
-                    }
-                    alternatives.push(commonfabric_core_exec::cfc::lower_atom(atom).ok()??);
-                }
-                label.confidentiality.push(alternatives);
-            }
+            let label = crate::exec_core::audience(definition, &name, &BTreeMap::new()).ok()?;
             let class = store.find_class(&FactoredLabel::try_from(label).ok()?)?;
             policy.bindings.insert(id, class);
             if definition.integrity != IntegrityExpr::None {
@@ -335,11 +316,14 @@ impl Browser {
         };
         let labels = &mut projection.labels;
         let world = &mut projection.world;
+        let mut saved = BTreeMap::new();
         for (field, packed) in self.controls.lock().ok()?.iter() {
             let key = client::session_key(policy.instance, field.relation, policy.partition);
             let ty = &plan.relations[&field.relation].fields[&field.field].ty;
             let value = packed.restore(plan, ty, labels).ok()?;
-            world.rows.get_mut(&key)?.fields.insert(field.field, value);
+            if let Some(default) = world.rows.get_mut(&key)?.fields.insert(field.field, value) {
+                saved.insert(field.clone(), (packed.clone(), default));
+            }
         }
         let (caller, display) = policy.session(session, 0, labels).ok()?;
         let bindings = BTreeMap::new();
@@ -374,60 +358,7 @@ impl Browser {
             .ok()?;
             eval.query_bindings = Some(&members);
         }
-        let params = request
-            .params
-            .iter()
-            .map(|p| constant_datum(p, &labels.public()))
-            .collect::<Vec<_>>();
-        let mut counters = Default::default();
-        let mut image = views::Image::new();
-        views::walk(plan, &request, |id, nested| {
-            let query = plan.views[&id].query;
-            let args = if nested.is_none()
-                || plan.queries[&query]
-                    .parameters
-                    .iter()
-                    .any(|p| p.source == ParameterSource::Caller)
-            {
-                params.as_slice()
-            } else {
-                &[]
-            };
-            let mut output = eval.read_view(id, args, None, labels, 16_777_216, &mut counters)?;
-            let slot = if let Some(w) = nested {
-                output = eval.template_window(
-                    query,
-                    w,
-                    args,
-                    &output,
-                    labels,
-                    16_777_216,
-                    &mut counters,
-                )?;
-                views::window_id(plan, w)?
-            } else {
-                if let Some(after) = window.after {
-                    let at = output
-                        .rows
-                        .iter()
-                        .position(|r| r.id == after)
-                        .ok_or(commonfabric_core_exec::Refusal::Missing)?;
-                    output.rows.drain(..=at);
-                }
-                output.rows.truncate(demand.window.count as usize);
-                0
-            };
-            image.insert(
-                (id, slot),
-                if directory {
-                    views::pack_window(&eval, &display, id, &output, labels)?
-                } else {
-                    views::pack(&eval, &display, id, &output, labels)?
-                },
-            );
-            Ok(output.rows)
-        })
-        .ok()?;
+        let mut image = view_image(plan, &request, &eval, &display, labels, directory)?;
         let mut windows = windows::Windows::default();
         if directory {
             windows.collect(live, peer, &eval, &request, &display, &image, labels, 0, 0)?;
@@ -438,6 +369,26 @@ impl Browser {
             views::check
         };
         check(eval, &request, display, &image, labels).ok()?;
+        if !saved.is_empty() {
+            for ((view, _), output) in &mut image {
+                // Conditional regions share the enclosing view's columns.
+                // Their editors can first appear after a successful action.
+                for hole in plan
+                    .templates
+                    .values()
+                    .filter(|template| template.view == *view)
+                    .flat_map(|template| template.holes.values())
+                {
+                    if let Some(editor) = verified.text_editor(hole)
+                        && let Some(field) = policy.inputs.get(&editor.input)
+                        && field.field == editor.field
+                        && let Some((control, default)) = saved.get(field)
+                    {
+                        crate::exec_core::restore_editor(output, hole.field, control, default);
+                    }
+                }
+            }
+        }
         let mut policy = policy.clone();
         if directory
             && plan
@@ -603,6 +554,18 @@ impl Browser {
             *tables = first.dictionaries;
             first.rows
         };
+        // Session rows are derived locally from the released binding table.
+        // The socket must recognize their keys when the browser echoes a draft.
+        if !delta {
+            let mut ids = peer.ids.lock().ok()?;
+            for field in policy.inputs.values() {
+                if plan.relations[&field.relation].scope == Scope::PerSession {
+                    let key =
+                        client::session_key(policy.instance, field.relation, policy.partition);
+                    ids.sent(live.core.space_id(), *key.id.as_bytes());
+                }
+            }
+        }
         self.held.extend(delivered);
         self.providers
             .retain(|key, _| windows.providers.contains_key(key));
@@ -619,6 +582,68 @@ impl Browser {
         self.window = Some(window);
         Some(bytes)
     }
+}
+
+/// Check every window selected by the template, even when a row client
+/// requests only the outer view. Delivery filters the result to that slot.
+pub(super) fn view_image(
+    plan: &ExecutablePlan,
+    request: &BrowserSubscription,
+    eval: &Evaluator,
+    display: &commonfabric_core_kernel::Clearance,
+    labels: &mut LabelDictionary,
+    directory: bool,
+) -> Option<views::Image> {
+    let params = request
+        .params
+        .iter()
+        .map(|p| constant_datum(p, &labels.public()))
+        .collect::<Vec<_>>();
+    let mut counters = Default::default();
+    let mut image = views::Image::new();
+    views::walk(plan, request, |id, nested| {
+        let query = plan.views[&id].query;
+        let args = if nested.is_none()
+            || plan.queries[&query]
+                .parameters
+                .iter()
+                .any(|p| p.source == ParameterSource::Caller)
+        {
+            params.as_slice()
+        } else {
+            &[]
+        };
+        let mut output = eval.read_view(id, args, None, labels, 16_777_216, &mut counters)?;
+        let slot = if let Some(w) = nested {
+            output =
+                eval.template_window(query, w, args, &output, labels, 16_777_216, &mut counters)?;
+            views::window_id(plan, w)?
+        } else {
+            if let Some(after) = request.window.after {
+                let at = output
+                    .rows
+                    .iter()
+                    .position(|r| r.id == after)
+                    .ok_or(commonfabric_core_exec::Refusal::Missing)?;
+                output.rows.drain(..=at);
+            }
+            if let Some(count) = request.window.count {
+                output.rows.truncate(count as usize);
+            }
+            0
+        };
+        image.insert(
+            (id, slot),
+            if directory {
+                views::pack_window(eval, display, id, &output, labels)?
+            } else {
+                views::pack(eval, display, id, &output, labels)?
+            },
+        );
+        Ok(output.rows)
+    })
+    .ok()?;
+    Some(image)
 }
 
 /// The directory publishes every changed subscription in one frame. Each

@@ -77,7 +77,12 @@ impl Client {
                 Ok((canonical, entity, kind))
             }
             Resolved::NotFound => {
-                Err(Failure(json!({"status":"not-found","address":address.to_string()})).into())
+                let mut reply = json!({"status":"not-found","address":address.to_string()});
+                if address.entity() == Some(&Entity::Root) {
+                    reply["message"] =
+                        json!("No root instance is visible. Open an instance address directly.");
+                }
+                Err(Failure(reply).into())
             }
             Resolved::Unavailable { retry_after_ms } => {
                 Err(Failure(json!({"status":"busy","retry_after_ms":retry_after_ms})).into())

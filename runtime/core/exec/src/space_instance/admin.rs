@@ -465,16 +465,20 @@ impl SpaceInstance {
             .keys()
             .map(|&lineage| self.store.configured_instance(lineage))
             .collect::<binding::Result<Vec<_>>>()?;
-        let (root, mut instances) = self.store.read(|s| {
+        let (root, designated, mut instances) = self.store.read(|s| {
             let mut instances = Vec::new();
             for &id in &configured {
                 if let Some(instance) = s.instance(id)? {
                     instances.push(instance);
                 }
             }
-            Ok((s.root_instance()?, instances))
+            Ok((s.root_instance()?, s.has_root_event()?, instances))
         })?;
         if let Some(root) = root {
+            if let Some(existing) = self.admin.instances.get_mut(&root.id) {
+                existing.is_root = true;
+                self.admin.root_made = true;
+            }
             instances.push(root);
         }
         for instance in instances {
@@ -497,6 +501,7 @@ impl SpaceInstance {
             };
             self.admin.apply(p)?;
         }
+        self.admin.root_made |= designated;
         Ok(())
     }
 
@@ -1371,6 +1376,37 @@ impl SpaceInstance {
             },
         )?;
         Ok(self.admin.instances[&id])
+    }
+
+    /// Designates an existing top-level instance of the signed genesis lineage.
+    pub fn designate_root(
+        &mut self,
+        actor: PrincipalId,
+        event: &[u8],
+        id: Id,
+    ) -> binding::Result<bool> {
+        if self.owner(actor).is_err() || event.len() != 32 {
+            return Ok(false);
+        }
+        let Some(instance) = self.admin.instances.get_mut(&id) else {
+            return Ok(false);
+        };
+        if instance.owning_row.is_some()
+            || self.metadata.root_lineage != Some(instance.lineage)
+            || self.admin.root_made && !instance.is_root
+        {
+            return Ok(false);
+        }
+        let founder = self.founder;
+        let accepted = self.store.write(|writer| {
+            writer.initialize_root(Some(founder))?;
+            writer.root_event(actor, event, Some(id))
+        })?;
+        if accepted {
+            instance.is_root = true;
+            self.admin.root_made = true;
+        }
+        Ok(accepted)
     }
 
     fn editable(&self, actor: PrincipalId, id: Id) -> Result<InstanceView> {

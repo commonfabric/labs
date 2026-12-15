@@ -2,8 +2,6 @@
 
 import type { HostCoreCodec } from "../host/mod.ts";
 import { type EventMessage, FrameReader } from "../protocol/mod.ts";
-import type { RenderEvent } from "../render/mod.ts";
-import { trackEditReply } from "../render/renderer.ts";
 
 /** Only a single text edit of a confirmed row can be a local refresh. */
 function localRefresh(event: EventMessage, fields: [number, number][]) {
@@ -37,19 +35,10 @@ export function editorCodec(
   instance: string | undefined,
   fields?: [number, number][],
 ): HostCoreCodec {
-  // The host serializes core calls. Only one gesture can await a reply.
-  let pending: RenderEvent | undefined;
   return {
     ...codec,
-    encodeGesture(gesture) {
-      const bytes = codec.encodeGesture(gesture);
-      pending = gesture;
-      return bytes;
-    },
     decodeSubmit(bytes) {
       const result = codec.decodeSubmit(bytes);
-      if (pending) trackEditReply(pending, result.changes);
-      pending = undefined;
       if (
         instance === undefined || !fields?.length ||
         !result.event || result.event.instance !== instance ||

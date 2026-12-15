@@ -239,7 +239,8 @@ pub async fn home(client: &mut Client, entry: &Path, path: Option<&Path>) -> Res
     if let Some(path) = path {
         write_lock(path, &text)?;
     }
-    let bindings = crate::source::root_bindings(client, &base, lineage, json!({})).await?;
+    let bindings =
+        crate::source::instance_bindings(client, &base, lineage, json!({}), true).await?;
     let mut args = json!({"lineage":lock.lineage,"bindings":bindings,"root":true});
     if let Some(&relation) = lock
         .relations

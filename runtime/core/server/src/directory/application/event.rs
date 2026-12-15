@@ -156,12 +156,15 @@ impl Live {
                 })
             })
             .collect::<Vec<_>>();
-        // A fresh directory instance has no configured bootstrap catalog.
-        // Register the class used to log this authenticated session's inputs.
-        if let Some(ui) = ui
-            && ui.supplied(self.core.store(), actor).is_none()
-        {
-            certificates.push(authored(actor));
+        // Directory instances have no bootstrap catalog. The authenticated
+        // actor can supply both authorship and principal evidence.
+        if branch.is_none() {
+            let labels = LabelStore::open(self.core.store())?;
+            for label in crate::exec_core::principal_labels(actor) {
+                if labels.find_class(&label.clone().try_into()?).is_none() {
+                    certificates.push(label);
+                }
+            }
         }
         let home = installed.plan.inputs.values().any(|i| {
             i.wish
@@ -893,6 +896,10 @@ impl Execution<'_> {
                     );
                 }
             }
+        }
+        // A template-free invocation starts with session defaults. Its draft
+        // resets, like a mounted editor's, never enter the durable overlay.
+        if matches!(input, Input::Verb(..)) {
             run.changes.retain(|entry| match &entry.change {
                 Change::Set(k, ..)
                 | Change::Remove(k)
