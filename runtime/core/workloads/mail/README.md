@@ -153,3 +153,23 @@ store of 1,000 rows and are not figures for a target.
 
 The bounds themselves are unchanged, so one call still carries less than the
 target asks, and one text value is still refused above 32,768 UTF-16 units.
+
+### At `3866c7b259`, a request loads the relations it reads
+
+[Header-only rows](figures/3866c7b259-headers.jsonl) at 1,000, 10,000, and
+40,000 messages, and [the same run](figures/24d08ff066-headers.jsonl) on the
+commit before it. The one-minute load average was 30 during the earlier run and
+18 during the later one. Each cell is the earlier median and then the later one.
+
+| Target                                 | Target at 1,000,000 messages                  | 1,000           | 10,000            | 40,000            |
+| -------------------------------------- | --------------------------------------------- | --------------- | ----------------- | ----------------- |
+| Read one number                        | Flat, and at most 2 times the floor plus 1 ms | 8.3, then 3.5   | 66.3, then 1.5    | 176.4, then 1.4   |
+| One event, durable, an unrelated value | 1.5                                           | 60.8, then 51.8 | 129.7, then 155.7 | 246.2, then 168.1 |
+
+Reading one number no longer grows with the store. At 1.4 ms it is above the 1
+ms its bound allows over a floor that this run does not take. An event that
+writes an unrelated value reads the same 22 rows at 1,000 and at 10,000
+messages, and its time still grows: a profile at 10,000 puts it in the commit
+and in admission, and not in the handler's run. Every other figure has the
+status it had: a window, a search, and a write by key are still refused from
+10,000 messages.
