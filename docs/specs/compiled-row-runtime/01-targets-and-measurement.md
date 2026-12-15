@@ -233,17 +233,17 @@ Conditions:
   read and the pages read are printed beside the figure and are equal at
   the five sizes.
 - The text search gives its best rows up to the bound of
-  [SEARCH-44](15-search.md), with the rows and the scores that scoring every
-  match gives (SEARCH-20). Where the query holds a word that few rows hold,
-  the engine may leave the lists of the other words unread past the rows
-  that word names (SEARCH-45). Where every word is in most rows, it scores
-  no more rows than the bound of SEARCH-46, and it reads each word's list
-  once to count the rows that hold the word, so that part of its work
-  grows with the store. Its figure is held at each size to twice its floor
-  at that size.
-  The rows that match and the entries of the index read are printed beside
-  it, and the entries read are those of the query's words in the parts the
-  viewer reads.
+  [SEARCH-44](15-search.md), with the rows and the scores that scoring the
+  rows SEARCH-46 names gives: every match, or a bounded number of the matches
+  where more match than its bound. Where the query holds a word that few rows
+  hold, the engine may leave the lists of the other words unread past the rows
+  that word names (SEARCH-45). Where every word is in most rows, it scores no
+  more rows than the bound of SEARCH-46, and it reads each word's list once to
+  count the rows that hold the word, so that part of its work grows with the
+  store. Its figure is held at each size to twice its floor at that size. The
+  rows that match and the entries of the index read are printed beside it, and
+  the entries read are those of the query's words in the parts the viewer
+  reads.
 - A read figure is also taken by a row client in another process on the same
   machine. That figure has an endpoint of its own (TGT-2), and it is at most
   twice its floor plus 1 ms.
