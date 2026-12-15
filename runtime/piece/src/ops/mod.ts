@@ -126,8 +126,12 @@ export {
 } from "./share-intake.ts";
 export {
   joinSocialSpaceOf,
+  joinVisitedSpaceOf,
+  type ProfileListing,
   type RoomAcceptance,
+  type RosterListing,
   type SocialSpaceJoin,
+  type SocialSpaceVisit,
 } from "./join-social-space.ts";
 export { accessRefused, spaceReadFailure } from "./space-access.ts";
 export {
@@ -137,6 +141,9 @@ export {
   vetSpace,
 } from "./space-vetting.ts";
 export {
+  CALLER_SOURCE_REVISION_ID_FORM,
+  isCallerSourceRevisionId,
+  isPieceSourceCompatibilityRefusal,
   type PatternCompatibilityReport,
   type PatternUpdateReceipt,
   PieceController,
@@ -148,6 +155,8 @@ export {
   PieceSourceChangedError,
   type PieceSourceCompatibilityIssues,
   type PieceSourcePreparation,
+  type PieceSourceProgram,
+  PieceSourceRevisionExistsError,
   type PreparedPieceSourceChange,
 } from "./piece-controller.ts";
 export {

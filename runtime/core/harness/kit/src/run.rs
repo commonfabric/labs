@@ -6,18 +6,21 @@
 use std::{
     collections::BTreeMap,
     fs,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use harness_records::{EndpointAddress, ProviderSource, SecretValue};
+use serde_json::Value;
 
 use crate::{
+    clock::{self, HarnessTime, Span, Wait},
     driver::{Accepted, Driver, DriverError, Session, Setup},
     endpoint::Endpoint,
-    expect::{EndpointObserved, Observed, check},
-    gateway::{Gateway, Recorded},
+    expect::{EndpointObserved, Expectation, Export, Observed, check},
+    gateway::{Gateway, Recorded, Respond},
     http::{Address, Bind},
-    scenario::{Action, CallRef, Loaded, Prompt, RequestCount, Scenario, StepRef},
+    scenario::{Action, CallRef, Loaded, Paired, Part, Prompt, RequestCount, Scenario, StepRef},
     temp::TempDir,
     worlds::{self, Sent},
 };
@@ -56,6 +59,15 @@ pub struct Ran {
     pub minted_headers: &'static [&'static str],
     /// What the harness wrote to its standard error.
     pub errors: String,
+    /// The time of the run, from before the harness was started until the
+    /// scenario's last action ended, divided between the harness and what
+    /// it waited on (HTEST-1).
+    pub time: HarnessTime,
+    /// The span [`Self::time`] is of, on the kit's clock.
+    pub span: Span,
+    /// How many times the kit started the harness again after its process
+    /// had ended itself.
+    pub restarts: usize,
 }
 
 /// The two directories a run of a scenario uses. Both worlds of a scenario
@@ -99,22 +111,177 @@ fn place_files(scenario: &Scenario, workspace: &TempDir) -> std::io::Result<()> 
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, &file.text)?;
+        fs::write(path, file.bytes().map_err(std::io::Error::other)?)?;
     }
     Ok(())
 }
 
+/// How one run of a scenario is made.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// The harness's first process ends itself once its store holds this
+    /// many events, and the kit starts it again and lets the run go on
+    /// (HTEST-15).
+    pub halt_after_events: Option<usize>,
+    /// Whether the export is read when no expectation reads it.
+    pub export: bool,
+    /// The file the `runsc` wrapper writes, for a harness whose `runsc`
+    /// command is the wrapper ([`clock::wrap`]). Each command it records is
+    /// a wait of the run (HTEST-1).
+    pub runsc_record: Option<PathBuf>,
+}
+
+/// The session of a run, as the runner acts on it. For a run whose harness
+/// ends its own process at a stored event's boundary, each request first
+/// starts the harness again when it has ended, and a request the harness
+/// ended in is made again.
+struct Acting<'a> {
+    session: Box<dyn Session>,
+    gateway: &'a Gateway,
+    endpoints: &'a [Endpoint],
+    resumes: bool,
+    restarts: usize,
+}
+
+impl Acting<'_> {
+    /// Starts the harness again when its process ended itself, and returns
+    /// whether it had. A request that was in flight at a held step of the
+    /// gateway's script is expected a second time, and a call an endpoint
+    /// held is abandoned.
+    fn revive(&mut self) -> Result<bool, DriverError> {
+        if !self.resumes || !self.session.halted()? {
+            return Ok(false);
+        }
+        self.gateway.abandon_held();
+        self.abandon_calls();
+        self.session.start_again()?;
+        self.restarts += 1;
+        Ok(true)
+    }
+
+    /// Abandons each call an endpoint holds, for a harness whose process
+    /// has ended.
+    fn abandon_calls(&self) {
+        for endpoint in self.endpoints {
+            endpoint.abandon_held();
+        }
+    }
+
+    fn count(&mut self, kind: &str) -> Result<usize, DriverError> {
+        Ok(self
+            .session
+            .events()?
+            .iter()
+            .filter(|event| event["kind"] == kind)
+            .count())
+    }
+
+    /// Makes a request whose effect is to store one event of `kind`. A
+    /// harness that ended its process in the request has made it when its
+    /// store holds one more such event than before, and the request then
+    /// returns `made`. Otherwise the request is made again.
+    fn stored_once<T>(
+        &mut self,
+        kind: &str,
+        made: T,
+        request: impl Fn(&mut dyn Session) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
+        if !self.resumes {
+            return request(self.session.as_mut());
+        }
+        self.revive()?;
+        let before = self.count(kind)?;
+        match request(self.session.as_mut()) {
+            Err(DriverError::Failed(_)) if self.revive()? => {
+                if self.count(kind)? > before {
+                    Ok(made)
+                } else {
+                    request(self.session.as_mut())
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Sends prompt parts. A harness that ended its process in the request
+    /// has taken the parts when its store holds their event, and is sent
+    /// them again when it does not.
+    fn prompt(&mut self, parts: &[Part], message: bool) -> Result<Accepted, DriverError> {
+        if message {
+            self.stored_once("turn-message", Accepted::Accepted, |session| {
+                session.message(parts)
+            })
+        } else {
+            self.stored_once("turn-started", Accepted::Accepted, |session| {
+                session.start_turn(parts)
+            })
+        }
+    }
+
+    /// Closes the session. A harness that ended its process in the request
+    /// has closed the session when its store holds the event of the close,
+    /// and is asked again when it does not.
+    fn close(&mut self) -> Result<(), DriverError> {
+        self.stored_once("session-closed", (), |session| session.close())
+    }
+
+    /// Makes a request that may be made twice.
+    fn request<T>(
+        &mut self,
+        request: impl Fn(&mut dyn Session) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
+        self.revive()?;
+        match request(self.session.as_mut()) {
+            Err(DriverError::Failed(_)) if self.revive()? => request(self.session.as_mut()),
+            other => other,
+        }
+    }
+
+    /// Waits for something outside the harness, such as a request arriving
+    /// at the gateway: `arrived` waits for it for the time it is given and
+    /// says whether it came. A harness that has ended its process sends
+    /// nothing, so the wait looks for that at a short interval.
+    fn until(&mut self, mut arrived: impl FnMut(Duration) -> bool) -> Result<bool, DriverError> {
+        if !self.resumes {
+            return Ok(arrived(WAIT_LIMIT));
+        }
+        let deadline = Instant::now() + WAIT_LIMIT;
+        loop {
+            self.revive()?;
+            if arrived(RUN_END_INTERVAL) {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+        }
+    }
+
+    fn await_run_end(&mut self, limit: Duration) -> Result<bool, DriverError> {
+        if !self.resumes {
+            return self.session.await_run_end(limit);
+        }
+        let deadline = Instant::now() + limit;
+        loop {
+            self.revive()?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if self.session.await_run_end(left.min(RUN_END_INTERVAL))? {
+                return Ok(true);
+            }
+            if left.is_zero() && !self.session.halted()? {
+                return Ok(false);
+            }
+        }
+    }
+}
+
 fn prompt(
-    session: &mut dyn Session,
+    session: &mut Acting<'_>,
     prompt: &Prompt,
     message: bool,
     failures: &mut Vec<String>,
 ) -> Result<bool, DriverError> {
-    let accepted = if message {
-        session.message(&prompt.parts)?
-    } else {
-        session.start_turn(&prompt.parts)?
-    };
+    let accepted = session.prompt(&prompt.parts, message)?;
     match (&accepted, prompt.refused) {
         (Accepted::Accepted, true) => {
             failures
@@ -137,28 +304,54 @@ fn prompt(
     Ok(accepted == Accepted::Accepted)
 }
 
-fn await_step(gateway: &Gateway, step: usize) -> bool {
+fn await_step(session: &mut Acting<'_>, step: usize) -> Result<bool, DriverError> {
     // Each request advances the script by at most one step, so the request
     // of step N is among the first requests once enough have arrived. The
     // kit waits on arrivals, one at a time, until that request is there.
+    let gateway = session.gateway;
     let arrived = |recorded: &[Recorded]| recorded.iter().any(|request| request.step == Some(step));
     let mut count = gateway.recorded().len();
     while !arrived(&gateway.recorded()) {
         count += 1;
-        if !gateway.wait_for_requests(count, WAIT_LIMIT) {
-            return false;
+        if !session.until(|limit| gateway.wait_for_requests(count, limit))? {
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
+}
+
+/// Waits until call `call` of `endpoint`, counted from 1, has arrived.
+/// Returns whether it did. Every call to the endpoint is an arrival, and the
+/// wait ends on one. A run that has ended sends no call, so the wait also
+/// looks, at a short interval, for the end of the run, and a scenario that
+/// fails here fails at once.
+fn await_call(
+    session: &mut Acting<'_>,
+    endpoint: &Endpoint,
+    call: usize,
+) -> Result<bool, DriverError> {
+    let deadline = Instant::now() + WAIT_LIMIT;
+    while !endpoint.wait_for_calls(call, RUN_END_INTERVAL) {
+        if Instant::now() >= deadline || session.await_run_end(Duration::ZERO)? {
+            return Ok(endpoint.calls().len() >= call);
+        }
+    }
+    Ok(true)
 }
 
 fn act(
     scenario: &Scenario,
-    session: &mut dyn Session,
-    gateway: &Gateway,
-    endpoints: &[Endpoint],
+    session: &mut Acting<'_>,
     failures: &mut Vec<String>,
 ) -> Result<(), DriverError> {
+    let gateway = session.gateway;
+    let endpoint_named = |name: &str| {
+        session
+            .endpoints
+            .iter()
+            .find(|served| served.name() == name)
+            .expect("a scenario's actions name its own endpoints")
+    };
     for action in &scenario.actions {
         match action {
             Action::Turn(parts) => {
@@ -173,10 +366,10 @@ fn act(
             Action::Message(parts) => {
                 prompt(session, parts, true, failures)?;
             }
-            Action::Cancel(_) => session.cancel()?,
+            Action::Cancel(_) => session.request(|session| session.cancel())?,
             Action::Close(_) => session.close()?,
             Action::AwaitRequest(RequestCount { count }) => {
-                if !gateway.wait_for_requests(*count, WAIT_LIMIT) {
+                if !session.until(|limit| gateway.wait_for_requests(*count, limit))? {
                     failures.push(format!(
                         "the gateway received {} requests while the scenario waited for {count}",
                         gateway.recorded().len()
@@ -191,7 +384,7 @@ fn act(
                 }
             }
             Action::AwaitClose(StepRef { step }) => {
-                if !gateway.wait_for_close(step - 1, WAIT_LIMIT) {
+                if !session.until(|limit| gateway.wait_for_close(step - 1, limit))? {
                     failures.push(format!(
                         "the harness did not close the connection of the request held at step \
                          {step}"
@@ -201,37 +394,40 @@ fn act(
             }
             Action::Release(StepRef { step }) => gateway.release(step - 1),
             Action::Restart(StepRef { step }) => {
-                if !await_step(gateway, step - 1) {
+                if !await_step(session, step - 1)? {
                     failures.push(format!("the request of step {step} did not arrive"));
                     return Ok(());
                 }
-                session.kill()?;
+                session.session.kill()?;
                 gateway.abandon(step - 1);
-                session.start_again()?;
+                session.abandon_calls();
+                session.session.start_again()?;
+            }
+            Action::Kill(_) => {
+                session.session.kill()?;
+                session.abandon_calls();
+                session.session.start_again()?;
+            }
+            Action::AwaitCall(CallRef { endpoint, call }) => {
+                let endpoint = endpoint_named(endpoint);
+                if !await_call(session, endpoint, *call)? {
+                    failures.push(format!(
+                        "call {call} of the endpoint `{}` did not arrive",
+                        endpoint.name()
+                    ));
+                    return Ok(());
+                }
             }
             Action::Resolve(CallRef { endpoint, call }) => {
-                let endpoint = endpoints
-                    .iter()
-                    .find(|served| served.name() == endpoint)
-                    .expect("a scenario's actions name its own endpoints");
+                let endpoint = endpoint_named(endpoint);
                 // The call's request has to have arrived before it can be
-                // resolved. Every request to the endpoint is an arrival, and
-                // the wait ends on one. A run that has ended sends no call,
-                // so the wait also looks, at a short interval, for the end
-                // of the run, and a scenario that fails here fails at once.
-                let deadline = Instant::now() + WAIT_LIMIT;
-                while endpoint.calls().len() < *call {
-                    let count = endpoint.received().len() + 1;
-                    let arrived = endpoint.wait_for_requests(count, RUN_END_INTERVAL);
-                    let over = !arrived
-                        && (Instant::now() >= deadline || session.await_run_end(Duration::ZERO)?);
-                    if over && endpoint.calls().len() < *call {
-                        failures.push(format!(
-                            "call {call} of the endpoint `{}` did not arrive",
-                            endpoint.name()
-                        ));
-                        return Ok(());
-                    }
+                // resolved.
+                if !await_call(session, endpoint, *call)? {
+                    failures.push(format!(
+                        "call {call} of the endpoint `{}` did not arrive",
+                        endpoint.name()
+                    ));
+                    return Ok(());
                 }
                 if !endpoint.resolve(&endpoint.calls()[call - 1]) {
                     failures.push(format!(
@@ -255,6 +451,17 @@ pub fn run_world(
     places: &Places,
     world: Option<&str>,
 ) -> Result<Ran, DriverError> {
+    run_world_with(scenario, driver, places, world, Options::default())
+}
+
+/// Runs `scenario` once, as [`run_world`] does, in the way `options` state.
+pub fn run_world_with(
+    scenario: &Scenario,
+    driver: &dyn Driver,
+    places: &Places,
+    world: Option<&str>,
+    options: Options,
+) -> Result<Ran, DriverError> {
     let failed =
         |what: &str, error: std::io::Error| DriverError::Failed(format!("{what}: {error}"));
     if scenario.fixtures.rows.is_some() {
@@ -271,8 +478,16 @@ pub fn run_world(
         .map_err(|error| failed("the run's directories", error))?;
     let (workspace, state) = (&places.workspace, &places.state);
     place_files(scenario, workspace).map_err(|error| failed("the sandbox fixture", error))?;
-    let gateway = Gateway::start(scenario.gateway.clone(), driver.names())
-        .map_err(|error| failed("the gateway", error))?;
+    let mut script = scenario.gateway.clone();
+    for step in &mut script.steps {
+        if let Respond::Message(message) = &mut step.respond {
+            for call in &mut message.calls {
+                driver.adapt_call(&call.tool, &mut call.input, &scenario.profiles);
+            }
+        }
+    }
+    let gateway =
+        Gateway::start(script, driver.names()).map_err(|error| failed("the gateway", error))?;
 
     let mut profile = scenario.profile.clone();
     let mut endpoints = Vec::new();
@@ -303,78 +518,170 @@ pub fn run_world(
         endpoints.push(endpoint);
     }
 
+    // What the run produced, from what the harness returned and what the
+    // kit's servers recorded.
+    let observe = |events: Vec<Value>,
+                   export: Option<Export>,
+                   cursors: BTreeMap<usize, Vec<Value>>,
+                   failures: &mut Vec<String>| {
+        failures.extend(gateway.problems());
+        Observed {
+            requests: gateway.recorded(),
+            names: driver.names(),
+            events,
+            endpoints: endpoints
+                .iter()
+                .map(|endpoint| {
+                    failures.extend(endpoint.problems());
+                    let received = endpoint.received();
+                    let mut effects = BTreeMap::new();
+                    for call in received.iter().filter_map(|request| request.call()) {
+                        let tool = call.tool.as_str().to_owned();
+                        let count = endpoint.effects(&tool);
+                        effects.insert(tool, count);
+                    }
+                    EndpointObserved {
+                        name: endpoint.name().to_owned(),
+                        received,
+                        effects,
+                    }
+                })
+                .collect(),
+            export,
+            cursors,
+        }
+    };
+    // The span of the run's time starts before the harness is started and
+    // ends when the scenario's last action has. Its waits are read when the
+    // run is over, and count for the part of them inside the span.
+    let from = clock::now();
+    let ran = |observed: Observed, mut failures: Vec<String>, errors: String, to: Duration| {
+        let mut waits: Vec<Wait> = gateway.waits();
+        waits.extend(endpoints.iter().flat_map(Endpoint::waits));
+        if let Some(record) = &options.runsc_record {
+            match clock::runsc_waits(record) {
+                Ok(commands) => waits.extend(commands),
+                Err(error) => failures.push(format!("the `runsc` wrapper's record: {error}")),
+            }
+        }
+        let span = Span { from, to };
+        Ran {
+            observed,
+            failures,
+            identifiers: Vec::new(),
+            minted_headers: driver.minted_headers(),
+            errors,
+            time: clock::harness_time(span, &waits),
+            span,
+            restarts: 0,
+        }
+    };
+
     let url = gateway.url();
-    let mut session = driver.start(&Setup {
+    let started = driver.start(&Setup {
         profile: &profile,
+        profiles: &scenario.profiles,
         gateway: url.trim_end_matches('/'),
         format: scenario.gateway.format,
         workspace: workspace.path(),
         state: state.path(),
-    })?;
+        halt_after_events: options.halt_after_events,
+    });
+    let opened = clock::now();
     let mut failures = Vec::new();
-    let acted = act(
-        scenario,
-        session.as_mut(),
-        &gateway,
-        &endpoints,
-        &mut failures,
-    );
-    let events = session.events();
-    let export = if scenario
-        .expect
-        .iter()
-        .any(|expectation| expectation.reads_export())
+    let session = match (started, scenario.open.refused) {
+        (Ok(session), false) => session,
+        (Ok(mut session), true) => {
+            let errors = session.stop();
+            failures.push("the harness opened a session the scenario expects it to refuse".into());
+            let observed = observe(Vec::new(), None, BTreeMap::new(), &mut failures);
+            return Ok(ran(observed, failures, errors, opened));
+        }
+        (Err(DriverError::Refused { class, message }), refused) => {
+            if !refused {
+                failures.push(format!(
+                    "the harness refused the session: {class}: {message}"
+                ));
+            } else if class.trim().is_empty() {
+                failures.push(format!(
+                    "the harness refused the session with no class: {message}"
+                ));
+            }
+            let observed = observe(Vec::new(), None, BTreeMap::new(), &mut failures);
+            if refused && !observed.requests.is_empty() {
+                failures.push(format!(
+                    "the gateway received {} requests of a session the harness refused",
+                    observed.requests.len()
+                ));
+            }
+            failures.extend(check(&scenario.expect, &observed));
+            return Ok(ran(observed, failures, String::new(), opened));
+        }
+        (Err(error), _) => return Err(error),
+    };
+    let mut session = Acting {
+        session,
+        gateway: &gateway,
+        endpoints: &endpoints,
+        resumes: options.halt_after_events.is_some(),
+        restarts: 0,
+    };
+    let acted = act(scenario, &mut session, &mut failures);
+    let acted_until = clock::now();
+    let events = session.request(|session| session.events());
+    let export = if options.export
+        || scenario
+            .expect
+            .iter()
+            .any(|expectation| expectation.reads_export())
     {
-        Some(session.export())
+        Some(session.request(|session| session.export()))
     } else {
         None
     };
-    let identifiers = session.identifiers();
-    let errors = session.stop();
+    let mut cursors = BTreeMap::new();
+    let mut unread = None;
+    for after in scenario.expect.iter().filter_map(Expectation::reads_from) {
+        match session.request(|session| session.events_from(after)) {
+            Ok(read) => {
+                cursors.insert(after, read);
+            }
+            Err(error) => unread = Some(error),
+        }
+    }
+    let identifiers = session.session.identifiers();
+    let restarts = session.restarts;
+    let errors = session.session.stop();
     acted?;
+    if let Some(error) = unread {
+        return Err(error);
+    }
 
-    failures.extend(gateway.problems());
     let left = gateway.steps_left();
+    let mut observed = observe(events?, export.transpose()?, cursors, &mut failures);
     if left > 0 && failures.is_empty() {
         failures.push(format!(
             "{left} of the script's {} steps were not reached",
             scenario.gateway.steps.len()
         ));
     }
-    let observed = Observed {
-        requests: gateway.recorded(),
-        names: driver.names(),
-        events: events?,
-        endpoints: endpoints
-            .iter()
-            .map(|endpoint| {
-                failures.extend(endpoint.problems());
-                let received = endpoint.received();
-                let mut effects = BTreeMap::new();
-                for call in received.iter().filter_map(|request| request.call()) {
-                    let tool = call.tool.as_str().to_owned();
-                    let count = endpoint.effects(&tool);
-                    effects.insert(tool, count);
-                }
-                EndpointObserved {
-                    name: endpoint.name().to_owned(),
-                    received,
-                    effects,
-                }
-            })
-            .collect(),
-        export: export.transpose()?,
-    };
     failures.extend(check(&scenario.expect, &observed));
     if let Some(directory) = std::env::var_os("HARNESS_KIT_DUMP") {
         dump(scenario, world, &observed, std::path::Path::new(&directory));
     }
+    if !options.export
+        && !scenario
+            .expect
+            .iter()
+            .any(|expectation| expectation.reads_export())
+    {
+        observed.export = None;
+    }
     Ok(Ran {
-        observed,
-        failures,
         identifiers,
-        minted_headers: driver.minted_headers(),
         errors,
+        restarts,
+        ..ran(observed, failures, String::new(), acted_until)
     })
 }
 
@@ -428,7 +735,7 @@ pub fn run(loaded: &Loaded, driver: &dyn Driver) -> Verdict {
                 Err(Verdict::Failed(failures))
             }
             Err(DriverError::Unsupported(what)) => Err(Verdict::Unsupported(what)),
-            Err(DriverError::Failed(what)) => Err(Verdict::Failed(vec![format!("{name}{what}")])),
+            Err(error) => Err(Verdict::Failed(vec![format!("{name}{error}")])),
         }
     };
     let Some(paired) = &loaded.paired else {
@@ -445,6 +752,19 @@ pub fn run(loaded: &Loaded, driver: &dyn Driver) -> Verdict {
         Ok(ran) => ran,
         Err(verdict) => return verdict,
     };
+    let differences = compare_worlds(paired, &first, &second);
+    if differences.is_empty() {
+        Verdict::Passed
+    } else {
+        Verdict::Failed(differences)
+    }
+}
+
+/// Compares a run in a scenario's first world with a run in its second
+/// (HTEST-12): the value each world hides is no identifier the harness
+/// minted, and the requests a model was sent are the same bytes in both.
+/// Returns each difference as a sentence.
+pub fn compare_worlds(paired: &Paired, first: &Ran, second: &Ran) -> Vec<String> {
     fn sent(ran: &Ran) -> Sent<'_> {
         Sent {
             requests: &ran.observed.requests,
@@ -456,13 +776,9 @@ pub fn run(loaded: &Loaded, driver: &dyn Driver) -> Verdict {
     let mut differences =
         worlds::hidden_by_replacement([a, b], [&first.identifiers, &second.identifiers]);
     differences.extend(worlds::compare(
-        sent(&first),
-        sent(&second),
+        sent(first),
+        sent(second),
         paired.same_requests.as_deref(),
     ));
-    if differences.is_empty() {
-        Verdict::Passed
-    } else {
-        Verdict::Failed(differences)
-    }
+    differences
 }

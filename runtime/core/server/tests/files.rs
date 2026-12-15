@@ -17,7 +17,8 @@ mod installed;
 #[path = "support/socket.rs"]
 mod socket;
 
-use commonfabric_core_ir::plan::{PlanHash, decode_executable};
+use commonfabric_core_compiler::CompiledPlan;
+use commonfabric_core_ir::plan::{PlanHash, SinkClass, decode_executable};
 use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
 use commonfabric_core_server::{
     auth::Auth,
@@ -78,7 +79,14 @@ impl Site {
     }
 
     async fn with_lifetime(path: &std::path::Path, upload_lifetime_ms: u64) -> Self {
-        let compiled = gesture::compile(SOURCE);
+        Self::install(path, upload_lifetime_ms, &gesture::compile(SOURCE)).await
+    }
+
+    async fn install(
+        path: &std::path::Path,
+        upload_lifetime_ms: u64,
+        compiled: &CompiledPlan,
+    ) -> Self {
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
         let view = compiled.updated_lock.views.active[&format!("{}.[UI]", compiled.root)];
         let shared = compiled.updated_lock.views.active[&format!("{}.shared", compiled.root)];
@@ -90,7 +98,16 @@ impl Site {
             .collect();
         let file = path.join("files.plan");
         std::fs::write(&file, &compiled.plan_bytes).unwrap();
-        let assets = PlanAssets::load(&[file]).unwrap();
+        let libraries = compiled
+            .links
+            .iter()
+            .map(|link| {
+                let file = path.join(format!("{}.plan", hex(&link.plan_hash)));
+                std::fs::write(&file, &link.plan_bytes).unwrap();
+                file
+            })
+            .collect::<Vec<_>>();
+        let assets = PlanAssets::with_libraries(&[file], &libraries).unwrap();
         if !installed::path(path, 7).exists() {
             installed::seed(
                 path,
@@ -563,6 +580,101 @@ async fn observe_upload(site: &mut Site) -> (Json, Vec<u8>) {
         .await;
     assert_eq!(status, 200);
     (reply, body)
+}
+
+#[tokio::test]
+async fn child_file_fetch_requires_a_delivered_and_current_window() {
+    let compiled = gesture::compile(
+        r#"
+import { BlobRef, Default, PerSpace, handler, pattern, PatternState, UI } from "@commonfabric/pattern-language";
+interface Entry { file: BlobRef }
+type State = { files: PerSpace<Default<{file: BlobRef; visible: boolean}[], []>> };
+const add = handler<Entry, State>(({file}, s) => { s.files.push({file, visible: true}); });
+const toggle = handler<void, State>((_, s) => {
+  const first = s.files.at(0);
+  if (first !== undefined) first.visible = !first.visible;
+});
+const remove = handler<void, State>((_, s) => {
+  const first = s.files.at(0);
+  if (first !== undefined) s.files.remove(first);
+});
+const Preview = pattern((entry: PatternState<Entry>) => ({
+  [UI]: <div>{entry.file.type.startsWith("image/") && <img src={entry.file} alt="Picture"/>}</div>
+}));
+const Panel = pattern((entry: PatternState<Entry>) => ({
+  [UI]: <div><Preview file={entry.file}/></div>
+}));
+export const Files = pattern((s: PatternState<State>) => ({
+  append: add(s), drop: remove(s), toggle: toggle(s), shared: s.files.map(f => ({size: f.file.size})),
+  [UI]: <div>{s.files.map(f => <li>{f.visible && <Panel file={f.file}/>}</li>)}</div>
+}));
+"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut site = Site::install(dir.path(), 60_000, &compiled).await;
+    let (mut writer, _) = add_picture(&site, 2, "append").await;
+    let (viewer, token, rows) = site.connect(3).await;
+    let (view, column) = compiled
+        .links
+        .iter()
+        .flat_map(|link| {
+            decode_executable(&link.plan_bytes)
+                .unwrap()
+                .templates
+                .into_values()
+        })
+        .find_map(|template| {
+            let hole = template
+                .holes
+                .values()
+                .find(|h| h.sink == SinkClass::BlobSource)?;
+            Some((template.view.0, hole.field.0))
+        })
+        .unwrap();
+    // The list supplies the occurrence key. The region supplies the
+    // child's view and column, even through the intermediate panel.
+    let [mut at] = site.locations(&rows).try_into().unwrap();
+    at["view"] = json!(view);
+    at["column"] = json!(column);
+    let (status, _, bytes) = site
+        .post(token, "fetch", at.to_string().as_bytes(), "")
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(bytes, b"picture");
+
+    let mut wrong = at.clone();
+    wrong["row"] = json!(hex(&[0; 32]));
+    refused(&site, token, &wrong).await;
+
+    // The same member subscribed only to file sizes has no preview.
+    site.view = site.shared;
+    let (other, unsent, sizes) = site.connect(3).await;
+    assert!(site.locations(&sizes).is_empty());
+    refused(&site, unsent, &at).await;
+    for visible in [false, true] {
+        assert!(matches!(
+            site.invoke(&mut writer, "toggle", None).await,
+            Outcome::Committed { .. }
+        ));
+        if visible {
+            assert_eq!(
+                site.post(token, "fetch", at.to_string().as_bytes(), "")
+                    .await
+                    .2,
+                b"picture"
+            );
+        } else {
+            refused(&site, token, &at).await;
+        }
+    }
+    assert!(matches!(
+        site.invoke(&mut writer, "drop", None).await,
+        Outcome::Committed { .. }
+    ));
+    refused(&site, token, &at).await;
+    drop((writer, viewer, other));
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

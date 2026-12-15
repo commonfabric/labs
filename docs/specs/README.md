@@ -65,12 +65,10 @@ when changing an implementation or filing a gap.
 
 ## Products and filesystem
 
-- [FabriChat](fabrichat/README.md) defines rooms, managers, placements and
-  adapters.
-- [FabriFile](fabrifile/README.md) defines the file store and its rendering.
-- [FUSE filesystem](fuse-filesystem/README.md) describes the mount and
-  its projections. The [launch plan](../plans/compiled-row-runtime/launch-path.md)
-  covers the mount's client.
+[Surfaces](compiled-row-runtime/24-surfaces.md) describes client access to
+rows. The [launch plan](../plans/compiled-row-runtime/launch-path.md) covers
+the mount's client. The [historical index](../history/INDEX.md#runtime-specifications-superseded-at-cutover)
+includes the Cell contracts for FabriChat, FabriFile and FUSE.
 
 ## Test infrastructure
 

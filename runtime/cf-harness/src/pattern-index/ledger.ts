@@ -5,6 +5,7 @@ import {
   type PatternIndexEventType,
   type PatternIndexPublishRequest,
 } from "@commonfabric/pattern-index/client";
+import { keepPrivateFor } from "@commonfabric/pattern-index/privacy";
 import type { HarnessPatternIndexClientFactory } from "./factory.ts";
 import { PATTERN_DISCOVERABILITY_REASONS } from "./publish-render-gate.ts";
 
@@ -326,6 +327,10 @@ export const createPatternIndexLedger = (
           ...resolved,
           description,
           hashtags,
+          // A piece's revision carries the data files the piece reads, which
+          // may be the person's own: the index shares agent work on the main
+          // sharing switch alone, so such a version is kept private.
+          ...keepPrivateFor(resolved.program),
         });
         stored.add(response.patternId);
         if (response.created) {

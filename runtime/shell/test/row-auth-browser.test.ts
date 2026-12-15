@@ -61,12 +61,12 @@ async function withOwner(
       ],
     });
     expect(build.success, new TextDecoder().decode(build.stderr)).toBe(true);
-    const target = Deno.env.get("CF_ROW_TARGET") ??
+    const target = Deno.env.get("CF_TARGET") ??
       fromFileUrl(new URL("runtime/core/target", root));
-    const cli = join(target, "debug/cf-row");
+    const cli = join(target, "debug/cf");
     const key = join(dir, "owner.key");
     const { did } = JSON.parse(await run(cli, ["keygen", key]));
-    const port = Deno.env.get("CF_ROW_TEST_PORT") ?? "0";
+    const port = Deno.env.get("CF_TEST_PORT") ?? "0";
     await run(cli, [
       "init",
       dir,
@@ -85,7 +85,7 @@ async function withOwner(
         join(dir, "journal"),
         "home",
         "setup",
-        "patterns-row/system/home/main.tsx",
+        "patterns/system/home/main.tsx",
       ]);
       const route = rowLocation(new URL("http://" + host), {
         address: "cf://" + host + "/" + did + "/~root",

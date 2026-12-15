@@ -81,7 +81,7 @@ The trusted gesture is the renderer-trust mark on an event a person caused on
 a trusted surface: a DOM event on a pattern's rendered surface, which the
 renderer marks, or an action on a control a native host draws itself, which
 the host marks through `bindNativeUiControl()` or `sendReviewed()`
-([host embedding, §10](host-embedding.md#10-native-reviewed-controls)). It is
+([host embedding, §10](../history/features/host-embedding.md#10-native-reviewed-controls)). It is
 the test `commitSnapshotShare()` and `commitCustodySeal()` apply without their
 match on which surface. The runner records it on the handler's frame when the
 run starts, from the event object that carries the mark. A handler that sends

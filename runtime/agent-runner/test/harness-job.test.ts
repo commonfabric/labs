@@ -12,7 +12,8 @@ import { materializeImageAttachmentContentPart } from "@commonfabric/cf-harness/
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
 import { FileHarnessProviderSettingsStore } from "@commonfabric/cf-harness/auth/provider-settings";
 import { HarnessControlError } from "@commonfabric/cf-harness/control-errors";
-import { CfcReadCeilingError } from "@commonfabric/runner/cfc";
+import type { BrowsingReceipt } from "@commonfabric/cf-harness/contracts/browsing-receipt";
+import { CfcReadCeilingError, type IFCLabel } from "@commonfabric/runner/cfc";
 import { renderCellReference } from "@commonfabric/runner/shared";
 import {
   afterEach,
@@ -116,6 +117,7 @@ describe("runHarnessJob()", () => {
     spec: HarnessJobSpec,
     script: (context: {
       resultPath: string;
+      loopOptions: CreateHarnessPromptLoopOptions;
       emit: () => Promise<void>;
       emitUsage: (usage: HarnessModelUsage) => Promise<void>;
     }) => Promise<HarnessPromptLoopResult>,
@@ -161,7 +163,9 @@ describe("runHarnessJob()", () => {
               seen.signal = prompt.signal;
               return script({
                 resultPath:
-                  loopOptions.engine!.getRunState().structuredResult!.path,
+                  loopOptions.engine!.getRunState().structuredResult?.path ??
+                    "",
+                loopOptions,
                 emitUsage: async (usage) => {
                   await prompt.onModelUsage?.({ usage, totalUsage: usage });
                 },
@@ -211,8 +215,37 @@ describe("runHarnessJob()", () => {
     expect(seen.prompt).not.toContain(task);
     expect(seen.openingResearchTask).toBe(task);
     expect(seen.role).toBe("direct-command");
-    await expect(runScripted(spec, answering("Titan"))).rejects.toThrow(
-      Deno.errors.AlreadyExists,
+    const again = await runScripted(spec, answering("Titan"));
+    expect(again.result).toMatchObject({ outcome: "failed" });
+    expect(again.seen.prompt).toBeUndefined();
+  });
+
+  it("delivers the opening task by file with each payment card number the person wrote as the reference a run that may browse gives the model, and described otherwise", async () => {
+    const task = "buy socks with 4111 1111 1111 1111";
+    const path = join(runRoot, "workspace", ".job-task");
+    const written: string[] = [];
+    for (const browsing of [true, false]) {
+      await Deno.remove(path).catch(() => {});
+      await runScripted(
+        plainSpec({ task, taskDelivery: "file" }),
+        async (context) => {
+          written.push(await Deno.readTextFile(path));
+          return await answering("Titan")(context);
+        },
+        browsing
+          ? {
+            browserHost: new LocalJobBrowserHost(),
+            browsing: { authorizedBy: "intent_1", person: "did:key:zPerson" },
+          }
+          : {},
+      );
+    }
+
+    expect(written[0]).toMatch(
+      /^buy socks with \[the payment card number the person wrote, ending 1111: card-[0-9a-f-]+\]$/,
+    );
+    expect(written[1]).toBe(
+      "buy socks with [the payment card number the person wrote, ending 1111]",
     );
   });
 
@@ -511,7 +544,7 @@ describe("runHarnessJob()", () => {
     ]);
   });
 
-  it("hands a browser host's sessions to the run's main agent, with the subagent profiles the spec allows", async () => {
+  it("gives the job's agent a starter of browsing runs over a browser host's sessions, and no browser of its own, with the subagent profiles the spec allows", async () => {
     const host = new LocalJobBrowserHost();
     const { result, seen } = await runScripted(
       plainSpec({
@@ -524,8 +557,12 @@ describe("runHarnessJob()", () => {
         browsing: { authorizedBy: "intent_1", person: "did:key:zPerson" },
       },
     );
+    const engine = seen.loopOptions?.engine;
     expect(result.outcome).toBe("completed");
-    expect(seen.loopOptions?.engine?.browsing?.role).toBe("main");
+    expect(engine?.browsingStarter?.sessions).toBeDefined();
+    expect(engine?.browsingStarter?.latestWords).toBe(plainSpec().task);
+    expect(engine?.browserHost).toBeUndefined();
+    expect(engine?.browsing).toBeUndefined();
     expect(seen.loopOptions?.allowedSubagentProfiles).toEqual(["browser"]);
     expect(seen.loopOptions?.allowedToolIds).toEqual([
       "web_fetch",
@@ -534,7 +571,7 @@ describe("runHarnessJob()", () => {
     ]);
   });
 
-  it("fails a run handed a browser host without the person's consent to its task", async () => {
+  it("gives a run handed a browser host without the person's consent to its task neither a starter of browsing runs nor a browser", async () => {
     const { result, seen } = await runScripted(
       plainSpec({}),
       answering("Titan"),
@@ -544,8 +581,9 @@ describe("runHarnessJob()", () => {
       },
     );
 
-    expect(result).toMatchObject({ outcome: "failed" });
-    expect(seen.loopOptions).toBeUndefined();
+    expect(result).toMatchObject({ outcome: "completed" });
+    expect(seen.loopOptions?.engine?.browsingStarter).toBeUndefined();
+    expect(seen.loopOptions?.engine?.browserHost).toBeUndefined();
   });
 
   it("takes no grant from the runner's environment, and keeps its model settings", async () => {
@@ -1136,6 +1174,121 @@ describe("runHarnessJob()", () => {
       expect(seen.signal).toBe(controller.signal);
     });
 
+    it("gives each event of the root loop the label of the job's agent's model context, and each receipt that of the running browsing run's main agent, or else the job's agent's, when it was recorded, joined with a receipt's own", async () => {
+      const PERSON = "did:key:zPerson";
+      const read = {
+        type: "https://commonfabric.org/cfc/atom/User",
+        subject: PERSON,
+      };
+      const answered = {
+        type: "https://commonfabric.org/cfc/atom/Resource",
+        class: "web-account-data",
+        subject: PERSON,
+      };
+      const mainRead = {
+        type: "https://commonfabric.org/cfc/atom/Resource",
+        class: "web-account-data",
+        subject: "did:key:zSomeoneElse",
+      };
+      const labels: (IFCLabel | undefined)[] = [];
+      const receipts: BrowsingReceipt[] = [];
+      const { result } = await runScripted(
+        plainSpec(),
+        async (context) => {
+          const engine = context.loopOptions.engine!;
+          const starter = engine.browsingStarter!;
+          const receipt = () =>
+            starter.sessions.receipt({
+              type: "answer",
+              at: "2026-12-08T12:00:00.000Z",
+              run: "run-1",
+              subagent: "child-1",
+              status: "answered",
+              value: true,
+              label: { confidentiality: [answered] },
+            });
+          await context.emit();
+          await engine.recordCfcModelContextObservations([{
+            toolCallId: "call-1",
+            toolId: "run_command",
+            outputId: engine.nextToolOutputId("run_command"),
+            channels: ["output"],
+            label: { confidentiality: [read] },
+          }]);
+          await context.emit();
+          await receipt();
+          starter.noteMain(() => ({ confidentiality: [mainRead] }));
+          await receipt();
+          starter.release();
+          await receipt();
+          return await answering("Titan")(context);
+        },
+        {
+          onEvent: (event) => {
+            labels.push(event.label);
+          },
+          browserHost: new LocalJobBrowserHost(),
+          browsing: {
+            authorizedBy: "intent_1",
+            person: PERSON,
+            onReceipt: (receipt) => {
+              receipts.push(receipt);
+            },
+          },
+        },
+      );
+
+      expect(result.outcome).toBe("completed");
+      expect(labels.map((label) => label?.confidentiality)).toEqual([
+        expect.not.arrayContaining([read]),
+        expect.arrayContaining([read]),
+      ]);
+      expect(receipts.map((receipt) => receipt.label?.confidentiality))
+        .toEqual([
+          expect.arrayContaining([read, answered]),
+          expect.arrayContaining([mainRead, answered]),
+          expect.arrayContaining([read, answered]),
+        ]);
+      expect(receipts[1].label?.confidentiality).not.toContainEqual(read);
+      expect(receipts[0].label?.confidentiality).not.toContainEqual(mainRead);
+    });
+
+    it("returns the passages a schema-less result cites, with their labels, and none it does not cite", async () => {
+      const { resultSchema: _, ...spec } = plainSpec();
+      const read = {
+        type: "https://commonfabric.org/cfc/atom/User",
+        subject: "did:key:zPerson",
+      };
+      const { result } = await runScripted(spec, (context) => {
+        const { sessions } = context.loopOptions.engine!.browsingStarter!;
+        const mint = (text: string) =>
+          sessions.mintRef({
+            kind: "passage",
+            text,
+            site: "https://dentists.example",
+            confidentiality: [read],
+          });
+        const cited = mint("Dr. Lee, 1 Main St");
+        mint("Dr. Kim, 2 Oak Ave");
+        return Promise.resolve(loopResult(runRoot, {
+          finalAssistantText: `Try [[${cited}]].`,
+        }));
+      }, {
+        browserHost: new LocalJobBrowserHost(),
+        browsing: { authorizedBy: "intent_1", person: "did:key:zPerson" },
+      });
+
+      expect(result).toMatchObject({
+        outcome: "completed",
+        passages: [{
+          ref: expect.stringMatching(/^passage-/),
+          site: "https://dentists.example",
+          text: "Dr. Lee, 1 Main St",
+          label: { confidentiality: [read] },
+        }],
+      });
+    });
+
     it("retains the completed loop report when cancellation wins before the job returns", async () => {
       const controller = new AbortController();
       const { result } = await runScripted(
@@ -1366,6 +1519,66 @@ describe("runHarnessJob()", () => {
 
       expect(result.outcome).toBe("failed");
       await expect(Deno.stat(resultPath)).rejects.toThrow(Deno.errors.NotFound);
+    });
+
+    it("returns a result the model submitted as it gave it, a number shaped like a payment card number included, and leaves no result file in the workspace", async () => {
+      // An IMEI passes the Luhn check a payment card number does, and the
+      // schema's `pattern` holds only for its digits as written.
+      const imei = "490154203237518";
+      const result = await runHarnessJob(
+        plainSpec({
+          resultSchema: {
+            type: "object",
+            properties: { imei: { type: "string", pattern: "^[0-9]{15}$" } },
+            required: ["imei"],
+          },
+          tools: [],
+          taskRole: "context",
+        }),
+        {
+          runRoot,
+          signal: new AbortController().signal,
+          harnessDeps: {
+            env: {
+              ...SCRIPTED_ENV,
+              CF_HARNESS_RUNSC_CFC_POLICY:
+                "/nonexistent/harness-job-test/policy.json",
+            },
+            createPromptLoop: (options) =>
+              new CfHarnessPromptLoop({
+                ...options,
+                modelClient: {
+                  providerId: "fixture",
+                  complete: () =>
+                    Promise.resolve({
+                      assistant: {
+                        role: "assistant",
+                        content: "",
+                        toolCalls: [{
+                          id: "call-1",
+                          type: "function",
+                          function: {
+                            name: "submit_result",
+                            arguments: JSON.stringify({ result: { imei } }),
+                          },
+                        }],
+                      },
+                    }),
+                },
+              }),
+          },
+        },
+      );
+
+      expect(result).toMatchObject({
+        outcome: "completed",
+        structuredResult: { imei },
+      });
+      expect(
+        Array.from(
+          Deno.readDirSync(join(runRoot, "workspace", ".job-results")),
+        ),
+      ).toEqual([]);
     });
   });
 });

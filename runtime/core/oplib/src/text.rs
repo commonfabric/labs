@@ -4,6 +4,9 @@ use std::cmp::Ordering;
 
 use super::{Fault, Fuel};
 
+/// Largest string value, counted in UTF-16 code units across all encodings.
+pub const MAX_STRING_UNITS: usize = 1_048_576;
+
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 
 /// Returns the two or three conjoining jamo of a modern Hangul syllable.
@@ -351,6 +354,12 @@ impl Text {
                 }
             })
             .flatten()
+    }
+
+    /// Tests the value bound without allocating a UTF-16 copy.
+    pub fn fits_value_limit(&self) -> bool {
+        self.bytes.len() <= MAX_STRING_UNITS
+            || (!self.ascii && code_units(&self.bytes) <= MAX_STRING_UNITS)
     }
 
     /// Returns the number of UTF-16 code units.

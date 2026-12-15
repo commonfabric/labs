@@ -413,7 +413,7 @@ struct Welcome {
   check, `challenge`, `welcome`, and every `refused` are compared between
   two deployments that differ only in the spaces they hold: they are
   equal apart from nonces, times, and signatures.
-- **T-CONN-13. One form.** Start `cf-row serve` with the documented
+- **T-CONN-13. One form.** Start `cf serve` with the documented
   configuration. For each setting in
   [SERVER-42](11-server-host.md#configuration-deployment-and-backup),
   set its environment override to a different value and check that only

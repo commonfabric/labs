@@ -1,7 +1,2 @@
-/**
- * Common UI Web Components Library
- *
- * Public package entrypoint for the cf-* component library.
- */
-
-export * from "./v2/index.ts";
+/** Browser controls registered after the first screen has been checked. */
+export { registerRowComponents } from "./v2/row-components.ts";

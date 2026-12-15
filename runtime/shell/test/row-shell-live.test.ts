@@ -202,7 +202,7 @@ async function joinPage(
     }, () => {
       throw new Error("Unexpected ordinary boot");
     });
-    expect(location.href).toBe(url.origin + "/row/join");
+    expect(location.href).toBe(url.origin + "/join");
     await boot;
     const button = children.find((c) => c.textContent === "Join")!;
     await button.onclick({ isTrusted: false });
@@ -464,7 +464,7 @@ async function directory(
       server,
       ["--compile-mode", "in-process", config],
       (host) => visit({ identity, url: "http://" + host }),
-      { CF_ROW_SIGNING_SEED_FILE: join(dir, "seed") },
+      { CF_SIGNING_SEED_FILE: join(dir, "seed") },
     );
 }
 
@@ -820,7 +820,7 @@ describe("row-shell-live", () => {
         owner.did,
       );
       const entry = new URL(
-        "../../../patterns-row/system/home/",
+        "../../../patterns/system/home/",
         import.meta.url,
       );
       const out = join(dir, "personal");

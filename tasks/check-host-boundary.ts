@@ -9,7 +9,7 @@ import { join, relative } from "@std/path";
 
 const root = join(import.meta.dirname!, "..");
 const crates = [
-  "cf-row",
+  "cf",
   "client",
   "address",
   "identity",
@@ -52,7 +52,7 @@ const commonRules = [
 // The verifier, evaluator and scalar ABI projection work with instructions
 // directly. Hosts receive handles and must leave function bodies to the core.
 const host =
-  /^runtime\/(?:row-client|(?:lib-)?shell\/src\/row|core\/(?:cf-row|client|address|identity|server|wasm|protocol|abi\/src\/browser))\//;
+  /^runtime\/(?:row-client|(?:lib-)?shell\/src\/row|core\/(?:cf|client|address|identity|server|wasm|protocol|abi\/src\/browser))\//;
 const hostRules = [
   ...commonRules,
   /(?:interpret|evaluate|execute)_?plan\b|\bssa\b/i,
@@ -95,7 +95,7 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
       ? text.replace(/^([ \t]*)"links": links,$/m, "$1links: links,")
       : text;
     // The CLI locates files under the operating system home directory.
-    if (path.startsWith("runtime/core/cf-row/src/")) {
+    if (path.startsWith("runtime/core/cf/src/")) {
       source = source.replaceAll('env::var_os("HOME")', "env::var_os()")
         .replaceAll('"Missing HOME"', '"Missing environment variable"');
     }

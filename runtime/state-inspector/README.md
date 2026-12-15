@@ -33,7 +33,7 @@ decoding. An upgrade's `valid` is `true` when all checks pass, `false` on a
 failed check and `null` when the pin or source evidence is unavailable. Without
 a pin, `signatureValid` checks only the server named in the record.
 
-Set `CF_ROW_INSPECTOR_DECODER` to a matching native decoder or install Rust and
+Set `CF_INSPECTOR_DECODER` to a matching native decoder or install Rust and
 cache the locked core dependencies for an offline build. The inspector uses the
 native store for both standalone checkpoints and complete backups. Delegations,
 revocations and acts-for records appear when the backup includes those

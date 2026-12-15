@@ -429,7 +429,7 @@ export async function startRowShell(
     };
   }
   try {
-    if (history.state?.cfUpdate && !location.pathname.startsWith("/row/join")) {
+    if (history.state?.cfUpdate && !location.pathname.startsWith("/join")) {
       const build = await verifiedBuild(await deployment());
       history.replaceState({ cfTab: history.state.cfTab }, "");
       login.dispose();
@@ -474,7 +474,7 @@ export async function startRowShell(
       },
     }, async () => {
       const server = await deployment();
-      const personal = ["/", "/index.html", "/row", "/row/"].includes(
+      const personal = ["/", "/index.html"].includes(
         location.pathname,
       );
       const state = personal

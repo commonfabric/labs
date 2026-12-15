@@ -52,8 +52,9 @@ alias, or when a step's anchor is fewer than ten minutes below its job's.
 The `tests` job has a pair of its own, `*lane-work-timeout` and
 `*lane-job-timeout`: 60 minutes for the lane step and 70 for its job. Neither is
 a lane's budget. A lane packs its work against a budget
-`tasks/test-selection/policy.ts` derives from `LANE_BOUND_SECONDS` or
-`FULL_LANE_BOUND_SECONDS`. Those are what a lane is packed to finish inside, not
+`base/ci/src/test-selection/policy.ts` derives from `LANE_BOUND_SECONDS` or
+`FULL_LANE_BOUND_SECONDS`, which this repository sets in `LABS_DIALS`
+(`tasks/ci-repository.ts`). Those are what a lane is packed to finish inside, not
 bounds it is stopped at. The step bound only stops a lane that hangs, so it sits
 well above the larger of the two lane bounds, and `tasks/ci-workflow.test.ts`
 fails when it does not sit above it at all. A pull request's lanes are instances
@@ -74,11 +75,7 @@ restore prefix, on that step's `fingerprint` output. Enumerating the compiler's
 inputs in a `hashFiles(...)` call instead puts a second description of
 `COMPILE_FINGERPRINT_INPUTS` in this file, and the two drift. The key also
 carries a `hashFiles()` over the pattern sources, so that a lane that restored
-an older entry saves a fresher one. Each built Toolshed binary is kept under
-`.ci-cache/binaries/<name>`, keyed on what `tasks/binary-cache-key.ts` prints in
-a step of its own, under an exact key with no restore prefix.
-
-"a lane keeps each binary under an exact key and its compile cache by compiler"
+an older entry saves a fresher one. The compile cache test
 in `tasks/ci-workflow.test.ts` holds all of that, including the step order: a
 cache step ahead of the step that resolves the value gets an empty segment in
 its key, which collapses entries from different compilers onto one another. "The
@@ -89,7 +86,7 @@ Pattern Compile Cache Key" in `docs/development/CI_PERFORMANCE.md` has the rest.
 `deno.yml` names no test. Every test, and every repository gate a lane can run,
 is a suite of the test topology, `tasks/test-topology.ts` and the modules under
 `tasks/test-topology/`, and the `tests` job runs them through
-`tasks/ci-lane.ts`. Adding a test, a kind of test, or a configuration of
+`tasks/ci.ts lane`. Adding a test, a kind of test, or a configuration of
 existing tests is a change to the topology and never a new job or step here. The
 wiring recipe is "Covering a new test surface" in
 `docs/development/test-records.md`, and the jobs are described in "How
@@ -132,9 +129,10 @@ comparing against a base ref is not this: `check-baselines-append-only` and
 record.
 
 Outside the workflows, `deno task run-recorded` belongs on a command that is
-itself the check, and not on one whose own tests are the checks. A gate that a
-suite of the topology runs is one such command, and so is a local `deno task`
-run of a check. A wrapper records the command under it and passes recording
+itself the check, and not on one whose own tests are the checks: a local
+`deno task` run of a check is one such command. A lane needs no wrapper, since
+it records a gate's exit from the identity the suite's invocation names in
+`exitStatus`. A wrapper records the command under it and passes recording
 through, so a wrapped test command files a summary of the invocation beside
 whatever its tests record. The CFC Property Suite's test step runs `deno test`
 directly and unwrapped, since `workspace-unit` records those tests; it and the
@@ -144,7 +142,7 @@ audit step leave that workflow taking no part in test records at all.
 
 There are no jobs to split or rebalance by hand: the lanes pack every test by
 its measured cost. What decides a lane's wall time is the lane dials in
-`tasks/test-selection/policy.ts` — `DISCRETIONARY_SECONDS`,
+`LABS_DIALS` (`tasks/ci-repository.ts`) — `DISCRETIONARY_SECONDS`,
 `LANE_BOUND_SECONDS`, `LANE_SAFETY_SECONDS`, `FULL_LANE_BOUND_SECONDS` and
 `LANES_MAX` — and
 "Every dial" in `docs/development/test-selection.md` gives the reason to move

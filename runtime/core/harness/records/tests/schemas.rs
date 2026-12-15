@@ -14,10 +14,12 @@ use std::{
 use commonfabric_core_address as address;
 use commonfabric_core_kernel as kernel;
 use harness_records::{
-    BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, Event, INDEX_FILE, Label, METHODS, Message,
-    Profile, PromptEvidence, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS, Request, RunOutcome,
-    SecretDigest, SentEvent, SentReport, SentRunOutcome, ShownEvent, Snapshot, TerminalReport,
-    WithheldEvent, WorkerResult, bundle, index, label::KERNEL_FORMS, reencode, schema_revisions,
+    BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, CapturedCommand, Class, Digest, EffectClass,
+    Ending, Event, INDEX_FILE, Label, LoopClass, LoopTool, METHODS, Message, PartContent, Profile,
+    PromptEvidence, PromptPart, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS, Request,
+    RunOutcome, SecretDigest, SentEvent, SentReport, SentRunOutcome, ShownEvent, Snapshot,
+    TerminalReport, ToolEffect, ToolOutcome, WithheldEvent, WorkerResult, bundle, index,
+    label::KERNEL_FORMS, reencode, schema_revisions,
 };
 use serde_json::{Value, json};
 use support::{Marks, Validator};
@@ -822,7 +824,7 @@ fn t_run_6_a_sent_event_is_the_stored_event_without_what_a_caller_is_never_sent(
     }
     assert_eq!(
         kinds.len(),
-        17,
+        18,
         "the examples hold a stored event of every kind"
     );
 }
@@ -933,6 +935,12 @@ const STORED_ONLY: &[&str] = &[
     "SnapshotToolEndpoint",
     "TranscriptEntry",
     "UsageLedger",
+    "ContextReplaced",
+    "ContextReplacedRaw",
+    "TurnMessage",
+    "DescribedTool",
+    "StatedOrigin",
+    "IngestSource",
 ];
 
 #[test]
@@ -1804,6 +1812,13 @@ fn t_run_14_an_example_snapshot_describes_every_tool_it_offers() {
 fn usage_total(records: &[&Value]) -> Value {
     let mut sources: Vec<(Value, u64, BTreeMap<String, u64>)> = Vec::new();
     for record in records {
+        // A record that states no counter adds no source.
+        if record["usage"]["tokens"]
+            .as_object()
+            .is_none_or(|tokens| tokens.is_empty())
+        {
+            continue;
+        }
         let source = &record["source"];
         let key = match source["kind"].as_str().unwrap() {
             "attempt" => json!({ "adapter": source["adapter"] }),
@@ -1830,7 +1845,13 @@ fn usage_total(records: &[&Value]) -> Value {
         let Some(first) = costs.first() else {
             return json!({ "absent": "no-records" });
         };
-        if costs.iter().any(|cost| cost.is_null()) {
+        // The first record with no cost says why, where it states why it
+        // has no estimate (AH-USAGE-4).
+        if let Some(index) = costs.iter().position(|cost| cost.is_null()) {
+            let gap = &records[index]["usage"]["estimate_gap"];
+            if member == "estimated_cost" && gap.is_string() {
+                return json!({ "absent": gap });
+            }
             return json!({ "absent": "incomplete-coverage" });
         }
         if costs
@@ -2044,4 +2065,268 @@ fn t_run_8_an_example_call_request_holds_its_endpoints_caller() {
         assert!(caller.is_object(), "{file}");
         assert_eq!(&request["caller"], caller, "{file}");
     }
+}
+
+//
+// What the loop and its callers share
+//
+
+#[test]
+fn tool_2_the_effect_classes_are_ordered_read_change_external() {
+    assert!(EffectClass::Read < EffectClass::Change);
+    assert!(EffectClass::Change < EffectClass::External);
+    let mut classes = [
+        EffectClass::External,
+        EffectClass::Read,
+        EffectClass::Change,
+    ];
+    classes.sort();
+    assert_eq!(
+        classes,
+        [
+            EffectClass::Read,
+            EffectClass::Change,
+            EffectClass::External
+        ]
+    );
+    // A tool whose class depends on the input can be as wide as any call.
+    assert_eq!(ToolEffect::Read.widest(), EffectClass::Read);
+    assert_eq!(ToolEffect::Change.widest(), EffectClass::Change);
+    assert_eq!(ToolEffect::External.widest(), EffectClass::External);
+    assert_eq!(ToolEffect::ByInput.widest(), EffectClass::External);
+}
+
+#[test]
+fn agent_16_a_loop_tools_descriptor_states_the_members_of_its_committed_input() {
+    let bundle = committed(BUNDLE_FILE);
+    let names = |value: &Value| -> BTreeSet<String> {
+        match value {
+            Value::Object(members) => members.keys().cloned().collect(),
+            Value::Array(names) => names.iter().map(|name| text(name).to_string()).collect(),
+            _ => BTreeSet::new(),
+        }
+    };
+    let mut seen = BTreeSet::new();
+    for tool in LoopTool::ALL {
+        let descriptor = tool.descriptor();
+        assert_eq!(descriptor.name.as_str(), tool.name());
+        assert_eq!(LoopTool::named(tool.name()), Some(tool));
+        assert_eq!(serde_json::to_value(tool).unwrap(), json!(tool.name()));
+        let committed = &bundle["$defs"][tool.input()];
+        assert!(committed.is_object(), "{} has no schema", tool.input());
+        assert!(RECORDS.iter().any(|(name, _)| *name == tool.input()));
+        let stated = &descriptor.input_schema;
+        assert_eq!(
+            names(&stated["properties"]),
+            names(&committed["properties"]),
+            "{}",
+            tool.name()
+        );
+        assert_eq!(
+            names(&stated["required"]),
+            names(&committed["required"]),
+            "{}",
+            tool.name()
+        );
+        // A model's input with a member the tool does not name is refused.
+        assert_eq!(stated["additionalProperties"], json!(false));
+        seen.insert(tool.name());
+    }
+    assert_eq!(seen.len(), 4);
+    assert_eq!(LoopTool::named("list_flavors"), None);
+    // `finish` states the three endings the committed schema has.
+    let endings: Vec<Value> = [Ending::Completed, Ending::Question, Ending::GaveUp]
+        .iter()
+        .map(|ending| serde_json::to_value(ending).unwrap())
+        .collect();
+    assert_eq!(
+        LoopTool::Finish.descriptor().input_schema["properties"]["how"]["enum"],
+        Value::Array(endings)
+    );
+}
+
+#[test]
+fn the_loops_classes_are_the_alternatives_of_their_schema() {
+    let bundle = committed(BUNDLE_FILE);
+    let written: Vec<&str> = bundle["$defs"]["LoopClass"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|alternative| text(&alternative["const"]))
+        .collect();
+    let names: Vec<&str> = LoopClass::ALL.iter().map(|class| class.name()).collect();
+    assert_eq!(written, names);
+    assert_eq!(
+        names,
+        [
+            "limit",
+            "owed",
+            "empty-response",
+            "ended",
+            "ceiling",
+            "unlabeled",
+            "handle",
+            "destination",
+            "cancelled",
+            "not-run",
+            "child",
+            "busy",
+            "store",
+            "closed"
+        ]
+    );
+    for class in LoopClass::ALL {
+        let as_class = Class::from(*class);
+        assert_eq!(as_class.as_str(), class.name());
+        assert!(as_class == *class);
+        assert_eq!(
+            serde_json::to_value(class).unwrap(),
+            serde_json::to_value(&as_class).unwrap()
+        );
+    }
+}
+
+#[test]
+fn a_digest_is_the_sha_256_of_its_bytes_in_hexadecimal() {
+    let digest = Digest::of(b"abc");
+    assert_eq!(
+        digest.as_str(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(Digest::from_bytes(digest.to_bytes()), digest);
+    assert_eq!(digest.to_bytes()[0], 0xba);
+    assert_eq!(digest.to_bytes()[31], 0xad);
+}
+
+#[test]
+fn the_public_label_is_the_one_with_no_clause_and_no_atom() {
+    assert!(Label::default().is_public());
+    let public: Label =
+        serde_json::from_value(json!({ "confidentiality": [], "integrity": [] })).unwrap();
+    assert!(public.is_public());
+    for (_, document) in documents("ToolOutcome") {
+        if let Some(label) = document.get("label") {
+            let label: Label = serde_json::from_value(label.clone()).unwrap();
+            assert!(!label.is_public(), "{label:?}");
+        }
+    }
+    let vouched = kernel::Label {
+        confidentiality: Default::default(),
+        integrity: [integrity_atoms().remove(0)].into_iter().collect(),
+    };
+    assert!(!Label::from(vouched).is_public());
+}
+
+#[test]
+fn agent_50_a_prompt_part_is_text_or_an_image_and_not_both() {
+    let image = json!({ "digest": "e".repeat(64), "media_type": "image/png", "bytes": 20480 });
+    let text: PromptPart =
+        serde_json::from_value(json!({ "role": "context", "text": "a" })).unwrap();
+    let pictured: PromptPart =
+        serde_json::from_value(json!({ "role": "context", "image": image })).unwrap();
+
+    assert_eq!(text.content, PartContent::Text("a".into()));
+    assert_eq!(text.content.digest(), Digest::of(b"a"));
+    // An image's bytes are its file's, which its digest names.
+    assert_eq!(pictured.content.as_text(), None);
+    assert_eq!(
+        serde_json::to_value(pictured.content.digest()).unwrap(),
+        image["digest"]
+    );
+    assert_eq!(
+        serde_json::to_value(&pictured).unwrap(),
+        json!({ "role": "context", "image": image })
+    );
+    // A part with neither, and a part with both, is refused by the schema
+    // and by the decoder alike.
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    for refused in [
+        json!({ "role": "context" }),
+        json!({ "role": "context", "text": "a", "image": image }),
+    ] {
+        assert!(
+            validator.check("PromptPart", &refused).is_err(),
+            "{refused}"
+        );
+        assert!(
+            serde_json::from_value::<PromptPart>(refused.clone()).is_err(),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn agent_50_evidence_made_over_a_parts_bytes_is_what_the_kernel_accepts() {
+    let text = "Order two sourdough loaves for Friday.";
+    let captured = CapturedCommand {
+        source: "prompt".into(),
+        kernel_name: "kernel".into(),
+        surface: "console".into(),
+        subject: "did:key:z6MkAda".into(),
+        capture: "capture-1".into(),
+        slot_digest: [7; 32],
+        label: Label::default(),
+    };
+    let evidence = PromptEvidence::direct_command(captured.clone(), text);
+    assert_eq!(evidence.capture(), Some("capture-1"));
+    let bound: kernel::PromptSlotBound = evidence.clone().into();
+    assert_eq!(
+        bound.influence.value_digest,
+        Digest::of(text.as_bytes()).to_bytes()
+    );
+    // The surface's own capture is the same record, so the kernel accepts
+    // the one against the other, and refuses evidence over other bytes.
+    let capture: kernel::PromptSlotBound = PromptEvidence::direct_command(captured, text).into();
+    let accepts = |presented: &kernel::PromptSlotBound| {
+        kernel::verify_prompt_slot_bound(
+            presented,
+            Some(&capture),
+            kernel::PromptSlotRole::DirectCommand,
+            &kernel::Label::default(),
+            &[],
+        )
+    };
+    assert!(accepts(&bound));
+    let mut other = bound.clone();
+    other.influence.value_digest = Digest::of(b"Order three.").to_bytes();
+    assert!(!accepts(&other));
+    // Evidence the examples hold names its capture.
+    let part = example("TurnStartParams.command.json");
+    let stated: PromptEvidence =
+        serde_json::from_value(part["parts"][0]["evidence"].clone()).unwrap();
+    assert!(stated.capture().is_some());
+    let stated: kernel::PromptSlotBound = stated.into();
+    let bytes = text_of(&part["parts"][0]["text"]).as_bytes();
+    assert_eq!(stated.influence.value_digest, Digest::of(bytes).to_bytes());
+}
+
+fn text_of(value: &Value) -> &str {
+    value.as_str().expect("a string")
+}
+
+#[test]
+fn tool_8_an_origin_an_example_states_is_one_the_kernel_labels() {
+    let mut kinds = BTreeSet::new();
+    for (file, document) in documents("ToolOutcome") {
+        let outcome: ToolOutcome = serde_json::from_value(document).unwrap();
+        let Some(stated) = outcome.origin else {
+            continue;
+        };
+        kinds.insert(
+            serde_json::to_value(&stated.origin).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        let stamp = kernel::IngestStamp {
+            authenticated_origin: stated.authenticated.map(Into::into),
+            received_at: stated.received_at,
+            value_digest: stated.value_digest.to_bytes(),
+            confidentiality: Default::default(),
+        };
+        let label = kernel::external_ingest_label(&stated.origin.into(), &stamp);
+        assert!(label.is_some(), "{file}: the kernel refuses the origin");
+    }
+    assert_eq!(kinds.len(), 4, "the examples state every kind of origin");
 }

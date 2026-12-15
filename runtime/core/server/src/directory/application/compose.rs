@@ -16,8 +16,8 @@ pub(super) struct Program {
 }
 
 impl Program {
-    pub(super) fn load(store: &Store, p: &InstancePlan) -> Option<Self> {
-        let assets = PlanAssets::from_store(store, p.hash).ok()?;
+    pub(super) fn load(live: &Live, p: &InstancePlan) -> Option<Self> {
+        let assets = live.application.assets(live.core.store(), p.hash).ok()?;
         let lock = PlanLock::parse(std::str::from_utf8(p.lock.as_ref()?).ok()?).ok()?;
         let name = lock.relations.active.iter().find_map(|(path, n)| {
             p.plan
@@ -105,7 +105,7 @@ impl Live {
         if targets.is_empty() {
             return Some(current);
         }
-        let program = Program::load(self.core.store(), installed)?;
+        let program = Program::load(self, installed)?;
         let d = program.declaration();
         let mut host = current.frame(installed.hash)?;
         let mut counters = Default::default();
@@ -150,7 +150,7 @@ impl Live {
             }) {
                 continue;
             }
-            let provider = Program::load(self.core.store(), &target)?;
+            let provider = Program::load(self, &target)?;
             let pd = provider.declaration();
             let mut nested = self.composed(
                 peer,
@@ -424,7 +424,7 @@ pub(super) fn child(
     {
         return Err("Protected creation requires a labeled instance".into());
     }
-    let source = Program::load(live.core.store(), installed).ok_or("Missing source")?;
+    let source = Program::load(live, installed).ok_or("Missing source")?;
     let d = source.declaration();
     let SubPlanTarget::Plan { hash } = d.plan.sub_plans.get(use_id).ok_or("Missing site")?.target
     else {
@@ -608,8 +608,8 @@ pub(super) fn capture(
     let source = live
         .instance_plan(peer, *origin.id.as_bytes(), None)
         .ok_or("Missing configurator")?;
-    let host = Program::load(live.core.store(), installed).ok_or("Missing host")?;
-    let source = Program::load(live.core.store(), &source).ok_or("Missing origin")?;
+    let host = Program::load(live, installed).ok_or("Missing host")?;
+    let source = Program::load(live, &source).ok_or("Missing origin")?;
     let d = source.declaration();
     let SubPlanTarget::Plan { hash } = d.plan.sub_plans[use_id].target else {
         return Err("Invalid configuration".into());

@@ -4,7 +4,6 @@ use super::{CodecError, MAX_FRAME_BYTES, MAX_IDENTIFIER_BYTES};
 
 const HEADER: &[u8] = b"CRAB\x01";
 const MAX_COLLECTION: usize = 65_536;
-const MAX_TEXT: usize = 32_768;
 
 pub(super) type Result<T> = std::result::Result<T, CodecError>;
 
@@ -82,7 +81,7 @@ impl<'a> Reader<'a> {
 
     pub fn text(&mut self) -> Result<Vec<u16>> {
         let len = self.u32()? as usize;
-        if len > MAX_TEXT {
+        if len > crate::MAX_STRING_UNITS {
             return Err(CodecError("Oversized text field"));
         }
         Ok(self
@@ -156,7 +155,7 @@ impl Writer {
     }
 
     pub fn text(&mut self, value: &[u16]) -> Result<()> {
-        if value.len() > MAX_TEXT {
+        if value.len() > crate::MAX_STRING_UNITS {
             return Err(CodecError("Oversized text field"));
         }
         self.u32(value.len() as u32)?;
@@ -199,5 +198,31 @@ fn check_identifier(len: usize) -> Result<()> {
         Ok(())
     } else {
         Err(CodecError("Invalid identifier length"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_text_matches_the_abi_at_the_limit() {
+        let mut units = vec![0xd800; crate::MAX_STRING_UNITS];
+        let mut writer = Writer::new();
+        writer.text(&units).unwrap();
+        let mut bytes = writer.finish();
+        let mut abi = crate::wire::Writer::payload();
+        abi.text(&units).unwrap();
+        assert_eq!(&bytes[HEADER.len()..], abi.finish());
+        let mut reader = Reader::new(&bytes).unwrap();
+        assert_eq!(reader.text().unwrap(), units);
+        reader.end().unwrap();
+
+        units.push(1);
+        let oversized = CodecError("Oversized text field");
+        assert_eq!(Writer::new().text(&units), Err(oversized));
+        bytes[HEADER.len()..][..4].copy_from_slice(&(units.len() as u32).to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        assert_eq!(Reader::new(&bytes).unwrap().text(), Err(oversized));
     }
 }

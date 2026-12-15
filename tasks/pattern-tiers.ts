@@ -1,7 +1,7 @@
 /**
  * Which pattern sources must carry a tier marker, and what that marker says.
  *
- * `patterns/index.md` sorts this package into tiers by how much
+ * `patterns/README.md` sorts this package into tiers by how much
  * authority an example carries. Two of those tiers mean "do not copy": legacy
  * (superseded) and fixture (scaffolding that pins a bug). An index states that
  * where a reader has to go looking for it, and a reader who opened the file
@@ -21,7 +21,11 @@
  * both counts on a passing run.
  */
 
-import { isPatternSource, patternKey, PATTERNS_DIR } from "./pattern-files.ts";
+import {
+  normalizePatternPath,
+  patternKey,
+  PATTERNS_DIR,
+} from "./pattern-files.ts";
 
 /** The tiers whose files carry a marker. */
 export type MarkedTier = "legacy" | "fixture";
@@ -34,10 +38,10 @@ export type MarkedTier = "legacy" | "fixture";
 export const TIER_MARKERS: Readonly<Record<MarkedTier, string>> = {
   legacy:
     "// PATTERN TIER: legacy — superseded or non-idiomatic; kept for what\n" +
-    "// depends on it. Do not copy from this file. Tiers: patterns/index.md",
+    "// depends on it. Do not copy from this file. Tiers: patterns/README.md",
   fixture:
     "// PATTERN TIER: fixture — scaffolding that pins a bug or drives the\n" +
-    "// runtime. Do not copy from this file. Tiers: patterns/index.md",
+    "// runtime. Do not copy from this file. Tiers: patterns/README.md",
 };
 
 /**
@@ -46,28 +50,17 @@ export const TIER_MARKERS: Readonly<Record<MarkedTier, string>> = {
  * cannot spill into a sibling whose name merely starts the same way.
  */
 export const TIER_DIRECTORIES: Readonly<Record<string, MarkedTier>> = {
-  "dev/collaborative-note/": "legacy",
-  "dev/factory-outputs/": "legacy",
   "dev/gideon-tests/": "fixture",
-  "dev/loom-chat-room-fixture/": "fixture",
-  "dev/loom-overlay-fixture/": "fixture",
-  "dev/map-captured-object-spread/": "fixture",
-  "dev/plain-array-callback-locals/": "fixture",
+  "dev/test/": "fixture",
+  "dev/regression/": "fixture",
   "dev/scope-bug-computed-vnode-blank/": "fixture",
   "dev/scope-bug-ct1597-forward/": "fixture",
   "dev/scope-bug-ct1597-reduce/": "fixture",
-  "dev/test/": "fixture",
 };
 
 /** Individual pattern sources, relative to the patterns root, and their tier. */
 export const TIER_FILES: Readonly<Record<string, MarkedTier>> = {
-  "dev/cell-link/cell-link.tsx": "fixture",
-  "dev/nested-map-ifelse-test/nested-map-ifelse-test.tsx": "fixture",
-  "dev/render-test/render-test.tsx": "fixture",
-  "dev/self-reference-test/self-reference-test.tsx": "fixture",
-  "system/fabrichat/room-test-fixture.ts": "fixture",
-  "system/notes/note-test-fixtures.tsx": "fixture",
-  "dev/factory-outputs/vehicles.ts": "legacy",
+  "dev/plain-array-callback-locals/main.tsx": "fixture",
 };
 
 /** The marked tier a pattern source belongs to, or undefined for the rest. */
@@ -121,6 +114,9 @@ export async function collectTierTargets(
   const targets: { path: string; key: string; tier: MarkedTier | undefined }[] =
     [];
 
+  if (normalizePatternPath(dir).split("/").includes("patterns-legacy")) {
+    return [];
+  }
   async function walk(current: string) {
     for await (const entry of Deno.readDir(current)) {
       const path = `${current}/${entry.name}`;
@@ -129,7 +125,7 @@ export async function collectTierTargets(
         continue;
       }
       if (!entry.isFile) continue;
-      if (!isPatternSource(path, dir)) continue;
+      if (!/\.tsx?$/.test(path) || /\.test\.tsx?$/.test(path)) continue;
       const key = patternKey(path, dir);
       targets.push({ path, key, tier: tierOf(key) });
     }

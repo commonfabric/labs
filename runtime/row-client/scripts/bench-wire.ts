@@ -12,6 +12,7 @@ import {
   spaceArguments,
   type SubscribeMessage,
 } from "../src/protocol/mod.ts";
+import { reviewSend } from "./bench-chat.ts";
 import type { Demo } from "./bench-fixtures.ts";
 import type { Samples } from "./bench-stats.ts";
 import { burst, checkVotes } from "./bench-stress.ts";
@@ -103,7 +104,7 @@ export async function wire(
       }
       return result;
     };
-    await exchange("wake", sub);
+    const first = await exchange("wake", sub);
     await exchange("read", {
       ...sub,
       subId: 2,
@@ -149,16 +150,12 @@ export async function wire(
           text(title),
         );
         break;
-      case "chat":
-        await event(
-          "commit",
-          "rows.tsx#submit",
-          { kind: "bool", value: false },
-          { kind: "bool", value: false },
-          text("Mira"),
-          text(title),
-        );
+      case "chat": {
+        if (first?.kind !== "first") throw new Error("Expected room baseline");
+        const send = await reviewSend(demo, socket, 0, first.positions, 3);
+        await exchange("commit", send(title));
         break;
+      }
       case "poll":
         if (demo.scenario.kind === "readScale") {
           await checkVotes(demo, url, demo.voteView, demo.scenario.votes);

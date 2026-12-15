@@ -2,7 +2,7 @@
 //! one, and closing one (AGENT-6, AGENT-7, AGENT-49, RUN-3 to RUN-5).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -10,22 +10,23 @@ use std::{
 };
 
 use harness_records::{
-    Attribution, CallInFlight, CallerRecord, Check, Class, Decision, DecisionBasis,
-    EnforcementMode, EventBody, EventLabels, Failure, IdempotencyKey, Label, LabelRole, LoopTool,
-    ModelSnapshot, NetworkPosture, ParentRef, Profile, ProfileChoice, ProfileOwed, PromptEvidence,
+    Attribution, CallInFlight, CallerRecord, CancelRequested, Check, Class, Decision,
+    DecisionBasis, DescribedTool, Digest, EnforcementMode, Event, EventBody, EventLabels, Failure,
+    IdempotencyKey, Label, LabelRole, LoopClass, LoopTool, MessageSource, ModelSnapshot,
+    NetworkPosture, ParentRef, Profile, ProfileChoice, ProfileName, ProfileOwed, PromptEvidence,
     PromptPart, PromptRole, ProviderName, ProviderSnapshot, ProviderState, RecordedPart,
-    RecordedPartRaw, ReducedAssurance, RunId, RunStatus, SecretDigest, SessionClosed, SessionId,
-    SessionOpened, SessionStatus, Snapshot, SnapshotProfile, Stamp, Subject, TerminalReport,
-    ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnStarted, Verdict, run::ComparedLabel,
+    RecordedPartRaw, ReducedAssurance, RunId, RunStatus, SecretDigest, SecretValue, SessionClosed,
+    SessionId, SessionOpened, SessionStatus, Snapshot, SnapshotProfile, Stamp, Subject,
+    TerminalReport, ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage, TurnStarted,
+    Verdict, run::ComparedLabel,
 };
-use harness_store::{Created, NewEvent, NewSession, StoredSession, digest, digest_bytes};
+use harness_store::{Created, NewEvent, NewSession, StoreError, StoredSession, digest};
 
 use crate::{
     config::Setup,
-    failure::{self, caller, configuration},
+    failure::{self, caller, configuration, configuration_at},
     gateway::{Gateway, ModelSupport, OfferedTool},
     labels,
-    owed_to_records::{Described, LOOP_TOOLS, class, loop_tool},
     provider::{Opening, Provider},
     run::{Grant, Run},
     schema_check,
@@ -72,6 +73,10 @@ pub struct OpenRequest {
     /// The salt the session's handles are derived from, where a harness
     /// that compares two runs of one scenario states it (AGENT-37).
     pub salt: Option<[u8; 32]>,
+    /// The child profiles the session may start beside the configuration's,
+    /// by name. A name both hold is this map's. The snapshot holds them
+    /// (RUN-13).
+    pub child_profiles: BTreeMap<ProfileName, Profile>,
 }
 
 /// What became of a request to open a session.
@@ -150,6 +155,9 @@ pub(crate) struct OpenProvider {
     /// The place of the provider's entry in the profile.
     pub(crate) entry: usize,
     pub(crate) provider: Arc<dyn Provider>,
+    /// The files this instance of the provider stored in the session, which
+    /// its calls may read again.
+    pub(crate) stored: Mutex<BTreeSet<Digest>>,
 }
 
 /// One accepted part of a prompt.
@@ -163,9 +171,11 @@ pub(crate) struct Flight {
     pub(crate) turn: TurnId,
     pub(crate) run: RunId,
     pub(crate) canceled: Canceled,
-    /// The parts that arrived for the run and that its model has not been
-    /// sent. The run records them when it builds its next request (RUN-7).
-    pub(crate) inbox: Mutex<Vec<Accepted>>,
+    /// The events of the parts that arrived for the run and that the task
+    /// carrying it forward has not taken, in the order of their positions.
+    /// Each is recorded before it is put here, and the lock is held from
+    /// the one to the other (RUN-7).
+    pub(crate) inbox: Mutex<Vec<Event>>,
     pub(crate) view: Mutex<RunView>,
     /// Whether a task is carrying the run forward.
     driving: AtomicBool,
@@ -202,6 +212,10 @@ pub(crate) struct Live {
     pub(crate) tools: Mutex<Vec<Tool>>,
     pub(crate) conversation: Mutex<Label>,
     pub(crate) flight: Mutex<Option<Arc<Flight>>>,
+    /// The child profiles the session was opened with, with their secrets.
+    /// A restored session holds those of the snapshot's that hold no
+    /// secret.
+    pub(crate) child_profiles: BTreeMap<ProfileName, Profile>,
 }
 
 impl Live {
@@ -278,7 +292,7 @@ struct Assembled {
     providers: Vec<OpenProvider>,
     /// For each entry of the profile: its provider's state, what it
     /// described, and the authority it states.
-    states: Vec<(ProviderState, Vec<Described>, Option<String>)>,
+    states: Vec<(ProviderState, Vec<DescribedTool>, Option<String>)>,
 }
 
 impl Harness {
@@ -338,17 +352,38 @@ impl Harness {
     ) -> Result<Draft, Failure> {
         let setup = self.setup();
         if !harness_store::is_session_id(request.session.as_str()) {
-            return Err(configuration("The session's identifier is not one."));
+            return Err(configuration_at(
+                "session",
+                "The session's identifier is not one.",
+            ));
         }
         let (profile_name, profile) = match &request.profile {
             ProfileChoice::Name(name) => {
                 let profile = setup.profiles.profile(name).ok_or_else(|| {
-                    configuration("The configuration holds no profile of that name.")
+                    configuration_at(
+                        "profile",
+                        "The configuration holds no profile of that name.",
+                    )
                 })?;
                 (Some(name.clone()), profile)
             }
             ProfileChoice::Inline(profile) => (None, (**profile).clone()),
         };
+        if let Some(refusal) = unlabeled_entry(&profile) {
+            return Err(refusal);
+        }
+        // A profile that names a child profile wider than itself, or one
+        // neither the request nor the configuration holds, is refused here,
+        // before a provider opens, and not at the `delegate` call (AGENT-39,
+        // RUN-13).
+        let resolve = |name: &ProfileName| {
+            request
+                .child_profiles
+                .get(name)
+                .cloned()
+                .or_else(|| setup.profiles.profile(name))
+        };
+        crate::child::check_profiles(&resolve, &profile)?;
         let digests = digests(&profile);
         let assembled = self
             .assemble(
@@ -432,7 +467,7 @@ impl Harness {
             model: ModelSnapshot {
                 gateway: digests.model.gateway.clone(),
                 adapter: assembled.support.adapter.clone(),
-                format: assembled.support.format.clone(),
+                format: assembled.support.format,
                 model: digests.model.model.clone(),
                 context_tokens: assembled.support.context_tokens,
                 native_tools: digests.model.native_tools.clone(),
@@ -465,6 +500,11 @@ impl Harness {
             parent,
             caller: request.caller,
             profile: digests,
+            child_profiles: request
+                .child_profiles
+                .iter()
+                .map(|(name, profile)| (name.clone(), self::digests(profile)))
+                .collect(),
         };
         let created = setup
             .store
@@ -495,6 +535,7 @@ impl Harness {
             tools: Mutex::new(tools),
             conversation: Mutex::new(conversation),
             flight: Mutex::new(None),
+            child_profiles: request.child_profiles,
         };
         let stored = match created {
             Ok(Created::New(_)) => setup.store.session(&live.id),
@@ -589,7 +630,10 @@ impl Harness {
                         provider.close().await;
                         refused = Some(Failure {
                             detail: health.detail,
-                            ..configuration("A provider the profile requires is not reachable.")
+                            ..configuration_at(
+                                format!("providers.{index}"),
+                                "A provider the profile requires is not reachable.",
+                            )
                         });
                         break;
                     }
@@ -598,10 +642,16 @@ impl Harness {
                         name: entry.name.clone(),
                         entry: index,
                         provider,
+                        stored: Mutex::new(BTreeSet::new()),
                     });
                 }
                 Err(fault) if entry.required => {
-                    refused = Some(fault.into());
+                    // The fault's class and message stay the provider's,
+                    // and the field is the entry's (RUN-14).
+                    refused = Some(Failure {
+                        field: Some(format!("providers.{index}").into()),
+                        ..fault.into()
+                    });
                     break;
                 }
                 Err(fault) => states.push((
@@ -631,13 +681,15 @@ impl Harness {
     fn checked(&self, profile: &SnapshotProfile, assembled: &Assembled) -> Result<(), Failure> {
         let support = &assembled.support;
         if enforcing(profile.enforcement) && !labels::within(&profile.ceiling, &support.service) {
-            return Err(configuration(
+            return Err(configuration_at(
+                "ceiling",
                 "The session's ceiling is not within the label of its model service.",
             ));
         }
-        for name in &profile.model.native_tools {
+        for (index, name) in profile.model.native_tools.iter().enumerate() {
             if !support.native_tools.iter().any(|tool| &tool.name == name) {
-                return Err(configuration(
+                return Err(configuration_at(
+                    format!("model.native_tools.{index}"),
                     "The profile turns on a native tool its model does not support.",
                 ));
             }
@@ -746,7 +798,10 @@ impl Harness {
                 });
             }
         }
+        // A later description is decided again by the function that
+        // decided it during the run, so a tool it withdrew stays withdrawn.
         for event in store.described_events(&stored.id)? {
+            let stated = event.labels.and_then(|labels| labels.event);
             if let EventBody::ToolDescribed(described) = event.body
                 && let Some(tool) = tools.iter_mut().find(|tool| {
                     tool.descriptor.name == described.descriptor.name
@@ -754,6 +809,16 @@ impl Harness {
                             if assembled.providers[place].name == described.provider)
                 })
             {
+                let Source::Provider(place) = tool.source else {
+                    continue;
+                };
+                let described = DescribedTool {
+                    descriptor: described.descriptor,
+                    label: stated,
+                };
+                let entry = assembled.providers[place].entry;
+                let (offered, _) = offering(&snapshot.profile, entry, &described);
+                tool.offered = tool.offered && offered;
                 tool.descriptor = described.descriptor;
             }
         }
@@ -769,7 +834,13 @@ impl Harness {
             (true, Some(turn), Some(run)) => Some(Flight::new(turn, run, Canceled::new())),
             _ => None,
         };
+        let child_profiles = snapshot
+            .child_profiles
+            .iter()
+            .filter_map(|(name, held)| Some((name.clone(), without_secrets(held)?)))
+            .collect();
         Ok(Live {
+            child_profiles,
             id: stored.id,
             snapshot,
             salt: stored.salt,
@@ -782,12 +853,33 @@ impl Harness {
         })
     }
 
+    /// The child profile `name` a session may start, and whether it is one
+    /// the session was opened with: those come first, and the
+    /// configuration's second (RUN-13). Where the snapshot holds a profile
+    /// of the name that this process does not, as one with a secret after a
+    /// restart, the configuration's is taken only if it is that profile.
+    pub(crate) fn child_profile(&self, live: &Live, name: &ProfileName) -> Option<(Profile, bool)> {
+        if let Some(profile) = live.child_profiles.get(name) {
+            return Some((profile.clone(), true));
+        }
+        let configured = self.setup().profiles.profile(name)?;
+        match live.snapshot.child_profiles.get(name) {
+            Some(held) => (digests(&configured) == *held).then_some((configured, true)),
+            None => Some((configured, false)),
+        }
+    }
+
     /// The session this process holds under `session`.
     pub(crate) fn live(&self, session: &SessionId) -> Result<Arc<Live>, Failure> {
         lock(&self.shared.sessions)
             .get(session)
             .cloned()
-            .ok_or_else(|| caller(class::closed(), "The session is not open in this process."))
+            .ok_or_else(|| {
+                caller(
+                    LoopClass::Closed.into(),
+                    "The session is not open in this process.",
+                )
+            })
     }
 
     /// The run in flight of a session this process holds, or `None`.
@@ -798,14 +890,48 @@ impl Harness {
         Some(view)
     }
 
+    /// Tests the images among the parts of a prompt: an image is an
+    /// attachment, so its type and its size are within the profile's bounds,
+    /// and the session holds a file of its digest and its size. A part that
+    /// fails refuses the turn or the message that carried it, so no model
+    /// is shown an image outside the bounds (AGENT-48, AGENT-50).
+    fn images(&self, live: &Live, parts: &[PromptPart]) -> Result<(), Failure> {
+        let bounds = live.profile().attachments.as_ref();
+        for image in parts.iter().filter_map(|part| part.content.as_image()) {
+            let allowed = bounds.is_some_and(|bounds| {
+                bounds.media_types.contains(&image.media_type) && image.bytes <= bounds.max_bytes
+            });
+            if !allowed {
+                return Err(caller(
+                    Class::invalid(),
+                    "An image of the prompt has a type or a size outside the profile's bounds.",
+                ));
+            }
+            let held = self
+                .setup()
+                .store
+                .file_bytes(&live.id, &image.digest)
+                .map_err(failure::store)?;
+            if held != Some(image.bytes) {
+                return Err(caller(
+                    Class::invalid(),
+                    "The session holds no file of an image of the prompt.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Tests the parts of a prompt against the session's ceiling and its
-    /// surfaces (AGENT-50). The error holds the decisions that refuse the
-    /// parts.
+    /// surfaces (AGENT-50). `used` are captures that another turn was
+    /// started with: a part that presents one is context. The error holds
+    /// the decisions that refuse the parts.
     pub(crate) fn evaluate(
         &self,
         live: &Live,
         parts: Vec<PromptPart>,
         default: &Label,
+        used: &[String],
     ) -> Result<(Vec<Accepted>, Vec<Decision>), Vec<Decision>> {
         let mode = live.mode();
         let ceiling = &live.profile().ceiling;
@@ -827,7 +953,7 @@ impl Harness {
                     } else {
                         Verdict::Gap
                     },
-                    class: Some(class::ceiling()),
+                    class: Some(LoopClass::Ceiling.into()),
                     raw: Some(DecisionBasis {
                         labels: vec![
                             ComparedLabel {
@@ -845,10 +971,16 @@ impl Harness {
             }
             // Evidence counts only for a part its sender stated as a direct
             // command, from a surface the configuration names, over the
-            // bytes of this part.
+            // bytes of this part, and only where it names the surface's
+            // capture and no other turn was started with that capture.
             let evidence = part
                 .evidence
                 .filter(|_| part.role == PromptRole::DirectCommand)
+                .filter(|evidence| {
+                    evidence
+                        .capture()
+                        .is_some_and(|capture| !used.iter().any(|used| used == capture))
+                })
                 .filter(|evidence| {
                     self.setup()
                         .surfaces
@@ -857,7 +989,7 @@ impl Harness {
                             labels::accepts(
                                 evidence,
                                 &capture,
-                                digest_bytes(part.text.as_bytes()),
+                                part.content.digest().to_bytes(),
                                 ceiling,
                             )
                         })
@@ -865,7 +997,7 @@ impl Harness {
             accepted.push(Accepted {
                 recorded: RecordedPart {
                     role: labels::role(part.role, evidence.is_some()),
-                    text: part.text,
+                    content: part.content,
                     raw: Some(RecordedPartRaw {
                         stated_role: part.role,
                         stated_label: part.label,
@@ -935,64 +1067,74 @@ impl Harness {
                 existing: true,
             });
         }
-        let started = {
+        self.images(&live, &turn.parts)?;
+        // A capture authorizes one turn. The store tests the captures the
+        // parts present when it records the turn's start, and a part that
+        // presents one another turn was started with is evaluated again as
+        // context (AGENT-50).
+        let mut used: Vec<String> = Vec::new();
+        let started = loop {
             let mut flight = lock(&live.flight);
             if flight.is_some() {
                 return Err(caller(
-                    class::busy(),
+                    LoopClass::Busy.into(),
                     "The session's run is in flight, and its turns are serial.",
                 ));
             }
-            match self.evaluate(&live, turn.parts, &turn.default_label) {
-                Err(decisions) => Err(decisions),
-                Ok((parts, decisions)) => {
-                    let stored = store
-                        .session(session)
-                        .map_err(failure::store)?
-                        .ok_or_else(|| failure::corrupt("the session is not stored"))?;
-                    if stored.status != SessionStatus::Open {
-                        return Err(caller(class::closed(), "The session is closed."));
-                    }
-                    let number = stored.turns + 1;
-                    let ids = (
-                        TurnId(format!("{session}-t{number}")),
-                        RunId(format!("{session}-r{number}")),
-                    );
-                    let mut conversation = lock(&live.conversation);
-                    let mut label: Option<Label> = None;
-                    for part in &parts {
-                        label = Some(match &label {
-                            Some(label) => labels::join(label, &part.label),
-                            None => part.label.clone(),
-                        });
-                    }
-                    if let Some(label) = &label {
-                        *conversation = labels::join(&conversation, label);
-                    }
-                    store
-                        .record_turn(
-                            session,
-                            NewEvent {
-                                time: self.setup().clock.now(),
-                                turn: Some(ids.0.clone()),
-                                run: Some(ids.1.clone()),
-                                body: EventBody::TurnStarted(TurnStarted {
-                                    turn: ids.0.clone(),
-                                    run: ids.1.clone(),
-                                    parts: parts.into_iter().map(|part| part.recorded).collect(),
-                                }),
-                                labels: Some(EventLabels {
-                                    event: label,
-                                    conversation: conversation.clone(),
-                                }),
-                            },
-                            turn.idempotency_key.as_ref(),
-                        )
-                        .map_err(failure::store)?;
-                    *flight = Some(Flight::new(ids.0.clone(), ids.1.clone(), canceled));
-                    Ok((ids, decisions))
-                }
+            let (parts, decisions) =
+                match self.evaluate(&live, turn.parts.clone(), &turn.default_label, &used) {
+                    Err(decisions) => break Err(decisions),
+                    Ok(evaluated) => evaluated,
+                };
+            let stored = store
+                .session(session)
+                .map_err(failure::store)?
+                .ok_or_else(|| failure::corrupt("the session is not stored"))?;
+            if stored.status != SessionStatus::Open {
+                return Err(caller(LoopClass::Closed.into(), "The session is closed."));
             }
+            let number = stored.turns + 1;
+            let ids = (
+                TurnId(format!("{session}-t{number}")),
+                RunId(format!("{session}-r{number}")),
+            );
+            let mut conversation = lock(&live.conversation);
+            let label = joined(&parts);
+            let raised = match &label {
+                Some(label) => labels::join(&conversation, label),
+                None => conversation.clone(),
+            };
+            let captures = captures_of(&parts);
+            let recorded = store.record_turn(
+                session,
+                NewEvent {
+                    time: self.setup().clock.now(),
+                    turn: Some(ids.0.clone()),
+                    run: Some(ids.1.clone()),
+                    body: EventBody::TurnStarted(TurnStarted {
+                        turn: ids.0.clone(),
+                        run: ids.1.clone(),
+                        parts: parts.into_iter().map(|part| part.recorded).collect(),
+                    }),
+                    labels: Some(EventLabels {
+                        event: label,
+                        conversation: raised.clone(),
+                    }),
+                },
+                turn.idempotency_key.as_ref(),
+                &captures,
+            );
+            match recorded {
+                Ok(_) => {}
+                Err(StoreError::CaptureUsed(captures)) => {
+                    used.extend(captures);
+                    continue;
+                }
+                Err(error) => return Err(failure::store(error)),
+            }
+            *conversation = raised;
+            *flight = Some(Flight::new(ids.0.clone(), ids.1.clone(), canceled));
+            break Ok((ids, decisions));
         };
         match started {
             Ok(((turn, run), decisions)) => {
@@ -1009,7 +1151,7 @@ impl Harness {
             Err(decisions) => {
                 self.record_decisions(&live, decisions).await?;
                 Err(caller(
-                    class::ceiling(),
+                    LoopClass::Ceiling.into(),
                     "A part of the prompt has a label above the session's ceiling.",
                 ))
             }
@@ -1036,7 +1178,7 @@ impl Harness {
             .ok_or_else(|| caller(Class::not_found(), "The session has no run in flight."))?;
         if flight.driving.swap(true, Ordering::AcqRel) {
             return Err(caller(
-                class::busy(),
+                LoopClass::Busy.into(),
                 "The session's run is already carried forward.",
             ));
         }
@@ -1051,9 +1193,10 @@ impl Harness {
         result
     }
 
-    /// Adds prompt parts to the session's run in flight. The run records
-    /// them and sends them to its model with its next request (RUN-7). Parts
-    /// above the ceiling refuse the message (AGENT-50).
+    /// Adds prompt parts to the session's run in flight. The parts are an
+    /// event of the session, durable when this returns, and the run reads
+    /// them from the log and sends them to its model with its next request
+    /// (RUN-7). Parts above the ceiling refuse the message (AGENT-50).
     pub async fn message(
         &self,
         session: &SessionId,
@@ -1061,33 +1204,109 @@ impl Harness {
         default_label: &Label,
     ) -> Result<(), Failure> {
         let live = self.live(session)?;
-        let flight = lock(&live.flight)
-            .clone()
-            .ok_or_else(|| caller(Class::not_found(), "The session has no run in flight."))?;
-        match self.evaluate(&live, parts, default_label) {
-            Ok((parts, decisions)) => {
-                lock(&flight.inbox).extend(parts);
-                self.record_decisions(&live, decisions).await
+        let flight = lock(&live.flight).clone().ok_or_else(no_run)?;
+        let store = &self.setup().store;
+        self.images(&live, &parts)?;
+        let mut used: Vec<String> = Vec::new();
+        let decisions = loop {
+            let (parts, decisions) = match self.evaluate(&live, parts.clone(), default_label, &used)
+            {
+                Ok(evaluated) => evaluated,
+                Err(decisions) => {
+                    self.record_decisions(&live, decisions).await?;
+                    return Err(caller(
+                        LoopClass::Ceiling.into(),
+                        "A part of the message has a label above the session's ceiling.",
+                    ));
+                }
+            };
+            let label = joined(&parts);
+            let captures = captures_of(&parts);
+            // The run takes the event from the inbox, whose lock is held
+            // from before the event has its position, so the inbox holds
+            // the events in the order of the log.
+            let mut inbox = lock(&flight.inbox);
+            let mut conversation = lock(&live.conversation);
+            let raised = match &label {
+                Some(label) => labels::join(&conversation, label),
+                None => conversation.clone(),
+            };
+            let recorded = store.record_message(
+                session,
+                &flight.turn,
+                vec![NewEvent {
+                    time: self.setup().clock.now(),
+                    turn: Some(flight.turn.clone()),
+                    run: Some(flight.run.clone()),
+                    body: EventBody::TurnMessage(TurnMessage {
+                        source: MessageSource::Caller,
+                        parts: parts.into_iter().map(|part| part.recorded).collect(),
+                    }),
+                    labels: Some(EventLabels {
+                        event: label,
+                        conversation: raised.clone(),
+                    }),
+                }],
+                &captures,
+            );
+            match recorded {
+                Ok(events) => {
+                    *conversation = raised;
+                    inbox.extend(events);
+                    break decisions;
+                }
+                Err(StoreError::CaptureUsed(captures)) => used.extend(captures),
+                // The run's terminal event took its position first.
+                Err(StoreError::RunEnded) => return Err(no_run()),
+                Err(error) => return Err(failure::store(error)),
             }
-            Err(decisions) => {
-                self.record_decisions(&live, decisions).await?;
-                Err(caller(
-                    class::ceiling(),
-                    "A part of the message has a label above the session's ceiling.",
-                ))
-            }
-        }
+        };
+        self.record_decisions(&live, decisions).await?;
+        store.sync().await.map_err(failure::store)
     }
 
-    /// Cancels the session's run in flight. The task that carries the run
-    /// forward stops its model request, cancels its providers' calls and its
-    /// children, and records `cancelled` (AGENT-18).
-    pub fn cancel(&self, session: &SessionId) {
-        if let Ok(live) = self.live(session)
-            && let Some(flight) = lock(&live.flight).as_ref()
+    /// Cancels the session's run in flight. The request is an event of the
+    /// session, durable when this returns, so a run whose process ends
+    /// after this returned is canceled when it is resumed, and is not
+    /// continued. The task that carries the run forward stops its model
+    /// request, cancels its providers' calls and its children, and records
+    /// `cancelled` (AGENT-18).
+    ///
+    /// A request that arrives where the session has no run in flight, or
+    /// after the run's terminal event took its position, is refused with
+    /// the class `ended`, and stores nothing.
+    pub async fn cancel(&self, session: &SessionId) -> Result<(), Failure> {
+        let live = self.live(session)?;
+        let flight = lock(&live.flight).clone().ok_or_else(no_run)?;
+        let store = &self.setup().store;
         {
-            flight.canceled.cancel();
+            // The run records its terminal event while it holds this lock,
+            // so the request is before that event in the log, and the run
+            // sees the signal, or the store refuses the request.
+            let _inbox = lock(&flight.inbox);
+            if !flight.canceled.is_canceled() {
+                let requested = store.record_in_flight(
+                    session,
+                    &flight.turn,
+                    vec![NewEvent {
+                        time: self.setup().clock.now(),
+                        turn: Some(flight.turn.clone()),
+                        run: Some(flight.run.clone()),
+                        body: EventBody::CancelRequested(CancelRequested {}),
+                        labels: Some(EventLabels {
+                            event: None,
+                            conversation: lock(&live.conversation).clone(),
+                        }),
+                    }],
+                );
+                match requested {
+                    Ok(_) => flight.canceled.cancel(),
+                    Err(StoreError::RunEnded) => return Err(no_run()),
+                    Err(error) => return Err(failure::store(error)),
+                }
+            }
         }
+        store.sync().await.map_err(failure::store)
     }
 
     /// Fails the session's run in flight with the class `interrupted`, for
@@ -1110,7 +1329,7 @@ impl Harness {
         let live = self.live(session)?;
         if lock(&live.flight).is_some() {
             return Err(caller(
-                class::busy(),
+                LoopClass::Busy.into(),
                 "The session's run is in flight. Cancel it and wait for its terminal state.",
             ));
         }
@@ -1152,6 +1371,25 @@ impl Harness {
     }
 }
 
+/// The refusal of a message or of a request to cancel that arrives for a
+/// session with no run in flight (AGENT-11, AGENT-18).
+fn no_run() -> Failure {
+    caller(LoopClass::Ended.into(), "The session has no run in flight.")
+}
+
+/// The profile a snapshot holds, where it holds no secret. A profile with
+/// a secret cannot be made from its digest.
+fn without_secrets(held: &SnapshotProfile) -> Option<Profile> {
+    let mut secret = false;
+    let profile = held.clone().map_secrets(|_| {
+        secret = true;
+        SecretValue {
+            value: String::new(),
+        }
+    });
+    (!secret).then_some(profile)
+}
+
 /// A profile with the digest of each secret in the secret's place, as a
 /// snapshot holds it (AGENT-7).
 pub(crate) fn digests(profile: &Profile) -> SnapshotProfile {
@@ -1183,11 +1421,11 @@ fn loop_tools(profile: &SnapshotProfile) -> impl Iterator<Item = Tool> {
         ProfileOwed::Result { schema } => Some(schema.clone()),
         ProfileOwed::Receipt { .. } => None,
     });
-    LOOP_TOOLS
+    LoopTool::ALL
         .into_iter()
         .filter(|tool| profile.loop_tools.contains(tool))
         .map(move |tool| {
-            let mut descriptor = loop_tool(tool);
+            let mut descriptor = tool.descriptor();
             if tool == LoopTool::SubmitResult
                 && let Some(schema) = &result
                 && let Some(place) = descriptor.input_schema.pointer_mut("/properties/result")
@@ -1199,6 +1437,49 @@ fn loop_tools(profile: &SnapshotProfile) -> impl Iterator<Item = Tool> {
                 source: Source::Loop(tool),
                 offered: true,
             }
+        })
+}
+
+/// Why a session of `profile` is refused for one of its providers' entries,
+/// where it is. Under an enforcing mode an unvouched entry and an entry that
+/// is labeled by origin state a default label, since the one is joined with
+/// every label the provider states and the other is the label of the
+/// provider's descriptions: without it an outcome or a description would
+/// have no label, and none is taken as public for want of one.
+/// `enforce-strict` refuses every unvouched entry, so every label a model's
+/// context depends on came from a mediator or from the kernel (TOOL-8,
+/// AGENT-33).
+fn unlabeled_entry<S>(profile: &Profile<S>) -> Option<Failure> {
+    let mode = profile.enforcement;
+    if !enforcing(mode) {
+        return None;
+    }
+    profile
+        .providers
+        .iter()
+        .enumerate()
+        .find_map(|(index, entry)| {
+            let (field, message) = match entry.trust {
+                TrustKind::Unvouched if mode == EnforcementMode::EnforceStrict => (
+                    "trust",
+                    "The profile has an unvouched provider, which `enforce-strict` refuses.",
+                ),
+                TrustKind::Unvouched if entry.default_label.is_none() => (
+                    "default_label",
+                    "An unvouched provider of the profile has no default label, which an \
+                     enforcing mode requires.",
+                ),
+                TrustKind::LabeledByOrigin if entry.default_label.is_none() => (
+                    "default_label",
+                    "A provider of the profile that is labeled by origin has no default label \
+                     for its descriptions, which an enforcing mode requires.",
+                ),
+                _ => return None,
+            };
+            Some(configuration_at(
+                format!("providers.{index}.{field}"),
+                message,
+            ))
         })
 }
 
@@ -1215,11 +1496,14 @@ fn description_label(
         // A description has no origin of its own to ingest, so the label
         // the configuration gives the provider stands for it.
         TrustKind::LabeledByOrigin => default.cloned(),
-        TrustKind::Unvouched => Some(match (stated, default) {
-            (Some(stated), Some(default)) => labels::join(stated, default),
-            (Some(label), None) | (None, Some(label)) => label.clone(),
-            (None, None) => Label::default(),
-        }),
+        // An entry with no default label opens no session under an
+        // enforcing mode, so there a description always has a label. No
+        // description is taken as public for want of one.
+        TrustKind::Unvouched => match (stated, default) {
+            (Some(stated), Some(default)) => Some(labels::join(stated, default)),
+            (Some(label), None) | (None, Some(label)) => Some(label.clone()),
+            (None, None) => None,
+        },
     }
 }
 
@@ -1231,7 +1515,7 @@ fn description_label(
 pub(crate) fn offering(
     profile: &SnapshotProfile,
     entry: usize,
-    described: &Described,
+    described: &DescribedTool,
 ) -> (bool, Option<Label>) {
     let mode = profile.enforcement;
     let entry = &profile.providers[entry];
@@ -1262,6 +1546,19 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
     for (place, opened) in assembled.providers.iter().enumerate() {
         let entry = &profile.providers[opened.entry];
         let (_, described, _) = &assembled.states[opened.entry];
+        // Every tool the entry allows is matched to a descriptor before the
+        // session is accepted (RUN-14, TOOL-10).
+        let undescribed = entry.tools.iter().position(|allowed| {
+            !described
+                .iter()
+                .any(|described| &described.descriptor.name == allowed)
+        });
+        if let Some(position) = undescribed {
+            return Err(configuration_at(
+                format!("providers.{}.tools.{position}", opened.entry),
+                "The profile allows a tool its provider does not describe.",
+            ));
+        }
         for described in described {
             let descriptor = &described.descriptor;
             if !entry.tools.is_empty() && !entry.tools.contains(&descriptor.name) {
@@ -1296,13 +1593,36 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
             ));
         }
         if schema_check::unsupported(&tool.descriptor.input_schema).is_some() {
-            return Err(configuration(
+            return Err(configuration_at(
+                "owes",
                 "The schema of the result the profile owes holds a keyword the loop cannot check.",
             ));
         }
         tools.push(tool);
     }
     Ok((tools, conversation))
+}
+
+/// The join of the labels of `parts`, where there are any.
+fn joined(parts: &[Accepted]) -> Option<Label> {
+    let mut label: Option<Label> = None;
+    for part in parts {
+        label = Some(match &label {
+            Some(label) => labels::join(label, &part.label),
+            None => part.label.clone(),
+        });
+    }
+    label
+}
+
+/// The captures of the commands whose evidence `parts` were accepted with
+/// (AGENT-50).
+fn captures_of(parts: &[Accepted]) -> Vec<String> {
+    parts
+        .iter()
+        .filter_map(|part| part.recorded.raw.as_ref()?.evidence.as_ref()?.capture())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The evidence of the direct commands among `parts` (AGENT-30).

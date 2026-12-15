@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "TerminalReport",
-    "revision": 1
+    "revision": 2
   },
   "session": "ses_b20c",
   "turn": "turn_f1",
@@ -9,8 +9,8 @@
   "outcome": {
     "state": "failed",
     "failure": {
-      "class": "configuration",
-      "boundary": "gateway",
+      "class": "limit",
+      "boundary": "run",
       "message": "The run reached its limit on model requests.",
       "detail": "1 of 1 requests were sent.",
       "limit": "model-requests",
@@ -39,7 +39,7 @@
     }
   },
   "started": 1797242401000,
-  "ended": 1797242406000,
+  "ended": 1797242407000,
   "mode": "disabled",
   "reduced_assurance": [
     {

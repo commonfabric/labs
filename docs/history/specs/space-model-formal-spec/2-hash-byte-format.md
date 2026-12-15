@@ -66,6 +66,7 @@ The tags are organized into four categories by high nibble:
 | `TAG_ARRAY`       | `0x10` | 16      | plain arrays                    |
 | `TAG_OBJECT`      | `0x11` | 17      | plain objects                   |
 | `TAG_INSTANCE`    | `0x12` | 18      | `FabricInstance` (general)    |
+| `TAG_MESSAGE`     | `0x13` | 19      | message (reserved; see Section 4.23); not produced by this implementation |
 
 **Primitive tags (`0x2N`, continued at `0x3N`)** — leaf value types. The
 `0x2N` range is full, so the leaf tags continue at `0x3N`:
@@ -261,8 +262,8 @@ threshold when deciding which form to emit.
 The hashed form applies everywhere this spec encodes a string via the
 `TAG_STRING` layout: standalone strings (this section), `symbol` keys (Section
 4.6), object keys (Section 4.13), `FabricInstance` type tags (Section 4.14),
-`FabricHash` algorithm tags (Section 4.11), and the units of unit-and-number
-values (Section 4.22).
+`FabricHash` algorithm tags (Section 4.11), the units of unit-and-number
+values (Section 4.22), and the names of messages (Section 4.23).
 
 ### 4.5 `bigint`
 
@@ -471,7 +472,9 @@ Bytes: TAG_INSTANCE  TYPE_TAG_STRING  STATE
 > respectively). These are the format's leaf types: they are hashed from their
 > own stored values, not via their wire codecs, and none is a container
 > (Section 4.19). `FabricKeyPair` and `FabricUnavailable` have no dedicated
-> tag: each is an instance, hashed in this layout (Sections 4.17 and 4.18).
+> tag: each is an instance, hashed in this layout (Sections 4.17 and 4.18). A
+> message is not a leaf type, but it has a dedicated tag all the same, and it is
+> not an instance (Section 4.23).
 
 ### 4.15 Holes (sparse array elements)
 
@@ -543,12 +546,15 @@ Total: 1 + len(LEB128) bytes (typically 2).
 A value may hold a cycle (`1-fabric-values.md` Section 1.6). At any point in the
 traversal, the **path** is the sequence of containers whose encodings enclose
 that point, outermost first. The containers are arrays (Section 4.12), plain
-objects (Section 4.13), and `FabricInstance`s (Section 4.14), a `FabricKeyPair`
-and a `FabricUnavailable` among them (Sections 4.17 and 4.18). An instance
-encloses its encoded state, so when that state is an array or an object, the
-instance and the state are two entries on the path.
+objects (Section 4.13), `FabricInstance`s (Section 4.14), a `FabricKeyPair` and
+a `FabricUnavailable` among them (Sections 4.17 and 4.18), and messages
+(Section 4.23). An instance encloses its encoded state, so when that state is
+an array or an object, the instance and the state are two entries on the path.
+A message encloses its positional arguments and its keyword arguments directly,
+with no state between, so each of those is one entry on the path beneath the
+message.
 
-Before encoding an array, a plain object, or a `FabricInstance`, an
+Before encoding an array, a plain object, a `FabricInstance`, or a message, an
 implementation checks whether that same object, by identity, is already on the
 path. If it is, the implementation emits `TAG_CYCLE` in place of the
 container's encoding, followed by the distance up the path to it, as unsigned
@@ -661,6 +667,44 @@ The stream is unambiguous. Each part delimits itself: the unit is
 length-prefixed or a fixed-length digest, and the value carries its own type
 tag. No other value's stream starts with `0x30`.
 
+### 4.23 Messages (reserved)
+
+A message is the name of a method and the arguments to call it with, as data.
+It has three parts: a **name**, which is a string; **positional arguments**,
+which are an array with no holes; and **keyword arguments**, which are a plain
+object whose keys are the keywords and whose values are their arguments. This
+implementation produces no message. This section reserves `TAG_MESSAGE` and
+fixes the byte stream a message hashes to, so that neither is ever
+contradicted.
+
+```
+Bytes: TAG_MESSAGE  NAME_STRING     ARGS            KEYWORDS
+       0x13         <string, §4.4>  <array, §4.12>  <object, §4.13>
+```
+
+- **Name**: The name, encoded as a complete tagged string value per Section
+  4.4, exactly as a `FabricHash` algorithm tag is (Section 4.11): the direct
+  form for a name of 64 UTF-8 bytes or fewer, and the hashed form for a longer
+  one.
+- **Positional arguments**: The array, fed as a complete tagged value, exactly
+  as it is when it stands alone (Section 4.12), its own `TAG_END` included.
+- **Keyword arguments**: The object, fed as a complete tagged value, exactly as
+  it is when it stands alone (Section 4.13), its keys sorted and its own
+  `TAG_END` included. A message with no keyword arguments has the empty object.
+
+A message is a container, and its positional arguments and its keyword
+arguments are each one entry on the path beneath it (Section 4.19).
+
+The stream is unambiguous. Each part delimits itself: the name is
+length-prefixed or a fixed-length digest, and the array and the object each
+end with their own `TAG_END`, so the message needs no end marker of its own.
+No other value's stream starts with `0x13`.
+
+A message is written in JSON as `Message@1` (`3-json-encoding.md` Section 3).
+An implementation that does not support messages, as this one does not, decodes
+that form as an `UnknownValue`, which is hashed as an instance (Section 4.14).
+Its hash is therefore not the message's.
+
 ---
 
 ## 5. Object Key Sorting
@@ -717,7 +761,8 @@ The overall traversal is depth-first, left-to-right:
    `TAG_END`. Each child's bytes (starting with its own type tag) are fed to
    the **same** hasher — there is no per-child sub-hash. A container that is
    already on the path from the root is fed as a cycle reference instead
-   (Section 4.19).
+   (Section 4.19). A message (Section 4.23) feeds its name, then its two
+   arguments as complete values, and no `TAG_END` of its own.
 4. The entire value tree is serialized into one contiguous byte stream, then
    digested once.
 
@@ -948,9 +993,10 @@ hashed form.
 This rule applies to every string the hasher feeds, including standalone strings
 (Section 4.4), `symbol` keys (Section 4.6), object keys (Section 4.13),
 `FabricInstance` type tags (Section 4.14), `FabricHash` algorithm tags
-(Section 4.11), and the units of unit-and-number values (Section 4.22). The
-threshold is evaluated per-string independently: an object may mix short keys
-(direct form) and long keys (hashed form) in the same key-value sequence.
+(Section 4.11), the units of unit-and-number values (Section 4.22), and the
+names of messages (Section 4.23). The threshold is evaluated per-string
+independently: an object may mix short keys (direct form) and long keys (hashed
+form) in the same key-value sequence.
 
 ### 7.20 `FabricUnavailable("error", "network", "boom")` and `FabricUnavailable("pending")`
 
@@ -1069,6 +1115,31 @@ because its value is a `number`. `"epochDay"` is 8 bytes in UTF-8, and the
 Unit `"durationDay"` with value `7n` hashes as `FabricDurationDay(7n)`, whose
 stream is `2F 01 07` (Section 7.23).
 
+### 7.25 Messages
+
+The message named `"m"` with the one positional argument `1n` and no keyword
+arguments hashes with `TAG_MESSAGE` (Section 4.23):
+
+```
+13  24 01 6D  10 26 01 01 00  11 00
+```
+
+- `TAG_MESSAGE` (`0x13`)
+- Name (string, §4.4 direct form): `TAG_STRING` (`0x24`), length 1 (`0x01`),
+  UTF-8 byte `6D`
+- Positional arguments (array, §4.12): `TAG_ARRAY` (`0x10`), then `1n` as
+  `TAG_BIGINT` (`0x26`), length 1 (`0x01`), payload `0x01`, then `TAG_END`
+  (`0x00`)
+- Keyword arguments (object, §4.13): `TAG_OBJECT` (`0x11`), then `TAG_END`
+  (`0x00`)
+
+The same message with the keyword argument `k` whose value is `true` has the
+keyword arguments `{ k: true }`:
+
+```
+13  24 01 6D  10 26 01 01 00  11 24 01 6B 22 01 00
+```
+
 ---
 
 ## 8. Rejected Values
@@ -1103,6 +1174,8 @@ rejected; they have well-defined byte encodings — see Section 4.3.)
 | `FabricHash` hash bytes           | unsigned LEB128 | Byte count of raw hash payload   |
 | `FabricInstance` type tag         | string (§4.4)   | Emitted as a complete tagged string value (direct or hashed form) |
 | Unit-and-number unit              | string (§4.4)   | Emitted as a complete tagged string value (direct or hashed form), prefixed by `TAG_QUANT` |
+| Message name                      | string (§4.4)   | Emitted as a complete tagged string value (direct or hashed form), prefixed by `TAG_MESSAGE` |
+| Message arguments                 | `TAG_END`       | The positional and keyword arguments are a complete array and object, each with its own sentinel; the message adds none |
 | `symbol` registry key             | string (§4.4)   | Emitted as a complete tagged string value (direct or hashed form), prefixed by `TAG_SYMBOL` |
 | Object keys                       | string (§4.4)   | Emitted as complete tagged string values (direct or hashed form per key) |
 | Hole run count                    | unsigned LEB128 | Number of consecutive holes      |

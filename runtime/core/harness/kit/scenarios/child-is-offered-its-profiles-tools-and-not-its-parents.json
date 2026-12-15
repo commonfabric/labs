@@ -1,0 +1,139 @@
+{
+  "title": "A child run is offered the tools of its own profile, which may be tools its parent's session does not have",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-DEL-2"
+    ],
+    "requirements": [
+      "AGENT-39"
+    ],
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "default"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "default": {
+        "base": "child"
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Look up the word.",
+                  "profile": "default"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The answer is rye."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The child says rye."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Delegate the lookup.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "request": {
+        "number": 1,
+        "tools": {
+          "exactly": [
+            "finish",
+            "delegate"
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "tools": {
+          "exactly": [
+            "bash",
+            "read_file",
+            "view_image",
+            "edit_file",
+            "write_file"
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "tools": {
+          "exactly": [
+            "finish",
+            "delegate"
+          ]
+        }
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "The child says rye."
+        }
+      }
+    }
+  ]
+}

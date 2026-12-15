@@ -2,7 +2,10 @@
 # takes write access to this repository, so the ability to trigger this is
 # the authorization check: team members mint for themselves, and the
 # username input lets a team member mint on someone's behalf when that is
-# ever wanted (the dispatch log records who minted for whom). The broker
+# ever wanted (the dispatch log records who minted for whom). The revoke
+# input says which of the login's keys go first: the key tool sends the
+# id of the key the requesting machine is replacing, so the keys of the
+# person's other machines keep working. The broker
 # identity this
 # workflow assumes is pinned to exactly this file on main (infra:
 # tofu/test-records). The key leaves here only sealed to the requester's
@@ -32,6 +35,20 @@ on:
           GitHub login to mint for; defaults to whoever dispatches
         required: false
         default: ""
+      revoke:
+        description: >-
+          Which of the login's keys to revoke first: all, none (a machine
+          with no key yet), or the id of the key the machine is replacing
+        required: false
+        default: "all"
+
+# Mints for one login run one at a time, in the order they were asked
+# for, so a mint that revokes every key cannot be overtaken by one still
+# going that would make a key after it.
+concurrency:
+  group: test-records-mint-${{ inputs.username || github.actor }}
+  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -64,9 +81,9 @@ jobs:
         id: mint
         env:
           TEST_RECORDS_GCP_TOKEN: ${{ steps.auth.outputs.access_token }}
-          TEST_RECORDS_BUCKET: ${{ vars.TEST_RECORDS_BUCKET }}
           MINT_RECIPIENT: ${{ inputs.recipient }}
           MINT_USERNAME: ${{ inputs.username }}
+          MINT_REVOKE: ${{ inputs.revoke }}
           DISPATCHER: ${{ github.actor }}
         run: |
           username="${MINT_USERNAME:-$DISPATCHER}"
@@ -74,6 +91,7 @@ jobs:
             tasks/test-records-mint.ts \
             --recipient "$MINT_RECIPIENT" \
             --username "$username" \
+            --revoke "${MINT_REVOKE:-all}" \
             --out sealed-delivery
 
       - name: 📤 Publish the sealed delivery

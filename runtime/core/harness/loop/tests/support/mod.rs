@@ -16,18 +16,19 @@ use commonfabric_core_kernel as kernel;
 use harness_loop::{
     BoxFuture, Call, Capture, Clock, ContextItem, Destinations, Fault, Gateway, GatewayFailure,
     Gateways, Harness, ModelRequest, ModelResponse, ModelSupport, Notices, OpenRequest, Opening,
-    Options, Parts, Profiles, Provider, Providers, Purpose, Reference, RequestedCall, Returned,
-    Setup, Surfaces, TurnStart, owed_to_records::Described,
+    Options, Parts, Profiles, Provider, Providers, Purpose, Reference, RequestedCall, Setup,
+    Surfaces, TurnStart,
 };
 use harness_records::{
-    Attribution, Boundary, CallContext, CallId, Class, ContextReplacement, CredentialBinding,
-    Destination, Disposition, EffectClass, EnforcementMode, Event, EventBody, Health, Label,
-    Limits, LoopTool, ModelChoice, ModelView, NetworkPosture, Notice, Profile, ProfileChoice,
-    ProfileName, PromptEvidence, PromptPart, PromptRole, ProviderEntry, ProviderName, RunsIn,
-    SessionId, Span, TerminalReport, Timestamp, ToolDescriptor, ToolEffect, ToolName, ToolOutcome,
-    TrustKind, profile::ProviderSource,
+    Attribution, Boundary, CallContext, CallId, CapturedCommand, Class, ContextReplacement,
+    CredentialBinding, DescribedTool, Destination, Disposition, EffectClass, EnforcementMode,
+    Event, EventBody, Health, Label, Limits, LoopTool, ModelChoice, ModelView, NetworkPosture,
+    Notice, Profile, ProfileChoice, ProfileName, PromptEvidence, PromptPart, PromptRole,
+    ProviderEntry, ProviderName, RunsIn, SessionId, Span, TerminalReport, Timestamp,
+    ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind, WireFormat,
+    profile::ProviderSource,
 };
-use harness_store::{Store, StoreOptions, digest_bytes};
+use harness_store::{Store, StoreOptions};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, watch};
 
@@ -41,15 +42,20 @@ pub fn secret(user: &str) -> Label {
 
 /// What the scripted gateway does with one attempt.
 pub enum Reply {
-    Respond(ModelResponse),
+    Respond(Box<ModelResponse>),
     Fail(GatewayFailure),
     /// Waits until the request's run is canceled.
     Hang,
 }
 
+/// A response the scripted gateway returns.
+pub fn respond(response: ModelResponse) -> Reply {
+    Reply::Respond(Box::new(response))
+}
+
 /// A response with text and no call.
 pub fn says(text: &str) -> Reply {
-    Reply::Respond(ModelResponse {
+    respond(ModelResponse {
         text: Some(text.into()),
         ..ModelResponse::default()
     })
@@ -57,7 +63,7 @@ pub fn says(text: &str) -> Reply {
 
 /// A response that calls tools.
 pub fn calls(calls: &[(&str, Value)]) -> Reply {
-    Reply::Respond(ModelResponse {
+    respond(ModelResponse {
         calls: calls
             .iter()
             .map(|(tool, input)| RequestedCall {
@@ -92,6 +98,9 @@ pub struct Seen {
     pub attribution: Attribution,
     /// Everything of the request a model is shown, as text.
     pub shown: String,
+    /// The bytes of each attachment the context names, in order, as the
+    /// gateway read them from the request.
+    pub attached: Vec<Vec<u8>>,
 }
 
 /// What a test runs when an attempt arrives.
@@ -113,7 +122,7 @@ impl Script {
             seen: Mutex::new(Vec::new()),
             support: Mutex::new(ModelSupport {
                 adapter: "scripted".into(),
-                format: "scripted-format".into(),
+                format: WireFormat::Responses,
                 context_tokens: None,
                 native_tools: Vec::new(),
                 controls: Vec::new(),
@@ -122,6 +131,7 @@ impl Script {
                 credential: CredentialBinding {
                     owner: "owner".into(),
                     source: "configuration".into(),
+                    account: None,
                 },
             }),
             on_request: Mutex::new(None),
@@ -168,6 +178,19 @@ impl Gateway for Script {
                     "{:?}\n{:?}\n{:#?}",
                     request.instructions, request.tools, request.context
                 ),
+                attached: request
+                    .context
+                    .iter()
+                    .flat_map(|item| match item {
+                        ContextItem::Prompt { attachments, .. } => attachments.as_slice(),
+                        ContextItem::Outcome { outcome, .. } => outcome
+                            .view
+                            .as_ref()
+                            .map_or(&[][..], |view| view.attachments.as_slice()),
+                        ContextItem::Model { .. } | ContextItem::Summary { .. } => &[],
+                    })
+                    .map(|attachment| request.attachments.read(&attachment.digest).unwrap())
+                    .collect(),
             };
             if let Some(on_request) = &*self.on_request.lock().unwrap() {
                 on_request(&seen);
@@ -179,7 +202,7 @@ impl Gateway for Script {
                     if let Some(text) = &response.text {
                         parts.text(text);
                     }
-                    Ok(response)
+                    Ok(*response)
                 }
                 Some(Reply::Fail(failure)) => Err(failure),
                 Some(Reply::Hang) => {
@@ -205,7 +228,7 @@ impl Gateway for Script {
 }
 
 /// What a kit tool returns for a call.
-pub type Run = Arc<dyn Fn(&Call<'_>) -> Result<Returned, Fault> + Send + Sync>;
+pub type Run = Arc<dyn Fn(&Call<'_>) -> Result<ToolOutcome, Fault> + Send + Sync>;
 
 /// How a kit tool behaves when it is invoked.
 #[derive(Clone)]
@@ -265,6 +288,9 @@ pub fn outcome(text: &str, label: Option<Label>) -> ToolOutcome {
         referents: Vec::new(),
         usage: None,
         resources: Vec::new(),
+        origin: None,
+        receipts: Vec::new(),
+        described: Vec::new(),
     }
 }
 
@@ -275,7 +301,7 @@ pub fn tool(name: &str, effect: ToolEffect, text: &str) -> KitTool {
         descriptor: descriptor(name, effect),
         label: Some(Label::default()),
         behavior: Behavior::Return(Arc::new(move |_| {
-            Ok(outcome(&text, Some(Label::default())).into())
+            Ok(outcome(&text, Some(Label::default())))
         })),
     }
 }
@@ -283,7 +309,7 @@ pub fn tool(name: &str, effect: ToolEffect, text: &str) -> KitTool {
 /// A tool that returns what `run` returns.
 pub fn tool_with(
     descriptor: ToolDescriptor,
-    run: impl Fn(&Call<'_>) -> Result<Returned, Fault> + Send + Sync + 'static,
+    run: impl Fn(&Call<'_>) -> Result<ToolOutcome, Fault> + Send + Sync + 'static,
 ) -> KitTool {
     KitTool {
         descriptor,
@@ -318,11 +344,13 @@ pub struct Kit {
     pub canceled: Mutex<Vec<CallId>>,
     pub openings: Mutex<Vec<(SessionId, String, Option<CallId>)>>,
     /// The outcomes the provider holds by a call's identifier.
-    pub outcomes: Mutex<HashMap<CallId, Returned>>,
+    pub outcomes: Mutex<HashMap<CallId, ToolOutcome>>,
     /// Whether the provider has forgotten the identifiers of its calls.
     pub forgetful: Mutex<bool>,
     /// Whether opening the provider fails.
     pub broken: Mutex<bool>,
+    /// Whether the provider, once open, says it is not reachable.
+    pub unreachable: Mutex<bool>,
     pub instances: AtomicUsize,
     in_flight: AtomicUsize,
     order: AtomicUsize,
@@ -363,7 +391,10 @@ impl Kit {
 struct KitInstance(Arc<Kit>);
 
 impl Provider for KitInstance {
-    fn open<'a>(&'a self, opening: Opening<'a>) -> BoxFuture<'a, Result<Vec<Described>, Fault>> {
+    fn open<'a>(
+        &'a self,
+        opening: Opening<'a>,
+    ) -> BoxFuture<'a, Result<Vec<DescribedTool>, Fault>> {
         Box::pin(async move {
             if *self.0.broken.lock().unwrap() {
                 return Err(Fault {
@@ -384,7 +415,7 @@ impl Provider for KitInstance {
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|tool| Described {
+                .map(|tool| DescribedTool {
                     descriptor: tool.descriptor.clone(),
                     label: tool.label.clone(),
                 })
@@ -395,7 +426,7 @@ impl Provider for KitInstance {
     fn health(&self) -> BoxFuture<'_, Health> {
         Box::pin(async {
             Health {
-                reachable: true,
+                reachable: !*self.0.unreachable.lock().unwrap(),
                 detail: None,
             }
         })
@@ -413,7 +444,7 @@ impl Provider for KitInstance {
         }
     }
 
-    fn invoke<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<Returned, Fault>> {
+    fn invoke<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<ToolOutcome, Fault>> {
         Box::pin(async move {
             let kit = &self.0;
             let tool = kit.find(call.tool);
@@ -454,18 +485,9 @@ impl Provider for KitInstance {
                         detail: None,
                     })
                 }
-                Behavior::Pending(_) => Ok(ToolOutcome {
-                    disposition: Disposition::Pending {
-                        on: harness_records::PendingOn::Person,
-                    },
-                    view: None,
-                    raw: None,
-                    label: None,
-                    referents: Vec::new(),
-                    usage: None,
-                    resources: Vec::new(),
-                }
-                .into()),
+                Behavior::Pending(_) => Ok(ToolOutcome::of(Disposition::Pending {
+                    on: harness_records::PendingOn::Person,
+                })),
             };
             kit.in_flight.fetch_sub(1, Ordering::SeqCst);
             let ended = kit.order.fetch_add(1, Ordering::SeqCst);
@@ -487,7 +509,7 @@ impl Provider for KitInstance {
         })
     }
 
-    fn outcome<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<Option<Returned>, Fault>> {
+    fn outcome<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<Option<ToolOutcome>, Fault>> {
         Box::pin(async move {
             let kit = &self.0;
             kit.outcome_asked
@@ -506,7 +528,7 @@ impl Provider for KitInstance {
         })
     }
 
-    fn settled<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<Returned, Fault>> {
+    fn settled<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<ToolOutcome, Fault>> {
         Box::pin(async move {
             let kit = &self.0;
             loop {
@@ -661,6 +683,7 @@ pub fn profile() -> Profile {
             tool_calls: 50,
             elapsed_ms: 3_600_000,
             output_bytes: 10 << 20,
+            model_attempts: std::num::NonZeroU32::new(3).unwrap(),
             context_tokens: None,
             cost: None,
         },
@@ -680,6 +703,17 @@ pub fn profile() -> Profile {
         idle_ms: None,
         pending_ms: None,
     }
+}
+
+/// A directory of this user alone, as a work root is (AGENT-37).
+pub fn private_directory() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().unwrap()
 }
 
 /// A profile's entry for a kit provider.
@@ -703,7 +737,7 @@ pub fn entry(name: &str, trust: TrustKind) -> ProviderEntry {
 pub fn part(role: PromptRole, text: &str) -> PromptPart {
     PromptPart {
         role,
-        text: text.into(),
+        content: text.into(),
         label: None,
         evidence: None,
     }
@@ -711,22 +745,25 @@ pub fn part(role: PromptRole, text: &str) -> PromptPart {
 
 /// The evidence a surface binds for a direct command of `text`.
 pub fn evidence(surface: &str, text: &str) -> PromptEvidence {
-    kernel::PromptSlotBound {
-        source: "prompt".into(),
-        influence: kernel::PromptSlotInfluence {
-            role: kernel::PromptSlotRole::DirectCommand,
+    static CAPTURES: AtomicU64 = AtomicU64::new(0);
+    let capture = format!("capture-{}", CAPTURES.fetch_add(1, Ordering::Relaxed));
+    captured(surface, text, &capture)
+}
+
+/// The evidence of the capture `capture` of `text` on `surface`.
+pub fn captured(surface: &str, text: &str, capture: &str) -> PromptEvidence {
+    PromptEvidence::direct_command(
+        CapturedCommand {
+            source: "prompt".into(),
             kernel_name: "kernel".into(),
             surface: surface.into(),
             subject: "alice".into(),
-            event_id: None,
+            capture: capture.into(),
             slot_digest: [7; 32],
-            value_digest: digest_bytes(text.as_bytes()),
-            snapshot_digest: None,
-            target_path: None,
+            label: Label::default(),
         },
-        label: kernel::Label::default(),
-    }
-    .into()
+        text,
+    )
 }
 
 /// A direct command with evidence from the surface `console`, which the
@@ -734,10 +771,53 @@ pub fn evidence(surface: &str, text: &str) -> PromptEvidence {
 pub fn command(text: &str) -> PromptPart {
     PromptPart {
         role: PromptRole::DirectCommand,
-        text: text.into(),
+        content: text.into(),
         label: None,
         evidence: Some(evidence("console", text)),
     }
+}
+
+/// Starts `future` as a request of a caller that arrives now. The future is
+/// polled once here, so what it does before it first waits is done when
+/// this returns, and a task of the test's runtime carries it to its end.
+pub fn arrive<T: Send + 'static>(
+    future: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let mut future = Box::pin(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(value) => tokio::spawn(async move { value }),
+        std::task::Poll::Pending => tokio::spawn(future),
+    }
+}
+
+/// The tasks that carry a caller's messages, each with what the harness
+/// answered.
+pub type Messages = Arc<Mutex<Vec<tokio::task::JoinHandle<Result<(), harness_records::Failure>>>>>;
+
+/// Sends `parts` to the session's run in flight when the scripted gateway
+/// receives its next request: after that request was built, and before the
+/// run reads the response. Returns the tasks that carry the messages.
+pub fn message_at_next_request(
+    world: &World,
+    session: &SessionId,
+    parts: Vec<PromptPart>,
+) -> Messages {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let tasks = sent.clone();
+    let harness = world.harness.clone();
+    let session = session.clone();
+    let parts = Mutex::new(Some(parts));
+    *world.script.on_request.lock().unwrap() = Some(Box::new(move |_| {
+        let Some(parts) = parts.lock().unwrap().take() else {
+            return;
+        };
+        let (harness, session) = (harness.clone(), session.clone());
+        tasks.lock().unwrap().push(arrive(async move {
+            harness.message(&session, parts, &Label::default()).await
+        }));
+    }));
+    sent
 }
 
 /// A harness over a store in a directory of its own.
@@ -773,7 +853,7 @@ impl World {
             options: Options::default(),
         };
         change(&mut config);
-        let directory = tempfile::tempdir().unwrap();
+        let directory = private_directory();
         let root = directory.path().to_owned();
         let config = Arc::new(config);
         let clock = Arc::new(TestClock {
@@ -802,7 +882,7 @@ impl World {
         // The store is opened by one process at a time, so the old one is
         // dropped before the new one is opened.
         let (store, harness) = {
-            let placeholder = tempfile::tempdir().unwrap();
+            let placeholder = private_directory();
             let (store, harness) = assemble(
                 placeholder.path(),
                 &self.config,
@@ -854,6 +934,7 @@ impl World {
             caller: None,
             workspace: "/workspace".into(),
             salt: Some([9; 32]),
+            child_profiles: BTreeMap::new(),
         }
     }
 

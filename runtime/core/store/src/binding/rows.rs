@@ -595,13 +595,37 @@ impl Writer<'_> {
 
     /// Inserts or replaces a row and clears its prior exact deadline bindings.
     pub fn upsert(&self, relation: RelationKey, row: &Row) -> Result<()> {
+        self.write_row(relation, row, None)
+    }
+
+    /// Inserts a row absent in the sequencer snapshot. The primary key
+    /// checks absence again inside the writer transaction.
+    pub(crate) fn insert_new(
+        &self,
+        relation: RelationKey,
+        row: &Row,
+        sql: &mut String,
+    ) -> Result<()> {
+        self.write_row(relation, row, Some(sql))
+    }
+
+    fn write_row(
+        &self,
+        relation: RelationKey,
+        row: &Row,
+        insert: Option<&mut String>,
+    ) -> Result<()> {
         self.row_operation(|| {
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();
             if aggregates || files {
-                let prior = self.get(relation, &row.id)?;
+                let prior = if insert.is_none() {
+                    self.get(relation, &row.id)?
+                } else {
+                    None
+                };
                 if files {
                     super::files::change(self.db, prior.as_ref(), Some(row))?;
                 }
@@ -609,7 +633,7 @@ impl Writer<'_> {
                     self.update_aggregates(relation, prior.as_ref(), Some(row))?;
                 }
             }
-            upsert(self.db, self.catalog, &table, &table, schema, row)?;
+            write_values(self.db, self.catalog, &table, &table, schema, row, insert)?;
             clear_row_deadlines(self.db, relation, &row.id)
         })
     }
@@ -844,6 +868,18 @@ pub(super) fn upsert(
     schema: &Schema,
     row: &Row,
 ) -> Result<()> {
+    write_values(db, catalog, relation, table, schema, row, None)
+}
+
+fn write_values(
+    db: &Database,
+    catalog: &Catalog,
+    relation: &str,
+    table: &str,
+    schema: &Schema,
+    row: &Row,
+    insert: Option<&mut String>,
+) -> Result<()> {
     if row
         .fields
         .keys()
@@ -880,14 +916,15 @@ pub(super) fn upsert(
         Some(hash)
     };
     let payload = layout.encode(&packed, &mut externalize)?;
-    let change_blobs = schema
-        .fields
-        .values()
-        .any(|field| field.column && field.kind.external_column())
-        || catalog
-            .layouts
+    let change_blobs = insert.is_none()
+        && (schema
+            .fields
             .values()
-            .any(|(owner, layout)| owner == relation && !layout.fields().is_empty());
+            .any(|field| field.column && field.kind.external_column())
+            || catalog
+                .layouts
+                .values()
+                .any(|(owner, layout)| owner == relation && !layout.fields().is_empty()));
     let prior = if change_blobs {
         previous_row(db, table, &row.id, schema)?
     } else {
@@ -982,6 +1019,18 @@ pub(super) fn upsert(
         }
     }
 
+    if let Some(sql) = insert {
+        if sql.is_empty() {
+            let columns = schema.value_columns();
+            *sql = format!(
+                "INSERT INTO {table} ({}) VALUES ({})",
+                columns.join(", "),
+                vec!["?"; columns.len()].join(", ")
+            );
+        }
+        db.execute(sql, params_from_iter(values))?;
+        return Ok(());
+    }
     let columns = schema.value_columns();
     let placeholders = vec!["?"; columns.len()].join(", ");
     let updates = columns[1..]

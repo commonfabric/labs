@@ -1,104 +1,123 @@
-/**
- * An editable list of text items, each with an input to change its text and a
- * Remove button, plus a message box that appends new items.
- * Demonstrates mutating an array held in a `Writable`: pushing from a
- * `cf-message-input`, replacing an item from `cf-input`, and removing an item
- * by matching it with `equals()` before `toSpliced`.
- */
-import { Default, handler, NAME, pattern, UI, Writable } from "commonfabric";
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** Edits one row at a time while preserving the identity of equal-looking items. */
+
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type PerSession,
+  UI,
+} from "@commonfabric/pattern-language";
 
 interface Item {
-  text: string | Default<"">;
+  text: Default<string, "">;
 }
 
-interface InputSchema {
-  title: string | Default<"untitled">;
-  items: Item[] | Default<[]>;
-}
-
-type InputEventType = {
-  detail: {
-    message: string;
-  };
+type Input = {
+  title: Default<string, "untitled">;
+  items: Default<Item[], []>;
+  draft: PerSession<Default<string, "">>;
+  // Positions start at one. A removal invalidates pending edits in every session.
+  selected: PerSession<Default<number, 0>>;
+  selectedRevision: PerSession<Default<number, 0>>;
+  revision: Default<number, 0>;
 };
 
-interface ListState {
-  items: Writable<Item[]>;
-}
+// deno-lint-ignore ban-types -- Submit reads the current draft.
+type Click = {};
 
-const addItem = handler<InputEventType, ListState>(
-  (event: InputEventType, state: ListState) => {
-    state.items.push({ text: event.detail.message });
-  },
-);
+const addItem = handler<{ detail: { message: string } }, Input>((e, s) => {
+  s.items.push({ text: e.detail.message });
+});
 
-const removeItem = handler<
-  unknown,
-  { items: Writable<Array<Writable<Item>>>; item: Writable<Item> }
->((_event, { items, item }) => {
-  const currentItems = items.get();
-  const index = currentItems.findIndex((el) => el.equals(item));
-  if (index >= 0) {
-    items.set(currentItems.toSpliced(index, 1));
+const draft = handler<{ value: string }, Input>((e, s) => {
+  s.draft = e.value;
+});
+
+const send = handler<Click, Input>((_, s) => {
+  s.items.push({ text: s.draft });
+  s.draft = "";
+});
+
+const select = handler<{ item: Item }, Input>(({ item }, s) => {
+  if (s.items.includes(item)) {
+    s.selected = s.items.indexOf(item) + 1;
+    s.selectedRevision = s.revision;
   }
 });
 
-const updateItem = handler<
-  { detail: { value: string } },
-  { items: Writable<Item[]>; index: number }
->(({ detail: { value } }, { items, index }) => {
-  const itemsCopy = items.get().slice();
-  if (index >= 0 && index < itemsCopy.length) {
-    itemsCopy[index] = { text: value };
-    items.set(itemsCopy);
+const updateItem = handler<{ value: string }, Input>(({ value }, s) => {
+  if (s.selected === 0 || s.selectedRevision !== s.revision) {
+    throw new Error("Select an item to edit.");
+  }
+  const target = s.items.at(s.selected - 1);
+  if (target === undefined) throw new Error("Item unavailable.");
+  target.text = value;
+  s.selected = 0;
+});
+
+const removeItem = handler<{ item: Item }, Input>(({ item }, s) => {
+  if (s.items.includes(item)) {
+    s.items.remove(item);
+    s.revision += 1;
   }
 });
 
-export default pattern<InputSchema>(({ title, items }) => {
+/** Appends through Send or addItem, and edits the selected row on change. */
+export const EditableList = pattern((s: PatternState<Input>) => {
+  const active = s.selectedRevision === s.revision && s.selected > 0
+    ? s.items.at(s.selected - 1)
+    : undefined;
+  const choose = select(s);
+  const remove = removeItem(s);
+  const edit = updateItem(s);
   return {
-    [NAME]: title,
+    name: s.title,
+    title: s.title,
+    items: s.items.map((item) => ({ text: item.text })),
+    addItem: addItem(s),
+    updateItem: edit,
     [UI]: (
-      <div style={{ padding: "1rem", maxWidth: "600px" }}>
-        <h3>{title}</h3>
+      <section style="display:grid;gap:1rem;max-width:38rem;padding:1rem">
+        <h3 role="heading">{s.title}</h3>
         <p>Editable Array with Remove</p>
-        <div
-          style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}
-        >
-          {items.map((item, index) => (
-            <div
-              key={index}
-              style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}
+        {s.items.map((item) => (
+          <div style="display:flex;gap:0.5rem">
+            <button
+              type="button"
+              aria-label={`Edit ${s.items.indexOf(item) + 1}: ${item.text}`}
+              onClick={() => choose({ item })}
             >
-              <cf-button
-                variant="destructive"
-                size="sm"
-                onClick={removeItem({ items, item })}
-              >
-                Remove
-              </cf-button>
-              <div style={{ flex: 1 }}>
-                <cf-input
-                  value={item.text}
-                  oncf-change={updateItem({ items, index })}
-                  placeholder="Enter text..."
-                />
-              </div>
-            </div>
-          ))}
-        </div>
-        <div style={{ marginTop: "1rem" }}>
-          <cf-message-input
-            name="Send"
-            placeholder="Type a message..."
-            appearance="rounded"
-            oncf-send={addItem({ items })}
-          />
-        </div>
-      </div>
+              Edit
+            </button>
+            <input
+              aria-label={`Item ${s.items.indexOf(item) + 1}: ${item.text}`}
+              value={item.text}
+              disabled={item !== active}
+              onChange={item === active ? edit : undefined}
+            />
+            <button
+              type="button"
+              aria-label={`Remove ${s.items.indexOf(item) + 1}: ${item.text}`}
+              onClick={() => remove({ item })}
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+        <input
+          placeholder="Type a message..."
+          aria-label="Message"
+          value={s.draft}
+          onChange={draft(s)}
+        />
+        <button type="button" onClick={send(s)}>Send</button>
+      </section>
     ),
-    title,
-    items,
-    addItem: addItem({ items }),
-    updateItem,
   };
 });
+
+export default EditableList;

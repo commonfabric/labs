@@ -1,8 +1,12 @@
+import { createRuntime } from "../tasks/connector-tests/runtime.ts";
+import { resolveLocalProgram } from "@commonfabric/runner/local-program.deno";
 import { expect } from "@std/expect";
 import { dirname, resolve } from "@std/path";
 
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { describe, it } from "@commonfabric/test-support/test";
+
+import { bundleIframeGuest } from "../tasks/iframe-guest-bundles.ts";
 
 const ROOT = resolve(import.meta.dirname!, "..");
 const SCRIPT = resolve(import.meta.dirname!, "write-iframe-wrapper.ts");
@@ -55,21 +59,31 @@ async function generate(
   ]);
 }
 
-/** Runs this checkout's `cf check` on `entry`, in a program rooted at `root`. */
-async function cfCheck(entry: string, root: string, ...args: string[]) {
-  return await runDeno((lockPath) => [
-    "run",
-    "--allow-all",
-    "--frozen=true",
-    "--lock",
-    lockPath,
-    resolve(ROOT, "runtime/cli/launcher.ts"),
-    "check",
-    entry,
-    "--root",
-    root,
-    ...args,
-  ]);
+/** Compile a Cell wrapper with the same harness that evaluates its exports. */
+async function checkWrapper(entry: string, root: string, evaluate = true) {
+  const runtime = await createRuntime();
+  try {
+    const engine = runtime.harness;
+    const program = await resolveLocalProgram(
+      (resolver) => engine.resolve(resolver),
+      { main: entry, root },
+    );
+    const { id, graph, mainSpecifier } = await engine.compileToRecordGraph(
+      program,
+      { noCheck: false },
+    );
+    const output = [...graph.compiledBodies.values()].join("\n");
+    if (!evaluate) return { output, pattern: undefined };
+    const { main } = await engine.evaluateRecordGraph(
+      id,
+      graph,
+      mainSpecifier,
+      program,
+    );
+    return { output, pattern: JSON.stringify(main?.default ?? main, null, 2) };
+  } finally {
+    await runtime.dispose();
+  }
 }
 
 const contractPrefix = `
@@ -144,7 +158,10 @@ export const IFRAME_PATTERN = { name: "ReactGuest" } as const;
       );
       await Deno.writeTextFile(
         guest,
-        `import React from "npm:react@19.2.8";
+        `/** @jsxRuntime classic */
+/** @jsx React.createElement */
+/** @jsxFrag React.Fragment */
+import React from "npm:react@19.2.8";
 import { createRoot } from "npm:react-dom@19.2.8/client";
 createRoot(document.querySelector("#root")!).render(
   <button type="button">React {React.version}</button>,
@@ -152,7 +169,7 @@ createRoot(document.querySelector("#root")!).render(
 `,
       );
 
-      const result = await generate(contract, guest, out, "--react");
+      const result = await generate(contract, guest, out);
 
       expect(result.code, decoder.decode(result.stderr)).toBe(0);
       const bundle = await Deno.readTextFile(resolve(directory, "guest.js"));
@@ -161,6 +178,35 @@ createRoot(document.querySelector("#root")!).render(
     } finally {
       await removeDirectory(directory);
     }
+  });
+
+  it("writes the bundle every guest bundle is built as", async () => {
+    // `check-iframe-bundles` rebuilds a generated wrapper's bundle with the
+    // shared build rather than with this script, so the two have to agree
+    // byte for byte. The guest declares a disposable with `using`, which a
+    // build lowering to an earlier language version writes differently.
+
+    await inTemporaryDirectory("pattern-iframe-bundle-", async (directory) => {
+      const { contract, guest, out, script } = await writeFixture(
+        directory,
+        `{ name: "BundledGuest" }`,
+      );
+      await Deno.writeTextFile(
+        guest,
+        `{
+  using _ = { [Symbol.dispose]() { document.title = "done"; } };
+  document.body.textContent = "guest";
+}
+`,
+      );
+
+      const result = await generate(contract, guest, out);
+
+      expect(result.code, decoder.decode(result.stderr)).toBe(0);
+      expect(await Deno.readFile(script)).toEqual(
+        await bundleIframeGuest(guest),
+      );
+    });
   });
 
   it("keeps state and output scoped to the active viewer", async () => {
@@ -214,7 +260,7 @@ export const IFRAME_PATTERN = {
   // spelling of `Default<T, typeof DEFAULT_T>` over a const imported from the
   // contract, and the generator's handling of that spelling is pinned in
   // base/schema-generator/test/schema/default-union.test.ts. This test is
-  // the end-to-end wiring check — generate, compile with `cf check`, read the
+  // the end-to-end wiring check — generate, compile with the Cell harness, read the
   // defaults back — so a change on either side that stops them arriving is
   // caught here even when the wrapper text still looks right.
   //
@@ -282,12 +328,7 @@ export const IFRAME_PATTERN = {
         const result = await generate(contract, guest, out);
         expect(result.code, decoder.decode(result.stderr)).toBe(0);
 
-        const check = await cfCheck(out, directory, "--no-run", "--json");
-        expect(check.code, decoder.decode(check.stderr)).toBe(0);
-        const compiled = JSON.parse(decoder.decode(check.stdout)) as {
-          files: { output: string }[];
-        };
-        const output = compiled.files[0].output;
+        const { output } = await checkWrapper(out, directory, false);
         const main = output.slice(output.indexOf("exports.default"));
         expect(compiledDefault(main, "input")).toBe(
           '"default": { heading: "Test", tags: [] }',
@@ -357,8 +398,7 @@ export const IFRAME_PATTERN = {
         expect(bundle).toContain("import(");
         expect(await Deno.readTextFile(html)).toBe(document);
 
-        const check = await cfCheck(out, directory);
-        expect(check.code, decoder.decode(check.stderr)).toBe(0);
+        await checkWrapper(out, directory);
       },
     );
   });
@@ -557,8 +597,7 @@ export const IFRAME_PATTERN = {
 
       // The wrapper is only as good as its compile: the context names one
       // cell twice, and the kind `presence` has to be one `cf-iframe` takes.
-      const check = await cfCheck(out, directory, "--no-run");
-      expect(check.code, decoder.decode(check.stderr)).toBe(0);
+      await checkWrapper(out, directory, false);
     } finally {
       await removeDirectory(directory);
     }
@@ -675,8 +714,7 @@ export default pattern(() => {
 });
 `,
       );
-      const check = await cfCheck(parent, directory, "--no-run");
-      expect(check.code, decoder.decode(check.stderr)).toBe(0);
+      await checkWrapper(parent, directory, false);
     } finally {
       await removeDirectory(directory);
     }
@@ -904,8 +942,7 @@ export const IFRAME_PATTERN = {
       );
 
       // Running the wrapper reads the document by the path it names.
-      const check = await cfCheck(out, directory);
-      expect(check.code, decoder.decode(check.stderr)).toBe(0);
+      await checkWrapper(out, directory);
     });
   });
 
@@ -1020,9 +1057,8 @@ export const IFRAME_PATTERN = {
           );
           expect(generated).toContain("          assets={GUEST_ASSETS}\n");
           // Evaluating the wrapper lists the directory and reads each asset.
-          const check = await cfCheck(out, directory, "--pattern-json");
-          expect(check.code, decoder.decode(check.stderr)).toBe(0);
-          expect(decoder.decode(check.stdout)).toContain(
+          const { pattern } = await checkWrapper(out, directory);
+          expect(pattern).toContain(
             '"glaze": "data:image/png;base64,iVBORw=="',
           );
         },
@@ -1061,8 +1097,7 @@ export const IFRAME_PATTERN = {
 };
 `);
           expect(generated).toContain("          assets={GUEST_ASSETS}\n");
-          const check = await cfCheck(out, directory);
-          expect(check.code, decoder.decode(check.stderr)).toBe(0);
+          await checkWrapper(out, directory);
         },
       );
     });

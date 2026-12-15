@@ -5,22 +5,29 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
+import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
 import { type CfcConfClause, normalizeClause } from "@commonfabric/runner/cfc";
 
 import {
   type BrowsingAccess,
   BrowsingAnswerSlot,
 } from "../../src/browsing/access.ts";
-import type {
-  BrowsingAgentSpec,
-  RunBrowsingAgent,
+import {
+  type BrowsingAgentSpec,
+  consentChoicesOf,
+  type RunBrowsingAgent,
 } from "../../src/browsing/agents.ts";
+import { ReadingSlot } from "../../src/browsing/reading.ts";
 import { MemoryScopeRecord } from "../../src/browsing/scope-record.ts";
 import {
   BrowsingSessions,
   type BrowsingSessionsOptions,
 } from "../../src/browsing/sessions.ts";
-import { webAccountDataConfidentiality } from "../../src/cfc-browsing.ts";
+import {
+  browsingPageCaveat,
+  releasedToSiteAtom,
+  webAccountDataConfidentiality,
+} from "../../src/cfc-browsing.ts";
 import { CfHarnessEngine } from "../../src/engine.ts";
 import type { SandboxRuntime } from "../../src/sandbox/types.ts";
 import { FakeBrowserHost } from "../browsing/fake-browser-host.ts";
@@ -72,7 +79,7 @@ describe("ask-agent", () => {
       value: spec.role === "checker"
         ? spec.checker === "goal"
         : spec.role === "consent-checker"
-        ? true
+        ? consentChoicesOf(spec.consent)[0].name
         : 7,
       confidentiality: [],
     });
@@ -337,6 +344,147 @@ describe("ask-agent", () => {
       expect(host.actionsOn(shop).at(-1)).toBe("handoff");
       person.answer();
       await handOff;
+    });
+  });
+
+  describe("in a reading run", () => {
+    const OWNER = { type: CFC_ATOM_TYPE.User, subject: PERSON };
+
+    /** The need's text, released to the shop's site. */
+    const NEED_TEXT: CfcConfClause[] = [
+      { anyOf: [OWNER, releasedToSiteAtom(PERSON, SHOP)] },
+      browsingPageCaveat("https://elsewhere.example"),
+    ];
+
+    /** A reading run's main agent at the shop, which holds the need's text. */
+    const reading = (what?: string): {
+      browsing: BrowsingAccess;
+      slot: ReadingSlot;
+    } => {
+      const slot = new ReadingSlot(SHOP, NEED_TEXT, what);
+      return { browsing: { role: "main", sessions, reading: slot }, slot };
+    };
+
+    it("starts a reader that may scroll, since the only released value it holds is the need's text, and keeps its answer for give_value", async () => {
+      const shop = await open("locked-down", `${SHOP}/`);
+      const { browsing, slot } = reading();
+
+      const { output } = await engineFor(browsing, {
+        holding: NEED_TEXT,
+        runner: passing,
+      }).invokeBuiltinTool("ask_agent", question(shop));
+
+      expect(asked).toMatchObject([{ role: "reader", scrolls: true }]);
+      expect(output).toMatchObject({ status: "answered", value: 7 });
+      expect(slot.answer(output.outputId)).toEqual({
+        value: 7,
+        confidentiality: [],
+        subagent: "run-child",
+      });
+    });
+
+    it("starts a reader that does not scroll outside a reading run, and keeps no answer", async () => {
+      const shop = await open("locked-down", `${SHOP}/`);
+
+      await engineFor(main(), { holding: NEED_TEXT, runner: passing })
+        .invokeBuiltinTool("ask_agent", question(shop));
+
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toMatchObject({ role: "reader" });
+      expect(asked[0]).not.toHaveProperty("scrolls");
+    });
+
+    it("hands a logged-in agent the need's text in place of its reference, and refuses any other value", async () => {
+      const shop = await open("locked-down", `${SHOP}/`);
+      const what = sessions.mintRef({
+        kind: "value",
+        value: "the membership number",
+        content: JSON.stringify("the membership number"),
+        description: "what the need asks for",
+        confidentiality: NEED_TEXT,
+        release: { site: SHOP, by: "stated-need", intentId: "intent-1" },
+      });
+      const other = sessions.mintRef({
+        kind: "value",
+        value: "M-1",
+        content: JSON.stringify("M-1"),
+        description: "a hit",
+        confidentiality: NEED_TEXT,
+        release: { site: SHOP, by: "called-for", intentId: "intent-1" },
+      });
+      const { browsing } = reading(what);
+      const engine = engineFor(browsing, { runner: passing });
+
+      const refused = await engine.invokeBuiltinTool("ask_agent", {
+        ...question(shop),
+        values: [other],
+      });
+      const handed = await engine.invokeBuiltinTool("ask_agent", {
+        ...question(shop),
+        question: `Find ${what} on the page.`,
+        values: [what],
+      });
+
+      expect(refused.output).toMatchObject({
+        status: "error",
+        code: "not_allowed",
+      });
+      expect(handed.output).toMatchObject({ status: "answered" });
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toMatchObject({
+        role: "reader",
+        scrolls: true,
+        shown: NEED_TEXT,
+      });
+      expect(asked[0].question).toContain(
+        `${what}: "the membership number"`,
+      );
+    });
+
+    it("asks no research agent", async () => {
+      const web = await open("read-only", "https://search.example/");
+      const { browsing } = reading();
+
+      const { output } = await engineFor(browsing, { runner: passing })
+        .invokeBuiltinTool("ask_agent", {
+          role: "research",
+          session: web,
+          question: "Where is the shop?",
+          answer: { type: "boolean" },
+        });
+
+      expect(output).toMatchObject({ status: "error", code: "not_allowed" });
+      expect(asked).toEqual([]);
+    });
+
+    it("refuses a research agent without waiting for the person to answer what they are asked in the session", async () => {
+      const shop = await open("locked-down", `${SHOP}/`);
+      const person = host.keepPersonWaiting();
+      const handOff = sessions.perform(shop, {
+        action: "handoff",
+        reason: "choice",
+      });
+      await person.asked;
+      const settled: string[] = [];
+      const asking = engineFor(reading().browsing, { runner: passing })
+        .invokeBuiltinTool("ask_agent", {
+          role: "research",
+          session: shop,
+          question: "Where is the shop?",
+          answer: { type: "boolean" },
+        }).then(({ output }) => {
+          settled.push("refused");
+          person.answer();
+          return output;
+        });
+      const answered = handOff.then(() => settled.push("answered"));
+
+      expect(await asking).toMatchObject({
+        status: "error",
+        code: "not_allowed",
+      });
+      await answered;
+      expect(settled).toEqual(["refused", "answered"]);
     });
   });
 });

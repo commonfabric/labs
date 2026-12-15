@@ -44,7 +44,7 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 pub(super) use read::Read;
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 /// Occurrence flags are scoped to a single authenticated connection.
 pub(super) type SessionColumns = BTreeMap<
@@ -53,7 +53,9 @@ pub(super) type SessionColumns = BTreeMap<
 >;
 
 pub(super) struct Worker {
-    mounts: std::cell::RefCell<ui::Mounts>,
+    assets: RefCell<Option<crate::http::RetainedPlans>>,
+    executable: RefCell<Option<Executable>>,
+    mounts: RefCell<ui::Mounts>,
     pub homes: crate::exec_core::roots::Homes,
     identity: SpaceIdentity,
     admission: Option<ReadAdmission>,
@@ -64,7 +66,39 @@ pub(super) struct Worker {
     composition: super::CompositionPolicy,
 }
 
+struct Executable {
+    hash: PlanHash,
+    bytes: Vec<u8>,
+    plan: Arc<ExecutablePlan>,
+}
+
 impl Worker {
+    /// Each resident space retains only its most recent immutable code.
+    pub(super) fn executable(&self, hash: PlanHash, bytes: Vec<u8>) -> Option<Arc<ExecutablePlan>> {
+        let mut cached = self.executable.borrow_mut();
+        if let Some(entry) = cached.as_ref()
+            && entry.hash == hash
+            && entry.bytes == bytes
+        {
+            return Some(entry.plan.clone());
+        }
+        let plan = decode_executable(&bytes).ok()?;
+        if executable_hash(&plan).ok()? != hash {
+            return None;
+        }
+        let plan = Arc::new(plan);
+        *cached = Some(Executable {
+            hash,
+            bytes,
+            plan: plan.clone(),
+        });
+        Some(plan)
+    }
+
+    fn assets(&self, store: &Store, hash: PlanHash) -> HostResult<Arc<crate::http::PlanAssets>> {
+        crate::http::PlanAssets::load_retained(store, hash, &mut self.assets.borrow_mut())
+    }
+
     fn reserved(&mut self) -> HostResult<&mut ReadAdmission> {
         self.admission
             .as_mut()
@@ -88,6 +122,8 @@ impl Worker {
         // needs no new ingress, and other writers may advance the bound.
         reservations(store)?;
         Ok(Self {
+            assets: Default::default(),
+            executable: Default::default(),
             mounts: Default::default(),
             homes: Default::default(),
             identity: store.space_identity()?,
@@ -103,6 +139,7 @@ impl Worker {
 }
 
 struct Projection {
+    configured: bool,
     origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     borrowed: std::collections::BTreeSet<RelationId>,
     external_fields: std::collections::BTreeSet<FieldUse>,
@@ -270,7 +307,18 @@ impl Execution<'_> {
             .ok()?;
         let mut store = store.ok()?;
         let mut rows = vec![];
-        let configured = installed.ui.as_ref().is_some_and(Ui::configured);
+        // Headless verbs address the same storage as the mounted template.
+        // Looking up its bindings here does not give the verb UI evidence.
+        let root = if installed.ui.is_none()
+            && installed.branch.is_none()
+            && let Some(core) = self.core
+        {
+            Some(Ui::load(core.store(), plan, instance)?).filter(Ui::configured)
+        } else {
+            None
+        };
+        let ui = installed.ui.as_ref().or(root.as_ref());
+        let configured = ui.is_some_and(Ui::configured);
         let owns = |relation: RelationId, id| {
             let scope = plan.relations[&relation].scope;
             if configured {
@@ -617,7 +665,7 @@ impl Execution<'_> {
         }
         if !configured && inputs::uses_roles(plan) {
             inputs::bind_roles(plan, &bindings, &mut policy, &store, actor)?;
-        } else if let Some(ui) = &installed.ui {
+        } else if let Some(ui) = ui {
             ui.bind(plan, &mut policy, &store, actor)?;
         } else if inputs::uses_principal(plan)
             || plan
@@ -641,6 +689,17 @@ impl Execution<'_> {
                 &labels.public(),
             )?;
         }
+        if configured {
+            crate::exec_core::user_singletons(
+                &self.application.identity,
+                plan,
+                &policy,
+                actor,
+                &store,
+                &mut rows,
+            )
+            .ok()?;
+        }
         let mut external_fields = std::collections::BTreeSet::new();
         for input in external {
             let address = policy.inputs.get(&input)?;
@@ -652,7 +711,7 @@ impl Execution<'_> {
             target.row.fields.insert(address.field.0, v.value.clone());
             target.row.field_labels.insert(address.field.0, v.label);
         }
-        let local = if installed.ui.is_some() && skip {
+        let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
             ui::local_rows(plan, &policy, &rows)
         } else {
             vec![]
@@ -742,8 +801,10 @@ impl Execution<'_> {
             // Home parameters as it does for the view itself.
             let assets;
             let verified = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
-                assets =
-                    crate::http::PlanAssets::from_store(self.core?.store(), installed.hash).ok()?;
+                assets = self
+                    .application
+                    .assets(self.core?.store(), installed.hash)
+                    .ok()?;
                 assets.root(installed.hash)?.installed.verified()
             } else {
                 commonfabric_core_verify::verify_plan(plan).ok()?
@@ -839,6 +900,7 @@ impl Execution<'_> {
             policy.access.display.push(fact);
         }
         Some(Projection {
+            configured,
             origins,
             borrowed,
             external_fields,

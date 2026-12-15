@@ -1,9 +1,9 @@
 //! The failures the loop itself states, and what stops a run.
 
-use harness_records::{Boundary, Class, Failure, LimitName, Owed};
+use harness_records::{Boundary, Class, Failure, LimitName, LoopClass, Owed};
 use harness_store::StoreError;
 
-use crate::{owed_to_records::class, provider::Fault};
+use crate::provider::Fault;
 
 /// What stops a run before its model has finished the turn.
 #[derive(Debug)]
@@ -12,14 +12,15 @@ pub(crate) enum Stop {
     Fail(Failure),
     /// The run was canceled.
     Cancel,
-    /// The store failed, so the run can record nothing more. A later process
-    /// resumes it from what is durable.
-    Store(StoreError),
+    /// The store failed, in the run or in a child the run carries, so the
+    /// run records nothing more. A later process resumes it from what is
+    /// durable (AGENT-43, AGENT-47). The failure states the store's.
+    Store(Failure),
 }
 
 impl From<StoreError> for Stop {
     fn from(error: StoreError) -> Self {
-        Self::Store(error)
+        Self::Store(store(error))
     }
 }
 
@@ -46,12 +47,22 @@ pub(crate) fn failure(class: Class, boundary: Boundary, message: impl Into<Strin
         detail: None,
         limit: None,
         owed: Vec::new(),
+        field: None,
     }
 }
 
 /// A configuration that cannot be used (AGENT-6).
 pub(crate) fn configuration(message: impl Into<String>) -> Failure {
     failure(Class::configuration(), Boundary::Configuration, message)
+}
+
+/// A configuration that cannot be used, for the field `field` of the
+/// profile or of the request to open a session (RUN-14).
+pub(crate) fn configuration_at(field: impl Into<String>, message: impl Into<String>) -> Failure {
+    Failure {
+        field: Some(field.into().into_boxed_str()),
+        ..configuration(message)
+    }
 }
 
 /// What a caller asked for cannot be done as asked.
@@ -63,7 +74,11 @@ pub(crate) fn caller(class: Class, message: impl Into<String>) -> Failure {
 pub(crate) fn store(error: StoreError) -> Failure {
     Failure {
         detail: Some(error.to_string()),
-        ..failure(class::store(), Boundary::Store, "The store failed.")
+        ..failure(
+            LoopClass::Store.into(),
+            Boundary::Store,
+            "The store failed.",
+        )
     }
 }
 
@@ -72,8 +87,8 @@ pub(crate) fn limit(name: LimitName) -> Failure {
     Failure {
         limit: Some(name),
         ..failure(
-            class::limit(),
-            Boundary::Configuration,
+            LoopClass::Limit.into(),
+            Boundary::Run,
             "The run reached one of its limits.",
         )
     }
@@ -84,8 +99,8 @@ pub(crate) fn owed(owed: Vec<Owed>) -> Failure {
     Failure {
         owed,
         ..failure(
-            class::owed(),
-            Boundary::Configuration,
+            LoopClass::Owed.into(),
+            Boundary::Run,
             "The model stopped while the run owed something.",
         )
     }
@@ -96,7 +111,7 @@ pub(crate) fn corrupt(what: impl Into<String>) -> Failure {
     Failure {
         detail: Some(what.into()),
         ..failure(
-            class::store(),
+            LoopClass::Store.into(),
             Boundary::Store,
             "A record of the session cannot be read.",
         )

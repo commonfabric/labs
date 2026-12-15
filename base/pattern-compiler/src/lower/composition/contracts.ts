@@ -102,6 +102,13 @@ export function contracts(
     }
     return result;
   };
+  function internContract(contract: MinimumInterface) {
+    const key = canonicalKey(contract);
+    const id = ids.get(key) ?? ids.size;
+    ids.set(key, id);
+    table.set(id, contract);
+    return id;
+  }
   function resolve(type: ts.Type, node: ts.Node) {
     const prior = typeIds.get(type);
     if (prior !== undefined) return { id: prior };
@@ -123,16 +130,14 @@ export function contracts(
       queries,
       allowSkip: false,
     };
-    const key = canonicalKey(contract);
-    const id = ids.get(key) ?? ids.size;
+    const id = internContract(contract);
     typeIds.set(type, id);
-    ids.set(key, id);
-    table.set(id, contract);
     return { id };
   }
   return {
     table,
     resolve,
+    internContract,
     register: (type: ts.Type, id: number) => typeIds.set(type, id),
   };
 }

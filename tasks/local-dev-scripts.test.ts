@@ -225,6 +225,7 @@ async function startWithFakeServers(
   const commands = (options.commands ?? startLocalDevCommands)(ports);
   const env = {
     ...inheritedEnv(["HOME", "DENO_DIR"]),
+    CELL_CLI: path.join(binDir, "deno"),
     ...commands.env,
     ...options.env,
     CF_HARNESS_CONSOLE_PORT: String(ports.console),

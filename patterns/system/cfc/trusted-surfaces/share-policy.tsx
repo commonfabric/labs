@@ -1,109 +1,117 @@
-import {
-  computed,
-  handler,
-  NAME,
-  pattern,
-  Stream,
-  type TrustedActionWrite,
-  UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
 
+/** Trusted Share Policy Surface with a signed action for each protected write. */
+
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type TrustedActionWriteWithIntegrity,
+  UI,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+import type { Click } from "./click.ts";
+
+/** Identity of the reviewed surface. */
 export const TRUSTED_SHARE_POLICY_SURFACE = "TrustedSharePolicySurface";
 
+/** Action signed for `saveSharePolicy`. */
 const SAVE_SHARE_POLICY_ACTION = "TrustedSaveSharePolicy";
 
-export const saveTrustedSharePolicy = handler<
-  void,
-  {
-    policyAudience: Writable<string>;
-    policyScope: Writable<string>;
-    savedSharePolicy: Writable<string>;
-  }
->((_, { policyAudience, policyScope, savedSharePolicy }) => {
-  const audience = policyAudience.get().trim() || "internal";
-  const scope = policyScope.get().trim() || "shared";
-  savedSharePolicy.set(`Share policy saved for ${audience} (${scope})`);
-});
+/** Inputs and stored results for Trusted Share Policy Surface. */
+export type TrustedSharePolicySurfaceInput = {
+  /** Audience shown for review. */
+  policyAudience: Default<string, "">;
 
-export interface TrustedSharePolicySurfaceInput {
-  policyAudience: Writable<string>;
-  policyScope: Writable<string>;
-  savedSharePolicy: Writable<string>;
-}
+  /** Scope shown for review. */
+  policyScope: Default<string, "">;
 
-export interface TrustedSharePolicySurfaceOutput {
-  [NAME]: string;
-  [UI]: VNode;
-  savedSharePolicy: TrustedActionWrite<
-    string,
+  /** Snapshot committed by `saveSharePolicy`. */
+  savedSharePolicy: TrustedActionWriteWithIntegrity<
+    Default<string, "">,
     typeof saveTrustedSharePolicy,
     typeof SAVE_SHARE_POLICY_ACTION,
-    typeof TRUSTED_SHARE_POLICY_SURFACE
+    typeof TRUSTED_SHARE_POLICY_SURFACE,
+    [typeof TRUSTED_SHARE_POLICY_SURFACE]
   >;
-  saveSharePolicy: Stream<void>;
-}
+};
 
-export const TrustedSharePolicySurface = pattern<
-  TrustedSharePolicySurfaceInput,
-  TrustedSharePolicySurfaceOutput
->(({ policyAudience, policyScope, savedSharePolicy }) => {
-  const saveSharePolicy = saveTrustedSharePolicy({
-    policyAudience,
-    policyScope,
-    savedSharePolicy,
-  });
-
-  return {
-    [NAME]: computed(() => "Trusted Share Policy Surface"),
-    [UI]: (
-      <cf-card
-        id="trusted-share-policy-surface"
-        data-ui-pattern={TRUSTED_SHARE_POLICY_SURFACE}
-        data-ui-event-integrity={TRUSTED_SHARE_POLICY_SURFACE}
-      >
-        <cf-vstack slot="content" gap="3">
-          <cf-heading level={3}>Trusted share policy</cf-heading>
-          <cf-card data-ui-disclosure-kind="trusted-share-policy-disclosure">
-            <cf-vstack slot="content" gap="1">
-              <cf-label>
-                Persist a policy that governs the audience or scope of sharing.
-              </cf-label>
-            </cf-vstack>
-          </cf-card>
-          <cf-vgroup gap="sm">
-            <cf-label for="trusted-share-policy-audience">Audience</cf-label>
-            <cf-input
-              id="trusted-share-policy-audience"
-              $value={policyAudience}
-              placeholder="internal"
-            />
-          </cf-vgroup>
-          <cf-vgroup gap="sm">
-            <cf-label for="trusted-share-policy-scope">Scope</cf-label>
-            <cf-input
-              id="trusted-share-policy-scope"
-              $value={policyScope}
-              placeholder="shared notes"
-            />
-          </cf-vgroup>
-          <cf-button
-            data-ui-action={SAVE_SHARE_POLICY_ACTION}
-            onClick={saveSharePolicy}
-          >
-            Save policy
-          </cf-button>
-          <cf-card>
-            <cf-vstack slot="content" gap="2">
-              <cf-label>Saved policy</cf-label>
-              <div id="trusted-share-policy-result">{savedSharePolicy}</div>
-            </cf-vstack>
-          </cf-card>
-        </cf-vstack>
-      </cf-card>
-    ),
-    savedSharePolicy,
-    saveSharePolicy,
-  };
+const editPolicyAudience = handler<
+  { value: string },
+  TrustedSharePolicySurfaceInput
+>((e, s) => {
+  s.policyAudience = e.value;
 });
+
+const editPolicyScope = handler<
+  { value: string },
+  TrustedSharePolicySurfaceInput
+>((e, s) => {
+  s.policyScope = e.value;
+});
+
+/** Records the audience and sharing scope together. */
+export const saveTrustedSharePolicy: (
+  state: TrustedSharePolicySurfaceInput,
+) => Verb<Click> = handler<Click, TrustedSharePolicySurfaceInput>((_, s) => {
+  const audienceInput = s.policyAudience.trim();
+  const audience = audienceInput === "" ? "internal" : audienceInput;
+  const scopeInput = s.policyScope.trim();
+  const scope = scopeInput === "" ? "shared" : scopeInput;
+  s.savedSharePolicy = `Share policy saved for ${audience} (${scope})`;
+});
+
+/** Renders the disclosure and controls for Trusted Share Policy Surface. */
+export const TrustedSharePolicySurface = pattern((
+  s: PatternState<TrustedSharePolicySurfaceInput>,
+) => ({
+  name: "Trusted Share Policy Surface",
+  saveSharePolicy: saveTrustedSharePolicy(s),
+  savedSharePolicy: s.savedSharePolicy,
+  [UI]: (
+    <cf-card id="trusted-share-policy-surface">
+      <cf-vstack slot="content" gap="3">
+        <h3>Trusted share policy</h3>
+        <cf-card className="trusted-share-policy-disclosure">
+          <cf-vstack slot="content" gap="1">
+            <span>
+              Persist a policy that governs the audience or scope of sharing.
+            </span>
+          </cf-vstack>
+        </cf-card>
+        <label>
+          <span>Audience</span>
+          <input
+            id="trusted-share-policy-audience"
+            aria-label="Audience"
+            value={s.policyAudience}
+            onChange={editPolicyAudience(s)}
+            placeholder="internal"
+          />
+        </label>
+        <label>
+          <span>Scope</span>
+          <input
+            id="trusted-share-policy-scope"
+            aria-label="Scope"
+            value={s.policyScope}
+            onChange={editPolicyScope(s)}
+            placeholder="shared notes"
+          />
+        </label>
+        <cf-button onClick={saveTrustedSharePolicy(s)}>
+          Save policy
+        </cf-button>
+        <cf-card>
+          <cf-vstack slot="content" gap="2">
+            <span>Saved policy</span>
+            <div id="trusted-share-policy-result">{s.savedSharePolicy}</div>
+          </cf-vstack>
+        </cf-card>
+      </cf-vstack>
+    </cf-card>
+  ),
+}));

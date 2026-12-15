@@ -9,7 +9,7 @@ reason: "Point-in-time measurements of the shipped cf view Go path, and of its c
 
 This report records what the `cf view` Go language costs, measured against the
 operating maximums in the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md),
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md),
 and how well it and the two Go manifest languages cover the Go files in the
 organization's repositories. Go runs on the shared Tree-sitter adapter with the
 official Go grammar, `tree-sitter-go` 0.25.0. Go module and workspace files

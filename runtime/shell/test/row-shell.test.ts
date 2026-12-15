@@ -34,7 +34,7 @@ const space = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
 const address = "cf://server.invalid/" + space + "/~space";
 const origin = "https://host.invalid";
 const invitationId = "05".repeat(16);
-const link = "https://shell.invalid/row/join?address=" +
+const link = "https://shell.invalid/join?address=" +
   encodeURIComponent(address) + "&invite=" + invitationId;
 const secret = new Uint8Array(24).fill(0xab);
 const fragment = secret.toBase64({ alphabet: "base64url", omitPadding: true });
@@ -419,7 +419,7 @@ describe("Row shell browser", () => {
       throw new Error("Unexpected runtime startup");
     });
     expect(page.location.hash).toBe("");
-    expect(page.entries).toEqual(["https://shell.invalid/row/join"]);
+    expect(page.entries).toEqual(["https://shell.invalid/join"]);
     expect(page.location.href).toBe(page.entries[0]);
     await boot;
     const join = page.body.children[3];
@@ -469,7 +469,7 @@ describe("Row shell browser", () => {
       using page = browser(url);
       const { wire, client } = invitations();
       expect(() => consumeRowJoin(client)).toThrow();
-      expect(page.location.href).toBe("https://shell.invalid/row/join");
+      expect(page.location.href).toBe("https://shell.invalid/join");
       expect(wire).toEqual([]);
       expect(page.location.hash).toBe("");
     }
@@ -483,8 +483,11 @@ describe("Row shell browser", () => {
     };
     const url = rowLocation(new URL(link + "#" + fragment), state);
     expect(url.pathname).toBe(
-      "/.embed/row/" + encodeURIComponent(state.address),
+      "/.embed/" + encodeURIComponent(state.address),
     );
+    const direct = rowLocation(url, { ...state, embed: false });
+    expect(direct.pathname).toBe("/" + encodeURIComponent(state.address));
+    expect(readLocation(direct)).toEqual({ ...state, embed: false });
     expect(url.search).toBe("?panel=history");
     expect(url.hash).toBe("");
     expect(readLocation(url)).toEqual(state);

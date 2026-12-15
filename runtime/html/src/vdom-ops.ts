@@ -6,7 +6,11 @@
  */
 
 import type { FabricValue } from "@commonfabric/data-model";
-import type { CellRef } from "@commonfabric/runtime-client";
+import type { NormalizedFullLink } from "@commonfabric/runner/shared";
+import type { CfcLabelView } from "@commonfabric/runner/cfc";
+
+/** A binding as the reconciler presents it to an in-process host. */
+export type CellRef = NormalizedFullLink & { cfcLabelView?: CfcLabelView };
 
 /**
  * Reserved node ID for the container element. The main thread registers the
@@ -101,7 +105,7 @@ export type RemoveEventOp = {
 
 /**
  * Set up a bidirectional binding on an element.
- * The main thread will create a CellHandle from the cellRef
+ * The host applies the reference as a property
  * and pass it to the element's property.
  */
 export type SetBindingOp = {

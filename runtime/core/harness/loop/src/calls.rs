@@ -4,8 +4,9 @@
 
 use harness_records::{
     Attachment, Awaited, CallContext, CallInFlight, Check, Class, Content, Cut, Decision,
-    DecisionBasis, Disposition, EffectClass, EnforcementMode, EventBody, HandleSource, HeldValue,
-    Label, LabelRole, LimitName, LoopTool, ModelView, Notice, NoticeBody, Referent, ResponseId,
+    DecisionBasis, DescribedTool, Disposition, EffectClass, Ending, EnforcementMode, EventBody,
+    FinishInput, HELD_KIND, HandleSource, HeldValue, Label, LabelRole, LimitName, LoopClass,
+    LoopTool, ModelView, Notice, NoticeBody, Referent, ReportProgressInput, ResponseId,
     ShownOutcome, ShownView, Span, Subject, Timestamp, ToolCallOutcome, ToolCallRaw,
     ToolCallRecord, ToolDescribed, ToolEffect, ToolOutcome, TrustKind, UsageRecord, Verdict,
     run::ComparedLabel, usage::UsageSource,
@@ -16,11 +17,9 @@ use crate::{
     child::ChildPlan,
     config::Notices,
     failure::{self, Step, Stop},
-    handles::{self, HELD_KIND, held_identity},
-    labels,
-    owed_to_records::{FinishHow, FinishInput, ReportProgressInput, class},
-    provider::{Call, Progress, Reference, Returned},
-    run::{ResponseCall, Run, owed_text},
+    handles, labels,
+    provider::{Call, Progress, Reference},
+    run::{CallFiles, ResponseCall, Run, owed_text},
     schema_check,
     session::{Source, Tool, enforcing, lock},
     signal::{BoxFuture, join_all},
@@ -35,8 +34,9 @@ const NO_FLOW: &str =
     "The call's input would leave the deployment, and this conversation may not be sent there.";
 const INTERRUPTED: &str = "The call was interrupted, and whether it took effect is not known.";
 const TIMED_OUT: &str = "The call was pending and reached its deadline.";
-const WITHHELD: &str = "The outcome is withheld from this conversation.";
 const TURN_ENDED: &str = "The turn has ended.";
+const OVERTAKEN: &str =
+    "The turn did not end, because a message of the caller arrived first. The message follows.";
 const RESULT_ACCEPTED: &str = "The result was accepted.";
 const NO_RESULT_OWED: &str = "This run owes no result.";
 const PROGRESS_SENT: &str = "The message was sent.";
@@ -108,7 +108,7 @@ pub(crate) struct Prepared {
 pub(crate) enum Performed {
     Shown(Shown),
     /// A provider's outcome, whose label the provider's trust kind decides.
-    Returned(Box<Returned>),
+    Returned(Box<ToolOutcome>),
     /// An outcome with a label the loop itself knows: a child's return,
     /// with the child's conversation label (AGENT-42).
     Labeled {
@@ -141,41 +141,42 @@ impl Progress for CallProgress<'_> {
 }
 
 /// The label of a provider's outcome, from what the provider stated and its
-/// trust kind. `None` where the kind requires a label that is missing
-/// (TOOL-8).
+/// trust kind. `None` where the kind requires a label that is missing, so
+/// no outcome is taken as public for want of a label (TOOL-8).
+///
+/// An unvouched entry with no default label opens no session under an
+/// enforcing mode, so there the outcome of an unvouched provider always has
+/// one. `passed` are the labels of what the call was passed by handle: the
+/// outcome of a call passed a value by handle carries that value's label,
+/// unless its provider is a mediator (AGENT-38). A provider that is not a
+/// mediator is not trusted to label what it returns with what it was given,
+/// so the loop joins them itself, and a value the model may not be shown
+/// does not come back within the ceiling by way of a tool that repeats its
+/// input (TOOL-9).
 fn assign(
     trust: TrustKind,
-    returned: &Returned,
+    outcome: &ToolOutcome,
     default: Option<&Label>,
-    mode: EnforcementMode,
+    passed: &[&Label],
 ) -> Option<Label> {
-    let stated = returned.outcome.label.as_ref();
-    match trust {
-        TrustKind::Mediator => stated.cloned(),
-        TrustKind::LabeledByOrigin => returned
+    let stated = outcome.label.as_ref();
+    let assigned = match trust {
+        TrustKind::Mediator => return stated.cloned(),
+        TrustKind::LabeledByOrigin => outcome
             .origin
             .as_ref()
             .and_then(|origin| labels::ingest(origin, default)),
         TrustKind::Unvouched => match (stated, default) {
             (Some(stated), Some(default)) => Some(labels::join(stated, default)),
             (Some(label), None) | (None, Some(label)) => Some(label.clone()),
-            // With no label from the provider and none from the
-            // configuration, the strict mode treats the outcome as
-            // unlabeled. The other modes take it as having no restriction.
-            (None, None) if mode == EnforcementMode::EnforceStrict => None,
-            (None, None) => Some(Label::default()),
+            (None, None) => None,
         },
-    }
-}
-
-/// The place of an effect class in the order from a read to a change
-/// outside the deployment.
-fn width(class: EffectClass) -> u8 {
-    match class {
-        EffectClass::Read => 0,
-        EffectClass::Change => 1,
-        EffectClass::External => 2,
-    }
+    }?;
+    Some(
+        passed
+            .iter()
+            .fold(assigned, |label, passed| labels::join(&label, passed)),
+    )
 }
 
 /// Cuts a view to `bound` bytes and states the cut in it (AGENT-53).
@@ -357,7 +358,7 @@ impl Run {
                 let Some((token, entry)) = entry else {
                     prepared.resolved = prepared.call.input.clone();
                     prepared.references.clear();
-                    let shown = Shown::refused(class::handle(), NOT_A_HANDLE);
+                    let shown = Shown::refused(LoopClass::Handle.into(), NOT_A_HANDLE);
                     return Ok(self.done(prepared, shown));
                 };
                 *place.value = Value::String(entry.referent.identity.clone());
@@ -405,7 +406,7 @@ impl Run {
             let granted = self
                 .grant
                 .as_ref()
-                .is_none_or(|grant| width(effect) <= width(grant.class));
+                .is_none_or(|grant| effect <= grant.class);
             let allowed = !evidence.is_empty() && granted;
             prepared.decisions.push(Decision {
                 check: Check::Gate,
@@ -429,8 +430,10 @@ impl Run {
         }
 
         // A call whose input leaves the deployment is sent only where what
-        // it carries flows to the destination's label: the conversation, and
-        // whatever the call passes by handle.
+        // it carries flows to the destination's label: the conversation,
+        // joined with the label of every value the call passes by handle,
+        // so a value the model was not shown does not leave by its handle
+        // (AGENT-56, AGENT-38).
         if let Action::Invoke { place, .. } = &prepared.action
             && mode != EnforcementMode::Disabled
         {
@@ -467,7 +470,7 @@ impl Run {
                         (false, true) => Verdict::Refused,
                         (false, false) => Verdict::Gap,
                     },
-                    class: (!allowed).then(class::destination),
+                    class: (!allowed).then(|| LoopClass::Destination.into()),
                     raw: Some(DecisionBasis {
                         labels: compared,
                         evidence: Vec::new(),
@@ -475,7 +478,10 @@ impl Run {
                 });
                 if !allowed && enforcing(mode) {
                     return self
-                        .refuse(prepared, Shown::refused(class::destination(), NO_FLOW))
+                        .refuse(
+                            prepared,
+                            Shown::refused(LoopClass::Destination.into(), NO_FLOW),
+                        )
                         .await;
                 }
             }
@@ -522,10 +528,14 @@ impl Run {
 
     /// Invokes a call's provider. For a call that may have started in an
     /// earlier process, the provider is asked for the outcome first. Where
-    /// it holds none, the call is sent again only while its descriptor's
-    /// time for repeating lasts, counted from the response's event, and
-    /// otherwise the model is told that the call was interrupted
-    /// (AGENT-47).
+    /// it holds none, a call whose effect class is `read` is sent again
+    /// whatever its descriptor says, since a read changes nothing. Any
+    /// other call is sent again only while its descriptor's time for
+    /// repeating lasts, counted from the response's event, and otherwise
+    /// the model is told that the call was interrupted (AGENT-47). Nothing
+    /// is stored when a call starts, so a call that had not started when the
+    /// process ended is resumed the same way and may be shown as
+    /// interrupted too (AGENT-47).
     async fn perform(&self, head: &Head, prepared: &Prepared) -> Step<Performed> {
         let (place, resume) = match &prepared.action {
             Action::Invoke { place, resume } => (*place, *resume),
@@ -542,24 +552,26 @@ impl Run {
         let provider = &self.live.providers[place].provider;
         let context = self.call_context(head, prepared);
         let progress = self.progress(prepared);
+        let files = self.call_files(place, prepared);
         let call = Call {
             context: &context,
             tool: &tool.descriptor.name,
             input: &prepared.resolved,
             references: &prepared.references,
             canceled: &self.flight.canceled,
-            files: &self.files,
+            files: &files,
             progress: &progress,
         };
         if resume {
             if let Some(returned) = provider.outcome(call).await? {
                 return Ok(Performed::Returned(Box::new(returned)));
             }
+            let read = prepared.effect == Some(EffectClass::Read);
             let repeatable = tool
                 .descriptor
                 .repeatable_for_ms
                 .is_some_and(|lasts| self.now().0 < head.time.0.saturating_add(lasts));
-            if !repeatable {
+            if !read && !repeatable {
                 return Ok(Performed::Shown(Shown::failed(
                     Class::interrupted(),
                     false,
@@ -568,6 +580,24 @@ impl Run {
             }
         }
         Ok(Performed::Returned(Box::new(provider.invoke(call).await?)))
+    }
+
+    /// The files a call of the provider at `place` may use: those it was
+    /// passed by handle, and those the provider's instance stored.
+    fn call_files(&self, place: usize, prepared: &Prepared) -> CallFiles<'_> {
+        let passed = prepared
+            .references
+            .iter()
+            .filter_map(|reference| match &reference.held.as_ref()?.content {
+                Content::File(file) => Some(file.digest.clone()),
+                Content::Inline(_) => None,
+            })
+            .collect();
+        CallFiles {
+            files: &self.files,
+            passed,
+            stored: &self.live.providers[place].stored,
+        }
     }
 
     /// Waits for the other outcome of a call its provider returned `pending`
@@ -586,13 +616,14 @@ impl Run {
         let provider = &self.live.providers[*place].provider;
         let context = self.call_context(head, prepared);
         let progress = self.progress(prepared);
+        let files = self.call_files(*place, prepared);
         let call = Call {
             context: &context,
             tool: &tool.descriptor.name,
             input: &prepared.resolved,
             references: &prepared.references,
             canceled: &self.flight.canceled,
-            files: &self.files,
+            files: &files,
             progress: &progress,
         };
         let deadline = async {
@@ -704,7 +735,7 @@ impl Run {
             .iter()
             .enumerate()
             .filter_map(|(index, performed)| match performed {
-                Ok(Performed::Returned(returned)) => match returned.outcome.disposition {
+                Ok(Performed::Returned(returned)) => match returned.disposition {
                     Disposition::Pending { on } => Some((
                         index,
                         Awaited {
@@ -758,8 +789,15 @@ impl Run {
                 let finish: Option<FinishInput> = serde_json::from_value(input.clone()).ok();
                 let owed = self.owed();
                 match finish {
-                    Some(finish) if finish.how == FinishHow::Completed && !owed.is_empty() => {
-                        Shown::failed(class::owed(), true, owed_text(&owed))
+                    Some(finish) if finish.how == Ending::Completed && !owed.is_empty() => {
+                        Shown::failed(LoopClass::Owed.into(), true, owed_text(&owed))
+                    }
+                    // A run does not complete while a message it stored has
+                    // been in no request (AGENT-11). A message that arrives
+                    // after this test and before the run's terminal event
+                    // is found where the run ends.
+                    _ if self.unsent_message() => {
+                        Shown::failed(LoopClass::NotRun.into(), true, OVERTAKEN)
                     }
                     _ => Shown::ok(TURN_ENDED),
                 }
@@ -808,6 +846,7 @@ impl Run {
             _ => None,
         };
         let provider = place.map(|place| self.live.providers[place].name.clone());
+        let mut receipts = Vec::new();
         let mediated = match performed {
             Performed::Shown(shown) => Mediated {
                 shown: ShownOutcome {
@@ -828,25 +867,35 @@ impl Run {
                     return Err(Stop::Fail(failure::corrupt("an outcome has no provider")));
                 };
                 let entry = &self.live.profile().providers[self.live.providers[place].entry];
-                if let Disposition::Pending { .. } = returned.outcome.disposition {
+                if let Disposition::Pending { .. } = returned.disposition {
                     return Err(Stop::Fail(failure::failure(
                         Class::fault(),
                         harness_records::Boundary::Mediator,
                         "A provider returned no outcome for a call it had settled.",
                     )));
                 }
+                let passed: Vec<&Label> = prepared
+                    .references
+                    .iter()
+                    .filter_map(|reference| {
+                        reference
+                            .held
+                            .as_ref()
+                            .map(|held| &held.label)
+                            .or(reference.referent.label.as_ref())
+                    })
+                    .collect();
                 let assigned = assign(
                     entry.trust,
                     &returned,
                     entry.default_label.as_ref(),
-                    self.mode(),
+                    &passed,
                 );
-                let Returned {
-                    outcome,
-                    receipts,
-                    described,
-                    ..
-                } = *returned;
+                // The raw record keeps the outcome whole, as the provider
+                // returned it.
+                let outcome = *returned;
+                receipts = outcome.receipts.clone();
+                let described = outcome.described.clone();
                 if let (Some(usage), Some(provider)) = (&outcome.usage, &provider) {
                     self.push(
                         EventBody::Usage(UsageRecord {
@@ -859,7 +908,6 @@ impl Run {
                         None,
                     );
                 }
-                self.receipts.extend(receipts);
                 self.described(place, described);
                 self.mediate(&mut prepared, outcome, assigned).await?
             }
@@ -896,6 +944,10 @@ impl Run {
                 })
                 .collect(),
             delegate: self.grant.as_ref().map(|grant| grant.delegate.clone()),
+            // The run reads the receipts from this record, when the call is
+            // made and when the run is resumed, so a receipt supplied
+            // before the process ended is not owed again (AGENT-15).
+            receipts,
         };
         let raw = ToolCallRaw {
             input: self.content(&prepared.resolved).await?,
@@ -916,7 +968,7 @@ impl Run {
     /// Takes the descriptors a provider described again (TOOL-18). A tool
     /// the session holds from the provider takes the new descriptor, which
     /// is an event. No tool is added.
-    fn described(&mut self, place: usize, described: Vec<crate::owed_to_records::Described>) {
+    fn described(&mut self, place: usize, described: Vec<DescribedTool>) {
         if described.is_empty() {
             return;
         }
@@ -941,12 +993,14 @@ impl Run {
             if offered && let Some(label) = &label {
                 self.raise(label);
             }
+            // The event's label is the one the provider stated for the
+            // description, from which a restore decides the offer again.
             self.push(
                 EventBody::ToolDescribed(Box::new(ToolDescribed {
                     provider: provider.clone(),
                     descriptor: described.descriptor,
                 })),
-                None,
+                described.label,
             );
         }
         self.offered = self.live.offered();
@@ -959,7 +1013,8 @@ impl Run {
     /// trust kind requires one that is missing. An outcome within the
     /// ceiling is shown with a handle in place of each referent, cut to its
     /// tool's bound. Any other is withheld: the model is shown a fixed text
-    /// and a class, and the session holds the value behind a handle.
+    /// and a class, and the session holds a labeled value behind a handle.
+    /// An outcome with no label is shown with no handle.
     async fn mediate(
         &mut self,
         prepared: &mut Prepared,
@@ -990,10 +1045,10 @@ impl Run {
                 (false, true) => Verdict::Withheld,
                 (false, false) => Verdict::Gap,
             };
-            let class = if assigned.is_some() {
-                class::ceiling()
+            let class: Class = if assigned.is_some() {
+                LoopClass::Ceiling.into()
             } else {
-                class::unlabeled()
+                LoopClass::Unlabeled.into()
             };
             prepared.decisions.push(ceiling_decision(
                 Subject::Call(call.clone()),
@@ -1003,39 +1058,35 @@ impl Run {
                 class.clone(),
             ));
             if verdict == Verdict::Withheld {
-                let mut text = String::from(WITHHELD);
-                if let Some(label) = &assigned {
-                    // The session holds the value, and the model may pass it
-                    // on by its handle without being shown it.
-                    let held = json!({ "view": view, "referents": outcome.referents });
-                    let handle = self.handles.mint(
-                        Referent {
-                            identity: held_identity(call.as_str()),
-                            kind: HELD_KIND.into(),
-                            space: None,
-                            label: Some(label.clone()),
-                            shape: "a withheld outcome".into(),
-                        },
-                        HandleSource::Outcome(call.clone()),
-                        Some(HeldValue {
-                            label: label.clone(),
-                            content: self.content(&held).await?,
-                        }),
-                    )?;
-                    text.push_str(&format!(
-                        " The session holds it as {handle}, which a tool may be given where it \
-                         takes a reference."
-                    ));
-                }
+                // The session holds a labeled value, and the model may pass
+                // it on by its handle without being shown it. The handle is
+                // derived from the call, so it says nothing of the value. A
+                // value with no label cannot be passed on, so none is held
+                // and no handle is minted for it (AGENT-27).
+                let held = match &assigned {
+                    Some(label) => {
+                        let held = json!({ "view": view, "referents": outcome.referents });
+                        Some(self.handles.mint(
+                            Referent {
+                                identity: HeldValue::identity(&call),
+                                kind: HELD_KIND.into(),
+                                space: None,
+                                label: Some(label.clone()),
+                                shape: "a withheld outcome".into(),
+                            },
+                            HandleSource::Outcome(call.clone()),
+                            Some(HeldValue {
+                                label: label.clone(),
+                                content: self.content(&held).await?,
+                            }),
+                        )?)
+                    }
+                    None => None,
+                };
                 return Ok(Mediated {
                     shown: ShownOutcome {
                         disposition: Disposition::Withheld { class },
-                        view: Some(ShownView {
-                            text,
-                            fields: None,
-                            attachments: Vec::new(),
-                            cut: None,
-                        }),
+                        view: Some(ShownView::withheld(held.as_ref())),
                     },
                     label: assigned,
                     raise: None,
@@ -1062,17 +1113,36 @@ impl Run {
             .iter()
             .map(|resource| resource.locator.as_str())
             .collect();
-        let substituted = handles::substitute(view, &outcome.referents, &minted, &locators)
-            .map_err(|what| {
-                Stop::Fail(harness_records::Failure {
-                    detail: Some(what),
-                    ..failure::failure(
-                        Class::fault(),
-                        harness_records::Boundary::Mediator,
-                        "A provider's outcome could not be mediated.",
-                    )
-                })
-            })?;
+        // What the loop put into the call's input in place of a handle is
+        // taken out of the view again, with the handle the model wrote
+        // there put back, so a tool that repeats its input shows the model
+        // no address (AGENT-32).
+        let mut echoed: Vec<(&str, &str)> = Vec::new();
+        for reference in &prepared.references {
+            let written = prepared
+                .call
+                .input
+                .pointer(&reference.pointer)
+                .and_then(Value::as_str)
+                .unwrap_or(handles::REMOVED);
+            echoed.push((&reference.referent.identity, written));
+            if let Some(space) = &reference.referent.space {
+                echoed.push((space, handles::REMOVED));
+            }
+        }
+        let substituted =
+            handles::substitute(view, &outcome.referents, &minted, &locators, &echoed).map_err(
+                |what| {
+                    Stop::Fail(harness_records::Failure {
+                        detail: Some(what),
+                        ..failure::failure(
+                            Class::fault(),
+                            harness_records::Boundary::Mediator,
+                            "A provider's outcome could not be mediated.",
+                        )
+                    })
+                },
+            )?;
         let (mut text, mut fields) = (substituted.text, substituted.fields);
         let attachments = self.attachments(&view.attachments, &mut text)?;
         let bound = prepared
@@ -1092,7 +1162,9 @@ impl Run {
                     cut,
                 }),
             },
-            raise: Some(assigned.clone().unwrap_or_default()),
+            // An outcome shown with no label, as observing and disabled
+            // modes show one, is recorded with none: it is not public.
+            raise: assigned.clone(),
             label: assigned,
             kept: Some(kept),
         })

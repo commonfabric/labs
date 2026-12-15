@@ -1,10 +1,12 @@
 import { expect } from "@std/expect";
 import { parse as parseJsonc } from "@std/jsonc";
 import { dirname, fromFileUrl } from "@std/path";
-import { DOC_DEMOS } from "../check-verb-session-sync.ts";
 import { namedBenchmarkFiles } from "../check-bench-workflow.ts";
 import { CAUSE_ASSIGNMENT_PARTS } from "../check-cause-assignments.ts";
+import { GOVERNED_SOURCE } from "../check-cfc-correspondence.ts";
+import { collectGuestBundles } from "../iframe-guest-bundles.ts";
 import { matchesPatternFilter } from "../pattern-files.ts";
+import { repositoryFiles } from "../repository-files.ts";
 import {
   parseVintagePath,
   vintageRecordName,
@@ -13,11 +15,12 @@ import {
 import {
   type Gate,
   HISTORY_GATES,
+  IFRAME_BUNDLE_PATTERNS,
   loadGateSuites,
   REACHED_BY_ABSENT_PATHS,
   WORKING_TREE_GATES,
 } from "./gates.ts";
-import { entryNames, type Suite } from "./suite.ts";
+import { entryNames, type Suite } from "@commonfabric/ci/suite";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const gates: readonly Gate[] = [...WORKING_TREE_GATES, ...HISTORY_GATES];
@@ -109,7 +112,7 @@ describe("the repository's gate suites", () => {
     for (const suite of [byId("repo-gates"), byId("repo-history-gates")]) {
       for (const gate of [...WORKING_TREE_GATES, ...HISTORY_GATES]) {
         if (!suite.units.includes(gate.name)) continue;
-        const [verb, named] = gate.run;
+        const [, verb, named] = gate.run;
         const line = verb === "task" ? tasks[named!] ?? "" : "";
         if (!line.includes("api.github.com")) continue;
         asking.push(gate.name);
@@ -144,16 +147,15 @@ describe("the repository's gate suites", () => {
     ]);
     // The baselines and the patterns beside them reach one gate each,
     // rather than both reaching both.
-    expect(reached("patterns/baselines/system/home/home.tsx/a.json"))
+    expect(reached("patterns-legacy/baselines/system/home/home.tsx/a.json"))
       .toEqual(["check-baselines-append-only"]);
     expect(reached("patterns/system/home/home.tsx")).toEqual([
       "check-pattern-tiers",
     ]);
     // A `**` segment stands for any run of directories, so every
     // package's integration tree reaches the gate reading them.
-    expect(reached("runtime/cli/integration/verb-session-demo.sh")).toEqual([
+    expect(reached("runtime/runner/integration/example.ts")).toEqual([
       "check-no-waitfor",
-      "check-verb-session-sync",
     ]);
     expect(reached("base/static/assets/types/dom.d.ts")).toEqual([
       "check-cfc-types",
@@ -165,8 +167,22 @@ describe("the repository's gate suites", () => {
     expect(reached("docs/history/INDEX.md")).toEqual([
       "check-docs-history-index",
     ]);
-    expect(reached("mise.toml")).toEqual(["check-deno-pins"]);
-    expect(reached("deno.lock")).toEqual(["check-single-copy-deps"]);
+    // The pins reach the gate rebuilding the guest bundles, since the
+    // bundler is Deno's and the bundles inline locked modules.
+    expect(reached("mise.toml")).toEqual([
+      "check-deno-pins",
+      "check-iframe-bundles",
+    ]);
+    expect(reached("deno.lock")).toEqual([
+      "check-iframe-bundles",
+      "check-single-copy-deps",
+    ]);
+    // The data model's codec is inlined into every guest bundle, and a
+    // guest's own modules into its bundle.
+    expect(reached("base/data-model/src/codec-json/JsonCodecEngine.ts"))
+      .toEqual(["check-commonfabric-types", "check-iframe-bundles"]);
+    expect(reached("base/iframe-sandbox/deno.jsonc"))
+      .toEqual(["check-iframe-bundles"]);
     // The compiler a pattern's numbering is built by reaches the gate
     // comparing it with the base revision's, and the patterns it builds do
     // not: an edited pattern is never compared.
@@ -178,6 +194,17 @@ describe("the repository's gate suites", () => {
     );
     expect(reached("runtime/runner/src/builtins/sqlite/query-node.ts"))
       .toEqual(CAUSE_ASSIGNMENT_GATES);
+    // Every file the CFC rule governs reaches the gate scanning it, by
+    // name within its directory, and a file beside them named otherwise
+    // does not.
+    expect(reached("runtime/runner/test/cfc-boundary.test.ts"))
+      .toContain("check-cfc-correspondence");
+    expect(reached("runtime/memory/v2/cfc-label-tree.ts"))
+      .toContain("check-cfc-correspondence");
+    expect(reached("runtime/runner/test/acl-manager.test.ts"))
+      .not.toContain("check-cfc-correspondence");
+    expect(reached("runtime/memory/v2/acl-heads.ts"))
+      .not.toContain("check-cfc-correspondence");
     // An ordinary source file reaches no gate. What runs for it is what
     // the score chose, which is what keeps this feature a fraction of a
     // lane rather than the bulk of one.
@@ -243,6 +270,15 @@ describe("the repository's gate suites", () => {
     expect(over).toEqual([]);
   });
 
+  it("is reached by every iframe pattern holding a guest bundle", async () => {
+    // The list in the declaration is a second copy of what the tree holds,
+    // so a bundle added in a directory it does not name fails here rather
+    // than leaving that pattern's modules to reach the gate by nothing.
+    const holding = (await collectGuestBundles(`${root}/patterns`))
+      .map(({ bundle }) => `${dirname(bundle).slice(root.length + 1)}/`);
+    expect(holding.toSorted()).toEqual(IFRAME_BUNDLE_PATTERNS.toSorted());
+  });
+
   it("declares nothing for the gates whose input is most of the tree", () => {
     // No small and specific part of the tree decides any of these, so
     // each is left to the score. The list is exact, so a gate added with
@@ -283,9 +319,9 @@ describe("the repository's gate suites", () => {
     for (const gate of gates) {
       for (const entry of gate.reachedBy) {
         const at = entry.replace(/^!/, "");
-        // An entry carrying a `**` segment names no one path, and the
-        // bounds test is what holds it to reaching something.
-        if (at.includes("**/")) continue;
+        // An entry carrying a `*` names no one path, and the bounds test
+        // is what holds it to reaching something.
+        if (at.includes("*")) continue;
         // A path recorded as absent is declared missing, and is held to it.
         if (REACHED_BY_ABSENT_PATHS.has(entry)) {
           found.push(`${entry} ${await kindOf(at)}`);
@@ -299,8 +335,8 @@ describe("the repository's gate suites", () => {
     expect(found).toEqual(declared);
   });
 
-  it("is reached by the inputs the gates that enumerate their own name", () => {
-    // Two gates hold their inputs as constants, and the declarations
+  it("is reached by the inputs the gates that enumerate their own name", async () => {
+    // Three gates hold their inputs as constants, and the declarations
     // here are a second copy of the same facts. Comparing the copies is
     // what catches a gate that grows an input its declaration does not
     // name, which the two tests above cannot see.
@@ -312,39 +348,44 @@ describe("the repository's gate suites", () => {
       } ${at}`;
     const found: string[] = [];
     const declared: string[] = [];
-    for (const { doc, demo } of DOC_DEMOS) {
-      for (const at of [doc, demo]) {
-        found.push(reachedBy("check-verb-session-sync", at));
-        declared.push(`check-verb-session-sync runs for ${at}`);
-      }
-    }
     for (const file of namedBenchmarkFiles()) {
       found.push(reachedBy("check-bench-workflow", file));
       declared.push(`check-bench-workflow runs for ${file}`);
     }
+    const governed = (await repositoryFiles(root))
+      .filter((file) => GOVERNED_SOURCE.some((pattern) => pattern.test(file)));
+    expect(governed).toContain(
+      "runtime/html/src/worker/reconciler.ts",
+    );
+    for (const file of governed) {
+      found.push(reachedBy("check-cfc-correspondence", file));
+      declared.push(`check-cfc-correspondence runs for ${file}`);
+    }
     expect(found).toEqual(declared);
   });
 
-  it("runs a gate through the recorder that names its identity", async () => {
+  it("asks the lane to record a gate's exit status under the gate's identity", async () => {
     const [invocation] = await byId("repo-gates").command(
       [{ unit: "deno-lint", skip: [] }],
       context,
     );
-    // The wrapper is what turns a command's exit code into a record, so
-    // the gate's identity is written on the command line rather than
-    // being inferred from anything.
-    expect(invocation!.command).toContain("run-recorded");
-    expect(invocation!.command).toContain("lint");
-    expect(invocation!.command).toContain("deno-lint");
+    // The lane turns the command's exit status into a record, so the
+    // gate's identity is stated with the command rather than inferred
+    // from anything.
+    expect(invocation!.exitStatus).toEqual({
+      k: "lint",
+      s: "repo",
+      n: "deno-lint",
+    });
+    expect(invocation!.command).toEqual([Deno.execPath(), "lint"]);
     expect(invocation!.cwd).toBe("/repo");
   });
 
   it("runs the two Deno subcommands as subcommands", async () => {
     // `fmt` and `lint` are subcommands of Deno rather than tasks this
     // repository defines, so a command asking for either as a task
-    // prints the list of tasks that do exist and exits one. The tail of
-    // the command line is what the recorder runs, and it is the whole of
-    // what decides this.
+    // prints the list of tasks that do exist and exits one. The command
+    // line is the whole of what decides this.
 
     const suite = byId("repo-gates");
     for (
@@ -446,7 +487,8 @@ describe("the repository's gate suites", () => {
       new Set(["runtime/runner/src/cell.ts"]),
     );
     expect(shared).toContain("runner");
-    expect(shared).toContain("shell");
+    expect(shared).toContain("cf-harness");
+    expect(shared).not.toContain("shell");
     expect(shared).not.toContain("js-values");
     // A path no group checks makes nothing mandatory, rather than making
     // every group mandatory or throwing.
@@ -461,18 +503,9 @@ describe("the repository's gate suites", () => {
     expect(compat.sourcesOf?.("no/such-pattern.tsx")).toEqual([]);
   });
 
-  it("maps a changed path to the patterns whose contract it can change", () => {
+  it("selects recorded contracts when a baseline or accepted break changes", () => {
     const compat = byId("pattern-compat");
     const reached = (at: string) => compat.unitsForChange!(new Set([at]));
-    // A pattern's own source, though its unit is a key and not that path.
-    expect(reached("patterns/system/fabrichat/room.tsx")).toContain(
-      "system/fabrichat/room.tsx",
-    );
-    // A module the pattern imports, which is not a pattern itself.
-    expect(reached("patterns/system/fabrichat/room-records.tsx")).toContain(
-      "system/fabrichat/room.tsx",
-    );
-    // One of its recorded contracts.
     expect(
       reached("patterns/baselines/system/fabrichat/room.tsx/x.json"),
     ).toEqual(["system/fabrichat/room.tsx"]);
@@ -488,45 +521,12 @@ describe("the repository's gate suites", () => {
     expect(reached("README.md")).toEqual([]);
   });
 
-  it("keeps the type check and the pattern check apart by name", () => {
-    // Both record under `typecheck` and the pattern check under scope
-    // `repo`, so only the name separates them.
-    expect(
-      byId("typecheck").locate({
-        test: { k: "typecheck", s: "memory", n: "deno-check" },
-      }),
-    ).toEqual({ level: "unit", unit: "memory" });
-    const pattern = byId("cfcheck").units[0]!;
-    expect(
-      byId("cfcheck").locate({
-        test: { k: "typecheck", s: "repo", n: `cfcheck ${pattern}` },
-      }),
-    ).toEqual({ level: "unit", unit: pattern });
-    expect(
-      byId("typecheck").locate({
-        test: { k: "typecheck", s: "repo", n: `cfcheck ${pattern}` },
-      }),
-    ).toBeUndefined();
-    // The pattern check declines a name of its own surface that is
-    // neither its suite's nor one of its patterns', rather than reading
-    // the tail of any name at all as a path.
-    expect(
-      byId("cfcheck").locate({
-        test: { k: "typecheck", s: "repo", n: "deno-check" },
-      }),
-    ).toBeUndefined();
-    expect(
-      byId("cfcheck").locate({
-        test: { k: "typecheck", s: "repo", n: "cfcheck no/such/pattern.tsx" },
-      }),
-    ).toBeUndefined();
-  });
-
   it("restricts a pattern gate to the patterns it was given", async () => {
     // One `--only` per pattern: the flag takes a single value, so a run
     // handed a list after one flag would be rejected by the task for the
     // second value it found.
-    for (const id of ["cfcheck", "pattern-compat"]) {
+    {
+      const id = "pattern-compat";
       const suite = byId(id);
       const [invocation] = await suite.command(
         suite.units.slice(0, 2).map((unit) => ({ unit, skip: [] })),
@@ -544,7 +544,8 @@ describe("the repository's gate suites", () => {
   it("asks a pattern gate for everything without a filter", async () => {
     // A run given every unit is the task's own unfiltered run, so what a
     // person types and what a lane given everything runs are one command.
-    for (const id of ["cfcheck", "pattern-compat"]) {
+    {
+      const id = "pattern-compat";
       const suite = byId(id);
       const [invocation] = await suite.command(
         suite.units.map((unit) => ({ unit, skip: [] })),
@@ -555,50 +556,33 @@ describe("the repository's gate suites", () => {
   });
 
   it("records a pattern gate's invocation under the suite's name", async () => {
-    // The wrapper is what turns the command's exit code into a record,
-    // so the identity is written on the command line rather than
-    // inferred. `run-recorded <kind> <scope> <name> -- <command>` puts
-    // that name three words along.
-    for (const id of ["cfcheck", "pattern-compat"]) {
+    // The lane turns the command's exit status into a record under the
+    // identity the invocation names, so the command itself is the task
+    // alone, with nothing wrapped around it.
+    const kinds = {
+      "pattern-compat": "gate",
+      "pattern-vintage": "gate",
+    };
+    for (const [id, kind] of Object.entries(kinds)) {
       const suite = byId(id);
       const [invocation] = await suite.command(
         [{ unit: suite.units[0]!, skip: [] }],
         context,
       );
-      const command = invocation!.command;
-      const wrapper = command.indexOf("run-recorded");
-      expect(wrapper).toBeGreaterThan(0);
-      expect(command[wrapper + 3]).toBe(id);
-      expect(command[wrapper + 4]).toBe("--");
+      expect(invocation!.exitStatus).toEqual({ k: kind, s: "repo", n: id });
+      expect(invocation!.command.slice(1, 3)).toEqual(["task", id]);
+      expect(invocation!.command).not.toContain("run-recorded");
     }
   });
 
   it("holds a pattern gate's own record to the suite", () => {
-    // The wrapper records the whole invocation under the suite's name,
+    // The lane records the whole invocation under the suite's name,
     // and that duration is the run's rather than any one pattern's.
     expect(
       byId("pattern-compat").locate({
         test: { k: "gate", s: "repo", n: "pattern-compat" },
       }),
     ).toEqual({ level: "suite" });
-    expect(
-      byId("cfcheck").locate({
-        test: { k: "typecheck", s: "repo", n: "cfcheck" },
-      }),
-    ).toEqual({ level: "suite" });
-  });
-
-  it("selects one pattern per `--only` the task is given", () => {
-    // A lane is charged for the units it asked for, so a filter the task
-    // reads more widely than the topology meant would check patterns
-    // nobody paid for. The task matches a filter as a substring, and what
-    // makes that exact here is that a unit is a whole path.
-    const units = byId("cfcheck").units;
-    const widened = units.filter((unit) => {
-      const hit = units.filter((file) => matchesPatternFilter(file, unit));
-      return hit.length !== 1 || hit[0] !== unit;
-    });
-    expect(widened).toEqual([]);
   });
 
   it("hands each compatibility unit an `--only` selecting that unit alone", async () => {
@@ -615,22 +599,6 @@ describe("the repository's gate suites", () => {
       terms.filter((item) => matchesPatternFilter(item, term)).length !== 1
     );
     expect(widened).toEqual([]);
-  });
-
-  it("names the pattern type check's units the way git names a file", async () => {
-    // A unit that is a path needs no `unitsForChange`: the census makes
-    // it mandatory from the diff naming it, so every unit has to be a
-    // path git reports, in git's own spelling.
-    const cfcheck = byId("cfcheck");
-    expect(cfcheck.unitsForChange).toBeUndefined();
-    const listed = await new Deno.Command("git", {
-      args: ["-C", root, "ls-files", "-z", "connectors", "patterns"],
-    }).output();
-    const tracked = new Set(
-      new TextDecoder().decode(listed.stdout).split("\0"),
-    );
-    expect(cfcheck.units.filter((unit) => !tracked.has(unit))).toEqual([]);
-    expect(cfcheck.units.length).toBeGreaterThan(0);
   });
 
   it("gives every fixture the tree holds a unit of its own", () => {
@@ -665,7 +633,7 @@ describe("the repository's gate suites", () => {
     // in a temporary directory, and the record store carries executions
     // under them. An identity a suite claims is one a published manifest
     // carries and the publisher scores on every run, and `departed` in
-    // `tasks/test-selection/build.ts` drops an identity from the
+    // `base/ci/src/test-selection/build.ts` drops an identity from the
     // aggregate only while no suite claims it.
     const vintage = byId("pattern-vintage");
     const stamp = "2026-07-29T12-00-00.000Z";
@@ -690,7 +658,6 @@ describe("the repository's gate suites", () => {
       [{ unit: vintage.units[0]!, skip: [] }],
       context,
     );
-    expect(some!.command).toContain("run-recorded");
     expect(some!.command.slice(-2)).toEqual(["--only", vintage.units[0]!]);
     expect(await vintage.command([], context)).toEqual([]);
   });
@@ -718,16 +685,14 @@ describe("the repository's gate suites", () => {
   });
 
   it("builds no command for units it does not hold", async () => {
-    expect(await byId("cfcheck").command([], context)).toEqual([]);
     expect(
       await byId("typecheck").command([{ unit: "nowhere", skip: [] }], context),
     ).toEqual([]);
-    expect(
-      await byId("repo-gates").command(
-        [{ unit: "nowhere", skip: [] }],
-        context,
-      ),
-    ).toEqual([]);
+    // A gate suite is a command suite, which refuses a unit it does not
+    // hold rather than leaving it unrun.
+    await expect(
+      byId("repo-gates").command([{ unit: "nowhere", skip: [] }], context),
+    ).rejects.toThrow("holds no unit nowhere");
     expect(
       await byId("pattern-compat").command(
         [{ unit: "nowhere", skip: [] }],

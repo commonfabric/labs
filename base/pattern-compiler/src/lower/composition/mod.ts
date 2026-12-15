@@ -241,7 +241,8 @@ export function bindApplication(
   const child = patterns[index];
   if (!child) {
     if (!scope.item || !ts.isPropertyAccessExpression(tag)) return;
-    const map = scope.item.callback.parent;
+    const { query, callback } = scope.item;
+    const map = callback.parent;
     if (
       !ts.isCallExpression(map) ||
       !ts.isPropertyAccessExpression(map.expression)
@@ -285,11 +286,12 @@ export function bindApplication(
           bindings.set(input[0], { variant: "Column", field: field.fieldId });
         }
         const subPlan = subPlans.size;
+        state.queries.set(query, owner);
         subPlans.set(subPlan, {
           site,
           target: { variant: "Reference", interface: id },
           bindings,
-          mode: { variant: "PerRow", query: owner },
+          mode: { variant: "PerRow", query },
         });
         application = { variant: "PerRowRef", subPlan, bindings: new Map() };
         return {

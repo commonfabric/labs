@@ -132,6 +132,7 @@ If the server accepts the protocol, it returns:
     "patternLifecycle": true,
     "patternLifecycleOrigins": true,
     "patternLifecycleScopes": true,
+    "patternLifecycleRevisions": true,
     "servedRequests": true,
     "spaceInvites": true,
     "spaceInvitesRevision": true,
@@ -475,6 +476,13 @@ held at a user or session scope (section 4.3.10). It is build-inherent. It
 defaults to `false` when absent, from an older server that ignores `scope` and
 changes the piece's space instance; a client then sends no scoped request. Only
 the server advertises it, and a client's `hello` leaves it out.
+
+`patternLifecycleRevisions` advertises that `setsrc` takes `expectedRevision`,
+the revision the piece's source log must still end at, and `revisionId`, the id
+the revision it appends gets (section 4.3.10). It is build-inherent. It defaults
+to `false` when absent, from an older server that drops both, so it would hold
+the update to neither and record an id of its own; a client then sends neither.
+Only the server advertises it, and a client's `hello` leaves it out.
 
 `servedRequests` advertises that the server takes `served` requests (section
 4.3.12), the crossings another process of its deployment sends it as the owner
@@ -951,6 +959,7 @@ interface HelloMessage {
     patternLifecycle?: boolean;
     patternLifecycleOrigins?: boolean;
     patternLifecycleScopes?: boolean;
+    patternLifecycleRevisions?: boolean;
     servedRequests?: boolean;
     spaceInvites?: boolean;
     spaceInvitesRevision?: boolean;
@@ -1098,9 +1107,9 @@ interface ResponseMessage<Result> {
     name: string;
     message: string;
     // Stable name of the refusal's reason, on an error whose kind classifies
-    // its refusals: a `PatternLifecycleRefusal` (section 4.3.10) or a
-    // `SpaceInviteRefusal` (section 4.3.11). A client branches on it, never on
-    // `message`.
+    // its refusals: a `PatternLifecycleRefusal` (section 4.3.10), a
+    // `SpaceInviteRefusal` (section 4.3.11), or an `UnencodableValueError`
+    // (section 4.7). A client branches on it, never on `message`.
     code?: string;
     // On an AuthorizationError, present and `true` when the denial is an
     // anti-replay handshake race a fresh reconnect heals (an expired, used, or
@@ -2904,11 +2913,26 @@ interface ServedRequestRefusal extends Error {
   /** Why the crossing was refused (section 4.3.12). */
   code: string;
 }
+
+interface UnencodableValueError extends Error {
+  name: "UnencodableValueError";
+  /**
+   * What kind of value the codec refused: `cycle`, `no-codec`,
+   * `reserved-record-key`, `record-key-too-long` or `unwritable-state`.
+   */
+  code: string;
+}
 ```
 
-A `PatternLifecycleRefusal`, a `SpaceInviteRefusal` and a
-`ServedRequestRefusal` carry `code` in the response's `error`, and a client
-branches on it.
+A `PatternLifecycleRefusal`, a `SpaceInviteRefusal`, a `ServedRequestRefusal`
+and an `UnencodableValueError` carry `code` in the response's `error`, and a
+client branches on it.
+
+A commit holding a value the boundary codec cannot encode, such as a record
+key past the format's length limit, is refused with an `UnencodableValueError`.
+The same commit is refused again however often it is sent, so a client does
+not retry it. Where one operation's value is what the codec refuses, the
+message names that operation by its index in the commit.
 
 ## 4.8 Client Library API
 

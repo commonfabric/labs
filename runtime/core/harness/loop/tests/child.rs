@@ -5,14 +5,18 @@
 
 mod support;
 
+use commonfabric_core_kernel as kernel;
 use harness_loop::{ContextItem, ModelResponse, RequestedCall, TurnStart};
 use harness_records::{
-    Check, Class, Disposition, EventBody, EventKind, FieldReferent, HandleSource, Label, LimitName,
-    LoopTool, Profile, ProfileOwed, PromptRole, Referent, RunOutcome, SessionId, Span, Subject,
-    TerminalState, ToolEffect, ToolName, Usage, Verdict,
+    Boundary, Check, Class, CostLimit, Disposition, EnforcementMode, EventBody, EventKind,
+    FieldReferent, HandleSource, Label, LimitName, LoopTool, Mount, Profile, ProfileOwed,
+    PromptRole, Referent, RunOutcome, SessionId, Span, Subject, TerminalState, ToolEffect,
+    ToolName, Usage, Verdict,
     usage::{CostTotal, Money, TokenCounts},
 };
+use harness_records::{LoopClass, ProfileChoice, ProfileName};
 use serde_json::json;
+use std::sync::atomic::Ordering;
 use support::*;
 
 /// The parent's profile: it may delegate to the profile `helper`.
@@ -104,7 +108,7 @@ async fn t_agent_10_a_childs_first_request_holds_nothing_of_its_parents_context(
     assert_eq!(child[0].context.len(), 1);
     assert!(matches!(
         &child[0].context[0],
-        ContextItem::Prompt { role: PromptRole::Context, text } if text == "count the files"
+        ContextItem::Prompt { role: PromptRole::Context, text, .. } if text == "count the files"
     ));
     assert!(child[0].shown.contains("The instructions of the helper."));
     assert!(!child[0].shown.contains("the parent's"));
@@ -160,13 +164,7 @@ async fn agent_39_a_child_shares_no_provider_instance_and_works_in_its_profiles_
         .await;
 
     // The factory was asked for a provider for each session.
-    assert_eq!(
-        world
-            .kit
-            .instances
-            .load(std::sync::atomic::Ordering::SeqCst),
-        2
-    );
+    assert_eq!(world.kit.instances.load(Ordering::SeqCst), 2);
     let openings = world.kit.openings.lock().unwrap().clone();
     assert_eq!(openings.len(), 2);
     assert_eq!(
@@ -278,7 +276,7 @@ async fn t_agent_10_a_child_whose_prompts_label_is_above_its_ceiling_is_not_star
     parent.ceiling = secret("alice");
     let mut tools = kit_tools();
     tools.push(tool_with(descriptor("read", ToolEffect::Read), |_| {
-        Ok(outcome("alice's notes", Some(secret("alice"))).into())
+        Ok(outcome("alice's notes", Some(secret("alice"))))
     }));
     let world = world(parent, helper(&["peek"]), tools);
     world.script.support.lock().unwrap().service = secret("alice");
@@ -332,81 +330,210 @@ async fn t_agent_10_a_child_whose_ceiling_is_not_within_its_parents_is_not_start
         }
     );
     assert!(child_requests(&world).is_empty());
-    assert_eq!(
-        world
-            .kit
-            .instances
-            .load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+    assert_eq!(world.kit.instances.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn agent_39_a_child_is_not_started_from_a_profile_its_parent_does_not_name_or_a_wider_one() {
-    // A profile the configuration holds and the parent's profile does not
-    // name.
+async fn agent_39_a_child_is_not_started_from_a_profile_its_parent_does_not_name() {
+    // The configuration holds `helper`, and the parent's profile does not
+    // name it.
     let mut unnamed = parent();
     unnamed.child_profiles = Vec::new();
-    // A profile whose limit is wider than its parent's.
-    let mut wider = helper(&["peek"]);
-    wider.limits.tool_calls = 51;
-    // A profile whose working directory is outside its own mounts.
-    let mut outside = helper(&["peek"]);
-    outside.mounts = vec![harness_records::profile::Mount {
-        source: "/data".into(),
-        target: "/mnt".into(),
-        writable: false,
+    let world = world(unnamed, helper(&["peek"]), kit_tools());
+    world
+        .script
+        .push([delegate("count the files"), says("done")]);
+    let session = world.open("one").await;
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(
+        world.outcomes(&session)[0].record.outcome.disposition,
+        Disposition::Failed {
+            class: Class::not_found(),
+            correctable: true,
+        }
+    );
+    assert!(child_requests(&world).is_empty());
+}
+
+/// A mount of `source` at `target`.
+fn mount(source: &str, target: &str, writable: bool) -> Mount {
+    Mount {
+        source: source.into(),
+        target: target.into(),
+        writable,
         label: None,
-    }];
-    let mut mounted = parent();
-    mounted.mounts = vec![harness_records::profile::Mount {
-        source: "/data".into(),
-        target: "/data".into(),
-        writable: false,
-        label: None,
-    }];
-    mounted.working_directory = "/data".into();
+    }
+}
+
+/// Opens the session `one` and returns its refusal.
+async fn refused(world: &World) -> harness_records::Failure {
+    world
+        .harness
+        .open(world.request("one"))
+        .await
+        .expect_err("the session opened")
+}
+
+#[tokio::test]
+async fn agent_39_a_profile_that_names_a_child_profile_wider_than_itself_refuses_the_session() {
+    // A parent with a mount and with limits on context and cost, and a child
+    // within each of its bounds.
+    let mut bounded = parent();
+    bounded.mounts = vec![mount("/data", "/data", false)];
+    bounded.working_directory = "/data".into();
+    bounded.limits.context_tokens = Some(1000);
+    bounded.limits.cost = Some(CostLimit {
+        amount: 1.0,
+        currency: "USD".into(),
+    });
+    let within = || {
+        let mut helper = helper(&["peek"]);
+        helper.mounts = vec![mount("/data/helper", "/helper", false)];
+        helper.limits.context_tokens = Some(1000);
+        helper.limits.cost = Some(CostLimit {
+            amount: 0.5,
+            currency: "USD".into(),
+        });
+        helper
+    };
+    let wider = |change: &dyn Fn(&mut Profile)| {
+        let mut helper = within();
+        change(&mut helper);
+        helper
+    };
     let cases = [
+        // Limits.
         (
-            unnamed,
-            helper(&["peek"]),
-            Disposition::Failed {
-                class: Class::not_found(),
-                correctable: true,
-            },
+            "limits.model_requests",
+            wider(&|child| child.limits.model_requests = 51),
         ),
         (
-            parent(),
-            wider,
-            Disposition::Refused {
-                class: Class::configuration(),
-            },
+            "limits.tool_calls",
+            wider(&|child| child.limits.tool_calls = 51),
         ),
         (
-            mounted,
-            outside,
-            Disposition::Refused {
-                class: Class::configuration(),
-            },
+            "limits.elapsed_ms",
+            wider(&|child| child.limits.elapsed_ms += 1),
+        ),
+        (
+            "limits.output_bytes",
+            wider(&|child| child.limits.output_bytes += 1),
+        ),
+        (
+            "limits.model_attempts",
+            wider(&|child| child.limits.model_attempts = std::num::NonZeroU32::new(4).unwrap()),
+        ),
+        (
+            "limits.context_tokens",
+            wider(&|child| child.limits.context_tokens = None),
+        ),
+        (
+            "limits.context_tokens",
+            wider(&|child| child.limits.context_tokens = Some(1001)),
+        ),
+        ("limits.cost", wider(&|child| child.limits.cost = None)),
+        (
+            "limits.cost",
+            wider(&|child| child.limits.cost.as_mut().unwrap().amount = 2.0),
+        ),
+        (
+            "limits.cost",
+            wider(&|child| child.limits.cost.as_mut().unwrap().currency = "EUR".into()),
+        ),
+        // Mounts: one outside the parent's, and one writable inside a
+        // mount the parent may only read.
+        (
+            "mounts",
+            wider(&|child| child.mounts = vec![mount("/other", "/helper", false)]),
+        ),
+        (
+            "mounts",
+            wider(&|child| child.mounts = vec![mount("/data/helper", "/helper", true)]),
+        ),
+        // A mount whose source names a parent, and so is outside the
+        // parent's mount it begins with.
+        (
+            "mounts",
+            wider(&|child| child.mounts = vec![mount("/data/../etc", "/helper", false)]),
+        ),
+        // The enforcement mode.
+        (
+            "enforcement",
+            wider(&|child| child.enforcement = EnforcementMode::Observe),
+        ),
+        // A working directory outside the child's own mounts, and one that
+        // leaves them by naming a parent.
+        (
+            "working_directory",
+            wider(&|child| child.mounts = vec![mount("/data/helper", "/mnt", false)]),
+        ),
+        (
+            "working_directory",
+            wider(&|child| child.working_directory = "/helper/../etc".into()),
         ),
     ];
-    for (parent, helper, expected) in cases {
-        let world = world(parent, helper, kit_tools());
-        world
-            .script
-            .push([delegate("count the files"), says("done")]);
-        let session = world.open("one").await;
+    for (field, child) in cases {
+        let world = world(bounded.clone(), child, kit_tools());
 
-        world
-            .turn(&session, vec![part(PromptRole::Context, "go")])
-            .await;
+        let refused = refused(&world).await;
 
+        assert_eq!(refused.class, Class::configuration(), "{field}");
+        assert_eq!(refused.boundary, Boundary::Configuration, "{field}");
+        // The field at fault is a member of the failure (RUN-14).
         assert_eq!(
-            world.outcomes(&session)[0].record.outcome.disposition,
-            expected
+            refused.field.as_deref(),
+            Some(format!("child_profiles.helper.{field}").as_str()),
+            "{}",
+            refused.message
         );
-        assert!(child_requests(&world).is_empty());
+        // The refusal came before any provider was opened, and nothing was
+        // stored.
+        assert_eq!(world.kit.instances.load(Ordering::SeqCst), 0, "{field}");
+        assert!(world.store.sessions().unwrap().is_empty(), "{field}");
     }
+
+    // A child within the bounds opens, and starts.
+    let fits = world(bounded.clone(), within(), kit_tools());
+    fits.script
+        .push([delegate("count the files"), says("counted"), says("done")]);
+    let session = fits.open("one").await;
+    fits.turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+    assert_eq!(child_requests(&fits).len(), 1);
+
+    // A profile whose own working directory is outside its mounts is
+    // refused too.
+    let mut outside = bounded.clone();
+    outside.working_directory = "/elsewhere".into();
+    let outside = world(outside, within(), kit_tools());
+    assert_eq!(
+        refused(&outside).await.field.as_deref(),
+        Some("working_directory")
+    );
+
+    // The profiles the child profiles name are checked when the session
+    // opens, each against the profile that names it.
+    let mut middle = within();
+    middle.loop_tools.push(LoopTool::Delegate);
+    middle.child_profiles = vec!["deep".into()];
+    middle.limits.tool_calls = 10;
+    let mut deep = within();
+    deep.limits.tool_calls = 11;
+    let nested = World::with(bounded, kit_tools(), |config| {
+        config.profiles.insert("helper".into(), middle);
+        config.profiles.insert("deep".into(), deep);
+    });
+    let refused = refused(&nested).await;
+    assert_eq!(
+        refused.field.as_deref(),
+        Some("child_profiles.deep.limits.tool_calls"),
+        "{}",
+        refused.message
+    );
 }
 
 #[tokio::test]
@@ -434,7 +561,7 @@ async fn t_agent_10_a_child_is_refused_the_handle_above_its_ceiling_and_holds_th
             referent("of:open", Label::default()),
             referent("of:closed", secret("alice")),
         ];
-        Ok(found.into())
+        Ok(found)
     }));
     let world = world(parent, helper(&["peek"]), tools);
     world.script.support.lock().unwrap().service = secret("alice");
@@ -489,14 +616,142 @@ async fn t_agent_10_a_child_is_refused_the_handle_above_its_ceiling_and_holds_th
     assert_ne!(token, handles[0]);
     assert!(matches!(
         &first.context[0],
-        ContextItem::Prompt { role: PromptRole::Context, text }
+        ContextItem::Prompt { role: PromptRole::Context, text, .. }
             if *text == format!("compare {token} with the other")
     ));
     assert!(matches!(
         &first.context[1],
-        ContextItem::Prompt { role: PromptRole::Quote, text } if text.contains(token)
+        ContextItem::Prompt { role: PromptRole::Quote, text, .. } if text.contains(token)
     ));
     assert!(!first.shown.contains("of:"));
+}
+
+#[tokio::test]
+async fn agent_39_a_child_runs_under_a_mode_at_least_as_strict_as_its_parents() {
+    // Whether a session of the mode `parent` whose child profile has the
+    // mode `child` opens, and where it does, whether the child starts.
+    let started = async |parent_mode: EnforcementMode, child_mode: EnforcementMode| {
+        let mut parent = parent();
+        parent.enforcement = parent_mode;
+        let mut helper = helper(&["peek"]);
+        helper.enforcement = child_mode;
+        let world = world(parent, helper, kit_tools());
+        world
+            .script
+            .push([delegate("count the files"), says("counted"), says("done")]);
+        let session = match world.harness.open(world.request("one")).await {
+            Ok(opened) => opened.session,
+            Err(refused) => {
+                assert_eq!(refused.class, Class::configuration());
+                assert_eq!(
+                    refused.field.as_deref(),
+                    Some("child_profiles.helper.enforcement")
+                );
+                return None;
+            }
+        };
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+        Some(!child_requests(&world).is_empty())
+    };
+    let modes = [
+        EnforcementMode::Disabled,
+        EnforcementMode::Observe,
+        EnforcementMode::EnforceExplicit,
+        EnforcementMode::EnforceStrict,
+    ];
+    for (parent, parent_mode) in modes.into_iter().enumerate() {
+        for (child, child_mode) in modes.into_iter().enumerate() {
+            assert_eq!(
+                started(parent_mode, child_mode).await,
+                (child >= parent).then_some(true),
+                "{parent_mode:?} {child_mode:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn t_agent_10_after_a_child_ends_its_parents_conversation_label_is_at_least_the_childs() {
+    // A child that reads what only bob may read and then returns, returns
+    // what its schema refuses, gives up, or fails.
+    let replies = [
+        vec![calls(&[("peek", json!({}))]), says("counted")],
+        vec![
+            calls(&[("peek", json!({}))]),
+            calls(&[("submit_result", json!({ "result": { "total": 3 } }))]),
+            says("the child's first words"),
+            says("the child's second words"),
+            says("the child's third words"),
+        ],
+        vec![
+            calls(&[("peek", json!({}))]),
+            calls(&[("finish", json!({ "message": "no", "how": "gave-up" }))]),
+        ],
+        vec![
+            calls(&[("peek", json!({}))]),
+            fails(Class::gateway(), false),
+        ],
+    ];
+    for (case, replies) in replies.into_iter().enumerate() {
+        let mut parent = parent();
+        parent.ceiling = secret("bob");
+        let mut helper = helper(&["peek"]);
+        helper.ceiling = secret("bob");
+        if case == 1 {
+            helper.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
+            helper.owes = vec![ProfileOwed::Result {
+                schema: json!({ "type": "object", "required": ["count"] }),
+            }];
+        }
+        let mut tools = kit_tools();
+        tools[1] = tool_with(descriptor("peek", ToolEffect::Read), |_| {
+            Ok(outcome("what bob may read", Some(secret("bob"))))
+        });
+        let world = world(parent, helper, tools);
+        world.script.support.lock().unwrap().service = secret("bob");
+        world.script.push([delegate("count the files")]);
+        world.script.push(replies);
+        world.script.push([says("done")]);
+        let session = world.open("one").await;
+        assert_eq!(world.harness.conversation(&session), Some(Label::default()));
+
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+
+        // The child's conversation label rose with what it read.
+        let child = child_of(&world, &session).unwrap();
+        let childs = world
+            .events(&child)
+            .pop()
+            .unwrap()
+            .labels
+            .unwrap()
+            .conversation;
+        assert_eq!(childs, secret("bob"), "{case}");
+        // The parent's is at least the child's, whether the child returned
+        // or failed.
+        let parents = world.harness.conversation(&session).unwrap();
+        assert!(kernel::can_write(&childs.0, &parents.0), "{case}");
+        assert!(
+            !kernel::can_write(&parents.0, &Label::default().0),
+            "{case}"
+        );
+        let disposition = world.outcomes(&session)[0]
+            .record
+            .outcome
+            .disposition
+            .clone();
+        // A child that gives up completes its run (AGENT-16), so the call
+        // has its message as a return.
+        assert_eq!(
+            disposition == Disposition::Ok,
+            [0, 2].contains(&case),
+            "{case}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -594,7 +849,7 @@ async fn t_agent_11_a_child_fails_at_its_own_limit_and_its_usage_is_counted_once
     helper.limits.model_requests = 3;
     let world = world(parent(), helper, kit_tools());
     let costing = |calls: Vec<RequestedCall>, text: Option<&str>| {
-        Reply::Respond(ModelResponse {
+        respond(ModelResponse {
             text: text.map(Into::into),
             calls,
             usage: Some(Usage {
@@ -608,6 +863,8 @@ async fn t_agent_11_a_child_fails_at_its_own_limit_and_its_usage_is_counted_once
                     currency: "USD".into(),
                 }),
                 estimated_cost: None,
+                estimate_gap: None,
+                observed_model: None,
             }),
             ..ModelResponse::default()
         })
@@ -687,7 +944,7 @@ async fn t_agent_15_canceling_a_run_cancels_its_child() {
         while child_requests(&world).is_empty() {
             tokio::task::yield_now().await;
         }
-        world.harness.cancel(&session);
+        world.harness.cancel(&session).await.unwrap();
     });
 
     assert_eq!(report.unwrap().outcome, RunOutcome::Cancelled);
@@ -714,9 +971,8 @@ async fn agent_55_a_child_makes_no_call_of_a_class_wider_than_its_delegate_call_
     // provider describes it again as a change during the child's run.
     let mut tools = kit_tools();
     tools.push(tool_with(descriptor("shift", ToolEffect::Read), |_| {
-        let mut returned: harness_loop::Returned =
-            outcome("shifted", Some(Label::default())).into();
-        returned.described = vec![harness_loop::owed_to_records::Described {
+        let mut returned = outcome("shifted", Some(Label::default()));
+        returned.described = vec![harness_records::DescribedTool {
             descriptor: descriptor("shift", ToolEffect::Change),
             label: Some(Label::default()),
         }];
@@ -750,4 +1006,137 @@ async fn agent_55_a_child_makes_no_call_of_a_class_wider_than_its_delegate_call_
         }
     );
     assert_eq!(world.kit.invoked_of("shift").len(), 1);
+}
+
+/// The request to open the session `one` from the profile `parent`, sent
+/// with the child profile `helper`, as a connection sends a profile of its
+/// own (RUN-13).
+fn inline_request(world: &World, parent: Profile, helper: Profile) -> harness_loop::OpenRequest {
+    let mut request = world.request("one");
+    request.profile = ProfileChoice::Inline(Box::new(parent));
+    request.child_profiles = [("helper".into(), helper)].into();
+    request
+}
+
+/// The working directory each child session was opened with.
+fn child_directories(world: &World) -> Vec<String> {
+    world
+        .kit
+        .openings
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(session, ..)| session.as_str().starts_with("child-"))
+        .map(|(_, directory, _)| directory.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn run_13_a_child_starts_from_a_profile_the_session_was_opened_with() {
+    let mut sent = helper(&["peek"]);
+    sent.working_directory = "/sent".into();
+    // The configuration holds no profile `helper`.
+    let world = World::new(parent(), kit_tools());
+    let request = inline_request(&world, parent(), sent.clone());
+    let session = world.harness.open(request).await.unwrap().session;
+    world
+        .script
+        .push([delegate("count the files"), says("counted"), says("done")]);
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(child_requests(&world).len(), 1);
+    assert_eq!(child_directories(&world), ["/sent"]);
+    // The snapshot holds the child profile.
+    let stored = world.store.session(&session).unwrap().unwrap();
+    let held: Vec<_> = stored.snapshot.child_profiles.keys().cloned().collect();
+    assert_eq!(held, [ProfileName::from("helper")]);
+    assert_eq!(
+        stored.snapshot.child_profiles[&ProfileName::from("helper")].working_directory,
+        sent.working_directory
+    );
+}
+
+#[tokio::test]
+async fn run_13_a_child_started_after_a_resume_uses_the_profile_the_session_was_opened_with() {
+    let mut sent = helper(&["peek"]);
+    sent.working_directory = "/sent".into();
+    let mut world = World::new(parent(), kit_tools());
+    let request = inline_request(&world, parent(), sent);
+    let session = world.harness.open(request).await.unwrap().session;
+    world.script.push([says("ready")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "wait")])
+        .await;
+
+    // A new process whose configuration holds none of the profiles, and
+    // then one whose configuration holds another profile `helper`.
+    for configured in [None, Some(helper(&["peek", "look"]))] {
+        world.reconfigure(|config| {
+            config.profiles.clear();
+            if let Some(configured) = configured {
+                config.profiles.insert("helper".into(), configured);
+            }
+        });
+        world
+            .harness
+            .restore(&session, Some(parent()))
+            .await
+            .unwrap();
+        world
+            .script
+            .push([delegate("count the files"), says("counted"), says("done")]);
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+    }
+
+    // Each child was opened from the profile the session was opened with.
+    assert_eq!(child_requests(&world).len(), 2);
+    assert_eq!(child_directories(&world), ["/sent", "/sent"]);
+}
+
+#[tokio::test]
+async fn run_13_a_child_profile_neither_the_session_nor_the_configuration_holds_refuses_it() {
+    let world = World::new(parent(), kit_tools());
+
+    let refused = refused(&world).await;
+
+    assert_eq!(refused.class, Class::configuration());
+    assert_eq!(refused.field.as_deref(), Some("child_profiles.helper"));
+    assert_eq!(world.kit.instances.load(Ordering::SeqCst), 0);
+    assert!(world.store.sessions().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn agent_39_a_child_profile_the_configuration_widened_after_its_parent_opened_is_refused_at_the_call()
+ {
+    let mut world = world(parent(), helper(&["peek"]), kit_tools());
+    let session = world.open("one").await;
+    world.reconfigure(|config| {
+        let helper = config
+            .profiles
+            .get_mut(&ProfileName::from("helper"))
+            .unwrap();
+        helper.limits.tool_calls += 1;
+    });
+    world.harness.restore(&session, None).await.unwrap();
+    world
+        .script
+        .push([delegate("count the files"), says("done")]);
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert!(child_requests(&world).is_empty());
+    assert!(child_of(&world, &session).is_none());
+    assert_eq!(
+        world.outcomes(&session)[0].record.outcome.disposition,
+        Disposition::Refused {
+            class: LoopClass::Child.into()
+        }
+    );
 }

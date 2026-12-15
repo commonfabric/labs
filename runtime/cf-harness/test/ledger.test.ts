@@ -192,6 +192,34 @@ describe("pattern index ledger", () => {
       expect(publishes(calls)).toHaveLength(1);
     });
 
+    it("keeps a version private when its program reads a data file that may be the person's own, and no other", async () => {
+      const { calls, getClient } = stubClient();
+      const ledger = createPatternIndexLedger(getClient);
+      const reading = (patternId: string, dataFile: string) =>
+        request(patternId, {
+          description: `Reads ${dataFile}`,
+          program: {
+            main: "/main.tsx",
+            files: [
+              { name: "/main.tsx", contents: `// ${patternId}` },
+              { name: dataFile, contents: "" },
+            ],
+            dataFiles: [dataFile],
+          },
+        });
+      ledger.stage(reading("notes", "/contacts.json"));
+      ledger.stage(reading("guest", "/guest.html"));
+      ledger.stage(request("plain", { description: "Reads nothing" }));
+      await ledger.flush();
+
+      expect(
+        publishes(calls).map((call) => [
+          call.body.patternId,
+          call.body.keepPrivate,
+        ]),
+      ).toEqual([["notes", true], ["guest", undefined], ["plain", undefined]]);
+    });
+
     it("offers search the last of a capability's iterations and records the rest", async () => {
       const { calls, getClient } = stubClient();
       const ledger = createPatternIndexLedger(getClient);

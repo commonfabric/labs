@@ -1,8 +1,10 @@
 import { assert, assertEquals } from "@std/assert";
-import { resolve } from "@std/path";
+import { join, resolve } from "@std/path";
 import type { PatternCoverageSpan } from "@commonfabric/runner";
+import { readRunnerReport } from "@commonfabric/ci/write-coverage-lcov";
 import { test } from "@commonfabric/test-support/test";
 import {
+  CHECKOUT_ROOT,
   collectPatternCoverage,
   patternCoverageCollector,
   PATTERNS_ROOT,
@@ -293,6 +295,32 @@ test("the process's own runtimes' hits are written when asked", async () => {
         .get(1),
       1,
     );
+  });
+  assertEquals(warnings, []);
+});
+
+test("the merged report is one the lane accepts", async () => {
+  // A lane refuses a runner's report naming a file the checkout does not
+  // hold, so a mounted module's record is left out. The collector is the
+  // process's own and outlives this test, so it is given no record of a
+  // vanished file, which every later report would warn about; the runner's
+  // own tests cover that case.
+  const real = "/system/favorites-manager/favorites-manager.tsx";
+  const mounted = "/~cf/abc123/main.tsx";
+  const warnings = await collectingWarnings(async (dir) => {
+    const own = patternCoverageCollector();
+    assert(own !== undefined, "a run that collects has a collector");
+    for (const fileName of [real, mounted]) {
+      own.registerSpan({ ...span(fileName), id: 9 });
+      own.hit(fileName, 9);
+    }
+    await writeProcessPatternCoverage();
+    const [entry] = [...Deno.readDirSync(dir)];
+    const at = join(dir, entry.name);
+    const named = (await readRunnerReport(at, CHECKOUT_ROOT))
+      .split("\n").filter((line) => line.startsWith("SF:"));
+    assert(named.includes(`SF:patterns${real}`));
+    assert(!named.some((line) => line.includes("abc123")));
   });
   assertEquals(warnings, []);
 });

@@ -31,6 +31,15 @@ pub use world::*;
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::TimedLabel;
 
+/// Base instruction budget for an ordinary verb. A host can pass a tighter
+/// budget for a rule or a bounded subrun.
+pub const HANDLER_BASE_FUEL: u64 = 1_000_000;
+
+/// CORE-111 upper bound on additional storage work per admitted payload byte.
+/// Binary costs one unit per byte. A two-byte UTF-16 code unit costs at most
+/// three units in the storage key, including an unpaired surrogate.
+pub const HANDLER_FUEL_PER_BYTE: u64 = 2;
+
 /// Read observations used to rebase optimistic events.
 #[derive(Default, Clone, Debug, Eq, PartialEq)]
 pub struct Observations {

@@ -56,10 +56,6 @@ export const ALLOWLIST = new Map<string, string>([
     "base/js-compiler/test/program.test.ts",
     "tests the resolver's own containment rules",
   ],
-  [
-    "runtime/cli/commands/deps.ts",
-    "walks imports to rewrite pins; compiles nothing, so has no data files",
-  ],
 ]);
 
 /**

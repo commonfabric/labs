@@ -4,8 +4,6 @@ import { css, html } from "lit";
 import { property } from "lit/decorators.js";
 import { classMap } from "lit/directives/class-map.js";
 
-import type { FieldValue } from "../../core/field.ts";
-import type * as Legacy from "../../core/legacy-markdown.ts";
 import { BaseElement } from "../../core/base-element.ts";
 import { applyThemeToElement, type CFTheme } from "../theme-context.ts";
 import { type MarkdownCallbacks, markdownTemplate } from "./render.ts";
@@ -22,7 +20,7 @@ export type MarkdownVariant = "default" | "inverse";
  *
  * @element cf-markdown
  *
- * @attr {string} content - The markdown content to render (string or CellHandle<string>)
+ * @attr {string} content - The markdown content to render
  * @attr {string} variant - Visual variant: "default" or "inverse" (for light text on dark bg)
  * @attr {boolean} streaming - Shows a blinking cursor at the end (for streaming content)
  * @attr {boolean} compact - Reduces paragraph spacing for more compact display
@@ -44,17 +42,12 @@ export type MarkdownVariant = "default" | "inverse";
  * <cf-markdown content="```js\nconsole.log('hello');\n```"></cf-markdown>
  *
  * @example
- * <cf-markdown .content=${myCell} streaming></cf-markdown>
+ * <cf-markdown .content=${markdown} streaming></cf-markdown>
  *
  * @example
- * <cf-markdown .content=${myCell} compact></cf-markdown>
+ * <cf-markdown .content=${markdown} compact></cf-markdown>
  */
 export class RowCFMarkdown extends BaseElement {
-  /** Cell content and cell links are supplied by the legacy registration. */
-  protected get legacy(): typeof Legacy | undefined {
-    return undefined;
-  }
-
   static override styles = [
     BaseElement.baseStyles,
     css`
@@ -412,7 +405,7 @@ export class RowCFMarkdown extends BaseElement {
   ];
 
   @property({ type: String })
-  accessor content: FieldValue<string> = "";
+  accessor content: string = "";
 
   @property({ type: String, reflect: true })
   accessor variant: MarkdownVariant = "default";
@@ -430,9 +423,6 @@ export class RowCFMarkdown extends BaseElement {
   @property({ attribute: false })
   accessor theme: CFTheme | undefined = undefined;
 
-  /** The cell whose changes redraw the element, while it is connected. */
-  #followed: { cell: FieldValue<string>; cancel: () => void } | undefined;
-
   constructor() {
     super();
     this.content = "";
@@ -442,27 +432,7 @@ export class RowCFMarkdown extends BaseElement {
   }
 
   private _getContentValue(): string {
-    return typeof this.content === "string"
-      ? this.content
-      : this.legacy?.markdownValue(this.content) ?? "";
-  }
-
-  override connectedCallback() {
-    super.connectedCallback();
-    this.#follow();
-  }
-
-  override disconnectedCallback() {
-    super.disconnectedCallback();
-    this.#follow();
-  }
-
-  override willUpdate(
-    changedProperties: Map<string | number | symbol, unknown>,
-  ) {
-    super.willUpdate(changedProperties);
-    // Before render, so that the first render reads the cell it follows.
-    this.#follow();
+    return typeof this.content === "string" ? this.content : "";
   }
 
   override updated(changedProperties: Map<string | number | symbol, unknown>) {
@@ -474,8 +444,7 @@ export class RowCFMarkdown extends BaseElement {
   }
 
   private _markdownCallbacks: MarkdownCallbacks = {
-    webLinksOnly: !this.legacy,
-    cellLink: this.legacy?.matchLLMFriendlyLink,
+    webLinksOnly: true,
     checkboxToggled: (index: number, checked: boolean) => {
       this.emit("cf-checkbox-change", { index, checked });
     },
@@ -494,24 +463,5 @@ export class RowCFMarkdown extends BaseElement {
         ${markdownTemplate(this._getContentValue(), this._markdownCallbacks)}
       </div>
     `;
-  }
-
-  /**
-   * Subscribes to the cell `content` holds while the element is connected,
-   * and to nothing otherwise, cancelling the subscription it held before. A
-   * newly followed cell that has read nothing yet is asked for its value.
-   */
-  #follow(): void {
-    const legacy = this.legacy;
-    if (!legacy) return;
-    const cell = this.isConnected ? this.content : undefined;
-    if (cell === this.#followed?.cell) return;
-    this.#followed?.cancel();
-    this.#followed = cell === undefined ? undefined : {
-      cell,
-      cancel: legacy.followMarkdown(cell, () => {
-        if (this.content === cell) this.requestUpdate();
-      }),
-    };
   }
 }

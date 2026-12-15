@@ -953,7 +953,7 @@ async fn bound_root_counter_releases_the_current_value_after_rebind_and_restart(
         "main.tsx",
         &[(
             "main.tsx",
-            include_str!("../../../../patterns-row/examples/counter/main.tsx"),
+            include_str!("../../../../patterns/examples/counter/main.tsx"),
         )],
         |lock| [(input(lock), Value::Number(0))].into(),
     )
@@ -1005,7 +1005,7 @@ async fn fresh_root_lunch_poll() {
         "main.tsx",
         &[(
             "main.tsx",
-            include_str!("../../../../patterns-row/apps/lunch-poll/main.tsx"),
+            include_str!("../../../../patterns/apps/lunch-poll/main.tsx"),
         )],
     )
     .await;
@@ -1014,23 +1014,31 @@ async fn fresh_root_lunch_poll() {
 fn fabrichat_modules() -> &'static [(&'static str, &'static str)] {
     &[
         (
-            "main.tsx",
-            include_str!("../../../../patterns-row/system/fabrichat/main.tsx"),
+            "fabrichat/main.tsx",
+            include_str!("../../../../patterns/system/fabrichat/main.tsx"),
         ),
         (
-            "rows.tsx",
-            include_str!("../../../../patterns-row/system/fabrichat/rows.tsx"),
+            "fabrichat/logic.ts",
+            include_str!("../../../../patterns/system/fabrichat/logic.ts"),
         ),
         (
-            "pieces.tsx",
-            include_str!("../../../../patterns-row/system/fabrichat/pieces.tsx"),
+            "fabrifile/main.tsx",
+            include_str!("../../../../patterns/system/fabrifile/main.tsx"),
+        ),
+        (
+            "fabrichat/rows.tsx",
+            include_str!("../../../../patterns/system/fabrichat/rows.tsx"),
+        ),
+        (
+            "fabrichat/pieces.tsx",
+            include_str!("../../../../patterns/system/fabrichat/pieces.tsx"),
         ),
     ]
 }
 
 #[tokio::test]
 async fn fresh_root_fabrichat() {
-    fresh_ui("main.tsx", fabrichat_modules()).await;
+    fresh_ui("fabrichat/main.tsx", fabrichat_modules()).await;
 }
 
 #[tokio::test]
@@ -1038,7 +1046,7 @@ async fn explicit_empty_attachments_allocate_a_private_member_collection() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (frame, lock, _) =
-        instantiate_bound_root(&server, "main.tsx", fabrichat_modules(), |lock| {
+        instantiate_bound_root(&server, "fabrichat/main.tsx", fabrichat_modules(), |lock| {
             [(
                 lock.exports.active["input:entry#FabriChat.attachments"],
                 Value::Array(vec![]),
@@ -1067,7 +1075,7 @@ async fn fresh_root_topics() {
         "ui.tsx",
         &[(
             "ui.tsx",
-            include_str!("../../../../patterns-row/apps/topics/ui.tsx"),
+            include_str!("../../../../patterns/apps/topics/ui.tsx"),
         )],
     )
     .await;
@@ -1079,7 +1087,7 @@ async fn fresh_root_shared_note() {
         "main.tsx",
         &[(
             "main.tsx",
-            include_str!("../../../../patterns-row/apps/shared-note/main.tsx"),
+            include_str!("../../../../patterns/apps/shared-note/main.tsx"),
         )],
     )
     .await;
@@ -1108,6 +1116,107 @@ export const Page = pattern((s: PatternState<State>) => ({
     assert_value(
         &rows(&mut owner, app, view, None).await,
         Value::text(&"No title".into()),
+    );
+    server.stop().await;
+}
+
+async fn invoke_unit(socket: &mut Socket, target: Space, name: &str, nonce: u8) {
+    let describe = Describe {
+        space: target.0,
+        instance: target.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let d = Described::decode(&exchange(socket, describe).await).unwrap();
+    let mut verb = event(target, nonce, SpaceVerbId::Leave, vec![0; 4], None);
+    verb.handler = d.exports.iter().find(|e| e.name == name).unwrap().id;
+    verb.plan = Some(d.plan_hash.0);
+    assert_eq!(result(&invoke(socket, verb).await), &Value::Unit);
+}
+
+/// LABEL-98 and LABEL-104 preserve both the private reader and the attested identity.
+#[tokio::test]
+async fn private_home_profile_attests_only_its_owner_across_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Principal,
+    type Confidential, type CurrentPrincipal, type RepresentsCurrentUser,
+    type AuthoredByCurrentUser} from '@commonfabric/pattern-language';
+type Profile = {principal: RepresentsCurrentUser<Principal>; name: AuthoredByCurrentUser<string>};
+type State = {profiles: Confidential<Default<Profile[], []>, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}]>};
+const add = handler<void,State>((_,s,{issuer})=>{
+    if (s.profiles.length === 0) s.profiles.push({principal:issuer, name:"Ada"});
+});
+export const Home = pattern((s: PatternState<State>) => {
+    const profile = s.profiles.at(0);
+    return {add: add(s), profile: profile === undefined
+        ? undefined : {principal: profile.principal, name: profile.name}};
+});
+"#;
+    let (home, _, _) = install_instance(
+        &server,
+        1,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&home) else {
+        panic!("{home:?}")
+    };
+    let mut owner = server.connect(1).await;
+    let target = (id(1), instance.as_slice().try_into().unwrap());
+    invoke_unit(&mut owner, target, "add", 5).await;
+
+    let consumer = r#"
+import {pattern, handler, principalOf, type PatternState, type Principal,
+    type Default, type PerUser, type Wish} from '@commonfabric/pattern-language';
+type State = {
+    profile?: Wish<{principal:Principal; name:string}, "home", "profile">;
+    selected: PerUser<Default<boolean,false>>;
+};
+const select = handler<void,State>((_,s)=>{s.selected=true;});
+export const Chat = pattern((s: PatternState<State>, {viewer}) => ({
+    select: select(s), selected: s.selected,
+    name: s.profile !== undefined &&
+        principalOf(s.profile.principal, "represents-principal") === viewer &&
+        principalOf(s.profile.name, "authored-by") === viewer ? s.profile.name : "Unavailable"
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", consumer)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let view = lock.views.active["entry#Chat.name"];
+    assert_value(
+        &rows(&mut owner, app, view, None).await,
+        Value::text(&"Ada".into()),
+    );
+    let mut other = server.connect(2).await;
+    assert_value(
+        &rows(&mut other, app, view, None).await,
+        Value::text(&"Unavailable".into()),
+    );
+    // LANG-12 and LANG-113 bind the verb and read to the same user partition.
+    let selected = lock.views.active["entry#Chat.selected"];
+    assert_value(
+        &rows(&mut other, app, selected, None).await,
+        Value::Bool(false),
+    );
+    invoke_unit(&mut other, app, "select", 6).await;
+    assert_value(
+        &rows(&mut other, app, selected, None).await,
+        Value::Bool(true),
+    );
+    assert_value(
+        &rows(&mut owner, app, selected, None).await,
+        Value::Bool(false),
     );
     server.stop().await;
 }
@@ -1228,14 +1337,14 @@ async fn rootless_directory_releases_explicit_browser_instances() {
             "Topics",
             &[(
                 "main.tsx",
-                include_str!("../../../../patterns-row/apps/topics/ui.tsx"),
+                include_str!("../../../../patterns/apps/topics/ui.tsx"),
             )],
         ),
         (
             "LunchPoll",
             &[(
                 "main.tsx",
-                include_str!("../../../../patterns-row/apps/lunch-poll/main.tsx"),
+                include_str!("../../../../patterns/apps/lunch-poll/main.tsx"),
             )],
         ),
         ("FabriChat", fabrichat_modules()),
@@ -1246,7 +1355,7 @@ async fn rootless_directory_releases_explicit_browser_instances() {
         let (frame, lock, target) = install_instance(
             &server,
             10,
-            "main.tsx",
+            modules[0].0,
             modules,
             |lock| {
                 if *name == "FabriChat" {
@@ -2032,9 +2141,9 @@ async fn sender_annotated_home_releases_offline_offers_and_spaces_only_to_the_bo
     use commonfabric_core_compiler::PlanLock;
     use commonfabric_core_store::binding::Store;
 
-    let source = include_str!("../../../../patterns-row/system/home-protocols/main.tsx");
+    let source = include_str!("../../../../patterns/system/home-protocols/main.tsx");
     let source=source.replace("const deliverOffer = handler<\n  { targetSpace: string; invitationId: string; note: string },","import type {AdmitsSender} from '@commonfabric/pattern-language';\nconst deliverOffer = handler<\n  AdmitsSender<{ targetSpace: string; invitationId: string; note: string }>,");
-    let shipped = include_bytes!("../../../../patterns-row/system/home-protocols/root.lock");
+    let shipped = include_bytes!("../../../../patterns/system/home-protocols/root.lock");
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
@@ -2242,7 +2351,7 @@ async fn t_conn_13_one_form() {
         cmd.arg("--compile-mode")
             .arg("in-process")
             .arg(&file)
-            .env_remove("CF_ROW_SIGNING_SEED_FILE");
+            .env_remove("CF_SIGNING_SEED_FILE");
         cmd
     };
     for field in [
@@ -2273,10 +2382,10 @@ async fn t_conn_13_one_form() {
     fs::write(&file, config.to_string()).unwrap();
     let out = command().output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("CF_ROW_SIGNING_SEED_FILE"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CF_SIGNING_SEED_FILE"));
     let mut child = Process(
         command()
-            .env("CF_ROW_SIGNING_SEED_FILE", seed)
+            .env("CF_SIGNING_SEED_FILE", seed)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -2508,7 +2617,7 @@ impl Binary {
         let mut child = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
             .args(["--compile-mode", "in-process"])
             .arg(file)
-            .env("CF_ROW_SIGNING_SEED_FILE", seed)
+            .env("CF_SIGNING_SEED_FILE", seed)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();

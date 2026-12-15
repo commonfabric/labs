@@ -30,11 +30,11 @@ The kit builds `commonfabric-row-server` and the
 and stores, listens on loopback ports chosen by the OS, and stops the processes
 and removes the data on exit.
 
-The `surface/cf` adapter runs the native `cf-row` commands for `describe`,
-`read`, `call` and `outcome`. To check redelivery, a separate row client
-resolves the root on its session and resends the event from the command's
-journal. This checks the server's handling of duplicates. It does not exercise
-the standalone `cf-row replay` command.
+The `surface/cf` adapter runs the native `cf` commands for `describe`, `read`,
+`call` and `outcome`. To check redelivery, a separate row client resolves the
+root on its session and resends the event from the command's journal. This
+checks the server's handling of duplicates. It does not exercise the standalone
+`cf replay` command.
 
 - Signed discovery and session opening include explicit refusals for a damaged
   signature and a signature for another authority.

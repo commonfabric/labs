@@ -123,19 +123,18 @@ agent's work
   completed; a decision of the gate or of the check of a label; a
   replacement of context; and usage. One set serves `run`, a job, and a
   page.
-- **RUN-10.** An event shows a caller what the model was shown, and never
-  the raw record of a tool's output, an address, or the handle table
-  (AH-CFC-19). An event's _label_ is the label of the prompt part or of
-  the model view it holds, and an event that holds neither has none. A
-  caller that follows may state a ceiling of its own, and an event whose
-  label is above it is sent with its content withheld. An event of a
-  decision says what was decided and not what it was decided on
-  (AGENT-34). A terminal report as a caller is sent it names each resource
-  of TOOL-6 by its kind, how long it is kept, and how it is removed, and
-  not how it is found, and it holds a failure's class, boundary, and
-  message and not the operator's detail (AGENT-14). A session's state as `session.get` returns it holds
-  the session's ceiling, which the profile states, and no other label.
-  Raw records are reached by `export` alone.
+- **RUN-10.** An event shows a caller what the model was shown, and never the
+  raw record of a tool's output, an address, or the handle table (AH-CFC-19). An
+  event's _label_ is the label of the prompt part or of the model view it holds,
+  and an event that holds neither has none. A caller that follows may state a
+  ceiling of its own, and an event whose label is above it is sent with its
+  content withheld. An event of a decision says what was decided and not what it
+  was decided on (AGENT-34). A terminal report as a caller is sent it names each
+  resource of TOOL-6 by its kind, how long it is kept, and how it is removed,
+  and not how it is found, and it holds a failure's class, boundary, and message
+  and not the operator's detail (AGENT-14). A session's state as `session.get`
+  returns it holds the session's ceiling, which the profile states, and no other
+  label. Raw records are reached by `export` alone.
 - **RUN-11.** Opening a session may carry a _caller's record_: one JSON
   object of at most 16 KiB that the harness stores with the snapshot and
   never reads. A caller puts its own identifiers there. The
@@ -145,14 +144,13 @@ agent's work
 
 ### Who may connect
 
-- **RUN-12.** `serve` on a Unix socket creates the socket readable and
-  writable by its owner alone, and requires on every connection a secret it
-  wrote to a file beside the socket with the same mode, presented by
-  `connect` (RUN-7). On standard input
-  and output the caller is the process that started the harness. The
-  console's WebSocket is served on a loopback address and requires the
-  same secret, presented the same way. A connection sees the sessions it opened and those opened
-  with a key it presents.
+- **RUN-12.** `serve` on a Unix socket creates the socket readable and writable
+  by its owner alone, and requires on every connection a secret it wrote to a
+  file beside the socket with the same mode, presented by `connect` (RUN-7). On
+  standard input and output the caller is the process that started the harness.
+  The console's WebSocket is served on a loopback address and requires the same
+  secret, presented the same way. A connection sees the sessions it opened and
+  those opened with a key it presents.
 - **RUN-26.** Holding the secret lets a caller open sessions. It does not
   let a caller give a command authority. Evidence of a direct command is
   accepted from a surface the configuration names, by the key the
@@ -165,23 +163,27 @@ agent's work
 
 ### Profiles
 
-- **RUN-13.** A _profile_ is data: the model and gateway entry; the limits;
-  the ceiling and the enforcement mode; the providers, each with its entry,
-  its trust kind, whether the session requires it, and the tools allowed;
-  the loop tools offered; the child profiles a run may start; the mounts,
-  the working directory, and the network posture; the skills; and what a
-  run owes. `serve` reads named profiles from a file, and a connection
-  that the configuration allows may send a profile with `session.open`.
-- **RUN-14.** A profile is checked against its schema, every provider it
-  names is opened and asked for its health, and every tool it allows is
-  matched to a descriptor, before the session is accepted (AH-INV-4,
-  TOOL-10). A profile that fails its schema, a working directory outside
-  the mounts, a required provider that does not open or is not healthy,
-  and an allowed tool no provider describes each refuse the session with a class and the field at fault. A provider
-  the session does not require and that does not open is left out, with
-  its tools, and the snapshot says so. A provider that fails after the
-  session is accepted fails the run in flight (AGENT-14), and the next
-  turn opens it again.
+- **RUN-13.** A _profile_ is data: the model and gateway entry; the limits; the
+  ceiling and the enforcement mode; the providers, each with its entry, its
+  trust kind, whether the session requires it, and the tools allowed; the loop
+  tools offered; the child profiles a run may start; the mounts, the working
+  directory, and the network posture; the skills; and what a run owes. `serve`
+  reads named profiles from a file, and a connection that the configuration
+  allows may send a profile with `session.open`, together with every child
+  profile it names that the file does not hold. The snapshot holds those child
+  profiles, so a child started after a resume uses the profile the session was
+  opened with.
+- **RUN-14.** A profile is checked against its schema, every provider it names
+  is opened and asked for its health, and every tool it allows is matched to a
+  descriptor, before the session is accepted (AH-INV-4, TOOL-10). A profile that
+  fails its schema, a working directory outside the mounts, a required provider
+  that does not open or is not healthy, and an allowed tool no provider
+  describes each refuse the session with a class and the field at fault, which
+  is a member of the failure. A mount or a working directory whose path holds a
+  `..` component is outside every root. A provider the session does not require
+  and that does not open is left out, with its tools, and the snapshot says so.
+  A provider that fails after the session is accepted fails the run in flight
+  (AGENT-14), and the next turn opens it again.
 
 ### The worker
 
@@ -226,13 +228,13 @@ and this section is built on its proposal.
   The claim, the lease, and the result are rows of a pattern, and the
   harness holds no queue of its own.
 - **RUN-27.** A harness that restarts resumes the run of a request it had
-  claimed (RUN-25), after it has read that its claim still holds. Where
-  another claimant holds the request, the run fails with the class
-  `superseded` and makes no further call. A second harness that takes a request whose lease has
-  ended starts a new run from the request's prompt: it does not hold the
-  first one's log. The effects of the interrupted run stand, the request's
-  row records each claimant, and the new run's first prompt says, as
-  context, that an earlier run may have acted.
+  claimed (RUN-25), after it has read that its claim still holds. Where another
+  claimant holds the request, the run fails with the class `superseded` and
+  makes no further call. A second harness that takes a request whose lease has
+  ended starts a new run from the request's prompt: it does not hold the first
+  one's log. The effects of the interrupted run stand, the request's row records
+  each claimant, and the new run's first prompt says, as context, that an
+  earlier run may have acted.
 
 ### Records
 
@@ -390,19 +392,20 @@ Each test runs through
   `observe`, one with an unvouched provider, and one with general network
   access each say so in the snapshot and in the terminal report, and the
   mode is in both.
-- **T-RUN-14. A profile refused.** A profile with a field outside its
-  schema, one that requires a provider that reports itself unreachable, and
-  one whose working directory is outside its mounts, and one that allows a
-  tool no provider describes are each refused before the session exists, with a class and the field at fault, and no model request
-  is sent. A profile whose provider is not required and does not open
-  gives a session without that provider's tools, and the snapshot says so.
+- **T-RUN-14. A profile refused.** A profile with a field outside its schema,
+  one that requires a provider that reports itself unreachable, and one whose
+  working directory is outside its mounts, and one that allows a tool no
+  provider describes are each refused before the session exists, with a class
+  and the field at fault, and no model request is sent. A profile whose provider
+  is not required and does not open gives a session without that provider's
+  tools, and the snapshot says so.
 - **T-RUN-15. Capabilities.** `describe` returns the lists of RUN-2 and the
-  scripted gateway receives nothing. With a profile, it lists the
-  session's tools, the tools that do not run in the sandbox, the child
-  profiles with the tools, the powers outside the sandbox, the network
-  posture, the skills, the limits, and the return schema of each, and the
-  model's native tools, each apart from the others. A method the description does not list is
-  refused with the class `unsupported`.
+  scripted gateway receives nothing. With a profile, it lists the session's
+  tools, the tools that do not run in the sandbox, the child profiles with the
+  tools, the powers outside the sandbox, the network posture, the skills, the
+  limits, and the return schema of each, and the model's native tools, each
+  apart from the others. A method the description does not list is refused with
+  the class `unsupported`.
 
 ## Interfaces to other modules
 

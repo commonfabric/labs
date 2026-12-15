@@ -96,16 +96,16 @@ export function consumeRowJoin(
   initialUrl = page.location.href,
 ) {
   const url = new URL(initialUrl);
-  if (url.pathname !== "/row/join" && !url.pathname.startsWith("/row/join/")) {
+  if (url.pathname !== "/join" && !url.pathname.startsWith("/join/")) {
     return;
   }
   const fragment = url.hash.slice(1);
-  page.history.replaceState(null, "", new URL("/row/join", url).href);
+  page.history.replaceState(null, "", new URL("/join", url).href);
   const address = url.searchParams.get("address");
   const id = url.searchParams.get("invite");
   const instance = url.searchParams.get("instance");
   if (
-    url.pathname !== "/row/join" || page.top !== page.self || !address || !id ||
+    url.pathname !== "/join" || page.top !== page.self || !address || !id ||
     !/^[0-9a-f]{32}$/.test(id) ||
     (instance !== null && !/^[0-9a-f]{64}$/.test(instance)) ||
     url.searchParams.size !== (instance ? 3 : 2) ||

@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "TerminalReport",
-    "revision": 1
+    "revision": 2
   },
   "session": "ses_7f3a",
   "turn": "turn_1",
@@ -11,11 +11,12 @@
     "result": {
       "order": "Two sourdough loaves for Friday."
     },
-    "message": "The order is placed and confirmed."
+    "message": "The order is placed and confirmed.",
+    "ending": "completed"
   },
   "started": 1797238801000,
   "ended": 1797238837000,
-  "mode": "enforce-strict",
+  "mode": "enforce-explicit",
   "reduced_assurance": [
     {
       "reason": "unvouched-provider",
@@ -73,7 +74,7 @@
         "absent": "incomplete-coverage"
       },
       "estimated_cost": {
-        "absent": "incomplete-coverage"
+        "absent": "unsupported-pricing"
       }
     },
     "with_children": {
@@ -117,7 +118,7 @@
         "absent": "incomplete-coverage"
       },
       "estimated_cost": {
-        "absent": "incomplete-coverage"
+        "absent": "unsupported-pricing"
       }
     }
   },

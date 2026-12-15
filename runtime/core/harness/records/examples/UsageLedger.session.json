@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "UsageLedger",
-    "revision": 1
+    "revision": 2
   },
   "session": "ses_7f3a",
   "runs": [
@@ -46,7 +46,8 @@
             "tokens": {
               "input": 310,
               "output": 44
-            }
+            },
+            "estimate_gap": "unsupported-pricing"
           }
         },
         {
@@ -81,6 +82,7 @@
           },
           "usage": {
             "model": "example-large",
+            "observed_model": "example-large-2026-11-02",
             "tokens": {
               "input": 2600,
               "output": 120
@@ -149,7 +151,7 @@
             "absent": "incomplete-coverage"
           },
           "estimated_cost": {
-            "absent": "incomplete-coverage"
+            "absent": "unsupported-pricing"
           }
         },
         "with_children": {
@@ -193,7 +195,7 @@
             "absent": "incomplete-coverage"
           },
           "estimated_cost": {
-            "absent": "incomplete-coverage"
+            "absent": "unsupported-pricing"
           }
         }
       }

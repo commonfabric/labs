@@ -7,20 +7,21 @@
 //! state at the same event and go on from it in the same way.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     num::{NonZeroU32, NonZeroU64},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use harness_records::{
     AttemptId, AttemptResult, Awaited, CallId, CallResource, Check, ChildRecord, Class, Content,
-    ContextReplaced, ContextReplacement, Decision, DecisionBasis, Digest, Disposition,
-    EnforcementMode, Event, EventBody, EventLabels, Failure, FileRef, InputSummary, Label,
-    LabelRole, LimitName, LoopTool, ModelAttempt, ModelCall, ModelMessage, Notice, NoticeBody,
-    Owed, PromptEvidence, PromptRole, RecordedPart, ReplacementMethod, ResponseId, RunEnded,
-    RunOutcome, RunStatus, SessionId, ShownOutcome, ShownView, Stamp, StatusChanged, Subject,
-    TerminalReport, TerminalState, Timestamp, ToolCallOutcome, ToolCallRaw, ToolCallRecord,
-    TurnMessage, Usage, UsageRecord, UsageTotal, Verdict,
+    ContextReplaced, ContextReplacedRaw, ContextReplacement, DEFAULT_OWED_REMINDERS, Decision,
+    DecisionBasis, Digest, Disposition, Ending, EnforcementMode, Event, EventBody, EventLabels,
+    Failure, FileRef, FinishInput, InputSummary, Label, LabelRole, LimitName, LoopClass, LoopTool,
+    MessageSource, ModelAttempt, ModelCall, ModelMessage, Notice, NoticeBody, Owed, PromptEvidence,
+    PromptRole, RecordedPart, ReplacementMethod, ResponseId, RunEnded, RunOutcome, RunStatus,
+    SessionId, ShownOutcome, ShownView, Stamp, StatusChanged, Subject, TerminalReport,
+    TerminalState, Timestamp, ToolCallOutcome, ToolCallRaw, ToolCallRecord, TurnMessage, Usage,
+    UsageRecord, UsageTotal, Verdict,
     run::{ComparedLabel, ModelMessageRaw},
     usage::UsageSource,
 };
@@ -34,7 +35,6 @@ use crate::{
     gateway::{Attachments, ModelRequest, ModelResponse, OfferedTool, Parts, Purpose},
     handles::Handles,
     labels,
-    owed_to_records::{FinishHow, FinishInput, class, loop_tool_name},
     provider::{Fault, Files},
     session::{Flight, Harness, Live, enforcing, evidence_of, lock},
     signal::BoxFuture,
@@ -90,6 +90,16 @@ pub(crate) struct RunState {
     pub(crate) started: Option<Timestamp>,
     /// The evidence of the turn's direct commands (AGENT-30).
     pub(crate) evidence: Vec<PromptEvidence>,
+    /// The evidence of the parts a caller added that no response of the
+    /// model has followed yet, each with the position of its event. A
+    /// command authorizes the calls of a response to a request that held
+    /// it, and of no earlier one (RUN-7, AGENT-30).
+    pub(crate) arrived: Vec<(u64, PromptEvidence)>,
+    /// The position of the last `turn.message` event of a caller the run
+    /// has taken.
+    pub(crate) last_message: Option<u64>,
+    /// The receipts the run's outcomes have supplied (AGENT-15).
+    pub(crate) receipts: HashSet<String>,
     /// How many responses the run's model has given.
     pub(crate) step: u64,
     /// The failed attempts of the request in flight (AGENT-17).
@@ -99,7 +109,10 @@ pub(crate) struct RunState {
     pub(crate) response: Option<Response>,
     /// How many tool calls have an outcome.
     pub(crate) calls: u64,
-    /// The bytes of the model's messages and of its calls' inputs.
+    /// What the profile's limit on output bytes counts: the bytes of the
+    /// text of the model's messages and of the inputs of its calls. What a
+    /// tool returned is not the model's output and is not counted
+    /// (AGENT-10).
     pub(crate) output_bytes: u64,
     pub(crate) usage: Vec<UsageRecord>,
     pub(crate) children: Vec<ChildRecord>,
@@ -117,6 +130,11 @@ pub(crate) struct RunState {
     /// Whether the model was told that two requests remain.
     pub(crate) warned: bool,
     pub(crate) awaiting: Vec<Awaited>,
+    /// Whether a request to cancel the run is stored (AGENT-18).
+    pub(crate) cancel_requested: bool,
+    /// The attempt whose destinations the run last recorded a decision
+    /// about, so that a resumed run does not record it again (AGENT-47).
+    pub(crate) destination_decided: Option<AttemptId>,
 }
 
 /// Whether an attempt or a response belongs to a replacement of context and
@@ -148,18 +166,24 @@ impl RunState {
                 self.started = Some(event.time);
                 self.evidence.extend(evidence_of(&started.parts));
             }
-            EventBody::TurnMessage(message) => {
-                self.evidence.extend(evidence_of(&message.parts));
-                // A part with no raw record is the loop's own note.
-                for note in message.parts.iter().filter(|part| part.raw.is_none()) {
-                    if note.text == LIMIT_NOTE {
-                        self.warned = true;
-                    } else {
-                        self.reminders += 1;
-                        self.reminded_at = self.step;
+            EventBody::TurnMessage(message) => match message.source {
+                MessageSource::Caller => {
+                    self.last_message = Some(event.position);
+                    self.arrived.extend(
+                        evidence_of(&message.parts).map(|evidence| (event.position, evidence)),
+                    );
+                }
+                MessageSource::Loop => {
+                    for note in &message.parts {
+                        if note.content.as_text() == Some(LIMIT_NOTE) {
+                            self.warned = true;
+                        } else {
+                            self.reminders += 1;
+                            self.reminded_at = self.step;
+                        }
                     }
                 }
-            }
+            },
             EventBody::ModelAttempt(attempt) => {
                 let failed = matches!(attempt.result, AttemptResult::Failed { .. });
                 if of_summary(attempt.attempt.as_str()) {
@@ -169,6 +193,18 @@ impl RunState {
                 }
             }
             EventBody::ContextReplaced(_) => self.summary_attempts = 0,
+            // A request to cancel is of a turn's run, and one that names
+            // none is not a record the loop wrote (AGENT-18). The schema
+            // leaves the envelope's turn and run optional for every kind,
+            // so the loop checks it where it reads the event.
+            EventBody::CancelRequested(_) if event.turn.is_none() || event.run.is_none() => {
+                return Err("a request to cancel names no turn or no run".into());
+            }
+            EventBody::CancelRequested(_) => self.cancel_requested = true,
+            EventBody::Decision(Decision {
+                subject: Subject::ModelRequest(attempt),
+                ..
+            }) => self.destination_decided = Some(attempt.clone()),
             EventBody::ModelMessage(message) if !of_summary(message.response.as_str()) => {
                 let raw = message
                     .raw
@@ -184,8 +220,21 @@ impl RunState {
                         summary: call.input.clone(),
                     });
                 }
+                if let Some(through) = raw.through {
+                    let held = self
+                        .arrived
+                        .iter()
+                        .take_while(|(position, _)| *position < through)
+                        .count();
+                    self.evidence
+                        .extend(self.arrived.drain(..held).map(|(_, evidence)| evidence));
+                }
                 self.step += 1;
                 self.failed_attempts = 0;
+                // A `finish` call that a caller's message overtook ended
+                // nothing: the model was sent the message, and this response
+                // says how the turn goes on (AGENT-11).
+                self.finish = None;
                 self.output_bytes += message.text.as_ref().map_or(0, String::len) as u64
                     + message
                         .calls
@@ -213,6 +262,7 @@ impl RunState {
                 {
                     response.outcomes = response.outcomes.max(record.ordinal as usize + 1);
                 }
+                self.receipts.extend(record.receipts.iter().cloned());
                 let raw = outcome.raw.as_ref();
                 for resource in raw
                     .and_then(|raw| raw.outcome.as_ref())
@@ -237,9 +287,9 @@ impl RunState {
                 if record.provider.is_none()
                     && let Some(raw) = raw
                 {
-                    if record.tool == loop_tool_name(LoopTool::Finish) {
+                    if record.tool == LoopTool::name(LoopTool::Finish) {
                         self.finish = serde_json::from_value(read(&raw.input)?).ok();
-                    } else if record.tool == loop_tool_name(LoopTool::SubmitResult) {
+                    } else if record.tool == LoopTool::name(LoopTool::SubmitResult) {
                         self.result = read(&raw.input)?.get("result").cloned();
                     }
                 }
@@ -286,7 +336,7 @@ pub(crate) struct SessionFiles {
 fn file_fault(error: harness_store::StoreError) -> Fault {
     Fault {
         boundary: harness_records::Boundary::Store,
-        class: class::store(),
+        class: LoopClass::Store.into(),
         message: "A file of the session could not be read or written.".into(),
         detail: Some(error.to_string()),
     }
@@ -318,6 +368,40 @@ impl Files for SessionFiles {
         self.store
             .read_file(&self.session, digest)
             .map_err(file_fault)
+    }
+}
+
+/// The files of a session as one call of a tool may use them. The call
+/// reads only the files it was passed by handle and those its provider's
+/// instance stored in the session; any other digest is refused as one the
+/// session does not hold (AGENT-48).
+pub(crate) struct CallFiles<'a> {
+    pub(crate) files: &'a SessionFiles,
+    pub(crate) passed: BTreeSet<Digest>,
+    pub(crate) stored: &'a Mutex<BTreeSet<Digest>>,
+}
+
+impl Files for CallFiles<'_> {
+    fn put(
+        &self,
+        bytes: Vec<u8>,
+        media_type: Option<String>,
+    ) -> BoxFuture<'_, Result<FileRef, Fault>> {
+        Box::pin(async move {
+            let file = Files::put(self.files, bytes, media_type).await?;
+            lock(self.stored).insert(file.digest.clone());
+            Ok(file)
+        })
+    }
+
+    fn read(&self, digest: &Digest) -> Result<Vec<u8>, Fault> {
+        if !self.passed.contains(digest) && !lock(self.stored).contains(digest) {
+            return Err(file_fault(harness_store::StoreError::MissingFile {
+                session: self.files.session.clone(),
+                digest: digest.clone(),
+            }));
+        }
+        Files::read(self.files, digest)
     }
 }
 
@@ -358,14 +442,20 @@ pub(crate) struct Run {
     /// this task took the run, so that any of them may have started
     /// (AGENT-47).
     pub(crate) resumed: bool,
-    /// The receipts the run's outcomes have supplied (AGENT-15).
-    pub(crate) receipts: HashSet<String>,
+    /// The position after the last `turn.message` event whose parts the
+    /// request being made holds, where it holds any that no earlier request
+    /// held (RUN-7).
+    through: Option<u64>,
     /// When the limit on the run's elapsed time is reached (AGENT-10).
     pub(crate) deadline: Timestamp,
     /// The usage of each child that has ended, with its own children's.
     pub(crate) child_usage: HashMap<SessionId, UsageTotal>,
     /// The events the run has made and not yet appended.
     pending: Vec<NewEvent>,
+    /// Whether the run was about to complete when a caller's message was
+    /// found that no request had held, so that the next step is a request
+    /// (AGENT-11).
+    overtaken: bool,
 }
 
 /// The identifier of a tool call: derived from the run's identifier, the
@@ -401,7 +491,8 @@ impl Run {
             state: RunState::default(),
             grant,
             resumed: false,
-            receipts: HashSet::new(),
+            overtaken: false,
+            through: None,
             deadline: Timestamp(0),
             child_usage: HashMap::new(),
             pending: Vec::new(),
@@ -566,25 +657,39 @@ impl Run {
     /// terminal state.
     pub(crate) async fn execute(mut self) -> Result<TerminalReport, Failure> {
         self.status(RunStatus::Running);
-        let outcome = match self.steps().await {
-            Ok(outcome) => outcome,
-            Err(Stop::Fail(failure)) => RunOutcome::Failed { failure },
-            Err(Stop::Cancel) => RunOutcome::Cancelled,
-            Err(Stop::Store(error)) => return Err(failure::store(error)),
-        };
-        self.end(outcome).await
+        if self.state.cancel_requested {
+            // The request to cancel was stored by a process that ended
+            // before the run did. The run is canceled and not continued
+            // (AGENT-18). Its open calls and its children take the signal
+            // as they do in the process that accepted the request.
+            self.flight.canceled.cancel();
+        }
+        loop {
+            let outcome = match self.steps().await {
+                Ok(outcome) => outcome,
+                Err(Stop::Fail(failure)) => RunOutcome::Failed { failure },
+                Err(Stop::Cancel) => RunOutcome::Cancelled,
+                Err(Stop::Store(failure)) => return Err(failure),
+            };
+            if let Some(report) = self.end(outcome).await? {
+                return Ok(report);
+            }
+            self.overtaken = true;
+        }
     }
 
     /// Ends the run as failed with the class `interrupted` (RUN-25).
-    pub(crate) async fn interrupt(self) -> Result<TerminalReport, Failure> {
-        self.end(RunOutcome::Failed {
+    pub(crate) async fn interrupt(mut self) -> Result<TerminalReport, Failure> {
+        let interrupted = RunOutcome::Failed {
             failure: failure::failure(
                 Class::interrupted(),
                 harness_records::Boundary::Configuration,
                 "The run was in flight when its process ended, and it was not resumed.",
             ),
-        })
-        .await
+        };
+        self.end(interrupted)
+            .await?
+            .ok_or_else(|| failure::corrupt("a failed run did not end"))
     }
 
     fn status(&self, status: RunStatus) {
@@ -595,14 +700,26 @@ impl Run {
     /// tool ends the turn, or a limit ends the run (AGENT-11).
     async fn steps(&mut self) -> Step<RunOutcome> {
         loop {
+            if self.flight.canceled.is_canceled() {
+                return Err(Stop::Cancel);
+            }
             if self.state.open_calls() {
                 self.calls().await?;
             }
-            if let Some(outcome) = self.after_step()? {
+            if !std::mem::take(&mut self.overtaken)
+                && let Some(outcome) = self.after_step()?
+            {
                 return Ok(outcome);
             }
             self.request().await?;
         }
+    }
+
+    /// Whether a caller's message is stored that no request has held: one
+    /// the run read from its log, or one that arrived since its last
+    /// request (AGENT-11).
+    pub(crate) fn unsent_message(&self) -> bool {
+        self.context.has_queued() || !lock(&self.flight.inbox).is_empty()
     }
 
     /// What the run still owes: what its profile and the tools it called
@@ -621,7 +738,7 @@ impl Run {
         for item in declared {
             let supplied = match &item {
                 Owed::Result { .. } => self.state.result.is_some(),
-                Owed::Receipt { name } => self.receipts.contains(name),
+                Owed::Receipt { name } => self.state.receipts.contains(name),
             };
             if !supplied && !owed.contains(&item) {
                 owed.push(item);
@@ -634,17 +751,13 @@ impl Run {
     /// AGENT-15, AGENT-16).
     fn after_step(&mut self) -> Step<Option<RunOutcome>> {
         if let Some(finish) = &self.state.finish {
-            return match finish.how {
-                FinishHow::Completed | FinishHow::Question => Ok(Some(RunOutcome::Completed {
-                    result: self.state.result.clone(),
-                    message: Some(finish.message.clone()),
-                })),
-                FinishHow::GaveUp => Err(Stop::Fail(failure::failure(
-                    class::gave_up(),
-                    harness_records::Boundary::Tool,
-                    finish.message.clone(),
-                ))),
-            };
+            // Each ending completes the run, and the report says which. A
+            // model that gives up has not failed the harness (AGENT-16).
+            return Ok(Some(RunOutcome::Completed {
+                result: self.state.result.clone(),
+                message: Some(finish.message.clone()),
+                ending: finish.how,
+            }));
         }
         let Some(response) = &self.state.response else {
             return Ok(None);
@@ -658,6 +771,7 @@ impl Run {
             return Ok(Some(RunOutcome::Completed {
                 result: self.state.result.clone(),
                 message: response.text.clone(),
+                ending: Ending::Completed,
             }));
         }
         if self.state.reminded_at == self.state.step {
@@ -667,7 +781,7 @@ impl Run {
             .live
             .profile()
             .owed_reminders
-            .unwrap_or(self.h.setup().options.owed_reminders);
+            .unwrap_or(DEFAULT_OWED_REMINDERS);
         if self.state.reminders >= allowed {
             return Err(Stop::Fail(failure::owed(owed)));
         }
@@ -680,9 +794,10 @@ impl Run {
     fn note(&mut self, text: String) -> Step<()> {
         self.push(
             EventBody::TurnMessage(TurnMessage {
+                source: MessageSource::Loop,
                 parts: vec![RecordedPart {
                     role: PromptRole::Context,
-                    text,
+                    content: text.into(),
                     raw: None,
                 }],
             }),
@@ -691,33 +806,33 @@ impl Run {
         self.flush()
     }
 
-    /// Records the parts that arrived for the run since its last request
-    /// (RUN-7).
+    /// Takes the parts that arrived for the run since its last request.
+    /// Each is an event already, recorded when it arrived, so a run resumed
+    /// from the log finds the same parts there (RUN-7).
     fn deliver(&mut self) -> Step<()> {
         let arrived = std::mem::take(&mut *lock(&self.flight.inbox));
-        if arrived.is_empty() {
-            return Ok(());
-        }
-        let mut label: Option<Label> = None;
-        for part in &arrived {
-            label = Some(match &label {
-                Some(label) => labels::join(label, &part.label),
-                None => part.label.clone(),
+        for event in &arrived {
+            // The log this run was read from may hold the event already.
+            if self
+                .state
+                .last_message
+                .is_some_and(|last| last >= event.position)
+            {
+                continue;
+            }
+            let applied = self.fold(event).and_then(|()| {
+                let files = &self.files;
+                self.context.apply(event, &|content| files.value(content))
             });
+            applied.map_err(|what| Stop::Fail(failure::corrupt(what)))?;
         }
-        if let Some(label) = &label {
-            self.raise(label);
-        }
-        self.push(
-            EventBody::TurnMessage(TurnMessage {
-                parts: arrived.into_iter().map(|part| part.recorded).collect(),
-            }),
-            label,
-        );
-        self.flush()
+        self.through = self.context.queued_through();
+        Ok(())
     }
 
-    /// What the run and its children have cost in `currency`.
+    /// What the run and its children have cost in `currency`, which is what
+    /// the profile's limit on cost counts: for each total, the cost the
+    /// services reported and otherwise the estimate (AGENT-10, AGENT-23).
     fn spent(&mut self, currency: &str) -> Step<Option<f64>> {
         let children = self.children_usage()?;
         Ok(usage::spent(
@@ -831,7 +946,16 @@ impl Run {
         })
     }
 
-    fn usage_of(&self, attempt: &AttemptId, usage: Usage) -> EventBody {
+    /// The usage record of an attempt. `observed` is the model the service
+    /// says answered, which the record holds beside the selected one unless
+    /// the adapter stated one in the usage itself.
+    fn usage_of(
+        &self,
+        attempt: &AttemptId,
+        mut usage: Usage,
+        observed: Option<String>,
+    ) -> EventBody {
+        usage.observed_model = usage.observed_model.or(observed);
         EventBody::Usage(UsageRecord {
             source: UsageSource::Attempt {
                 attempt: attempt.clone(),
@@ -864,36 +988,41 @@ impl Run {
         let Some(destination) = blocked else {
             return Ok(());
         };
-        self.push(
-            EventBody::Decision(Decision {
-                check: Check::Destination,
-                subject: Subject::ModelRequest(attempt.clone()),
-                verdict: if enforcing(mode) {
-                    Verdict::Refused
-                } else {
-                    Verdict::Gap
-                },
-                class: Some(class::destination()),
-                raw: Some(DecisionBasis {
-                    labels: vec![
-                        ComparedLabel {
-                            role: LabelRole::Conversation,
-                            label: conversation,
-                        },
-                        ComparedLabel {
-                            role: LabelRole::Destination,
-                            label: destination,
-                        },
-                    ],
-                    evidence: Vec::new(),
+        // A run resumed after the decision was recorded and before the
+        // attempt was makes the same decision and records it no second time.
+        let decided = self.state.destination_decided.as_ref() == Some(attempt);
+        if !decided {
+            self.push(
+                EventBody::Decision(Decision {
+                    check: Check::Destination,
+                    subject: Subject::ModelRequest(attempt.clone()),
+                    verdict: if enforcing(mode) {
+                        Verdict::Refused
+                    } else {
+                        Verdict::Gap
+                    },
+                    class: Some(LoopClass::Destination.into()),
+                    raw: Some(DecisionBasis {
+                        labels: vec![
+                            ComparedLabel {
+                                role: LabelRole::Conversation,
+                                label: conversation,
+                            },
+                            ComparedLabel {
+                                role: LabelRole::Destination,
+                                label: destination,
+                            },
+                        ],
+                        evidence: Vec::new(),
+                    }),
                 }),
-            }),
-            None,
-        );
-        self.flush()?;
+                None,
+            );
+            self.flush()?;
+        }
         if enforcing(mode) {
             return Err(Stop::Fail(failure::failure(
-                class::destination(),
+                LoopClass::Destination.into(),
                 harness_records::Boundary::Gateway,
                 "The conversation's label does not flow to the model service.",
             )));
@@ -909,6 +1038,12 @@ impl Run {
         purpose: Purpose,
     ) -> Step<Result<ModelResponse, crate::gateway::GatewayFailure>> {
         let profile = self.live.profile();
+        // A summary is of the context the model has responded to. A step
+        // also holds the parts that arrived since.
+        let context = match purpose {
+            Purpose::Step => self.context.request(),
+            Purpose::Summary => std::borrow::Cow::Borrowed(&self.context.items[..]),
+        };
         let request = ModelRequest {
             session: &self.live.id,
             run: &self.flight.run,
@@ -921,7 +1056,7 @@ impl Run {
                 Purpose::Step => &self.offered,
                 Purpose::Summary => &[],
             },
-            context: &self.context.items,
+            context: &context,
             attribution: &self.live.snapshot.attribution,
             attachments: &self.files,
             canceled: &self.flight.canceled,
@@ -952,17 +1087,23 @@ impl Run {
             {
                 (Some(response), None)
             }
-            Ok(response) => (None, Some((Class::invalid(), response.usage))),
-            Err(failed) => (None, Some((failed.class, failed.usage))),
+            Ok(response) => (
+                None,
+                Some((Class::invalid(), response.usage, response.model)),
+            ),
+            Err(failed) => (
+                None,
+                Some((failed.class, failed.usage.map(|usage| *usage), None)),
+            ),
         };
-        if let Some((class, usage)) = failed {
+        if let Some((class, usage, observed)) = failed {
             let failed = AttemptResult::Failed {
                 class,
                 retried: false,
             };
             self.push(self.model_attempt(&attempt, number, started, failed), None);
             if let Some(usage) = usage {
-                self.push(self.usage_of(&attempt, usage), None);
+                self.push(self.usage_of(&attempt, usage, observed), None);
             }
             return self.flush();
         }
@@ -978,7 +1119,7 @@ impl Run {
             None,
         );
         if let Some(usage) = response.usage {
-            self.push(self.usage_of(&attempt, usage), None);
+            self.push(self.usage_of(&attempt, usage, response.model), None);
         }
         // The summary carries the conversation's label (AGENT-19).
         let conversation = self.conversation();
@@ -990,26 +1131,16 @@ impl Run {
                     ReplacementMethod::Summary
                 },
                 summary: response.text,
-            }),
-            Some(conversation.clone()),
-        );
-        if let Some(continuation) = response.continuation {
-            // What the model service compacted the context into is a
-            // message of the model that the adapter sends back.
-            self.push(
-                EventBody::ModelMessage(ModelMessage {
-                    response: id,
-                    attempt,
-                    text: None,
-                    calls: Vec::new(),
-                    raw: Some(ModelMessageRaw {
-                        inputs: Vec::new(),
+                // What the model service compacted the context into is
+                // opaque to the harness, and the adapter sends it back.
+                raw: response
+                    .continuation
+                    .map(|continuation| ContextReplacedRaw {
                         continuation: Some(continuation),
                     }),
-                }),
-                Some(conversation),
-            );
-        }
+            }),
+            Some(conversation),
+        );
         self.sync().await
     }
 
@@ -1018,7 +1149,7 @@ impl Run {
     /// attempt that fails is an event (AGENT-17).
     async fn attempts(&mut self) -> Step<(AttemptId, u32, Timestamp, ModelResponse)> {
         let step = self.state.step + 1;
-        let allowed = self.h.setup().options.model_attempts.get();
+        let allowed = self.live.profile().limits.model_attempts.get();
         loop {
             let number = self.state.failed_attempts + 1;
             if number > allowed {
@@ -1032,6 +1163,29 @@ impl Run {
             self.model_destination(&attempt)?;
             let started = self.now();
             let failed = match self.send(&attempt, number, Purpose::Step).await? {
+                Ok(response) if blank(&response) => {
+                    // A response with no text and no tool call is a failed
+                    // attempt, and the request is sent again under the same
+                    // bound (AGENT-17).
+                    let retried = number < allowed;
+                    let result = AttemptResult::Failed {
+                        class: LoopClass::EmptyResponse.into(),
+                        retried,
+                    };
+                    self.push(self.model_attempt(&attempt, number, started, result), None);
+                    if let Some(usage) = response.usage {
+                        self.push(self.usage_of(&attempt, usage, response.model), None);
+                    }
+                    self.flush()?;
+                    if retried {
+                        continue;
+                    }
+                    return Err(Stop::Fail(failure::failure(
+                        LoopClass::EmptyResponse.into(),
+                        harness_records::Boundary::Run,
+                        "The model's response held no text and no tool call.",
+                    )));
+                }
                 Ok(response) => return Ok((attempt, number, started, response)),
                 Err(failed) => failed,
             };
@@ -1042,12 +1196,12 @@ impl Run {
             };
             self.push(self.model_attempt(&attempt, number, started, result), None);
             if let Some(usage) = failed.usage {
-                self.push(self.usage_of(&attempt, usage), None);
+                self.push(self.usage_of(&attempt, *usage, None), None);
             }
             self.flush()?;
             let Some(wait) = wait else {
                 return Err(Stop::Fail(Failure {
-                    detail: failed.detail,
+                    detail: failed.detail.map(String::from),
                     ..failure::failure(
                         failed.class,
                         harness_records::Boundary::Gateway,
@@ -1089,11 +1243,16 @@ impl Run {
             None,
         );
         if let Some(usage) = response.usage {
-            self.push(self.usage_of(&attempt, usage), None);
+            self.push(self.usage_of(&attempt, usage, response.model), None);
         }
+        let native_evidence = match &response.native_evidence {
+            Some(evidence) => Some(self.content(evidence).await?),
+            None => None,
+        };
         // What a model writes follows from everything in its context, so
         // its message has the conversation's label.
         let conversation = self.conversation();
+        let through = self.through.take();
         self.push(
             EventBody::ModelMessage(ModelMessage {
                 response: id,
@@ -1103,12 +1262,16 @@ impl Run {
                 raw: Some(ModelMessageRaw {
                     inputs,
                     continuation: response.continuation,
+                    native_evidence,
+                    through,
+                    context_tokens: response.context_tokens,
                 }),
             }),
             Some(conversation),
         );
+        // The context takes the service's count from the event, as a
+        // context read from the log does.
         self.flush()?;
-        self.context.counted(response.context_tokens);
         self.sync().await
     }
 
@@ -1148,6 +1311,7 @@ impl Run {
                 ended: now,
                 decisions: Vec::new(),
                 delegate: self.grant.as_ref().map(|grant| grant.delegate.clone()),
+                receipts: Vec::new(),
             },
             raw: Some(ToolCallRaw {
                 input,
@@ -1160,18 +1324,20 @@ impl Run {
     /// Records the run's terminal state and returns its report once the
     /// state is durable (AGENT-46). Every call of the last response that has
     /// no outcome is given one first, so that the session's context holds no
-    /// call without its result.
-    async fn end(mut self, outcome: RunOutcome) -> Result<TerminalReport, Failure> {
+    /// call without its result. Returns `None` where the run goes on
+    /// instead, because it would have completed while a caller's message
+    /// had been in no request.
+    async fn end(&mut self, outcome: RunOutcome) -> Result<Option<TerminalReport>, Failure> {
         let ended = self.close(outcome).await;
         match ended {
             Ok(report) => Ok(report),
-            Err(Stop::Store(error)) => Err(failure::store(error)),
+            Err(Stop::Store(failure)) => Err(failure),
             Err(Stop::Fail(failure)) => Err(failure),
             Err(Stop::Cancel) => Err(failure::corrupt("a run was canceled while it ended")),
         }
     }
 
-    async fn close(&mut self, outcome: RunOutcome) -> Step<TerminalReport> {
+    async fn close(&mut self, outcome: RunOutcome) -> Step<Option<TerminalReport>> {
         // What the run had made and not appended belongs to a step that
         // did not complete.
         self.pending.clear();
@@ -1185,45 +1351,72 @@ impl Run {
                 .collect(),
             None => Vec::new(),
         };
-        let class = match outcome {
-            RunOutcome::Cancelled => class::cancelled(),
-            _ => class::not_run(),
-        };
-        for (response, ordinal, call) in open {
-            let input = self.content(&call.input).await?;
-            let closing = self.closing(&response, ordinal, &call, class.clone(), input);
-            self.push(closing, None);
+        let mut inputs = Vec::with_capacity(open.len());
+        for (_, _, call) in &open {
+            inputs.push(self.content(&call.input).await?);
         }
-        self.flush()?;
-
         let children = self.children_usage()?;
-        let snapshot = &self.live.snapshot;
-        let report = TerminalReport {
-            schema: Stamp::current(),
-            session: self.live.id.clone(),
-            turn: self.flight.turn.clone(),
-            run: self.flight.run.clone(),
-            outcome,
-            started: self.state.started.unwrap_or(Timestamp(0)),
-            ended: self.now(),
-            mode: snapshot.profile.enforcement,
-            reduced_assurance: snapshot.reduced_assurance.clone(),
-            usage: usage::run(&self.state.usage, children),
-            children: self.state.children.clone(),
-            resources: self.state.resources.clone(),
+
+        // A caller's message and a request to cancel take their positions
+        // while this lock is held, and so does the terminal event. So the
+        // log decides: what is before the terminal event was seen here, and
+        // what comes after it is refused by the store (AGENT-11, AGENT-18).
+        let flight = self.flight.clone();
+        let (report, status) = {
+            let inbox = lock(&flight.inbox);
+            let outcome = if self.state.cancel_requested || self.flight.canceled.is_canceled() {
+                // A request to cancel that was accepted before the run ended
+                // cancels it, whatever the run had come to.
+                RunOutcome::Cancelled
+            } else {
+                outcome
+            };
+            if matches!(outcome, RunOutcome::Completed { .. })
+                && (self.context.has_queued() || !inbox.is_empty())
+            {
+                return Ok(None);
+            }
+            let class: Class = match outcome {
+                RunOutcome::Cancelled => LoopClass::Cancelled.into(),
+                _ => LoopClass::NotRun.into(),
+            };
+            for ((response, ordinal, call), input) in open.into_iter().zip(inputs) {
+                let closing = self.closing(&response, ordinal, &call, class.clone(), input);
+                self.push(closing, None);
+            }
+
+            let snapshot = &self.live.snapshot;
+            let report = TerminalReport {
+                schema: Stamp::current(),
+                session: self.live.id.clone(),
+                turn: self.flight.turn.clone(),
+                run: self.flight.run.clone(),
+                outcome,
+                started: self.state.started.unwrap_or(Timestamp(0)),
+                ended: self.now(),
+                mode: snapshot.profile.enforcement,
+                reduced_assurance: snapshot.reduced_assurance.clone(),
+                usage: usage::run(&self.state.usage, children),
+                children: self.state.children.clone(),
+                resources: self.state.resources.clone(),
+            };
+            let ended = Box::new(RunEnded {
+                report: report.clone(),
+            });
+            let (body, status) = match &report.outcome {
+                RunOutcome::Completed { .. } => {
+                    (EventBody::RunCompleted(ended), RunStatus::Completed)
+                }
+                RunOutcome::Failed { .. } => (EventBody::RunFailed(ended), RunStatus::Failed),
+                RunOutcome::Cancelled => (EventBody::RunCancelled(ended), RunStatus::Cancelled),
+            };
+            self.push(body, None);
+            self.flush()?;
+            (report, status)
         };
-        let ended = Box::new(RunEnded {
-            report: report.clone(),
-        });
-        let (body, status) = match &report.outcome {
-            RunOutcome::Completed { .. } => (EventBody::RunCompleted(ended), RunStatus::Completed),
-            RunOutcome::Failed { .. } => (EventBody::RunFailed(ended), RunStatus::Failed),
-            RunOutcome::Cancelled => (EventBody::RunCancelled(ended), RunStatus::Cancelled),
-        };
-        self.push(body, None);
         self.sync().await?;
         self.status(status);
-        Ok(report)
+        Ok(Some(report))
     }
 
     /// Records that the run waits on calls, or that it no longer does
@@ -1256,6 +1449,15 @@ impl SessionFiles {
             }
         }
     }
+}
+
+/// Whether a response holds no text and no tool call (AGENT-17).
+fn blank(response: &ModelResponse) -> bool {
+    response.calls.is_empty()
+        && response
+            .text
+            .as_ref()
+            .is_none_or(|text| text.trim().is_empty())
 }
 
 /// The terminal report of a session's last run, where the session's last

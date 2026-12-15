@@ -194,7 +194,7 @@ fn serve(dir: &Shared, peer: &Peer, request: Request) -> Option<Reply> {
             lineage,
             proof,
         } => {
-            let records = local(dir, source, lineage, Viewer::Peer(peer, &proof), None)?.0;
+            let records = local(dir, source, lineage, Viewer::Peer(peer, &proof), None, None)?.0;
             Some(Reply::Releases(encode(&records)))
         }
         Request::Material(r) => {
@@ -204,6 +204,7 @@ fn serve(dir: &Shared, peer: &Peer, request: Request) -> Option<Reply> {
                 r.lineage,
                 Viewer::Peer(peer, &r.viewer_proof),
                 Some(r.hash),
+                None,
             )
             .and_then(|v| v.1);
             Some(Reply::Material(MaterialResponse {
@@ -249,14 +250,32 @@ enum Viewer<'a> {
     Peer(&'a Peer, &'a [u8]),
 }
 
+fn local_turn(
+    dir: &Shared,
+    source: Hash,
+    held: Option<SpaceId>,
+) -> Option<crate::directory::create::Turn> {
+    match dir.available(source) {
+        Some(turn) => Some(turn),
+        None if held == Some(source) => None,
+        None => dir.following.runtime().handle.block_on(async {
+            tokio::select! {
+                _ = dir.stop.cancelled() => None,
+                result = tokio::time::timeout(TIMEOUT, dir.turn(source)) => result.ok(),
+            }
+        }),
+    }
+}
+
 fn local(
     dir: &Shared,
     source: Hash,
     lineage: Hash,
     viewer: Viewer<'_>,
     hash: Option<Hash>,
+    held: Option<SpaceId>,
 ) -> Option<(Vec<RecordedStatement>, Option<Vec<u8>>)> {
-    let mut turn = dir.available(source)?;
+    let mut turn = local_turn(dir, source, held)?;
     turn.slot.wake(dir, source).ok()?;
     let core = &turn.slot.live.as_ref()?.core;
     let actor = match viewer {
@@ -366,6 +385,7 @@ fn material(
 pub(super) struct Source<'a> {
     directory: &'a Shared,
     key: Key,
+    held: Option<SpaceId>,
     remote: Option<Peer>,
     proof: Vec<u8>,
     pub records: Vec<RecordedStatement>,
@@ -376,6 +396,10 @@ impl<'a> Source<'a> {
     /// RULING-PENDING(FOLLOW-43). Public reads name only the peer and
     /// publication. A members-only retry requires the issuer's proof.
     pub fn open(dir: &'a Shared, key: Key) -> Option<Self> {
+        Self::open_for(dir, key, None)
+    }
+
+    pub fn open_for(dir: &'a Shared, key: Key, held: Option<SpaceId>) -> Option<Self> {
         if dir.stop.is_cancelled() {
             return None;
         }
@@ -430,6 +454,7 @@ impl<'a> Source<'a> {
                     key.lineage,
                     Viewer::Local(key.issuer),
                     None,
+                    held,
                 )?
                 .0,
             )
@@ -437,6 +462,7 @@ impl<'a> Source<'a> {
         Some(Self {
             directory: dir,
             key,
+            held,
             remote,
             proof,
             records,
@@ -470,6 +496,7 @@ impl<'a> Source<'a> {
                 lineage,
                 Viewer::Local(issuer),
                 Some(hash),
+                self.held,
             )?
             .1
         }
@@ -502,4 +529,74 @@ async fn directory_shutdown_interrupts_a_stalled_peer_handshake() {
     directory.shutdown().await;
     assert!(shared.tasks.is_empty());
     assert!(tokio::net::TcpStream::connect(address).await.is_err());
+}
+
+#[tokio::test]
+async fn local_source_waits_for_busy_source_turn_without_blocking_self() {
+    use commonfabric_core_abi::space::{CreateResult, Genesis};
+
+    let root = tempfile::tempdir().unwrap();
+    let owner = SigningKey::from_seed(&[10; 32]);
+    let source_key = SigningKey::from_seed(&[11; 32]);
+    let source_id = source_key.did().digest();
+    let follower_id = [12; 32];
+    let policy = crate::directory::CreationPolicy {
+        default: Some(4),
+        ..Default::default()
+    };
+    let directory = crate::directory::Directory::open(root.path(), policy).unwrap();
+    let shared = directory.shared.clone();
+    shared
+        .following
+        .start(&shared, Arc::new(SigningKey::from_seed(&[13; 32])))
+        .unwrap();
+    let mut genesis = Genesis {
+        space_id: source_id,
+        first_owner: owner.did().digest(),
+        created_at_ms: 1,
+        root: None,
+        signature: vec![],
+    };
+    genesis.signature = source_key
+        .try_sign(&genesis.signing_bytes())
+        .unwrap()
+        .to_vec();
+    assert!(matches!(
+        directory
+            .create(PrincipalId(owner.did().digest()), &genesis)
+            .unwrap(),
+        CreateResult::Created { .. }
+    ));
+
+    let turn = shared.turn(source_id).await;
+
+    // Holding the source turn itself must return immediately instead of self-deadlocking.
+    let self_check = shared.clone();
+    let self_result = tokio::task::spawn_blocking(move || {
+        local_turn(&self_check, source_id, Some(source_id)).is_some()
+    })
+    .await
+    .unwrap();
+    assert!(!self_result);
+
+    // Holding a different space's turn must wait for the busy source turn and succeed once released.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let shared_for_apply = shared.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = entered_tx.send(());
+        let acquired = local_turn(&shared_for_apply, source_id, Some(follower_id)).is_some();
+        let _ = done_tx.send(acquired);
+    });
+    entered_rx.await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut done_rx)
+            .await
+            .is_err(),
+        "local source read must wait for a busy source turn instead of refusing immediately"
+    );
+    drop(turn);
+    assert!(done_rx.await.unwrap());
+
+    directory.shutdown().await;
 }

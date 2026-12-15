@@ -60,7 +60,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    fn batch_bytes(&self) -> usize {
+    pub(crate) fn batch_bytes(&self) -> usize {
         self.max_batch_bytes.min(self.max_sequencer_bytes)
     }
 }

@@ -57,7 +57,7 @@ try {
     const directory = join(temp, slug);
     const file = (path: string) => fromFileUrl(new URL(path, import.meta.url));
     await build(
-      file(`../../../patterns-row/apps/${app}/main.tsx`),
+      file(`../../../patterns/apps/${app}/main.tsx`),
       directory,
       undefined,
       file(`../demo/${app}.json`),

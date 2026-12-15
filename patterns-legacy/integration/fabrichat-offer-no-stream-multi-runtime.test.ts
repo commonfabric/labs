@@ -1,0 +1,306 @@
+/**
+ * FabriChat offers across runtimes, to people whose profile's inbox pointer
+ * finds no `receive` stream, under either server-execution posture. Each person
+ * has a Home stand-in with a real profile, which points at a real private inbox
+ * or at a piece that takes no offers, and the inbox's space can stop admitting
+ * other people, or be deleted, before the sender's runtime has read it. Where a
+ * profile points decides nothing the sender records: a direct room started
+ * naming such a person's profile is created, lists them on the room's roster
+ * by their profile, and queues no notice for them. A serving loop reads a
+ * space as its OWNER does, so it finds the inbox in a space that no longer
+ * admits the sender, and delivers the offer.
+ *
+ * No toolshed or browser required (Deno workers + in-process storage server).
+ */
+
+import { expect } from "@std/expect";
+import { join } from "@std/path";
+import {
+  MultiRuntimeHarness,
+  type MultiRuntimeSession,
+  resolveServerExecution,
+} from "./multi-runtime-harness.ts";
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+
+const PROGRAM_PATH = join(
+  import.meta.dirname!,
+  "fixtures",
+  "fabrichat-labeled-inbox",
+  "main.tsx",
+);
+const ROOT_PATH = join(import.meta.dirname!, "..");
+
+/** Whether this run's harness serves handlers from a serving loop. */
+const SERVER_EXECUTION = resolveServerExecution();
+
+// The reviewed action a start is admitted from, as
+// `../system/fabrichat/schemas.tsx` names it.
+const START_ACTION = { surface: "ChatStartSurface", action: "ChatStart" };
+
+/** The address of a cell, as `MultiRuntimeSession.link()` returns one. */
+type CellAddress = Awaited<ReturnType<MultiRuntimeSession["link"]>>;
+
+/** A link to `address`, as an event carries one. */
+const linkTo = (address: CellAddress) => ({
+  "/": {
+    "link@1": { id: address.id, path: address.path, space: address.space },
+  },
+});
+
+describe("fabrichat offers to an inbox that takes none", () => {
+  let harness: MultiRuntimeHarness;
+  let ada: MultiRuntimeSession;
+  let carol: MultiRuntimeSession;
+  let carolInbox: CellAddress;
+  let pieceless: MultiRuntimeSession;
+  let texted: MultiRuntimeSession;
+  let objected: MultiRuntimeSession;
+  let marked: MultiRuntimeSession;
+  let closed: MultiRuntimeSession;
+  let closedInbox: CellAddress;
+  let deleted: MultiRuntimeSession;
+
+  /**
+   * Gives `sessions`' stand-ins a private inbox each, in a space of its own,
+   * which its profile points at, and returns the inboxes' addresses.
+   */
+  const setUpInboxes = async (
+    ...sessions: MultiRuntimeSession[]
+  ): Promise<CellAddress[]> => {
+    await Promise.all(
+      sessions.map((session) => session.send("createInbox", {})),
+    );
+    await harness.settle();
+    await Promise.all(
+      sessions.map((session) => session.send("pointInbox", {})),
+    );
+    await settlePointed(sessions);
+    return await Promise.all(
+      sessions.map((session) => session.link(["privateInbox", "piece"])),
+    );
+  };
+
+  /** Settles until each of `sessions`' profiles points at an inbox. */
+  const settlePointed = async (
+    sessions: readonly MultiRuntimeSession[],
+  ): Promise<void> => {
+    await harness.settleUntil(async () =>
+      (await Promise.all(
+        sessions.map((session) =>
+          session.read(["profiles", 0, "inbox", "piece"])
+        ),
+      )).every((piece) => piece !== undefined)
+    );
+  };
+
+  /** Whether `session`'s `inbox` holds an offer whose id is `offerId`. */
+  const inboxHolds = async (
+    session: MultiRuntimeSession,
+    inbox: CellAddress,
+    offerId: string,
+  ): Promise<boolean> =>
+    ((await session.read(["offers"], { piece: inbox })) as
+      | { id: string }[]
+      | undefined ?? []).some(({ id }) => id === offerId);
+
+  /** Whether the roster of `room` lists the profile at `profile`. */
+  const rosterLists = async (
+    room: CellAddress,
+    profile: CellAddress,
+  ): Promise<boolean> => {
+    const length =
+      (await ada.read(["participants", "length"], { piece: room })) as
+        | number
+        | undefined ?? 0;
+    for (let index = 0; index < length; index++) {
+      const known = await ada.link(["participants", index], { piece: room });
+      if (known.id === profile.id && known.space === profile.space) return true;
+    }
+    return false;
+  };
+
+  /**
+   * Whether Ada's manager has a notice waiting for `session`'s person, from
+   * the request whose offer's id is `offerId`.
+   */
+  const noticeWaits = async (
+    session: MultiRuntimeSession,
+    offerId: string,
+  ): Promise<boolean> =>
+    ((await ada.read(["chatManager", "outgoingNotices"])) as
+      | { id: string }[]
+      | undefined ?? []).some(({ id }) =>
+        id === JSON.stringify([session.identity.did(), offerId])
+      );
+
+  /**
+   * Has Ada start a direct room naming `session`'s person's profile, under
+   * the request `direct-<key>`, and expects it created, listing them on its
+   * roster, with no notice queued for them. Returns the room and the request
+   * id.
+   */
+  const expectDirectListed = async (
+    key: string,
+    session: MultiRuntimeSession,
+  ): Promise<{ room: CellAddress; requestId: string }> => {
+    const profile = await session.link(["profiles", 0]);
+    const requestId = `direct-${key}`;
+    await ada.send("openDirect", {
+      requestId,
+      counterpart: session.identity.did(),
+      profile: linkTo(profile),
+    }, START_ACTION);
+    await harness.settle();
+    expect(await ada.read(["requests", requestId, "status"])).toBe("done");
+    const room = await ada.link(["requests", requestId, "entry", "room"]);
+    await harness.settleUntil(async () => await rosterLists(room, profile));
+    expect(await noticeWaits(session, requestId)).toBe(false);
+    return { room, requestId };
+  };
+
+  beforeAll(async () => {
+    harness = await MultiRuntimeHarness.create({
+      programPath: PROGRAM_PATH,
+      rootPath: ROOT_PATH,
+      sessions: [
+        "fabrichat-no-stream-ada",
+        "fabrichat-no-stream-carol",
+        "fabrichat-no-stream-pieceless",
+        "fabrichat-no-stream-texted",
+        "fabrichat-no-stream-objected",
+        "fabrichat-no-stream-marked",
+        "fabrichat-no-stream-closed",
+        "fabrichat-no-stream-deleted",
+      ],
+      aclMode: "enforce",
+    });
+    [ada, carol, pieceless, texted, objected, marked, closed, deleted] =
+      harness.sessions;
+    // Each step is taken in every session at once, and the sessions then
+    // settled together, since one session's step touches only its own spaces.
+    const named = [
+      [ada, "Ada"],
+      [carol, "Carol"],
+      [pieceless, "Pieceless"],
+      [texted, "Texted"],
+      [objected, "Objected"],
+      [marked, "Marked"],
+      [closed, "Closed"],
+      [deleted, "Deleted"],
+    ] as const;
+    // Ada's stand-in is the piece the harness started; everyone else's is
+    // started here.
+    await Promise.all(
+      named.slice(1).map(([session]) =>
+        session.client().call("createPiece", {
+          programPath: PROGRAM_PATH,
+          rootPath: ROOT_PATH,
+        })
+      ),
+    );
+    // A profile named for each person, and each home space's root linked to
+    // the stand-in.
+    await Promise.all(
+      named.map(([session, name]) => session.send("createProfile", { name })),
+    );
+    await harness.settle();
+    await Promise.all(
+      named.map(([session]) => session.client().call("linkHomeRoot", {})),
+    );
+    await harness.settle();
+
+    let deletedInbox: CellAddress;
+    [carolInbox, closedInbox, deletedInbox] = await setUpInboxes(
+      carol,
+      closed,
+      deleted,
+    );
+
+    // Pieceless's profile points at itself, a piece in a space other than
+    // Ada's that has no `receive` stream. Each of the others points at a
+    // document of its own, holding what its case names at `receive`.
+    const piecelessProfile = await pieceless.link(["profiles", 0]);
+    await Promise.all([
+      pieceless.send(
+        "setInbox",
+        { inbox: linkTo(piecelessProfile) },
+        undefined,
+        { piece: piecelessProfile },
+      ),
+      ...([
+        [texted, "text-at-receive", "plain data"],
+        [objected, "object-at-receive", { title: "plain data" }],
+        [marked, "stream-at-receive", { $stream: true }],
+      ] as const).map(async ([session, cause, receive]) =>
+        session.send(
+          "setInbox",
+          { inbox: await session.createCell(cause, { receive }) },
+          undefined,
+          { piece: await session.link(["profiles", 0]) },
+        )
+      ),
+    ]);
+    await settlePointed([pieceless, texted, objected, marked]);
+
+    await closed.removeFromAccessList(closedInbox.space, "*");
+    await deleted.removeFromAccessList(deletedInbox.space, "*");
+    await deleted.deleteSpace(deletedInbox.space);
+    await harness.settle();
+  });
+
+  afterAll(async () => {
+    await harness?.dispose();
+  });
+
+  it("offers the room to a member whose inbox takes offers", async () => {
+    const { requestId } = await expectDirectListed("working", carol);
+    await harness.settleUntil(async () =>
+      await inboxHolds(carol, carolInbox, requestId)
+    );
+  });
+
+  describe("a member whose inbox pointer names a piece with no `receive`", () => {
+    it("lists them on a direct room's roster, and queues no notice for them", async () => {
+      await expectDirectListed("pieceless", pieceless);
+    });
+  });
+
+  describe("a member whose inbox pointer names text at `receive`", () => {
+    it("lists them on a direct room's roster, and queues no notice for them", async () => {
+      await expectDirectListed("texted", texted);
+    });
+  });
+
+  describe("a member whose inbox pointer names an object at `receive`", () => {
+    it("lists them on a direct room's roster, and queues no notice for them", async () => {
+      await expectDirectListed("objected", objected);
+    });
+  });
+
+  describe("a member whose inbox pointer names a stored stream marker at `receive`", () => {
+    it("lists them on a direct room's roster, and queues no notice for them", async () => {
+      await expectDirectListed("marked", marked);
+    });
+  });
+
+  describe("a member whose inbox is in a deleted space", () => {
+    it("lists them on a direct room's roster, and queues no notice for them", async () => {
+      await expectDirectListed("deleted", deleted);
+    });
+  });
+
+  describe("a member whose inbox is in a space that doesn't admit the sender", () => {
+    it("lists them on a direct room's roster, and queues no notice for them", async () => {
+      const { requestId } = await expectDirectListed("closed", closed);
+      if (!SERVER_EXECUTION) return;
+      await harness.settleUntil(async () =>
+        await inboxHolds(closed, closedInbox, requestId)
+      );
+    });
+  });
+});

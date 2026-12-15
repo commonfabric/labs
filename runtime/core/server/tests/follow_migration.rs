@@ -35,9 +35,9 @@ impl<'a> Server<'a> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
             .args(["--compile-mode", "in-process"])
             .arg(root.join("config.json"))
-            .env_remove("CF_ROW_AUTHORITY")
+            .env_remove("CF_AUTHORITY")
             .env("TOKIO_WORKER_THREADS", "2")
-            .env("CF_ROW_SIGNING_SEED_FILE", root.join("seed"))
+            .env("CF_SIGNING_SEED_FILE", root.join("seed"))
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -66,11 +66,11 @@ impl<'a> Server<'a> {
     fn command(&self, n: u8, args: &[&str]) -> Command {
         let mut cmd = Command::new(self.cli);
         cmd.current_dir(self.root)
-            .env_remove("CF_ROW_KEY_FILE")
-            .env("CF_ROW_SEED", hex::encode([n; 32]))
-            .env("CF_ROW_SERVER", &self.origin)
-            .env("CF_ROW_DEPLOYMENT", did(9))
-            .env("CF_ROW_JOURNAL", self.root.join(format!("journal-{n}")))
+            .env_remove("CF_KEY_FILE")
+            .env("CF_SEED", hex::encode([n; 32]))
+            .env("CF_SERVER", &self.origin)
+            .env("CF_DEPLOYMENT", did(9))
+            .env("CF_JOURNAL", self.root.join(format!("journal-{n}")))
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
@@ -173,12 +173,12 @@ fn t_follow_5_6_13_large_release_interleaves_writers_and_resumes_after_kill() {
         .parent()
         .unwrap();
     let mut build = Command::new(env!("CARGO"));
-    build.args(["build", "--locked", "-p", "commonfabric-core-cf-row"]);
+    build.args(["build", "--locked", "-p", "commonfabric-core-cf"]);
     if bin.ends_with("release") {
         build.arg("--release");
     }
     assert!(build.status().unwrap().success());
-    let cli = bin.join("cf-row");
+    let cli = bin.join("cf");
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::create_dir(root.join("public")).unwrap();

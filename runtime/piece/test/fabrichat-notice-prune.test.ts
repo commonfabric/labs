@@ -1,16 +1,16 @@
 /**
  * When a FabriChat manager drops a notice it holds: once the notice's
  * recipient is on the room's roster, the sender's next join of the room drops
- * it, and not before, an offer that adds them included; the sender's next act
- * drops a notice of a room the catalog says is deleted; and a join of a room
- * the sender holds no notice of reads no roster.
+ * it, and not before; the sender's next act drops a notice of a room the
+ * catalog says is deleted; and a join of a room the sender holds no notice of
+ * reads no roster.
  */
 
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 import { type Stub, stub } from "@std/testing/mock";
 
-import { createSession, Identity } from "@commonfabric/identity";
+import { createSession, type DID, Identity } from "@commonfabric/identity";
 import { type Cell, Runtime, type URI } from "@commonfabric/runner";
 import {
   markRendererTrustedEvent,
@@ -28,12 +28,23 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { joinVisitedSpaceOf } from "../src/ops/join-social-space.ts";
 import { PiecesController } from "../src/ops/pieces-controller.ts";
 
 const sender = await Identity.fromPassphrase("FabriChat notice prune sender");
 const recipient = await Identity.fromPassphrase(
   "FabriChat notice prune recipient",
 );
+
+/**
+ * The principal a room named `name` is started with, each room's its own,
+ * since a direct room is the one the sender shares with its counterpart.
+ */
+const counterpartOf = async (name: string): Promise<DID> =>
+  (await Identity.fromPassphrase(`FabriChat notice prune ${name}`)).did();
+
+/** The rooms whose counterpart has a Home of their own, to join them from. */
+const JOINING = ["joined", "read-after-join", "joined-unread"] as const;
 
 const PATTERNS = fromFileUrl(new URL("../../../patterns/", import.meta.url));
 
@@ -141,6 +152,10 @@ describe("fabrichat-notice-prune", () => {
   let apiUrl: URL;
   let senders: Awaited<ReturnType<typeof homeOf>>;
   let recipients: Awaited<ReturnType<typeof homeOf>>;
+  const joiners = {} as Record<
+    typeof JOINING[number],
+    Awaited<ReturnType<typeof homeOf>>
+  >;
 
   beforeAll(async () => {
     server = newLoopbackServer();
@@ -154,10 +169,18 @@ describe("fabrichat-notice-prune", () => {
     apiUrl = new URL(`http://127.0.0.1:${http.addr.port}`);
     senders = await homeOf(server, apiUrl, sender);
     recipients = await homeOf(server, apiUrl, recipient);
+    for (const name of JOINING) {
+      joiners[name] = await homeOf(
+        server,
+        apiUrl,
+        await Identity.fromPassphrase(`FabriChat notice prune ${name}`),
+      );
+    }
     for (
       const [{ runtime, home }, name] of [
         [senders, "Notice sender"],
         [recipients, "Notice recipient"],
+        ...JOINING.map((name) => [joiners[name], `Notice ${name}`] as const),
       ] as const
     ) {
       await send(
@@ -174,7 +197,7 @@ describe("fabrichat-notice-prune", () => {
   });
 
   afterAll(async () => {
-    for (const side of [recipients, senders]) {
+    for (const side of [...Object.values(joiners), recipients, senders]) {
       await side?.runtime.dispose();
       await side?.storage.close();
     }
@@ -182,20 +205,21 @@ describe("fabrichat-notice-prune", () => {
     await http?.shutdown();
   });
 
-  /** Creates a group of the sender's naming `members`, and returns its room. */
-  const createGroup = async (
-    requestId: string,
-    members: readonly string[],
+  /**
+   * Starts the sender's chat `event` asks for on `stream`, and returns its
+   * room: a direct room whose counterpart it names by principal alone is the
+   * subject of a notice to them.
+   */
+  const start = async (
+    stream: "openDirect" | "createGroup",
+    event: Record<string, unknown> & { requestId: string },
   ): Promise<Cell<unknown>> => {
+    const { requestId } = event;
     await send(
       senders.runtime,
       senders.home,
-      ["chatManager", "createGroup"],
-      trusted(
-        { requestId, title: requestId, members },
-        "ChatStartSurface",
-        "ChatStart",
-      ),
+      ["chatManager", stream],
+      trusted(event, "ChatStartSurface", "ChatStart"),
     );
     const outcome = await senders.home.key("chatManager").key("requests")
       .key(requestId).asSchema(outcomeSchema).pull() as {
@@ -205,6 +229,12 @@ describe("fabrichat-notice-prune", () => {
     expect(outcome?.status).toBe("done");
     return outcome!.entry!.room!;
   };
+
+  /** Starts the sender's direct room with `counterpart`, a notice's subject. */
+  const startDirect = (
+    requestId: string,
+    counterpart: DID,
+  ): Promise<Cell<unknown>> => start("openDirect", { requestId, counterpart });
 
   /**
    * The recipients of the notices the sender's manager stores for `room`, as
@@ -236,19 +266,22 @@ describe("fabrichat-notice-prune", () => {
     });
 
   it("keeps a notice whose recipient has not joined the room when the sender joins it", async () => {
-    const room = await createGroup("unjoined", [recipient.did()]);
-    expect(await storedNoticesOf(room)).toEqual([recipient.did()]);
+    const unjoined = await counterpartOf("unjoined");
+    const room = await startDirect("unjoined", unjoined);
+    expect(await storedNoticesOf(room)).toEqual([unjoined]);
 
     await senderJoins(senders.runtime, senders.home, room);
 
-    expect(await storedNoticesOf(room)).toEqual([recipient.did()]);
+    expect(await storedNoticesOf(room)).toEqual([unjoined]);
   });
 
   it("drops a notice once its recipient has joined the room and the sender next joins it", async () => {
-    const room = await createGroup("joined", [recipient.did()]);
+    const joiner = joiners.joined;
+    const joined = await counterpartOf("joined");
+    const room = await startDirect("joined", joined);
     const roster = senders.runtime.getCellFromLink(
       room.getAsNormalizedFullLink(),
-    ).key("roster").asSchema(rosterSchema);
+    ).key("participants").asSchema(rosterSchema);
     const before = (await roster.pull() ?? []).length;
     // The sender's runtime hears of the recipient's join from the server, in
     // its own time.
@@ -256,45 +289,17 @@ describe("fabrichat-notice-prune", () => {
     const cancel = roster.sink((members) => {
       if ((members ?? []).length > before) heard.resolve();
     });
-    await send(
-      recipients.runtime,
-      recipients.home,
-      ["chatManager", "joinRoom"],
-      {
-        requestId: "recipient-join",
-        room: recipients.runtime.getCellFromLink(
-          room.getAsNormalizedFullLink(),
-        ),
-      },
+    // The recipient opens the room, which lists them on its roster.
+    await joinVisitedSpaceOf(
+      joiner.runtime,
+      joiner.home,
+      joined,
+      room.space as DID,
     );
     await heard.promise;
     cancel();
     await senders.runtime.idle();
-    expect(await storedNoticesOf(room)).toEqual([recipient.did()]);
-
-    await senderJoins(senders.runtime, senders.home, room);
-
-    expect(await storedNoticesOf(room)).toEqual([]);
-  });
-
-  it("keeps a notice an offer adds its recipient for, until the sender next joins the room", async () => {
-    // The offer adds the recipient to the room's participants by an event of
-    // its own, which could fail, so the notice stays until the roster lists
-    // them.
-
-    const room = await createGroup("offered", [recipient.did()]);
-    const profile = senders.runtime.getCellFromLink(
-      recipients.home.key("profiles").key(0).resolveAsCell()
-        .getAsNormalizedFullLink(),
-    );
-
-    await send(senders.runtime, senders.home, ["chatManager", "offerRoom"], {
-      requestId: "offer-recipient",
-      room: senders.runtime.getCellFromLink(room.getAsNormalizedFullLink()),
-      profile,
-    });
-
-    expect(await storedNoticesOf(room)).toEqual([recipient.did()]);
+    expect(await storedNoticesOf(room)).toEqual([joined]);
 
     await senderJoins(senders.runtime, senders.home, room);
 
@@ -307,10 +312,14 @@ describe("fabrichat-notice-prune", () => {
 
     let doomed: Cell<unknown>;
     let live: Cell<unknown>;
+    let doomedCounterpart: DID;
+    let liveCounterpart: DID;
 
     beforeAll(async () => {
-      doomed = await createGroup("doomed", [recipient.did()]);
-      live = await createGroup("live", [recipient.did()]);
+      doomedCounterpart = await counterpartOf("doomed");
+      liveCounterpart = await counterpartOf("live");
+      doomed = await startDirect("doomed", doomedCounterpart);
+      live = await startDirect("live", liveCounterpart);
       const tx = senders.runtime.edit();
       senders.home.withTx(tx).key("sharedSpaceCatalogStorage").key("entries")
         .key(doomed.space).key("state").set("deleted");
@@ -319,12 +328,12 @@ describe("fabrichat-notice-prune", () => {
     });
 
     it("drops the room's notice at the sender's manager's next act, and not before", async () => {
-      expect(await storedNoticesOf(doomed)).toEqual([recipient.did()]);
+      expect(await storedNoticesOf(doomed)).toEqual([doomedCounterpart]);
 
       await senderJoins(senders.runtime, senders.home, live);
 
       expect(await storedNoticesOf(doomed)).toEqual([]);
-      expect(await storedNoticesOf(live)).toEqual([recipient.did()]);
+      expect(await storedNoticesOf(live)).toEqual([liveCounterpart]);
     });
 
     it("opens no session in the room's space on a client listing the notices once the sender's manager has acted", async () => {
@@ -370,7 +379,8 @@ describe("fabrichat-notice-prune", () => {
     /** The id of `room`'s roster document, as the sender's runtime links it. */
     const rosterIdOf = (room: Cell<unknown>): URI =>
       senders.runtime.getCellFromLink(room.getAsNormalizedFullLink())
-        .key("roster").resolveAsCell().getAsNormalizedFullLink().id as URI;
+        .key("participants").resolveAsCell().getAsNormalizedFullLink()
+        .id as URI;
 
     /**
      * Whether a handler's transaction on the client read `room`'s roster
@@ -408,7 +418,7 @@ describe("fabrichat-notice-prune", () => {
     };
 
     it("reads the roster of a room it holds a notice of when the sender joins it", async () => {
-      const room = await createGroup("noticed", [recipient.did()]);
+      const room = await startDirect("noticed", await counterpartOf("noticed"));
       await senders.storage.synced();
       // The client hears of the notice from the server, in its own time.
       const stored = client.home.key("chatManager").resolveAsCell()
@@ -427,7 +437,11 @@ describe("fabrichat-notice-prune", () => {
     });
 
     it("reads no roster of a room it holds no notice of when the sender joins it", async () => {
-      const room = await createGroup("plain", []);
+      const room = await start("createGroup", {
+        requestId: "plain",
+        title: "plain",
+        members: [],
+      });
       await senders.storage.synced();
 
       expect(await joinReadsRoster(room)).toBe(false);
@@ -447,23 +461,20 @@ describe("fabrichat-notice-prune", () => {
       client = undefined;
     });
 
-    /** Has the recipient's manager join `room`, as accepting its offer does. */
+    /** Has `side` open `room`, which lists them on its roster. */
     const recipientJoins = async (
-      requestId: string,
       room: Cell<unknown>,
+      side: Awaited<ReturnType<typeof homeOf>>,
+      principal: DID,
     ): Promise<void> => {
-      await send(
-        recipients.runtime,
-        recipients.home,
-        ["chatManager", "joinRoom"],
-        {
-          requestId,
-          room: recipients.runtime.getCellFromLink(
-            room.getAsNormalizedFullLink(),
-          ),
-        },
+      await joinVisitedSpaceOf(
+        side.runtime,
+        side.home,
+        principal,
+        room.space as DID,
       );
-      await recipients.storage.synced();
+      await side.runtime.idle();
+      await side.storage.synced();
       await senders.runtime.idle();
       await senders.storage.synced();
     };
@@ -481,7 +492,7 @@ describe("fabrichat-notice-prune", () => {
     ): Promise<string[]> => {
       const roster = await runtime.getCellFromLink(
         room.getAsNormalizedFullLink(),
-      ).key("roster").asSchema(rosterSchema).pull() as Cell<unknown>[];
+      ).key("participants").asSchema(rosterSchema).pull() as Cell<unknown>[];
       return (roster ?? []).map((profile) =>
         profile.getAsNormalizedFullLink().id
       );
@@ -492,21 +503,24 @@ describe("fabrichat-notice-prune", () => {
       home.key("profiles").key(0).resolveAsCell().getAsNormalizedFullLink().id;
 
     it("reads the recipient on the room's roster", async () => {
-      const room = await createGroup("read-after-join", [recipient.did()]);
-      await recipientJoins("read-after-join-accept", room);
+      const joiner = joiners["read-after-join"];
+      const principal = await counterpartOf("read-after-join");
+      const room = await startDirect("read-after-join", principal);
+      await recipientJoins(room, joiner, principal);
       const { runtime } = await newClient();
 
       expect(await rosterOf(runtime, room)).toEqual([
         profileIdOf(senders.home),
-        profileIdOf(recipients.home),
+        profileIdOf(joiner.home),
       ]);
     });
 
     it("drops the notice when the sender joins the room", async () => {
-      const room = await createGroup("joined-unread", [recipient.did()]);
-      await recipientJoins("joined-unread-accept", room);
+      const principal = await counterpartOf("joined-unread");
+      const room = await startDirect("joined-unread", principal);
+      await recipientJoins(room, joiners["joined-unread"], principal);
       const { runtime, home } = await newClient();
-      expect(await storedNoticesOf(room, home)).toEqual([recipient.did()]);
+      expect(await storedNoticesOf(room, home)).toEqual([principal]);
 
       await senderJoins(runtime, home, room);
 
@@ -538,7 +552,7 @@ describe("fabrichat-notice-prune", () => {
       const room = outcome!.entry!.room!;
       await senders.runtime.idle();
       expect(await storedNoticesOf(room)).toEqual([recipient.did()]);
-      await recipientJoins("direct-unread-accept", room);
+      await recipientJoins(room, recipients, recipient.did());
       const { runtime, home } = await newClient();
       expect(await storedNoticesOf(room, home)).toEqual([recipient.did()]);
 

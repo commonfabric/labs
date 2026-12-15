@@ -53,17 +53,18 @@ function printedFor(
 }
 
 // Runs the success project with a spool of this test's own rather than the
-// empty one a fixture run is usually given, and returns the run and every
-// line of every record fragment it left in that spool.
+// empty one a fixture run is usually given, and the run's root as `root`
+// says, and returns the run and every line of every record fragment it left
+// in that spool.
 async function spooledBy(
-  inRepository: boolean,
+  root: "copy" | "checkout" | undefined,
 ): Promise<{ run: HarnessRun; lines: string[] }> {
   const spool = await Deno.makeTempDir({ prefix: "deno-web-test-spool-" });
   try {
     const run = await runDenoWebTest(
       "success-project",
       { [RECORDS_DIR_VARIABLE]: spool },
-      { inRepository },
+      { ...(root === undefined ? {} : { root }) },
     );
     const lines: string[] = [];
     for await (const entry of Deno.readDir(spool)) {
@@ -73,11 +74,6 @@ async function spooledBy(
         if (line.length > 0) lines.push(line);
       }
     }
-    run.assert(run.success, "the run passed");
-    run.assert(
-      /ok \| 2 passed/.test(run.stdoutText),
-      "the run ran the project's tests",
-    );
     return { run, lines };
   } finally {
     await removeDirectory(spool);
@@ -149,27 +145,52 @@ describe("runner", () => {
     });
   });
 
-  it("spools a record per test of a project inside a repository", async () => {
-    const { run, lines } = await spooledBy(true);
-    const records = lines.flatMap((line) => parseRecordLine(line) ?? []);
-    run.assert(
-      records.length === 2 && lines.length === 2,
-      `the spool holds ${lines.length} line(s): ${lines.join("\n")}`,
-    );
-    run.assert(
-      records.every((record) =>
-        record.test.k === "browser" &&
-        record.file === "success-project/add.test.ts"
-      ),
-      `the records name the wrong test or file: ${lines.join("\n")}`,
-    );
-  });
+  describe("a project outside the checkout the harness was loaded from", () => {
+    // The project is copied to a temporary directory, as a repository that
+    // vendors this one holds its own browser tests, so its files are named
+    // by the root the run gives and not by where the harness's code lies.
 
-  it("spools no record for a project inside no repository", async () => {
-    const { run, lines } = await spooledBy(false);
-    run.assert(
-      lines.length === 0,
-      `the spool holds ${lines.length} line(s): ${lines.join("\n")}`,
-    );
+    it("spools a record per test, naming the file relative to the root", async () => {
+      const { run, lines } = await spooledBy("copy");
+      run.assert(run.success, "the run passed");
+      run.assert(
+        /ok \| 2 passed/.test(run.stdoutText),
+        "the run ran the project's tests",
+      );
+      const records = lines.flatMap((line) => parseRecordLine(line) ?? []);
+      run.assert(
+        records.length === 2 && lines.length === 2,
+        `the spool holds ${lines.length} line(s): ${lines.join("\n")}`,
+      );
+      run.assert(
+        records.every((record) =>
+          record.test.k === "browser" &&
+          record.file === "success-project/add.test.ts"
+        ),
+        `the records name the wrong test or file: ${lines.join("\n")}`,
+      );
+    });
+
+    it("refuses to run where it is to record and is given no root", async () => {
+      const { run, lines } = await spooledBy(undefined);
+      run.assert(!run.success, "the run failed");
+      run.assert(
+        run.stderrText.includes(
+          "recording or skipping tests needs CF_TEST_ROOT",
+        ),
+        "the run said why",
+      );
+      run.assert(lines.length === 0, `the spool holds ${lines.length} line(s)`);
+    });
+
+    it("refuses to run where the root it is given does not hold the project", async () => {
+      const { run, lines } = await spooledBy("checkout");
+      run.assert(!run.success, "the run failed");
+      run.assert(
+        /the test file .*add\.test\.ts is not inside /.test(run.stderrText),
+        "the run said why",
+      );
+      run.assert(lines.length === 0, `the spool holds ${lines.length} line(s)`);
+    });
   });
 });

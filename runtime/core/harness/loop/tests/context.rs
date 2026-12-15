@@ -9,7 +9,8 @@ mod support;
 use harness_loop::{ContextItem, ModelResponse, Purpose};
 use harness_records::{
     AttemptResult, Class, ContextReplacement, Disposition, EventBody, EventKind, LimitName,
-    Profile, PromptRole, ReplacementMethod, RunOutcome, ToolEffect, profile::Share,
+    Profile, PromptRole, ReplacementMethod, RunOutcome, SentContextReplaced, ToolEffect,
+    profile::Share,
 };
 use serde_json::json;
 use support::*;
@@ -87,7 +88,7 @@ async fn t_agent_18_a_context_that_passes_the_threshold_is_replaced_once_as_an_e
     assert_eq!(seen[2].context.len(), 2);
     assert!(matches!(
         &seen[2].context[0],
-        ContextItem::Prompt { role: PromptRole::DirectCommand, text } if text == "delete the draft"
+        ContextItem::Prompt { role: PromptRole::DirectCommand, text, .. } if text == "delete the draft"
     ));
     assert!(matches!(
         &seen[2].context[1],
@@ -238,9 +239,9 @@ async fn agent_19_the_threshold_is_measured_on_what_the_model_service_counted() 
     // more than the threshold, so nothing is replaced.
     let world = World::new(replacing(200, 0.25), tools());
     let counted = |reply: Reply, tokens: u64| match reply {
-        Reply::Respond(response) => Reply::Respond(ModelResponse {
+        Reply::Respond(response) => respond(ModelResponse {
             context_tokens: Some(tokens),
-            ..response
+            ..*response
         }),
         other => other,
     };
@@ -273,11 +274,11 @@ async fn agent_19_the_threshold_is_measured_on_what_the_model_service_counted() 
 
 #[tokio::test]
 async fn agent_19_a_service_that_compacts_returns_what_the_adapter_sends_back() {
-    let world = World::new(replacing(200, 0.25), tools());
+    let mut world = World::new(replacing(200, 0.25), tools());
     world.script.support.lock().unwrap().compacts = true;
     world.script.push([
         calls(&[("look", json!({}))]),
-        Reply::Respond(ModelResponse {
+        respond(ModelResponse {
             continuation: Some(json!({ "compacted": "opaque" })),
             ..ModelResponse::default()
         }),
@@ -310,6 +311,44 @@ async fn agent_19_a_service_that_compacts_returns_what_the_adapter_sends_back() 
             .model
             .compacts
     );
+    // What the service returned is in the raw part of the replacement's
+    // event, and in no message of the model. A caller is sent none of it.
+    let events = world.events(&session);
+    let replaced = events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::ContextReplaced(replaced) => Some(replaced),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        replaced.raw.as_ref().unwrap().continuation,
+        Some(json!({ "compacted": "opaque" }))
+    );
+    assert_eq!(
+        serde_json::to_value(SentContextReplaced::from(replaced)).unwrap(),
+        json!({ "method": "service" })
+    );
+    let messages = events
+        .iter()
+        .filter(|event| event.body.kind() == EventKind::ModelMessage)
+        .count();
+    assert_eq!(messages, 2);
+
+    // A process that reads the context from the log sends the service what
+    // it returned.
+    world.restart(None);
+    world.harness.restore(&session, None).await.unwrap();
+    world.script.push([says("done again")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "and then?")])
+        .await;
+    let next = world.script.seen().pop().unwrap();
+    assert!(matches!(
+        &next.context[1],
+        ContextItem::Model { continuation: Some(continuation), .. }
+            if continuation == &json!({ "compacted": "opaque" })
+    ));
 }
 
 #[tokio::test]
@@ -343,4 +382,78 @@ async fn agent_19_a_process_that_resumes_reads_the_context_from_the_last_replace
         shown.push(last.shown);
     }
     assert_eq!(shown[0], shown[1]);
+}
+
+/// A world whose service counts 480 tokens for the context its first
+/// response ends, so that the 200 bytes of the read's result pass the
+/// threshold of 500 the service's count is measured against, where the
+/// loop's own estimate of the context would not.
+fn counting(halt_after_events: Option<u64>) -> World {
+    let mut world = World::new(replacing(1000, 0.5), tools());
+    if halt_after_events.is_some() {
+        world.restart(halt_after_events);
+    }
+    world.script.push([
+        respond(ModelResponse {
+            context_tokens: Some(480),
+            ..match calls(&[("look", json!({}))]) {
+                Reply::Respond(response) => *response,
+                _ => unreachable!(),
+            }
+        }),
+        says("A look was taken."),
+        says("done"),
+    ]);
+    world
+}
+
+#[tokio::test]
+async fn agent_19_a_context_read_from_the_log_is_measured_on_the_services_count() {
+    let world = counting(None);
+    let session = world.open("one").await;
+    world
+        .turn(&session, vec![part(PromptRole::Context, "look")])
+        .await;
+    assert_eq!(replacements(&world, &session).len(), 1);
+    let total = world.events(&session).len() as u64;
+
+    let mut resumed_at = Vec::new();
+    for halt in 1..total {
+        let mut world = counting(Some(halt));
+        let Ok(opened) = world.harness.open(world.request("one")).await else {
+            continue;
+        };
+        let session = opened.session;
+        let started = world
+            .harness
+            .start(
+                &session,
+                harness_loop::TurnStart {
+                    parts: vec![part(PromptRole::Context, "look")],
+                    ..harness_loop::TurnStart::default()
+                },
+            )
+            .await;
+        if started.is_err() {
+            continue;
+        }
+        let _ = world.harness.drive(&session).await;
+        world.restart(None);
+        let kinds: Vec<EventKind> = world
+            .events(&session)
+            .iter()
+            .map(|event| event.body.kind())
+            .collect();
+        // The process ended after the counted response and before the
+        // read's outcome.
+        if !kinds.contains(&EventKind::ModelMessage) || kinds.contains(&EventKind::ToolCallOutcome)
+        {
+            continue;
+        }
+        resumed_at.push(halt);
+        world.harness.restore(&session, None).await.unwrap();
+        world.harness.drive(&session).await.unwrap();
+        assert_eq!(replacements(&world, &session).len(), 1, "{halt}");
+    }
+    assert!(!resumed_at.is_empty());
 }

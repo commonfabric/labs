@@ -56,12 +56,12 @@ trait Provider {
 ```
 
 - **TOOL-1.** A provider is opened for a session, with its entry of the
-  session's configuration, and is closed when the session closes. A
-  session with no run in flight for the profile's idle time has its
-  providers closed, and they are opened again for its next turn from the
-  same snapshot. A provider that then describes other tools than the
-  snapshot holds refuses the turn. A provider holds its own state. It reads no other provider's state, no transcript,
-  and nothing of the store, and it calls no other provider.
+  session's configuration, and is closed when the session closes. A session with
+  no run in flight for the profile's idle time has its providers closed, and
+  they are opened again for its next turn from the same snapshot. A provider
+  that then describes other tools than the snapshot holds refuses the turn. A
+  provider holds its own state. It reads no other provider's state, no
+  transcript, and nothing of the store, and it calls no other provider.
 - **TOOL-2.** A tool's _descriptor_ holds: a name; a title; a description
   for the model; a schema of the input; the _effect class_, one of `read`,
   `change`, and `external`; the positions of the input that are references;
@@ -239,7 +239,9 @@ tools. It is a mediator for what a process in the container read.
   against the session's table of mounts and refuses a path or a symbolic link
   that leaves it (AH-CONT-1). A mount is read-only or writable, and the
   difference is applied and is in the snapshot (AH-CONT-2). A session's working
-  directory is inside its mounts (AH-CONT-6).
+  directory is inside its mounts (AH-CONT-6). A shell command with no terminal
+  starts in the session's working directory every time, and a terminal keeps its
+  own.
 - **TOOL-22.** A command runs under `runsc` as today's harness runs it: one
   container for a call, or one attached container for a named terminal with
   one `exec` for each call. A session has at most eight terminals. The

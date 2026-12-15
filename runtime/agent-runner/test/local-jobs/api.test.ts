@@ -7,7 +7,10 @@ import {
 } from "../../src/local-jobs/api.ts";
 import { LocalJobBrowserHost } from "../../src/local-jobs/browser-host.ts";
 import type { LocalJobProfile } from "../../src/local-jobs/profiles.ts";
-import { LocalJobStore } from "../../src/local-jobs/store.ts";
+import {
+  LocalJobStore,
+  type LocalJobWantChange,
+} from "../../src/local-jobs/store.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const TOKEN = "t0ken";
@@ -53,6 +56,7 @@ const apiWith = (
     LocalJobStore.open(":memory:");
   const kicked: string[] = [];
   const cancelled: string[] = [];
+  const changes: LocalJobWantChange[] = [];
   const stopping = new AbortController();
   const api = createLocalJobApi({
     store,
@@ -63,6 +67,7 @@ const apiWith = (
       cancelled.push(id);
       return store.requestCancel(id);
     },
+    wantChanged: (change) => changes.push(change),
     stopping: stopping.signal,
     ...options,
   });
@@ -81,7 +86,7 @@ const apiWith = (
       method: "POST",
       body: typeof body === "string" ? body : JSON.stringify(body),
     });
-  return { store, call, post, kicked, cancelled, stopping };
+  return { store, call, post, kicked, cancelled, changes, stopping };
 };
 
 /** Helper for tests, which reads an event stream's frames until it ends. */
@@ -114,6 +119,39 @@ describe("local-jobs/api", () => {
         });
       }
     });
+
+    it("starts the jobs held since the runner started once the command host says it sent what it owed, and on no other request", async () => {
+      const declared = LocalJobStore.open(":memory:");
+      declared.enqueue("cfs:weaver", "ask", "held", {
+        task: "Buy socks.",
+        ...SESSIONS,
+        context: { person: "did:key:zPerson" },
+      });
+      declared.recover(new Set(), true);
+      const { call, post, kicked } = apiWith({ store: declared });
+
+      await call("/health");
+      await post("/wants/want_1/changed", {
+        person: "did:key:zPerson",
+        live: true,
+        grant: null,
+      });
+      const refused = [
+        await post("/wants/delivered", { early: true }),
+        await post("/wants/delivered", "not json"),
+        await post("/wants/delivered", []),
+      ];
+      const before = [...kicked];
+      const delivered = await post("/wants/delivered", {});
+      const again = await post("/wants/delivered", {});
+
+      expect(before).toEqual([]);
+      expect(refused.map(({ status }) => status)).toEqual([400, 400, 400]);
+      expect([delivered.status, again.status]).toEqual([200, 200]);
+      expect(await delivered.json()).toEqual({ ok: true });
+      expect(kicked).toEqual(["kick"]);
+      expect(declared.claimNext()?.idempotencyKey).toBe("held");
+    });
   });
 
   describe("GET /health", () => {
@@ -144,6 +182,31 @@ describe("local-jobs/api", () => {
         const conflict = await post("/jobs", { ...body, interactive: false });
         expect(conflict.status).toBe(409);
         expect((await conflict.json()).code).toBe("idempotency_conflict");
+      } finally {
+        store.close();
+      }
+    });
+
+    it("returns `400 invalid_request` for a browsing scope that is not a nonempty string of at most 200 characters, and accepts one that is", async () => {
+      const { post, store } = apiWith();
+      try {
+        for (
+          const browsingScope of ["", 7, null, ["want-1"], "w".repeat(201)]
+        ) {
+          const response = await post("/jobs", {
+            ...BODY,
+            idempotencyKey: `scope-${JSON.stringify(browsingScope)}`,
+            context: { browsingScope },
+          });
+          expect(response.status).toBe(400);
+          expect((await response.json()).code).toBe("invalid_request");
+        }
+        expect(store.list(10)).toEqual([]);
+        const accepted = await post("/jobs", {
+          ...BODY,
+          context: { browsingScope: "w".repeat(200) },
+        });
+        expect(accepted.status).toBe(201);
       } finally {
         store.close();
       }
@@ -647,6 +710,13 @@ describe("local-jobs/api", () => {
             context: {
               directCommand: { person: "did:key:zPerson" },
               standingGrants: [{ want: "want-1", text: "anything" }],
+            },
+          }),
+          post(`/jobs/${job.id}/messages`, {
+            ...MESSAGE,
+            context: {
+              directCommand: { person: "did:key:zPerson" },
+              browsingScope: "want-1",
             },
           }),
         ]);
@@ -1350,6 +1420,163 @@ describe("local-jobs/api", () => {
       }
     });
 
+    it("hands out no payment card number the person wrote, in a running job's view, a list, or its events, and other text as it is", async () => {
+      const { store, post, call } = apiWith();
+      try {
+        const card = "4111 1111 1111 1111";
+        const { job } = await (await post("/jobs", {
+          ...BODY,
+          task: `buy socks with ${card}`,
+          quotedContext: { form: [`card ${card}`] },
+        })).json();
+        await post("/jobs", {
+          ...BODY,
+          idempotencyKey: "weaver-ask:screen",
+          context: { screen: [`card ${card}`] },
+        });
+        store.claimNext();
+        store.report(job.id, "text", { turn: 1, text: `paid with ${card}` });
+        const described =
+          "[the payment card number the person wrote, ending 1111]";
+
+        const answers = [
+          await (await call(`/jobs/${job.id}`)).text(),
+          await (await call("/jobs?limit=5")).text(),
+          (await frames(await call(`/jobs/${job.id}/events`), 3)).join("\n"),
+        ];
+
+        expect(store.asWritten(store.get(job.id)!).request.task).toContain(
+          card,
+        );
+        for (const answer of answers) expect(answer).not.toMatch(/4111 ?1111/);
+        expect(answers[0]).toContain(`buy socks with ${described}`);
+        expect(answers[0]).toContain(`card ${described}`);
+        expect(answers[1]).toContain(
+          JSON.stringify({ screen: [`card ${described}`] }),
+        );
+        expect(answers[0]).toContain(BODY.instructions);
+        expect(answers[2]).toContain(`paid with ${described}`);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("hands out an id, a token, an intent and a digest shaped like a payment card number as they are, and a number in the person's words, a context or a model's described", async () => {
+      const shaped = "4242424242424242";
+      const store = LocalJobStore.open(":memory:", {
+        newId: () => `job-${shaped}`,
+      });
+      const { post, call } = apiWith({ store });
+      try {
+        const card = "4111 1111 1111 1111";
+        const described =
+          "[the payment card number the person wrote, ending 1111]";
+        const { job } = await (await post("/jobs", {
+          ...BODY,
+          task: `buy socks with ${card}`,
+          context: { order: shaped },
+          quotedContext: { form: "socks" },
+        })).json();
+        store.claimNext();
+        const passage = { ref: `passage_${shaped}`, text: "socks" };
+        const receipt = {
+          consent: `intent_${shaped}`,
+          actionDigest: `${shaped}${shaped}`,
+        };
+        store.report(job.id, "passage", passage);
+        store.report(job.id, "receipt", receipt);
+        store.report(job.id, "text", { turn: 1, text: `paid with ${card}` });
+        store.finish(job.id, {
+          state: "completed",
+          result: { answer: `paid with ${card}` },
+        });
+
+        const snapshot = (await (await call(`/jobs/${job.id}`)).json()).job;
+        const events = (await frames(await call(`/jobs/${job.id}/events`)))
+          .join("\n");
+
+        expect(job.id).toBe(`job-${shaped}`);
+        expect(snapshot).toMatchObject({
+          id: `job-${shaped}`,
+          request: {
+            task: `buy socks with ${described}`,
+            context: {
+              order: "[the payment card number the person wrote, ending 4242]",
+            },
+          },
+          passages: [passage],
+          receipts: [receipt],
+          result: { answer: `paid with ${described}` },
+        });
+        expect(events).toContain(JSON.stringify(passage).slice(1, -1));
+        expect(events).toContain(JSON.stringify(receipt).slice(1, -1));
+        expect(events).toContain(`paid with ${described}`);
+        expect(events).not.toContain(card);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("hands out a payment card number in a command's outputs and error and in the error a job ended with described, in its view and its events, and a child run's id shaped like one as it is", async () => {
+      const { store, post, call } = apiWith();
+      try {
+        const card = "4111 1111 1111 1111";
+        const shaped = "4242424242424242";
+        const described =
+          "[the payment card number the person wrote, ending 1111]";
+        const { job } = await (await post("/jobs", BODY)).json();
+        store.claimNext();
+        const child = { childRunId: `run-${shaped}`, depth: 1 };
+        store.report(job.id, "command", {
+          command: "loom.compose",
+          ok: true,
+          child,
+          outputs: { note: { text: `paid with ${card}` }, cards: [card] },
+        });
+        store.report(job.id, "command", {
+          command: "loom.compose",
+          ok: false,
+          code: "bad-args",
+          error: `no card ${card}`,
+        });
+        store.finish(job.id, {
+          state: "failed",
+          errorCode: "INVALID_RESULT",
+          errorDetail: `result names ${card}`,
+        });
+
+        const snapshot = (await (await call(`/jobs/${job.id}`)).json()).job;
+        const events = (await frames(await call(`/jobs/${job.id}/events`)))
+          .join("\n");
+
+        expect(snapshot.commands).toEqual([
+          {
+            command: "loom.compose",
+            ok: true,
+            child,
+            outputs: {
+              note: { text: `paid with ${described}` },
+              cards: [described],
+            },
+          },
+          {
+            command: "loom.compose",
+            ok: false,
+            code: "bad-args",
+            error: `no card ${described}`,
+          },
+        ]);
+        expect(snapshot.errorDetail).toBe(`result names ${described}`);
+        expect(events).toContain(`paid with ${described}`);
+        expect(events).toContain(`no card ${described}`);
+        expect(events).toContain(`result names ${described}`);
+        expect(events).toContain(`run-${shaped}`);
+        expect(events).not.toContain(card);
+      } finally {
+        store.close();
+      }
+    });
+
     it("returns the job, and 404 for one it does not hold", async () => {
       const { post, call } = apiWith();
       const { job } = await (await post("/jobs", BODY)).json();
@@ -1372,6 +1599,87 @@ describe("local-jobs/api", () => {
 
       expect(cancelled).toEqual([job.id]);
       expect((await response.json()).job.state).toBe("cancelled");
+    });
+  });
+
+  describe("POST /wants/<id>/changed", () => {
+    /** A well-formed change, less the want's id. */
+    const CHANGE = {
+      person: "did:key:z6Mkperson",
+      live: true,
+      grant: "reorder socks every month",
+    };
+
+    it("hands on the change with its want and answers ok, as often as it is sent, with words or with none", async () => {
+      const { post, changes } = apiWith();
+
+      const ended = { ...CHANGE, live: false, grant: null };
+      for (const body of [CHANGE, CHANGE, ended]) {
+        const response = await post("/wants/want_abc/changed", body);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ ok: true });
+      }
+      expect(changes).toEqual([
+        { want: "want_abc", ...CHANGE },
+        { want: "want_abc", ...CHANGE },
+        { want: "want_abc", ...ended },
+      ]);
+    });
+
+    it("returns 400 for a malformed body or want, and hands on nothing", async () => {
+      const { post, changes } = apiWith();
+      const { live: _live, ...noLive } = CHANGE;
+      const bodies: [string, unknown][] = [
+        ["want_1", "not json"],
+        ["want_1", [CHANGE]],
+        ["want_1", noLive],
+        ["want_1", { person: CHANGE.person, live: true }],
+        ["want_1", { ...CHANGE, extra: 1 }],
+        ["want_1", { ...CHANGE, person: "person" }],
+        ["want_1", { ...CHANGE, live: "true" }],
+        ["want_1", { ...CHANGE, grant: true }],
+        ["want_1", { ...CHANGE, browsingScope: "want_1" }],
+        ["w".repeat(201), CHANGE],
+      ];
+      for (const [want, body] of bodies) {
+        const response = await post(`/wants/${want}/changed`, body);
+        expect(response.status).toBe(400);
+        expect((await response.json()).code).toBe("invalid_request");
+      }
+      expect(changes).toEqual([]);
+    });
+
+    it("returns 413 for a body over 1 MiB, and hands on a grant of any words within it", async () => {
+      const { post, changes } = apiWith();
+
+      const long = { ...CHANGE, grant: "s".repeat(100_000) };
+      const accepted = await post("/wants/want_1/changed", long);
+      const response = await post("/wants/want_1/changed", {
+        ...CHANGE,
+        grant: "s".repeat(1 << 20),
+      });
+
+      expect(accepted.status).toBe(200);
+      expect(response.status).toBe(413);
+      expect(changes).toEqual([{ want: "want_1", ...long }]);
+    });
+
+    it("returns 401 without the token and 404 for another method, handing on nothing", async () => {
+      const { call, changes } = apiWith();
+
+      const body = JSON.stringify(CHANGE);
+      expect(
+        (await call("/wants/want_1/changed", {
+          method: "POST",
+          body,
+          token: null,
+        })).status,
+      ).toBe(401);
+      expect((await call("/wants/want_1/changed")).status).toBe(404);
+      expect(
+        (await call("/wants/want_1", { method: "POST", body })).status,
+      ).toBe(404);
+      expect(changes).toEqual([]);
     });
   });
 

@@ -656,7 +656,7 @@ pub(super) fn apply(
             .list_follows()?
             .into_iter()
             .find(|f| f.status == Status::Active && f.target.lineage == lineage.0)
-        && let Some(s) = Source::open(dir, Key::from(&f))
+        && let Some(s) = Source::open_for(dir, Key::from(&f), Some(live.core.space_id()))
         && let Some(h) = History::read(&s.records, Key::from(&f))
         && let Ok(Some(out)) = replacement::install(dir, live, f, &s, &h, Some((event, digest)))
     {
@@ -671,7 +671,7 @@ pub(super) fn apply(
             .find(|f| f.status == Status::Active && f.target.lineage == lineage.0)
     {
         let key = Key::from(&f);
-        if let Some(source) = Source::open(dir, key)
+        if let Some(source) = Source::open_for(dir, key, Some(live.core.space_id()))
             && let Some(history) = History::read(&source.records, key)
             && let Some(release) = history.target(f, Some(n))
             && let Some(material) =
@@ -743,7 +743,7 @@ pub(super) fn replacement_plan(
     let (records, remote) = if key.source == live.core.space_id() {
         (live.core.releases(actor, LineageId(r.lineage)).ok()?, None)
     } else {
-        let s = Source::open(dir, key)?;
+        let s = Source::open_for(dir, key, Some(live.core.space_id()))?;
         (s.records.clone(), Some(s))
     };
     let h = History::read(&records, key)?;
@@ -768,12 +768,13 @@ pub(super) fn publisher(
     source: Hash,
     lineage: Hash,
     issuer: PrincipalId,
+    held: Option<SpaceId>,
 ) -> Option<PrincipalId> {
     let key = Key {
         source,
         lineage,
         issuer: issuer.0,
     };
-    let view = Source::open(dir, key)?;
+    let view = Source::open_for(dir, key, held)?;
     Some(PrincipalId(History::read(&view.records, key)?.publisher))
 }

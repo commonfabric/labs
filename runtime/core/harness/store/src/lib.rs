@@ -123,6 +123,19 @@ pub enum StoreError {
         /// The digest.
         digest: Digest,
     },
+    /// The work root is not private to the user the store runs as: another
+    /// user owns it, or its mode lets another user read, write, or search
+    /// it (AGENT-37).
+    Exposed(PathBuf),
+    /// Events were presented for a turn whose run is not in flight at the
+    /// end of the session's log (AGENT-11). Nothing was recorded.
+    RunEnded,
+    /// A turn presented captures of commands that another turn was started
+    /// with (AGENT-50). Nothing was recorded.
+    CaptureUsed(Vec<String>),
+    /// Events were presented for a session that is closed, or after the
+    /// event that closes it. Nothing was recorded.
+    SessionClosed(SessionId),
     /// The writer stopped at the event count the store was opened with.
     Halted,
     /// SQLite or the file system failed, with the operator's detail.
@@ -159,6 +172,20 @@ impl fmt::Display for StoreError {
             }
             Self::MissingFile { session, digest } => {
                 write!(formatter, "session `{session}` holds no file `{digest}`")
+            }
+            Self::Exposed(root) => write!(
+                formatter,
+                "the store's directory `{}` is not private to the user the harness runs as",
+                root.display()
+            ),
+            Self::RunEnded => write!(formatter, "the turn's run is not in flight"),
+            Self::CaptureUsed(captures) => write!(
+                formatter,
+                "{} captured commands were presented that another turn was started with",
+                captures.len()
+            ),
+            Self::SessionClosed(session) => {
+                write!(formatter, "session `{session}` is closed")
             }
             Self::Halted => formatter.write_str("the store's writer has stopped"),
             Self::Failed(detail) => write!(formatter, "the store failed: {detail}"),
@@ -271,6 +298,10 @@ struct Shared {
     halted: AtomicBool,
     /// The failure that stopped the writer.
     failure: Mutex<Option<String>>,
+    /// The captures of commands that turns were started with since the
+    /// store was opened, and those read from the store since: for each, the
+    /// session's number and the turn (AGENT-50).
+    captures: Mutex<HashMap<String, (i64, String)>>,
 }
 
 /// The end of one session's log.
@@ -281,8 +312,14 @@ struct Tail {
     next: u64,
     /// The ordinal the session's next handle takes.
     handles: u64,
+    /// The turn whose run is in flight at the end of the log, as the events
+    /// recorded so far leave it, whether or not they are durable.
+    turn: Option<String>,
     /// The position after the session's last durable event.
     durable: watch::Sender<u64>,
+    /// Whether the session's log ends with the event that closes it, as
+    /// the events recorded so far leave it.
+    closed: bool,
 }
 
 struct Inner {
@@ -352,6 +389,7 @@ pub(crate) fn kind_name(kind: EventKind) -> &'static str {
         EventKind::SessionClosed => "session-closed",
         EventKind::TurnStarted => "turn-started",
         EventKind::TurnMessage => "turn-message",
+        EventKind::CancelRequested => "cancel-requested",
         EventKind::RunCompleted => "run-completed",
         EventKind::RunFailed => "run-failed",
         EventKind::RunCancelled => "run-cancelled",
@@ -417,14 +455,30 @@ CREATE TABLE IF NOT EXISTS turn_key (
     run TEXT NOT NULL,
     PRIMARY KEY (session, key)
 ) WITHOUT ROWID;
+-- The captures of commands that turns were started with, for the whole
+-- store: a capture authorizes one turn (AGENT-50).
+CREATE TABLE IF NOT EXISTS capture (
+    id TEXT PRIMARY KEY,
+    session INTEGER NOT NULL,
+    turn TEXT NOT NULL
+) WITHOUT ROWID;
 ";
 
 impl Store {
     /// Opens the store under `root`, and creates it where there is none.
     /// A second process that opens the same root is refused (RUN-16).
+    ///
+    /// The store holds handle tables, accepted evidence, and snapshots, and
+    /// a resume trusts what it reads there. On Unix the root and every
+    /// directory under it are created with mode `0700` and every file with
+    /// mode `0600`, and a root that another user owns, or whose mode gives
+    /// any other user any access, is refused with `Exposed` before anything
+    /// in it is read or written. On another system the store creates its
+    /// directories and files with that system's defaults and checks
+    /// nothing, so the operator makes the work root private (AGENT-37).
     pub fn open(root: &Path, options: StoreOptions) -> Result<Self, StoreError> {
-        fs::create_dir_all(root)?;
-        let lock_file = File::options()
+        files::private_directory(root)?;
+        let lock_file = files::private_file()
             .create(true)
             .truncate(false)
             .write(true)
@@ -434,6 +488,13 @@ impl Store {
         }
 
         let path = root.join(STORE_FILE);
+        // SQLite gives its write-ahead log and its shared-memory file the
+        // mode of the database file, so the file is made first.
+        files::private_file()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
         let connection = Connection::open(&path)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(
@@ -457,6 +518,7 @@ impl Store {
             commits: AtomicU64::new(0),
             halted: AtomicBool::new(false),
             failure: Mutex::new(None),
+            captures: Mutex::new(HashMap::new()),
         });
         let (commands, queue) = mpsc::channel();
         let writer = writer::spawn(
@@ -728,18 +790,33 @@ impl Store {
                 .optional()?
                 .ok_or_else(|| StoreError::UnknownSession(session.clone()))?;
             let next = stored_next(&reader, no)?;
+            // Nothing of the session is waiting to be written when its tail
+            // is first read, so the session's row says what the log does.
+            let turn = reader.query_row(
+                "SELECT turn FROM session WHERE no = ?1 AND in_flight = 1",
+                [no],
+                |row| row.get::<_, Option<String>>(0),
+            );
+            let turn = turn.optional()?.flatten();
             let handles = reader.query_row(
                 "SELECT COALESCE(MAX(ordinal) + 1, 0) FROM handle WHERE session = ?1",
                 [no],
                 |row| row.get::<_, i64>(0),
             )? as u64;
+            let closed = reader.query_row(
+                "SELECT status = 'closed' FROM session WHERE no = ?1",
+                [no],
+                |row| row.get::<_, bool>(0),
+            )?;
             tails.insert(
                 id.into(),
                 Tail {
                     no,
                     next,
                     handles,
+                    turn,
                     durable: watch::channel(next).0,
+                    closed,
                 },
             );
         }
@@ -760,19 +837,83 @@ impl Store {
         session: &SessionId,
         events: Vec<NewEvent>,
     ) -> Result<Vec<Event>, StoreError> {
-        self.record_keyed(session, events, None)
+        self.record_keyed(session, events, None, None, &[], false)
     }
 
     /// Appends the event that starts a turn, with the idempotency key the
-    /// turn was started with (RUN-4).
+    /// turn was started with (RUN-4) and the captures of the commands whose
+    /// evidence the turn's parts were accepted with (AGENT-50).
+    ///
+    /// A capture authorizes one turn, for the whole store. Where another
+    /// turn was started with one of `captures`, nothing is recorded and the
+    /// error is `CaptureUsed` with those captures. Otherwise the captures
+    /// are committed with the event, so a later process refuses them too.
     pub fn record_turn(
         &self,
         session: &SessionId,
         started: NewEvent,
         key: Option<&IdempotencyKey>,
+        captures: &[String],
     ) -> Result<Event, StoreError> {
-        let mut events = self.record_keyed(session, vec![started], key)?;
+        let turn = match &started.body {
+            EventBody::TurnStarted(started) => Some(started.turn.clone()),
+            _ => started.turn.clone(),
+        };
+        let mut events =
+            self.record_keyed(session, vec![started], key, turn.as_ref(), captures, false)?;
         Ok(events.pop().expect("one event was recorded"))
+    }
+
+    /// Appends the events of prompt parts that arrived for the turn `turn`
+    /// in flight, with the captures of the commands whose evidence the
+    /// parts were accepted with. The captures are tested and committed as
+    /// [`Store::record_turn`] does it, and one the same turn was started
+    /// with is the turn's own (AGENT-50, RUN-7).
+    ///
+    /// The events are refused with [`StoreError::RunEnded`] where the
+    /// turn's run is not in flight at the end of the log. Every event of a
+    /// session takes its position under one lock, so parts that arrive
+    /// while a run ends are either before the run's terminal event or
+    /// refused (AGENT-11).
+    pub fn record_message(
+        &self,
+        session: &SessionId,
+        turn: &TurnId,
+        events: Vec<NewEvent>,
+        captures: &[String],
+    ) -> Result<Vec<Event>, StoreError> {
+        self.record_keyed(session, events, None, Some(turn), captures, true)
+    }
+
+    /// Appends events that belong to the run of the turn `turn` only while
+    /// that run is in flight: a request to cancel it is one (AGENT-18). The
+    /// events are refused with [`StoreError::RunEnded`] where the run's
+    /// terminal event has its position already, as
+    /// [`Store::record_message`] refuses parts.
+    pub fn record_in_flight(
+        &self,
+        session: &SessionId,
+        turn: &TurnId,
+        events: Vec<NewEvent>,
+    ) -> Result<Vec<Event>, StoreError> {
+        self.record_keyed(session, events, None, Some(turn), &[], true)
+    }
+
+    /// The turn that was started with the capture `capture`, where one was
+    /// and its start is durable (AGENT-50).
+    pub fn capture_turn(&self, capture: &str) -> Result<Option<TurnId>, StoreError> {
+        Ok(self.capture_owner(capture)?.map(|(_, turn)| TurnId(turn)))
+    }
+
+    fn capture_owner(&self, capture: &str) -> Result<Option<(i64, String)>, StoreError> {
+        let reader = lock(&self.inner.reader);
+        Ok(reader
+            .query_row(
+                "SELECT session, turn FROM capture WHERE id = ?1",
+                params![capture],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?)
     }
 
     fn record_keyed(
@@ -780,14 +921,55 @@ impl Store {
         session: &SessionId,
         events: Vec<NewEvent>,
         key: Option<&IdempotencyKey>,
+        turn: Option<&TurnId>,
+        captures: &[String],
+        in_flight: bool,
     ) -> Result<Vec<Event>, StoreError> {
         self.stopped()?;
-        self.with_tail(session, |tail| {
+        // The captures are tested and claimed under one lock, which is held
+        // until the events are queued, so two turns that present the same
+        // capture at the same time cannot both be started with it.
+        let mut claims = Vec::new();
+        let mut held = None;
+        let mut owner = None;
+        if let Some(turn) = turn.filter(|_| !captures.is_empty()) {
+            let claimed = held.insert(lock(&self.inner.shared.captures));
+            let no = self.number(session)?;
+            let mut used = Vec::new();
+            for capture in captures {
+                let owner = match claimed.get(capture) {
+                    Some(owner) => Some(owner.clone()),
+                    None => self.capture_owner(capture)?,
+                };
+                match owner {
+                    Some(owner) if owner != (no, turn.as_str().to_owned()) => {
+                        used.push(capture.clone());
+                    }
+                    Some(_) => {}
+                    None => claims.push(capture.clone()),
+                }
+            }
+            if !used.is_empty() {
+                return Err(StoreError::CaptureUsed(used));
+            }
+            owner = Some((no, turn.as_str().to_owned()));
+        }
+        let captures = turn.map(|turn| (turn.as_str().to_owned(), claims.clone()));
+        let recorded = self.with_tail(session, |tail| {
+            if in_flight && tail.turn.as_deref() != turn.map(TurnId::as_str) {
+                return Err(StoreError::RunEnded);
+            }
+            // `session-closed` is a session's last event (AGENT-7).
+            let mut closed = tail.closed;
+            let mut in_flight_turn = tail.turn.clone();
             let mut recorded = Vec::with_capacity(events.len());
             let mut rows = Vec::with_capacity(events.len());
             let mut marks = Vec::new();
             let mut turn_key = None;
             for new in events {
+                if closed {
+                    return Err(StoreError::SessionClosed(session.clone()));
+                }
                 let position = tail.next + recorded.len() as u64;
                 let event = Event {
                     schema: Stamp::current(),
@@ -802,6 +984,7 @@ impl Store {
                 };
                 match &event.body {
                     EventBody::TurnStarted(started) => {
+                        in_flight_turn = Some(started.turn.as_str().to_owned());
                         marks.push(Mark::RunStarted {
                             position,
                             turn: started.turn.as_str().into(),
@@ -817,8 +1000,14 @@ impl Store {
                     }
                     EventBody::RunCompleted(_)
                     | EventBody::RunFailed(_)
-                    | EventBody::RunCancelled(_) => marks.push(Mark::RunEnded),
-                    EventBody::SessionClosed(_) => marks.push(Mark::Closed),
+                    | EventBody::RunCancelled(_) => {
+                        in_flight_turn = None;
+                        marks.push(Mark::RunEnded);
+                    }
+                    EventBody::SessionClosed(_) => {
+                        closed = true;
+                        marks.push(Mark::Closed);
+                    }
                     EventBody::ContextReplaced(_) => {
                         marks.push(Mark::ContextReplaced { position });
                     }
@@ -835,10 +1024,21 @@ impl Store {
                 rows,
                 marks,
                 turn_key,
+                captures,
             })?;
             tail.next += recorded.len() as u64;
+            tail.turn = in_flight_turn;
+            tail.closed = closed;
             Ok(recorded)
-        })
+        })?;
+        // A capture is claimed once its events are queued. The lock on the
+        // claims is held until here.
+        if let (Some(claimed), Some(owner)) = (&mut held, owner) {
+            for capture in claims {
+                claimed.insert(capture, owner.clone());
+            }
+        }
+        Ok(recorded)
     }
 
     /// Returns a future that completes when everything recorded before this
@@ -983,8 +1183,10 @@ impl Store {
         Ok(events)
     }
 
-    /// Checks that a session's log holds an event at every position below
-    /// its end, and refuses one that does not (AGENT-47, AH-ART-5).
+    /// Checks that a session's log begins with the event that opens the
+    /// session, holds an event at every position below its end, and reaches
+    /// each position the session's row names; and refuses one that does
+    /// not (AGENT-47, AH-ART-5).
     pub fn verify(&self, session: &SessionId) -> Result<(), StoreError> {
         let no = self.number(session)?;
         let reader = lock(&self.inner.reader);
@@ -994,6 +1196,54 @@ impl Store {
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )?;
         let next = next - key(no, 0);
+        let first = reader
+            .query_row(
+                "SELECT kind FROM event WHERE key = ?1",
+                [key(no, 0)],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if first.as_deref() != Some("session-opened") {
+            return Err(StoreError::Incomplete {
+                session: session.clone(),
+                position: 0,
+            });
+        }
+        // The positions the row names are inside the log, and a closed
+        // session's last event is the one that closed it.
+        let (run_from, context_from, context_parts_from, closed) = reader.query_row(
+            "SELECT run_from, context_from, context_parts_from, status = 'closed'
+             FROM session WHERE no = ?1",
+            [no],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
+            },
+        )?;
+        let named = run_from.max(context_from).max(context_parts_from);
+        if named >= next {
+            return Err(StoreError::Incomplete {
+                session: session.clone(),
+                position: next as u64,
+            });
+        }
+        if closed {
+            let last = reader.query_row(
+                "SELECT kind FROM event WHERE key = ?1",
+                [key(no, next as u64 - 1)],
+                |row| row.get::<_, String>(0),
+            );
+            if last.optional()?.as_deref() != Some("session-closed") {
+                return Err(StoreError::Incomplete {
+                    session: session.clone(),
+                    position: next as u64,
+                });
+            }
+        }
         if count == next {
             return Ok(());
         }
@@ -1067,6 +1317,25 @@ impl Store {
         })
     }
 
+    /// Replaces the entry of a session's handle table for the handle
+    /// `entry` names, which keeps its place in the table. It is recorded,
+    /// and durable with the next sync.
+    pub fn update_handle(
+        &self,
+        session: &SessionId,
+        entry: &HandleEntry,
+    ) -> Result<(), StoreError> {
+        self.stopped()?;
+        self.with_tail(session, |tail| {
+            let rows = vec![HandleRow {
+                handle: entry.handle.as_str().into(),
+                ordinal: tail.handles,
+                entry: encode(entry)?,
+            }];
+            self.send(Command::Handles { no: tail.no, rows })
+        })
+    }
+
     /// The durable entry of a session's handle table for `handle`.
     pub fn handle(
         &self,
@@ -1111,6 +1380,8 @@ impl Store {
     /// The directory that holds a session's files: the one under the work
     /// root that the session's identifier names (AGENT-52).
     pub fn directory(&self, session: &SessionId) -> Result<PathBuf, StoreError> {
+        // A session the store does not hold has no files.
+        self.number(session)?;
         Ok(self.inner.root.join(checked(session)?))
     }
 
@@ -1145,7 +1416,13 @@ impl Store {
     pub fn read_file(&self, session: &SessionId, digest: &Digest) -> Result<Vec<u8>, StoreError> {
         let path = self.directory(session)?.join(digest.as_str());
         match fs::read(path) {
-            Ok(bytes) => Ok(bytes),
+            // A file is named by the digest of its content, and one whose
+            // content has another digest is not that file.
+            Ok(bytes) if self::digest(&bytes) == *digest => Ok(bytes),
+            Ok(_) => Err(StoreError::Corrupt {
+                session: session.clone(),
+                what: format!("the content of file `{digest}` has another digest"),
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Err(StoreError::MissingFile {
                     session: session.clone(),

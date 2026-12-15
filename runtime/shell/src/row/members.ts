@@ -431,7 +431,7 @@ export async function membersPanel(
       );
       await refresh();
       if (secret) {
-        const link = new URL("/row/join", location.origin);
+        const link = new URL("/join", location.origin);
         link.searchParams.set("address", `cf://${location.host}/${did}/~space`);
         link.searchParams.set("invite", id.toHex());
         link.searchParams.set("instance", instance);

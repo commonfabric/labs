@@ -124,22 +124,16 @@ fn t_agent_1_the_manifest_lists_the_records_the_store_and_the_kernel_and_no_prov
 }
 
 #[test]
-fn t_agent_1_the_source_holds_no_tool_name_other_than_the_four_of_the_loop() {
+fn t_agent_1_the_source_holds_no_tool_name() {
     // Every string of the loop's source that has the form of a tool's name
     // is listed here with what it is. A name of a provider's tool added to
-    // the source is in none of these lists, and fails the test.
-    const LOOP_TOOLS: &[&str] = &["finish", "submit_result", "report_progress", "delegate"];
-    // The members of the loop tools' inputs, and the values of `how`.
-    const INPUT_MEMBERS: &[&str] = &[
-        "message",
-        "how",
-        "result",
-        "goal",
-        "profile",
-        "handles",
-        "completed",
-        "question",
-    ];
+    // the source is in none of these lists, and fails the test. The four
+    // tools of the loop are named in the records crate (AGENT-16), so the
+    // source holds none of their names either.
+    //
+    // The member of a `submit_result` input that the profile's schema is
+    // put in place of.
+    const INPUT_MEMBERS: &[&str] = &["result"];
     // The words of JSON Schema the check of an input reads.
     const SCHEMA_WORDS: &[&str] = &[
         "type",
@@ -166,24 +160,23 @@ fn t_agent_1_the_source_holds_no_tool_name_other_than_the_four_of_the_loop() {
         "number",
         "integer",
     ];
-    // The classes the loop gives a failure or a refusal.
-    const CLASSES: &[&str] = &[
-        "limit",
-        "owed",
+    // The fields of a profile, and of a request to open a session, that a
+    // refusal at open names (AGENT-39, RUN-14).
+    const PROFILE_FIELDS: &[&str] = &[
+        "mounts",
+        "enforcement",
+        "working_directory",
+        "session",
+        "profile",
         "ceiling",
-        "unlabeled",
-        "handle",
-        "destination",
-        "cancelled",
-        "child",
-        "busy",
-        "store",
-        "closed",
+        "trust",
+        "default_label",
+        "owes",
     ];
     // The members of a value the session holds for a withheld outcome, and
     // the target the crate is empty on.
     const OTHER: &[&str] = &["view", "referents", "wasm32"];
-    let lists = [LOOP_TOOLS, INPUT_MEMBERS, SCHEMA_WORDS, CLASSES, OTHER];
+    let lists = [INPUT_MEMBERS, SCHEMA_WORDS, PROFILE_FIELDS, OTHER];
 
     let mut found: Vec<String> = Vec::new();
     for (_, text) in sources("loop") {
@@ -198,8 +191,14 @@ fn t_agent_1_the_source_holds_no_tool_name_other_than_the_four_of_the_loop() {
     let unlisted: Vec<&String> = found.iter().filter(|name| !listed(name)).collect();
     assert_eq!(unlisted, Vec::<&String>::new());
     // Every name listed is in the source, so the lists hold nothing stale.
-    for name in lists.iter().flat_map(|list| list.iter()) {
-        assert!(found.iter().any(|found| found == name), "{name}");
+    let stale: Vec<&&str> = lists
+        .iter()
+        .flat_map(|list| list.iter())
+        .filter(|name| !found.iter().any(|found| found == *name))
+        .collect();
+    assert_eq!(stale, Vec::<&&str>::new());
+    for tool in harness_records::LoopTool::ALL {
+        assert!(!found.iter().any(|found| found == tool.name()), "{tool:?}");
     }
 }
 
@@ -212,6 +211,7 @@ fn t_agent_2_no_function_joins_labels_or_tests_a_flow_outside_the_kernel() {
         "join_confidentiality",
         "join_integrity",
         "can_write",
+        "within_ceiling",
         "can_access",
         "is_more_restrictive_cnf",
         "atom_le",

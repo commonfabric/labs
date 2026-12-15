@@ -1114,7 +1114,12 @@ impl Lower<'_, '_> {
                             .insert(FieldUse { relation, field }, local);
                     }
                 }
-                let optional = matches!(f.ty, Ty::Optional(_));
+                // DATA-43 and VIEW-77 keep Members in the interface relation.
+                // A singleton that also holds ordinary fields has no stored
+                // scalar in the member collection's slot.
+                let optional = matches!(f.ty, Ty::Optional(_))
+                    || (row.collection.is_none()
+                        && matches!(&f.ty, Ty::Array(element, _) if matches!(&**element,Ty::Instance(_))));
                 let storage = if matches!(&f.ty, Ty::Text)
                     || matches!(&f.ty,Ty::Writable(t) if **t==Ty::Text)
                 {
@@ -1310,7 +1315,13 @@ impl Lower<'_, '_> {
                         } else {
                             (relation, field, row_type, fields[&field].clone())
                         };
-                    let value_ty = self.read_type(&def.ty);
+                    // A member input still requires its collection binding.
+                    let value_ty = match self.plan.types[def.ty.ty.0 as usize] {
+                        TypeDef::Reference {
+                            kind: RefKind::Members { .. },
+                        } => def.ty.ty,
+                        _ => self.read_type(&def.ty),
+                    };
                     // The entry reads a stored handle through its owning
                     // field. A child receives a row directly from its caller.
                     let (ty, kind) = match self.plan.types[value_ty.0 as usize] {

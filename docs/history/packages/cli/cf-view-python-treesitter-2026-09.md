@@ -9,7 +9,7 @@ reason: "Point-in-time measurements of the shipped cf view Python parser path."
 
 This report records what the shipped `cf view` Python path costs, measured
 against the operating maximums in the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md).
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md).
 Those maximums were set from a probe, before an implementation existed; this is
 the first measurement of the implementation itself. Every figure here is from
 the real language object, so what was measured is what the pager runs.

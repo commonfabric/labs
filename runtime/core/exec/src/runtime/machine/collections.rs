@@ -647,7 +647,7 @@ impl Machine<'_, '_, '_> {
                 _ => unreachable!(),
             }
         };
-        self.inspect(needle, true)?;
+        self.inspect(needle, false)?;
         if let Some(cell) = &slot.mutable {
             let mut local = cell.borrow_mut();
             if let Some(key) = ScalarKey::new(&needle.value) {
@@ -677,7 +677,7 @@ impl Machine<'_, '_, '_> {
                         Value::Map(items) => &items[i].0,
                         _ => unreachable!(),
                     };
-                    self.inspect(candidate, true)?;
+                    self.inspect(candidate, false)?;
                     if ScalarKey::new(&candidate.value).is_none() {
                         local.index = None;
                         return self.find(keys(), needle);
@@ -701,7 +701,7 @@ impl Machine<'_, '_, '_> {
         needle: &Datum,
     ) -> Step<Option<usize>> {
         for (index, value) in values.enumerate() {
-            self.inspect(value, true)?;
+            self.inspect(value, false)?;
             self.branch_on()?;
             if value.value.same_key(&needle.value) {
                 return Ok(Some(index));

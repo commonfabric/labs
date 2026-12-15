@@ -29,20 +29,42 @@ fn of(record: &UsageRecord) -> UsageTotal {
         UsageSource::Call { provider, .. } => CounterSource::Provider(provider.clone()),
     };
     let valid = |amount: f64| amount.is_finite() && amount >= 0.0;
+    let counts = &record.usage.tokens;
+    let counted = [
+        counts.input,
+        counts.output,
+        counts.cache_read,
+        counts.cache_write,
+        counts.reasoning,
+    ]
+    .iter()
+    .any(Option::is_some);
     UsageTotal {
         records: 1,
-        tokens: vec![TokenTotal {
-            source,
-            records: 1,
-            tokens: record.usage.tokens.clone(),
-        }],
+        // A record that states no counter adds no source.
+        tokens: if counted {
+            vec![TokenTotal {
+                source,
+                records: 1,
+                tokens: counts.clone(),
+            }]
+        } else {
+            Vec::new()
+        },
         reported_cost: match &record.usage.reported_cost {
             None => CostTotal::Absent(CostGap::IncompleteCoverage),
             Some(cost) if !valid(cost.amount) => CostTotal::Absent(CostGap::InvalidCounters),
             Some(cost) => CostTotal::Total(cost.clone()),
         },
         estimated_cost: match &record.usage.estimated_cost {
-            None => EstimateTotal::Absent(CostGap::IncompleteCoverage),
+            // The record says why it has no estimate where the adapter had
+            // a price table and could not use it (AH-USAGE-4).
+            None => EstimateTotal::Absent(
+                record
+                    .usage
+                    .estimate_gap
+                    .unwrap_or(CostGap::IncompleteCoverage),
+            ),
             Some(cost) if !valid(cost.amount) => EstimateTotal::Absent(CostGap::InvalidCounters),
             Some(cost) => EstimateTotal::Total(cost.clone()),
         },
@@ -83,11 +105,15 @@ pub(crate) fn merge(a: UsageTotal, b: UsageTotal) -> UsageTotal {
         records: a.records + b.records,
         tokens,
         reported_cost: match (a.reported_cost, b.reported_cost) {
+            // Two finite costs can sum past every finite number.
             (CostTotal::Total(a), CostTotal::Total(b)) if a.currency == b.currency => {
-                CostTotal::Total(Money {
-                    amount: a.amount + b.amount,
-                    currency: a.currency,
-                })
+                match a.amount + b.amount {
+                    amount if amount.is_finite() => CostTotal::Total(Money {
+                        amount,
+                        currency: a.currency,
+                    }),
+                    _ => CostTotal::Absent(CostGap::InvalidCounters),
+                }
             }
             (CostTotal::Total(_), CostTotal::Total(_)) => CostTotal::Absent(CostGap::Incompatible),
             (CostTotal::Absent(gap), _) | (_, CostTotal::Absent(gap)) => CostTotal::Absent(gap),
@@ -98,10 +124,12 @@ pub(crate) fn merge(a: UsageTotal, b: UsageTotal) -> UsageTotal {
                     && a.price_table == b.price_table
                     && a.price_table_version == b.price_table_version =>
             {
-                EstimateTotal::Total(CostEstimate {
-                    amount: a.amount + b.amount,
-                    ..a
-                })
+                match a.amount + b.amount {
+                    amount if amount.is_finite() => {
+                        EstimateTotal::Total(CostEstimate { amount, ..a })
+                    }
+                    _ => EstimateTotal::Absent(CostGap::InvalidCounters),
+                }
             }
             (EstimateTotal::Total(_), EstimateTotal::Total(_)) => {
                 EstimateTotal::Absent(CostGap::Incompatible)
@@ -139,7 +167,8 @@ pub(crate) fn run(records: &[UsageRecord], children: Vec<UsageTotal>) -> RunUsag
 
 /// What a total has cost in `currency`: the cost the services reported
 /// where the total states one, and otherwise the estimate. `None` where the
-/// total states neither in that currency.
+/// total states neither in that currency. A profile's limit on cost is
+/// tested against this figure for the run with its children (AGENT-10).
 pub(crate) fn spent(total: &UsageTotal, currency: &str) -> Option<f64> {
     match (&total.reported_cost, &total.estimated_cost) {
         (CostTotal::Total(cost), _) if cost.currency == currency => Some(cost.amount),
@@ -179,6 +208,8 @@ mod tests {
                     currency: "USD".into(),
                 }),
                 estimated_cost: None,
+                estimate_gap: None,
+                observed_model: None,
             },
         }
     }
@@ -205,6 +236,23 @@ mod tests {
         // is not counted as zero.
         assert_eq!(total.tokens[0].tokens.input, Some(15));
         assert_eq!(total.tokens[0].tokens.cache_read, None);
+    }
+
+    #[test]
+    fn agent_23_a_total_with_no_estimate_states_the_reason_its_record_gives() {
+        let mut unpriced = record("a", Some(10), None, Some(0.5));
+        unpriced.usage.estimate_gap = Some(CostGap::UnsupportedPricing);
+
+        // The reason is the record's own, and it is the total's with a
+        // record beside it that states none.
+        assert_eq!(
+            total(std::slice::from_ref(&unpriced)).estimated_cost,
+            EstimateTotal::Absent(CostGap::UnsupportedPricing)
+        );
+        assert_eq!(
+            total(&[unpriced, record("a", Some(5), None, None)]).estimated_cost,
+            EstimateTotal::Absent(CostGap::UnsupportedPricing)
+        );
     }
 
     #[test]
@@ -254,5 +302,50 @@ mod tests {
         assert_eq!(usage.with_children.tokens[0].tokens.input, Some(13));
         assert_eq!(spent(&usage.with_children, "USD"), Some(0.75));
         assert_eq!(spent(&usage.with_children, "EUR"), None);
+    }
+
+    #[test]
+    fn agent_23_two_finite_costs_whose_sum_is_not_finite_state_no_cost() {
+        let records = [
+            record("a", Some(1), None, Some(f64::MAX)),
+            record("a", Some(1), None, Some(f64::MAX)),
+        ];
+
+        let total = total(&records);
+
+        assert_eq!(
+            total.reported_cost,
+            CostTotal::Absent(CostGap::InvalidCounters)
+        );
+        let estimate = |amount: f64| {
+            let mut record = record("a", Some(1), None, None);
+            record.usage.estimated_cost = Some(CostEstimate {
+                amount,
+                currency: "USD".into(),
+                price_table: "table".into(),
+                price_table_version: "1".into(),
+            });
+            record
+        };
+        let total = super::total(&[estimate(f64::MAX), estimate(f64::MAX)]);
+        assert_eq!(
+            total.estimated_cost,
+            EstimateTotal::Absent(CostGap::InvalidCounters)
+        );
+    }
+
+    #[test]
+    fn agent_23_a_record_with_no_counter_adds_no_source() {
+        let mut bare = record("a", None, None, None);
+        bare.usage.tokens.output = None;
+
+        let total = total(&[bare.clone()]);
+        assert_eq!(total.records, 1);
+        assert!(total.tokens.is_empty());
+
+        let total = super::total(&[bare, record("b", Some(3), None, None)]);
+        assert_eq!(total.records, 2);
+        assert_eq!(total.tokens.len(), 1);
+        assert_eq!(total.tokens[0].source, CounterSource::Adapter("b".into()));
     }
 }

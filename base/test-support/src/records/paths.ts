@@ -6,7 +6,7 @@
  * killed run's records are still there for a later run's sweep to ship.
  */
 
-import { dirname, join, relative, resolve } from "@std/path";
+import { dirname, isAbsolute, join, relative, resolve } from "@std/path";
 
 /** Environment accessor, injectable for tests. */
 export type Environment = (name: string) => string | undefined;
@@ -18,21 +18,6 @@ export type Environment = (name: string) => string | undefined;
  */
 export function repositoryMarker(dir: string): string {
   return join(dir, ".git");
-}
-
-/**
- * The repository-root-relative, forward-slashed form of a test file path —
- * the identity form for file-named tests — found by climbing from the file
- * to the enclosing .git. Undefined for a file inside no repository, such as
- * a fixture a test writes to a temporary directory: it is no test of a
- * repository, so it has no identity to record under.
- */
-export function repositoryRelativePath(filePath: string): string | undefined {
-  const absolute = resolve(filePath);
-  const root = repositoryRoot(dirname(absolute));
-  return root === undefined
-    ? undefined
-    : relative(root, absolute).replaceAll("\\", "/");
 }
 
 /**
@@ -73,8 +58,66 @@ export function readEnv(
 /** Variable naming the active run's spool directory. */
 export const RECORDS_DIR_VARIABLE = "CF_TEST_RECORDS_DIR";
 
+/**
+ * Variable naming, as an absolute path with every symbolic link resolved,
+ * the root of the working tree a run tests. Whoever runs the tests sets it
+ * beside the spool, and the test module names each test file relative to
+ * it, so that a file holds one identity whichever checkout the module itself
+ * was loaded from.
+ */
+export const ROOT_VARIABLE = "CF_TEST_ROOT";
+
+/**
+ * The root of the working tree the run tests, as `CF_TEST_ROOT` names it.
+ * Throws where the variable is unset, empty, unreadable or not absolute: a
+ * producer that records or skips has no name for any test file without it.
+ */
+export function testRoot(env: Environment = Deno.env.get): string {
+  const root = readEnv(ROOT_VARIABLE, env);
+  if (root === undefined || !isAbsolute(root)) {
+    throw new Error(
+      `recording or skipping tests needs ${ROOT_VARIABLE} to name, as an ` +
+        "absolute path with every symbolic link resolved, the root of the " +
+        "working tree the run tests",
+    );
+  }
+  return root;
+}
+
+/** The run's root where the run records, and undefined where it does not. */
+export function recordingTestRoot(
+  env: Environment = Deno.env.get,
+): string | undefined {
+  return recordsDir(env) === undefined ? undefined : testRoot(env);
+}
+
+/**
+ * `path` relative to `root`, forward-slashed: the identity form for a test
+ * file. Throws where `root` does not hold `path`, since such a file is no
+ * test of the tree the run tests. The two are compared as written, and
+ * nothing is read: whoever sets the root resolves its symbolic links, as a
+ * process's working directory, which test paths are resolved against, has
+ * them resolved already.
+ */
+export function rootRelativePath(path: string, root: string): string {
+  const named = relative(root, path).replaceAll("\\", "/");
+  if (isAbsolute(named) || named === ".." || named.startsWith("../")) {
+    throw new Error(
+      `the test file ${path} is not inside ${root}, the root ` +
+        `${ROOT_VARIABLE} names`,
+    );
+  }
+  return named;
+}
+
 /** Variable naming the per-person service-account key file. */
 export const RECORDS_KEY_FILE_VARIABLE = "CF_TEST_RECORDS_KEY_FILE";
+
+/**
+ * Variable naming the variant a producer marks what it records with, empty
+ * or unset for none.
+ */
+export const RECORDS_VARIANT_VARIABLE = "CF_TEST_RECORDS_VARIANT";
 
 /** Variable carrying the opaque operating-agent label. */
 export const AGENT_VARIABLE = "CF_TEST_AGENT";

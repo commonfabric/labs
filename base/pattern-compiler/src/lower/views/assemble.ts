@@ -396,6 +396,28 @@ export function assembleViews(
     },
     describeView(view) {
       const projection = projections.get(view)!;
+      // PLAN-88. A direct <row.kind .../> item reads the reference and
+      // its bindings from the owner query, before any template projection.
+      const owner = queries.get(projection.query);
+      if (owner) {
+        if (projection.columns.size) {
+          refuse(projection.node, "Expected a direct per-row reference.");
+        }
+        flow?.push({
+          node: projection.node,
+          values: [projection.node],
+          controls: [projection.node],
+          query: projection.query,
+        });
+        return {
+          query: projection.query,
+          rowType: owner.output.rowType,
+          inputs: owner.inputs,
+          kept: undefined,
+          demand: { variant: "Cold" },
+          label: { variant: "Dynamic" },
+        };
+      }
       const fields = new Map(
         [...projection.columns].map(([field, column]) => [field, column.type]),
       );

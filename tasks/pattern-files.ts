@@ -1,13 +1,4 @@
-/**
- * The set of authored pattern entry files in the repository, and the baselines
- * recorded for them.
- *
- * Shared by `cfcheck.ts` (type-checks them) and `pattern-compat.ts` (proves
- * each one can still be applied over its deployed predecessors). The two must
- * agree on the set: a file cfcheck compiles but pattern-compat skips is a
- * pattern that can ship without an updatability proof. Compiled-row sources
- * have their own collector for `check-row-patterns.ts`.
- */
+/** Compiled row sources and the keys used by historical compatibility records. */
 
 import { walk } from "@std/fs/walk";
 import { fromFileUrl } from "@std/path/from-file-url";
@@ -16,7 +7,6 @@ import { relative } from "@std/path/relative";
 
 import { currentPatternKey } from "@commonfabric/runner";
 
-import { CONNECTOR_PATTERN_SOURCES } from "../connectors/pattern-sources.ts";
 import { ROW_PATTERNS_DIR } from "./package-layout.ts";
 
 /** The repository root, absolute, whatever directory a task was started in. */
@@ -42,14 +32,8 @@ export interface PatternTree {
   readonly programRoot?: string;
 }
 
-/** The trees shared by `cfcheck` and the deployment compatibility check. */
-export const PATTERN_TREES: readonly PatternTree[] = [
-  { directory: PATTERNS_DIR },
-  ...CONNECTOR_PATTERN_SOURCES.map((source) => ({
-    ...source,
-    programRoot: ".",
-  })),
-];
+/** No Cell source trees participate in pattern compatibility checks. */
+export const PATTERN_TREES: readonly PatternTree[] = [];
 
 /**
  * Exclusions are expressed relative to the patterns root, not to the repo
@@ -88,10 +72,7 @@ export function normalizePatternPath(path: string): string {
 
 /**
  * A pattern's identity in the baseline tree: its path relative to the patterns
- * root, e.g. `system/home/home.tsx`. This is also the suffix of the toolshed route
- * that serves it (`/api/patterns/system/home/home.tsx`), which is what the updater
- * resolves against — so a baseline directory is named by the same string the
- * update mechanism keys on.
+ * root, e.g. `system/home/main.tsx`.
  */
 export function patternKey(path: string, patternsDir?: string): string {
   const normalizedPath = normalizePatternPath(path);
@@ -100,6 +81,9 @@ export function patternKey(path: string, patternsDir?: string): string {
     return normalizedPath.startsWith(prefix)
       ? normalizedPath.slice(prefix.length)
       : normalizedPath;
+  }
+  if (normalizedPath.startsWith(`${PATTERNS_DIR}/`)) {
+    return normalizedPath.slice(PATTERNS_DIR.length + 1);
   }
   for (const tree of PATTERN_TREES) {
     const prefix = `${tree.directory}/`;
@@ -150,6 +134,7 @@ export function isPatternSource(
   if (path.endsWith(".test.ts") || path.endsWith(".test.tsx")) return false;
   const normalized = normalizePatternPath(path).replace(/^\.\//, "");
   if (
+    normalized.split("/").includes("patterns-legacy") ||
     normalized.startsWith(`${ROW_PATTERNS_DIR}/`) ||
     normalized.startsWith(
       `${normalizePatternPath(REPO_ROOT)}/${ROW_PATTERNS_DIR}/`,
@@ -201,6 +186,7 @@ export async function collectPatternFiles(
   dir: string = PATTERNS_DIR,
 ): Promise<string[]> {
   if (
+    normalizePatternPath(dir).split("/").includes("patterns-legacy") ||
     normalizePatternPath(dir).replace(/\/$/, "").split("/").at(-1) ===
       ROW_PATTERNS_DIR
   ) {

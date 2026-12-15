@@ -85,12 +85,12 @@ fn cli() -> &'static Path {
     CLI.get_or_init(|| {
         let dir = Path::new(SERVER).parent().unwrap();
         let mut build = Command::new(env!("CARGO"));
-        build.args(["build", "--locked", "-p", "commonfabric-core-cf-row"]);
+        build.args(["build", "--locked", "-p", "commonfabric-core-cf"]);
         if dir.ends_with("release") {
             build.arg("--release");
         }
         assert!(build.status().unwrap().success());
-        dir.join(format!("cf-row{}", std::env::consts::EXE_SUFFIX))
+        dir.join(format!("cf{}", std::env::consts::EXE_SUFFIX))
     })
 }
 
@@ -125,12 +125,12 @@ impl Deployment {
             cmd
         };
         for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().starts_with("CF_ROW_") {
+            if k.to_string_lossy().starts_with("CF_") {
                 cmd.env_remove(k);
             }
         }
         let mut child = Process(
-            cmd.env("CF_ROW_COMPILE_MODE", "in-process")
+            cmd.env("CF_COMPILE_MODE", "in-process")
                 .env("TOKIO_WORKER_THREADS", "2")
                 .stderr(Stdio::piped())
                 .spawn()

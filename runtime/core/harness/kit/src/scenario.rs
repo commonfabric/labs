@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use base64::Engine;
 use harness_records::{Label, Profile, PromptEvidence, PromptRole};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -105,6 +106,12 @@ pub enum Evidence {
     Kit {
         /// The subject who gave the command.
         subject: String,
+        /// A name, within the scenario, for the surface's capture of the
+        /// command (AGENT-50). Two parts that state the same name present
+        /// the same capture, so their evidence holds the same identifier.
+        /// A part that states none is a capture of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture: Option<String>,
     },
     /// This record, as written: for evidence from an unnamed surface or
     /// over other bytes.
@@ -117,14 +124,28 @@ pub enum Evidence {
 pub struct Part {
     /// The role the sender states.
     pub role: PromptRole,
-    /// The part's text.
+    /// The part's text, for a part that is text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// The part's image, for a part that is an image (AGENT-50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<Image>,
     /// The label the sender states.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<Label>,
     /// The evidence the part arrives with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,
+}
+
+/// The image of a prompt part: an attachment under AGENT-48.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Image {
+    /// The image's media type, as `image/png`.
+    pub media_type: String,
+    /// The path of the sandbox fixture's file that holds the image.
+    pub file: String,
 }
 
 /// The prompt parts of a turn, and whether the harness is to refuse them.
@@ -200,8 +221,15 @@ pub enum Action {
     /// start it again over the same store. The gateway expects that request
     /// a second time (HTEST-9).
     Restart(StepRef),
+    /// Kill the harness and start it again over the same store, where the
+    /// scenario expects no request a second time.
+    Kill(Nothing),
     /// Give a pending call of a tool endpoint its outcome.
     Resolve(CallRef),
+    /// Wait until a call has arrived at a tool endpoint. A call whose entry
+    /// the endpoint holds is in flight once it has arrived, and a `kill`
+    /// after this action ends the harness's process while it is.
+    AwaitCall(CallRef),
 }
 
 /// A file a scenario places in the sandbox's workspace.
@@ -210,14 +238,46 @@ pub enum Action {
 pub struct SandboxFile {
     /// The path under the first mount of the profile.
     pub path: String,
-    /// The file's text.
+    /// The file's text, for a file that is text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// The file's bytes as base64, for a file that is not text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base64: Option<String>,
+}
+
+impl SandboxFile {
+    /// The file's bytes.
+    pub fn bytes(&self) -> Result<Vec<u8>, String> {
+        match &self.base64 {
+            Some(text) => base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(|error| format!("the fixture file `{}`: {error}", self.path)),
+            None => Ok(self.text.clone().into_bytes()),
+        }
+    }
+}
+
+/// How a scenario expects the harness to answer the opening of its session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Open {
+    /// Whether the scenario expects the harness to refuse the session, with
+    /// a class, before any model request.
+    #[serde(default)]
+    pub refused: bool,
 }
 
 /// The fixtures of a scenario (HTEST-10).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fixtures {
+    /// The named profiles the harness's configuration holds beside the
+    /// session's own, each as a profile of `scenarios/profiles/` with
+    /// changes. A child profile the session's profile names is one of them
+    /// (RUN-13).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, ProfileSource>,
     /// The tool endpoints the kit serves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<EndpointScript>,
@@ -269,6 +329,8 @@ struct File {
     checks: Checks,
     profile: ProfileSource,
     #[serde(default)]
+    open: Open,
+    #[serde(default)]
     fixtures: Fixtures,
     #[serde(default)]
     worlds: Option<Worlds>,
@@ -293,6 +355,10 @@ pub struct Scenario {
     pub checks: Checks,
     /// The profile.
     pub profile: Profile,
+    /// The named profiles of [`Fixtures::profiles`], each read.
+    pub profiles: BTreeMap<String, Profile>,
+    /// How the harness is to answer the opening of the session.
+    pub open: Open,
     /// The fixtures.
     pub fixtures: Fixtures,
     /// The gateway's script.
@@ -476,8 +542,53 @@ impl Scenario {
                     .into(),
             );
         }
+        if self.open.refused && !(self.actions.is_empty() && self.gateway.steps.is_empty()) {
+            return Err(
+                "a scenario that expects its session to be refused states no action and no \
+                 step of the gateway's script, since no session exists"
+                    .into(),
+            );
+        }
+        for name in &self.profile.child_profiles {
+            if !self.profiles.contains_key(name.as_str()) {
+                return Err(format!(
+                    "the profile names the child profile `{}`, and no fixture is a profile \
+                     of that name",
+                    name.as_str()
+                ));
+            }
+        }
+        for file in &self.fixtures.sandbox {
+            if file.base64.is_some() && !file.text.is_empty() {
+                return Err(format!(
+                    "the fixture file `{}` states a text and bytes as base64",
+                    file.path
+                ));
+            }
+            file.bytes()?;
+        }
         let steps = self.gateway.steps.len();
         for action in &self.actions {
+            if let Action::Turn(prompt) | Action::Start(prompt) | Action::Message(prompt) = action {
+                for part in &prompt.parts {
+                    let Some(image) = &part.image else { continue };
+                    if !part.text.is_empty() {
+                        return Err("a prompt part states a text and an image".into());
+                    }
+                    if !self
+                        .fixtures
+                        .sandbox
+                        .iter()
+                        .any(|file| file.path == image.file)
+                    {
+                        return Err(format!(
+                            "a prompt part's image is the file `{}`, and the sandbox fixture \
+                             holds no file of that path",
+                            image.file
+                        ));
+                    }
+                }
+            }
             match action {
                 Action::Release(StepRef { step })
                 | Action::Restart(StepRef { step })
@@ -493,7 +604,8 @@ impl Scenario {
                         ));
                     }
                 }
-                Action::Resolve(CallRef { endpoint, call }) => {
+                Action::Resolve(CallRef { endpoint, call })
+                | Action::AwaitCall(CallRef { endpoint, call }) => {
                     if !self
                         .fixtures
                         .endpoints
@@ -546,9 +658,21 @@ fn base_profile(directory: &Path, name: &str) -> Result<Value, String> {
 
 /// The kit's base profile, `scenarios/profiles/base.json`.
 pub fn kit_base_profile() -> Result<Profile, String> {
-    let profile = base_profile(&scenarios_directory(), "base")?;
-    serde_json::from_value(profile)
-        .map_err(|error| format!("the base profile is not a profile of the records crate: {error}"))
+    kit_profile("base")
+}
+
+/// The kit's profile of a child, `scenarios/profiles/child.json`: the tools,
+/// the limits, and the mounts today's harness gives the child it names
+/// `default`.
+pub fn kit_child_profile() -> Result<Profile, String> {
+    kit_profile("child")
+}
+
+fn kit_profile(name: &str) -> Result<Profile, String> {
+    let profile = base_profile(&scenarios_directory(), name)?;
+    serde_json::from_value(profile).map_err(|error| {
+        format!("the profile `{name}` is not a profile of the records crate: {error}")
+    })
 }
 
 fn in_world(
@@ -565,6 +689,17 @@ fn in_world(
     }
     let profile: Profile = serde_json::from_value(profile)
         .map_err(|error| format!("the profile is not a profile of the records crate: {error}"))?;
+    let mut profiles = BTreeMap::new();
+    for (named, source) in &file.fixtures.profiles {
+        let mut value = base_profile(directory, &source.base)?;
+        if let Some(patch) = &source.merge {
+            merge(&mut value, patch);
+        }
+        let read: Profile = serde_json::from_value(value).map_err(|error| {
+            format!("the profile `{named}` is not a profile of the records crate: {error}")
+        })?;
+        profiles.insert(named.clone(), read);
+    }
     let scenario = Scenario {
         name: name.to_owned(),
         title: file.title,
@@ -572,6 +707,8 @@ fn in_world(
         today: file.today,
         checks: file.checks,
         profile,
+        profiles,
+        open: file.open,
         fixtures: file.fixtures,
         gateway: file.gateway,
         actions: file.actions,
@@ -918,6 +1055,20 @@ mod tests {
         let mut names = BTreeSet::new();
         for scenario in &loaded {
             assert!(names.insert(scenario.scenario.name.clone()));
+        }
+    }
+
+    #[test]
+    fn a_fixture_files_base64_is_decoded_and_text_that_is_not_base64_is_refused() {
+        let file = |base64: &str| SandboxFile {
+            path: "loaf.png".into(),
+            text: String::new(),
+            base64: Some(base64.into()),
+        };
+        assert_eq!(file("TWE=").bytes().unwrap(), b"Ma");
+        assert_eq!(file("AAEC/v8=").bytes().unwrap(), [0, 1, 2, 254, 255]);
+        for text in ["TWF", "TW=u", "T===", "TWF-", "TR==", "TQ==TWFu"] {
+            assert!(file(text).bytes().is_err(), "{text}");
         }
     }
 }

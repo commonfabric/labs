@@ -44,10 +44,23 @@ jobs:
           token_format: access_token
           create_credentials_file: false
 
+      # The lease counts pull requests in every repository a key reports
+      # to (REPORTING_REPOSITORIES), cfs among them. cfs is private, and this
+      # workflow's own token cannot search it.
+      - name: 🔑 Get a token that can read the reporting repositories
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RAPIDS_APP_ID }}
+          private-key: ${{ secrets.RAPIDS_APP_PRIVATE_KEY }}
+          owner: commonfabric
+          repositories: labs,cfs
+          permission-pull-requests: read
+
       - name: 📊 Apply the activity lease
         env:
           TEST_RECORDS_GCP_TOKEN: ${{ steps.auth.outputs.access_token }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           deno run --allow-read --allow-env --allow-net \
             tasks/test-records-janitor.ts

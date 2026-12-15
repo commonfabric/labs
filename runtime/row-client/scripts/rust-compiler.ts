@@ -27,10 +27,23 @@ interface Analysis {
   collections: [number, number][];
   /** Session fields eligible for local updates. */
   localEditors: number[][];
+  /** Exact template endorsements for disposable deployments. */
+  reviewedActions: {
+    plan: string;
+    verb: number;
+    template: string;
+    action: string;
+    purpose: string;
+    inputs: Record<string, string>;
+  }[];
 }
 
 /** Writes the binary artifacts and canonical lock using the native codec. */
-export async function compileRust(entry: string, output: string) {
+export async function compileRust(
+  entry: string,
+  output: string,
+  sourceRoot?: string,
+) {
   const dir = await Deno.makeTempDir();
   try {
     const adapter = join(dir, "editors");
@@ -48,7 +61,13 @@ export async function compileRust(entry: string, output: string) {
     );
     // The CLI and the shell each own a manifest with a different schema.
     const result = await new Deno.Command(compiler, {
-      args: ["--compile", resolve(entry), "--out-dir", dir],
+      args: [
+        "--compile",
+        resolve(entry),
+        "--out-dir",
+        dir,
+        ...sourceRoot ? ["--root", resolve(sourceRoot)] : [],
+      ],
       stderr: "inherit",
     }).output();
     if (!result.success) throw new Error("Native pattern compilation failed");
@@ -63,7 +82,7 @@ export async function compileRust(entry: string, output: string) {
     );
     const child = new Deno.Command(adapter, {
       cwd: dir,
-      args: [resolve(entry)],
+      args: [resolve(entry), ...sourceRoot ? [resolve(sourceRoot)] : []],
       stdin: "piped",
       stdout: "piped",
       stderr: "inherit",
@@ -95,6 +114,7 @@ export async function compileRust(entry: string, output: string) {
       }
     }
     const plans = [];
+    const reviewedActions = [];
     for (const [index, artifact] of artifacts.entries()) {
       const hash = artifact.planHash;
       if (!reachable.has(hash)) continue;
@@ -106,7 +126,8 @@ export async function compileRust(entry: string, output: string) {
           join(output, stem + suffix),
         );
       }
-      const { links, ...details } = metadata[index];
+      const { links, reviewedActions: actions, ...details } = metadata[index];
+      for (const action of actions) reviewedActions.push(action);
       plans.push({
         name: names.get(hash)!,
         hash,
@@ -126,7 +147,7 @@ export async function compileRust(entry: string, output: string) {
       await Deno.readTextFile(join(dir, "root.lock")),
     );
     await Deno.copyFile(join(dir, "root.lock"), join(output, "instance.lock"));
-    return { lock, plans, compiled: undefined, source };
+    return { lock, plans, compiled: undefined, source, reviewedActions };
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

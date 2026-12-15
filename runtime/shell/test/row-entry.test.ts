@@ -172,7 +172,7 @@ describe("Shipped row shell", () => {
               page.on("websocket", () => sockets++);
               await page.goto(invitation.href);
               await page.getByText("Join a space").waitFor();
-              expect(page.url()).toBe(server.url + "/row/join");
+              expect(page.url()).toBe(server.url + "/join");
               expect(sockets).toBe(0);
               const location = rowLocation(invitation, state).href;
               if (end.kind === "closing") {

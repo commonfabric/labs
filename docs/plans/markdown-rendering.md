@@ -15,9 +15,8 @@ on its own:
   stands for, shows a link's host beside it, shows images as their
   descriptions, and starts headings at `h3`. It resolves character references with the `entities` package and checks
   URLs against a scheme list of its own.
-- `runtime/cli/lib/view/languages/markdown/markdown.ts` renders Markdown as
-  terminal lines for the `cf` pager. It resolves character references with the
-  `entities` package.
+- `runtime/cli/lib/tui/markdown.ts` renders Markdown as terminal lines for CLI
+  terminal UIs. It resolves character references with the `entities` package.
 
 Each one decides for itself how character references resolve, what happens to
 raw HTML, which URL schemes a link may carry, and which token types it renders.

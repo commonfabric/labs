@@ -8,8 +8,8 @@
 use std::{num::NonZeroU32, sync::Arc};
 
 use harness_records::{
-    AttemptId, Attribution, CallId, Class, CredentialBinding, Digest, Label, ModelChoice,
-    PromptRole, RunId, SessionId, ShownOutcome, ToolName, Usage,
+    Attachment, AttemptId, Attribution, CallId, Class, CredentialBinding, Digest, Label,
+    ModelChoice, PromptRole, RunId, SessionId, ShownOutcome, ToolName, Usage, WireFormat,
 };
 use serde_json::Value;
 
@@ -38,7 +38,7 @@ pub struct ModelSupport {
     pub adapter: String,
     /// The wire format the adapter speaks to the gateway, which the
     /// configuration states (AGENT-21).
-    pub format: String,
+    pub format: WireFormat,
     /// The model's context size in tokens, where the adapter knows it.
     pub context_tokens: Option<u64>,
     /// The model service's own tools the model supports.
@@ -98,12 +98,18 @@ pub struct ContextCall {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContextItem {
     /// A part of a prompt, with the role the loop gave it (AGENT-8,
-    /// AGENT-50). The adapter keeps the roles apart in the request.
+    /// AGENT-50). The adapter keeps the roles apart in the request. A part
+    /// is text or an image: a part that is text has no attachment, and a
+    /// part that is an image has an empty text and one attachment.
     Prompt {
         /// The role.
         role: PromptRole,
         /// The text.
         text: String,
+        /// The part's image. The adapter reads its bytes from the request's
+        /// attachments by its digest, as it reads an outcome's. Its type
+        /// and its size are within the profile's bounds (AGENT-48).
+        attachments: Vec<Attachment>,
     },
     /// A message of the model.
     Model {
@@ -194,6 +200,17 @@ pub struct ModelResponse {
     /// request, in its own form. The loop stores it and returns it in the
     /// context.
     pub continuation: Option<Value>,
+    /// The model the service says answered, where it says so. A service
+    /// often reports a more specific name than the one the profile selects,
+    /// and a name that differs is not a failure. The loop records it in the
+    /// attempt's usage record beside the selected model.
+    pub model: Option<String>,
+    /// What the native tools the service ran for this response returned as
+    /// evidence, in the adapter's own form: for a search, its sources. The
+    /// loop stores it with the message's raw record and returns it in no
+    /// context; what the service needs in a later request is in
+    /// `continuation`.
+    pub native_evidence: Option<Value>,
     /// The usage the model service reported, with a counter it did not
     /// report absent, and with the cost the adapter estimated from the
     /// configured price table (AGENT-23).
@@ -205,23 +222,28 @@ pub struct ModelResponse {
     pub context_tokens: Option<u64>,
 }
 
-/// An attempt that returned no message.
+/// An attempt that returned no message. Its detail and its usage are
+/// boxed, so that a result of [`Gateway::send`] stays small whichever it
+/// holds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GatewayFailure {
-    /// The class of the failure.
+    /// The class of the failure. The adapter states it, and a class the
+    /// loop does not name is the adapter's own.
     pub class: Class,
     /// What failed, in words a caller may be shown.
     pub message: String,
     /// The operator's detail, which no model and no caller is shown.
-    pub detail: Option<String>,
+    pub detail: Option<Box<str>>,
     /// Whether the request may be sent again, and after how many
     /// milliseconds. An adapter states it where the connection failed,
     /// where the stream ended before its last event, and where the service
     /// answered with status 408, 429, or 500 or above. Any other failure
-    /// states `None` and fails the run at once (AGENT-17).
+    /// states `None` and fails the run at once (AGENT-17). A response cut at
+    /// the service's limit on output is such a failure: it is not sent
+    /// again (AGENT-20).
     pub retry_after_ms: Option<u64>,
     /// The usage the model service reported before the attempt failed.
-    pub usage: Option<Usage>,
+    pub usage: Option<Box<Usage>>,
 }
 
 /// Receives the parts of a response in progress, which the callers that

@@ -13,9 +13,10 @@ use commonfabric_core_compiler::{
 };
 use serde_json::{Value, json};
 
-const USAGE: &str = "Usage: commonfabric-compiler --compile ENTRY.ts[x] --out-dir DIR
+const USAGE: &str = "Usage: commonfabric-compiler --compile ENTRY.ts[x] --out-dir DIR [--root DIR]
     [--lock FILE | --init-lock FILE | --check-lock FILE]
 
+  --root DIR         Resolve the entry and its imports inside this source root
   --lock FILE        Update an existing lock
   --init-lock FILE   Create a lock without overwriting one
   --check-lock FILE  Require an unchanged lock
@@ -30,7 +31,7 @@ fn diagnostic(d: &Diagnostic) -> String {
     )
 }
 
-/// Limits discovery to regular files inside the entry's source directory.
+/// Limits discovery to regular files inside the selected source directory.
 fn source(root: &Path, name: &str) -> io::Result<Option<String>> {
     let path = root.join(name);
     if !path.try_exists()? {
@@ -90,12 +91,14 @@ fn artifact(
 
 struct Options {
     entry: PathBuf,
+    root: Option<PathBuf>,
     out: PathBuf,
     lock: Option<(LockMode, PathBuf)>,
 }
 
 fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
     let mut entry = None;
+    let mut root = None;
     let mut out = None;
     let mut lock = None;
     while let Some(flag) = args.next() {
@@ -106,6 +109,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
         );
         match flag.to_str() {
             Some("--compile") if entry.is_none() => entry = Some(path),
+            Some("--root") if root.is_none() => root = Some(path),
             Some("--out-dir") if out.is_none() => out = Some(path),
             Some(kind @ ("--lock" | "--check-lock" | "--init-lock")) if lock.is_none() => {
                 let mode = match kind {
@@ -120,6 +124,7 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options> {
     }
     Ok(Options {
         entry: entry.ok_or(USAGE)?,
+        root,
         out: out.ok_or(USAGE)?,
         lock,
     })
@@ -132,9 +137,21 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
-    let Options { entry, out, lock } = options(args)?;
-    let name = entry.file_name().and_then(|s| s.to_str()).ok_or(USAGE)?;
-    let root = entry.parent().unwrap().join(".").canonicalize()?;
+    let Options {
+        entry,
+        out,
+        lock,
+        root,
+    } = options(args)?;
+    let root = root
+        .unwrap_or_else(|| entry.parent().unwrap().join("."))
+        .canonicalize()?;
+    let entry = entry.canonicalize()?;
+    let name = entry
+        .strip_prefix(&root)
+        .map_err(|_| "outside source directory")?
+        .to_str()
+        .ok_or(USAGE)?;
     let modules = collect_modules(name, |file| source(&root, file)).map_err(|d| diagnostic(&d))?;
     let (lock_mode, previous) = match &lock {
         None => (LockMode::Init, None),

@@ -5,7 +5,7 @@ import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { type FrameMessage, FrameWriter } from "../src/protocol/mod.ts";
-import { chatLayout, messages } from "./bench-chat.ts";
+import { chatLayout, messages, roomRows } from "./bench-chat.ts";
 import {
   directorySizes,
   fixtureResources,
@@ -29,6 +29,29 @@ const canWrite = (await Deno.permissions.query({ name: "write" })).state ===
   "granted";
 
 describe("bench-demos", () => {
+  describe("roomRows()", () => {
+    it("seeds one conversation and no fabricated provider instances", () => {
+      const catalog = roomRows(false);
+      expect(catalog.map((r) => r.relation)).toEqual([
+        "members",
+        "cards",
+        "cards",
+        "cards",
+        "cards",
+        "cards",
+      ]);
+      for (const row of catalog) {
+        expect(row.fields.room).toBe("studio");
+        expect(row.fields.item).toBeUndefined();
+      }
+      const rows = roomRows(true);
+      const messages = rows.filter((r) => r.relation === "messages");
+      expect(messages.length).toBe(32);
+      expect(messages.filter((r) => r.fields.card).length).toBe(5);
+      expect(messages[31].fields.root).toEqual({ ref: messages[30].id });
+    });
+  });
+
   describe("messages()", () => {
     /** Checks both sides of each reference against the expected room sequence. */
     function checkRoom(

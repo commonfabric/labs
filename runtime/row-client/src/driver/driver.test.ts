@@ -63,7 +63,7 @@ async function runServer(
       server,
       ["--compile-mode", "in-process", config],
       (host) => visit("http://" + host),
-      { CF_ROW_SIGNING_SEED_FILE: file },
+      { CF_SIGNING_SEED_FILE: file },
     );
   // The hand-authored plan is installed into the stopped space, then
   // instantiated by its owner through the permanent space instance.

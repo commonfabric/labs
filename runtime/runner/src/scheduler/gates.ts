@@ -341,6 +341,19 @@ export class SchedulerGates {
     return eligibleAt > now ? eligibleAt : undefined;
   }
 
+  /**
+   * When `action`'s throttle or debounce window closes, as of `now`, or
+   * undefined when neither holds it back. A backoff is not a window.
+   */
+  windowClosesAt(action: Action, now: number): number | undefined {
+    const gate = this.#gate(action);
+    const closesAt = Math.max(
+      gate?.debounceReadyAt ?? 0,
+      gate?.throttleReadyAt ?? 0,
+    );
+    return closesAt > now ? closesAt : undefined;
+  }
+
   nextWake(
     candidates: Iterable<SchedulerNode>,
     now = performance.now(),

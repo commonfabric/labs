@@ -4,7 +4,9 @@
 //! in flight holds none of it: the next turn reads it from the log, from
 //! the last replacement of context on (AGENT-19, AGENT-45).
 
-use harness_records::{Content, Event, EventBody, RecordedPart};
+use std::borrow::Cow;
+
+use harness_records::{Content, Event, EventBody, MessageSource, PartContent, RecordedPart};
 use serde_json::Value;
 
 use crate::gateway::{ContextCall, ContextItem};
@@ -17,6 +19,12 @@ pub(crate) struct Context {
     /// The prompt parts of the session's last turn, which a replacement of
     /// context keeps (AGENT-19).
     parts: Vec<ContextItem>,
+    /// The parts a caller added to the run in flight that no response of
+    /// the model has followed yet, each with the position of its event.
+    /// They are in the next request, and they enter `items` before the
+    /// response to a request that held them, so the items are in the order
+    /// the model was sent them (RUN-7).
+    queued: Vec<(u64, ContextItem)>,
     /// The size in tokens the model service counted after its last
     /// response.
     counted: Option<u64>,
@@ -30,6 +38,9 @@ pub(crate) struct Context {
 fn size(item: &ContextItem) -> u64 {
     let json = |value: &Value| serde_json::to_vec(value).map_or(0, |bytes| bytes.len());
     (match item {
+        // The bytes of an image are not text, and no share of them is a
+        // count of tokens. Like an outcome's attachments they are counted
+        // by the model service alone, with its next response.
         ContextItem::Prompt { text, .. } | ContextItem::Summary { text } => text.len(),
         ContextItem::Model {
             text,
@@ -49,6 +60,22 @@ fn size(item: &ContextItem) -> u64 {
     }) as u64
 }
 
+/// A recorded prompt part as an item of the context.
+fn part_item(part: &RecordedPart) -> ContextItem {
+    match &part.content {
+        PartContent::Text(text) => ContextItem::Prompt {
+            role: part.role,
+            text: text.clone(),
+            attachments: Vec::new(),
+        },
+        PartContent::Image(image) => ContextItem::Prompt {
+            role: part.role,
+            text: String::new(),
+            attachments: vec![image.clone()],
+        },
+    }
+}
+
 impl Context {
     fn push(&mut self, item: ContextItem) {
         let size = size(&item);
@@ -59,13 +86,46 @@ impl Context {
 
     fn prompt(&mut self, parts: &[RecordedPart]) {
         for part in parts {
-            let item = ContextItem::Prompt {
-                role: part.role,
-                text: part.text.clone(),
-            };
+            let item = part_item(part);
             self.parts.push(item.clone());
             self.push(item);
         }
+    }
+
+    /// Moves into the context the queued parts of the events before the
+    /// position `through`.
+    fn release(&mut self, through: u64) {
+        let held = self
+            .queued
+            .iter()
+            .take_while(|(position, _)| *position < through)
+            .count();
+        let released: Vec<(u64, ContextItem)> = self.queued.drain(..held).collect();
+        for (_, item) in released {
+            self.parts.push(item.clone());
+            self.push(item);
+        }
+    }
+
+    /// Whether a caller's parts are stored that no request has held.
+    pub(crate) fn has_queued(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
+    /// The position after the last event whose parts are queued, where any
+    /// are. A request built now holds the parts of every event before it.
+    pub(crate) fn queued_through(&self) -> Option<u64> {
+        self.queued.last().map(|(position, _)| position + 1)
+    }
+
+    /// The items of a request built now: the context, and after it the
+    /// queued parts.
+    pub(crate) fn request(&self) -> Cow<'_, [ContextItem]> {
+        if self.queued.is_empty() {
+            return Cow::Borrowed(&self.items);
+        }
+        let queued = self.queued.iter().map(|(_, item)| item.clone());
+        Cow::Owned(self.items.iter().cloned().chain(queued).collect())
     }
 
     /// Adds what `event` puts in the context. `read` returns the content of
@@ -78,16 +138,31 @@ impl Context {
     ) -> Result<(), String> {
         match &event.body {
             EventBody::TurnStarted(started) => {
+                // Parts that arrived for the turn before, after its model's
+                // last response, are context of this one.
+                self.release(u64::MAX);
                 self.parts.clear();
                 self.prompt(&started.parts);
             }
-            EventBody::TurnMessage(message) => self.prompt(&message.parts),
+            EventBody::TurnMessage(message) => match message.source {
+                // A note is recorded by the run itself, where the model is
+                // to read it.
+                MessageSource::Loop => self.prompt(&message.parts),
+                MessageSource::Caller => {
+                    for part in &message.parts {
+                        self.queued.push((event.position, part_item(part)));
+                    }
+                }
+            },
             EventBody::ModelMessage(message) => {
                 let raw = message
                     .raw
                     .as_ref()
                     .filter(|raw| raw.inputs.len() == message.calls.len())
                     .ok_or("a model's message lacks the inputs of its calls")?;
+                if let Some(through) = raw.through {
+                    self.release(through);
+                }
                 let mut calls = Vec::with_capacity(message.calls.len());
                 for (call, input) in message.calls.iter().zip(&raw.inputs) {
                     calls.push(ContextCall {
@@ -101,6 +176,7 @@ impl Context {
                     calls,
                     continuation: raw.continuation.clone(),
                 });
+                self.counted(raw.context_tokens);
             }
             EventBody::ToolCallOutcome(outcome) => self.push(ContextItem::Outcome {
                 call: outcome.record.call.clone(),
@@ -123,6 +199,19 @@ impl Context {
                         text: summary.clone(),
                     });
                 }
+                // What the model service compacted the context into is a
+                // message of the model that the adapter sends back.
+                if let Some(continuation) = replaced
+                    .raw
+                    .as_ref()
+                    .and_then(|raw| raw.continuation.clone())
+                {
+                    self.push(ContextItem::Model {
+                        text: None,
+                        calls: Vec::new(),
+                        continuation: Some(continuation),
+                    });
+                }
                 self.added = 0;
             }
             _ => {}
@@ -139,14 +228,17 @@ impl Context {
         }
     }
 
-    /// The size of the context in tokens: what the model service last
-    /// counted and an estimate of what was added since, or an estimate of
-    /// all of it where the service has counted nothing.
+    /// The size of the context in tokens, which is what the threshold for
+    /// replacing it and the limit on its size are measured on: the count
+    /// the adapter reported with the last response, and for what was added
+    /// since `bytes_per_token` bytes to a token, or that estimate for all of
+    /// it where the adapter has reported no count (AGENT-19).
     pub(crate) fn tokens(&self, bytes_per_token: u64) -> u64 {
         let per_token = bytes_per_token.max(1);
+        let queued: u64 = self.queued.iter().map(|(_, item)| size(item)).sum();
         match self.counted {
-            Some(counted) => counted + self.added.div_ceil(per_token),
-            None => self.bytes.div_ceil(per_token),
+            Some(counted) => counted + (self.added + queued).div_ceil(per_token),
+            None => (self.bytes + queued).div_ceil(per_token),
         }
     }
 }

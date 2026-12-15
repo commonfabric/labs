@@ -1,12 +1,11 @@
 {
   "schema": {
     "name": "Snapshot",
-    "revision": 1
+    "revision": 2
   },
   "session": "ses_7f3a",
   "opened": 1797238800000,
   "idempotency_key": "open-4412",
-  "profile_name": "assistant",
   "profile": {
     "instructions": "You help the bakery's customers place and track orders.",
     "model": {
@@ -24,6 +23,7 @@
       "tool_calls": 120,
       "elapsed_ms": 900000,
       "output_bytes": 4194304,
+      "model_attempts": 3,
       "context_tokens": 200000,
       "cost": {
         "amount": 2.5,
@@ -40,7 +40,7 @@
       ],
       "integrity": []
     },
-    "enforcement": "enforce-strict",
+    "enforcement": "enforce-explicit",
     "context_replacement": {
       "when": "at-share",
       "share": 0.8
@@ -181,7 +181,7 @@
   "model": {
     "gateway": "primary",
     "adapter": "responses",
-    "format": "openai-responses",
+    "format": "responses",
     "model": "example-large",
     "context_tokens": 200000,
     "native_tools": [
@@ -194,7 +194,8 @@
   },
   "credential": {
     "owner": "bakery-operations",
-    "source": "the harness's home"
+    "source": "the harness's home",
+    "account": "acct-5d1c"
   },
   "workspace": "/srv/bakery/workspace",
   "providers": [
@@ -362,5 +363,84 @@
   "caller": {
     "ticket": 4412,
     "shop": "north"
+  },
+  "child_profiles": {
+    "research": {
+      "model": {
+        "gateway": "primary",
+        "model": "example-small"
+      },
+      "limits": {
+        "model_requests": 3,
+        "tool_calls": 12,
+        "elapsed_ms": 120000,
+        "output_bytes": 65536,
+        "model_attempts": 2
+      },
+      "ceiling": {
+        "confidentiality": [],
+        "integrity": []
+      },
+      "enforcement": "enforce-explicit",
+      "context_replacement": {
+        "when": "never"
+      },
+      "providers": [
+        {
+          "name": "web",
+          "source": {
+            "built_in": {
+              "provider": "web"
+            }
+          },
+          "trust": "labeled-by-origin",
+          "required": true,
+          "tools": [
+            "fetch",
+            "submit_form"
+          ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
+          "destination": {
+            "kind": "open-internet"
+          }
+        },
+        {
+          "name": "browser",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:7801"
+              },
+              "secret": {
+                "digest": "f3789a8ce762e78bfc19412d2136bc007bf48a5cc7576412271d9d411f0a3b9f"
+              }
+            }
+          },
+          "trust": "unvouched",
+          "required": false,
+          "tools": [
+            "open_page"
+          ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          },
+          "destination": {
+            "kind": "site",
+            "site": "example.com"
+          }
+        }
+      ],
+      "loop_tools": [
+        "finish"
+      ],
+      "working_directory": "/",
+      "network": {
+        "posture": "general"
+      }
+    }
   }
 }

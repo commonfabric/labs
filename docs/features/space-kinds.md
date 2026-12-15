@@ -102,7 +102,7 @@ that contract, before code in this repository relies on it.
 
 | Kind | The space |
 | --- | --- |
-| `fabrichat-room` | A standalone FabriChat room's own space, a chat-only social space whose root is the room, at the address the space's genesis commit reserves for a root `inSpace(..., { root: true })` places ([FabriChat](../specs/fabrichat/README.md)) |
+| `fabrichat-room` | A standalone FabriChat room's own space, a chat-only social space whose root is the room, at the address the space's genesis commit reserves for a root `inSpace(..., { root: true })` places ([FabriChat](../history/specs/fabrichat/README.md)) |
 | `profile` | A shared profile's own space, which owns itself: its access list grants its own DID OWNER and the wildcard WRITE, and the person it belongs to holds a delegation its key issued before being destroyed ([profile delegation](../history/specs/profile-delegation.md)). Its root is the profile, at the address the space's genesis commit reserves for a root `inSpace(..., { root: true })` places. A profile created before profiles owned themselves declares no kind and names its creator as owner |
 | `loom` | A social Loom's own space, created by a loom daemon's share sidecar or the host's [meeting-room allocator](meeting-room-allocation.md). A Loom space created before the kind was declared declares none. Its root is whatever the space's `defaultPattern` links: a piece of the space itself whose stored result schema has a Loom's public composition (`panels`, an array, and the `addPanel` and `removePanel` streams); the sidecar provisions it from `patterns/system/loom/main.tsx`. The address is not the contract: the sidecar reserves the root at the Loom's own publication cause (`{purpose: "loom-publication-root", publication: <seed>}`), a migration may link another Loom in its place, and every reader finds the root through the link and validates it by that schema, loading none of its code, as the share intake and the loom daemon's Home-catalogue adapter do. A space declaring no kind passes that same check when offered as a `loom`; its declared kind stays absent. A loom offer grants its recipient `WRITE` or `OWNER`; read-only access comes only through an invitation link |
 
@@ -113,10 +113,14 @@ admits a `loom` offer of a space declaring `loom` or no kind, and refuses one
 of a space declaring another kind, for good. A host that cannot tell the kind
 leaves the offer to be vetted again;
 [the private inbox](private-inbox.md#the-share-intake) describes the intake. The
-labs shell's join of a room the user visits uses the kind to select a locator:
-`fabrichat-room` uses that strict root contract, while every other kind,
-including an undeclared kind, uses the root's explicit `chatRoom` link
-([joining a room the user visits](private-inbox.md#joining-a-room-the-user-visits)).
+labs shell's join of a space the user visits uses the kind twice. It joins a
+space Home's catalog holds no entry for at all, under any kind, as a space of
+the kind it declares, or as a `loom` where it declares none, with the vetting
+that kind's offer gets. And it
+selects the locator of the room the space declares: `fabrichat-room` uses that
+strict root contract, while every other kind, including an undeclared kind,
+uses the root's explicit `chatRoom` link
+([joining a space the user visits](private-inbox.md#joining-a-space-the-user-visits)).
 The declaration may name a room document in the container's own space or a
 foreign standalone room passing the strict root contract. A container's root
 must belong to its own space, but need not use a reserved root address.

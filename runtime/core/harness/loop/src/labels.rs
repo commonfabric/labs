@@ -2,21 +2,29 @@
 //! other module of the harness reads what a label holds (AGENT-3).
 
 use commonfabric_core_kernel as kernel;
-use harness_records::{Label, PromptEvidence, PromptRole};
+use harness_records::{Label, PromptEvidence, PromptRole, StatedOrigin};
 
-use crate::{config::Capture, owed_to_records::StatedOrigin};
+use crate::config::Capture;
+
+/// The clearance test: whether a reader whose bound is `bound` may hold
+/// something with the label `value`. Every test of a label against a
+/// ceiling or a destination in the harness is a call of this function, and
+/// it is the kernel's `within_ceiling`.
+fn clears(value: &Label, bound: &Label) -> bool {
+    kernel::within_ceiling(&value.0, &bound.0)
+}
 
 /// Whether something with the label `value` may be shown to a reader whose
 /// bound is `bound`: a model under its session's ceiling (AGENT-27), or a
 /// child under its parent's (AGENT-39).
 pub(crate) fn within(value: &Label, bound: &Label) -> bool {
-    kernel::can_write(&value.0, &bound.0)
+    clears(value, bound)
 }
 
 /// Whether content with the label `value` may be sent to a destination with
 /// the label `destination` (AGENT-56).
 pub(crate) fn flows(value: &Label, destination: &Label) -> bool {
-    kernel::can_write(&value.0, &destination.0)
+    clears(value, destination)
 }
 
 /// The join of two labels (AGENT-28).
@@ -30,14 +38,14 @@ pub(crate) fn join(a: &Label, b: &Label) -> Label {
 /// where the kernel accepts no such ingest (TOOL-8).
 pub(crate) fn ingest(stated: &StatedOrigin, default: Option<&Label>) -> Option<Label> {
     let stamp = kernel::IngestStamp {
-        authenticated_origin: stated.authenticated.clone(),
+        authenticated_origin: stated.authenticated.clone().map(Into::into),
         received_at: stated.received_at.clone(),
-        value_digest: stated.value_digest,
+        value_digest: stated.value_digest.to_bytes(),
         confidentiality: default
             .map(|label| label.0.confidentiality.clone())
             .unwrap_or_default(),
     };
-    kernel::external_ingest_label(&stated.origin, &stamp).map(Label)
+    kernel::external_ingest_label(&stated.origin.clone().into(), &stamp).map(Label)
 }
 
 /// Whether the kernel accepts `evidence` as the binding of a direct command

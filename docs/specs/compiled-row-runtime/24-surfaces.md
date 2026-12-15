@@ -37,7 +37,7 @@ nothing from a server and has no row.
 
 ## The command line
 
-The client commands of `cf-row` (`cf` at cutover) use an authenticated row
+The client commands of `cf` use an authenticated row
 session (CONN-1, LIFE-49) and require no local core. Each message and each
 verb of the space instance that a person or an agent uses has a command
 (LIFE-75). The same binary hosts the server, runs isolated compiles
@@ -201,7 +201,7 @@ tools from the target's `described` interface.
 | Run setting | Environment default | Meaning on a row session |
 | --- | --- | --- |
 | `--fabric-space ADDRESS` | `CF_HARNESS_FABRIC_SPACE` | Target instance, bound name, `~root` or `~space`. Its authority rules out a separate `--fabric-api-url`. |
-| `--fabric-identity FILE` | `CF_HARNESS_FABRIC_IDENTITY` | The agent's own signing key in the form written by `cf-row keygen`. |
+| `--fabric-identity FILE` | `CF_HARNESS_FABRIC_IDENTITY` | The agent's own signing key in the form written by `cf keygen`. |
 | `--fabric-delegation FILE` | `CF_HARNESS_FABRIC_DELEGATION` | Required `acts-for` chain from the person to the agent. Repeat the flag in issuer order for multiple links. |
 | `--fabric-deployment DID` | `CF_HARNESS_FABRIC_DEPLOYMENT` | Required deployment identifier. A run without a person present must verify which deployment it reached. |
 | `--max-confidentiality JSON` | None | Read ceiling stated at session open (IDENT-17), a JSON array of user DIDs or user atoms. It defaults to public reads. |

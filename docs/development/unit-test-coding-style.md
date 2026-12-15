@@ -66,7 +66,7 @@ nothing in either case: what it would mirror is a flat list of unrelated
 components, and splitting a pair across two trees makes both halves harder to
 find. Follow whichever arrangement the directory already uses.
 
-Tools that set tests apart from other code, such as `cf view`, read the `test`
+Tools that set tests apart from other code, such as `hixide`, read the `test`
 Git attribute. A test, test fixture, or test-support file whose path does not
 follow a common test naming convention (a `test/` directory, `x.test.ts`, and
 similar) gets a line in `.gitattributes`, as a pattern covering the whole

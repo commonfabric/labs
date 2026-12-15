@@ -6,6 +6,7 @@ import { editorCodec } from "../src/boot/editors.ts";
 import { selectViewer } from "../src/boot/viewer.ts";
 import {
   componentBindings,
+  confirmAction,
   fileSession,
   firstTransport,
   openWorkerCore,
@@ -37,6 +38,7 @@ const worker = openWorkerCore(
 const host = new RowClientHost({
   document,
   root,
+  confirmReview: (review) => confirmAction(review, signers.keys[viewer]),
   sessionId,
   transport: firstTransport(request, frame, new WebSocketRowTransport(socket)),
   core: worker.core,

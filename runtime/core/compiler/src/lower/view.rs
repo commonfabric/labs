@@ -461,11 +461,18 @@ impl<'a> Lower<'a, '_> {
                     };
                     let want = self.read_type(&fields[&id].clone());
                     let value = self.expected(f, &prop.value, want)?;
-                    let field = p.column(value);
-                    if arguments
-                        .insert(id, EventArgument::Column { field })
-                        .is_some()
+                    // LANG-122 admits literals independently of the disclosure set.
+                    // Keep them in the signed template, including inside a region.
+                    let argument = if self.plan.interface.reviewed_writers.contains(&handler)
+                        && let Some(Operation::Constant { constant }) = f.definition(value.id)
                     {
+                        EventArgument::Constant { value: *constant }
+                    } else {
+                        EventArgument::Column {
+                            field: p.column(value),
+                        }
+                    };
+                    if arguments.insert(id, argument).is_some() {
                         return Err(f.fail("duplicate event field"));
                     }
                 }
@@ -543,13 +550,7 @@ impl<'a> Lower<'a, '_> {
         // RowGet. Match the owner parameter and column, never the value.
         let column = |value: ValueId| {
             let frame = frame?;
-            let op = |id: ValueId| {
-                frame
-                    .block
-                    .instructions
-                    .get((id.0 as usize).checked_sub(frame.block.parameters.len())?)
-                    .map(|i| &i.operation)
-            };
+            let op = |id| frame.definition(id);
             let Operation::RowGet { row, field } = op(value)? else {
                 return None;
             };
@@ -764,9 +765,11 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    fn projection_field(&self, ty: TypeId) -> FieldType {
+    fn projection_field(&self, ty: TypeId, deferred: bool) -> FieldType {
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
-            && (self.is_instance(value) || self.plan.types[value.0 as usize] == TypeDef::Blob)
+            && (self.is_instance(value)
+                || self.plan.types[value.0 as usize] == TypeDef::Blob
+                || deferred && self.plan.types[value.0 as usize] == TypeDef::Principal)
         {
             FieldType {
                 optional: true,
@@ -1819,7 +1822,13 @@ impl<'a> Lower<'a, '_> {
             let mut entries = vec![];
             let output = projection.values.first().map(|(_, v)| (v.id, e));
             for (id, v) in projection.values {
-                if fields.insert(id, self.projection_field(v.ty)).is_some() {
+                if fields
+                    .insert(
+                        id,
+                        self.projection_field(v.ty, projection.deferred.contains_key(&id)),
+                    )
+                    .is_some()
+                {
                     return Err(f.fail("duplicate projection field"));
                 }
                 entries.push(RecordEntry {
@@ -2189,22 +2198,24 @@ pub(super) fn compact(
     Ok(ids)
 }
 
-// Before compaction, child parameters have the same IDs as their
-// enclosing slots. Discard a pure aggregation loop if no live projection
-// reads the maps it populates. Keep control exits and local mutations.
-fn needs_iteration(block: &Block, live: &Set<ValueId>) -> bool {
-    if matches!(
-        block.exit,
-        Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
-    ) {
+// An item parameter shifts the enclosing slots. Look up the loop's
+// actual arguments when checking which aggregates the projection uses.
+fn needs_iteration(block: &Block, initial: &[ValueId], live: &Set<ValueId>) -> bool {
+    // A failed optional unwrap is part of its value expression. Keep a
+    // statement guard, but a dead map's value need not be computed per row.
+    if matches!(block.exit, Exit::Return { .. } | Exit::Fault { .. })
+        || block.exit == Exit::InvalidValue && block.result.is_none()
+    {
         return true;
     }
     block.instructions.iter().any(|i| match &i.operation {
-        Operation::MapSet { map, .. } => live.contains(map),
-        Operation::ArrayPush { .. } => true,
+        Operation::MapSet { map, .. } => initial
+            .get(map.0 as usize)
+            .is_none_or(|id| live.contains(id)),
+        Operation::ArrayPush { .. } | Operation::SetAdd { .. } => true,
         Operation::LocalSet { .. } | Operation::Switch { .. } | Operation::Loop { .. } => true,
         Operation::If { yes, no, .. } => {
-            needs_iteration(&yes.body, live) || needs_iteration(&no.body, live)
+            needs_iteration(&yes.body, initial, live) || needs_iteration(&no.body, initial, live)
         }
         _ => false,
     })
@@ -2241,8 +2252,8 @@ fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId
             next -= 1
         }
         if ins.result.is_none()
-            && let Operation::Loop { body, .. } = &ins.operation
-            && !needs_iteration(body, &live)
+            && let Operation::Loop { initial, body } = &ins.operation
+            && !needs_iteration(body, initial, &live)
         {
             retained.push(false);
             continue;
@@ -2420,6 +2431,7 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
             values: elements, ..
         }
         | ArrayNew { elements }
+        | ArrayConcat { arrays: elements }
         | Library {
             arguments: elements,
             ..

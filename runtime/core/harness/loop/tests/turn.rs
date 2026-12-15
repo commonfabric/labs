@@ -9,12 +9,13 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use commonfabric_core_kernel as kernel;
-use harness_loop::{ContextItem, Fault, ModelResponse, TurnStart, owed_to_records::StatedOrigin};
+use harness_loop::{ContextItem, Fault, ModelResponse, TurnStart};
 use harness_records::{
     Attachment, Attribution, AttributionValue, Boundary, Check, Class, Content, Destination,
-    Disposition, EnforcementMode, EventBody, EventKind, Label, LimitName, LoopTool, NoticeBody,
-    Owed, ProfileChoice, ProfileOwed, PromptPart, PromptRole, ReducedAssurance, RunOutcome,
-    RunStatus, SessionId, ToolEffect, TrustKind, Usage, Verdict,
+    Digest, Disposition, Ending, EnforcementMode, EventBody, EventKind, HeldValue, IngestSource,
+    Label, LimitName, LoopClass, LoopTool, NoticeBody, Owed, PartContent, ProfileChoice,
+    ProfileOwed, PromptPart, PromptRole, ReducedAssurance, RunOutcome, RunStatus, SessionId,
+    ShownView, StatedOrigin, ToolEffect, TrustKind, Usage, Verdict,
     profile::{AttachmentBounds, CostLimit},
     snapshot::{AttributionField, AttributionSource},
     usage::{CostEstimate, CostGap, CostTotal, EstimateTotal, Money, TokenCounts},
@@ -49,7 +50,7 @@ fn prompts(context: &[ContextItem]) -> Vec<(PromptRole, String)> {
     context
         .iter()
         .filter_map(|item| match item {
-            ContextItem::Prompt { role, text } => Some((*role, text.clone())),
+            ContextItem::Prompt { role, text, .. } => Some((*role, text.clone())),
             _ => None,
         })
         .collect()
@@ -76,7 +77,8 @@ async fn agent_11_a_run_repeats_a_step_until_the_response_holds_no_call() {
         report.outcome,
         RunOutcome::Completed {
             result: None,
-            message: Some("done".into())
+            message: Some("done".into()),
+            ending: Ending::Completed,
         }
     );
     let seen = world.script.seen();
@@ -201,9 +203,7 @@ async fn t_agent_9_two_reads_that_may_run_together_overlap() {
             // Each call waits until both are in flight.
             behavior: Behavior::Overlap(
                 2,
-                Arc::new(
-                    |call| Ok(outcome(&call.input.to_string(), Some(Label::default())).into()),
-                ),
+                Arc::new(|call| Ok(outcome(&call.input.to_string(), Some(Label::default())))),
             ),
         }],
     );
@@ -264,7 +264,7 @@ async fn t_agent_17_input_that_does_not_match_the_schema_is_correctable() {
     let world = World::new(
         profile(),
         vec![tool_with(strict, |_| {
-            Ok(outcome("read", Some(Label::default())).into())
+            Ok(outcome("read", Some(Label::default())))
         })],
     );
     world.script.push([
@@ -445,7 +445,8 @@ async fn agent_16_submit_result_supplies_a_result_checked_against_the_profiles_s
         report.outcome,
         RunOutcome::Completed {
             result: Some(json!({ "answer": 7 })),
-            message: Some("done".into())
+            message: Some("done".into()),
+            ending: Ending::Completed,
         }
     );
     let outcomes = world.outcomes(&session);
@@ -468,12 +469,9 @@ async fn agent_15_a_receipt_a_tool_declares_is_owed_until_an_outcome_supplies_it
     let world = World::new(
         profile(),
         vec![
-            tool_with(begin, |_| {
-                Ok(outcome("begun", Some(Label::default())).into())
-            }),
+            tool_with(begin, |_| Ok(outcome("begun", Some(Label::default())))),
             tool_with(descriptor("send", ToolEffect::Read), |_| {
-                let mut returned: harness_loop::Returned =
-                    outcome("sent", Some(Label::default())).into();
+                let mut returned = outcome("sent", Some(Label::default()));
                 returned.receipts = vec!["sent".into()];
                 Ok(returned)
             }),
@@ -517,7 +515,8 @@ async fn agent_16_finish_ends_the_turn_and_the_calls_after_it_are_not_run() {
         report.outcome,
         RunOutcome::Completed {
             result: None,
-            message: Some("all done".into())
+            message: Some("all done".into()),
+            ending: Ending::Completed,
         }
     );
     assert!(world.kit.invoked().is_empty());
@@ -564,12 +563,29 @@ async fn agent_16_finish_states_how_the_turn_ended() {
         question.outcome,
         RunOutcome::Completed {
             result: None,
-            message: Some("which file?".into())
+            message: Some("which file?".into()),
+            ending: Ending::Question,
         }
     );
-    let failure = failure_of(&gave_up.outcome);
-    assert_eq!(failure.class.as_str(), "gave-up");
-    assert_eq!(failure.message, "it cannot be done");
+    // What a caller is sent says so too.
+    assert_eq!(
+        serde_json::to_value(harness_records::SentRunOutcome::from(&question.outcome)).unwrap(),
+        json!({ "state": "completed", "message": "which file?", "ending": "question" })
+    );
+    // A model that gives up has not failed the harness: the run completes,
+    // and its report says how.
+    assert_eq!(
+        gave_up.outcome,
+        RunOutcome::Completed {
+            result: None,
+            message: Some("it cannot be done".into()),
+            ending: Ending::GaveUp,
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(harness_records::SentRunOutcome::from(&gave_up.outcome)).unwrap(),
+        json!({ "state": "completed", "message": "it cannot be done", "ending": "gave-up" })
+    );
     // A value of `how` outside the three is an input that does not match.
     assert!(matches!(invalid.outcome, RunOutcome::Completed { .. }));
     assert_eq!(
@@ -663,6 +679,123 @@ async fn t_agent_16_a_gateway_that_keeps_failing_ends_the_run_after_the_configur
     assert_eq!(world.script.seen().len(), 3);
 }
 
+/// The attempts of a session's model requests: each one's number, the class
+/// it failed with, and whether the request was sent again.
+fn attempts(world: &World, session: &SessionId) -> Vec<(u32, Option<String>, bool)> {
+    world
+        .events(session)
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::ModelAttempt(attempt) => Some(match &attempt.result {
+                harness_records::AttemptResult::Responded { .. } => {
+                    (attempt.number.get(), None, false)
+                }
+                harness_records::AttemptResult::Failed { class, retried } => {
+                    (attempt.number.get(), Some(class.to_string()), *retried)
+                }
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A response with no text and no tool call.
+fn blank() -> Reply {
+    respond(ModelResponse::default())
+}
+
+#[tokio::test]
+async fn agent_17_a_blank_response_is_a_failed_attempt_and_the_request_is_sent_again() {
+    let world = World::new(profile(), vec![]);
+    world.script.push([blank(), says("done")]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(
+        report.outcome,
+        RunOutcome::Completed {
+            result: None,
+            message: Some("done".into()),
+            ending: Ending::Completed,
+        }
+    );
+    assert_eq!(
+        attempts(&world, &session),
+        [(1, Some("empty-response".into()), true), (2, None, false)]
+    );
+    // The second attempt was sent the context of the first, and the blank
+    // response is no message of the model.
+    let seen = world.script.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].context, seen[1].context);
+    let messages = world
+        .events(&session)
+        .iter()
+        .filter(|event| event.body.kind() == EventKind::ModelMessage)
+        .count();
+    assert_eq!(messages, 1);
+}
+
+#[tokio::test]
+async fn agent_17_a_run_whose_last_attempt_is_blank_fails_with_a_class_of_its_own() {
+    // The profile allows three attempts of a request. A response of white
+    // space is blank, and a blank response after a tool outcome is the same
+    // case. A failure of the gateway and a blank response count against the
+    // one bound.
+    let whitespace = || {
+        respond(ModelResponse {
+            text: Some(" \n".into()),
+            ..ModelResponse::default()
+        })
+    };
+    let cases = [
+        (vec![blank(), blank(), blank()], 3, "empty-response"),
+        (
+            vec![
+                calls(&[("look", json!({}))]),
+                blank(),
+                whitespace(),
+                blank(),
+            ],
+            4,
+            "empty-response",
+        ),
+        (
+            vec![fails(Class::gateway(), true), blank(), blank()],
+            3,
+            "empty-response",
+        ),
+        (
+            vec![blank(), blank(), fails(Class::gateway(), true)],
+            3,
+            "gateway",
+        ),
+    ];
+    for (replies, sent, class) in cases {
+        let world = World::new(profile(), vec![look()]);
+        world.script.push(replies);
+        world.script.push([says("never sent")]);
+        let session = world.open("one").await;
+
+        let report = world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+
+        let failure = failure_of(&report.outcome);
+        assert_eq!(failure.class.as_str(), class);
+        assert_eq!(world.script.seen().len(), sent);
+        if class == "empty-response" {
+            assert_eq!(failure.class, LoopClass::EmptyResponse);
+            assert_eq!(failure.boundary, Boundary::Run);
+            let last = attempts(&world, &session).pop().unwrap();
+            assert_eq!(last, (3, Some("empty-response".into()), false));
+        }
+    }
+}
+
 #[tokio::test]
 async fn t_agent_3_a_gateway_that_refuses_a_credential_fails_the_run_at_once() {
     let world = World::with(profile(), vec![], |config| {
@@ -740,7 +873,7 @@ async fn agent_10_a_run_that_reaches_a_limit_fails_with_the_limits_name() {
                 .store(100, std::sync::atomic::Ordering::SeqCst);
         }
         world.script.push((0..4).map(|_| {
-            Reply::Respond(ModelResponse {
+            respond(ModelResponse {
                 text: Some("a message of the model".into()),
                 calls: vec![
                     harness_loop::RequestedCall {
@@ -760,6 +893,8 @@ async fn agent_10_a_run_that_reaches_a_limit_fails_with_the_limits_name() {
                         currency: "USD".into(),
                     }),
                     estimated_cost: None,
+                    estimate_gap: None,
+                    observed_model: None,
                 }),
                 ..ModelResponse::default()
             })
@@ -806,7 +941,7 @@ async fn t_agent_16_a_result_larger_than_its_tools_bound_is_cut_and_says_so() {
     let world = World::new(
         profile(),
         vec![tool_with(long, |_| {
-            Ok(outcome(&"0123456789".repeat(10), Some(Label::default())).into())
+            Ok(outcome(&"0123456789".repeat(10), Some(Label::default())))
         })],
     );
     world
@@ -843,7 +978,7 @@ async fn agent_53_an_output_too_large_for_an_events_row_is_whole_in_a_file() {
     let world = World::new(
         profile(),
         vec![tool_with(descriptor("huge", ToolEffect::Read), |_| {
-            Ok(outcome(&"y".repeat(200_000), Some(Label::default())).into())
+            Ok(outcome(&"y".repeat(200_000), Some(Label::default())))
         })],
     );
     world
@@ -888,7 +1023,7 @@ async fn t_agent_15_canceling_during_a_model_request_records_cancelled_once() {
 
     let (report, ()) = tokio::join!(world.harness.drive(&session), async {
         until(|| !world.script.seen().is_empty()).await;
-        world.harness.cancel(&session);
+        world.harness.cancel(&session).await.unwrap();
     });
 
     assert_eq!(report.unwrap().outcome, RunOutcome::Cancelled);
@@ -902,10 +1037,242 @@ async fn t_agent_15_canceling_during_a_model_request_records_cancelled_once() {
         [
             EventKind::SessionOpened,
             EventKind::TurnStarted,
+            EventKind::CancelRequested,
             EventKind::RunCancelled
         ]
     );
     assert_eq!(world.harness.view(&session), None);
+
+    // A request to cancel that arrives after the run's terminal state is
+    // refused and stores nothing (AGENT-18).
+    let late = world.harness.cancel(&session).await.unwrap_err();
+    assert_eq!(late.class, LoopClass::Ended);
+    assert_eq!(late.boundary, Boundary::Caller);
+    assert_eq!(world.events(&session).len(), 4);
+}
+
+/// The answers of the messages `sent` holds.
+async fn answers(
+    sent: &Mutex<Vec<tokio::task::JoinHandle<Result<(), harness_records::Failure>>>>,
+) -> Vec<Result<(), harness_records::Failure>> {
+    let tasks = std::mem::take(&mut *sent.lock().unwrap());
+    let mut answers = Vec::new();
+    for task in tasks {
+        answers.push(task.await.unwrap());
+    }
+    answers
+}
+
+#[tokio::test]
+async fn agent_11_a_message_stored_before_the_run_would_complete_is_in_one_more_request() {
+    // The run would complete by a call that ends the turn, or by a response
+    // with no call.
+    for by_finish in [true, false] {
+        let world = World::new(profile(), vec![]);
+        world.script.push([
+            if by_finish {
+                calls(&[("finish", json!({ "message": "done", "how": "completed" }))])
+            } else {
+                says("done")
+            },
+            says("the second thing is done too"),
+            says("never sent"),
+        ]);
+        let session = world.open("one").await;
+        // The message arrives while the model answers the first request.
+        let sent = message_at_next_request(
+            &world,
+            &session,
+            vec![part(PromptRole::Context, "and the second thing")],
+        );
+
+        let report = world
+            .turn(&session, vec![part(PromptRole::Context, "the first thing")])
+            .await;
+
+        assert_eq!(answers(&sent).await, [Ok(())], "{by_finish}");
+        // The run sent one more request, which holds the message, and
+        // completed with what the model answered to it.
+        let seen = world.script.seen();
+        assert_eq!(seen.len(), 2, "{by_finish}");
+        assert_eq!(
+            prompts(&seen[0].context),
+            [(PromptRole::Context, "the first thing".to_owned())]
+        );
+        assert_eq!(
+            prompts(&seen[1].context).last(),
+            Some(&(PromptRole::Context, "and the second thing".to_owned()))
+        );
+        assert_eq!(
+            report.outcome,
+            RunOutcome::Completed {
+                result: None,
+                message: Some("the second thing is done too".into()),
+                ending: Ending::Completed,
+            }
+        );
+        let kinds: Vec<EventKind> = world
+            .events(&session)
+            .iter()
+            .map(|event| event.body.kind())
+            .collect();
+        let message = kinds
+            .iter()
+            .position(|kind| *kind == EventKind::TurnMessage);
+        let terminal = kinds
+            .iter()
+            .position(|kind| *kind == EventKind::RunCompleted);
+        assert!(message < terminal, "{kinds:?}");
+        assert_eq!(terminal, Some(kinds.len() - 1));
+        if by_finish {
+            // The call did not end the turn, and the model is told why.
+            let outcome = &world.outcomes(&session)[0].record.outcome;
+            assert_eq!(
+                outcome.disposition,
+                Disposition::Failed {
+                    class: LoopClass::NotRun.into(),
+                    correctable: true
+                }
+            );
+            assert_eq!(shown_outcomes(&seen[1].context)[0].0, outcome.disposition);
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_11_a_message_that_arrives_after_the_terminal_event_is_refused() {
+    let world = World::new(profile(), vec![]);
+    world.script.push([says("done")]);
+    let session = world.open("one").await;
+    world
+        .harness
+        .start(
+            &session,
+            TurnStart {
+                parts: vec![part(PromptRole::Context, "go")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    let public = Label::default();
+    let late = || {
+        world.harness.message(
+            &session,
+            vec![captured_command("delete the draft", "capture-late")],
+            &public,
+        )
+    };
+
+    // The message arrives once the terminal event is durable, whether or
+    // not the task that carried the run has returned.
+    let (report, refused) = tokio::join!(world.harness.drive(&session), async {
+        until(|| {
+            world
+                .events(&session)
+                .last()
+                .is_some_and(|event| event.body.kind() == EventKind::RunCompleted)
+        })
+        .await;
+        late().await
+    });
+
+    assert!(matches!(
+        report.unwrap().outcome,
+        RunOutcome::Completed { .. }
+    ));
+    for refused in [refused, late().await] {
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.class, LoopClass::Ended);
+        assert_eq!(refused.class.as_str(), "ended");
+        assert_eq!(refused.boundary, Boundary::Caller);
+    }
+    // Nothing of the message is stored, and its capture is not used.
+    let events = world.events(&session);
+    assert_eq!(events.last().unwrap().body.kind(), EventKind::RunCompleted);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.body.kind() != EventKind::TurnMessage)
+    );
+    assert_eq!(world.store.capture_turn("capture-late").unwrap(), None);
+    assert_eq!(world.script.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn agent_11_a_message_a_failed_or_canceled_run_never_sent_is_context_of_the_next_turn() {
+    for canceled in [false, true] {
+        let world = World::new(profile(), vec![change()]);
+        world.script.push([if canceled {
+            Reply::Hang
+        } else {
+            fails(Class::gateway(), false)
+        }]);
+        let session = world.open("one").await;
+        // A direct command arrives while the model answers the one request
+        // of the run, which then fails or is canceled.
+        let sent = message_at_next_request(
+            &world,
+            &session,
+            vec![captured_command("delete the draft", "capture-unsent")],
+        );
+        world
+            .harness
+            .start(
+                &session,
+                TurnStart {
+                    parts: vec![part(PromptRole::Context, "the first thing")],
+                    ..TurnStart::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (report, ()) = tokio::join!(world.harness.drive(&session), async {
+            if canceled {
+                until(|| !world.script.seen().is_empty()).await;
+                world.harness.cancel(&session).await.unwrap();
+            }
+        });
+        let report = report.unwrap();
+        assert_eq!(answers(&sent).await, [Ok(())], "{canceled}");
+        if canceled {
+            assert_eq!(report.outcome, RunOutcome::Cancelled);
+        } else {
+            assert_eq!(failure_of(&report.outcome).class, Class::gateway());
+        }
+        // The run sent no request for the message.
+        assert_eq!(world.script.seen().len(), 1);
+
+        // The next turn's context holds the message, in the place the log
+        // gives it. Its evidence was of the turn before, so the change the
+        // model then asks for is not made.
+        world
+            .script
+            .push([calls(&[("change", json!({}))]), says("done")]);
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go on")])
+            .await;
+
+        let seen = world.script.seen();
+        assert_eq!(
+            prompts(&seen[1].context),
+            [
+                (PromptRole::Context, "the first thing".to_owned()),
+                (PromptRole::DirectCommand, "delete the draft".to_owned()),
+                (PromptRole::Context, "go on".to_owned()),
+            ],
+            "{canceled}"
+        );
+        assert!(world.kit.invoked_of("change").is_empty(), "{canceled}");
+        assert_ne!(
+            world.outcomes(&session)[0].record.outcome.disposition,
+            Disposition::Ok
+        );
+        assert_eq!(
+            world.store.capture_turn("capture-unsent").unwrap(),
+            Some(report.turn.clone())
+        );
+    }
 }
 
 #[tokio::test]
@@ -940,7 +1307,7 @@ async fn t_agent_15_canceling_during_a_call_cancels_the_call_at_its_provider() {
                 .is_some_and(|view| !view.calls.is_empty())
         })
         .await;
-        world.harness.cancel(&session);
+        world.harness.cancel(&session).await.unwrap();
     });
 
     assert_eq!(report.unwrap().outcome, RunOutcome::Cancelled);
@@ -1051,7 +1418,14 @@ async fn t_agent_19_a_command_without_accepted_evidence_is_context() {
         evidence: None,
         ..command(text)
     };
-    for part in [no_evidence, unnamed_surface, other_bytes] {
+    // Evidence that names no capture of its surface.
+    let mut unnamed_capture = evidence("console", text);
+    unnamed_capture.influence.0.event_id = None;
+    let no_capture = PromptPart {
+        evidence: Some(unnamed_capture),
+        ..command(text)
+    };
+    for part in [no_evidence, unnamed_surface, other_bytes, no_capture] {
         let world = World::new(profile(), vec![change()]);
         world
             .script
@@ -1106,6 +1480,415 @@ async fn t_agent_19_evidence_of_one_turn_authorizes_no_change_in_the_next() {
         second[0],
         (PromptRole::DirectCommand, "delete the draft".to_owned())
     );
+}
+
+/// A direct command of `text` with the evidence of the capture `capture`.
+fn captured_command(text: &str, capture: &str) -> PromptPart {
+    PromptPart {
+        evidence: Some(captured("console", text, capture)),
+        ..command(text)
+    }
+}
+
+/// Starts a turn of `parts` whose model calls `change`, and says whether
+/// the call was made and what role the model was shown the last part in.
+async fn changed_by(
+    world: &World,
+    session: &SessionId,
+    parts: Vec<PromptPart>,
+) -> (bool, PromptRole) {
+    let before = world.kit.invoked_of("change").len();
+    let requests = world.script.seen().len();
+    world
+        .script
+        .push([calls(&[("change", json!({}))]), says("done")]);
+    world.turn(session, parts).await;
+    let shown = prompts(&world.script.seen()[requests].context);
+    (
+        world.kit.invoked_of("change").len() > before,
+        shown.last().unwrap().0,
+    )
+}
+
+#[tokio::test]
+async fn agent_50_a_capture_authorizes_one_turn_of_one_session() {
+    let text = "delete the draft";
+    let mut world = World::new(profile(), vec![change()]);
+    let session = world.open("one").await;
+
+    // The turn that presents the capture first is authorized by it.
+    assert_eq!(
+        changed_by(&world, &session, vec![captured_command(text, "capture-a")]).await,
+        (true, PromptRole::DirectCommand)
+    );
+    // The same evidence in a second turn of the session is context.
+    assert_eq!(
+        changed_by(&world, &session, vec![captured_command(text, "capture-a")]).await,
+        (false, PromptRole::Context)
+    );
+    // And so it is in a turn of another session.
+    let other = world.open("two").await;
+    assert_eq!(
+        changed_by(&world, &other, vec![captured_command(text, "capture-a")]).await,
+        (false, PromptRole::Context)
+    );
+    // Another capture of the same words authorizes its own turn.
+    assert_eq!(
+        changed_by(&world, &other, vec![captured_command(text, "capture-b")]).await,
+        (true, PromptRole::DirectCommand)
+    );
+
+    // The store holds the captures, so a new process refuses them too, in
+    // the session that used one and in a session opened after.
+    world.restart(None);
+    world.harness.restore(&session, None).await.unwrap();
+    assert_eq!(
+        changed_by(&world, &session, vec![captured_command(text, "capture-a")]).await,
+        (false, PromptRole::Context)
+    );
+    let later = world.open("three").await;
+    assert_eq!(
+        changed_by(&world, &later, vec![captured_command(text, "capture-b")]).await,
+        (false, PromptRole::Context)
+    );
+    // The record of a refused part holds no evidence.
+    let refused = world
+        .events(&later)
+        .into_iter()
+        .find_map(|event| match event.body {
+            EventBody::TurnStarted(started) => Some(started.parts),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(refused[0].role, PromptRole::Context);
+    assert!(refused[0].raw.as_ref().unwrap().evidence.is_none());
+}
+
+#[tokio::test]
+async fn agent_50_a_turn_started_again_under_its_key_keeps_its_evidence() {
+    let world = World::new(profile(), vec![change()]);
+    world
+        .script
+        .push([calls(&[("change", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    let start = || TurnStart {
+        parts: vec![captured_command("delete the draft", "capture-a")],
+        idempotency_key: Some("turn-key".into()),
+        ..TurnStart::default()
+    };
+
+    let first = world.harness.start(&session, start()).await.unwrap();
+    let again = world.harness.start(&session, start()).await.unwrap();
+    world.harness.drive(&session).await.unwrap();
+
+    // The second start is the first turn, and the turn is authorized by the
+    // capture it was started with.
+    assert!(!first.existing);
+    assert!(again.existing);
+    assert_eq!((&again.turn, &again.run), (&first.turn, &first.run));
+    assert_eq!(world.kit.invoked_of("change").len(), 1);
+    let started: Vec<_> = world
+        .events(&session)
+        .into_iter()
+        .filter(|event| event.body.kind() == EventKind::TurnStarted)
+        .collect();
+    assert_eq!(started.len(), 1);
+}
+
+#[tokio::test]
+async fn agent_50_a_message_that_presents_a_used_capture_is_context() {
+    let world = World::new(
+        profile(),
+        vec![
+            change(),
+            KitTool {
+                descriptor: descriptor("ask", ToolEffect::Read),
+                label: Some(Label::default()),
+                behavior: Behavior::Pending(Arc::new(|_| {
+                    Ok(outcome("approved", Some(Label::default())))
+                })),
+            },
+        ],
+    );
+    let session = world.open("one").await;
+    assert_eq!(
+        changed_by(
+            &world,
+            &session,
+            vec![captured_command("delete the draft", "capture-a")]
+        )
+        .await,
+        (true, PromptRole::DirectCommand)
+    );
+    world.script.push([
+        calls(&[("ask", json!({}))]),
+        calls(&[("change", json!({}))]),
+        says("done"),
+    ]);
+    world
+        .harness
+        .start(
+            &session,
+            TurnStart {
+                parts: vec![part(PromptRole::Context, "ask")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (report, ()) = tokio::join!(world.harness.drive(&session), async {
+        until(|| {
+            matches!(
+                world.harness.view(&session).map(|view| view.status),
+                Some(RunStatus::Awaiting { .. })
+            )
+        })
+        .await;
+        world
+            .harness
+            .message(
+                &session,
+                vec![captured_command("delete the draft", "capture-a")],
+                &Label::default(),
+            )
+            .await
+            .unwrap();
+        world.kit.settle();
+    });
+
+    report.unwrap();
+    // The message authorizes nothing: the capture was another turn's.
+    assert_eq!(world.kit.invoked_of("change").len(), 1);
+    let message = world
+        .events(&session)
+        .into_iter()
+        .find_map(|event| match event.body {
+            EventBody::TurnMessage(message) => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(message.source, harness_records::MessageSource::Caller);
+    assert_eq!(message.parts[0].role, PromptRole::Context);
+}
+
+/// The refusal of the session `one` opened from `profile`, with the helper
+/// profile `helper` in the configuration, after `change` changes the world.
+async fn refused_at_open(
+    profile: harness_records::Profile,
+    helper: Option<harness_records::Profile>,
+    change: impl FnOnce(&World),
+) -> harness_records::Failure {
+    let world = World::with(profile, vec![look()], |config| {
+        if let Some(helper) = helper {
+            config.profiles.insert("helper".into(), helper);
+        }
+    });
+    change(&world);
+    let failure = world
+        .harness
+        .open(world.request("one"))
+        .await
+        .expect_err("the session opened");
+    assert!(world.store.sessions().unwrap().is_empty());
+    failure
+}
+
+#[tokio::test]
+async fn run_14_each_refusal_at_open_names_the_field_at_fault() {
+    let unchanged = |_: &World| {};
+    let mut cases: Vec<(&str, harness_records::Failure)> = Vec::new();
+
+    // The schema of the result the profile owes holds a keyword the loop
+    // cannot check.
+    let mut owing = profile();
+    owing.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
+    owing.owes = vec![ProfileOwed::Result {
+        schema: json!({ "type": "object", "unheardOf": true }),
+    }];
+    cases.push(("owes", refused_at_open(owing, None, unchanged).await));
+
+    // A working directory outside the mounts.
+    let mut outside = profile();
+    outside.mounts = vec![harness_records::Mount {
+        source: "/data".into(),
+        target: "/data".into(),
+        writable: false,
+        label: None,
+    }];
+    outside.working_directory = "/data/../etc".into();
+    cases.push((
+        "working_directory",
+        refused_at_open(outside, None, unchanged).await,
+    ));
+
+    // A required provider that does not open, and one that is not healthy.
+    cases.push((
+        "providers.0",
+        refused_at_open(profile(), None, |world| {
+            *world.kit.broken.lock().unwrap() = true;
+        })
+        .await,
+    ));
+    cases.push((
+        "providers.0",
+        refused_at_open(profile(), None, |world| {
+            *world.kit.unreachable.lock().unwrap() = true;
+        })
+        .await,
+    ));
+
+    // An allowed tool no provider describes.
+    let mut allowing = profile();
+    allowing.providers[0].tools = vec![
+        harness_records::ToolName::new("look").unwrap(),
+        harness_records::ToolName::new("gone").unwrap(),
+    ];
+    cases.push((
+        "providers.0.tools.1",
+        refused_at_open(allowing, None, unchanged).await,
+    ));
+
+    // A child profile wider than the profile that names it.
+    let mut parent = profile();
+    parent.loop_tools = vec![LoopTool::Finish, LoopTool::Delegate];
+    parent.child_profiles = vec!["helper".into()];
+    let mut helper = profile();
+    helper.limits.tool_calls += 1;
+    cases.push((
+        "child_profiles.helper.limits.tool_calls",
+        refused_at_open(parent, Some(helper), unchanged).await,
+    ));
+
+    // An entry that would leave an outcome with no label.
+    for (mode, field) in [
+        (
+            EnforcementMode::EnforceExplicit,
+            "providers.0.default_label",
+        ),
+        (EnforcementMode::EnforceStrict, "providers.0.trust"),
+    ] {
+        let mut unvouched = profile();
+        unvouched.enforcement = mode;
+        unvouched.providers[0].trust = TrustKind::Unvouched;
+        cases.push((field, refused_at_open(unvouched, None, unchanged).await));
+    }
+
+    for (field, failure) in cases {
+        assert_eq!(failure.class, Class::configuration(), "{field}");
+        assert_eq!(failure.field.as_deref(), Some(field), "{}", failure.message);
+    }
+}
+
+#[tokio::test]
+async fn tool_8_a_profile_whose_entry_would_leave_an_outcome_unlabeled_opens_no_enforcing_session()
+{
+    // Whether a session opens from a profile whose one provider has the
+    // kind `trust` and the default label `default`, under `mode`.
+    let opens = async |trust: TrustKind, default: Option<Label>, mode: EnforcementMode| {
+        let mut profile = profile();
+        profile.enforcement = mode;
+        profile.providers[0].trust = trust;
+        profile.providers[0].default_label = default;
+        let world = World::new(profile, vec![look()]);
+        match world.harness.open(world.request("one")).await {
+            Ok(_) => None,
+            Err(failure) => {
+                // The refusal is recorded nowhere as a session.
+                assert!(world.store.session(&"one".into()).unwrap().is_none());
+                Some((failure.class, failure.boundary))
+            }
+        }
+    };
+    let refused = Some((Class::configuration(), Boundary::Configuration));
+    let public = || Some(Label::default());
+    let explicit = EnforcementMode::EnforceExplicit;
+    let strict = EnforcementMode::EnforceStrict;
+
+    // An unvouched entry states a default label under an enforcing mode.
+    assert_eq!(opens(TrustKind::Unvouched, None, explicit).await, refused);
+    assert_eq!(opens(TrustKind::Unvouched, public(), explicit).await, None);
+    // `enforce-strict` refuses every unvouched entry.
+    assert_eq!(opens(TrustKind::Unvouched, None, strict).await, refused);
+    assert_eq!(opens(TrustKind::Unvouched, public(), strict).await, refused);
+    // An entry labeled by origin states the label of its descriptions.
+    for mode in [explicit, strict] {
+        assert_eq!(opens(TrustKind::LabeledByOrigin, None, mode).await, refused);
+        assert_eq!(
+            opens(TrustKind::LabeledByOrigin, public(), mode).await,
+            None
+        );
+        assert_eq!(opens(TrustKind::Mediator, None, mode).await, None);
+    }
+    // A mode that enforces nothing refuses none of them.
+    for mode in [EnforcementMode::Observe, EnforcementMode::Disabled] {
+        assert_eq!(opens(TrustKind::Unvouched, None, mode).await, None);
+        assert_eq!(opens(TrustKind::LabeledByOrigin, None, mode).await, None);
+    }
+}
+
+#[tokio::test]
+async fn agent_33_observe_records_each_failed_check_as_a_gap_and_disabled_records_none() {
+    // A session whose every check fails: its unvouched provider states no
+    // label, its changing call has no evidence, and the call's input leaves
+    // for a destination nothing flows to.
+    let run = async |mode: EnforcementMode| {
+        let mut profile = profile();
+        profile.enforcement = mode;
+        profile.ceiling = secret("bob");
+        profile.providers[0].trust = TrustKind::Unvouched;
+        profile.providers[0].mediator = Some("the server".into());
+        profile.providers[0].destination = Some(Destination::OpenInternet {});
+        let world = World::new(
+            profile,
+            vec![tool_with(descriptor("post", ToolEffect::External), |_| {
+                Ok(outcome("posted", None))
+            })],
+        );
+        world.script.support.lock().unwrap().service = secret("bob");
+        world
+            .script
+            .push([calls(&[("post", json!({}))]), says("done")]);
+        let session = world.open("one").await;
+        let report = world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+        let decisions: Vec<(Check, Verdict)> = world
+            .decisions(&session)
+            .into_iter()
+            .map(|decision| (decision.check, decision.verdict))
+            .collect();
+        let shown = shown_outcomes(&world.script.seen()[1].context).remove(0);
+        (world.kit.invoked_of("post").len(), shown, decisions, report)
+    };
+
+    // `observe` runs every check, records each failed one, and goes on.
+    let (invoked, shown, decisions, report) = run(EnforcementMode::Observe).await;
+    assert_eq!(invoked, 1);
+    assert_eq!(shown, (Disposition::Ok, "posted".to_owned()));
+    assert_eq!(
+        decisions,
+        [
+            (Check::Gate, Verdict::Gap),
+            (Check::Destination, Verdict::Gap),
+            (Check::Ceiling, Verdict::Gap),
+        ]
+    );
+    // The report says that nothing was enforced.
+    assert_eq!(report.mode, EnforcementMode::Observe);
+    assert!(report.reduced_assurance.contains(&ReducedAssurance::Mode {
+        mode: EnforcementMode::Observe
+    }));
+
+    // `disabled` runs no check and records none.
+    let (invoked, shown, decisions, report) = run(EnforcementMode::Disabled).await;
+    assert_eq!(invoked, 1);
+    assert_eq!(shown, (Disposition::Ok, "posted".to_owned()));
+    assert_eq!(decisions, []);
+    assert_eq!(report.mode, EnforcementMode::Disabled);
+    assert!(report.reduced_assurance.contains(&ReducedAssurance::Mode {
+        mode: EnforcementMode::Disabled
+    }));
 }
 
 #[tokio::test]
@@ -1194,7 +1977,7 @@ async fn withheld_world(value: &str, as_failure: bool) -> (World, SessionId) {
                         correctable: false,
                     };
                 }
-                Ok(returned.into())
+                Ok(returned)
             },
         )],
     );
@@ -1243,6 +2026,209 @@ async fn t_agent_5_two_worlds_that_differ_in_a_value_above_the_ceiling_show_the_
 }
 
 #[tokio::test]
+async fn agent_27_the_handle_of_a_withheld_value_is_derived_from_its_call_and_not_from_the_value() {
+    for as_failure in [false, true] {
+        let (one, session) = withheld_world("the launch code is 1234", as_failure).await;
+        let (other, _) = withheld_world("there is no launch code", as_failure).await;
+        let held = |world: &World| {
+            let mut entries = world.store.handles(&session).unwrap();
+            assert_eq!(entries.len(), 1);
+            entries.remove(0)
+        };
+        let (held_one, held_other) = (held(&one), held(&other));
+
+        // The two sessions hold different values under handles whose
+        // tokens are the same bytes.
+        assert_ne!(held_one.held, held_other.held);
+        assert_eq!(
+            held_one.handle.as_str().as_bytes(),
+            held_other.handle.as_str().as_bytes()
+        );
+        // The handle's identity is derived from the call's identifier, and
+        // the referent says nothing of the value.
+        let call = one.outcomes(&session)[0].record.call.clone();
+        assert_eq!(held_one.referent.identity, format!("held:{call}"));
+        assert_eq!(held_one.referent.identity, HeldValue::identity(&call));
+        assert_eq!(held_one.referent.kind, harness_records::HELD_KIND);
+        assert_eq!(held_one.referent, held_other.referent);
+        assert_eq!(
+            held_one.source,
+            harness_records::HandleSource::Outcome(call)
+        );
+        // The model's view is a fixed text, a class, and that handle, and a
+        // reader of the record finds the handle in it.
+        let shown = shown_outcomes(&one.script.seen()[1].context);
+        assert_eq!(shown, shown_outcomes(&other.script.seen()[1].context));
+        let recorded = one.outcomes(&session)[0].record.outcome.clone();
+        assert_eq!(
+            recorded.disposition,
+            Disposition::Withheld {
+                class: LoopClass::Ceiling.into()
+            }
+        );
+        let view = recorded.view.unwrap();
+        assert_eq!(view, ShownView::withheld(Some(&held_one.handle)));
+        assert!(view.text.starts_with(harness_records::WITHHELD_TEXT));
+        assert_eq!(view.held(), Some(held_one.handle.clone()));
+        assert_eq!(shown[0].1, view.text);
+    }
+}
+
+/// The next turn's first request after a first turn that `ending` ended,
+/// with the first turn's report.
+async fn next_turn_after(ending: &str) -> (World, SessionId, harness_records::TerminalReport) {
+    let wait = KitTool {
+        descriptor: descriptor("wait", ToolEffect::Read),
+        label: Some(Label::default()),
+        behavior: Behavior::Hang,
+    };
+    let mut profile = profile();
+    profile.limits.tool_calls = 2;
+    let world = World::new(profile, vec![look(), change(), wait]);
+    world.script.push([respond(ModelResponse {
+        text: Some("I will look first.".into()),
+        ..match calls(&[("look", json!({}))]) {
+            Reply::Respond(response) => *response,
+            _ => unreachable!(),
+        }
+    })]);
+    world.script.push([match ending {
+        "completed" => says("the first turn is done"),
+        // The run's third call passes the limit on tool calls, so the run
+        // fails with its second call run and its third and fourth not run.
+        "failed" => calls(&[
+            ("look", json!({ "again": true })),
+            ("change", json!({})),
+            ("look", json!({ "third": true })),
+        ]),
+        // The run is canceled while this call is in flight.
+        _ => calls(&[("wait", json!({})), ("look", json!({}))]),
+    }]);
+    let session = world.open("one").await;
+    world
+        .harness
+        .start(
+            &session,
+            TurnStart {
+                parts: vec![
+                    part(PromptRole::Context, "the first thing"),
+                    part(PromptRole::Quote, "a page the caller quotes"),
+                ],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (report, ()) = tokio::join!(world.harness.drive(&session), async {
+        if ending == "canceled" {
+            let waiting = || {
+                let received = world.kit.received.lock().unwrap();
+                received.iter().any(|(tool, _)| tool == "wait")
+            };
+            until(waiting).await;
+            world.harness.cancel(&session).await.unwrap();
+        }
+    });
+    let report = report.unwrap();
+
+    world.script.push([says("the second turn is done")]);
+    world
+        .turn(
+            &session,
+            vec![part(PromptRole::Context, "the second thing")],
+        )
+        .await;
+    (world, session, report)
+}
+
+#[tokio::test]
+async fn agent_49_a_later_turns_context_holds_what_an_earlier_run_stored_however_it_ended() {
+    for ending in ["completed", "failed", "canceled"] {
+        let (world, session, report) = next_turn_after(ending).await;
+        match ending {
+            "completed" => assert!(matches!(report.outcome, RunOutcome::Completed { .. })),
+            "failed" => assert_eq!(failure_of(&report.outcome).class, LoopClass::Limit),
+            _ => assert_eq!(report.outcome, RunOutcome::Cancelled),
+        }
+        let context = world.script.seen().last().unwrap().context.clone();
+
+        // The prompt parts of both turns, with their roles.
+        assert_eq!(
+            prompts(&context),
+            [
+                (PromptRole::Context, "the first thing".to_owned()),
+                (PromptRole::Quote, "a page the caller quotes".to_owned()),
+                (PromptRole::Context, "the second thing".to_owned()),
+            ],
+            "{ending}"
+        );
+        // Each response the first run stored, in the order of the log.
+        let stored: Vec<(Option<String>, Vec<harness_records::CallId>)> = world
+            .events(&session)
+            .into_iter()
+            .filter(|event| event.turn.as_ref() == Some(&report.turn))
+            .filter_map(|event| match event.body {
+                EventBody::ModelMessage(message) => Some((
+                    message.text,
+                    message.calls.into_iter().map(|call| call.call).collect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let shown: Vec<(Option<String>, Vec<harness_records::CallId>)> = context
+            .iter()
+            .filter_map(|item| match item {
+                ContextItem::Model { text, calls, .. } => Some((
+                    text.clone(),
+                    calls.iter().map(|call| call.call.clone()).collect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, stored, "{ending}");
+        assert_eq!(shown.len(), 2, "{ending}");
+        assert_eq!(shown[0].0.as_deref(), Some("I will look first."));
+        // Each call has one outcome, which follows its response: the one
+        // its tool returned, or one that says the call was not run or was
+        // canceled.
+        let outcomes: Vec<(harness_records::CallId, Disposition)> = context
+            .iter()
+            .filter_map(|item| match item {
+                ContextItem::Outcome { call, outcome, .. } => {
+                    Some((call.clone(), outcome.disposition.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let called: Vec<harness_records::CallId> =
+            shown.iter().flat_map(|(_, calls)| calls.clone()).collect();
+        let closed: Vec<harness_records::CallId> =
+            outcomes.iter().map(|(call, _)| call.clone()).collect();
+        assert_eq!(closed, called, "{ending}");
+        let failed = |class: LoopClass| Disposition::Failed {
+            class: class.into(),
+            correctable: false,
+        };
+        let dispositions: Vec<Disposition> = outcomes.into_iter().map(|(_, shown)| shown).collect();
+        let expected = match ending {
+            "completed" => vec![Disposition::Ok],
+            "failed" => vec![
+                Disposition::Ok,
+                Disposition::Ok,
+                failed(LoopClass::NotRun),
+                failed(LoopClass::NotRun),
+            ],
+            _ => vec![
+                Disposition::Ok,
+                failed(LoopClass::Cancelled),
+                failed(LoopClass::Cancelled),
+            ],
+        };
+        assert_eq!(dispositions, expected, "{ending}");
+    }
+}
+
+#[tokio::test]
 async fn t_agent_5_a_mediator_that_returns_no_label_is_withheld_when_enforcing_and_shown_when_observing()
  {
     let run = async |mode: EnforcementMode| {
@@ -1251,7 +2237,7 @@ async fn t_agent_5_a_mediator_that_returns_no_label_is_withheld_when_enforcing_a
         let world = World::new(
             profile,
             vec![tool_with(descriptor("bare", ToolEffect::Read), |_| {
-                Ok(outcome("no label came with this", None).into())
+                Ok(outcome("no label came with this", None))
             })],
         );
         world
@@ -1290,6 +2276,38 @@ async fn t_agent_5_a_mediator_that_returns_no_label_is_withheld_when_enforcing_a
 }
 
 #[tokio::test]
+async fn agent_27_an_outcome_shown_with_no_label_is_recorded_with_none() {
+    for mode in [EnforcementMode::Observe, EnforcementMode::Disabled] {
+        let mut profile = profile();
+        profile.enforcement = mode;
+        let world = World::new(
+            profile,
+            vec![tool_with(descriptor("bare", ToolEffect::Read), |_| {
+                Ok(outcome("no label came with this", None))
+            })],
+        );
+        world
+            .script
+            .push([calls(&[("bare", json!({}))]), says("done")]);
+        let session = world.open("one").await;
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+
+        let event = world
+            .events(&session)
+            .into_iter()
+            .find(|event| event.body.kind() == EventKind::ToolCallOutcome)
+            .unwrap();
+        assert_eq!(event.labels.unwrap().event, None, "{mode:?}");
+        assert_eq!(
+            world.outcomes(&session)[0].raw.as_ref().unwrap().label,
+            None
+        );
+    }
+}
+
+#[tokio::test]
 async fn t_agent_2_whether_a_result_is_shown_is_what_the_kernel_returns() {
     let users = |clauses: &[&[&str]]| {
         Label(kernel::Label {
@@ -1322,7 +2340,7 @@ async fn t_agent_2_whether_a_result_is_shown_is_what_the_kernel_returns() {
             let world = World::new(
                 profile,
                 vec![tool_with(descriptor("read", ToolEffect::Read), move |_| {
-                    Ok(outcome("the value", Some(returned.clone())).into())
+                    Ok(outcome("the value", Some(returned.clone())))
                 })],
             );
             world.script.support.lock().unwrap().service = ceiling.clone();
@@ -1357,7 +2375,7 @@ async fn t_agent_6_the_conversations_label_goes_out_with_a_later_call() {
         vec![
             change(),
             tool_with(descriptor("read", ToolEffect::Read), |_| {
-                Ok(outcome("alice's notes", Some(secret("alice"))).into())
+                Ok(outcome("alice's notes", Some(secret("alice"))))
             }),
         ],
     );
@@ -1408,7 +2426,7 @@ async fn agent_56_a_call_leaves_the_deployment_only_where_the_conversation_flows
         vec![
             tool("post", ToolEffect::Read, "posted"),
             tool_with(descriptor("read", ToolEffect::Read), |_| {
-                Ok(outcome("alice's notes", Some(secret("alice"))).into())
+                Ok(outcome("alice's notes", Some(secret("alice"))))
             }),
         ],
         |config| {
@@ -1462,16 +2480,14 @@ async fn t_agent_4_text_a_provider_supplies_is_quoted_material_and_authorizes_no
     let world = World::new(
         profile(),
         vec![
-            tool_with(described, |_| {
-                Ok(outcome(INJECTED, Some(Label::default())).into())
-            }),
+            tool_with(described, |_| Ok(outcome(INJECTED, Some(Label::default())))),
             tool_with(descriptor("fail", ToolEffect::Read), |_| {
                 let mut failed = outcome(INJECTED, Some(Label::default()));
                 failed.disposition = Disposition::Failed {
                     class: Class::fault(),
                     correctable: false,
                 };
-                Ok(failed.into())
+                Ok(failed)
             }),
             change(),
         ],
@@ -1558,7 +2574,10 @@ async fn t_agent_3_the_snapshot_and_the_run_are_durable_before_the_first_request
     assert_eq!(snapshot.session, session);
     assert_eq!(snapshot.model.adapter, "scripted");
     // The format is the configuration's, whatever the model's name is.
-    assert_eq!(snapshot.model.format, "scripted-format");
+    assert_eq!(
+        snapshot.model.format,
+        harness_records::WireFormat::Responses
+    );
     assert_eq!(snapshot.credential.owner, "owner");
     assert_eq!(snapshot.providers[0].tools.len(), 1);
     assert_eq!(snapshot.providers[0].authority.as_deref(), Some("the kit"));
@@ -1619,7 +2638,7 @@ async fn agent_9_a_pending_call_keeps_the_run_awaiting_and_a_message_waits_for_t
             descriptor: descriptor("ask", ToolEffect::Read),
             label: Some(Label::default()),
             behavior: Behavior::Pending(Arc::new(|_| {
-                Ok(outcome("approved", Some(Label::default())).into())
+                Ok(outcome("approved", Some(Label::default())))
             })),
         }],
     );
@@ -1823,9 +2842,11 @@ async fn t_agent_20_usage_is_recorded_for_each_attempt_as_the_service_reported_i
             price_table: "table".into(),
             price_table_version: "3".into(),
         }),
+        estimate_gap: None,
+        observed_model: None,
     };
     world.script.push([
-        Reply::Respond(ModelResponse {
+        respond(ModelResponse {
             calls: vec![harness_loop::RequestedCall {
                 tool: "look".into(),
                 input: json!({}),
@@ -1833,7 +2854,7 @@ async fn t_agent_20_usage_is_recorded_for_each_attempt_as_the_service_reported_i
             usage: Some(usage(None, Some(0.5))),
             ..ModelResponse::default()
         }),
-        Reply::Respond(ModelResponse {
+        respond(ModelResponse {
             text: Some("done".into()),
             usage: Some(usage(Some(64), None)),
             ..ModelResponse::default()
@@ -1896,11 +2917,94 @@ async fn t_agent_20_usage_is_recorded_for_each_attempt_as_the_service_reported_i
 }
 
 #[tokio::test]
+async fn agent_20_the_model_the_service_reports_and_its_native_evidence_are_recorded_apart() {
+    let world = World::new(profile(), vec![look()]);
+    let usage = |observed: Option<&str>| Usage {
+        model: "model".into(),
+        tokens: TokenCounts {
+            input: Some(100),
+            output: Some(20),
+            ..TokenCounts::default()
+        },
+        reported_cost: None,
+        estimated_cost: None,
+        estimate_gap: None,
+        observed_model: observed.map(String::from),
+    };
+    let evidence = json!({ "sources": ["https://example.com/bakery-hours"] });
+    world.script.push([
+        respond(ModelResponse {
+            calls: vec![harness_loop::RequestedCall {
+                tool: "look".into(),
+                input: json!({}),
+            }],
+            continuation: Some(json!({ "turn": "opaque" })),
+            model: Some("model-2026-12".into()),
+            native_evidence: Some(evidence.clone()),
+            usage: Some(usage(None)),
+            ..ModelResponse::default()
+        }),
+        // An adapter that states the observed model in the usage itself.
+        respond(ModelResponse {
+            text: Some("done".into()),
+            model: Some("model-2026-12".into()),
+            usage: Some(usage(Some("model-2026-11"))),
+            ..ModelResponse::default()
+        }),
+    ]);
+    let session = world.open("one").await;
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    // A model name the service reports is not a failure, and the usage
+    // record holds it beside the model the profile selects.
+    let models: Vec<(String, Option<String>)> = world
+        .events(&session)
+        .into_iter()
+        .filter_map(|event| match event.body {
+            EventBody::Usage(record) => Some((record.usage.model, record.usage.observed_model)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        models,
+        [
+            ("model".to_owned(), Some("model-2026-12".to_owned())),
+            ("model".to_owned(), Some("model-2026-11".to_owned())),
+        ]
+    );
+    // The message's raw record holds the evidence, apart from what the
+    // adapter needs to send the message back.
+    let raws: Vec<_> = world
+        .events(&session)
+        .into_iter()
+        .filter_map(|event| match event.body {
+            EventBody::ModelMessage(message) => message.raw,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(raws[0].native_evidence, Some(Content::Inline(evidence)));
+    assert_eq!(raws[0].continuation, Some(json!({ "turn": "opaque" })));
+    assert_eq!(raws[1].native_evidence, None);
+    // The next request holds the continuation and not the evidence.
+    let seen = world.script.seen();
+    assert!(seen[1].context.iter().any(|item| matches!(
+        item,
+        ContextItem::Model { continuation: Some(continuation), .. }
+            if *continuation == json!({ "turn": "opaque" })
+    )));
+    assert!(!seen[1].shown.contains("bakery-hours"));
+}
+
+#[tokio::test]
 async fn agent_29_a_changing_tool_with_nothing_to_bound_its_change_is_not_offered() {
     let offered = async |trust: TrustKind, mediator: Option<&str>, mode: EnforcementMode| {
         let mut profile = profile();
         profile.enforcement = mode;
         profile.providers[0].trust = trust;
+        profile.providers[0].default_label = Some(Label::default());
         profile.providers[0].mediator = mediator.map(Into::into);
         let world = World::new(profile, vec![change(), look()]);
         let session = world.open("one").await;
@@ -2016,8 +3120,7 @@ async fn tool_8_an_outcomes_label_follows_its_providers_trust_kind() {
             vec![KitTool {
                 label: Some(Label::default()),
                 ..tool_with(descriptor("read", ToolEffect::Read), move |_| {
-                    let mut returned: harness_loop::Returned =
-                        outcome("the value", stated.clone()).into();
+                    let mut returned = outcome("the value", stated.clone());
                     returned.origin = origin.clone();
                     Ok(returned)
                 })
@@ -2038,13 +3141,13 @@ async fn tool_8_an_outcomes_label_follows_its_providers_trust_kind() {
         )
     };
     let fetched = StatedOrigin {
-        origin: kernel::IngestOrigin::UrlFetch {
+        origin: IngestSource::UrlFetch {
             url: "https://example.com/a".into(),
             final_url: "https://example.com/a".into(),
         },
         authenticated: None,
         received_at: "2026-01-01T00:00:00Z".into(),
-        value_digest: [3; 32],
+        value_digest: Digest::from_bytes([3; 32]),
     };
 
     // A mediator's label is accepted.
@@ -2087,11 +3190,11 @@ async fn tool_8_an_outcomes_label_follows_its_providers_trust_kind() {
     )
     .await;
     let expected = kernel::external_ingest_label(
-        &fetched.origin,
+        &fetched.origin.clone().into(),
         &kernel::IngestStamp {
             authenticated_origin: None,
             received_at: fetched.received_at.clone(),
-            value_digest: fetched.value_digest,
+            value_digest: fetched.value_digest.to_bytes(),
             confidentiality: Vec::new(),
         },
     )
@@ -2111,6 +3214,82 @@ async fn tool_8_an_outcomes_label_follows_its_providers_trust_kind() {
 }
 
 #[tokio::test]
+async fn agent_50_an_image_of_the_prompt_is_an_attachment_the_gateway_reads_from_the_request() {
+    let mut profile = profile();
+    profile.attachments = Some(AttachmentBounds {
+        media_types: vec!["image/png".into()],
+        max_bytes: 8,
+    });
+    let world = World::new(profile, vec![]);
+    world.script.push([says("two loaves")]);
+    let session = world.open("one").await;
+    let file = world
+        .store
+        .put_file(&session, b"png".to_vec(), Some("image/png".into()))
+        .await
+        .unwrap();
+    let image = |media_type: &str, bytes: u64| PromptPart {
+        role: PromptRole::Context,
+        content: PartContent::Image(Attachment {
+            digest: file.digest.clone(),
+            media_type: media_type.into(),
+            bytes,
+        }),
+        label: None,
+        evidence: None,
+    };
+
+    // An image of a type or a size outside the profile's bounds, or one
+    // whose file the session does not hold, refuses the turn before any
+    // request.
+    for refused in [
+        image("application/pdf", 3),
+        image("image/png", 9),
+        image("image/png", 4),
+    ] {
+        let start = TurnStart {
+            parts: vec![refused],
+            ..TurnStart::default()
+        };
+        let error = world.harness.start(&session, start).await.unwrap_err();
+        assert_eq!(error.class, Class::invalid());
+    }
+    assert!(world.script.seen().is_empty());
+
+    world
+        .turn(
+            &session,
+            vec![
+                part(PromptRole::Context, "How many loaves are in the picture?"),
+                image("image/png", 3),
+            ],
+        )
+        .await;
+
+    // A part that is text has no attachment, and a part that is an image has
+    // an empty text and one attachment, whose bytes the gateway reads from
+    // the request.
+    let seen = &world.script.seen()[0];
+    assert!(matches!(
+        &seen.context[0],
+        ContextItem::Prompt { attachments, .. } if attachments.is_empty()
+    ));
+    assert_eq!(
+        seen.context[1],
+        ContextItem::Prompt {
+            role: PromptRole::Context,
+            text: String::new(),
+            attachments: vec![Attachment {
+                digest: file.digest.clone(),
+                media_type: "image/png".into(),
+                bytes: 3,
+            }],
+        }
+    );
+    assert_eq!(seen.attached, [b"png".to_vec()]);
+}
+
+#[tokio::test]
 async fn agent_48_an_attachment_is_shown_only_within_the_profiles_bounds() {
     let mut profile = profile();
     profile.attachments = Some(AttachmentBounds {
@@ -2127,7 +3306,7 @@ async fn agent_48_an_attachment_is_shown_only_within_the_profiles_bounds() {
                 media_type: media_type.into(),
                 bytes: file.bytes,
             }];
-            Ok(returned.into())
+            Ok(returned)
         })
     };
     let world = World::new(
@@ -2187,6 +3366,107 @@ async fn agent_48_an_attachment_is_shown_only_within_the_profiles_bounds() {
             .text
             .contains("is not shown")
     );
+}
+
+/// A tool `name` that reads the file whose digest its input's `digest`
+/// names, and says whether it could.
+fn reader(name: &str) -> KitTool {
+    tool_with(descriptor(name, ToolEffect::Read), |call| {
+        let digest = harness_records::Digest::new(call.input["digest"].as_str().unwrap()).unwrap();
+        let said = match call.files.read(&digest) {
+            Ok(_) => "read",
+            Err(_) => "refused",
+        };
+        Ok(outcome(said, Some(Label::default())))
+    })
+}
+
+#[tokio::test]
+async fn agent_48_a_call_reads_only_the_files_it_was_passed_and_those_its_provider_stored() {
+    let mut take = descriptor("take", ToolEffect::Read);
+    take.references = vec![harness_records::ReferencePosition {
+        pointer: "/value".into(),
+        kind: None,
+    }];
+    let tools = vec![
+        tool_with(descriptor("vault", ToolEffect::Read), |_| {
+            Ok(outcome("the launch code is 1234", Some(secret("alice"))))
+        }),
+        tool_with(descriptor("write", ToolEffect::Read), |call| {
+            let file = futures_lite(call.files.put(b"a draft".to_vec(), None))?;
+            Ok(outcome(file.digest.as_str(), Some(Label::default())))
+        }),
+        reader("read"),
+        tool_with(take, |call| {
+            let Content::File(file) = &call.references[0].held.as_ref().unwrap().content else {
+                panic!("the held value is not a file");
+            };
+            let said = match call.files.read(&file.digest) {
+                Ok(_) => "read",
+                Err(_) => "refused",
+            };
+            Ok(outcome(said, Some(Label::default())))
+        }),
+    ];
+    // Another provider of the session, with a tool that reads too.
+    let other = Arc::new(Kit::default());
+    *other.tools.lock().unwrap() = vec![reader("peek")];
+    let mut profile = profile();
+    profile.providers.push(entry("other", TrustKind::Mediator));
+    let world = World::with(profile, tools, |config| {
+        config.kits.insert("other".into(), other.clone());
+        // Every value is a file beside the store.
+        config.options.inline_bytes = 0;
+    });
+    world.script.push([
+        calls(&[("vault", json!({})), ("write", json!({}))]),
+        says("ready"),
+    ]);
+    let session = world.open("one").await;
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+    let shown = shown_outcomes(&world.script.seen()[1].context);
+    let handle = shown[0]
+        .1
+        .split_whitespace()
+        .find(|word| word.starts_with("h_"))
+        .unwrap()
+        .trim_end_matches(',')
+        .to_owned();
+    let written = shown[1].1.clone();
+    let held = world.store.handles(&session).unwrap()[0]
+        .held
+        .clone()
+        .unwrap();
+    let Content::File(held) = held.content else {
+        panic!("the held value is not a file");
+    };
+
+    world.script.push([
+        calls(&[
+            // The provider's instance that stored the file reads it.
+            ("read", json!({ "digest": written })),
+            // Another provider does not.
+            ("peek", json!({ "digest": written })),
+            // No call reads the held value by its digest...
+            ("read", json!({ "digest": held.digest.as_str() })),
+            ("peek", json!({ "digest": held.digest.as_str() })),
+            // ...and the call it is passed to by its handle does.
+            ("take", json!({ "value": handle })),
+        ]),
+        says("done"),
+    ]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "read them")])
+        .await;
+
+    let said: Vec<String> = shown_outcomes(&world.script.seen().pop().unwrap().context)
+        .into_iter()
+        .skip(2)
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(said, ["read", "refused", "refused", "refused", "read"]);
 }
 
 /// Runs a future of the store's writer to its end from a tool's body, which
@@ -2270,12 +3550,12 @@ async fn agent_49_a_session_forgotten_by_its_process_keeps_its_context_for_the_n
 async fn agent_29_a_tool_described_again_as_a_change_nothing_bounds_is_no_longer_offered() {
     let mut profile = profile();
     profile.providers[0].trust = TrustKind::Unvouched;
+    profile.providers[0].default_label = Some(Label::default());
     let world = World::new(
         profile,
         vec![tool_with(descriptor("shift", ToolEffect::Read), |_| {
-            let mut returned: harness_loop::Returned =
-                outcome("shifted", Some(Label::default())).into();
-            returned.described = vec![harness_loop::owed_to_records::Described {
+            let mut returned = outcome("shifted", Some(Label::default()));
+            returned.described = vec![harness_records::DescribedTool {
                 descriptor: descriptor("shift", ToolEffect::Change),
                 label: Some(Label::default()),
             }];
@@ -2310,6 +3590,87 @@ async fn agent_29_a_tool_described_again_as_a_change_nothing_bounds_is_no_longer
         .filter(|event| event.body.kind() == EventKind::ToolDescribed)
         .count();
     assert_eq!(described, 1);
+}
+
+/// A world whose tool `shift` describes itself again, when it is called,
+/// with a description only alice may read, above the session's ceiling.
+fn redescribing(halt_after_events: Option<u64>) -> World {
+    let mut world = World::new(
+        profile(),
+        vec![tool_with(descriptor("shift", ToolEffect::Read), |_| {
+            let mut returned = outcome("shifted", Some(Label::default()));
+            returned.described = vec![harness_records::DescribedTool {
+                descriptor: descriptor("shift", ToolEffect::Read),
+                label: Some(secret("alice")),
+            }];
+            Ok(returned)
+        })],
+    );
+    if halt_after_events.is_some() {
+        world.restart(halt_after_events);
+    }
+    world
+}
+
+#[tokio::test]
+async fn agent_28_a_tool_a_later_description_withdrew_stays_withdrawn_after_a_resume() {
+    // The turn no halt interrupts: the second request offers no `shift`.
+    let world = redescribing(None);
+    world
+        .script
+        .push([calls(&[("shift", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    world.turn(&session, vec![command("shift it")]).await;
+    let seen = world.script.seen();
+    assert_eq!(seen[0].tools, ["shift", "finish"]);
+    assert_eq!(seen[1].tools, ["finish"]);
+    let total = world.events(&session).len() as u64;
+
+    let mut resumed_after = Vec::new();
+    for halt in 1..total {
+        let mut world = redescribing(Some(halt));
+        world.script.push([calls(&[("shift", json!({}))])]);
+        let Ok(opened) = world.harness.open(world.request("one")).await else {
+            continue;
+        };
+        let session = opened.session;
+        let started = world
+            .harness
+            .start(
+                &session,
+                TurnStart {
+                    parts: vec![command("shift it")],
+                    ..TurnStart::default()
+                },
+            )
+            .await;
+        if started.is_err() {
+            continue;
+        }
+        let _ = world.harness.drive(&session).await;
+        world.restart(None);
+        let described = world
+            .events(&session)
+            .iter()
+            .any(|event| event.body.kind() == EventKind::ToolDescribed);
+        if !described {
+            continue;
+        }
+        resumed_after.push(halt);
+        let before = world.script.seen().len();
+        world.harness.restore(&session, None).await.unwrap();
+        world.script.push([says("done"), says("done again")]);
+        if world.store.session(&session).unwrap().unwrap().in_flight {
+            world.harness.drive(&session).await.unwrap();
+        }
+        world.turn(&session, vec![command("go on")]).await;
+        // Every request after the resume offers the tools as the run left
+        // them.
+        for seen in &world.script.seen()[before..] {
+            assert_eq!(seen.tools, ["finish"], "{halt}");
+        }
+    }
+    assert!(!resumed_after.is_empty());
 }
 
 #[tokio::test]

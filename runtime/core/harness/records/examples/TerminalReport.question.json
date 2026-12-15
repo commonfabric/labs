@@ -1,0 +1,92 @@
+{
+  "schema": {
+    "name": "TerminalReport",
+    "revision": 2
+  },
+  "session": "ses_b20c",
+  "turn": "turn_q3",
+  "run": "run_q3",
+  "outcome": {
+    "state": "completed",
+    "message": "Which Friday do you mean?",
+    "ending": "question"
+  },
+  "started": 1797242413000,
+  "ended": 1797242414000,
+  "mode": "disabled",
+  "reduced_assurance": [
+    {
+      "reason": "mode",
+      "mode": "disabled"
+    }
+  ],
+  "usage": {
+    "direct": {
+      "records": 1,
+      "tokens": [
+        {
+          "source": {
+            "adapter": "chat"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 510,
+            "output": 28
+          }
+        }
+      ],
+      "reported_cost": {
+        "total": {
+          "amount": 0.0005,
+          "currency": "USD"
+        }
+      },
+      "estimated_cost": {
+        "total": {
+          "amount": 0.00051,
+          "currency": "USD",
+          "price_table": "deployment-prices",
+          "price_table_version": "2026-12-01"
+        }
+      }
+    },
+    "tool_calls": {
+      "records": 0,
+      "reported_cost": {
+        "absent": "no-records"
+      },
+      "estimated_cost": {
+        "absent": "no-records"
+      }
+    },
+    "with_children": {
+      "records": 1,
+      "tokens": [
+        {
+          "source": {
+            "adapter": "chat"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 510,
+            "output": 28
+          }
+        }
+      ],
+      "reported_cost": {
+        "total": {
+          "amount": 0.0005,
+          "currency": "USD"
+        }
+      },
+      "estimated_cost": {
+        "total": {
+          "amount": 0.00051,
+          "currency": "USD",
+          "price_table": "deployment-prices",
+          "price_table_version": "2026-12-01"
+        }
+      }
+    }
+  }
+}
