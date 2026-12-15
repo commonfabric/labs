@@ -74,6 +74,7 @@ export const limits = [
   "elements",
   "value-bytes",
   "rows",
+  "hops",
 ] as const;
 
 /** A bound that was reached and its value. */

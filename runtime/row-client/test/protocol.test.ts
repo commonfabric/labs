@@ -13,6 +13,7 @@ import {
   type RowMessage,
 } from "../src/mod.ts";
 
+import { limits } from "../src/protocol/outcome.ts";
 import * as abi from "../../core/abi/browser-codec.ts";
 
 describe("protocol", () => {
@@ -138,6 +139,30 @@ describe("protocol", () => {
       generation: 1n,
       reason: { class: "unavailable" },
     }]);
+  });
+
+  it("round-trips every CALL-29 bound with its value", () => {
+    expect([...limits]).toEqual([
+      "event-bytes",
+      "fuel",
+      "commit-pages",
+      "elements",
+      "value-bytes",
+      "rows",
+      "hops",
+    ]);
+    for (const limit of limits) {
+      const message = {
+        kind: "refusal" as const,
+        seq: 1n,
+        subId: 1,
+        requestId: 2,
+        reason: "refused" as const,
+        code: "budget" as const,
+        bound: { limit, value: 1n << 40n },
+      };
+      expect(decodeServerMessage(encodeMessage(message))).toEqual(message);
+    }
   });
 
   it("matches the Rust server vectors byte for byte", async () => {

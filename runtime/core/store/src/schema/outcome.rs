@@ -95,16 +95,19 @@ pub enum Limit {
     ValueBytes = 4,
     /// Rows one read or handler may load from a relation without an index.
     Rows = 5,
+    /// Hops of an event that a rule or another space produced (SERVER-27).
+    Hops = 6,
 }
 
 impl Limit {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::EventBytes,
         Self::Fuel,
         Self::CommitPages,
         Self::Elements,
         Self::ValueBytes,
         Self::Rows,
+        Self::Hops,
     ];
 
     /// The static identifier used by text presentation surfaces.
@@ -116,6 +119,7 @@ impl Limit {
             Self::Elements => "elements",
             Self::ValueBytes => "value-bytes",
             Self::Rows => "rows",
+            Self::Hops => "hops",
         }
     }
 }

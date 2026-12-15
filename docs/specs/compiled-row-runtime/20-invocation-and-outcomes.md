@@ -204,6 +204,7 @@ enum Shown<T> { Value(T), Withheld }
   | `elements` | An array value would hold more elements than a value may |
   | `value-bytes` | The values of one run would hold more bytes than a run may |
   | `rows` | A read or a handler would load more rows of a relation than may be loaded without an index |
+  | `hops` | The hop count of an event produced by a rule or by another space exceeds the hop bound (SERVER-27) |
 
 ### What the sender is shown
 

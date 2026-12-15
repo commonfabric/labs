@@ -211,6 +211,35 @@ fn t_conn_1_matches_every_browser_codec_vector_in_both_directions() {
 }
 
 #[test]
+fn call_29_every_bound_round_trips_with_its_value() {
+    let names = [
+        "event-bytes",
+        "fuel",
+        "commit-pages",
+        "elements",
+        "value-bytes",
+        "rows",
+        "hops",
+    ];
+    assert_eq!(call::Limit::ALL.map(call::Limit::name), names);
+    for (code, limit) in call::Limit::ALL.into_iter().enumerate() {
+        // The code on the wire is the bound's place in the closed list.
+        assert_eq!(limit as usize, code);
+        let message = ServerMessage::Refusal(RefusalMessage {
+            seq: 1,
+            sub_id: 1,
+            request_id: 2,
+            reason: Refusal::Limit {
+                limit,
+                value: 1 << 40,
+            },
+        });
+        let bytes = message.encode().unwrap();
+        assert_eq!(ServerMessage::decode(&bytes).unwrap(), message);
+    }
+}
+
+#[test]
 fn encodes_plan_hashes_in_canonical_order_and_rejects_duplicates() {
     let RowMessage::Client(ClientMessage::Subscribe(mut subscribe)) = vectors().remove(0) else {
         unreachable!()
