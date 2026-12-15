@@ -4,11 +4,12 @@ use super::*;
 
 pub(super) fn evaluate(
     e: &Expr,
+    space: &[u8; 32],
     read: &mut impl FnMut(&Export, Option<Json>) -> Result<Json>,
     slots: &mut Vec<Json>,
 ) -> Result<Json> {
     use Expr::*;
-    let mut eval = |e| evaluate(e, read, slots);
+    let mut eval = |e| evaluate(e, space, read, slots);
     let number = |x: &Json| x.as_f64().ok_or("expected a number");
     let boolean = |x: &Json| x.as_bool().ok_or("expected a boolean");
     Ok(match e {
@@ -16,6 +17,12 @@ pub(super) fn evaluate(
         Bool(b) => json!(b),
         Number(n) => json!(f64::from_bits(n.bits())),
         String(s) => json!(s),
+        MockFile(media, bytes) => json!({
+            "space": space,
+            "hash": content_hash(bytes.as_bytes()),
+            "type": media,
+            "size": bytes.len() as f64,
+        }),
         Slot(i) => slots.get(*i).ok_or("missing expression binding")?.clone(),
         Record(fields) => Json::Object(
             fields
@@ -95,7 +102,7 @@ pub(super) fn evaluate(
             let mut out = vec![];
             for item in eval(list)?.as_array().ok_or("expected list")? {
                 slots.push(item.clone());
-                let x = evaluate(body, read, slots)?;
+                let x = evaluate(body, space, read, slots)?;
                 slots.pop();
                 match op.as_str() {
                     "map" => out.push(x),
@@ -140,6 +147,13 @@ pub(super) fn input_datum(
         TypeDef::Optional { value } => Value::Some(input_datum(plan, *value, v, label, shape)?),
         TypeDef::Bool => Value::Bool(v.as_bool().ok_or_else(fail)?),
         TypeDef::String => Value::Text(v.as_str().ok_or_else(fail)?.into()),
+        TypeDef::Blob => Value::Blob(Box::new(commonfabric_core_store::schema::BlobRef {
+            space: serde_json::from_value(v["space"].clone()).map_err(debug)?,
+            hash: serde_json::from_value(v["hash"].clone()).map_err(debug)?,
+            media_type: v["type"].as_str().ok_or_else(fail)?.into(),
+            size: v["size"].as_f64().ok_or_else(fail)? as u64,
+            upload: None,
+        })),
         TypeDef::Principal => Value::Principal(v.as_str().ok_or_else(fail)?.into()),
         TypeDef::Enum { cases } => {
             let name = Text::from(v.as_str().ok_or_else(fail)?);
@@ -227,6 +241,12 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
             };
             project(plan, inner, v, shape)?
         }
+        Value::Blob(file) => json!({
+            "space": file.space,
+            "hash": file.hash,
+            "type": file.media_type,
+            "size": file.size as f64,
+        }),
         Value::Text(t) | Value::Principal(t) => json!(text(t)),
         Value::Enum(tag) => {
             let TypeDef::Enum { cases } = def else {

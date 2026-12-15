@@ -29,7 +29,6 @@ pub enum Failure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Missing {
     Binding,
-    Space,
     Lease,
     Unreachable,
     Generation,
@@ -205,7 +204,6 @@ pub fn encode_reply(reply: Outcome<RemoteStageResponse>) -> Outcome<Vec<u8>> {
         Err(Refusal) => 0,
         Err(Unavailable(reason)) => match reason {
             Binding => 1,
-            Space => 2,
             Lease => 3,
             Unreachable => 4,
             Generation => 5,
@@ -230,7 +228,6 @@ impl RemoteStageRequest {
         if let [b'C', b'R', b'E', b'R', 1, code] = reply.as_slice() {
             return Err(Unavailable(match code {
                 1 => Binding,
-                2 => Space,
                 3 => Lease,
                 4 => Unreachable,
                 5 => Generation,

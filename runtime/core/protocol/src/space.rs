@@ -1,7 +1,14 @@
-//! Signed genesis and template-free review on an authenticated CRAB session.
+//! Signed genesis and review on an authenticated CRAB session.
 //! The server sequence stays outside the tagged fields on both replies.
 
 use crate::wire::{Reader, Writer};
+
+/// Durable positions for a space and the viewer's optional user partition.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Positions {
+    pub space: u64,
+    pub user: Option<u64>,
+}
 use commonfabric_core_ir::plan::LineageId;
 
 pub const CREATE: u8 = 26;
@@ -183,7 +190,87 @@ impl Created {
     }
 }
 
+/// CLIENT-90 identifies one rendered event in a template's traversal order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TemplateReview {
+    pub owning_row: [u8; 32],
+    pub template_hash: [u8; 32],
+    pub action_node: u32,
+    pub positions: Positions,
+}
+
 impl Review {
+    /// A grant proposed before creation carries the signed genesis as its target.
+    pub fn decode_creation(bytes: &[u8]) -> Option<Create> {
+        let (REVIEW, r) = Reader::message(bytes).ok()? else {
+            return None;
+        };
+        let [id, space, verb, target] = r.fields().ok()?;
+        let create = Create::decode(target)?;
+        (request(id)? == create.request_id
+            && space == create.genesis.space_id
+            && verb == 1u32.to_le_bytes())
+        .then_some(create)
+    }
+
+    pub fn encode_template(&self, instance: [u8; 32], action: TemplateReview) -> Option<Vec<u8>> {
+        if self.request_id == 0 {
+            return None;
+        }
+        let mut target = instance.to_vec();
+        target.extend(action.owning_row);
+        target.extend(action.template_hash);
+        target.extend(action.action_node.to_le_bytes());
+        target.extend(action.positions.space.to_le_bytes());
+        if let Some(user) = action.positions.user {
+            target.extend(user.to_le_bytes());
+        }
+        Writer::message(REVIEW).tagged(&[
+            &self.request_id.to_le_bytes(),
+            &self.space_id,
+            &self.verb_id.to_le_bytes(),
+            &target,
+        ])
+    }
+
+    pub fn decode_pattern(bytes: &[u8]) -> Option<(Self, [u8; 32], Option<TemplateReview>)> {
+        let (REVIEW, r) = Reader::message(bytes).ok()? else {
+            return None;
+        };
+        let [id, space, verb, target] = r.fields().ok()?;
+        let mut r = Reader::payload(target);
+        let instance = r.take(32).ok()?.try_into().ok()?;
+        let action = if r.remaining().is_empty() {
+            None
+        } else {
+            let owning_row = r.take(32).ok()?.try_into().ok()?;
+            let template_hash = r.take(32).ok()?.try_into().ok()?;
+            let action_node = r.u32().ok()?;
+            let space = r.u64().ok()?;
+            let user = if r.remaining().is_empty() {
+                None
+            } else {
+                Some(r.u64().ok()?)
+            };
+            r.finish().ok()?;
+            Some(TemplateReview {
+                owning_row,
+                template_hash,
+                action_node,
+                positions: Positions { space, user },
+            })
+        };
+        Some((
+            Self {
+                request_id: request(id)?,
+                space_id: space.try_into().ok()?,
+                verb_id: u32::from_le_bytes(verb.try_into().ok()?),
+            },
+            instance,
+            action,
+        ))
+    }
+
     /// A pattern review includes its instance so its verb ID cannot be
     /// mistaken for a reserved space verb.
     pub fn encode_pattern(&self, instance: [u8; 32]) -> Option<Vec<u8>> {
@@ -213,7 +300,9 @@ impl Review {
         let (REVIEW, r) = Reader::message(bytes).ok()? else {
             return None;
         };
-        let [id, space, verb] = r.fields().ok()?;
+        let [Some(id), Some(space), Some(verb), None] = r.optional_fields().ok()? else {
+            return None;
+        };
         let verb_id = u32::from_le_bytes(verb.try_into().ok()?);
         matches!(verb_id, 1 | 2 | 4..=6).then_some(Self {
             request_id: request(id)?,

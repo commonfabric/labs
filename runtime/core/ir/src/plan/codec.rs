@@ -201,6 +201,16 @@ pub fn executable_hash(plan: &ExecutablePlan) -> Result<PlanHash> {
     Ok(digest(&encode_executable(plan)?))
 }
 
+/// Hashes the canonical template including its event and disclosure bindings.
+pub fn template_hash(template: &super::TemplateDef) -> Result<[u8; 32]> {
+    let mut writer = Writer {
+        bytes: b"cf-template\0".to_vec(),
+        budget: Budget::default(),
+    };
+    template.write(&mut writer)?;
+    Ok(digest(&writer.bytes).0)
+}
+
 fn digest(bytes: &[u8]) -> PlanHash {
     PlanHash(Sha256::digest(bytes).into())
 }
@@ -447,6 +457,7 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
             | TypeDef::Time
             | TypeDef::Date
             | TypeDef::Opaque
+            | TypeDef::Blob
             | TypeDef::Enum { .. }
             | TypeDef::UnavailableReason
             | TypeDef::Vector { .. } => {}

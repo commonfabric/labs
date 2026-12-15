@@ -2,7 +2,14 @@
 
 import type { JSXElement } from "@commonfabric/api";
 
-import type { InstanceRef, Text, TextRange, Wish } from "./authoring.ts";
+import type {
+  BlobRef,
+  InstanceRef,
+  Principal,
+  Text,
+  TextRange,
+  Wish,
+} from "./authoring.ts";
 
 type ViewChild<Native> =
   | Native
@@ -14,6 +21,7 @@ type NativeProps<Props> =
   & Omit<Props, "key" | "children" | "style">
   & {
     key?: string | number;
+    discloses?: readonly unknown[];
     style?: string | Record<string, string | number>;
   }
   & ("children" extends keyof Props
@@ -51,6 +59,11 @@ export declare namespace JSX {
     Omit<
       NativeIntrinsic,
       | "cf-code-editor"
+      | "cf-file"
+      | "cf-submit-input"
+      | "img"
+      | "audio"
+      | "video"
       | "a"
       | "form"
       | "textarea"
@@ -62,6 +75,30 @@ export declare namespace JSX {
       | "rect"
       | "line"
     > {
+    "cf-file": {
+      name?: string;
+      src?: BlobRef;
+      "oncf-files"?: (
+        event: { files: { file: BlobRef; name: string }[] },
+      ) => void;
+    };
+    img: Omit<NativeIntrinsic["img"], "src"> & { src: string | BlobRef };
+    audio: Omit<NativeIntrinsic["audio"], "src"> & { src: BlobRef };
+    video: Omit<NativeIntrinsic["video"], "src"> & { src: BlobRef };
+    "cf-space-act": {
+      act: "create" | "grant" | "revoke" | "leave" | "delete";
+      verb: string;
+      space?: string;
+      subject?: Principal;
+      role?: string;
+      root?: string;
+      bindings?: readonly { id: number; value: string | number | boolean }[];
+      subjects?: readonly { role: string; subject: Principal }[];
+    };
+    "cf-principal": { value: Principal };
+    "cf-principal-input": {
+      "oncf-change"?: (event: { value: Principal }) => void;
+    };
     "cf-code-editor":
       & Omit<
         NativeIntrinsic["cf-code-editor"],
@@ -94,6 +131,9 @@ export declare namespace JSX {
     circle: ShapeProps & Dimensions<"cx" | "cy" | "r">;
     rect: ShapeProps & Dimensions<"x" | "y" | "width" | "height" | "rx" | "ry">;
     line: ShapeProps & Dimensions<"x1" | "y1" | "x2" | "y2">;
+    "cf-submit-input": NativeIntrinsic["cf-submit-input"] & {
+      onSubmit?: (event: { text: string }) => void;
+    };
     form: NativeIntrinsic["form"] & { onSubmit?: () => void };
     textarea: NativeIntrinsic["textarea"] & {
       onInput?: (event: Event) => void;

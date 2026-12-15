@@ -54,7 +54,10 @@ export async function coldPaint(first: FirstMessage, wasm: WebAssembly.Module) {
       },
     };
   } catch (error) {
-    return { failure: stage + " " + String(error) };
+    const cause = error instanceof Error && error.cause !== undefined
+      ? " (" + String(error.cause) + ")"
+      : "";
+    return { failure: stage + " " + String(error) + cause };
   }
 }
 

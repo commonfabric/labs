@@ -275,3 +275,34 @@ fn a_recompiled_request_keeps_its_locked_site_and_fixed_response_layout() {
     assert!(report.changes.is_empty());
     assert!(!report.kept_sites.is_empty());
 }
+
+#[test]
+fn t_label_38_upgrade_cannot_drop_the_reviewed_membership_policy() {
+    let reviewed = r#"import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
+        type Item = {title:string};
+        type State = {items:TrustedActionWrite<Default<Item[],[]>,typeof append>};
+        const append = handler<{text:string},State>(({text},s)=>{s.items.push({title:text});});
+        export const List = pattern((s:PatternState<State>)=>({
+            [UI]:<cf-submit-input onSubmit={append(s)}/>
+        }));"#;
+    let before = version(reviewed, LockMode::Init, None);
+    let after = version(
+        &reviewed.replace(
+            "TrustedActionWrite<Default<Item[],[]>,typeof append>",
+            "Default<Item[],[]>",
+        ),
+        LockMode::Update,
+        Some(&before.lock),
+    );
+    let current = verify_plan(&before.plan).unwrap();
+    let candidate = verify_plan(&after.plan).unwrap();
+    let locks = LockUpgradeInput {
+        current: &before.lock.upgrade_snapshot().unwrap(),
+        candidate: &after.lock.upgrade_snapshot().unwrap(),
+    };
+    let result = verify_upgrade(&UpgradeCheckInput::new(&current, &candidate, locks));
+    assert!(
+        matches!(result, Err(UpgradeRejection::LoosenedIntegrity(_))),
+        "{result:?}"
+    );
+}

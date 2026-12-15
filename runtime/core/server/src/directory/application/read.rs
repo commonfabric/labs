@@ -31,6 +31,47 @@ pub(crate) struct Read {
 }
 
 impl Read {
+    /// Returns only an actual delivered column of the named subscription.
+    pub(in crate::directory) fn file(
+        &self,
+        sub: u32,
+        at: &crate::directory::files::Location,
+    ) -> Option<&commonfabric_core_store::schema::BlobRef> {
+        if self.instance != at.instance
+            || self
+                .delivery
+                .as_ref()
+                .is_some_and(|d| !d.includes(at.view, at.column))
+        {
+            return None;
+        }
+        let image = self.recipient.views(sub)?;
+        image.iter().find_map(|((id, _), output)| {
+            if id.0 != at.view && !(self.delivery.is_some() && self.slot == *id) {
+                return None;
+            }
+            let row = output.rows.iter().find(|r| {
+                r.id.as_bytes() == &at.row
+                    || (at.row == [0; 32] && output.rows.len() == 1 && self.slot == *id)
+            })?;
+            let mut value = row.fields.get(&at.column)?.value.as_ref()?;
+            use commonfabric_core_store::schema::Value;
+            for index in &at.path {
+                value = match value {
+                    Value::Record(record) => record.get(index)?,
+                    Value::Array(items) => items.get(*index as usize)?.as_ref()?,
+                    Value::Union(tag, Some(item)) if tag == index => item,
+                    _ => return None,
+                };
+            }
+            if let Value::Blob(file) = value {
+                Some(file.as_ref())
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn new(
         peer: &Peer,
         plan: InstancePlan,

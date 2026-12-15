@@ -169,9 +169,11 @@ impl BlobKind {
         match value {
             Value::Text(_) => Some(Self::Text),
             Value::Bytes(_) => Some(Self::Bytes),
-            Value::Record(_) | Value::Union(..) | Value::Array(_) | Value::Vector(_) => {
-                Some(Self::Compound)
-            }
+            Value::Record(_)
+            | Value::Union(..)
+            | Value::Array(_)
+            | Value::Vector(_)
+            | Value::Blob(_) => Some(Self::Compound),
             Value::Opaque(_) => Some(Self::Opaque),
             _ => None,
         }

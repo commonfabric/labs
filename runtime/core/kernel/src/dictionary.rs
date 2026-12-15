@@ -223,6 +223,41 @@ impl LabelDictionary {
         Ok(label.resolved.as_deref().unwrap_or(&class.0))
     }
 
+    /// RULING-PENDING(LABEL-104) Reads one distinct visible subject across
+    /// the projected fields. The observation includes link and control labels.
+    pub fn principal_of<'a>(
+        &mut self,
+        clearance: &Clearance,
+        fields: impl IntoIterator<Item = &'a TimedLabel>,
+        observation: &TimedLabel,
+        represents: bool,
+    ) -> Result<(Option<String>, TimedLabel), KernelFault> {
+        use crate::IntegrityAtom;
+        let mut subject: Option<String> = None;
+        let mut ambiguous = false;
+        let mut result = self.public();
+        for field in fields {
+            result = self.join_ids(&result, field)?;
+            if !self.can_access_id(clearance, field)? {
+                continue;
+            }
+            for atom in self.resolve(field)?.integrity() {
+                let name = match atom {
+                    IntegrityAtom::AuthoredBy { sender, .. } if !represents => sender,
+                    IntegrityAtom::RepresentsPrincipal { subject } if represents => subject,
+                    _ => continue,
+                };
+                if let Some(previous) = &subject {
+                    ambiguous |= previous != name;
+                } else {
+                    subject = Some(name.clone());
+                }
+            }
+        }
+        let label = self.join_ids(&result, observation)?;
+        Ok((subject.filter(|_| !ambiguous), label))
+    }
+
     /// Adds the confidentiality of an observation to an unchanged value.
     pub fn observe(
         &mut self,
@@ -417,6 +452,50 @@ impl LabelDictionary {
 mod tests {
     use super::*;
     use crate::{Atom, Label, make_principal};
+
+    #[test]
+    fn t_label_39_hidden_missing_and_ambiguous_subjects_and_link_labels() {
+        use crate::IntegrityAtom::RepresentsPrincipal;
+        let mut labels = LabelDictionary::new();
+        let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+        let mut field = |name: &str, private| {
+            labels
+                .intern(Label {
+                    confidentiality: if private {
+                        vec![vec![Atom::User("secret".into())]]
+                    } else {
+                        vec![]
+                    },
+                    integrity: if name.is_empty() {
+                        vec![]
+                    } else {
+                        vec![RepresentsPrincipal {
+                            subject: name.into(),
+                        }]
+                    },
+                })
+                .unwrap()
+        };
+        let alice = field("alice", false);
+        let bob = field("bob", false);
+        let private = field("alice", true);
+        let other = field("bob", true);
+        let missing = field("", true);
+        let public = labels.public();
+        let mut get = |fields: Vec<&TimedLabel>, link| {
+            labels.principal_of(&clearance, fields, link, true).unwrap()
+        };
+        let redacted = get(vec![&private], &public);
+        assert_eq!(redacted, get(vec![&other], &public));
+        assert_eq!(redacted, get(vec![&missing], &public));
+        assert_eq!(redacted.0, None);
+        assert_eq!(get(vec![&alice, &bob], &public).0, None);
+        let (name, label) = get(vec![&alice, &alice], &other);
+        assert_eq!(name.as_deref(), Some("alice"));
+        assert!(labels.resolve(&label).unwrap().integrity().is_empty());
+        assert_eq!(labels.can_write_ids(&label, &public), Ok(false));
+        assert_eq!(labels.can_access_id(&clearance, &label), Ok(false));
+    }
 
     fn readers(facts: &[Atom]) -> Label {
         Label {

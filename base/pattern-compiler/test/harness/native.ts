@@ -45,15 +45,22 @@ export async function installBundle(
     stdout: "piped",
     stderr: "piped",
   }).spawn();
-  const writer = child.stdin.getWriter();
-  await writer.write(
-    new TextEncoder().encode(
-      artifacts.map((a) => a.planHash.toHex() + a.planBytes.toHex() + "\n")
-        .join(""),
-    ),
-  );
-  await writer.close();
-  const result = await child.output();
+  const write = async () => {
+    const writer = child.stdin.getWriter();
+    try {
+      await writer.write(
+        new TextEncoder().encode(
+          artifacts.map((a) => a.planHash.toHex() + a.planBytes.toHex() + "\n")
+            .join(""),
+        ),
+      );
+    } catch {
+      // Child stderr reports why the process closed stdin early.
+    } finally {
+      await writer.close().catch(() => {});
+    }
+  };
+  const [result] = await Promise.all([child.output(), write()]);
   if (!result.success) throw new Error(new TextDecoder().decode(result.stderr));
   return Number(new TextDecoder().decode(result.stdout));
 }

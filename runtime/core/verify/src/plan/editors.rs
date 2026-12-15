@@ -87,7 +87,8 @@ impl Schema<'_> {
             EventBindingTarget::FieldRef {
                 reference: Binding::Input { input },
             } => (input, None, None),
-            EventBindingTarget::Handler { handler } => {
+            EventBindingTarget::Handler { handler }
+            | EventBindingTarget::Reviewed { handler, .. } => {
                 let definition = self.handler(handler).ok()?;
                 let effects = &self.function(definition.function).ok()?.effects;
                 let writes = &effects.writes_through_parameters;

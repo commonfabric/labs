@@ -174,6 +174,28 @@ function declarations(ts: typeof TS) {
     ts.forEachChild(n, collect);
   }
   collect(jsx);
+  const rowJsx = parse("base/pattern-language/src/jsx-runtime.ts");
+  function rowControls(n: TS.Node) {
+    if (
+      ts.isPropertySignature(n) && ts.isStringLiteral(n.name) &&
+      ["cf-principal", "cf-principal-input", "cf-space-act"].includes(
+        n.name.text,
+      ) &&
+      n.type && ts.isTypeLiteralNode(n.type)
+    ) {
+      const fields: Record<string, string> = {};
+      for (const field of n.type.members) {
+        if (ts.isPropertySignature(field) && field.type) {
+          fields[field.name.getText().replaceAll('"', "")] =
+            (field.questionToken ? "?" : "") + compact(field.type);
+        }
+      }
+      attrs.set(n.name.text, fields);
+      names.set(n.name.text, n.name.text);
+    }
+    ts.forEachChild(n, rowControls);
+  }
+  rowControls(rowJsx);
   const components = Object.fromEntries([...tags].map(([tag, element]) => {
     const attributes = attrs.get(names.get(tag)!);
     if (!attributes) throw new Error(tag);
@@ -306,6 +328,14 @@ describe("T-LANG-20", () => {
           "$terms": "CfcBinding",
         },
       },
+      "cf-file": {
+        "element": "CFFile",
+        "attributes": {
+          "name": "?string",
+          "oncf-files": "?event",
+          "src": "?BlobRef",
+        },
+      },
       "cf-image-input": {
         "element": "CFImageInput",
         "attributes": {
@@ -385,6 +415,7 @@ describe("T-LANG-20", () => {
       "cf-cfc-label": "CFCFCLabel",
       "cf-code-editor": "CFCodeEditor",
       "cf-custody-answer": "CFCustodyAnswer",
+      "cf-file": "CFFile",
       "cf-image-input": "CFImageInput",
       "cf-profile-badge": "CFProfileBadge",
       "cf-screen": "CFScreen",

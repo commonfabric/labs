@@ -437,6 +437,7 @@ impl BrowserBindings {
     ) -> HostResult<BrowserPolicy> {
         let name = subject(actor.principal);
         let mut policy = BrowserPolicy {
+            viewer_role: role(actor.principal, &self.roots.roles),
             time: time.max(0) as u64 / 1000,
             position: labels.position(),
             inputs: self.installations[&plan.header.lineage].inputs.clone(),
@@ -724,6 +725,11 @@ impl BrowserBindings {
             Some(rule) => rule.handler,
             None => HandlerId(request.target.handler),
         };
+        if plan.interface.owner_handlers.contains(&handler)
+            && role(actor.principal, &self.roots.roles) != Some(Role::Owner)
+        {
+            return decline(ReasonClass::Policy);
+        }
         let message = &request.message;
         let mut resolved = BTreeMap::new();
         for dependency in &message.dependencies {
@@ -1944,6 +1950,14 @@ impl Bindings for BrowserBindings {
                 verified
                     .session_handler(HandlerId(message.handler))
                     .ok_or(ReasonClass::NotFound)?;
+                if verified
+                    .interface
+                    .owner_handlers
+                    .contains(&HandlerId(message.handler))
+                    && role(actor.principal, &roles) != Some(Role::Owner)
+                {
+                    return Err(ReasonClass::Policy);
+                }
             }
             let mut arguments = vec![LoggedArgument {
                 value: message.arguments.clone(),

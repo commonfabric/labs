@@ -131,6 +131,38 @@ struct InstructionCheck<'a, 's, 'p> {
 }
 
 impl Schema<'_> {
+    // The role is a viewer input even when a pure helper reads it.
+    pub fn viewer_reads(&mut self) -> Check {
+        let mut pending = Vec::new();
+        for (index, function) in self.plan.functions.iter().enumerate() {
+            let id = FunctionId(index as u32);
+            if function.body.reads_viewer_role() {
+                self.role_reads[index] = true;
+                pending.push(id);
+            }
+            for callee in &function.calls {
+                self.function(*callee)?;
+                self.callers[callee.0 as usize].push(id);
+            }
+        }
+        while let Some(id) = pending.pop() {
+            require(
+                self.function(id)?.kind == FunctionKind::Pure,
+                InvalidBinding,
+            )?;
+            for &caller in &self.callers[id.0 as usize] {
+                if !std::mem::replace(&mut self.role_reads[caller.0 as usize], true) {
+                    pending.push(caller);
+                }
+            }
+        }
+        for effect in self.plan.effects.values() {
+            self.function(effect.request)?;
+            require(!self.role_reads[effect.request.0 as usize], InvalidRule)?;
+        }
+        Ok(())
+    }
+
     pub fn function_bodies(&self, regexes: &CompiledRegexes) -> Check {
         let mutations = RefCell::new(ArrayMutations::new(self.plan.functions.len()));
         let origins = self.check_bodies(regexes, ArrayAnalysis::Collect(&mutations))?;
@@ -374,6 +406,8 @@ impl<'p> Body<'_, 'p> {
             operation,
             Operation::Embedding { .. }
                 | Operation::ReasonOf { .. }
+                | Operation::PrincipalOf { .. }
+                | Operation::MyRole { .. }
                 | Operation::LabelMeets { .. }
                 | Operation::RequireIntegrity { .. }
         ) {

@@ -25,7 +25,7 @@ mod world;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use machine::Projection;
 pub(crate) use machine::{ExecutionOrigin, QueryInputs, execute};
-pub use value::{Datum, Reference, RowKey, Value};
+pub use value::{Datum, Reference, RowKey, Value, file_evidence};
 pub use world::*;
 
 use commonfabric_core_ir::{identity::Id, plan::*};

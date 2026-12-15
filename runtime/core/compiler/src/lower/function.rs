@@ -724,6 +724,7 @@ impl<'a> Lower<'a, '_> {
             LabelExpr::Dynamic,
         );
         self.sinks.push(Sink {
+            write: true,
             destination: Trace::new(),
             site: site.clone(),
             at: self.graph.error(&f.file, span, "D18", "unknown policy"),
@@ -1665,6 +1666,7 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Bool
             | TypeDef::Enum { .. }
             | TypeDef::Principal
+            | TypeDef::Blob
             | TypeDef::Reference { .. }
                 if matches!(op, Comparison::Equal | Comparison::NotEqual) =>
             {
@@ -1672,6 +1674,8 @@ impl<'a> Lower<'a, '_> {
                     Operation::BoolEq { left, right }
                 } else if matches!(self.plan.types[a.ty.0 as usize], TypeDef::Reference { .. }) {
                     Operation::RefEq { left, right }
+                } else if self.plan.types[a.ty.0 as usize] == TypeDef::Blob {
+                    Operation::BlobEq { left, right }
                 } else if self.plan.types[a.ty.0 as usize] == TypeDef::Principal {
                     let set = f.push(
                         self.ty(TypeDef::Set { element: a.ty }),
@@ -2048,12 +2052,13 @@ impl<'a> Lower<'a, '_> {
                         && v.kind == VariableDeclarationKind::Const
                         && let Expression::CallExpression(c) = e
                         && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
-                        && output
-                            .fields()
-                            .is_some_and(|fields| fields.contains_key("[UI]"))
-                        && self
-                            .applications
-                            .contains_key(&(f.file.clone(), c.span.start))
+                        && (self.sites.contains_key(&(f.file.clone(), c.span.start))
+                            || output
+                                .fields()
+                                .is_some_and(|fields| fields.contains_key("[UI]"))
+                                && self
+                                    .applications
+                                    .contains_key(&(f.file.clone(), c.span.start)))
                     {
                         continue;
                     }

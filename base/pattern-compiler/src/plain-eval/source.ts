@@ -2,11 +2,16 @@
 
 import ts from "typescript";
 
-import { hasIntegrity } from "@commonfabric/pattern-language";
+import {
+  hasIntegrity,
+  myRole,
+  principalOf,
+} from "@commonfabric/pattern-language";
 import {
   checkPlainEvalIntegrity,
   type PlainEvalIntegrityGuard,
   type PlainFieldRead,
+  readPlainPrincipal,
 } from "@commonfabric/pattern-language/plain-eval";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
@@ -176,7 +181,7 @@ const transformExpression: ts.TransformerFactory<ts.SourceFile> =
     let checker: ts.TypeChecker | undefined;
     const collectLocalChecks = (node: ts.Node): void => {
       if (
-        ts.isCallExpression(node) && node.arguments.length === 1 &&
+        ts.isCallExpression(node) && [1, 2].includes(node.arguments.length) &&
         ts.isIdentifier(unwrapExpression(node.expression))
       ) {
         const argument = unwrapExpression(node.arguments[0]);
@@ -286,26 +291,32 @@ const transformExpression: ts.TransformerFactory<ts.SourceFile> =
           ))],
         );
       }
-      if (ts.isIdentifier(callee) && visited.arguments.length === 1) {
+      if (
+        ts.isIdentifier(callee) && [1, 2].includes(visited.arguments.length)
+      ) {
         const read = fieldRead(visited.arguments[0]);
         const capture = ts.isCallExpression(node)
           ? localChecks.get(node)
           : undefined;
         const source = read === undefined ? capture : captureRead(read);
         if (source !== undefined) {
+          const principal = visited.arguments.length === 2;
           return factory.createConditionalExpression(
             factory.createStrictEquality(
               callee,
-              factory.createPropertyAccessExpression(helpers, "hasIntegrity"),
+              factory.createPropertyAccessExpression(
+                helpers,
+                principal ? "principalOf" : "hasIntegrity",
+              ),
             ),
             undefined,
             factory.createCallExpression(
               factory.createPropertyAccessExpression(
                 helpers,
-                "checkFieldIntegrity",
+                principal ? "fieldPrincipal" : "checkFieldIntegrity",
               ),
               undefined,
-              [source],
+              principal ? [source, visited.arguments[1]] : [source],
             ),
             undefined,
             visited,
@@ -361,6 +372,12 @@ export function evaluatePlainSource<Inputs extends readonly unknown[]>(
       add,
       compare,
       sortArguments,
+      myRole,
+      principalOf,
+      fieldPrincipal: (
+        { value, origin }: FieldValue,
+        kind: Parameters<typeof principalOf>[1],
+      ) => readPlainPrincipal(value, kind, origin),
       hasIntegrity,
       readField,
       checkFieldIntegrity,

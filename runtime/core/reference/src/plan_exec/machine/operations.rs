@@ -75,7 +75,7 @@ impl Machine<'_, '_, '_> {
                 };
                 Value::Bool(!value)
             }
-            BoolEq { left, right } | EnumEq { left, right } => {
+            BoolEq { left, right } | EnumEq { left, right } | BlobEq { left, right } => {
                 Value::Bool(self.arg(frame, *left)?.value == self.arg(frame, *right)?.value)
             }
             RefEq { left, right } => {
@@ -183,7 +183,7 @@ impl Machine<'_, '_, '_> {
                     return Err(RunFault::InvalidValue.into());
                 };
                 if let Some(field) = fields.get(field) {
-                    return self.select(field.clone());
+                    return self.select_field(field);
                 } else {
                     Value::Undefined
                 }
@@ -277,6 +277,46 @@ impl Machine<'_, '_, '_> {
             | SetValues { .. }
             | SetClear { .. } => return self.keyed(frame, instruction),
             RowScan { relation } => self.scan_references(*relation)?,
+            RowProbe {
+                relation,
+                row,
+                field,
+                ..
+            } => {
+                let link = self.arg(frame, *row)?;
+                let key = Self::row_key(&link)?;
+                if key.relation != *relation {
+                    return Err(RunFault::InvalidValue.into());
+                }
+                // The reference interpreter has only local, loaded relations.
+                self.read_field(key, *field, &link)?;
+                Value::Bool(false)
+            }
+            MyRole { .. } => Value::Reason(UnavailableReason::Refused),
+            PrincipalOf { values, kind } => {
+                let fields = self.args(frame, values)?;
+                let observed = self.operation_label()?;
+                let (subject, label) = self.labels.principal_of(
+                    self.environment.clearance,
+                    fields.iter().map(|v| &v.label),
+                    &observed,
+                    *kind == atom_kind::REPRESENTS_PRINCIPAL,
+                )?;
+                let result = if let Some(reason) = fields.iter().find_map(|v| match *v.value {
+                    Value::Reason(r) => Some(r),
+                    _ => None,
+                }) {
+                    Value::Reason(reason)
+                } else if let Some(name) = subject {
+                    let principal = Value::Principal(Text::from(name.as_str()));
+                    self.allocate_value(&principal)?;
+                    Value::Some(Datum::new(principal, label.clone()))
+                } else {
+                    Value::Undefined
+                };
+                self.allocate_value(&result)?;
+                return Ok(Some(Slot::immutable(Datum::new(result, label))));
+            }
             RowResolve { relation, row } => {
                 let link = self.arg(frame, *row)?;
                 let key = Self::row_key(&link)?;
@@ -334,7 +374,7 @@ impl Machine<'_, '_, '_> {
                 let link = self.arg(frame, *row)?;
                 if let Value::Record(fields) = &*link.value {
                     return match fields.get(&field.0) {
-                        Some(value) => self.select(value.clone()),
+                        Some(value) => self.select_field(value),
                         None => self.result(Value::Undefined, false).map(Some),
                     };
                 }
@@ -552,6 +592,17 @@ impl Machine<'_, '_, '_> {
             LabelMeets { value, requirement } => {
                 let value = self.arg(frame, *value)?;
                 Value::Bool(self.meets_requirement(*requirement, &value.label)?)
+            }
+            BlobType { value } | BlobSize { value } => {
+                let input = self.arg(frame, *value)?;
+                let Value::Blob(file) = &*input.value else {
+                    return Err(RunFault::InvalidValue.into());
+                };
+                if matches!(instruction.operation, BlobType { .. }) {
+                    Value::Text(file.2.clone())
+                } else {
+                    Value::Number(Number::new(file.3 as f64))
+                }
             }
             ContextNumber { value } => {
                 let value = self.arg(frame, *value)?;

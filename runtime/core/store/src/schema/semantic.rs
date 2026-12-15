@@ -31,6 +31,7 @@ pub(super) enum SemanticType {
     Date,
     Principal,
     Opaque,
+    Blob,
     Enum(BTreeMap<u32, Vec<u8>>),
     UnavailableReason,
     Vector(VectorKind),
@@ -91,6 +92,18 @@ impl FieldTypeShape {
 }
 
 impl SemanticType {
+    pub(super) fn can_hold_files(&self) -> bool {
+        match self {
+            Self::Blob => true,
+            Self::Array(ty) | Self::Optional(ty) => ty.can_hold_files(),
+            Self::Record(fields) | Self::Row(fields) => {
+                fields.values().any(|f| f.ty.can_hold_files())
+            }
+            Self::Union(cases) => cases.values().any(Self::can_hold_files),
+            _ => false,
+        }
+    }
+
     fn resolve(
         plan: &ExecutablePlan,
         id: TypeId,
@@ -125,6 +138,7 @@ impl SemanticType {
             TypeDef::Date => Self::Date,
             TypeDef::Principal => Self::Principal,
             TypeDef::Opaque => Self::Opaque,
+            TypeDef::Blob => Self::Blob,
             TypeDef::Enum { cases } => Self::Enum(
                 cases
                     .iter()
@@ -274,6 +288,7 @@ impl SemanticType {
                 .all(|value| ty.matches_at(value.as_ref(), ancestors, depth + 1)),
             (Self::Enum(cases), Some(Value::Enum(tag))) => cases.contains_key(tag),
             (Self::UnavailableReason, Some(Value::Enum(tag))) => *tag < 5,
+            (Self::Blob, Some(Value::Blob(_))) => true,
             (Self::Vector(_), Some(Value::Vector(_))) => true,
             (Self::Decimal(expected), Some(Value::Decimal { scale, .. })) => expected == scale,
             (Self::Unit, Some(Value::Unit))

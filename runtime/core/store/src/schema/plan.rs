@@ -26,6 +26,9 @@ CREATE INDEX IF NOT EXISTS anchor_source ON text_anchors(source);
 ";
 
 pub(crate) const METADATA: &str = r"
+CREATE TABLE IF NOT EXISTS file_refs (hash BLOB PRIMARY KEY, holds INTEGER NOT NULL CHECK(holds >= 0),
+    removed INTEGER) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS file_claims (id BLOB PRIMARY KEY, holds INTEGER NOT NULL CHECK(holds>=0)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS partitions (part INTEGER PRIMARY KEY, principal BLOB NOT NULL,
     position INTEGER NOT NULL);
@@ -187,6 +190,12 @@ impl Field {
 }
 
 impl Schema {
+    pub(crate) fn can_hold_files(&self) -> bool {
+        self.fields
+            .values()
+            .any(|field| field.shape.ty.can_hold_files())
+    }
+
     pub(crate) fn table(&self, key: RelationKey) -> String {
         let base = table(key);
         match self.generation {

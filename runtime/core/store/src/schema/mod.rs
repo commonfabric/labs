@@ -23,6 +23,18 @@ use commonfabric_core_oplib::text::Text;
 #[cfg(any(feature = "server", test))]
 use serde::{Deserialize, Serialize};
 
+/// Durable codes in increasing order of authority (SPACE-10).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+#[repr(u8)]
+pub enum Role {
+    /// RULING-PENDING(SPACE-10). Admission as a sender requires `sender_role`.
+    Sender = 0,
+    Reader = 1,
+    Writer = 2,
+    Owner = 3,
+}
+
 /// A relation identifier within its plan lineage.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RelationKey {
@@ -36,6 +48,26 @@ pub enum Index {
     Declared(u32),
     Inverse(u32),
     Owner,
+}
+
+/// Server evidence retained with the reference through copies and recovery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(any(feature = "server", test), derive(Serialize, Deserialize))]
+pub struct Upload {
+    pub id: [u8; 32],
+    pub received_at: u64,
+}
+
+/// A file's opaque content identity, scoped to its originating store.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(any(feature = "server", test), derive(Serialize, Deserialize))]
+pub struct BlobRef {
+    pub space: [u8; 32],
+    pub hash: [u8; 32],
+    pub media_type: String,
+    pub size: u64,
+    /// Omitted from client projections and from language equality.
+    pub upload: Option<Box<Upload>>,
 }
 
 /// A present row value. Missing fields are omitted from records and rows.
@@ -65,6 +97,7 @@ pub enum Value {
         Vec<Option<Value>>,
     ),
     Vector(Vec<u32>),
+    Blob(Box<BlobRef>),
     /// A reference or scalar whose canonical bytes are supplied by its type.
     Opaque(#[cfg_attr(any(feature = "server", test), serde(with = "serde_bytes"))] Vec<u8>),
 }

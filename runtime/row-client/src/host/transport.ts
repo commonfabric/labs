@@ -8,6 +8,7 @@ import {
   decodeClientMessage,
   decodeControl,
   decodeServerMessage,
+  decodeSpaceMessage,
   encodeControl,
   encodeMessage,
   type EndSession,
@@ -15,6 +16,15 @@ import {
   type SubscribeMessage,
   type Welcome,
 } from "../protocol/mod.ts";
+
+/** A nonce advances the same delivery sequence as subscribed frames. */
+export function decodeRowDelivery(bytes: Bytes) {
+  const message = decodeServerMessage(bytes);
+  if (message.kind !== "unknown" || message.tag !== 29) return message;
+  const reply = decodeSpaceMessage(bytes);
+  if (reply.kind !== "nonce") throw new TypeError("Expected a review nonce");
+  return reply;
+}
 
 /** Credentials and capabilities fixed for the lifetime of a socket. */
 export interface SessionOptions {
@@ -429,7 +439,7 @@ export class WebSocketRowTransport implements RowTransport {
   }
 
   #receive(bytes: Bytes) {
-    const m = decodeServerMessage(bytes);
+    const m = decodeRowDelivery(bytes);
     if (m.kind === "unknown" || m.seq <= this.#last) return;
     this.#last = m.seq;
     const updates = m.kind === "first"

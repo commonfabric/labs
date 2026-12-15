@@ -112,8 +112,35 @@ impl Live {
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
         for (id, edges) in targets {
-            let target = self.instance_plan(peer, *id.as_bytes(), None)?;
             current.dependencies.insert(*id.as_bytes());
+            let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
+                for (row, field, interface) in edges {
+                    let occurrence = &host.world.rows[&row];
+                    let mark = current
+                        .labels
+                        .join_ids(&occurrence.existence, &occurrence.fields[&field].label)
+                        .ok()?;
+                    let contract = d.plan.interface.requires.get(&interface)?;
+                    for export in
+                        std::iter::once(None).chain(contract.outputs.keys().copied().map(Some))
+                    {
+                        host.world.member_unavailable.insert(
+                            (id, interface, export),
+                            commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
+                        );
+                    }
+                }
+                continue;
+            };
+            if installed.plan.reads_viewer_role() {
+                host.world.instance_roles.insert(
+                    id,
+                    (
+                        current.session.principal.as_str().into(),
+                        self.core.role(peer.session.principal)?,
+                    ),
+                );
+            }
             if edges.iter().all(|(_, _, interface)| {
                 d.plan
                     .interface
@@ -222,6 +249,9 @@ impl Live {
                         &name,
                         &mut counters,
                     ) else {
+                        host.world
+                            .member_unavailable
+                            .insert((id, interface, Some(export)), flag(true));
                         continue;
                     };
                     if let Some(input) = input {
@@ -297,6 +327,8 @@ use commonfabric_core_store::{
 
 #[derive(Default)]
 pub(super) struct Effects {
+    pub removed_owners: Vec<Id>,
+    pub file_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
     pub child: Option<Child>,
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
@@ -320,12 +352,19 @@ impl Effects {
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
-        if self.flags.is_empty() && self.child.is_none() && self.patterns.is_empty() {
+        if self.flags.is_empty()
+            && self.removed_owners.is_empty()
+            && self.child.is_none()
+            && self.patterns.is_empty()
+        {
             return Ok(());
         }
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
             return Ok(());
         };
+        for &owner in &self.removed_owners {
+            writer.remove_owned(owner)?;
+        }
         for (lineage, pattern) in &self.patterns {
             pattern.save(writer, *lineage)?;
         }

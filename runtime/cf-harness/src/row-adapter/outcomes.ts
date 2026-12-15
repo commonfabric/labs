@@ -51,6 +51,8 @@ export function modelValue(
       };
     case "vector":
       return value.bits;
+    case "blob":
+      return { type: value.mediaType, size: value.size.toString() };
     case "opaque":
     case "bytes":
       return [...value.value];

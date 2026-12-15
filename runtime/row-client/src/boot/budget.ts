@@ -2,8 +2,9 @@
 
 /** Use the proposed CLIENT-61 tail budget for startup pending a narrower limit. */
 export const ceilings = {
-  js: 150_000,
-  decodedJs: 500_000,
+  // Real Lit cf-* components replaced the placeholder stubs in components.ts.
+  js: 220_000,
+  decodedJs: 750_000,
   wasm: 250_000,
   startMs: 150,
 };

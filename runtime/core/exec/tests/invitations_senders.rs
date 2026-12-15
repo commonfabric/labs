@@ -966,6 +966,20 @@ fn t_share_9_senders_see_only_their_own_outcomes_and_explicitly_named_rows() {
 }
 
 #[test]
+fn t_share_13_demoted_owner_is_refused_at_commit() {
+    let dir = Fixture::new();
+    let mut s = dir.create(SPACE, true);
+    committed(&reviewed(&mut s, A, 1, Grant(Principal(C), Owner)));
+    assert!(s.admits_verb(C, Some(Owner)));
+    committed(&reviewed(&mut s, A, 2, Grant(Principal(C), Writer)));
+    assert!(!s.admits_verb(C, Some(Owner)));
+    assert_eq!(
+        s.check_sender_commit(C, Some(Owner), [], |_, _| true),
+        Err(Policy)
+    );
+}
+
+#[test]
 fn t_share_10_every_write_needs_a_current_owner_at_commit() {
     let dir = Fixture::new();
     let mut s = dir.create(SPACE, true);

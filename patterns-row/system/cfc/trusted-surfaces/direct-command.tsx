@@ -8,7 +8,7 @@ import {
   handler,
   pattern,
   type PatternState,
-  type TrustedActionWrite,
+  type TrustedActionWriteWithIntegrity,
   UI,
   type Verb,
   type WriteAuthorizedBy,
@@ -34,27 +34,30 @@ export type TrustedDirectCommandSurfaceInput = {
   commandInput: Default<string, "">;
 
   /** Snapshot committed by `captureCommand`. */
-  capturedCommand: TrustedActionWrite<
+  capturedCommand: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof captureTrustedDirectCommand,
     typeof CAPTURE_COMMAND_ACTION,
-    typeof TRUSTED_DIRECT_COMMAND_SURFACE
+    typeof TRUSTED_DIRECT_COMMAND_SURFACE,
+    [typeof TRUSTED_DIRECT_COMMAND_SURFACE]
   >;
 
   /** Snapshot committed by `prepareBrief`. */
-  preparedBrief: TrustedActionWrite<
+  preparedBrief: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof prepareTrustedResearchBrief,
     typeof PREPARE_BRIEF_ACTION,
-    typeof TRUSTED_DIRECT_COMMAND_SURFACE
+    typeof TRUSTED_DIRECT_COMMAND_SURFACE,
+    [typeof TRUSTED_DIRECT_COMMAND_SURFACE]
   >;
 
   /** Snapshot committed by `authorizeSend`. */
-  authorizedSend: TrustedActionWrite<
+  authorizedSend: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof commitTrustedResearchSend,
     typeof AUTHORIZE_SEND_ACTION,
-    typeof TRUSTED_DIRECT_COMMAND_SURFACE
+    typeof TRUSTED_DIRECT_COMMAND_SURFACE,
+    [typeof TRUSTED_DIRECT_COMMAND_SURFACE]
   >;
 
   /** Capturing a command invalidates the previous brief without writing it. */

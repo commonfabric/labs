@@ -297,12 +297,49 @@ pub(super) fn declarations<'a>(
             }
         }
         let mut applications = Map::new();
+        let mut sites = Map::new();
         let span = body.body.span;
+        let static_application = |position: &(String, u32)| {
+            graph.facts.applications.get(position).is_some_and(|key| {
+                let Some(Expression::CallExpression(call)) = graph.initializer(key) else {
+                    return false;
+                };
+                matches!(graph.operation(&key.0,call),Ok(Ty::Author(n)) if n=="pattern")
+            })
+        };
+        for ((file, start, _), (_, ty, _)) in graph
+            .facts
+            .calls
+            .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
+        {
+            let position = (file.clone(), *start);
+            if !matches!(ty, Ty::Pattern(..)) || static_application(&position) {
+                continue;
+            }
+            let site = format!("{root}/call:{}", sites.len());
+            decl.derived_sites.push(site.clone());
+            sites.insert(position, site);
+        }
+        for (position, _) in graph
+            .facts
+            .slots
+            .range((body_file.clone(), span.start)..(body_file.clone(), span.end))
+        {
+            if static_application(position) {
+                continue;
+            }
+            let site = format!("{root}/slot:{}", sites.len());
+            decl.derived_sites.push(site.clone());
+            sites.insert(position.clone(), site);
+        }
         for ((_, start), key) in graph
             .facts
             .applications
             .range((body_file.clone(), span.start)..(body_file.clone(), span.end))
         {
+            if sites.contains_key(&(body_file.clone(), *start)) {
+                continue;
+            }
             let Some(Expression::CallExpression(target)) = graph.initializer(key) else {
                 return Err(graph.error(
                     &body_file,
@@ -426,7 +463,6 @@ pub(super) fn declarations<'a>(
             }
         }
         let mut handlers = vec![];
-        let mut sites = Map::new();
         let mut requests = 0;
         for ((module, start, _), (call, op, _)) in graph
             .facts

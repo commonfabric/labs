@@ -50,6 +50,10 @@ pub fn values(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
             })?;
             blob_out(write, bytes)
         }
+        Value::Blob(file) => {
+            write.byte(14)?;
+            super::write_file(write, file)
+        }
         Value::Ref(value) => {
             write.byte(6)?;
             write.bytes(value)

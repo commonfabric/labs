@@ -8,7 +8,7 @@ import {
   handler,
   pattern,
   type PatternState,
-  type TrustedActionWrite,
+  type TrustedActionWriteWithIntegrity,
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
@@ -36,19 +36,21 @@ export type TrustedAudiencePublishSurfaceInput = {
   publishBody: Default<string, "">;
 
   /** Snapshot committed by `prepareAudiencePublish`. */
-  preparedAudiencePublish: TrustedActionWrite<
+  preparedAudiencePublish: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof prepareTrustedAudiencePublish,
     typeof PREPARE_AUDIENCE_PUBLISH_ACTION,
-    typeof TRUSTED_AUDIENCE_PUBLISH_SURFACE
+    typeof TRUSTED_AUDIENCE_PUBLISH_SURFACE,
+    [typeof TRUSTED_AUDIENCE_PUBLISH_SURFACE]
   >;
 
   /** Snapshot committed by `publishAudiencePost`. */
-  publishedAudiencePost: TrustedActionWrite<
+  publishedAudiencePost: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof commitTrustedAudiencePublish,
     typeof PUBLISH_AUDIENCE_POST_ACTION,
-    typeof TRUSTED_AUDIENCE_PUBLISH_SURFACE
+    typeof TRUSTED_AUDIENCE_PUBLISH_SURFACE,
+    [typeof TRUSTED_AUDIENCE_PUBLISH_SURFACE]
   >;
 };
 

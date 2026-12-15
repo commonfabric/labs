@@ -113,11 +113,13 @@ export async function* reviewRows(
   description: Described,
   instance: string,
   view: number,
+  parameters: Bytes = new Uint8Array(),
 ) {
   let cursor: Bytes = new Uint8Array();
   const seen = new Set<string>();
   for (;;) {
     const rows = await driver.read(view, {
+      parameters,
       instance,
       window: { count: 1024, cursor },
     }, description);
@@ -175,6 +177,59 @@ function followLabel(
   return parts.join(" · ");
 }
 
+/** Checks the current role even for a grant to an existing owner. */
+export async function reviewMembership(
+  driver: DeviceConnection["driver"],
+  description: Described,
+  instance: string,
+  name: string,
+  next?: string,
+) {
+  const details = [name];
+  let owner = false;
+  for await (const row of reviewRows(driver, description, instance, 3)) {
+    const subject = row.fields.get(1)?.value, role = row.fields.get(2)?.value;
+    if (subject?.kind !== "bytes" || role?.kind !== "enum") {
+      throw new Error("Invalid member");
+    }
+    if (
+      (subject.value.length ? didFromDigest(subject.value) : "Everyone") !==
+        name
+    ) continue;
+    owner = roles[role.value] === "owner";
+    details.push("Current role: " + roles[role.value]);
+    break;
+  }
+  details.push(next ? "New role: " + next : "Remove membership");
+  if (owner) {
+    const view = description.exports.find((e) =>
+      e.kind !== "verb" && e.name === "follows"
+    );
+    const labels = [];
+    if (view) {
+      for await (
+        const row of reviewRows(driver, description, instance, view.id)
+      ) {
+        const label = followLabel(row, name);
+        if (label) labels.push(label);
+      }
+    }
+    if (labels.length) {
+      details.push(
+        "These follows will continue running after this owner leaves or is demoted unless an owner unfollows them.",
+      );
+      for (const label of labels) details.push("• " + label);
+    } else if (view) {
+      details.push("No active follows recorded by this owner.");
+    } else {
+      details.push(
+        "This space does not list follows. Any active follows continue unless an owner unfollows them.",
+      );
+    }
+  }
+  return details.join("\n");
+}
+
 /** Shows owner-only member and invitation lists with the corresponding actions. */
 export async function membersPanel(
   panel: HTMLElement,
@@ -217,52 +272,8 @@ export async function membersPanel(
     return rows.edits.filter((r) => r.kind === "update").map((r) => r.fields);
   }
 
-  /** Checks the current role even for a grant to an existing owner. */
-  async function membershipReview(name: string, next?: string) {
-    const details = [name];
-    let owner = false;
-    for await (const row of reviewRows(driver, description, instance, 3)) {
-      const subject = row.fields.get(1)?.value, role = row.fields.get(2)?.value;
-      if (subject?.kind !== "bytes" || role?.kind !== "enum") {
-        throw new Error("Invalid member");
-      }
-      if (
-        (subject.value.length ? didFromDigest(subject.value) : "Everyone") !==
-          name
-      ) continue;
-      owner = roles[role.value] === "owner";
-      details.push("Current role: " + roles[role.value]);
-      break;
-    }
-    details.push(next ? "New role: " + next : "Remove membership");
-    if (owner) {
-      const view = description.exports.find((e) =>
-        e.kind !== "verb" && e.name === "follows"
-      );
-      const labels = [];
-      if (view) {
-        for await (
-          const row of reviewRows(driver, description, instance, view.id)
-        ) {
-          const label = followLabel(row, name);
-          if (label) labels.push(label);
-        }
-      }
-      if (labels.length) {
-        details.push(
-          "These follows will continue running after this owner leaves or is demoted unless an owner unfollows them.",
-        );
-        for (const label of labels) details.push("• " + label);
-      } else if (view) {
-        details.push("No active follows recorded by this owner.");
-      } else {
-        details.push(
-          "This space does not list follows. Any active follows continue unless an owner unfollows them.",
-        );
-      }
-    }
-    return details.join("\n");
-  }
+  const membershipReview = (name: string, next?: string) =>
+    reviewMembership(driver, description, instance, name, next);
 
   for (const fields of await listing(3)) {
     const subject = fields.get(1)?.value, role = fields.get(2)?.value;

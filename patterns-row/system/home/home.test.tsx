@@ -227,3 +227,41 @@ export const selection =
       visitor.sees(home.profile, undefined),
     ];
   });
+
+/** Only the creator's devices can see or advance a pending room run. */
+export const roomCreation =
+  test("T-SHARE-14 resumes one room run across Home sessions", (t) => {
+    const owner = t.owner("Owner");
+    const visitor = t.writer("Visitor");
+    const home = Home({ owner });
+    const second = owner.session("Other device");
+    return [
+      visitor.sends(home.startSpaceAct, {
+        runId: "one",
+        proposal: "signed genesis",
+      }).refused("policy"),
+      owner.sees(home.pendingSpaceActs, []),
+      owner.sends(home.startSpaceAct, {
+        runId: "one",
+        proposal: "signed genesis",
+      }),
+      owner.sends(home.startSpaceAct, {
+        runId: "one",
+        proposal: "signed genesis",
+      }),
+      second.sees(home.pendingSpaceActs, [{
+        runId: "one",
+        proposal: "signed genesis",
+      }]),
+      visitor.sends(home.acknowledgeSpaceAct, { runId: "one", step: "grant/A" })
+        .refused("policy"),
+      second.sends(home.acknowledgeSpaceAct, { runId: "one", step: "grant/A" }),
+      second.sends(home.acknowledgeSpaceAct, { runId: "one", step: "grant/A" }),
+      owner.sees(home.spaceActReceipts, [{ runId: "one", step: "grant/A" }]),
+      second.sends(home.acknowledgeSpaceAct, {
+        runId: "one",
+        step: "complete",
+      }),
+      owner.sees(home.pendingSpaceActs, []),
+    ];
+  });

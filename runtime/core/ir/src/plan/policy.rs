@@ -21,6 +21,8 @@ pub mod atom_kind {
     pub const UI_ACTION: u32 = 9;
     pub const ADD_INTEGRITY: u32 = 10;
     pub const MODULE_POLICY: u32 = 11;
+    // RULING-PENDING(LANG-121) A reviewed writer names only its handler.
+    pub const REVIEWED_HANDLER: u32 = 12;
     pub const POLICY_CERTIFIED: u32 = 0x8000_0000;
 }
 

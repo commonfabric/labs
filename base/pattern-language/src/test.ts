@@ -1,6 +1,6 @@
 /** Authoring declarations for native compiled-row pattern tests (LIFE-83). */
 
-import type { InstanceRef, Principal, Verb } from "./authoring.ts";
+import type { BlobRef, InstanceRef, Principal, Verb } from "./authoring.ts";
 
 declare const step: unique symbol;
 declare const selector: unique symbol;
@@ -147,6 +147,9 @@ export declare function control(
 
 /** Requires the stated rows in any order and allows other rows. */
 export declare function including<T>(rows: readonly T[]): Included<T>;
+
+/** A test-space reference to UTF-8 content for exercising file handlers. */
+export declare function mockFile(mediaType: string, content: string): BlobRef;
 
 /** Supplies one queued reply, in connector wire order, to a test sink. */
 export declare function mock(

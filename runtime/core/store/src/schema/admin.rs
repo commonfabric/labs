@@ -38,17 +38,7 @@ pub enum Subject {
     Everyone,
 }
 
-/// Durable codes in increasing order of authority (SPACE-10).
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
-#[repr(u8)]
-pub enum Role {
-    /// RULING-PENDING(SPACE-10). Admission as a sender requires `sender_role`.
-    Sender = 0,
-    Reader = 1,
-    Writer = 2,
-    Owner = 3,
-}
+pub use super::Role;
 
 /// Trusted surface covered by the verified gesture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

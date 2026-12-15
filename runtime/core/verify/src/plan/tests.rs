@@ -225,6 +225,37 @@ fn mutation(
     assert_rejection(verify_plan(&changed).unwrap_err(), expected);
 }
 
+#[test]
+fn t_share_13_rejects_ambiguous_or_missing_role_targets() {
+    let mut plan = fixture();
+    plan.interface.owner_handlers.insert(HANDLE);
+    mutation(&plan, FunctionSignature, |plan| {
+        plan.interface.sender_handlers.insert(HANDLE);
+    });
+    let absent = HandlerId(u32::MAX);
+    mutation(&plan, UnknownHandler(absent), |plan| {
+        plan.interface.owner_handlers.insert(absent);
+    });
+}
+
+#[test]
+fn t_lang_26_rejects_a_role_instruction_in_a_handler() {
+    mutation(&fixture(), InvalidBinding, |plan| {
+        let handler = plan
+            .functions
+            .iter_mut()
+            .find(|f| f.kind == FunctionKind::Handler)
+            .unwrap();
+        handler.body.instructions.push(instruction(
+            Some(STRING),
+            Operation::MyRole {
+                viewer: ValueId(0),
+                reference: None,
+            },
+        ));
+    });
+}
+
 fn add_read(plan: &mut ExecutablePlan) {
     let signature = TypeId(plan.types.len() as u32);
     plan.types.push(TypeDef::Signature {

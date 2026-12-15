@@ -11,6 +11,7 @@ import {
   type PerSpace,
   type PerUser,
   type Principal,
+  type RequiresOwner,
 } from "@commonfabric/pattern-language";
 
 import type { Piece, Refusal, SharedSpace } from "./cards.tsx";
@@ -80,6 +81,8 @@ interface HomeInput {
   tag: Draft;
 
   owner: Principal;
+  spaceActs: PerSpace<Private<Default<SpaceAct[], []>>>;
+  receipts: PerSpace<Private<Default<{ runId: string; step: string }[], []>>>;
   protocolRuns: PerSpace<Private<Default<ProtocolRun[], []>>>;
   choices: PerSpace<Private<Default<{ delivery: Offer }[], []>>>;
   offers: MaxConfidentiality<Default<Offer[], []>, readonly []>;
@@ -99,6 +102,39 @@ function requireOwner(owner: Principal, issuer: Principal): void {
     throw new Error("Only the Home owner can make this change.");
   }
 }
+
+/** Public creation data and the callback target, private to the Home owner. */
+interface SpaceAct {
+  runId: string;
+  proposal: string;
+  complete: boolean;
+}
+
+const startSpaceAct = handler<
+  RequiresOwner<{ runId: string; proposal: string }>,
+  Pick<HomeInput, "owner" | "spaceActs">
+>(({ runId, proposal }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  if (!state.spaceActs.some((row) => row.runId === runId)) {
+    state.spaceActs.push({ runId, proposal, complete: false });
+  }
+});
+
+const acknowledgeSpaceAct = handler<
+  RequiresOwner<{ runId: string; step: string }>,
+  Pick<HomeInput, "owner" | "spaceActs" | "receipts">
+>(({ runId, step }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  const run = state.spaceActs.find((row) => row.runId === runId);
+  if (run === undefined || run.complete) return;
+  if (step === "complete") {
+    run.complete = true;
+  } else if (
+    !state.receipts.some((row) => row.runId === runId && row.step === step)
+  ) {
+    state.receipts.push({ runId, step });
+  }
+});
 
 /** A durable intent. The row reference identifies every step of this run. */
 interface ProtocolRun {
@@ -594,6 +630,7 @@ const editThought = handler<Edit, Pick<HomeInput, "owner" | "thought">>(
 export type { HomeInput };
 export {
   acceptOffer,
+  acknowledgeSpaceAct,
   addFavorite,
   addJournalEntry,
   addSpace,
@@ -629,5 +666,6 @@ export {
   selectTab,
   setRetired,
   setUrl,
+  startSpaceAct,
   toggleTask,
 };

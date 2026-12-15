@@ -907,12 +907,14 @@ const sinkClass = tagged({
   Style: [3],
   Trusted: [4, { policy: u32 }],
   ComponentProperty: [5, { property: text }],
+  BlobSource: [6],
 });
 
 /** Sink class. */
 export type SinkClass = Value<typeof sinkClass>;
 
 const eventBindingTarget = tagged({
+  Reviewed: [3, { handler: u32, node: u32, discloses: set(u32) }],
   Handler: [0, { handler: u32 }],
   VerbRef: [1, { reference: lazy<Binding>(() => binding) }],
   FieldRef: [2, { reference: lazy<Binding>(() => binding) }],
@@ -976,6 +978,7 @@ const typeDef = tagged({
   Vector: [23, { source: vectorSource }],
   // Reserved tags: 24.
   FunctionLocal: [25, { ty: functionType }],
+  Blob: [26],
 });
 
 /** Type definition. */
@@ -1250,6 +1253,17 @@ const operation = tagged({
   RowResolve: [99, { relation: u32, row: u32 }],
   RowMoveAfter: [100, { row: u32, previous: u32 }],
   Embedding: [101, { sink: utf8, text: u32 }],
+  BlobType: [102, { value: u32 }],
+  BlobSize: [103, { value: u32 }],
+  BlobEq: [104, { left: u32, right: u32 }],
+  PrincipalOf: [105, { kind: u32, values: list(u32) }],
+  RowProbe: [106, {
+    relation: u32,
+    row: u32,
+    field: u32,
+    reason: option(unavailableReason),
+  }],
+  MyRole: [107, { viewer: u32, reference: option(u32) }],
 });
 
 /** Operation. */
@@ -1834,6 +1848,8 @@ const interfaceExports = record({
 const collectionReadSites = map(digest, collectionRead);
 const relationWorkSites = map(digest, workCounts);
 const senderHandlers = set(u32);
+const refSites = map(u32, binding);
+const refOutputs = map(u32, u32);
 
 /** Interface definition, including work at authored expression sites. */
 export interface InterfaceDef extends Value<typeof interfaceExports> {
@@ -1842,6 +1858,12 @@ export interface InterfaceDef extends Value<typeof interfaceExports> {
 
   /** Handlers that admit the `sender` role. Other handlers require `writer`. */
   readonly senderHandlers?: ReadonlySet<HandlerId>;
+  /** Handlers that require space ownership at admission and commit. */
+  readonly ownerHandlers?: ReadonlySet<HandlerId>;
+  readonly reviewedWriters?: ReadonlySet<HandlerId>;
+  readonly refSites?: Value<typeof refSites>;
+  readonly refOutputs?: Value<typeof refOutputs>;
+  readonly refInputs?: Value<typeof refOutputs>;
 }
 
 const interfaceDef: Codec<InterfaceDef> = {
@@ -1855,6 +1877,20 @@ const interfaceDef: Codec<InterfaceDef> = {
     if (value.senderHandlers?.size) {
       writer.tag(0xfd);
       senderHandlers.write(writer, value.senderHandlers);
+    }
+    if (
+      value.reviewedWriters?.size || value.refSites?.size ||
+      value.refInputs?.size
+    ) {
+      writer.tag(0xf9);
+      senderHandlers.write(writer, value.reviewedWriters ?? new Set());
+      refSites.write(writer, value.refSites ?? new Map());
+      refOutputs.write(writer, value.refOutputs ?? new Map());
+      refOutputs.write(writer, value.refInputs ?? new Map());
+    }
+    if (value.ownerHandlers?.size) {
+      writer.tag(0xf8);
+      senderHandlers.write(writer, value.ownerHandlers);
     }
   },
   read(reader) {
@@ -1879,7 +1915,32 @@ const interfaceDef: Codec<InterfaceDef> = {
       if (!handlers.size) {
         reader.fail("InvalidInteger", "empty sender handler set");
       }
-      return { ...exports, senderHandlers: handlers };
+      exports = { ...exports, senderHandlers: handlers };
+    }
+    if (reader.peekTag() === 0xf9) {
+      reader.tag();
+      const writers = senderHandlers.read(reader);
+      const sites = refSites.read(reader);
+      const outputs = refOutputs.read(reader);
+      const inputs = refOutputs.read(reader);
+      if (!writers.size && !sites.size && !inputs.size) {
+        reader.fail("InvalidInteger", "empty slot extension");
+      }
+      exports = {
+        ...exports,
+        reviewedWriters: writers,
+        refSites: sites,
+        refOutputs: outputs,
+        refInputs: inputs,
+      };
+    }
+    if (reader.peekTag() === 0xf8) {
+      reader.tag();
+      const handlers = senderHandlers.read(reader);
+      if (!handlers.size) {
+        reader.fail("InvalidInteger", "empty owner handler set");
+      }
+      exports = { ...exports, ownerHandlers: handlers };
     }
     return exports;
   },

@@ -2916,6 +2916,7 @@ interface CFInputElement extends CFHTMLElement {}
 interface CFLinkPreviewElement extends CFHTMLElement {}
 interface CFTextAreaElement extends CFHTMLElement {}
 interface CFFileInputElement extends CFHTMLElement {}
+interface CFFileElement extends CFHTMLElement {}
 interface CFImageInputElement extends CFHTMLElement {}
 interface CFImageElement extends CFHTMLElement {}
 interface CFBlobLinkElement extends CFHTMLElement {}
@@ -3926,6 +3927,11 @@ interface CFFileInputAttributes<T> extends CFHTMLAttributes<T> {
   "oncf-change"?: EventHandler<any>;
   "oncf-remove"?: EventHandler<any>;
   "oncf-error"?: EventHandler<any>;
+}
+
+interface CFFileAttributes<T> extends CFHTMLAttributes<T> {
+  name?: string;
+  "oncf-files"?: EventHandler<{ files: File[] }>;
 }
 
 interface CFImageInputAttributes<T> extends CFHTMLAttributes<T> {
@@ -5240,6 +5246,10 @@ declare global {
       "cf-file-input": CFDOM.DetailedHTMLProps<
         CFFileInputAttributes<CFFileInputElement>,
         CFFileInputElement
+      >;
+      "cf-file": CFDOM.DetailedHTMLProps<
+        CFFileAttributes<CFFileElement>,
+        CFFileElement
       >;
       "cf-image-input": CFDOM.DetailedHTMLProps<
         CFImageInputAttributes<CFImageInputElement>,

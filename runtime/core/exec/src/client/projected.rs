@@ -27,6 +27,34 @@ pub fn member(value: &Datum) -> Option<Id> {
     }
 }
 
+/// Read the selected export under the same display ceiling as a text hole.
+pub(crate) fn slot_text(
+    eval: &Evaluator,
+    view: ViewId,
+    field: FieldId,
+    display: &commonfabric_core_kernel::Clearance,
+    labels: &mut LabelDictionary,
+    counters: &mut EvalCounters,
+) -> Result<Datum, Refusal> {
+    let def = &eval.plan().views[&view];
+    let output = eval.query(def.query, &[], labels, BUDGET, counters)?;
+    let [row] = output.rows.as_slice() else {
+        return Err(Refusal::Missing);
+    };
+    let mut text = row.field(field)?.clone();
+    for value in [&output.existence, &row.record.label] {
+        text.label = crate::cfc::observe(labels, &text.label, value)?;
+    }
+    if !matches!(*text.value, Value::Text(_))
+        || !crate::cfc::readable(&text, eval.session.clearance(), labels)
+            .map_err(|_| Refusal::Refused)?
+        || !crate::cfc::sink_allowed(&SinkClass::Text, false, &text, eval.world, display, labels)?
+    {
+        return Err(Refusal::Refused);
+    }
+    Ok(text)
+}
+
 /// Local verb identity shared by the capture projector and its renderer.
 pub fn endpoint(owner: Id, handler: HandlerId, input: InputId) -> Id {
     session_key(*owner.as_bytes(), RelationId(handler.0), input.0).id
@@ -82,7 +110,8 @@ pub fn owners(
     let mut result = vec![];
     for id in batch.changes.iter().filter_map(address) {
         if let Some((_, owner)) = tree.mounted(&id)
-            && !sites(&eval.plan().templates[&owner.template].root).is_empty()
+            && (!sites(&eval.plan().templates[&owner.template].root).is_empty()
+                || !eval.plan().interface.reviewed_writers.is_empty())
             && let Some(row) = &owner.row
         {
             result.push((owner.template, row.clone()));
@@ -106,6 +135,7 @@ pub(super) struct Windows {
     entries: Vec<Entry>,
     addresses: Vec<(u32, InstanceRef)>,
     next: u32,
+    texts: Vec<SlotRef>,
 }
 
 impl Windows {
@@ -159,6 +189,7 @@ impl Windows {
         ids: &mut PlanTable<u32, u32>,
     ) -> Result<Vec<Command>, Refusal> {
         let mut output = vec![];
+        let old_texts = std::mem::take(&mut self.texts);
         let mut old = std::mem::take(&mut self.entries);
         self.addresses
             .retain(|(p, a)| *p != 0 || subscriptions.mounted(a).is_some_and(|(i, _)| i == id));
@@ -208,14 +239,33 @@ impl Windows {
                 *slots::explicit(&mut parent_slot.instance) |= slots::CHILD;
             }
             let mut verbs = PlanTable::new();
+            let mut scalar = None;
             let key = match sites(&host.templates[&m.template].root)
                 .get(m.slot as usize)
                 .ok_or(Refusal::Missing)?
             {
                 TemplateNode::Application { sub_plan, bindings } => {
                     let site = &host.sub_plans[sub_plan];
-                    if site.target != (SubPlanTarget::Plan { hash: m.plan }) {
-                        return Err(Refusal::Refused);
+                    let target = SubPlanTarget::Plan { hash: m.plan };
+                    if site.target != target {
+                        let SubPlanTarget::Reference { interface } = site.target else {
+                            return Err(Refusal::Refused);
+                        };
+                        let provider = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
+                        if host.interface.ref_outputs.contains_key(sub_plan) {
+                            let (view, field) = host
+                                .slot_output(*sub_plan, &provider)
+                                .ok_or(Refusal::Missing)?;
+                            if view != m.view {
+                                return Err(Refusal::InvalidInput);
+                            }
+                            scalar = Some(field);
+                        }
+                        if !host.interface.ref_sites.contains_key(sub_plan)
+                            || !host.accepts_slot(interface, &provider)
+                        {
+                            return Err(Refusal::Refused);
+                        }
                     }
                     let mut captures = site.bindings.clone();
                     captures.extend(bindings.clone());
@@ -255,8 +305,8 @@ impl Windows {
                     ChildKey::Application {
                         instance: root.instance.clone(),
                         site: site.site,
-                        owner: Some(m.row),
-                        target: site.target.clone(),
+                        owner: matches!(site.mode, SubPlanMode::PerRow { .. }).then_some(m.row),
+                        target,
                     }
                 }
                 TemplateNode::MemberView {
@@ -296,6 +346,15 @@ impl Windows {
                 &authority,
             );
             eval.delivered = Some((&delivered, &[]));
+            if let Some(field) = scalar {
+                let text = slot_text(&eval, m.view, field, &root.display, labels, counters)?;
+                self.texts.push(parent_slot.clone());
+                output.push(Command::Minimum {
+                    parent: parent_slot,
+                    text: Some(text),
+                });
+                continue;
+            }
             let sub = Subscription {
                 plan: m.plan,
                 instance: m.instance.as_bytes().to_vec(),
@@ -346,6 +405,11 @@ impl Windows {
             });
         }
         let mut removals = vec![];
+        for parent in old_texts {
+            if !self.texts.contains(&parent) {
+                removals.push(Command::Minimum { parent, text: None });
+            }
+        }
         for entry in old {
             let mut changes = vec![];
             self.renderer.unsubscribe(entry.id, &mut changes);

@@ -330,7 +330,9 @@ impl Invocation<'_> {
                 applied,
             })
         };
-        if !role(self.actor.principal, &host.roots.roles).is_some_and(Role::can_write) {
+        let required =
+            crate::describe::verb_role(plan, HandlerId(self.target.handler)).max(Role::Writer);
+        if role(self.actor.principal, &host.roots.roles).is_none_or(|r| r < required) {
             return Ok((decision(refused(ReasonClass::Policy), false), vec![]));
         }
         if let (Input::Response(response, effect), Some(id)) = (&self.input, self.target.owning_row)

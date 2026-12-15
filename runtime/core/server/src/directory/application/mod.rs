@@ -13,6 +13,7 @@ pub(super) use member::Members;
 mod read;
 mod ui;
 mod windows;
+pub(super) use windows::Action as TemplateAction;
 
 pub(super) use ui::Ui;
 
@@ -509,6 +510,7 @@ impl Execution<'_> {
             }
         }
         let mut policy = BrowserPolicy {
+            viewer_role: self.core.and_then(|c| c.role(actor)),
             instance,
             partition,
             time: now() / 1000,
@@ -617,10 +619,11 @@ impl Execution<'_> {
             inputs::bind_roles(plan, &bindings, &mut policy, &store, actor)?;
         } else if let Some(ui) = &installed.ui {
             ui.bind(plan, &mut policy, &store, actor)?;
-        } else if plan
-            .policies
-            .values()
-            .any(|p| p.authorized_writers.is_some())
+        } else if inputs::uses_principal(plan)
+            || plan
+                .policies
+                .values()
+                .any(|p| p.authorized_writers.is_some())
         {
             Ui {
                 inputs: None,
