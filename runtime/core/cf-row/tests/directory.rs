@@ -98,6 +98,7 @@ impl Server {
                 .env_remove("CF_ROW_AUTHORITY")
                 .env("TOKIO_WORKER_THREADS", "2")
                 .env("CF_ROW_SIGNING_SEED_FILE", root.join("seed"))
+                .env("CF_ROW_WORK_LOG", root.join("work.jsonl"))
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -1838,6 +1839,83 @@ fn t_call_8_t_read_4_a_reached_bound_is_stated_and_the_space_stays_usable() {
     let read = s.run(1, &["read", &format!("{app}/ranked")], 28);
     assert_eq!(read["detail"], bound("elements", 4_096));
     assert_eq!(count(), 4_500.0);
+}
+
+const APART: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {items:Default<{title:string}[],[]>,note:Default<string,''>};
+const fill = handler<{titles:string[]},Pick<State,'items'>>(({titles},s)=>{
+  for (const title of titles) s.items.push({title});
+});
+const rename = handler<{note:string},Pick<State,'note'>>(({note},s)=>{s.note = note;});
+export const List = pattern((s:PatternState<State>)=>({
+  fill:fill(s),
+  rename:rename(s),
+  count:s.items.length,
+  note:s.note,
+}));
+"#;
+
+/// The rows the space's reader read for requests of one kind, as the store
+/// binding counted them, among the requests `step` made.
+fn rows_read(s: &Server, kind: &str, step: impl FnOnce()) -> u64 {
+    let log = s.dir.path().join("work.jsonl");
+    let lines = || fs::read_to_string(&log).unwrap_or_default();
+    let before = lines().lines().count();
+    step();
+    lines()
+        .lines()
+        .skip(before)
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["request"] == kind)
+        .map(|record| record["rows_read"].as_u64().unwrap())
+        .sum()
+}
+
+#[test]
+fn a_request_reads_only_the_relations_it_names() {
+    let s = Server::start();
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    fs::write(s.dir.path().join("main.tsx"), APART).unwrap();
+    let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let read = |name: &str| scalar(&s.ok(&["read", &format!("{app}/{name}")])).clone();
+    let rename = |note: &str| {
+        let reply = call(&s, &format!("{app}/rename"), json!({"0": note}));
+        assert_eq!(reply["status"], "committed", "{reply}");
+    };
+    // The first write of the scalar creates its row, which every later
+    // request reads.
+    rename("before");
+    let mut measured = vec![];
+    for size in [500, 3_000] {
+        while (read("count").as_f64().unwrap() as usize) < size {
+            let reply = call(&s, &format!("{app}/fill"), titles(500, 8));
+            assert_eq!(reply["status"], "committed", "{reply}");
+        }
+        let note = format!("at {size}");
+        let event = rows_read(&s, "event", || rename(&note));
+        let mut value = Value::Null;
+        let scalar = rows_read(&s, "subscribe", || value = read("note"));
+        assert_eq!(value, json!(note));
+        let mut count = Value::Null;
+        let collection = rows_read(&s, "subscribe", || count = read("count"));
+        assert_eq!(count.as_f64().unwrap() as usize, size);
+        measured.push((scalar, event, collection));
+    }
+    let [small, large] = measured[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        (small.0, small.1),
+        (large.0, large.1),
+        "rows read for (the scalar's read, the scalar's event) at 500 and at 3,000 rows"
+    );
+    // The counter does see the collection: a read that names it loads it.
+    assert!(large.2 >= small.2 + 2_500, "{small:?} {large:?}");
 }
 
 #[test]

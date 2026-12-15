@@ -192,12 +192,13 @@ impl Read {
             dependencies,
             classes,
             ..
-        } = live.projection(
+        } = live.projection_of(
             peer,
             self.instance,
             &installed,
             installed.plan.queries[&installed.plan.views[&self.slot].query].row_set_mode
                 == commonfabric_core_ir::plan::RowSetMode::Skip,
+            super::reads::view(&installed.plan, self.slot),
         )?;
         let (caller, display) = policy.session(&session, 0, &labels).ok()?;
         let query_bindings = BTreeMap::new();

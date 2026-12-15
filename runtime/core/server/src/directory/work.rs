@@ -1,0 +1,45 @@
+//! An operator's record of the store work each request to a space did.
+//!
+//! When `CF_ROW_WORK_LOG` names a file, the directory appends one JSON line
+//! for each request it serves: the kind of request, and the rows and pages
+//! the space's projection reader read for it. The counts are the store binding's own
+//! (TGT-5), taken around the request, so the code that serves the request
+//! does not report its own work.
+
+use std::{fs::OpenOptions, io::Write, path::PathBuf, sync::OnceLock};
+
+use commonfabric_core_store::binding::Work;
+
+use crate::{http::socket::Request, protocol::ClientMessage};
+
+fn path() -> Option<&'static PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("CF_ROW_WORK_LOG").map(PathBuf::from))
+        .as_ref()
+}
+
+/// The request's kind, or `None` when no record is kept.
+pub(super) fn kind(request: &Request) -> Option<&'static str> {
+    path()?;
+    Some(match request {
+        Request::View(ClientMessage::Subscribe(_), _) => "subscribe",
+        Request::View(ClientMessage::Window(_), _) => "window",
+        Request::View(ClientMessage::Event(_), _) => "event",
+        _ => "other",
+    })
+}
+
+/// Appends one request's line. A failure to write it does not fail the
+/// request.
+pub(super) fn record(kind: &str, work: Work) {
+    let Some(path) = path() else {
+        return;
+    };
+    let line = format!(
+        "{{\"request\":\"{kind}\",\"rows_read\":{},\"rows_decoded\":{},\"pages_read\":{}}}\n",
+        work.rows_read, work.rows_decoded, work.pages_read
+    );
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}

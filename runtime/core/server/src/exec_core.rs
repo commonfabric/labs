@@ -2,7 +2,7 @@
 
 mod collaborative;
 pub mod composition;
-mod demand;
+pub(crate) mod demand;
 mod editor;
 use commonfabric_core_abi::collaborative::{EDIT, Submission};
 pub(crate) use editor::Cursor;

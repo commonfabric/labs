@@ -11,6 +11,7 @@ mod event;
 mod member;
 pub(super) use member::Members;
 mod read;
+mod reads;
 mod ui;
 mod windows;
 
@@ -43,7 +44,7 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 pub(super) use read::Read;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Occurrence flags are scoped to a single authenticated connection.
 pub(super) type SessionColumns = BTreeMap<
@@ -223,6 +224,31 @@ impl Live {
     ) -> Option<Projection> {
         self.composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
     }
+
+    /// Projects the instance for a request that reads the relations `named`.
+    /// With `None`, and for an instance that composes others, the projection
+    /// loads every relation.
+    fn projection_of(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+        skip: bool,
+        named: Option<BTreeSet<RelationId>>,
+    ) -> Option<Projection> {
+        if named.is_none() || !installed.plan.interface.requires.is_empty() {
+            return self.projection(peer, instance, installed, skip);
+        }
+        self.execution().project_with(
+            peer.session.principal,
+            Some(peer),
+            instance,
+            installed,
+            skip,
+            LabelDictionary::new(),
+            named,
+        )
+    }
 }
 
 impl Execution<'_> {
@@ -241,9 +267,13 @@ impl Execution<'_> {
             installed,
             skip,
             LabelDictionary::new(),
+            None,
         )
     }
 
+    /// `named` is the relations the request reads, or `None` to load every
+    /// relation. A branch read loads every relation.
+    #[allow(clippy::too_many_arguments)]
     fn project_with(
         &self,
         actor: commonfabric_core_store::events::PrincipalId,
@@ -252,6 +282,7 @@ impl Execution<'_> {
         installed: &InstancePlan,
         skip: bool,
         mut labels: LabelDictionary,
+        named: Option<BTreeSet<RelationId>>,
     ) -> Option<Projection> {
         let plan = &installed.plan;
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
@@ -376,6 +407,17 @@ impl Execution<'_> {
                 },
             )
         } else {
+            // A session with a read grant is checked against every loaded
+            // row once more after the load, and a mounted interface reads
+            // rows no summary names, so both load every relation.
+            let scanned = named
+                .filter(|_| {
+                    installed.ui.is_none()
+                        && peer.is_some_and(|p| {
+                            !p.verified.has_read_grant() && reads::admits_every_class(&store, p)
+                        })
+                })
+                .and_then(|named| reads::scanned(plan, installed.lock.as_deref(), named));
             let bindings = reader
                 .read(|snapshot| {
                     let id = Id::from_bytes(instance);
@@ -449,6 +491,13 @@ impl Execution<'_> {
                                 borrowed.insert(relation);
                                 collection = Some(edge.instance);
                             }
+                        }
+                        // A collection bound from another instance is
+                        // loaded for every request.
+                        if collection.is_none()
+                            && scanned.as_ref().is_some_and(|s| !s.contains(&relation))
+                        {
+                            continue;
                         }
                         for mut row in snapshot.scan_relation(key)? {
                             if let Some(source) = collection {
@@ -873,17 +922,7 @@ pub(crate) fn bind_inputs(
     }
     let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
     let mut resolved = 0;
-    for (path, &number) in &lock.relations.active {
-        let relation = RelationId(number);
-        let Some(def) = plan.relations.get(&relation) else {
-            continue;
-        };
-        let Some((root, scope)) = path.rsplit_once('/') else {
-            continue;
-        };
-        if scope != format!("{:?}", def.scope) {
-            continue;
-        }
+    for (root, number, relation, def) in reads::singletons(plan, &lock) {
         let mut seed = commonfabric_core_store::image::Row::default();
         for (name, &field) in &lock.fields.get(&number)?.active {
             let field = FieldId(field);

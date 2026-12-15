@@ -760,9 +760,13 @@ impl Execution<'_> {
             mut contextual,
             ..
         } = match (self.live, peer) {
-            (Some(live), Some(peer)) if installed.branch.is_none() => {
-                live.projection(peer, instance, installed, false)
-            }
+            (Some(live), Some(peer)) if installed.branch.is_none() => live.projection_of(
+                peer,
+                instance,
+                installed,
+                false,
+                super::reads::handler(plan, handler),
+            ),
             _ => self.project_for(actor, peer, instance, installed, false),
         }
         .ok_or(ReasonClass::NotFound)?;

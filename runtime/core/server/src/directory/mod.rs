@@ -333,6 +333,7 @@ pub mod system;
 pub use gesture::Surface;
 mod routing;
 mod views;
+mod work;
 
 pub(crate) mod restore;
 pub use create::{CompositionPolicy, CreationPolicy, Directory};

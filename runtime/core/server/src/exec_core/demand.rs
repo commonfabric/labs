@@ -213,9 +213,20 @@ impl Demand {
 
 // Row references can be nested in a compound value. Their targets must arrive
 // in the same checked image even when the query never follows the reference.
-pub(super) fn include_targets(plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
+pub(crate) fn include_targets(plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
     let fields = |id: &RelationId| plan.relations[id].fields.values().map(|f| f.ty.ty);
-    let mut work = relations.iter().flat_map(fields).collect::<Vec<_>>();
+    let work = relations.iter().flat_map(fields).collect::<Vec<_>>();
+    include_type_targets(plan, work, relations);
+}
+
+/// Adds the relations whose rows a value of one of `work`'s types can
+/// reference, and the relations those rows can reference in turn.
+pub(crate) fn include_type_targets(
+    plan: &ExecutablePlan,
+    mut work: Vec<TypeId>,
+    relations: &mut BTreeSet<RelationId>,
+) {
+    let fields = |id: &RelationId| plan.relations[id].fields.values().map(|f| f.ty.ty);
     let mut seen = BTreeSet::new();
     while let Some(ty) = work.pop() {
         if !seen.insert(ty) {
@@ -310,7 +321,7 @@ impl Demand {
 }
 
 /// Resolves transitive query dependencies from verified input summaries.
-pub(super) fn collections(
+pub(crate) fn collections(
     plan: &ExecutablePlan,
     inputs: impl IntoIterator<Item = ViewInput>,
 ) -> BTreeSet<RelationId> {
