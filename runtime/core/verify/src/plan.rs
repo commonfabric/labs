@@ -337,8 +337,8 @@ impl<'a> VerifiedPlan<'a> {
     }
 
     /// Returns the common writable text slot for a hole in this plan.
-    pub fn text_editor(&self, hole: &Hole) -> Option<TextEditor> {
-        self.checks.get().editors.get(hole)
+    pub fn text_editor(&self, template: TemplateId, hole: HoleId) -> Option<TextEditor> {
+        self.checks.get().editors.get((template, hole))
     }
 
     /// Returns the verified result derivation, relative to the incoming branch label.

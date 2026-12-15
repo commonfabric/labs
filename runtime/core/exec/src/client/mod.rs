@@ -984,7 +984,7 @@ impl BrowserCore {
             self.snapshots[&id]
                 .deadlines
                 .iter()
-                .any(|(key, end)| *key == row.id && (*end <= 0 || *end as u64 <= policy.time))
+                .any(|(key, end)| *key == row.id && (*end < 0 || (*end as u64) < policy.time))
         }) {
             return Err(Refusal::Refused);
         }
@@ -1286,7 +1286,7 @@ impl BrowserCore {
                 snapshot
                     .deadlines
                     .iter()
-                    .map(|(_, end)| *end)
+                    .filter_map(|(_, end)| end.checked_add(1))
                     .filter(|end| *end > time)
                     .min()
             })
@@ -1619,7 +1619,7 @@ impl BrowserCore {
                 };
                 let mut evaluator =
                     Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
-                evaluator.delivered = Some(&delivered);
+                evaluator.delivered = Some((&delivered, &sub.parameters));
                 crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
             };
             let mut scene = compose(&world, &mut self.labels, &mut self.counters);
@@ -1632,7 +1632,7 @@ impl BrowserCore {
                 let mut evaluator = Evaluator::new(
                     &verified, &world, &session, &identity, &bindings, &authority,
                 );
-                evaluator.delivered = Some(&delivered);
+                evaluator.delivered = Some((&delivered, &sub.parameters));
                 let mut roots = subscriptions.browser_scene(request.id, scene)?;
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);

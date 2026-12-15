@@ -1814,7 +1814,10 @@ fn verifies_event_lookups_session_reads_and_prediction() {
         parameters: PlanTable::new(),
     });
     event.session_reads.insert(field);
-    event.prediction = Prediction::SessionLocal;
+    event.prediction = Prediction::ConfirmedOnly;
+    mutation(&plan, EventPrediction, |plan| {
+        event_mut(plan).prediction = Prediction::SessionLocal
+    });
     mutation(&plan, EventLookups, |plan| event_mut(plan).lookups.clear());
     mutation(&plan, EventSessionReads, |plan| {
         event_mut(plan).session_reads.clear()
@@ -4387,18 +4390,16 @@ fn installation_intersects_text_editor_slots_by_hole_identity() {
     .unwrap();
     let checked = installed.verified();
     for id in 0..5 {
-        let hole = &checked.templates[&TEMPLATE].holes[&HoleId(id)];
         assert_eq!(
-            checked
-                .text_editor(hole)
-                .map(|slot| (slot.input, slot.row_type, slot.field)),
+            checked.text_editor(TEMPLATE, HoleId(id)).map(|slot| (
+                slot.input,
+                slot.row_type,
+                slot.field
+            )),
             (id < 2).then_some((input, ROW, FIELD)),
             "hole {id}"
         );
-        assert_eq!(
-            checked.text_editor(&plan.templates[&TEMPLATE].holes[&HoleId(id)]),
-            None
-        );
+        assert_eq!(checked.text_editor(TemplateId(u32::MAX), HoleId(id)), None);
     }
 }
 
@@ -4460,7 +4461,7 @@ fn private_detail_editor_requires_a_single_verified_write_destination() {
     };
     let editor = |plan: &ExecutablePlan| {
         let checked = verify_plan(plan).unwrap();
-        checked.text_editor(&checked.templates[&TEMPLATE].holes[&hole])
+        checked.text_editor(TEMPLATE, hole)
     };
     assert_eq!(editor(&plan).unwrap().input, InputId(1));
     let mut wrong = plan.clone();

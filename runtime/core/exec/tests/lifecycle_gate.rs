@@ -1085,7 +1085,7 @@ fn grant(i: u8) -> Grant {
         kind: "send".into(),
         resource: [7; 32],
         grantee: Atom::User("Ada".into()),
-        deadline: Some(200),
+        deadline: Some(commonfabric_core_store::TimestampSecs(200)),
     }
 }
 fn effect() -> OutboxEntry {
@@ -1285,7 +1285,7 @@ fn recovery_respects_expiry_live_authority_and_the_retained_log() {
         .write(&mut store, |tx| tx.record_grant(grant(1)))
         .unwrap();
     let mut expired = row(2, 20);
-    expired.expiry = Some(100);
+    expired.expiry = Some(commonfabric_core_store::TimestampSecs(0));
     submit(&mut store, event(hash, 1), writes([row(1, 10), expired]));
     submit(&mut store, event(hash, 2), writes([row(1, 11), row(3, 30)]));
     LabelStore::open(&store)

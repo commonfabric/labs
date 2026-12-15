@@ -352,7 +352,7 @@ pub fn update_rows(
     for ConfirmedRow { relation, row } in rows {
         if row
             .expiry
-            .is_some_and(|end| end <= 0 || end as u64 <= policy.time)
+            .is_some_and(|end| end < 0 || (end as u64) < policy.time)
         {
             continue;
         }

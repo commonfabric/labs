@@ -55,11 +55,17 @@ export interface CarryMap {
 
 /** Splits a long body at the wire codec's UTF-16 field limit. */
 function parts(text: string) {
-  const continuation: string[] = [];
-  for (let i = 32768; i < text.length; i += 32768) {
-    continuation.push(text.slice(i, i + 32768));
+  const chunks: string[] = [];
+  let start = 0;
+  while (start + 32768 < text.length) {
+    let end = start + 32768;
+    if (text.codePointAt(end - 1)! > 0xffff) end--;
+    chunks.push(text.slice(start, end));
+    start = end;
   }
-  return { first: text.slice(0, 32768), continuation };
+  chunks.push(text.slice(start));
+  const [first, ...continuation] = chunks;
+  return { first, continuation };
 }
 
 /** Map selection requires both an inventory match and an explicit carry list. */

@@ -29,6 +29,13 @@ pub struct Ticket {
     pub ordinal: u32,
 }
 
+/// A destination retry key and its admission scope.
+pub struct Receipt {
+    pub ticket: Ticket,
+    pub principal: [u8; 32],
+    pub target: Vec<u8>,
+}
+
 impl Ticket {
     pub(crate) const PREFIX: &[u8] = b"rule\0";
     pub(crate) const KEY_LENGTH: usize = Self::PREFIX.len() + 32 + 8 + 8 + 4;
@@ -293,6 +300,78 @@ impl<'a> Space<'a> {
                 Ok(())
             })
         })
+    }
+
+    /// Releases the destination replay key after the source has synced its receipt.
+    pub fn release_receipt(
+        &mut self,
+        ticket: Ticket,
+        principal: [u8; 32],
+        target: &[u8],
+    ) -> Result<()> {
+        self.admission.store_mut().write(|writer| {
+            writer.write_op(|db| {
+                let key = ticket.retry_key();
+                let floor = crate::log::meta(db, "history_floor")?;
+                // Retention may already have run while the source was offline.
+                db.execute(
+                    "DELETE FROM events WHERE principal=? AND target=? AND retry_key=?
+                     AND outcome IS NOT NULL AND batch<? AND NOT EXISTS
+                     (SELECT 1 FROM retry_limits WHERE retry_limits.batch=events.batch)",
+                    params![principal, target, &key, floor],
+                )?;
+                db.execute(
+                    "UPDATE events SET retry_key=NULL WHERE principal=? AND target=?
+                     AND retry_key=? AND outcome IS NOT NULL",
+                    params![principal, target, &key],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Matches the full admission scope before retiring a recovered ticket.
+    pub fn acknowledged(&self, destination: SpaceId, receipt: &Receipt) -> Result<bool> {
+        let targets = self.store().db().query(
+            "SELECT instance,verb,owner FROM rule_queue
+             WHERE ticket=? AND destination=? AND principal=? AND outcome IS NOT NULL",
+            params![encode(&receipt.ticket)?, destination, receipt.principal],
+            |row| {
+                Ok(EventTarget {
+                    instance: row.get(0)?,
+                    handler: row.get(1)?,
+                    owning_row: row.get(2)?,
+                })
+            },
+        )?;
+        Ok(targets
+            .first()
+            .is_some_and(|t| t.encode() == receipt.target))
+    }
+
+    /// Finds destination receipts that can outlive a crash during acknowledgment.
+    pub fn receipts(&self) -> Result<Vec<Receipt>> {
+        self.store().db().query(
+            "SELECT principal,target,retry_key FROM events WHERE outcome IS NOT NULL
+             AND length(retry_key)=? AND substr(retry_key,1,?)=?",
+            params![Ticket::KEY_LENGTH, Ticket::PREFIX.len(), Ticket::PREFIX],
+            |row| {
+                let bytes: [u8; Ticket::KEY_LENGTH] = row.get(2)?;
+                let data = &bytes[Ticket::PREFIX.len()..];
+                Ok(Receipt {
+                    principal: row.get(0)?,
+                    target: row.get(1)?,
+                    ticket: Ticket {
+                        source: data[..32].try_into().expect("source"),
+                        generation: u64::from_be_bytes(
+                            data[32..40].try_into().expect("generation"),
+                        ),
+                        batch: u64::from_be_bytes(data[40..48].try_into().expect("batch")),
+                        ordinal: u32::from_be_bytes(data[48..52].try_into().expect("ordinal")),
+                    },
+                })
+            },
+        )
     }
 
     /// Registers a clock or demand edge once, independently of row batches.

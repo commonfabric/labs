@@ -602,6 +602,7 @@ describe("delegation", () => {
         { ceiling: [issuer.did], label: () => ({}) },
       );
       try {
+        await expect(reopened.readTool("items")).rejects.toThrow("Opaque");
         expect(reopened.proposals()[0].clientEventId).toBe(
           deriveToolCallEventId("r", 2).toHex(),
         );

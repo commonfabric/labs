@@ -274,37 +274,7 @@ fn t_label_33_a_home_cannot_speak_for_a_different_principal() {
     input.ty = ty;
     input.wish.as_mut().unwrap().name = "profile".into();
     input.requires_integrity = Some(FLOOR);
-    plan.policies.insert(
-        FLOOR,
-        PolicyDef {
-            confidentiality: Confidentiality {
-                clauses: Default::default(),
-            },
-            integrity: IntegrityExpr::Atom {
-                atom: PolicyAtom {
-                    kind: atom_kind::REPRESENTS_PRINCIPAL,
-                    parameters: vec![AtomParameter::Context {
-                        value: ContextValue::Principal,
-                    }],
-                    guards: Default::default(),
-                    evidence: Default::default(),
-                },
-            },
-            authorship: None,
-            represented_principal: None,
-            authorized_writers: None,
-        },
-    );
-    data.integrity.insert(
-        FLOOR,
-        Clearance::new(
-            &make_principal(0, &[]),
-            &[IntegrityPattern::RepresentsPrincipal {
-                subject: "Bob".into(),
-            }],
-            MemoPosition::default(),
-        ),
-    );
+    require_bob(&mut plan, &mut data);
     let identity = SpaceIdentity::new(&[7; 32]);
     let verified = verify_plan(&plan).unwrap();
     let bindings = BTreeMap::new();
@@ -408,5 +378,66 @@ fn t_label_33_a_wished_reference_retains_its_shared_write_restriction() {
             labels.can_write_ids(&value.label, &ceiling).unwrap(),
             !private
         );
+    }
+}
+
+fn require_bob(plan: &mut ExecutablePlan, data: &mut World) {
+    plan.policies.insert(
+        FLOOR,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: Default::default(),
+            },
+            integrity: IntegrityExpr::Atom {
+                atom: PolicyAtom {
+                    kind: atom_kind::REPRESENTS_PRINCIPAL,
+                    parameters: vec![AtomParameter::Context {
+                        value: ContextValue::Principal,
+                    }],
+                    guards: Default::default(),
+                    evidence: Default::default(),
+                },
+            },
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    data.integrity.insert(
+        FLOOR,
+        Clearance::new(
+            &make_principal(0, &[]),
+            &[IntegrityPattern::RepresentsPrincipal {
+                subject: "Bob".into(),
+            }],
+            MemoPosition::default(),
+        ),
+    );
+}
+
+#[test]
+fn empty_wish_requires_evidence_for_existence() {
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Bob", 1);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let mut data = world(&labels);
+    data.wishes
+        .designate(home_space("Bob"), source("count", None));
+    let mut plan = reader(WishSource::Home, INT);
+    let ty = plan_type(&mut plan, TypeDef::Array { element: ROW });
+    plan.inputs.get_mut(&ID).unwrap().ty = ty;
+    require_bob(&mut plan, &mut data);
+    for floor in [None, Some(FLOOR)] {
+        plan.inputs.get_mut(&ID).unwrap().requires_integrity = floor;
+        let verified = verify_plan(&plan).unwrap();
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        let value = evaluator.wish(ID, &mut labels);
+        if floor.is_some() {
+            assert_eq!(value.unwrap_err(), Unavailable::Integrity);
+        } else {
+            assert!(value.is_ok());
+        }
     }
 }

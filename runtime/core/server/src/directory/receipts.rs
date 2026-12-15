@@ -115,7 +115,7 @@ impl Live {
         peer: &Peer,
         m: &EventMessage,
         branch: Option<u64>,
-        pool: &crate::compile::CompilePool,
+        compiled: &super::source::Compilations,
         verb: SpaceVerbId,
         presented: Option<Presentation>,
     ) -> HostResult<Outcome> {
@@ -154,7 +154,7 @@ impl Live {
             created: m.created_at_ms as i64,
             provenance: peer.provenance(),
         }));
-        let result = self.execute_space(peer, m, branch, pool, presented);
+        let result = self.execute_space(peer, m, branch, compiled, presented);
         self.core.set_call(None);
         let receipt = match result {
             Ok(r) => r,
@@ -198,7 +198,7 @@ impl Live {
         peer: &Peer,
         m: &EventMessage,
         branch: Option<u64>,
-        pool: &crate::compile::CompilePool,
+        compiled: &super::source::Compilations,
         presented: Option<Presentation>,
     ) -> Result<call::Outcome, AdminError> {
         let session = peer.session;
@@ -345,7 +345,7 @@ impl Live {
                     .change_name(actor, role, &name, target, class, time)?)
             }
             _ => {
-                self.admin(peer, m, branch, pool)?;
+                self.admin(peer, m, branch, compiled)?;
                 match branch {
                     Some(id) => self.branch_receipt(actor, id, m)?,
                     None => self

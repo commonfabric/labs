@@ -12,14 +12,11 @@ pub struct TextEditor {
 }
 
 #[derive(Default)]
-pub(super) struct Editors(Vec<(usize, Option<TextEditor>)>);
+pub(super) struct Editors(Vec<((TemplateId, HoleId), Option<TextEditor>)>);
 
 impl Editors {
-    // The renderer receives the original hole by reference. Both plan table
-    // implementations store entries on the heap and stay immutable after
-    // verification. Slot identity distinguishes equal holes in different templates.
-    pub fn record(&mut self, hole: &Hole, binding: Option<TextEditor>) {
-        self.0.push((std::ptr::from_ref(hole).addr(), binding));
+    pub fn record(&mut self, key: (TemplateId, HoleId), binding: Option<TextEditor>) {
+        self.0.push((key, binding));
     }
 
     pub fn finish(&mut self) {
@@ -36,8 +33,7 @@ impl Editors {
         self.0.retain(|entry| entry.1.is_some());
     }
 
-    pub fn get(&self, hole: &Hole) -> Option<TextEditor> {
-        let key = std::ptr::from_ref(hole).addr();
+    pub fn get(&self, key: (TemplateId, HoleId)) -> Option<TextEditor> {
         let index = self.0.binary_search_by_key(&key, |entry| entry.0).ok()?;
         self.0[index].1
     }

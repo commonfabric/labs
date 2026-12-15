@@ -643,6 +643,9 @@ fn literal(read: &mut Reader<'_>, depth: usize) -> Result<Literal> {
     literal_tag(read, depth, tag)
 }
 
+// Tags through 26 are shared with typed event values, including null at 6.
+const UNIT_LITERAL: u8 = 27;
+
 fn literal_tag(read: &mut Reader<'_>, depth: usize, tag: u8) -> Result<Literal> {
     if depth >= 32 {
         return Err(Error::Limit);
@@ -656,7 +659,7 @@ fn literal_tag(read: &mut Reader<'_>, depth: usize, tag: u8) -> Result<Literal> 
             value: i64::from_le_bytes(read.fixed()?),
         },
         3 => Literal::Number {
-            value: Number::new(f64::from_bits(read.u64()?)),
+            value: read_number(read)?,
         },
         4 => Literal::String {
             value: read_text(read)?,
@@ -664,6 +667,7 @@ fn literal_tag(read: &mut Reader<'_>, depth: usize, tag: u8) -> Result<Literal> 
         5 => Literal::Bytes {
             value: Bytes(blob(read)?.to_vec()),
         },
+        UNIT_LITERAL => Literal::Unit,
         8 => Literal::Array {
             elements: list(read, |read| literal(read, depth + 1))?,
         },

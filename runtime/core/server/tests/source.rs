@@ -2827,7 +2827,12 @@ async fn t_call_1_returns_the_new_row_and_replays_the_receipt_after_restart() {
                     relation: fixture::REL,
                 })?;
                 assert_eq!(rows.len(), 1);
-                let receipt = original.unwrap();
+                // Only delivery assigns the session's observation ID. The log
+                // retains the label and reserves zero for its unbound ID.
+                let mut receipt = original.unwrap();
+                let observation = receipt.observation.as_mut().unwrap();
+                assert_eq!(observation.id, 0x8000_0000);
+                observation.id = 0;
                 let head = s.image_positions()?;
                 let batch =
                     commonfabric_core_store::log::read_batch(s, head.generation, head.batch)?

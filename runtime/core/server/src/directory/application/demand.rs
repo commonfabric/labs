@@ -333,7 +333,7 @@ impl Live {
         self = self.with_ingress(settings)?;
         let Some(Admission::New(entry)) =
             self.application
-                .admission
+                .reserved()?
                 .admit(call.installer, target, None, time, time)?
         else {
             return Err("Missing demand ingress".into());
@@ -400,7 +400,7 @@ impl Live {
                 store = outbox.into_store();
             }
         }
-        self.application.admission = admission(&mut store)?;
+        self.application.admission = Some(admission(&mut store)?);
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
         if changed {

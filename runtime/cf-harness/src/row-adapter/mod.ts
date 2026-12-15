@@ -275,18 +275,14 @@ export async function connectRowAdapter(
       ) {
         throw new Error("Unexpected row delivery");
       }
-      // The run's aggregate label covers the complete projection. When the
-      // policy resolves individual classes, require each of those to fit too.
-      if (bound.resolveClass) {
-        for (const edit of rows.edits) {
-          if ("label" in edit && edit.label) {
-            check(bound.resolveClass(edit.label));
-          }
-          if (edit.kind === "update") {
-            for (const field of edit.fields.values()) {
-              for (const bytes of field?.labels ?? []) {
-                check(bound.resolveClass(bytes));
-              }
+      for (const edit of rows.edits) {
+        if ("label" in edit && edit.label) {
+          check(bound.resolveClass?.(edit.label));
+        }
+        if (edit.kind === "update") {
+          for (const field of edit.fields.values()) {
+            for (const bytes of field?.labels ?? []) {
+              check(bound.resolveClass?.(bytes));
             }
           }
         }

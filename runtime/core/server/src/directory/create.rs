@@ -512,8 +512,12 @@ impl Directory {
         Ok(Self { shared, sweeper })
     }
 
-    pub(crate) fn install_revocations(&self, policy: &mut crate::lifecycle::chain::Policy) {
-        policy.revocations = self.shared.catalog.provider(policy.revocations.clone());
+    pub(crate) fn install_revocations(
+        &self,
+        policy: &mut crate::lifecycle::chain::Policy,
+    ) -> HostResult<()> {
+        policy.revocations = self.shared.catalog.provider(policy.revocations.clone())?;
+        Ok(())
     }
 
     /// Parks unsubscribed spaces that have been idle for at least `idle_after`.

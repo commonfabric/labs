@@ -32,12 +32,16 @@ impl Machine<'_, '_, '_> {
                 groups.push((id, key, Vec::new()));
                 position
             });
-            groups[position].2.push(row);
+            groups
+                .get_mut(position)
+                .ok_or(RunFault::InvalidPlan)?
+                .2
+                .push(row);
         }
 
         let mut output = Vec::new();
         for (id, key, mut members) in groups {
-            let order = members[0].order.clone();
+            let order = members.first().ok_or(RunFault::InvalidPlan)?.order.clone();
             // Scalar aggregates use identifier order (VIEW-25). Collected rows
             // retain the input order, including duplicate occurrences.
             let collects = aggregates
@@ -144,8 +148,8 @@ impl Machine<'_, '_, '_> {
                 numeric::number(best)
             }
             AggregateKind::Min | AggregateKind::Max => {
-                let mut best = &values[0];
-                for value in &values[1..] {
+                let (mut best, rest) = values.split_first().ok_or(RunFault::InvalidPlan)?;
+                for value in rest {
                     let order = self.compare_query_values(&best.value, &value.value)?;
                     if (aggregate.kind == AggregateKind::Min && order.is_gt())
                         || (aggregate.kind == AggregateKind::Max && order.is_lt())
@@ -167,8 +171,9 @@ impl Machine<'_, '_, '_> {
         let count = values.len();
         match self.plan.types.get(ty.0 as usize) {
             Some(TypeDef::Number) => {
-                let mut sum = numeric::as_number(&values[0].value)?;
-                for value in &values[1..] {
+                let (first, rest) = values.split_first().ok_or(RunFault::InvalidPlan)?;
+                let mut sum = numeric::as_number(&first.value)?;
+                for value in rest {
                     self.charge(1)?;
                     sum += numeric::as_number(&value.value)?;
                 }

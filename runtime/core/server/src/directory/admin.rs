@@ -44,6 +44,12 @@ fn number(v: &Value) -> Result<u32> {
     (*n).try_into().map_err(|_| invalid())
 }
 
+pub(super) fn merge_id(m: &EventMessage) -> Option<u64> {
+    let args = read_arguments(&m.arguments)?;
+    let arg = args.get(&1).filter(|_| args.len() == 1)?;
+    Some(u64::from_le_bytes(fixed(arg).ok()?))
+}
+
 impl Live {
     // RULING-PENDING(IDENT-26) Preserve the argument's declared class
     // while raising the confidentiality of each stored scalar or link.
@@ -111,6 +117,7 @@ impl Live {
                     let roles =
                         commonfabric_core_exec::roles::SpaceRoles::new(self.core.store().members());
                     let resolver = crate::resolve::Resolver {
+                        verified: Some(&peer.verified),
                         authority: &peer.authority,
                         space: self.core.space_id(),
                         actor: peer.session.principal,
@@ -168,7 +175,7 @@ impl Live {
         peer: &Peer,
         m: &EventMessage,
         branch: Option<u64>,
-        pool: &crate::compile::CompilePool,
+        compiled: &super::source::Compilations,
     ) -> Result<Value> {
         let session = peer.session;
         let actor = session.principal;
@@ -409,6 +416,9 @@ impl Live {
             (14, 1) => {
                 let id = n()?;
                 let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
+                if compiled.branch_len != Some(view.event_count) {
+                    return Err(ReasonClass::Guard.into());
+                }
                 super::branch::Image::load(self, view)?;
                 let mut previous = self.previous_locks(actor)?;
                 let result = self.core.merge_branch_event(
@@ -418,7 +428,7 @@ impl Live {
                     |report| merge_value(&report.outcomes),
                     |input| match input {
                         Replay::Save(save) => {
-                            super::source::replay(save, pool, peer, &mut previous)
+                            super::source::replay(save, compiled, peer, &mut previous)
                         }
                         Replay::Event(store, e) => {
                             self.application.replay(store, peer, e, id, self.generation)

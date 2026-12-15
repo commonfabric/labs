@@ -11,6 +11,7 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_oplib::collections::{MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES};
 use serde_json::{Value as Json, json};
 
 /// Check the producer in the verified handler before the outbox joins
@@ -258,24 +259,23 @@ impl Request {
     }
 
     fn decode(&self, bytes: &[u8], label: &TimedLabel) -> Option<Value> {
+        if bytes.len() > MAX_VALUE_BYTES {
+            return None;
+        }
         Some(match &self.reply {
             Reply::Http(schema) => {
                 let (head, body) = std::str::from_utf8(bytes).ok()?.split_once('\n')?;
-                let status = serde_json::from_str::<Json>(head).ok()?["status"].as_u64()?;
+                let status = response_json(head.as_bytes())?["status"].as_u64()?;
                 if !(200..300).contains(&status) {
                     return None;
                 }
                 match schema {
-                    Some(schema) => decode(schema, &serde_json::from_str(body).ok()?, label)?,
+                    Some(schema) => decode_value(schema, &response_json(body.as_bytes())?, label)?,
                     None => Value::Text(body.into()),
                 }
             }
-            Reply::Text => Value::Text(
-                serde_json::from_slice::<Json>(bytes).ok()?["text"]
-                    .as_str()?
-                    .into(),
-            ),
-            Reply::Object(schema) => decode(schema, &serde_json::from_slice(bytes).ok()?, label)?,
+            Reply::Text => Value::Text(response_json(bytes)?["text"].as_str()?.into()),
+            Reply::Object(schema) => decode_value(schema, &response_json(bytes)?, label)?,
         })
     }
 
@@ -387,6 +387,73 @@ impl Slot<'_> {
 // Follow schema order even when optional members are absent. No reference,
 // event binding, null, or other capability can be made by a response.
 pub fn decode(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
+    bounded(v)?;
+    decode_value(schema, v, label)
+}
+
+// Bound the parser's allocation before building the tree. Every element
+// after the first in an array or object needs a comma outside a string.
+fn response_json(bytes: &[u8]) -> Option<Json> {
+    if bytes.len() > MAX_VALUE_BYTES {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut separators = MAX_ELEMENTS;
+    let mut quoted = false;
+    let mut iter = bytes.iter();
+    while let Some(&byte) = iter.next() {
+        match byte {
+            b'\\' if quoted => {
+                iter.next()?;
+            }
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b',' => separators = separators.checked_sub(1)?,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return None;
+                }
+            }
+            b']' | b'}' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    let value = serde_json::from_slice(bytes).ok()?;
+    bounded(&value)?;
+    Some(value)
+}
+
+fn bounded(root: &Json) -> Option<()> {
+    fn visit(value: &Json, depth: usize, count: &mut usize, bytes: &mut usize) -> Option<()> {
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        *count = count.checked_sub(1)?;
+        *bytes = bytes.checked_sub(std::mem::size_of::<Json>())?;
+        match value {
+            Json::Array(items) => {
+                for item in items {
+                    visit(item, depth + 1, count, bytes)?;
+                }
+            }
+            Json::Object(fields) => {
+                for (key, item) in fields {
+                    *bytes = bytes.checked_sub(key.len())?;
+                    visit(item, depth + 1, count, bytes)?;
+                }
+            }
+            Json::String(text) => *bytes = bytes.checked_sub(text.len())?,
+            _ => {}
+        }
+        Some(())
+    }
+    let mut count = MAX_ELEMENTS + 1;
+    let mut bytes = MAX_VALUE_BYTES;
+    visit(root, 0, &mut count, &mut bytes)
+}
+
+fn decode_value(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
     if let Some(cases) = schema.get("anyOf") {
         let cases = cases.as_array()?;
         for (tag, case) in cases.iter().enumerate() {
@@ -403,7 +470,7 @@ pub fn decode(schema: &Json, v: &Json, label: &TimedLabel) -> Option<Value> {
         }
         return None;
     }
-    let child = |schema, v| decode(schema, v, label).map(|v| Datum::new(v, label.clone()));
+    let child = |schema, v| decode_value(schema, v, label).map(|v| Datum::new(v, label.clone()));
     Some(match schema["type"].as_str()? {
         "string" if schema.get("enum").is_some() => {
             v.as_str()?;
@@ -525,4 +592,27 @@ pub fn read_tool(
         .map(|r| r.field(field).ok().cloned())
         .collect::<Option<_>>()?;
     Some((rows, label))
+}
+
+#[test]
+fn response_budget_counts_nested_values_depth_and_bytes() {
+    let escaped = json!({"text": "\",[]".repeat(MAX_ELEMENTS + 2)});
+    assert_eq!(response_json(escaped.to_string().as_bytes()), Some(escaped));
+    assert!(response_json(json!([]).to_string().as_bytes()).is_some());
+    assert!(
+        response_json(
+            Json::Array(vec![Json::Null; MAX_ELEMENTS + 2])
+                .to_string()
+                .as_bytes()
+        )
+        .is_none()
+    );
+    let mut nested = Json::Null;
+    for _ in 0..MAX_DEPTH {
+        nested = Json::Array(vec![nested]);
+    }
+    assert!(bounded(&nested).is_none());
+    assert!(bounded(&Json::Array(vec![Json::Null; MAX_ELEMENTS])).is_some());
+    assert!(bounded(&Json::Array(vec![Json::Null; MAX_ELEMENTS + 1])).is_none());
+    assert!(bounded(&Json::String("a".repeat(MAX_VALUE_BYTES + 1))).is_none());
 }

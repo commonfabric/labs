@@ -675,7 +675,7 @@ impl Machine<'_, '_, '_> {
                 }
                 // Only observe the prefix a linear lookup would inspect.
                 // Later probes resume at the first unobserved key.
-                let start = index.positions.len();
+                let start = index.scanned;
                 for i in start..len {
                     let candidate = match data {
                         Value::Set(items) => &items[i],
@@ -733,6 +733,7 @@ fn array_index(value: f64) -> Option<usize> {
 commonfabric_core_oplib::select_build! {
     browser {
         fn remember_first(index: &mut CollectionIndex, key: ScalarKey, position: usize) {
+            index.scanned = position + 1;
             if !index.positions.contains_key(&key) {
                 index.positions.insert(key, position);
             }
@@ -740,6 +741,7 @@ commonfabric_core_oplib::select_build! {
     }
     full {
         fn remember_first(index: &mut CollectionIndex, key: ScalarKey, position: usize) {
+            index.scanned = position + 1;
             index.positions.entry(key).or_insert(position);
         }
     }
@@ -766,5 +768,6 @@ mod tests {
         }
         assert_eq!(index.positions[&ScalarKey::Int(1)], 0);
         assert_eq!(index.positions[&ScalarKey::Int(3)], 3);
+        assert_eq!(index.scanned, 4);
     }
 }

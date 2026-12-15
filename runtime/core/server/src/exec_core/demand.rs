@@ -54,8 +54,8 @@ impl Demand {
 
             // An ordinary property can refuse text that the viewer may read.
             // Send a checked projection so a local query cannot refill the hole.
-            for hole in template.holes.values() {
-                if let Some(editor) = verified.text_editor(hole) {
+            for (&hole_id, hole) in &template.holes {
+                if let Some(editor) = verified.text_editor(id, hole_id) {
                     if let Some(field) = policy.inputs.get(&editor.input)
                         && plan.relations[&field.relation].scope == Scope::PerSession
                         && field.field == editor.field

@@ -181,7 +181,7 @@ describe("lowerHandlers", () => {
     }
   });
 
-  it("uses the local event time when the only write is session scoped", async () => {
+  it("confirms server time even when the only write is session scoped", async () => {
     const result = compile(
       imports.replace("type PerSpace", "type PerSession") + `
       interface State { stamp: PerSession<Default<number,0>> }
@@ -195,10 +195,56 @@ describe("lowerHandlers", () => {
     const root =
       result.plan.templates.get(result.plan.views.get(0)!.template!)!.root;
     if (root.variant !== "Element") throw new Error("Expected button");
-    expect(root.events.get("click")!.prediction.variant).toBe("SessionLocal");
+    expect(root.events.get("click")!.prediction.variant).toBe("ConfirmedOnly");
     expect(result.diagnostics.some((d) => d.message.includes("server time")))
-      .toBe(false);
+      .toBe(true);
     await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+  });
+
+  for (const expression of ["ctx.random()", "state.saved + 0"]) {
+    it(`keeps a session write using ${expression} off the local route`, () => {
+      const result = compile(
+        imports.replace("type PerSpace", "type PerSession, type PerSpace") + `
+        interface State { stamp: PerSession<Default<number,0>>; saved: PerSpace<Default<number,1>> }
+        const stamp = handler<void,State>((_,state,ctx)=>{state.stamp = ${expression};});
+        export const App = pattern((state:PatternState<State>)=>({
+          stamp:stamp(state),
+          [UI]: <button onClick={stamp(state)}>{state.stamp}</button>
+        }));
+      `,
+      );
+      const root =
+        result.plan.templates.get(result.plan.views.get(0)!.template!)!.root;
+      if (root.variant !== "Element") throw new Error("Expected button");
+      expect(root.events.get("click")!.prediction.variant).not.toBe(
+        "SessionLocal",
+      );
+    });
+  }
+
+  it("checks nested event integrity and refuses unsupported trusted contracts", () => {
+    const app = (event: string) =>
+      imports.replace(
+        "type PerSpace",
+        "type PerSession, type RequiresIntegrity, type CurrentPrincipal, type TrustedActionUiContract",
+      ) + `
+      interface State { draft: PerSession<Default<number,0>> }
+      const set = handler<${event},State>((_,s)=>{s.draft=1;});
+      export const App = pattern((s:PatternState<State>)=>({
+        set:set(s), [UI]:<button onClick={set(s)}>Set</button>
+      }));
+    `;
+    const result = compile(app(
+      '{r:{n:RequiresIntegrity<number, readonly [{kind:"authored-by";subject:CurrentPrincipal}]>}}',
+    ));
+    const root =
+      result.plan.templates.get(result.plan.views.get(0)!.template!)!.root;
+    if (root.variant !== "Element") throw new Error("Expected button");
+    expect(root.events.get("click")!.prediction.variant).toBe("ConfirmedOnly");
+    expect(() =>
+      compile(app('TrustedActionUiContract<{n:number},"Save","Surface">'))
+    )
+      .toThrow("uiContract");
   });
 
   for (const first of [true, false]) {

@@ -121,7 +121,7 @@ pub struct Evaluator<'a> {
     pub writer_authority: &'a PlanTable<RelationId, TimedLabel>,
     #[cfg(not(target_arch = "wasm32"))]
     pub postings: Option<&'a postings::Postings<'a>>,
-    pub(crate) delivered: Option<&'a crate::client::views::Delivered>,
+    pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
     pub(crate) depth: usize,
 }
 
@@ -190,6 +190,27 @@ impl<'a> Evaluator<'a> {
         self.plan
     }
 
+    pub(crate) fn delivered_slot(
+        &self,
+        query: QueryId,
+        slot: u32,
+        arguments: &[Datum],
+    ) -> Option<&QueryOutput> {
+        let (outputs, params) = self.delivered?;
+        let caller = self
+            .plan
+            .queries
+            .get(&query)?
+            .parameters
+            .iter()
+            .filter(|p| p.source == ParameterSource::Caller)
+            .count();
+        if arguments.len() != caller || (caller != 0 && arguments != params) {
+            return None;
+        }
+        outputs.get(&(query, slot))
+    }
+
     /// Computes one query, using caller arguments in the declared signature order.
     pub fn query(
         &self,
@@ -199,11 +220,7 @@ impl<'a> Evaluator<'a> {
         budget: u64,
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
-        if let Some(output) = self.delivered.and_then(|m| {
-            m.range((query, 0)..=(query, u32::MAX))
-                .next()
-                .map(|(_, v)| v)
-        }) {
+        if let Some(output) = self.delivered_slot(query, 0, arguments) {
             return Ok(output.clone());
         }
         self.query_with_branch(query, arguments, labels.public(), labels, budget, counters)
@@ -654,24 +671,31 @@ impl<'a> Evaluator<'a> {
             }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };
+        if !self.in_scope(row) {
+            return Err(Refusal::Refused);
+        }
+        let data = self.world.rows.get(row);
+        let mut binding = cfc::membership(self.world, row.relation, labels)?;
+        if let Some(existence) = data
+            .map(|r| &r.existence)
+            .or_else(|| self.world.tombstones.get(row))
+        {
+            binding = cfc::observe(labels, &binding, existence)?;
+        }
         if matches!(
             self.plan.types.get(def.ty.0 as usize),
             Some(TypeDef::Reference {
                 kind: RefKind::Collection { .. }
             })
         ) {
-            if !self.plan.relations.contains_key(&row.relation) {
-                return Err(Refusal::Refused);
-            }
+            // A collection binding carries the relation and row existence
+            // confidentiality without reading an individual field's content.
             return Ok(Datum::new(
                 Value::Reference(crate::Reference::Handle(row.id)),
-                labels.public(),
+                binding,
             ));
         }
-        if !self.in_scope(row) {
-            return Err(Refusal::Refused);
-        }
-        let data = self.world.rows.get(row).ok_or(Refusal::Missing)?;
+        let data = data.ok_or(Refusal::Missing)?;
         if let InputKind::Reference { writes, .. } = &def.kind
             && !matches!(
                 self.plan.types[def.ty.0 as usize],
@@ -680,32 +704,32 @@ impl<'a> Evaluator<'a> {
                 }
             )
         {
+            // A field reference names the slot without reading its content;
+            // every dereference observes the field's declared label.
             return Ok(Datum::new(
                 Value::Reference(crate::Reference::Field {
                     row: row.clone(),
                     field: *field,
                     writable: writes.contains(field),
                 }),
-                data.existence.clone(),
+                binding,
             ));
         }
+        let declared = self
+            .world
+            .field_labels
+            .get(&(row.relation, *field))
+            .ok_or(Refusal::Refused)?;
+        binding = cfc::observe(labels, &binding, declared)?;
         let value = data.fields.get(field);
         let value = self
             .session_inputs
             .and_then(|inputs| inputs.get(&(row.clone(), *field)))
             .or(value);
-        let mut value = value.cloned().unwrap_or_else(|| {
-            Datum::new(
-                Value::Undefined,
-                self.world.field_labels[&(row.relation, *field)].clone(),
-            )
-        });
-        let declared = &self.world.field_labels[&(row.relation, *field)];
-        for label in [&data.existence, declared] {
-            if label != &labels.public() {
-                value.label = cfc::join(labels, &value.label, label)?;
-            }
-        }
+        let mut value = value
+            .cloned()
+            .unwrap_or_else(|| Datum::new(Value::Undefined, labels.public()));
+        value.label = cfc::observe(labels, &value.label, &binding)?;
         if let TypeDef::Optional { .. } = self.plan.types[def.ty.0 as usize]
             && !matches!(*value.value, Value::Some(_) | Value::Undefined)
         {

@@ -65,6 +65,18 @@ impl Access<'_> {
             .ty;
         let mut observation = cfc::membership(self.world, row.relation, self.labels)?;
         let data = self.world.rows.get(row);
+        if let Some((source, column)) = self.world.positions.get(&(row.clone(), *field)) {
+            let text = self
+                .world
+                .rows
+                .get(source)
+                .and_then(|r| r.fields.get(column))
+                .ok_or(Refusal::Refused)?;
+            observation = self
+                .labels
+                .join_ids(&observation, &text.label)
+                .map_err(|_| Refusal::Refused)?;
+        }
         for label in std::iter::once(&link.label)
             .chain(data.map(|r| &r.existence))
             .chain(self.world.tombstones.get(row))
@@ -91,10 +103,34 @@ impl Access<'_> {
             data.fields.get(field),
             self.labels,
         )?;
-        value.label = self
-            .labels
-            .join_ids(&observation, &value.label)
-            .map_err(|_| Refusal::Refused)?;
+        if let Some((source, column)) = self.world.positions.get(&(row.clone(), *field)) {
+            let relation = self
+                .plan
+                .relations
+                .get(&source.relation)
+                .ok_or(Refusal::Refused)?;
+            if relation.scope != commonfabric_core_ir::plan::Scope::PerSpace
+                && self.world.partitions.get(source).map(Vec::as_slice)
+                    != Some(self.session.partition())
+            {
+                return Err(Refusal::Refused);
+            }
+            let membership = cfc::membership(self.world, source.relation, self.labels)?;
+            observation = cfc::join(self.labels, &observation, &membership)?;
+            let text = self.world.rows.get(source).ok_or(Refusal::Refused)?;
+            let source_value = text.fields.get(column).ok_or(Refusal::Refused)?;
+            for label in [
+                &text.existence,
+                &source_value.label,
+                self.world
+                    .field_labels
+                    .get(&(source.relation, *column))
+                    .ok_or(Refusal::Refused)?,
+            ] {
+                observation = cfc::join(self.labels, &observation, label)?;
+            }
+        }
+        value.label = cfc::observe(self.labels, &value.label, &observation)?;
         self.check(&value)?;
         Ok((Some(value), observation))
     }

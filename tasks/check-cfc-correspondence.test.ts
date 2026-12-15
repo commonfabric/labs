@@ -160,10 +160,11 @@ describe("check-cfc-correspondence", () => {
           header,
           "pub fn atom_le() {",
           "    std::time::SystemTime::now();",
+          "    super::host::read();",
           "}",
         ];
         expect(rustFindings(code.join("\n"))).toEqual(
-          [2, 3, 4, 7].map((line) => ({
+          [2, 3, 4, 7, 8].map((line) => ({
             file: path,
             line,
             message:

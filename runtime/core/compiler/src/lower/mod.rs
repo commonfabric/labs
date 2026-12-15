@@ -40,9 +40,9 @@ struct PendingUse {
 
 struct Lower<'a, 'b> {
     graph: Graph<'a, 'b>,
-    applications: Map<u32, Application>,
+    applications: Map<(String, u32), Application>,
     pending: Map<SubPlanUseId, PendingUse>,
-    instances: Map<u32, Value>,
+    instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
     arguments: Map<InputId, Trace>,
     providers: schema::Providers,
@@ -246,17 +246,13 @@ fn build(
     let mut lock = lock;
     let mut implemented = Map::<String, Vec<Ty>>::new();
     for pattern in patterns.values() {
-        for (&start, app) in &pattern.applications {
+        for (key, app) in &pattern.applications {
             if let Some(contract) = &app.contract {
                 implemented
                     .entry(app.target.clone())
                     .or_default()
                     .push(contract.clone());
-            } else if let Some(contract) = graph
-                .facts
-                .instance_args
-                .get(&(pattern.body_file.clone(), start))
-            {
+            } else if let Some(contract) = graph.facts.instance_args.get(key) {
                 implemented
                     .entry(app.target.clone())
                     .or_default()
@@ -371,14 +367,6 @@ fn build(
                 l.plan.handlers.get_mut(&capture.handler).unwrap().bound = true;
             }
         }
-        l.outputs(&body_file, body, &root, outputs, &output)?;
-        if l.graph.facts.listing_permissions.contains(&origin) {
-            for (&view, out) in &l.plan.interface.outputs {
-                if !out.fields.is_empty() {
-                    l.plan.interface.listing_exports.insert(view);
-                }
-            }
-        }
         for (key, &handler) in &l.handlers.clone() {
             if let Some(attr) = l.graph.facts.record_policies.get(key).cloned() {
                 let name = l
@@ -393,18 +381,28 @@ fn build(
                 let mut record = Field::new(Ty::Void);
                 record.attributes.push(attr);
                 let policy = l.write_conditions(&name, &record, None)?;
-                l.plan.handlers[&handler].exported_verb.ok_or_else(|| {
-                    error(
-                        "PLAN-50",
-                        "a trusted event requires an exported verb".into(),
-                    )
-                })?;
                 l.plan.interface.trusted_actions.insert(
                     handler,
                     policy
                         .ok_or_else(|| error("PLAN-50", "missing trusted event policy".into()))?,
                 );
             }
+        }
+        l.outputs(&body_file, body, &root, outputs, &output)?;
+        if l.graph.facts.listing_permissions.contains(&origin) {
+            for (&view, out) in &l.plan.interface.outputs {
+                if !out.fields.is_empty() {
+                    l.plan.interface.listing_exports.insert(view);
+                }
+            }
+        }
+        for &handler in l.plan.interface.trusted_actions.keys() {
+            l.plan.handlers[&handler].exported_verb.ok_or_else(|| {
+                error(
+                    "PLAN-50",
+                    "a trusted event requires an exported verb".into(),
+                )
+            })?;
         }
         for (&view, def) in &l.plan.views {
             if let Some(template) = def.template
@@ -424,10 +422,10 @@ fn build(
         for contract in implemented.remove(&root).unwrap_or_default() {
             l.provide(&root, &contract)?;
         }
-        if let Some((&start, _)) = l.applications.first_key_value() {
+        if let Some(((file, start), _)) = l.applications.first_key_value() {
             return Err(l.graph.error(
-                &body_file,
-                Span::new(start, start),
+                file,
+                Span::new(*start, *start),
                 "PLAN-61",
                 "mount the child view at its application site",
             ));

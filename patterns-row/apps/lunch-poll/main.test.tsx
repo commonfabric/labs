@@ -36,5 +36,9 @@ export const join =
       guest.presses(button("Claim host")),
       owner.sees(poll.isHost, false),
       guest.sees(poll.isHost, true),
+      guest.sends(poll.addOption, { detail: { value: "Ramen" } }),
+      guest.sends(poll.addOption, { detail: { value: "Ramen" } }).refused(
+        "handler",
+      ),
     ];
   });

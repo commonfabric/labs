@@ -275,11 +275,9 @@ export function lowerPolicy(
     return {
       ...emptyPolicy,
       authorizedWriters: {
-        clauses: new Set(
-          wireSet(atoms, policyAtom).map((atom) => ({
-            alternatives: new Set([atom]),
-          })),
-        ),
+        clauses: new Set([{
+          alternatives: new Set(wireSet(atoms, policyAtom)),
+        }]),
       },
     };
   }

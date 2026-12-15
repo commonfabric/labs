@@ -431,7 +431,7 @@ impl Release<'_> {
             if row.partition != partition
                 || row
                     .expiry
-                    .is_some_and(|end| end <= 0 || (end as u64) <= policy.time)
+                    .is_some_and(|end| end < 0 || (end as u64) < policy.time)
             {
                 return Err(Refusal::Refused);
             }
@@ -535,7 +535,7 @@ impl Release<'_> {
                 &bindings,
                 &authority,
             );
-            evaluator.delivered = Some(&delivered);
+            evaluator.delivered = Some((&delivered, &sub.parameters));
             crate::subs::check_projection(&evaluator, &sub, &mut dictionary, BUDGET)
         };
         check(&world)?;

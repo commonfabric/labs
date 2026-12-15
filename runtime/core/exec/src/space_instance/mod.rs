@@ -11,7 +11,7 @@ mod transaction;
 mod verbs;
 mod views;
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use commonfabric_core_ir::plan::LineageId;
 use commonfabric_core_store::{
@@ -82,7 +82,7 @@ pub struct SpaceInstance {
     admin: admin::Administration,
     settings: InvitationSettings,
     changes: Vec<MembershipChange>,
-    subjects: HashSet<Subject>,
+    subjects: BTreeSet<Subject>,
     call: Option<Call>,
     fenced: bool,
 }

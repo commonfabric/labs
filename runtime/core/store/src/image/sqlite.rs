@@ -88,7 +88,7 @@ impl From<binding::Row> for Row {
                 existence: row.labels.existence,
                 link: row.labels.link,
             },
-            expiry: row.expiry,
+            expiry: row.expiry.map(|t| t.0),
             version: row.version,
             occurrence: row.occurrence,
             fields: row.fields,

@@ -279,7 +279,7 @@ impl Branch {
         actor: PrincipalId,
         grantee: impl FnOnce(PrincipalId) -> commonfabric_core_kernel::Atom,
         request: &labels::Grant,
-        now: u64,
+        now_ms: u64,
         claim: Option<&ConsumedClaim>,
     ) -> Result<bool> {
         self.current(store)?;
@@ -292,7 +292,9 @@ impl Branch {
                 && grant.kind == request.kind
                 && grant.grantee == request.grantee
                 && grant.grantee == grantee(actor)
-                && grant.deadline.is_none_or(|deadline| now < deadline)
+                && grant
+                    .deadline
+                    .is_none_or(|deadline| now_ms < deadline.millis())
         }) && claim.is_none_or(|claim| {
             labels.class_shape(claim.class).is_some() && !labels.is_consumed(claim)
         }))

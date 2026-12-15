@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS revocations(
     issuer BLOB NOT NULL, target BLOB NOT NULL, statement BLOB NOT NULL,
     PRIMARY KEY(issuer,target)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS space_admin(
-    batch INTEGER PRIMARY KEY, actor BLOB NOT NULL, change BLOB NOT NULL);
+    batch INTEGER NOT NULL, actor BLOB NOT NULL, change BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS admin_batch ON space_admin(batch);
 CREATE TABLE IF NOT EXISTS merge_replay(
     branch INTEGER NOT NULL, step INTEGER NOT NULL, outcome BLOB NOT NULL,
     PRIMARY KEY(branch,step)) WITHOUT ROWID;";
@@ -500,10 +501,15 @@ impl Writer<'_> {
         self.write_op(|db| {
             let bytes = rmp_serde::to_vec(&change)
                 .map_err(|_| Error::Format("Invalid administration record"))?;
-            db.execute(
-                "INSERT INTO space_admin VALUES(?,?,?)",
-                params![batch, actor.0, bytes],
-            )?;
+            // Stores with batch as the primary key need a row per change.
+            if db.execute("INSERT OR IGNORE INTO space_admin VALUES(?,?,?)", params![batch, actor.0, &bytes])? == 0 {
+                db.batch("ALTER TABLE space_admin RENAME TO single_admin;
+                    CREATE TABLE space_admin(batch INTEGER NOT NULL, actor BLOB NOT NULL, change BLOB NOT NULL);
+                    INSERT INTO space_admin SELECT * FROM single_admin ORDER BY batch;
+                    DROP TABLE single_admin;
+                    CREATE INDEX admin_batch ON space_admin(batch);")?;
+                db.execute("INSERT INTO space_admin VALUES(?,?,?)",params![batch,actor.0,bytes])?;
+            }
             Ok(())
         })
     }
@@ -514,7 +520,7 @@ impl Store {
     pub fn admin_changes(&self, after: u64) -> Result<Vec<(u64, PrincipalId, AdminChange)>> {
         self.db()
             .query(
-                "SELECT batch,actor,change FROM space_admin WHERE batch>? ORDER BY batch",
+                "SELECT batch,actor,change FROM space_admin WHERE batch>? ORDER BY batch,rowid",
                 [after],
                 |r| Ok((r.get(0)?, PrincipalId(r.get(1)?), r.get::<_, Vec<u8>>(2)?)),
             )?

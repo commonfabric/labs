@@ -1712,7 +1712,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn t_store_7_commit_fails_if_fullfsync_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -1772,7 +1772,7 @@ mod tests {
         assert_eq!(read(&reopened.db), ["before"]);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn t_store_7_commit_outcome_is_indeterminate_if_wal_cleanup_fails() {
         for failure in [

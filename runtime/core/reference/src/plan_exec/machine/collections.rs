@@ -148,14 +148,19 @@ impl Machine<'_, '_, '_> {
                             .ok_or(RunFault::Range)?;
                         let value = self.arg(frame, *value)?;
                         let mut items = items.clone();
-                        items[position] = value.clone();
+                        *items.get_mut(position).ok_or(RunFault::InvalidPlan)? = value.clone();
                         self.mutate(&slot, Value::Array(items))?;
                         (*value.value).clone()
                     }
                     ArraySlice { start, end, .. } => {
                         let limits = self.array_limits(frame, items.len(), *start, *end)?;
                         return self
-                            .result(Value::Array(items[limits].to_vec()), true)
+                            .result(
+                                Value::Array(
+                                    items.get(limits).ok_or(RunFault::InvalidPlan)?.to_vec(),
+                                ),
+                                true,
+                            )
                             .map(Some);
                     }
                     ArrayPop { .. } | ArrayShift { .. } => {
@@ -203,7 +208,10 @@ impl Machine<'_, '_, '_> {
                         let limits = self.array_limits(frame, items.len(), *start, *end)?;
                         let value = self.arg(frame, *value)?;
                         let mut items = items.clone();
-                        items[limits].fill(value);
+                        items
+                            .get_mut(limits)
+                            .ok_or(RunFault::InvalidPlan)?
+                            .fill(value);
                         self.mutate(&slot, Value::Array(items))?;
                         return Ok(Some(slot));
                     }
@@ -363,7 +371,9 @@ impl Machine<'_, '_, '_> {
             (SetSize { .. } | MapSize { .. }, _) => self.size(instruction.result, len),
             (SetHas { .. } | MapHas { .. }, _) => Value::Bool(index.is_some()),
             (MapGet { .. }, Value::Map(entries)) => match index {
-                Some(i) => return self.select(entries[i].1.clone()),
+                Some(i) => {
+                    return self.select(entries.get(i).ok_or(RunFault::InvalidPlan)?.1.clone());
+                }
                 None => Value::Undefined,
             },
             (SetValues { .. }, Value::Set(values)) => {
@@ -446,10 +456,11 @@ impl Machine<'_, '_, '_> {
             match (Rc::make_mut(&mut datum.value), value) {
                 (Value::Map(entries), Some(value)) => match index {
                     Some(i) => {
+                        let entry = entries.get_mut(i).ok_or(RunFault::InvalidPlan)?;
                         if let Some(cache) = cache {
-                            cache.remove(&entries[i].1);
+                            cache.remove(&entry.1);
                         }
-                        entries[i].1 = value;
+                        entry.1 = value;
                     }
                     None => entries.push((key, value)),
                 },
@@ -509,7 +520,8 @@ impl Machine<'_, '_, '_> {
         // Covers a B-tree slot at minimum occupancy and variable-length keys.
         self.allocate(192 + key.value.allocation_bytes())?;
         let key = ScalarKey::new(&key.value).ok_or(RunFault::InvalidValue)?;
-        index.positions.insert(key, position);
+        index.positions.entry(key).or_insert(position);
+        index.scanned = position + 1;
         Ok(())
     }
 
@@ -552,11 +564,11 @@ impl Machine<'_, '_, '_> {
                 }
                 // Only observe the prefix a linear lookup would inspect.
                 // Later probes resume at the first unobserved key.
-                let start = index.positions.len();
+                let start = index.scanned;
                 for i in start..len {
                     let candidate = match data {
-                        Value::Set(items) => &items[i],
-                        Value::Map(items) => &items[i].0,
+                        Value::Set(items) => items.get(i).ok_or(RunFault::InvalidPlan)?,
+                        Value::Map(items) => &items.get(i).ok_or(RunFault::InvalidPlan)?.0,
                         _ => unreachable!(),
                     };
                     self.inspect(candidate, true)?;

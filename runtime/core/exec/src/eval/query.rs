@@ -1223,7 +1223,7 @@ impl Read<'_, '_> {
             .ok_or(Refusal::Refused)?;
         self.observe(&value.label)?;
         self.labels
-            .can_access_id(floor, &value.label)
+            .satisfies_integrity_id(floor, &value.label)
             .map_err(|_| Refusal::Refused)
     }
 
@@ -2122,10 +2122,12 @@ impl Evaluator<'_> {
         fuel: u64,
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
-        if let Some(delivered) = self.delivered
-            && !delivered.is_empty()
-            && let Some(rows) =
-                delivered.get(&(query, crate::client::views::window_id(self.plan(), window)?))
+        if self.delivered.is_some()
+            && let Some(rows) = self.delivered_slot(
+                query,
+                crate::client::views::window_id(self.plan(), window)?,
+                caller,
+            )
         {
             return Ok(rows.clone());
         }

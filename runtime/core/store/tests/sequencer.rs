@@ -774,7 +774,7 @@ fn backward_rebuild_recovers_every_snapshot_and_retains_shared_large_values() {
                 changed.reference_labels.clear();
                 changed.visibility.insert(ORDERED, 18);
                 changed.issuer = Some(id(94));
-                changed.expiry = Some(100);
+                changed.expiry = Some(commonfabric_core_store::TimestampSecs(100));
                 changed.labels.derived = 40;
                 overlay.upserts.push((RELATION, changed));
             }
@@ -2354,6 +2354,60 @@ fn t_store_25_text_history_and_positions_share_the_commit_and_replay() {
         })
         .unwrap();
     check(&other);
+    // The edit starts after the anchor, but the new label covers the whole field.
+    let mut seq = Sequencer::open(&mut other, BatchLimits::default()).unwrap();
+    seq.submit(
+        vec![input(55)],
+        &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+            let mut overlay = accepted();
+            let tail = Change {
+                from: 53,
+                to: 53,
+                insert: vec![66],
+            };
+            view.edit_text(&mut overlay, field, Some(50), vec![tail])?
+                .unwrap();
+            overlay.set_text_label(field, 12)?;
+            Ok(overlay)
+        },
+        Default::default(),
+    )
+    .unwrap();
+    other
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            let anchors = text::anchors(snapshot, field)?;
+            assert_eq!(anchors.len(), 1);
+            assert_eq!(anchors[0].field_label, 12);
+            Ok(())
+        })
+        .unwrap();
+    // A restored row starts at version zero even while the log holds its old edits.
+    let mut seq = Sequencer::open(&mut other, BatchLimits::default()).unwrap();
+    for n in 56..=58 {
+        seq.submit(
+            vec![input(n)],
+            &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+                let mut overlay = accepted();
+                match n {
+                    56 => overlay.deletes.push((RELATION, field.row)),
+                    57 => {
+                        let mut note = row(1, 0, 1);
+                        note.fields.insert(4, Value::Text(b"abc".to_vec()));
+                        overlay.upserts.push((RELATION, note));
+                    }
+                    _ => assert_eq!(
+                        view.edit_text(&mut overlay, field, Some(0), insert())?,
+                        Ok(1)
+                    ),
+                }
+                Ok(overlay)
+            },
+            Default::default(),
+        )
+        .unwrap();
+    }
     for _ in 0..3 {
         trim_batch_log(&mut store, 3).unwrap();
     }

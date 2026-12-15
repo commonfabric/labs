@@ -2,8 +2,43 @@
 
 import type { EventHandle } from "@commonfabric/ui-handles";
 
-/** Opaque confidentiality requirements assigned by the host. */
-export type Requirements = readonly string[];
+/** Each clause is a singleton, a set of alternative readers, or a deadline. */
+type Clause = string | readonly string[] | { readonly expires: number };
+export type Requirements = readonly Clause[];
+
+function valid(clause: Clause): boolean {
+  if (typeof clause === "string") return clause.length > 0;
+  if ("expires" in clause) {
+    return Number.isSafeInteger(clause.expires) && clause.expires >= 0;
+  }
+  return Array.isArray(clause) && clause.length > 0 &&
+    clause.every((a) => typeof a === "string" && a.length > 0);
+}
+
+/** Every destination alternative must imply an alternative of the observed clause. */
+function implies(sink: Clause, observed: Clause): boolean {
+  if (typeof observed !== "string" && "expires" in observed) {
+    return typeof sink !== "string" && "expires" in sink &&
+      sink.expires <= observed.expires;
+  }
+  if (typeof sink !== "string" && "expires" in sink) return false;
+  const allowed = typeof observed === "string" ? [observed] : observed;
+  return (typeof sink === "string" ? [sink] : sink).every((atom) =>
+    allowed.includes(atom)
+  );
+}
+
+/** Guest output carries no host witnesses, even after a certified delivery. */
+export function guestCanWrite(
+  observed: Requirements,
+  target: Pick<GuestDestination, "requires" | "requiresIntegrity">,
+): boolean {
+  return (target.requiresIntegrity?.length ?? 0) === 0 &&
+    target.requires.every(valid) &&
+    observed.every((clause) =>
+      valid(clause) && target.requires.some((sink) => implies(sink, clause))
+    );
+}
 
 /** An event retains its guest provenance when forwarded to a verb. */
 export interface GuestEvent {
@@ -15,6 +50,7 @@ export interface GuestEvent {
 /** A declared outbound channel and the requirements enforced at its sink. */
 export interface GuestDestination {
   readonly requires: Requirements;
+  readonly requiresIntegrity?: readonly string[];
   readonly event: EventHandle<GuestEvent>;
 }
 
@@ -48,7 +84,7 @@ export function mountGuest(
   frame.srcdoc =
     '<!doctype html><meta http-equiv="Content-Security-Policy" content="' +
     policy + '">' + source;
-  const taint = new Set<string>();
+  const taint: Clause[] = [];
   const times: number[] = [];
   const receive = (event: MessageEvent) => {
     if (
@@ -61,12 +97,10 @@ export function mountGuest(
     times.push(now);
     const target = destinations.get(event.data?.verb);
     if (!target) return refused("channel");
-    for (const atom of taint) {
-      if (!target.requires.includes(atom)) return refused("label");
-    }
+    if (!guestCanWrite(taint, target)) return refused("label");
     target.event.send({
       integrity: "guest",
-      label: [...taint],
+      label: structuredClone(taint),
       value: event.data.value,
     });
   };
@@ -77,7 +111,12 @@ export function mountGuest(
   return {
     ready: ready.promise,
     deliver(value: unknown, label: Requirements) {
-      for (const atom of label) taint.add(atom);
+      if (!label.every(valid)) throw new Error("Invalid guest label");
+      for (const clause of label) {
+        if (!taint.some((prior) => implies(prior, clause))) {
+          taint.push(structuredClone(clause));
+        }
+      }
       frame.contentWindow?.postMessage(value, "*");
     },
     dispose() {

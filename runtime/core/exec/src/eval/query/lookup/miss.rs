@@ -84,6 +84,7 @@ pub(super) struct Trace {
     labels: Vec<Option<TimedLabel>>,
     branches: Vec<bool>,
     relations: Vec<RelationId>,
+    sources: Vec<(RowKey, FieldId)>,
 }
 
 impl Trace {
@@ -168,6 +169,9 @@ impl<'a> Walk<'a, '_> {
         };
         self.trace.relations.push(key.relation);
         self.trace.labels.push(row.map(|r| r.existence.clone()));
+        self.trace
+            .labels
+            .push(self.world.tombstones.get(key).cloned());
         Some(row)
     }
 
@@ -237,6 +241,11 @@ impl<'a> Walk<'a, '_> {
                     let key = Self::row(get(*row)?)?;
                     let data = self.read(&key)??;
                     let stored = data.fields.get(&FieldId(*field));
+                    if let Some(address) = self.world.positions.get(&(key, FieldId(*field))) {
+                        self.trace.sources.push(address.clone());
+                        let source = self.read(&address.0)??.fields.get(&address.1)?;
+                        self.trace.labels.push(Some(source.label.clone()));
+                    }
                     self.trace.labels.push(stored.map(|v| v.label.clone()));
                     match stored.map(|v| &*v.value) {
                         None | Some(Value::Undefined) => Symbol::Absent,
@@ -349,6 +358,7 @@ pub(super) fn classify<'a>(
     let trace = &mut scratch.trace;
     trace.labels.clear();
     trace.relations.clear();
+    trace.sources.clear();
     trace.branches.clear();
     scratch.locals.clear();
     scratch.locals.resize(f.locals.len(), None);

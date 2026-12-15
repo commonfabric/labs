@@ -221,7 +221,7 @@ impl Binding<'_> {
         if grant.grantee != user
             || grant.kind != "read"
             || grant.resource != self.export.resource
-            || grant.deadline.is_some_and(|t| viewer.now >= t)
+            || grant.deadline.is_some_and(|t| viewer.now >= t.0)
             || args.len() != self.keys.len()
         {
             return Err(denied);
@@ -336,7 +336,7 @@ impl Binding<'_> {
         let mut evidence = BTreeMap::new();
         let existence = translate(&existence, &local, reader)?;
         for (_, _, row) in matches {
-            if row.expiry.is_some_and(|t| t <= now) {
+            if row.expiry.is_some_and(|t| t.0 <= now) {
                 continue;
             }
             let id = Id::from_bytes(row.id);

@@ -879,3 +879,27 @@ fn ordinary_batches_keep_provenance_on_the_delegated_event_only() {
 
 #[path = "space_transactions/follow.rs"]
 mod follow;
+
+#[test]
+fn admin_changes_preserve_multiple_changes_in_batch_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    owner(&mut store);
+    store
+        .write(|writer| {
+            writer.record_admin(1, OWNER, AdminChange::Discard(5))?;
+            writer.record_admin(1, OWNER, AdminChange::Discard(4))
+        })
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.admin_changes(0).unwrap(),
+        [
+            (1, OWNER, AdminChange::Discard(5)),
+            (1, OWNER, AdminChange::Discard(4)),
+        ]
+    );
+    assert!(store.admin_changes(1).unwrap().is_empty());
+}

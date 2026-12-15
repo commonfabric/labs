@@ -324,10 +324,35 @@ impl Routing {
         let Some(admission) = directory.admit(&peer, &mut request, true) else {
             return Ok(());
         };
+        let prepare = matches!(
+            &request,
+            Request::Source(commonfabric_core_abi::source::SourceMessage::SavePattern { .. })
+        ) || matches!(&request, Request::View(crate::protocol::ClientMessage::Event(m), _)
+                if m.handler == commonfabric_core_exec::space_instance::SpaceVerbId::Merge as u32);
+        let (request, extensions, compiled) = if prepare
+            && let Some(turn) = directory.route(&peer, &request).await
+        {
+            let host = directory.clone();
+            let sender = peer.clone();
+            let compiler = state.compiler.clone();
+            let (request, extensions, work) = state
+                .lookup(move || {
+                    let work = host.prepare_source(turn, &sender, &request, &extensions, &compiler);
+                    (request, extensions, work)
+                })
+                .await
+                .map_err(|_| Closing::Restart)?;
+            let compiled = match work.map_err(|_| Closing::Restart)? {
+                Some(work) => work.finish(&state.compiler, &peer).await,
+                None => Default::default(),
+            };
+            (request, extensions, compiled)
+        } else {
+            (request, extensions, Default::default())
+        };
         let turn = directory.route(&peer, &request).await;
         let sessions = state.auth.sessions();
         let token = lease.token;
-        let compiler = state.compiler.clone();
         state
             .lookup(move || {
                 if sessions.principal(&token)
@@ -338,7 +363,7 @@ impl Routing {
                     return Err(Closing::Authority);
                 }
                 directory
-                    .dispatch(turn, admission, &peer, request, extensions, &compiler)
+                    .dispatch(turn, admission, &peer, request, extensions, compiled)
                     .map_err(|error| {
                         // The session learns only that it ended. The cause
                         // goes to the operator's log.

@@ -217,6 +217,8 @@ which principal reads it.
 - `wake-followers SOURCE_SPACE LINEAGE` uses a direct operator key to
   request a wake on the selected deployment. It sends a signed HTTP
   POST to `/operator/wake-followers` without opening a space session.
+  After discovery the client waits up to five minutes for the destinations
+  to finish their turns, including any migrations.
   The wake itself grants no upgrade
   authority. Each space uses its own follow.
 

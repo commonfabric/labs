@@ -267,6 +267,7 @@ mod durable {
 
     fn shape() -> Shape {
         Shape {
+            allow_skip: true,
             fields: [(
                 TITLE,
                 Field {

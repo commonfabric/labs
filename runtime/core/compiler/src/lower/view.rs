@@ -153,15 +153,19 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
-    fn event_prediction(&self, h: &HandlerDef) -> Prediction {
-        if h.state
-            .values()
-            .any(|id| self.plan.inputs[id].wish.is_some())
+    fn event_prediction(&self, id: HandlerId, h: &HandlerDef) -> Prediction {
+        if self.plan.interface.trusted_actions.contains_key(&id)
+            || self.plan.interface.event_floors.contains_key(&id)
+            || self.plan.interface.member_requirements.contains_key(&id)
+            || h.state.values().any(|id| {
+                self.plan.inputs[id].wish.is_some()
+                    || self.plan.inputs[id].requires_integrity.is_some()
+            })
         {
             return Prediction::ConfirmedOnly;
         }
         let effects = &h.effects;
-        let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
+        let session = |id: &RelationId| self.plan.relations[id].session_local(&self.plan.policies);
         let external = !effects.sends.is_empty()
             || !effects.effects.is_empty()
             || !effects.creates_instances.is_empty();
@@ -176,12 +180,31 @@ impl<'a> Lower<'a, '_> {
         };
         let writes = &effects.writes_through_parameters;
         let local = !external
+            && !effects.context.contains(&ContextValue::Time)
+            && !effects.context.contains(&ContextValue::Random)
+            && effects.reads.queries.is_empty()
+            && effects.reads.inputs.iter().all(|input| {
+                effects
+                    .reads
+                    .through_parameters
+                    .keys()
+                    .any(|param| h.state.get(param) == Some(input))
+            })
+            && effects.reads.relations.iter().all(session)
+            && effects
+                .reads
+                .fields
+                .iter()
+                .all(|field| session(&field.relation))
+            && effects.reads.through_parameters.keys().all(|param| {
+                slot(param).is_some_and(|slot| !slot.explicit_ref && session(&slot.relation))
+            })
             && (direct || !writes.is_empty())
             && effects.writes.iter().all(|field| session(&field.relation))
             && effects.creates.iter().chain(&effects.removes).all(session)
-            && writes
-                .keys()
-                .all(|param| slot(param).is_some_and(|slot| session(&slot.relation)));
+            && writes.keys().all(|param| {
+                slot(param).is_some_and(|slot| !slot.explicit_ref && session(&slot.relation))
+            });
         // Singleton inputs are present in the browser image. Collection reads,
         // external references and server context can require a larger snapshot.
         let predict = !external
@@ -377,7 +400,7 @@ impl<'a> Lower<'a, '_> {
         })?;
         self.plan.handlers.get_mut(&handler).unwrap().bound = true;
         let h = &self.plan.handlers[&handler];
-        let prediction = self.event_prediction(h);
+        let prediction = self.event_prediction(handler, h);
         let argument_row_type = h.argument_row_type;
         let mut session_reads = Set::new();
         for (param, fields) in &h.effects.reads.through_parameters {
@@ -1229,10 +1252,10 @@ impl<'a> Lower<'a, '_> {
         let mut inputs = Set::new();
         let mut collections = Map::new();
         let mut instance_sources = Map::new();
-        for (&start, app) in &self.applications {
-            if let Some(t) = self.graph.facts.instance_args.get(&(file.into(), start)) {
+        for (key, app) in &self.applications {
+            if let Some(t) = self.graph.facts.instance_args.get(key) {
                 instance_sources.insert(
-                    start,
+                    key.clone(),
                     (
                         SubPlanUseId(self.lock.derived_sites.active[&app.site]),
                         t.clone(),

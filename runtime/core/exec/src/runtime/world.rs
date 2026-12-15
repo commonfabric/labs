@@ -12,7 +12,10 @@ use super::{Datum, RowKey, RowTable, RunFault};
 type SnapshotTable<V> = RowTable<V>;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use tracked::SnapshotTable;
+pub use tracked::{SnapshotTable, Versioned};
+
+#[cfg(target_arch = "wasm32")]
+type Versioned<T> = T;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod tracked {
@@ -23,6 +26,69 @@ mod tracked {
         collections::btree_map,
         ops::{Deref, DerefMut},
     };
+
+    /// An index holds the version it observed. A mutable borrow separates
+    /// that version from the live table even across clones and replacements.
+    #[derive(Clone, Default)]
+    pub struct Versioned<T> {
+        data: T,
+        version: Rc<()>,
+    }
+
+    impl<T> Versioned<T> {
+        pub(crate) fn version(&self) -> Rc<()> {
+            self.version.clone()
+        }
+    }
+
+    impl<T> Deref for Versioned<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.data
+        }
+    }
+
+    impl<T> DerefMut for Versioned<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            Rc::make_mut(&mut self.version);
+            &mut self.data
+        }
+    }
+
+    impl<T, U, const N: usize> From<[U; N]> for Versioned<T>
+    where
+        T: From<[U; N]>,
+    {
+        fn from(items: [U; N]) -> Self {
+            Self {
+                data: items.into(),
+                version: Rc::default(),
+            }
+        }
+    }
+
+    impl<T, U> FromIterator<U> for Versioned<T>
+    where
+        T: FromIterator<U>,
+    {
+        fn from_iter<I: IntoIterator<Item = U>>(items: I) -> Self {
+            Self {
+                data: items.into_iter().collect(),
+                version: Rc::default(),
+            }
+        }
+    }
+
+    impl<'a, T> IntoIterator for &'a Versioned<T>
+    where
+        &'a T: IntoIterator,
+    {
+        type Item = <&'a T as IntoIterator>::Item;
+        type IntoIter = <&'a T as IntoIterator>::IntoIter;
+        fn into_iter(self) -> Self::IntoIter {
+            self.data.into_iter()
+        }
+    }
 
     /// Keeps derived indexes local to the exact table they describe. A new
     /// snapshot starts cold. Untracked bulk edits discard all derived state.
@@ -196,7 +262,7 @@ pub struct World {
     /// Audited provider omissions. Missing evidence leaves the read strict.
     pub listing_omissions: PlanTable<(QueryId, RowKey), ListingOmission>,
     /// Field partitions materialized by the host for this authenticated snapshot.
-    pub scoped_fields: PlanKeys<FieldUse>,
+    pub scoped_fields: Versioned<PlanKeys<FieldUse>>,
     /// Provider-authorized setter capabilities for exported writable fields.
     pub member_writers: PlanTable<(Id, InterfaceId, ExportFieldId), Datum>,
     /// Exact events admitted by trusted gesture review for this transaction.
@@ -212,7 +278,8 @@ pub struct World {
     #[cfg(not(target_arch = "wasm32"))]
     pub borrowed_text:
         PlanTable<super::collaborative::Address, (Datum, super::collaborative::TextState)>,
-    pub positions: PlanTable<super::collaborative::Address, super::collaborative::Address>,
+    pub positions:
+        Versioned<PlanTable<super::collaborative::Address, super::collaborative::Address>>,
     pub text: PlanTable<super::collaborative::Address, super::collaborative::TextState>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub wishes: crate::wish::Sources,
@@ -221,11 +288,11 @@ pub struct World {
     pub embeddings: PlanTable<String, EmbeddingBinding>,
     /// Only the authenticated session for this partition can see non-space rows.
     pub partitions: RowTable<Vec<u8>>,
-    pub policies: PlanTable<PolicyId, TimedLabel>,
+    pub policies: Versioned<PlanTable<PolicyId, TimedLabel>>,
     pub rows: SnapshotTable<Row>,
-    pub tombstones: RowTable<TimedLabel>,
+    pub tombstones: Versioned<RowTable<TimedLabel>>,
     /// Declared existence labels of the relations.
-    pub existence: PlanTable<RelationId, TimedLabel>,
+    pub existence: Versioned<PlanTable<RelationId, TimedLabel>>,
     /// Authenticated bounds on row and tombstone existence, including rows that
     /// could be present in a different snapshot. A mixed-label relation must
     /// supply a bound here or through its membership write ceiling.
@@ -237,11 +304,11 @@ pub struct World {
     pub cursors: PlanTable<Bytes, QueryCursor>,
     /// Authenticated non-caller parameters for queries in this snapshot.
     pub query_parameters: PlanTable<(QueryId, ParameterId), Datum>,
-    pub field_labels: PlanTable<(RelationId, FieldId), TimedLabel>,
+    pub field_labels: Versioned<PlanTable<(RelationId, FieldId), TimedLabel>>,
     pub context: PlanTable<ContextValue, Datum>,
     pub reasons: PlanTable<ParameterId, Datum>,
     pub destinations: PlanTable<Destination, WritePolicy>,
-    pub integrity: PlanTable<PolicyId, Clearance>,
+    pub integrity: Versioned<PlanTable<PolicyId, Clearance>>,
 }
 
 /// The explicit fields and complete upstream order saved at a window cursor.

@@ -1,5 +1,5 @@
-//! LIFE-63..72. The directory owns the writer across the retry lookup,
-//! compiler admission and the conditional install.
+//! LIFE-63..72. Save rechecks authority and retry state after compilation
+//! before conditionally installing the result under the space writer.
 
 use super::{Peer, create::Live};
 use crate::auth::hex;
@@ -145,12 +145,60 @@ impl Reply<'_> {
     }
 }
 
-fn compile(
+pub(crate) type Compilation = Result<(CompileRequest, CompileResponse), CompileError>;
+pub(crate) type Submitted = Result<tokio::sync::oneshot::Receiver<Compilation>, CompileError>;
+
+#[derive(Default)]
+pub(crate) struct Compilations {
+    pub save: Option<Compilation>,
+    pub branch_len: Option<usize>,
+    replays: std::collections::BTreeMap<[u8; 32], Compilation>,
+}
+
+pub(crate) enum Work {
+    Save(Submitted),
+    Merge(usize, Vec<commonfabric_core_ir::bundle::SourceBundle>),
+}
+
+impl Work {
+    pub(crate) async fn finish(self, pool: &CompilePool, peer: &Peer) -> Compilations {
+        async fn wait(submitted: Submitted) -> Compilation {
+            submitted?
+                .await
+                .unwrap_or(Err(CompileError::CompilerFailed))
+        }
+        let mut results = Compilations::default();
+        match self {
+            Self::Save(submitted) => results.save = Some(wait(submitted).await),
+            Self::Merge(len, bundles) => {
+                results.branch_len = Some(len);
+                for bundle in bundles {
+                    let Ok(hash) = bundle.hash() else {
+                        continue;
+                    };
+                    if results.replays.contains_key(&hash.0) {
+                        continue;
+                    }
+                    let source = wire::SourceBundle {
+                        entry: bundle.entry,
+                        modules: bundle.modules,
+                        lock: bundle.lock,
+                    };
+                    let result = wait(compile(pool, peer, &source, wire::LockMode::Check)).await;
+                    results.replays.insert(hash.0, result);
+                }
+            }
+        }
+        results
+    }
+}
+
+pub(super) fn compile(
     pool: &CompilePool,
     peer: &Peer,
     bundle: &wire::SourceBundle,
     mode: wire::LockMode,
-) -> Result<(CompileRequest, CompileResponse), CompileError> {
+) -> Submitted {
     let lock = bundle
         .lock
         .as_deref()
@@ -175,9 +223,7 @@ fn compile(
     let bytes = request.encode().map_err(|_| CompileError::InvalidRequest)?;
     pool.submit_with(peer.session.principal, &bytes, true, |request, result| {
         Ok((request, result))
-    })?
-    .blocking_recv()
-    .map_err(|_| CompileError::CompilerFailed)?
+    })
 }
 
 fn rejected(entry: &str, errors: Vec<commonfabric_core_compiler::Diagnostic>) -> SaveResult {
@@ -206,7 +252,7 @@ impl Live {
         peer: &Peer,
         message: &SourceMessage,
         o: &Options,
-        pool: &CompilePool,
+        compiled: Option<Compilation>,
     ) -> HostResult<(Option<Vec<u8>>, bool)> {
         let actor = peer.session.principal;
         let denied = (None, false);
@@ -262,7 +308,6 @@ impl Live {
         let SourceMessage::SavePattern {
             request_id,
             bundle,
-            lock_mode,
             expected_plan_hash,
             ..
         } = message
@@ -308,7 +353,7 @@ impl Live {
                 return Ok((reply.accepted(saved, lock, imports), false));
             }
         }
-        let (request, response) = match compile(pool, peer, bundle, *lock_mode) {
+        let (request, response) = match compiled.unwrap_or(Err(CompileError::Forbidden)) {
             Ok(result) => result,
             Err(CompileError::Busy { retry_after_ms }) => {
                 return Ok((
@@ -728,20 +773,21 @@ impl Live {
 
 pub(super) fn replay(
     save: Box<core::ReplaySave<'_>>,
-    pool: &CompilePool,
+    compiled: &Compilations,
     peer: &Peer,
     previous: &mut Previous,
 ) -> Result<commonfabric_core_store::log::EventOutcome, AdminError> {
     let invalid = |_| AdminError::Save(SaveRefusal::Compile);
     let bundle = save.bundle();
-    let source = wire::SourceBundle {
-        entry: bundle.entry.clone(),
-        modules: bundle.modules.clone(),
-        lock: bundle.lock.clone(),
-    };
-    let (req, response) = compile(pool, peer, &source, wire::LockMode::Check)
-        .map_err(|_| SaveRefusal::Compile)
-        .map_err(AdminError::Save)?;
+    let hash = bundle
+        .hash()
+        .map_err(|_| AdminError::Save(SaveRefusal::Compile))?;
+    let (req, response) = compiled
+        .replays
+        .get(&hash.0)
+        .cloned()
+        .and_then(Result::ok)
+        .ok_or(AdminError::Save(SaveRefusal::Compile))?;
     let CompileResponse::Analyzed {
         lineage,
         analysis,
@@ -773,7 +819,7 @@ pub(super) fn replay(
             .into_iter()
             .map(|(k, v)| (k, v.into_bytes()))
             .collect(),
-        lock: source.lock.ok_or(call::ReasonClass::Invalid)?,
+        lock: bundle.lock.clone().ok_or(call::ReasonClass::Invalid)?,
     };
     let hash = files.record(&compiled.version)?.bundle_hash;
     let lock = compiled

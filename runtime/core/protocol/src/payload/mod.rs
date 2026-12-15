@@ -131,6 +131,16 @@ pub fn read_text(read: &mut Reader<'_>) -> Result<Text> {
     Ok(Text::from_utf16(&wire::text(read.text_bytes()?)))
 }
 
+/// Reads the single wire representation of each plan number.
+pub fn read_number(read: &mut Reader<'_>) -> Result<Number> {
+    let bits = read.u64()?;
+    let number = Number::new(f64::from_bits(bits));
+    if number.bits() != bits {
+        return Err(Error::Encoding);
+    }
+    Ok(number)
+}
+
 pub fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
     if depth >= 32 {
         return Err(Error::Limit);
@@ -140,7 +150,7 @@ pub fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
         0 => S::Unit,
         1 => S::Bool(boolean(read)?),
         2 => S::Int(i64::from_le_bytes(read.fixed()?)),
-        3 => S::Number(Number::new(f64::from_bits(read.u64()?)).bits()),
+        3 => S::Number(read_number(read)?.bits()),
         4 => S::text(&read_text(read)?),
         5 => S::Bytes(blob(read)?.to_vec()),
         6 => S::Ref(read.fixed()?),
@@ -194,10 +204,18 @@ pub use schema::projection::Field;
 pub type Changes<F> = PlanTable<(ViewId, u32), Vec<Edit<F>>>;
 pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
     let mut classes = Vec::<Label>::new();
+    let mut seen = std::collections::BTreeSet::new();
     let mut label = |input: &mut Reader| {
         let index = input.u32()? as usize;
-        if index == classes.len() && index <= MAX_ITEMS {
-            classes.push(evidence::decode(input)?);
+        if index == classes.len() {
+            if index >= MAX_ITEMS {
+                return Err(Error::Limit);
+            }
+            let value: Label = evidence::decode(input)?;
+            if !seen.insert(value.clone()) {
+                return Err(Error::Encoding);
+            }
+            classes.push(value);
         }
         classes.get(index).cloned().ok_or(Error::Encoding)
     };
@@ -229,9 +247,15 @@ pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
                             };
                             let value = optional(r, |r| stored(r, 0))?;
                             let labels = list(r, &mut label)?;
-                            let references = list(r, |r| Ok((r.fixed()?, RelationId(r.u32()?))))?
-                                .into_iter()
-                                .collect();
+                            let mut previous = None;
+                            let references = table(r, 36, |r| {
+                                let id = r.fixed::<32>()?;
+                                if previous.is_some_and(|last| last >= id) {
+                                    return Err(Error::Encoding);
+                                }
+                                previous = Some(id);
+                                Ok((id, RelationId(r.u32()?)))
+                            })?;
                             Ok(F::from(Field {
                                 wrapped,
                                 value,

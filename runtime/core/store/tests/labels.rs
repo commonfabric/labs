@@ -193,7 +193,7 @@ fn grant(id: u8, kind: &str, viewer: &str, deadline: Option<u64>) -> Grant {
         kind: kind.into(),
         resource: RESOURCE,
         grantee: user(viewer),
-        deadline,
+        deadline: deadline.map(commonfabric_core_store::TimestampSecs),
     }
 }
 
@@ -339,7 +339,7 @@ fn t_label_3_reopens_exact_atoms_clauses_and_row_label_components() {
                     link,
                 },
             );
-            row.expiry = Some(55);
+            row.expiry = Some(commonfabric_core_store::TimestampSecs(55));
             tx.upsert_row(RELATION, &row)?;
             Ok([0, rich_class, ttl_class, timed_class, link])
         })
@@ -442,7 +442,7 @@ fn t_label_3_reopens_exact_atoms_clauses_and_row_label_components() {
                 }
             );
             assert_eq!(row.field_labels[&10], ids[1]);
-            assert_eq!(verdicts(&mut labels, row.expiry.unwrap() as u64), before);
+            assert_eq!(verdicts(&mut labels, row.expiry.unwrap().0 as u64), before);
             Ok(())
         })
         .unwrap();
@@ -526,7 +526,7 @@ fn decision_matrix(
                     grant.kind == kind
                         && grant.resource == RESOURCE
                         && grant.grantee == facts[0]
-                        && grant.deadline.is_none_or(|deadline| time <= deadline)
+                        && grant.deadline.is_none_or(|deadline| time <= deadline.0)
                 })
             };
             let released = grant_for(1, "release")
@@ -592,7 +592,7 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
                 tx.intern_class(multi)?,
             ];
             tx.record_policy((LINEAGE, PolicyId(0)), policy(None))?;
-            tx.record_policy((LINEAGE, PolicyId(1)), policy(Some("initial")))?;
+            tx.record_policy((LINEAGE, PolicyId(1)), policy(None))?;
             tx.record_policy((LINEAGE, PolicyId(1)), policy(Some("owner")))?;
             tx.record_policy((LINEAGE, PolicyId(2)), guarded_policy())?;
             tx.record_grant(active.clone())?;
@@ -694,7 +694,12 @@ fn store_12_commits_metadata_and_the_first_row_with_one_sync_and_rolls_back_both
         .write(&mut store, |tx| {
             let class = tx.intern_class(private("rolled-back"))?;
             rolled_back = Some(class);
-            tx.record_policy((LINEAGE, PolicyId(0)), policy(Some("rolled-back")))?;
+            let mut tighter = declared.clone();
+            tighter
+                .confidentiality
+                .clauses
+                .extend(policy(Some("rolled-back")).confidentiality.clauses);
+            tx.record_policy((LINEAGE, PolicyId(0)), tighter)?;
             tx.record_grant(grant(2, "release", "rolled-back", None))?;
             tx.record_revocation(active.id)?;
             tx.record_consumed_claim(ConsumedClaim {
@@ -1374,7 +1379,7 @@ fn reopens_independent_exchange_deadlines_with_the_same_class_id() {
             ..Default::default()
         },
     );
-    rewritten.expiry = Some(20);
+    rewritten.expiry = Some(commonfabric_core_store::TimestampSecs(20));
     assert!(matches!(
         labels.write(&mut store, |tx| tx.upsert_row(RELATION, &rewritten)),
         Err(Error::Write(
@@ -1427,7 +1432,7 @@ fn equal_classes_keep_independent_deadlines_at_each_row_position() {
                 },
             );
             row.field_labels.insert(10, class);
-            row.expiry = Some(30);
+            row.expiry = Some(commonfabric_core_store::TimestampSecs(30));
             tx.upsert_row_with_deadlines(
                 RELATION,
                 &row,
@@ -1481,7 +1486,7 @@ fn shared_row_writes_clear_exact_deadlines_on_delete_and_replace() {
                     ..Default::default()
                 },
             );
-            row.expiry = Some(20);
+            row.expiry = Some(commonfabric_core_store::TimestampSecs(20));
             tx.upsert_row_with_deadlines(
                 RELATION,
                 &row,
@@ -1548,7 +1553,7 @@ fn opening_the_old_deadline_layout_preserves_class_wide_bindings() {
                     ..Default::default()
                 },
             );
-            row.expiry = Some(20);
+            row.expiry = Some(commonfabric_core_store::TimestampSecs(20));
             row.field_labels.insert(10, class);
             tx.upsert_row_with_deadlines(
                 RELATION,
@@ -1904,5 +1909,82 @@ fn store_12_recovers_a_process_killed_on_either_side_of_co_commit() {
                 Ok(())
             })
             .unwrap();
+    }
+}
+
+#[test]
+fn policy_updates_compare_the_latest_staged_and_committed_declarations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("monotone")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let key = (LINEAGE, PolicyId(9));
+    assert!(
+        labels
+            .write(&mut store, |tx| {
+                tx.record_policy(key, policy(Some("alice")))?;
+                tx.record_policy(key, policy(None))
+            })
+            .is_err()
+    );
+    assert!(!labels.policies().contains_key(&key));
+    labels
+        .write(&mut store, |tx| {
+            tx.record_policy(key, policy(None))?;
+            tx.record_policy(key, policy(Some("alice")))
+        })
+        .unwrap();
+    let position = labels.position();
+    for weaker in [policy(None), policy(Some("bob")), guarded_policy()] {
+        assert!(
+            labels
+                .write(&mut store, |tx| tx.record_policy(key, weaker))
+                .is_err()
+        );
+        assert_eq!(labels.position(), position);
+    }
+    assert_eq!(labels.policies()[&key], policy(Some("alice")));
+}
+
+#[test]
+fn tightening_a_writer_floor_cannot_remove_an_existing_requirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("floor")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let key = (LINEAGE, PolicyId(1));
+    let claim = |who: &str| IntegrityExpr::Atom {
+        atom: PolicyAtom {
+            kind: atom_kind::AUTHORED_BY,
+            parameters: vec![AtomParameter::Principal { value: who.into() }],
+            guards: Default::default(),
+            evidence: Default::default(),
+        },
+    };
+    let floor = |integrity| PolicyDef {
+        integrity,
+        ..policy(None)
+    };
+    let both = floor(IntegrityExpr::All {
+        terms: vec![claim("alice"), claim("bob")],
+    });
+    labels
+        .write(&mut store, |tx| {
+            tx.record_policy(key, policy(None))?;
+            tx.record_policy(key, floor(claim("alice")))?;
+            tx.record_policy(key, both.clone())
+        })
+        .unwrap();
+    for weaker in [
+        policy(None),
+        floor(claim("bob")),
+        floor(IntegrityExpr::Any {
+            terms: vec![claim("alice"), claim("bob")],
+        }),
+    ] {
+        assert!(
+            labels
+                .write(&mut store, |tx| tx.record_policy(key, weaker))
+                .is_err()
+        );
+        assert_eq!(labels.policies()[&key], both);
     }
 }

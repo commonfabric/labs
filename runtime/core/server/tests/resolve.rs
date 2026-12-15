@@ -56,6 +56,16 @@ fn install(store: &mut Store, name: Option<&str>, verb: &str) -> Instance {
 }
 
 fn install_scope(store: &mut Store, name: Option<&str>, verb: &str, scope: Scope) -> Instance {
+    install_with(store, name, verb, scope, |_| {})
+}
+
+fn install_with(
+    store: &mut Store,
+    name: Option<&str>,
+    verb: &str,
+    scope: Scope,
+    configure: impl FnOnce(&mut ExecutablePlan),
+) -> Instance {
     let mut plan = fixture::fixture();
     plan.relations.get_mut(&fixture::REL).unwrap().scope = scope;
     plan.interface
@@ -95,6 +105,7 @@ fn install_scope(store: &mut Store, name: Option<&str>, verb: &str, scope: Scope
         .get_mut(&fixture::HANDLER)
         .unwrap()
         .argument_row_type = args;
+    configure(&mut plan);
     let hash = executable_hash(&plan).unwrap();
     let lineage = plan.header.lineage;
     let mut lock = PlanLock::new(hex::encode(lineage.0)).unwrap();
@@ -136,6 +147,13 @@ fn install_scope(store: &mut Store, name: Option<&str>, verb: &str, scope: Scope
 }
 
 fn setup(path: &std::path::Path) -> (Store, Instance) {
+    setup_with(path, |_| {})
+}
+
+fn setup_with(
+    path: &std::path::Path,
+    configure: impl FnOnce(&mut ExecutablePlan),
+) -> (Store, Instance) {
     let mut store = Store::open(path).unwrap();
     store.prepare_instances().unwrap();
     for (actor, role) in [
@@ -147,7 +165,7 @@ fn setup(path: &std::path::Path) -> (Store, Instance) {
             .set_member(Subject::Principal(actor), Some(role))
             .unwrap();
     }
-    let root = install(&mut store, Some("title"), "add");
+    let root = install_with(&mut store, Some("title"), "add", Scope::PerSpace, configure);
     let mut labels = LabelStore::open(&store).unwrap();
     let indexes = store.indexes(RELATION).unwrap();
     labels
@@ -204,6 +222,7 @@ fn resolver<'a>(
     actor: PrincipalId,
 ) -> Resolver<'a> {
     Resolver {
+        verified: None,
         authority,
         roles,
         actor,
@@ -653,6 +672,44 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
     let plan = fixture::fixture();
     let hash = executable_hash(&plan).unwrap();
     let instance = installed::root(dir.path(), 10, &key(1), &plan);
+    let space_row = {
+        let mut store = Store::open(installed::path(dir.path(), 10)).unwrap();
+        let mut labels = LabelStore::open(&store).unwrap();
+        let indexes = store.indexes(RELATION).unwrap();
+        labels
+            .write(&mut store, |tx| {
+                let hidden = tx.intern_class(Label {
+                    confidentiality: vec![vec![Atom::User(did(&OUTSIDER.0))]],
+                    ..Default::default()
+                })?;
+                for id in [PRIVATE, ROW, [9; 32]] {
+                    let mut row = Row {
+                        id,
+                        partition: 0,
+                        owner: instance,
+                        issuer: None,
+                        labels: Default::default(),
+                        expiry: None,
+                        version: 1,
+                        occurrence: None,
+                        fields: [(0, Value::Int(7))].into(),
+                        field_labels: Default::default(),
+                        reference_labels: Default::default(),
+                        visibility: indexes.iter().map(|&i| (i, 0)).collect(),
+                    };
+                    if id == PRIVATE {
+                        row.labels.declared = hidden;
+                    }
+                    if id == ROW {
+                        row.field_labels.insert(0, hidden);
+                    }
+                    tx.upsert_row(RELATION, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        *space_instance(&store).unwrap().as_bytes()
+    };
     let public = dir.path().join("public");
     std::fs::create_dir(&public).unwrap();
     let auth = Auth::new(key(99), Default::default()).unwrap();
@@ -758,7 +815,219 @@ async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_so
         ServerMessage::decode(&exchange(&mut outsider, sub.encode().unwrap()).await),
         Ok(ServerMessage::Refusal(_))
     ));
+    let lookup = ResolvedMessage::decode(&exchange(&mut s, request(PRIVATE)).await).unwrap();
+    assert_eq!(lookup.result, Resolved::NotFound);
+    for id in [space_row, ROW, [9; 32]] {
+        let reply = ResolvedMessage::decode(&exchange(&mut s, request(id)).await).unwrap();
+        assert!(
+            matches!(reply.result, Resolved::Found {space,entity,..} if space == installed::id(10) && entity == id),
+            "{reply:?}"
+        );
+    }
+    for (index, id) in [[9; 32], ROW].into_iter().enumerate() {
+        let mut parameters = 1u32.to_le_bytes().to_vec();
+        parameters.push(5);
+        parameters.extend(32u32.to_le_bytes());
+        parameters.extend(id);
+        let read = SubscribeMessage {
+            sub_id: 20 + index as u32,
+            request_id: 20 + index as u32,
+            space: installed::id(10).to_vec(),
+            instance: space_row.to_vec(),
+            view: commonfabric_core_server::describe::ROW,
+            parameters,
+            window: ViewWindow {
+                count: 1,
+                cursor: vec![],
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        }
+        .encode_read(&commonfabric_core_server::protocol::ReadOptions {
+            once: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let reply = ServerMessage::decode(&exchange(&mut s, read).await).unwrap();
+        if id == ROW {
+            assert!(matches!(reply, ServerMessage::Refusal(_)));
+        } else {
+            assert!(matches!(reply, ServerMessage::First(_)));
+        }
+    }
     drop((s, peer, outsider));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[test]
+fn direct_describe_and_resolve_check_every_row_and_field_component() {
+    use commonfabric_core_server::resolve::SessionIds;
+    let dir = tempfile::tempdir().unwrap();
+    let authority = Authority::new("host", None).unwrap();
+    let roles = SpaceRoles::default();
+    let actor = resolver(&authority, &roles, READER);
+    let title = address(Some(Entity::Row(ROW)), &["title"]);
+    let bare = address(Some(Entity::Row(ROW)), &[]);
+    for component in [
+        "public",
+        "declared",
+        "link",
+        "derived",
+        "field",
+        "existence",
+        "relation_floor",
+        "field_floor",
+        "integrity",
+    ] {
+        let (mut store, _) = setup_with(&dir.path().join(component), |plan| {
+            let policy = PolicyId(42);
+            let mut atom = PolicyAtom {
+                kind: atom_kind::USER,
+                parameters: vec![AtomParameter::Principal {
+                    value: did(&OWNER.0).as_str().into(),
+                }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            };
+            let mut def = PolicyDef {
+                confidentiality: Confidentiality {
+                    clauses: Default::default(),
+                },
+                integrity: IntegrityExpr::None,
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: None,
+            };
+            let relation = plan.relations.get_mut(&fixture::REL).unwrap();
+            let field = relation.fields.get_mut(&FieldId(1)).unwrap();
+            match component {
+                "existence" => relation.policies.existence = Some(policy),
+                "relation_floor" => relation.policies.declared_floor = Some(policy),
+                "field_floor" => field.floor = Some(policy),
+                "integrity" => {
+                    field.ty.requires_integrity = Some(policy);
+                    let TypeDef::Row { fields } = &mut plan.types[fixture::ROW.0 as usize] else {
+                        unreachable!()
+                    };
+                    fields.insert(FieldId(1), field.ty.clone());
+                }
+                _ => return,
+            }
+            if component == "integrity" {
+                atom.kind = atom_kind::AUTHORED_BY;
+                def.integrity = IntegrityExpr::Atom { atom };
+            } else {
+                def.confidentiality.clauses.insert(PolicyClause {
+                    alternatives: [atom].into(),
+                });
+            }
+            plan.policies.insert(policy, def);
+        });
+        let instance = *space_instance(&store).unwrap().as_bytes();
+        let mut ids = SessionIds::default();
+        ids.sent(SPACE, instance);
+        ids.sent(SPACE, ROW);
+        let mut row = store.read(|s| s.get(RELATION, &ROW)).unwrap().unwrap();
+        let private = store
+            .read(|s| s.get(RELATION, &PRIVATE))
+            .unwrap()
+            .unwrap()
+            .labels
+            .existence;
+        match component {
+            "declared" => row.labels.declared = private,
+            "link" => row.labels.link = private,
+            "derived" => row.labels.derived = private,
+            "field" => {
+                row.field_labels.insert(1, private);
+            }
+            _ => {}
+        }
+        let mut labels = LabelStore::open(&store).unwrap();
+        labels
+            .write(&mut store, |tx| tx.upsert_row(RELATION, &row))
+            .unwrap();
+        assert_eq!(
+            actor.row(&store, &ids, instance, ROW).is_some(),
+            component == "public",
+            "{component}"
+        );
+        let row_visible = !matches!(
+            component,
+            "declared" | "link" | "existence" | "relation_floor"
+        );
+        for (address, allowed) in [(&title, component == "public"), (&bare, row_visible)] {
+            let result = actor.resolve(&store, address);
+            if allowed {
+                assert!(matches!(result, Resolved::Found { .. }), "{component}");
+            } else {
+                assert_eq!(result, Resolved::NotFound, "{component}");
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_reads_apply_the_verified_read_ceiling_even_to_an_owner() {
+    use commonfabric_core_identity::{Delegation, Kind as DelegationKind, Scope as SessionScope};
+    use commonfabric_core_server::lifecycle::SessionConfig;
+    use commonfabric_core_server::{lifecycle::chain::verify_open, resolve::SessionIds};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = setup(&dir.path().join("scope"));
+    let signer = key(2);
+    let link = Delegation::issue(
+        &key(1),
+        signer.did().clone(),
+        DelegationKind::Represents,
+        SessionScope {
+            reads: Some(vec![]),
+            ..SessionScope::ALL
+        },
+        0,
+        Some(60_000),
+    )
+    .unwrap();
+    let open = Open {
+        kind: ClientKind::Row,
+        understands: vec!["base".into()],
+        requires: vec![],
+        client_nonce: [7; 16],
+        signing_key: signer.did().to_string(),
+        signature: signer.try_sign(b"scope").unwrap().to_vec(),
+        chain: vec![link.encode().unwrap()],
+        scope: None,
+        client: None,
+    };
+    let config = SessionConfig::default();
+    let verified = verify_open(&open, b"scope", config.delegations.as_ref(), 1).unwrap();
+    let actor = verified.access_principal();
+    store
+        .set_member(Subject::Principal(actor), Some(Role::Owner))
+        .unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let mut row = store.read(|s| s.get(RELATION, &ROW)).unwrap().unwrap();
+    labels
+        .write(&mut store, |tx| {
+            row.labels.declared = tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User(did(&actor.0))]],
+                ..Default::default()
+            })?;
+            tx.upsert_row(RELATION, &row)
+        })
+        .unwrap();
+    let authority = Authority::new("host", None).unwrap();
+    let roles = SpaceRoles::default();
+    let mut reader = resolver(&authority, &roles, actor);
+    let instance = *space_instance(&store).unwrap().as_bytes();
+    let mut ids = SessionIds::default();
+    ids.sent(SPACE, instance);
+    ids.sent(SPACE, ROW);
+    let text = address(Some(Entity::Row(ROW)), &["title"]);
+    assert!(reader.row(&store, &ids, instance, ROW).is_some());
+    found(reader.resolve(&store, &text));
+    reader.verified = Some(&verified);
+    assert!(reader.row(&store, &ids, instance, ROW).is_none());
+    assert_eq!(reader.resolve(&store, &text), Resolved::NotFound);
 }
