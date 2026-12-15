@@ -160,18 +160,30 @@ kit is the set of tests that can.
   of the gateway, faults to inject, and expectations. An expectation is
   about what the model was shown, an event, a row, a file of the export, or
   the processes left running. A scenario lists the clauses and the
-  requirements it checks.
+  requirements it checks. The kit is a surface of RUN-26: its driver
+  writes a configuration that names the kit with a key the kit made, and
+  binds each direct command of a scenario with that key. A scenario can
+  also send a part that states the role of a direct command and has no
+  evidence.
 - **HTEST-11.** Every clause of the agent harness specifications and every
   requirement of modules 26 to 28 is listed by at least one scenario, or
   the map of [Coverage of the contract](#coverage-of-the-contract) states
   which reading of the source or of a document checks it. A script reads
   the clauses, the requirements, and the scenarios, and fails when one has
-  neither.
+  neither. Until the cutover, a list in the kit names each clause and
+  requirement for which a later work package still owes a scenario, with
+  that package. An entry can stand beside scenarios that check part of
+  what it names. The script fails on a clause or requirement that has no
+  scenario, no stated other check, and no entry, and the
+  [gate](#the-gate) requires the list to be empty.
 - **HTEST-12.** Every claim about what a model is not shown is tested in
   two worlds that differ only in the value that is to stay hidden. The
   requests the scripted gateway received are compared byte for byte, as
   [the paired-worlds test](14-verification.md#the-six-tests) compares
-  observations.
+  observations. Before the comparison, each identifier the harness minted
+  for the run and each time is replaced by its order of first appearance,
+  so two runs that differ only in those compare equal. The harness reports
+  the identifiers it minted, and the kit replaces no other value.
 - **HTEST-13.** The audit (RUN-19) runs on the export of every scenario and
   passes, or reports the defect the scenario injected.
 - **HTEST-14.** Scenarios are in three tiers. The first needs no sandbox
@@ -292,8 +304,9 @@ checks it. The script of HTEST-11 checks this table against the scenarios.
 The harness replaces today's at the cutover only if all of these hold, and
 a person decides:
 
-- Every scenario of the three tiers passes, and the script of HTEST-11
-  finds no clause and no requirement without a check.
+- Every scenario of the three tiers passes, the script of HTEST-11
+  finds no clause and no requirement without a check, and its list of
+  what is owed is empty.
 - The audit passes on every export.
 - Every target of HTEST-2 and every limit of HTEST-3 holds, and every
   count of HTEST-4 holds at each size.
