@@ -90,7 +90,7 @@ in two ways:
 
 FabriChat rooms are the main example. A room is the chat of a social space and
 keeps no access list of its own: who is in the conversation is who is in the
-space ([FabriChat](../../specs/fabrichat/README.md)). A room can be the chat of
+space ([FabriChat](../../history/specs/fabrichat/README.md)). A room can be the chat of
 any social space, such as a container that shows chats among other things. A
 standalone room, one that is not the chat of some other social space, has a
 space of its own: the chat manager creates each room it starts as the root of a

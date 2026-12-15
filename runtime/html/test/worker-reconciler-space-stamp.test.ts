@@ -3,7 +3,6 @@ import { assertEquals, assertStrictEquals } from "@std/assert";
 import { Identity } from "@commonfabric/identity";
 import { Runtime } from "@commonfabric/runner";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
-import type { CellHandle } from "@commonfabric/runtime-client";
 import { test } from "@commonfabric/test-support/test";
 
 import {
@@ -13,7 +12,7 @@ import {
   providePieceBoundary,
   subscribePieceBoundary,
 } from "../src/main/space-context.ts";
-import type { VDomOp } from "../src/vdom-ops.ts";
+import type { CellRef, VDomOp } from "../src/vdom-ops.ts";
 import { WorkerReconciler } from "../src/worker/reconciler.ts";
 
 // Space stamping (seefeldb's #4074 design): each create-element op
@@ -166,13 +165,13 @@ test("element render contexts share the standard context protocol", () => {
   target.dispatchEvent(other);
   assertEquals(otherAnswered, false);
 
-  const cell = {} as CellHandle;
+  const cell = {} as CellRef;
   providePieceBoundary(target as unknown as Element, cell);
   const piece = getPieceBoundary(target);
   assertStrictEquals(piece?.cell, cell);
   assertStrictEquals(piece?.element, target);
 
-  const deliveries: Array<CellHandle | undefined> = [];
+  const deliveries: Array<CellRef | undefined> = [];
   const unsubscribe = subscribePieceBoundary(target, (value) => {
     deliveries.push(value?.cell);
   });

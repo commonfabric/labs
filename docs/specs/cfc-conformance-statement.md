@@ -15,7 +15,7 @@ soundness defect. Where neither the code nor a labs document establishes an
 answer, the section says "not established" and what would establish it.
 
 The statement is written against the specification at the commit the spec
-snapshot at `runtime/runner/src/cfc/kernel/spec-snapshot.json` records,
+snapshot at `tasks/spec-snapshot.json` records,
 `239fc839`. That commit is the head of
 [specs#88](https://github.com/commonfabric/specs/pull/88), which adds §8.9.1.3
 and has not merged; the rest of the specification there is `9c9e96d0` on specs
@@ -35,7 +35,7 @@ this document changes in the same pull request as the behavior it describes.
 ## Maintaining this statement
 
 This is a live document pinned to the specs commit
-`runtime/runner/src/cfc/kernel/spec-snapshot.json` records. It is re-read,
+`tasks/spec-snapshot.json` records. It is re-read,
 and changed in the same pull request, whenever an adapter symbol it cites is
 renamed, moved or changes what it decides; whenever a dial default in
 `RUNTIME_CFC_DIAL_DEFAULTS` or a preset's pin moves; whenever a §18.6.4 bullet
@@ -764,12 +764,7 @@ What the commit does to the rest of the envelope, at other paths, to
 integrity, and in the components the store does not judge elsewhere, is the
 runtime's to get right, as it is for every write. An identity commit, a stale
 retry whose every operation leaves the store as it is, records nothing and
-releases nothing, so its record is not judged again. The intent is
-obtained by `cf cell release-by-intent` in `runtime/cli`, which signs only
-after the owner, at a terminal, is shown the request's target and its clauses
-and types a confirmation; nothing else in this repository signs under the
-purpose, and that obligation rests on the host holding the owner's key, as the
-route says. The request names its document directly, so no link is followed
+releases nothing, so its record is not judged again. The host holding the owner's key must show the request's target and clauses and obtain the owner's confirmation before signing. The request names its document directly, so no link is followed
 to choose it, and one stored path, matched literally against the stored
 entries' paths: a `*` segment names the wildcard position itself, such as a
 container's class templates, and none of the concrete positions it covers, so

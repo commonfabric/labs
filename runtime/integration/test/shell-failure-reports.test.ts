@@ -4,7 +4,6 @@ import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { getLogger, resetAllLoggerCounts } from "@commonfabric/logger";
-import { RequestType } from "@commonfabric/runtime-client";
 import {
   afterAll,
   afterEach,
@@ -498,8 +497,8 @@ describe("shell-failure-reports", () => {
       const probe = await readShellPageProbe(page);
       expect(probe.runtime).toBe(true);
       expect(probe.pendingRequests).toEqual([
-        { msgId: 7, type: RequestType.Dispose, ageMs: 41203 },
-        { msgId: 9, type: RequestType.CellSubscribe, ageMs: 84 },
+        { msgId: 7, type: "dispose", ageMs: 41203 },
+        { msgId: 9, type: "cell:subscribe", ageMs: 84 },
       ]);
       expect(probe.pendingRequestsError).toBeUndefined();
     });
@@ -600,7 +599,7 @@ describe("shell-failure-reports", () => {
         "the worker did not answer within 100ms",
       );
       expect(probe.pendingRequests).toEqual([
-        { msgId: 3, type: RequestType.GetLoggerCounts, ageMs: 1200 },
+        { msgId: 3, type: "runtime:getLoggerCounts", ageMs: 1200 },
       ]);
     });
 
@@ -1091,8 +1090,8 @@ describe("shell-failure-reports", () => {
     it("names each request the runtime is waiting on, and its age", () => {
       const lines = describedLines({
         pendingRequests: [
-          { msgId: 7, type: RequestType.Dispose, ageMs: 41203 },
-          { msgId: 9, type: RequestType.CellSubscribe, ageMs: 84 },
+          { msgId: 7, type: "dispose", ageMs: 41203 },
+          { msgId: 9, type: "cell:subscribe", ageMs: 84 },
         ],
       });
       expect(lines).toContain("  pending runtime requests (2, oldest first):");

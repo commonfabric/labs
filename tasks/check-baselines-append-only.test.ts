@@ -55,14 +55,14 @@ describe("unjustifiedDeletions", () => {
     expect(offenders).toEqual([]);
   });
 
-  it("recognizes a retired connector-owned pattern", () => {
+  it("requires the deleted source to match the baseline key", () => {
     const offenders = unjustifiedDeletions(
       [
         `${BASE}/agent-sessions-debug/main.tsx/20260101T000000Z-a.json`,
       ],
-      new Set(["connectors/agents/debug-view/main.tsx"]),
+      new Set(["patterns/debug-view/main.tsx"]),
     );
-    expect(offenders).toEqual([]);
+    expect(offenders).toHaveLength(1);
   });
 
   it("does not let retiring one pattern justify deleting another's baselines", () => {

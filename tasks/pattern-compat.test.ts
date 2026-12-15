@@ -130,13 +130,11 @@ describe("pattern-compat", () => {
         );
       });
 
-      it("passes for the same contract in a file of another name, or outside patterns/", async () => {
+      it("passes for the same contract in a file of another name", async () => {
         await record("demo/part.tsx", NEEDS_IDS);
-        await record("agent-sessions-debug/main.tsx", NEEDS_IDS);
 
         const shown = await judge({
           "patterns/demo/part.tsx": patternModule(NEEDS_IDS),
-          "connectors/agents/debug-view/main.tsx": patternModule(NEEDS_IDS),
         });
 
         expect({ code: shown.code, err: shown.err })

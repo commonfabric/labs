@@ -5,6 +5,7 @@ import {
   collectAllPatternFiles,
   collectBaselineKeys,
   collectPatternFiles,
+  collectRowPatternFiles,
   isIframeGuestBundle,
   isPatternSource,
   matchesPatternFilter,
@@ -115,7 +116,7 @@ describe("isIframeGuestBundle", () => {
 });
 
 describe("patternKey", () => {
-  it("strips the patterns root, leaving the toolshed route suffix", () => {
+  it("strips the patterns root, leaving the pattern key", () => {
     // The key is also the path the updater resolves `?identity` against, so it
     // has to be exactly the route suffix — not a basename, not an absolute path.
     expect(patternKey("patterns/system/home/home.tsx")).toBe(
@@ -128,19 +129,7 @@ describe("patternKey", () => {
     expect(patternKey("elsewhere/home.tsx")).toBe("elsewhere/home.tsx");
   });
 
-  it("preserves the deployed keys of connector-owned patterns", () => {
-    expect(
-      patternKey("connectors/agents/debug-view/main.tsx"),
-    ).toBe("agent-sessions-debug/main.tsx");
-    expect(
-      patternKey("connectors/github/activity-view/main.tsx"),
-    ).toBe("github-activity/main.tsx");
-  });
-
   it("normalizes Windows paths before deriving a deployed key", () => {
-    expect(
-      patternKey("connectors\\agents\\debug-view\\main.tsx"),
-    ).toBe("agent-sessions-debug/main.tsx");
     expect(
       patternKey(
         "C:\\repo\\patterns\\system\\home\\home.tsx",
@@ -159,29 +148,26 @@ describe("normalizePatternPath", () => {
 });
 
 describe("patternPath", () => {
-  it("returns the source path for central and connector-owned patterns", () => {
+  it("returns the source path for a pattern key", () => {
     expect(patternPath("system/home/home.tsx")).toBe(
       "patterns/system/home/home.tsx",
-    );
-    expect(patternPath("agent-sessions-debug/main.tsx")).toBe(
-      "connectors/agents/debug-view/main.tsx",
     );
   });
 });
 
 describe("matchesPatternFilter", () => {
   it("matches both source paths and preserved deployed keys", () => {
-    const path = "connectors/agents/debug-view/main.tsx";
-    expect(matchesPatternFilter(path, "debug-view")).toBe(true);
-    expect(matchesPatternFilter(path, "agent-sessions-debug")).toBe(true);
-    expect(matchesPatternFilter(path, "github-activity")).toBe(false);
+    const path = "patterns/system/home/main.tsx";
+    expect(matchesPatternFilter(path, "home")).toBe(true);
+    expect(matchesPatternFilter(path, "system/home")).toBe(true);
+    expect(matchesPatternFilter(path, "system/fabrichat")).toBe(false);
   });
 
   it("matches a preserved key for a Windows source path", () => {
     expect(
       matchesPatternFilter(
-        "connectors\\agents\\debug-view\\main.tsx",
-        "agent-sessions-debug",
+        "patterns\\system\\home\\main.tsx",
+        "system/home",
       ),
     ).toBe(true);
   });
@@ -189,8 +175,8 @@ describe("matchesPatternFilter", () => {
   it("normalizes a Windows path filter", () => {
     expect(
       matchesPatternFilter(
-        "connectors\\agents\\debug-view\\main.tsx",
-        "connectors\\agents\\debug-view",
+        "patterns\\system\\home\\main.tsx",
+        "patterns\\system\\home",
       ),
     ).toBe(true);
   });
@@ -201,32 +187,17 @@ describe("patternRoot", () => {
     expect(patternRoot("patterns/system/home/home.tsx")).toBe(
       "patterns",
     );
-    expect(patternRoot("connectors/agents/debug-view/main.tsx"))
-      .toBe(".");
-    expect(patternRoot("connectors\\agents\\debug-view\\main.tsx"))
-      .toBe(".");
   });
 });
 
 describe("collectPatternFiles", () => {
-  // `PATTERNS_DIR` is repo-root-relative, which is right for the task (always
-  // run via `deno task` from the root) but wrong for a test: the workspace
-  // runner invokes tests from the package directory. Resolve from this file
-  // instead so the test does not depend on the working directory.
-  const patternsDir = fromFileUrl(
-    new URL("../connectors/agents/debug-view", import.meta.url),
-  );
-
-  it("returns a sorted set of real pattern sources and no baselines", async () => {
-    const files = await collectPatternFiles(patternsDir);
-
-    expect(files.length).toBeGreaterThan(0);
-    expect([...files].sort()).toEqual(files);
-    expect(files.includes(`${patternsDir}/main.tsx`)).toBe(true);
-    expect(files.some((f) => f.includes("/baselines/"))).toBe(false);
-    expect(files.some((f) => f.endsWith(".test.tsx"))).toBe(false);
-    expect(files.some((f) => f.startsWith(`${patternsDir}/integration/`)))
-      .toBe(false);
+  it("keeps row modules out of the Cell collector and sorts the native inputs", async () => {
+    const root = fromFileUrl(new URL("..", import.meta.url));
+    expect(await collectPatternFiles(join(root, PATTERNS_DIR))).toEqual([]);
+    const files = await collectRowPatternFiles(root);
+    expect(files).toContain("patterns/system/home/main.tsx");
+    expect(files.toSorted()).toEqual(files);
+    expect(files.some((file) => /\.test\.tsx?$/.test(file))).toBe(false);
   });
 
   it("excludes by path relative to the root it was given, not the repo root", () => {

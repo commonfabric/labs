@@ -11,7 +11,6 @@ paths:
   - "runtime/html/src/worker/reconciler.ts"
   - "runtime/html/src/worker/display-fit.ts"
   - "runtime/html/src/worker/display-fit-atoms.ts"
-  - "runtime/runtime-client/src/backends/host-read-gate.ts"
   - "runtime/cf-harness/src/cfc-*.ts"
   - "runtime/cf-harness/src/contracts/cfc-*.ts"
   - "runtime/cf-harness/src/sandbox/runsc-cfc-result.ts"
@@ -33,7 +32,7 @@ it; the document's section "Without access to the specification" says what to
 do then.
 
 `deno task check-cfc-correspondence` reads the specification snapshot at
-`runtime/runner/src/cfc/kernel/spec-snapshot.json` and fails on: a `§`
+`tasks/spec-snapshot.json` and fails on: a `§`
 citation in `runtime/runner/src/cfc/`, `runtime/runner/src/cfc.ts` or the
 memory package's CFC sources naming
 a section it does not list, unless the task's `EXEMPTIONS` table names that

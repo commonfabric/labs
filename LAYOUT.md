@@ -11,13 +11,13 @@ configuration file, listed in the root `deno.jsonc`.
 ## Packages
 
 A package is either a directory directly inside one of two parent directories
-(`base/` and `runtime/`), or one of three directories at the top level
-(`connectors/`, `dashboard/`, and `patterns/`). The file
-`tasks/package-layout.ts` encodes this rule for the repository's tools.
+(`base/` and `runtime/`), or one of two directories at the top level
+(`dashboard/` and `patterns/`). The file `tasks/package-layout.ts` encodes this
+rule for the repository's tools.
 
 The places are listed below in the order that dependencies run between them. A
 package imports only from packages in its own place or an earlier one, and
-`connectors/`, `dashboard/`, and `patterns/` share the last place.
+`dashboard/` and `patterns/` share the last place.
 `deno task check-dependency-direction` fails on a production import that runs
 the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
 
@@ -36,15 +36,11 @@ the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
   language-model services (`llm`), the reader of the GitHub webhook relay
   (`github-webhooks`), a front-end build tool (`felt`), and the code that
   records test results (`test-support`).
-- `runtime/` holds the program that runs patterns (`runner`) and everything
-  built on it. Examples are the storage service (`memory`), the server that
-  hosts storage and serves patterns (`toolshed`), the web front end (`shell`),
-  the `cf` command-line tool (`core/cf`), and a runner for tests that need a
-  browser (`deno-web-test`).
-- `connectors/` is one package. A connector copies data from an outside service,
-  such as GitHub, into Common Fabric. Each connector has a directory here that
-  holds the connector, the program that runs the connector on a server, and the
-  pattern that displays the data the connector copied.
+- `runtime/core/` holds the compiled row engine, server, compiler and `cf`
+  command. The browser shell and FUSE mount use `runtime/row-client/`. The Deno
+  agent harness in `runtime/cf-harness/` depends on the Cell packages, including
+  `runner`, `piece`, `memory` and `html`, and the TypeScript compiler packages
+  in `base/`.
 - `dashboard/` is one package: the dashboard that reports on the state of
   development, such as continuous integration. It stands apart from the product,
   and uses only the libraries in `base/`.
@@ -70,8 +66,7 @@ the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
   the workspace.
 
 A package that is deployed as a container image keeps its `Dockerfile` in its
-own directory. The two such files are `runtime/toolshed/Dockerfile` and
-`dashboard/Dockerfile`.
+own directory. See `dashboard/Dockerfile`.
 
 ## Tooling
 

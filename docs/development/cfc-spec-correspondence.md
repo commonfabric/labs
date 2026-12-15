@@ -65,7 +65,7 @@ The vocabulary:
   diagnostics, dial posture, persistence. `prepare.ts` is the boundary
   adapter.
 - **Pin.** The specs commit the snapshot at
-  `runtime/runner/src/cfc/kernel/spec-snapshot.json` records in its
+  `tasks/spec-snapshot.json` records in its
   `specsCommit` field, which is the commit every kernel header's hash and
   every `§` citation is checked against. `deno task cfc-spec-snapshot`
   regenerates the snapshot from a specs checkout (`CF_SPECS_DIR`, or
@@ -91,8 +91,7 @@ The vocabulary:
    boundaries in
    `runtime/html/src/worker/reconciler.ts`,
    `runtime/html/src/worker/display-fit.ts` and
-   `runtime/html/src/worker/display-fit-atoms.ts`, to the worker's decision on a
-   host's reads in `runtime/runtime-client/src/backends/host-read-gate.ts`, to
+   `runtime/html/src/worker/display-fit-atoms.ts`, to
    the harness's CFC enforcement in `runtime/cf-harness/src/` (`cfc-*.ts`, `contracts/cfc-*.ts`,
    `sandbox/runsc-cfc-result.ts`), to the harness console's display ceiling in
    `runtime/cf-harness/console/display-ceiling.ts`, or to a
@@ -327,8 +326,7 @@ it. The procedure still applies; what changes is who completes which step.
   sources and their tests, the memory package's CFC sources and their tests,
   Rust sources under `runtime/core/kernel/src/` and
   `runtime/core/store/src/labels/`, the render boundaries `reconciler.ts`,
-  `display-fit.ts` and `display-fit-atoms.ts` in `runtime/html`, the host read
-  gate `host-read-gate.ts` in `runtime/runtime-client`, the harness's `cfc-*.ts`,
+  `display-fit.ts` and `display-fit-atoms.ts` in `runtime/html`, the harness's `cfc-*.ts`,
   `contracts/cfc-*.ts` and `sandbox/runsc-cfc-result.ts`, and the harness
   console's `display-ceiling.ts`; or one on a line
   naming no `https://github.com/commonfabric/specs/pull/<n>`. A marker

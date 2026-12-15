@@ -201,13 +201,8 @@ export class CFDropZone extends BaseElement {
 
       // Emit drop event with pointer coordinates and drop zone rect
       const drop = (cell: DragItem) => {
-        const ref = typeof cell === "string" ? undefined : cell.ref();
         this.emit("cf-drop", {
           sourceCell: dragReference(cell),
-          ...(ref &&
-            {
-              sourceCellRef: { id: ref.id, space: ref.space, path: ref.path },
-            }),
           type: dragState.type,
           pointerX: dragState.pointerX,
           pointerY: dragState.pointerY,

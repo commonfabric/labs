@@ -47,7 +47,6 @@ jobs:
             base/collections/src/cache.bench.ts \
             base/collections/test/string-tuple-key.bench.ts \
             base/js-values/test/deep-equal.bench.ts \
-            runtime/fuse/entity-projection.bench.ts \
             runtime/memory/test/v2-entity-id-list.bench.ts \
             runtime/memory/test/v2-cached-patch-replay.bench.ts \
             runtime/memory/test/v2-engine-read.bench.ts \

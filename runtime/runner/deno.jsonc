@@ -18,8 +18,7 @@
     "bench": {
       "description": "Run Cell benchmarks for performance analysis",
       "command": "deno bench --allow-read --allow-write --allow-net --allow-ffi --allow-env --v8-flags=--expose-gc --no-check test/*.bench.ts"
-    },
-    "integration": "LOG_LEVEL=warn deno test --shuffle=$(deno task -q test-seed) --no-check -A $INTEGRATION_TEST_FLAGS \"./integration/*.test.ts\""
+    }
   },
   "imports": {
     // Dependency guide: ../../docs/development/DEPENDENCIES.md

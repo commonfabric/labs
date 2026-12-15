@@ -65,8 +65,7 @@ What the guides cannot leave to judgment:
   host that finds patterns by what they hold reads `[FS]` and never the guest's
   DOM, so such a pattern without one is known by its `[NAME]` alone.
   `patterns-legacy/examples/iframe-verb-list/` returns one;
-  `docs/common/concepts/pattern.md` lists the key and
-  `docs/specs/fuse-filesystem/8-fs-projections.md` its shapes.
+  `docs/common/concepts/pattern.md` lists the key.
 - One joint initial `pull()` barrier owns readiness for every resource an action
   uses. Keep action controls disabled until it resolves; an individual
   synchronous `sink()` callback must never declare the guest ready.

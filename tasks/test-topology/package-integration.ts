@@ -1,43 +1,5 @@
-/**
- * The package integration suites: the runner, the runtime client and the
- * shell, each driving a real Toolshed server, and the same three again in
- * the posture opposite the first-party default. The deployed-topology suite
- * owns the cf-harness gate that exercises the default production
- * construction path.
- *
- * One runner does not imply one scope here. The three packages share a
- * command shape and a server, and each records under its own scope, so
- * they are one suite spanning three parts rather than three suites that
- * would each pay for a server of their own.
- */
-
-import {
-  SERVER_EXECUTION_ON_SKIPS,
-  type ServerExecutionOnSkip,
-  type ServerExecutionSuite,
-} from "../server-execution-on-skips.ts";
-import { serverExecutionCiLane } from "../server-execution-ci.ts";
-import { taskEnvironment } from "./deno-task.ts";
-import {
-  type FilePart,
-  fileSuite,
-  type Suite,
-  unavailableFrom,
-} from "./suite.ts";
-
-/** The packages the suite spans, and what each one's tests need. */
-const PACKAGES: ReadonlyArray<
-  { scope: ServerExecutionSuite; packageDir: string; headless: boolean }
-> = [
-  { scope: "runner", packageDir: "runtime/runner", headless: false },
-  {
-    scope: "runtime-client",
-    packageDir: "runtime/runtime-client",
-    headless: false,
-  },
-  { scope: "shell", packageDir: "runtime/shell", headless: true },
-];
-
+/** Harness integration against a deployment supplied through API_URL. */
+import { fileSuite, type Suite } from "./suite.ts";
 /** Test files directly inside a package's integration directory. */
 async function integrationFiles(
   root: string,
@@ -60,82 +22,18 @@ async function integrationFiles(
   }
   return found.sort();
 }
-
-/** The default suite, its explicit opposite, and the deployed-topology gate. */
+/** Collects harness tests independently of the native browser suites. */
 export async function loadPackageIntegrationSuites(
   root: string,
-  defaultEnabled = serverExecutionCiLane("default").enabled,
-  skips: Record<ServerExecutionSuite, readonly ServerExecutionOnSkip[]> =
-    SERVER_EXECUTION_ON_SKIPS,
 ): Promise<Suite[]> {
-  const defaults: FilePart[] = [];
-  const opposites: FilePart[] = [];
-  const defaultLane = serverExecutionCiLane("default", defaultEnabled);
-  const oppositeLane = serverExecutionCiLane("opposite", defaultEnabled);
-  for (const { scope, packageDir, headless } of PACKAGES) {
-    const files = await integrationFiles(root, packageDir);
-    const records = { kind: "integration", scope };
-    // The environment the package's own `integration` task sets, so the
-    // suite a lane runs and the suite somebody runs by hand are the same
-    // run. `HEADLESS` is not part of it: the task leaves the browser
-    // visible and CI hides it.
-    const env: Record<string, string> = {
-      ...await taskEnvironment(`${root}/${packageDir}`, "integration"),
-      ...(headless ? { HEADLESS: "1" } : {}),
-    };
-    const on = unavailableFrom(skips[scope], packageDir);
-    defaults.push({
-      packageDir,
-      flags: ["-A"],
-      env: { ...env, ...defaultLane.environment },
-      records,
-      files: defaultLane.enabled
-        ? files.filter((file) => !on.excluded.has(file))
-        : files,
-      unavailable: defaultLane.enabled ? on.unavailable : [],
-    });
-    opposites.push({
-      packageDir,
-      flags: ["-A"],
-      env: { ...env, ...oppositeLane.environment },
-      records,
-      files: oppositeLane.enabled
-        ? files.filter((file) => !on.excluded.has(file))
-        : files,
-      unavailable: oppositeLane.enabled ? on.unavailable : [],
-    });
-  }
-  const harnessPostureGate =
-    "runtime/cf-harness/integration/fabric-session-posture-gate.test.ts";
-  const deployedTopology = fileSuite({
+  return [fileSuite({
     id: "deployed-topology",
-    needs: ["deno", "toolshed"],
-    parts: [
-      {
-        packageDir: "runtime/cf-harness",
-        flags: ["-A"],
-        records: { kind: "integration", scope: "cf-harness" },
-        files: (await integrationFiles(root, "runtime/cf-harness")).filter(
-          (file) => file === harnessPostureGate,
-        ),
-      },
-    ],
-  });
-  return [
-    fileSuite({
-      id: "package-integration",
-      // The baked server rather than one run from source: the shell's
-      // tests drive a browser at it, and the shell is a bundle inside
-      // the binary.
-      needs: ["deno", "toolshed-baked", "browser"],
-      parts: defaults,
-    }),
-    fileSuite({
-      id: "package-integration-opposite",
-      variant: oppositeLane.recordVariant,
-      needs: ["deno", "toolshed-baked-opposite", "browser"],
-      parts: opposites,
-    }),
-    deployedTopology,
-  ];
+    needs: ["deno"],
+    parts: [{
+      packageDir: "runtime/cf-harness",
+      flags: ["-A"],
+      records: { kind: "integration", scope: "cf-harness" },
+      files: await integrationFiles(root, "runtime/cf-harness"),
+    }],
+  })];
 }

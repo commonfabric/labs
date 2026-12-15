@@ -569,7 +569,7 @@ The home default pattern holds the user's FabriChat manager in
 `patterns/system/fabrichat/manager.tsx`. It is discovered with
 `wish({ query: "#chatManager" })`, a well-known home-space target, and
 satisfies the `ChatManagerOutput` contract
-([FabriChat](../../specs/fabrichat/ChatManagerOutput.md)). Like the agent
+([FabriChat](../../history/specs/fabrichat/ChatManagerOutput.md)). Like the agent
 queue, it is not a favorite, so a hashtag search does not find it.
 
 It holds the user's index of chat rooms: `rooms`, every room they belong to and

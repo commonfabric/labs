@@ -83,61 +83,13 @@ imported, so wiring one up as above satisfies the check. A dependency that is
 declared without a local import on purpose goes in the allowlist in
 `tasks/check-unused-deps.ts` with a one-line reason.
 
-### npm packages in the compiled binaries
-
-`deno task build-binaries` embeds in the `toolshed` and `cf` binaries only the
-npm packages that each binary's module graph reaches. The graph starts at the
-binary's entry point and at every module in a path the build embeds with
-`--include`. It follows static imports and dynamic imports whose specifier is a
-string literal. Each reached package is embedded whole, with its dependencies.
-Deno selects a package's platform-specific dependencies by operating system and
-processor but not by C library, so a Linux binary embeds both the glibc and the
-musl variant of each. An npm package that a binary loads only through a
-specifier computed at run time has to be named in `tasks/build-binaries.ts` with
-`--include npm:<package>`. Without that, the import fails when the binary runs,
-though it succeeds from source.
-
-The toolshed embeds the pattern trees so that it can serve them, which puts
-every module in them into its graph. It leaves out the files there that it never
-serves: the `integration/`, `baselines/`, and `tools/test-support/` directories
-of `patterns`,
-every test file (`*.test.ts` and `*.test.tsx`), and every iframe guest source,
-which the iframe wrapper generator has already bundled into each generated
-`main.tsx`. An npm import in a pattern tree belongs in one of those files.
-`tasks/build-binaries.test.ts` fails when any other module in a pattern tree
-reaches an npm package that the rest of the toolshed does not.
-
 ## Packages that must resolve to a single copy
 
-Most packages can be resolved twice without anyone noticing. A few cannot,
-because one copy produces a value that another copy reads back:
-
-- `ai` and `@ai-sdk/provider-utils` produce the telemetry spans that
-  `@arizeai/openinference-vercel` translates into OpenInference attributes.
-- `@arizeai/openinference-semantic-conventions` defines the attribute names
-  that the same package's span processor reads back.
-
-Two copies of any of them breaks the translation, and breaks it quietly: the
-spans are still produced and still exported, they just carry the wrong
-attributes or none. Nothing throws, no test fails, and the traces keep flowing
-in the volume graphs.
-
-`@ai-sdk/otel` depends on `ai` with an exact pin rather than a peer range, so
-it resolves a second copy of `ai` as soon as its pin and the range toolshed
-asks for stop agreeing. Rolling `ai`, any `@ai-sdk/*` provider, or either
-`@arizeai/openinference-*` package on its own is enough to do it, which is why
-they are rolled as one set:
-
-```bash
-deno outdated --update --latest --recursive ai @ai-sdk/groq @ai-sdk/openai \
-  @ai-sdk/anthropic @ai-sdk/google-vertex @ai-sdk/otel \
-  @arizeai/openinference-vercel @arizeai/openinference-semantic-conventions
-```
-
-`deno task check-single-copy-deps` (also a CI step) reads `deno.lock` and fails
-when one of those packages resolves more than once. `tasks/check-single-copy-deps.ts`
-holds the list, each entry with what breaks when it is duplicated; add to it
-when a package starts carrying cross-copy state.
+The browser controls share Lit templates, a reactive base class and context
+providers. Roll `lit`, `@lit/reactive-element` and `@lit/context` together.
+`deno task check-single-copy-deps` requires exactly one resolution of each
+in `deno.lock`. The list and the reason for each entry live in
+`tasks/check-single-copy-deps.ts`.
 
 ## Rolling dependencies
 
@@ -428,24 +380,6 @@ and the lowered form is not folded. esbuild fixed the underlying bug in 0.28.1.
 grammar packages its languages load. Its own guide, beside its source, says
 why each is pinned and how to roll it:
 [`runtime/cli/lib/view/DEPENDENCIES.md`](../../runtime/cli/lib/view/DEPENDENCIES.md).
-
-### KaTeX
-
-`runtime/ui` pins `katex` exactly, because `tasks/generate-katex-assets.ts`
-writes the editor's math assets from that release: the layout rules in
-`runtime/ui/src/v2/components/cf-code-editor/features/katex-styles.ts`, and the
-fonts and their faces in `runtime/shell/public/fonts/katex/` and
-`runtime/shell/public/styles/katex-fonts.css`. Markup from one release laid out
-by another's rules can draw wrong. To roll it, change the pin in
-`runtime/ui/deno.jsonc` and the two `npm:katex` specifiers in the generator,
-then run it from the repository root:
-
-```bash
-deno run --allow-read --allow-write --allow-run tasks/generate-katex-assets.ts
-```
-
-`features/katex-render.test.ts` fails while the generated layout rules come from
-another release than the one the editor imports.
 
 ### Viz.js
 

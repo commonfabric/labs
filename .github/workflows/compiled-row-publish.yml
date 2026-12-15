@@ -72,7 +72,7 @@ jobs:
         working-directory: runtime/core
         run: cargo build --locked --release -p commonfabric-core-cf --features embed-assets
 
-      - name: Record the binary and its source
+      - name: 📝 Record the binary and its source
         run: |
           mkdir -p "$RUNNER_TEMP/publication"
           cp runtime/core/target/release/cf "$RUNNER_TEMP/publication/cf"
@@ -80,7 +80,7 @@ jobs:
           sha256sum cf
           printf '%s\n' "$GITHUB_SHA" > SOURCE_COMMIT
 
-      - name: Upload the binary
+      - name: 📤 Upload the binary
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: cf
@@ -114,7 +114,7 @@ jobs:
           name: cf
           path: publication
 
-      - name: Select the release binary for the browser tests
+      - name: 🔧 Select the release binary for the browser tests
         run: |
           test "$(cat publication/SOURCE_COMMIT)" = "$GITHUB_SHA"
           chmod +x publication/cf
@@ -149,13 +149,13 @@ jobs:
     steps:
       - *download
 
-      - name: Attest the binary's provenance
+      - name: 📝 Attest the binary's provenance
         if: github.ref == 'refs/heads/compiled-row/v2'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: publication/cf
 
-      - name: Name the publication for infra's releases/watershed.json
+      - name: 📝 Name the publication for infra's releases/watershed.json
         if: github.ref == 'refs/heads/compiled-row/v2'
         run: |
           {

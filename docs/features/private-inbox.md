@@ -673,7 +673,7 @@ takes no inbox, the refusal stays recorded, and no profile is re-pointed. The
 mark certifies that the event came from Home's rendered surface, so no pattern's
 code can replace the inbox. A principal holding the owner's key is trusted, and
 may issue the event headlessly, as "Policy record: trusted-mark threat model" in
-[`host-embedding.md`](host-embedding.md) says; keeping untrusted code from that
+[`host-embedding.md`](../history/features/host-embedding.md) says; keeping untrusted code from that
 key is the system's job. The second event can be sent without a click, but it
 only re-points profiles from the inbox the owner chose to replace.
 
@@ -1183,7 +1183,7 @@ room's participants. `keepArchived` leaves the entry archived if the owner has
 archived it since the registration, so an acceptance the owner didn't make never
 lists a room they forgot. An entry that was already there, archived or not, gets
 no acceptance (see
-[`ChatManagerOutput`](../specs/fabrichat/ChatManagerOutput.md)). A send to the
+[`ChatManagerOutput`](../history/specs/fabrichat/ChatManagerOutput.md)). A send to the
 manager that throws is logged under `piece.share-intake`.
 
 Each row of an inbox is decided by its whole content, so a row that names
@@ -1252,7 +1252,7 @@ on it sends the space's root to the manager's `joinRoom`, with the notice's
 `from`, `id` and `sharedAt` as `notice`. For a room the person's chats list as
 saved, the manager brings the title the catalog lists the room under up to the
 room's own, where the two differ, as it does the activity its membership holds
-([`ChatIndexEntry`](../specs/fabrichat/ChatIndexEntry.md)), and marks the
+([`ChatIndexEntry`](../history/specs/fabrichat/ChatIndexEntry.md)), and marks the
 notice acted on in the catalog's `notices`, under its sender and `id`, in the
 same transaction (see
 [`shared-space-catalog.md`](shared-space-catalog.md#notice-marks)). It does
@@ -1317,7 +1317,7 @@ locator contract. The share intake still requires a standalone room.
 The manager makes the room one of the user's chats, and, once the user's
 profile has resolved, adds them to its participants; a room their chats list
 already is left as it is, and nothing is recorded for it (see
-[`ChatManagerOutput`](../specs/fabrichat/ChatManagerOutput.md#joinroomrequestid-string-room-cellchatroomoutput)).
+[`ChatManagerOutput`](../history/specs/fabrichat/ChatManagerOutput.md#joinroomrequestid-string-room-cellchatroomoutput)).
 A join restores an archived entry, so visiting a room the user forgot lists it
 again. So a person who opens a joinable group's link, or a room they were
 admitted to and offered nothing, finds it among their chats without a step of

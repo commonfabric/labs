@@ -1221,7 +1221,7 @@ describe("how many lanes a run asks for", () => {
         needs: ["deno", "browser"],
         units: [],
       }),
-      suite({ id: "cli-core", needs: ["deno", "toolshed"], units: [] }),
+      suite({ id: "cli-core", needs: ["deno", "cf"], units: [] }),
     ].map((s, i) => ({
       ...s,
       units: Array.from({ length: 40 }, (_, u) => `s${i}/unit-${u}.test.ts`),
@@ -1242,7 +1242,7 @@ describe("how many lanes a run asks for", () => {
     );
     const manifest = manifestOf(entries);
     manifest.calibration = {
-      setupCost: { deno: 15, browser: 60, toolshed: 45 },
+      setupCost: { deno: 15, browser: 60, cf: 45 },
       suites: Object.fromEntries(
         suites.map((
           s,
@@ -2081,10 +2081,10 @@ describe("running a lane's work", () => {
           runs: new Map([["a-unit", 2]]),
           projected: 0,
         }],
-        ["deno", "toolshed"],
+        ["deno", "cf"],
         { objectName: "manifest-x.json.gz" },
         [{
-          test: { k: "unit", s: "toolshed", n: "build-binary toolshed" },
+          test: { k: "unit", s: "cf", n: "build-binary cf" },
           suite: "binaries",
           cost: 900,
         }],
@@ -2097,10 +2097,10 @@ describe("running a lane's work", () => {
     }
     const printed = lines.join("\n");
     expect(printed).toContain("manifest-x.json.gz");
-    expect(printed).toContain("deno, toolshed");
+    expect(printed).toContain("deno, cf");
     expect(printed).toContain("workspace-unit");
     // What no lane can hold is named rather than left silently absent.
-    expect(printed).toContain("build-binary toolshed");
+    expect(printed).toContain("build-binary cf");
   });
 
   it("names a suite no lane can hold instead of each test in it", () => {
@@ -2123,7 +2123,7 @@ describe("running a lane's work", () => {
           suite: "workspace-unit",
           cost: 706,
         }, {
-          test: { k: "unit", s: "toolshed", n: "build-binary toolshed" },
+          test: { k: "unit", s: "cf", n: "build-binary cf" },
           suite: "binaries",
           cost: 900,
         }],
@@ -2144,7 +2144,7 @@ describe("running a lane's work", () => {
     expect(printed).toContain("21889 tests");
     expect(printed).not.toContain("glaze > sets");
     // A suite a lane can hold still names the test that cannot fit in it.
-    expect(printed).toContain("build-binary toolshed");
+    expect(printed).toContain("build-binary cf");
   });
 
   it("says a suite is taking a lane per test where it is", () => {
@@ -2437,14 +2437,14 @@ describe("running a lane's work", () => {
     );
     try {
       await describeCapabilityLogs(
-        [{ capability: "toolshed", path: "/tmp/toolshed-1.log" }],
+        [{ capability: "cf", path: "/tmp/cf-1.log" }],
         () => Promise.resolve(`${written.join("\n")}\n`),
       );
     } finally {
       console.log = log;
     }
     const printed = lines.join("\n");
-    expect(printed).toContain("--- toolshed log ---");
+    expect(printed).toContain("--- cf log ---");
     expect(printed).toContain(
       `last ${CAPABILITY_LOG_TAIL_LINES} of ${written.length} ` +
         "line(s); 30 earlier dropped",
@@ -2463,13 +2463,13 @@ describe("running a lane's work", () => {
     console.log = (line: string) => lines.push(line);
     try {
       await describeCapabilityLogs(
-        [{ capability: "toolshed", path: "/tmp/never-written.log" }],
+        [{ capability: "cf", path: "/tmp/never-written.log" }],
         () => Promise.reject(new Error("no such file")),
       );
     } finally {
       console.log = log;
     }
-    expect(lines.join("\n")).toContain("--- toolshed log ---");
+    expect(lines.join("\n")).toContain("--- cf log ---");
     expect(lines.join("\n")).toContain("(unreadable:");
     expect(lines.join("\n")).toContain("no such file");
   });
@@ -7818,6 +7818,8 @@ describe("the summary a lane ends with", () => {
   const members = new Map([["runner", "runtime/runner"]]);
 
   it("gives a rerun command for each kind of test a developer can run", () => {
+    expect(laneRerun(record("integration", "cf-harness", "a", "fail"), members))
+      .toBe("deno task integration cf-harness");
     expect(laneRerun(record("unit", "runner", "a > b", "fail"), members))
       .toBe("cd runtime/runner && deno task test --filter a");
     expect(laneRerun(
@@ -7826,10 +7828,10 @@ describe("the summary a lane ends with", () => {
         "shell",
         "x",
         "fail",
-        "runtime/shell/integration/login.test.ts",
+        "runtime/shell/test/row-shell-browser.test.ts",
       ),
       members,
-    )).toBe("deno task integration shell login");
+    )).toBe("deno task integration shell row-shell-browser");
     expect(laneRerun(
       record(
         "pattern",
@@ -7848,7 +7850,9 @@ describe("the summary a lane ends with", () => {
       .toBeUndefined();
     expect(laneRerun(record("gate", "repo", "fmt", "fail"), members))
       .toBeUndefined();
-    expect(laneRerun(record("integration", "cf-harness", "a", "fail"), members))
+    expect(
+      laneRerun(record("integration", "runtime-client", "a", "fail"), members),
+    )
       .toBeUndefined();
   });
 

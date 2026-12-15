@@ -141,9 +141,8 @@ follow its update procedure in `runtime/cf-harness/docs/system-map/README.md`.
 For a change under `runtime/runner/src/cfc/` or `runtime/runner/src/cfc.ts`, the
 CFC tests under `runtime/runner/test/`, the render boundaries in
 `runtime/html/src/worker/reconciler.ts`, `display-fit.ts` and
-`display-fit-atoms.ts`, the host read gate in
-`runtime/runtime-client/src/backends/host-read-gate.ts`, the harness's CFC
-enforcement in `runtime/cf-harness/src/` (`cfc-*.ts`, `contracts/cfc-*.ts`,
+`display-fit-atoms.ts`, the harness's CFC enforcement in
+`runtime/cf-harness/src/` (`cfc-*.ts`, `contracts/cfc-*.ts`,
 `sandbox/runsc-cfc-result.ts`), or a `docs/specs/cfc-*.md` document, classify it
 yourself by `docs/development/cfc-spec-correspondence.md` before reading the
 author's classification: host arrangement, conforming implementation, or
@@ -189,11 +188,11 @@ names drift, so confirm against the package's actual exports when you rely on it
 | Merkle-tree hashing                          | **N/A — we don't do Merkle-tree hashing** (we have content hashes in `data-model`, not a classic Merkle tree) | invent or import a Merkle-tree library unless specifically asked                                                                                  |
 
 `hash`, `serialize`, and `clone` are the three we re-fork most — the tree
-_already_ carries several SHA-256s (e.g. `content-hash` vs
-`runtime/toolshed/lib/sha2.ts` vs inline `crypto.subtle.digest`), so steer new
-code to the canonical home rather than cargo-culting a neighbor. A new such
-definition isn't automatically wrong, but the PR must justify why the canonical
-home doesn't fit; a _silent_ fork is Blocking.
+_already_ carries several SHA-256s (e.g. `content-hash` vs inline
+`crypto.subtle.digest`), so steer new code to the canonical home rather than
+cargo-culting a neighbor. A new such definition isn't automatically wrong, but
+the PR must justify why the canonical home doesn't fit; a _silent_ fork is
+Blocking.
 
 ### 4. Framework-fit
 

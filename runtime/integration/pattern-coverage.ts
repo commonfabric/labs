@@ -24,7 +24,7 @@ import {
 import { describeThrown } from "./describe-thrown.ts";
 import type { Page } from "./page.ts";
 // Declares the `commonfabric` page global the dump below reads.
-import "../shell/src/globals.ts";
+import "./page-globals.ts";
 
 /**
  * The authored patterns' root. Span file names are relative to it, so it is what

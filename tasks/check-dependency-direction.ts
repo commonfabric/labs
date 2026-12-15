@@ -5,7 +5,7 @@
  * its own.
  *
  * Packages live in places that dependencies run between in one order: `base`,
- * then `runtime`, then `connectors`, `dashboard`, and `patterns` together
+ * then `runtime`, then `dashboard`, and `patterns` together
  * (`dependencyLayerOf` in `tasks/package-layout.ts`). A package imports from
  * packages in its own place or an earlier one. Patterns are sorted into categories that
  * dependencies run between in the same way (`PATTERN_CATEGORIES`): a pattern
@@ -74,7 +74,7 @@ export async function findViolations(root: string): Promise<Violation[]> {
     const member = dirOf.get(name) ?? name;
     const top = member.split("/")[0];
     return dependencyLayerOf(
-      top === "connectors" || top === "patterns" ? top : member,
+      top === ROW_PATTERNS_DIR ? top : member,
     );
   };
 

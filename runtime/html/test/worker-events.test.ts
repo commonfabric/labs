@@ -7,25 +7,12 @@ import { expect } from "@std/expect";
 import type { FabricValue } from "@commonfabric/data-model";
 import { realmFromFabricValue } from "@commonfabric/data-model/codecs";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
-import {
-  $conn,
-  CellHandle,
-  type RuntimeClient,
-} from "@commonfabric/runtime-client";
 import { test } from "@commonfabric/test-support/test";
 import {
   type DomEventMessage,
   isDomEventMessage,
   serializeEvent,
 } from "../src/main/events.ts";
-
-/** A handle standing in for a bound one; only its ref and class are read. */
-function makeHandle(): CellHandle {
-  return new CellHandle(
-    { [$conn]: () => ({}) } as unknown as RuntimeClient,
-    { id: "of:fid1:abc", space: "did:key:z6Mk", scope: "space", path: [] },
-  );
-}
 
 // Mock Event class for testing (Deno doesn't have full DOM by default)
 class MockEvent {
@@ -192,20 +179,6 @@ test("events - serializeEvent", async (t) => {
     assertEquals(serialized.type, "click");
   });
 
-  await t.step("carries a bound `value` as the link to its cell", () => {
-    // The case this arm exists for: `cf-input`, `cf-tabs` and `cf-calendar`
-    // each declare `value` as `CellHandle<string> | string`, and a bound one
-    // holds the handle the applicator installed.
-    const handle = makeHandle();
-    const event = new MockEvent("input", {
-      target: { value: handle },
-    }) as unknown as Event;
-
-    const serialized = serializeEvent(event);
-
-    assertEquals(serialized.target?.value, handle.toSigilLink());
-  });
-
   await t.step("refuses a value that merely defines a `toJSON()`", () => {
     // The whole of "no wide-open `toJSON()`": a cell is recognized by its
     // class, and something that only knows how to render itself as JSON is not
@@ -220,7 +193,7 @@ test("events - serializeEvent", async (t) => {
       target: { value: speaksForItself },
     }) as unknown as Event;
 
-    assertThrows(() => serializeEvent(event), Error, "Cannot yet carry");
+    assertThrows(() => serializeEvent(event), Error, "Cannot carry");
   });
 
   await t.step("carries a circular target value through untouched", () => {
@@ -495,21 +468,6 @@ test("events - serializeEvent", async (t) => {
     assertEquals("key" in serialized, false);
   });
 
-  await t.step("carries a cell-bound target property as the link to it", () => {
-    // A bound property holds the handle the applicator installed, and what
-    // crosses is the link that reaches the cell. `cf-tab` declares `selected` a
-    // `boolean` and can still be handed a cell for it, which is why every
-    // target property is `T | SigilLink` rather than `T`.
-    const handle = makeHandle();
-    const event = new MockEvent("cf-tab-select", {
-      target: { selected: handle },
-    }) as unknown as Event;
-
-    const serialized = serializeEvent(event);
-
-    assertEquals(serialized.target?.selected, handle.toSigilLink());
-  });
-
   await t.step("does not take a `toJSON()` of its own for a cell", () => {
     // The recognition is by class. Something merely offering a `toJSON()` is
     // not a cell, so `selected` is judged by its scalar, which it fails.
@@ -564,20 +522,6 @@ test("events - serializeEvent", async (t) => {
     const serialized = serializeEvent(event);
 
     assertEquals(serialized.target?.value, 42n);
-  });
-
-  await t.step("carries a `CellHandle` handed over as a whole detail", () => {
-    // The one way a handle reaches the general conversion: a target property is
-    // checked for one before delegating, so this is a component emitting a
-    // handle as the detail itself rather than inside a record.
-    const handle = makeHandle();
-    const event = new MockCustomEvent("custom", {
-      detail: handle,
-    }) as unknown as Event;
-
-    const serialized = serializeEvent(event);
-
-    assertEquals(serialized.detail, handle.toSigilLink());
   });
 
   await t.step("carries a `FabricBytes` in a detail as its own bytes", () => {

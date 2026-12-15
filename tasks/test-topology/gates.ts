@@ -154,7 +154,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     kind: "gate",
     run: ["task", "check-cfc-correspondence"],
     // The CFC sources whose citations and kernel headers it reads, the
-    // snapshot and manifest under the kernel directory, the other files
+    // snapshot and the runner kernel manifest, the other files
     // the CFC rule governs, which its `SPEC-PENDING` scan reads, the task
     // holding the exemptions, and the two modules it reads the tree and
     // the snapshot's shape through. The runner's top-level `cfc*.test.ts`
@@ -184,6 +184,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
       "runtime/runner/test/cfc/",
       "tasks/cfc-spec-snapshot.ts",
       "tasks/check-cfc-correspondence.ts",
+      "tasks/spec-snapshot.json",
       "tasks/repository-files.ts",
     ],
   },
@@ -210,9 +211,8 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
       ".github/workflows/benchmarks.yml",
       "dashboard/bench-report.ts",
       "dashboard/machine-calibration.bench.ts",
-      "patterns/integration/fabrichat-setup.bench.ts",
-      "patterns/integration/topic-board-navigation.bench.ts",
-      "patterns/integration/topic-board-scale.bench.ts",
+      "runtime/memory/test/v2-engine-read.bench.ts",
+      "runtime/piece/test/piece-cold-runtime.bench.ts",
       "tasks/check-bench-workflow.ts",
     ],
   },
@@ -289,7 +289,6 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     reachedBy: [
       ".github/actions/deno-setup/action.yml",
       "dashboard/Dockerfile",
-      "runtime/toolshed/Dockerfile",
       "mise.toml",
       "tasks/check-deno-pins.ts",
       "tasks/check.sh",
@@ -391,6 +390,9 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
  * be checked against the tree.
  */
 export const REACHED_BY_ABSENT_PATHS: ReadonlySet<string> = new Set([
+  // Creating the first baseline must reach the append-only gate.
+  "patterns/baselines/",
+  "!patterns/baselines/",
   // TODO(danfuzz): Remove this entry, and its line in
   // `check-test-aliases`'s `reachedBy`, once the branches cut while the
   // aliases were this single file can all be expected to have merged
@@ -552,8 +554,6 @@ async function typecheckSuite(root: string): Promise<Suite> {
     unitsForChange: reached,
     locate(record): Location | undefined {
       if (!claimsIdentity({ recordSurfaces }, record.test)) return undefined;
-      // `cfcheck` records under the same kind and its own names, so the
-      // name is what separates the two.
       if (record.test.n !== "deno-check") return undefined;
       return known.has(record.test.s)
         ? { level: "unit", unit: record.test.s }
@@ -588,63 +588,6 @@ async function typecheckSuite(root: string): Promise<Suite> {
  */
 function onlyArguments(chosen: readonly string[], whole: boolean): string[] {
   return whole ? [] : chosen.flatMap((value) => ["--only", value]);
-}
-
-/**
- * The pattern type check, one unit per pattern. Its task takes `--only`
- * to restrict which patterns it compiles, so a lane checks the ones it
- * was given, and a run given every pattern passes no `--only` at all.
- *
- * A unit is the pattern's own path, so the diff naming it is the whole of
- * what makes it mandatory and this suite maps nothing itself. The task
- * writes one record per pattern named `cfcheck <path>`; the record the
- * wrapper writes for the invocation is named for the suite, and carries
- * what the whole run took rather than what any pattern took.
- */
-async function cfcheckSuite(root: string): Promise<Suite> {
-  const units = await collectAllPatternFiles(root);
-  const known = new Set(units);
-  const name = "cfcheck";
-  const recordSurfaces = [{ kind: "typecheck", scope: "repo" }];
-  return {
-    id: name,
-    recordSurfaces,
-    needs: ["deno"],
-    units,
-    unavailable: [],
-    // A unit here is a pattern file, and checking one records one identity. A
-    // lane restricts the task with `--only`, which selects whole patterns.
-    whole: units,
-    locate(record): Location | undefined {
-      if (!claimsIdentity({ recordSurfaces }, record.test)) return undefined;
-      if (record.test.n === name) return { level: "suite" };
-      if (!record.test.n.startsWith(`${name} `)) return undefined;
-      const unit = record.test.n.slice(name.length + 1);
-      return known.has(unit) ? { level: "unit", unit } : undefined;
-    },
-    command(requests, context): Promise<Invocation[]> {
-      const chosen = requests
-        .map((request) => request.unit)
-        .filter((unit) => known.has(unit));
-      if (chosen.length === 0) return Promise.resolve([]);
-      return Promise.resolve([{
-        command: [
-          Deno.execPath(),
-          "task",
-          "run-recorded",
-          "typecheck",
-          "repo",
-          name,
-          "--",
-          Deno.execPath(),
-          "task",
-          name,
-          ...onlyArguments(chosen, chosen.length === units.length),
-        ],
-        cwd: context.root,
-      }]);
-    },
-  };
 }
 
 /**
@@ -850,7 +793,6 @@ export async function loadGateSuites(root: string): Promise<Suite[]> {
     gateSuite("repo-gates", WORKING_TREE_GATES, ["deno", "github-api"]),
     gateSuite("repo-history-gates", HISTORY_GATES, ["deno", "git-history"]),
     await typecheckSuite(root),
-    await cfcheckSuite(root),
     await patternCompatSuite(root),
     await patternVintageSuite(root),
   ];

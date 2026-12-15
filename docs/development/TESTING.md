@@ -236,7 +236,7 @@ selects test files rather than tests:
 
 ```bash
 HEADLESS=1 CF_TEST_SKIP_LIST=/tmp/skip.json \
-  deno task integration patterns cf-render
+  deno task integration shell row-shell-browser
 ```
 
 A name in the list that names a `describe()` ignores every test inside it.
@@ -398,15 +398,7 @@ choose:
   one alone. A pattern test states its expectations as a sequence, each one
   about the state the step before it left, so their order is the test rather
   than an accident of it.
-- The CLI's shell harnesses under `runtime/cli/integration/` run in a fixed
-  order for that same reason: each is one scenario driven end to end.
-- `deno task integration pattern-tests` runs each `.test.tsx` file in a
-  `cf test` process of its own, one at a time, in the order the seed puts
-  them in. Each process has its own store, so the order changes nothing a
-  test sees, and a file's steps run in the order they are written. The files
-  run one at a time so that the time each records is what that file takes:
-  ["Covering a new test surface"](test-records.md#covering-a-new-test-surface)
-  says why.
+- `deno task integration pattern-tests` passes the run seed to `bin/cf test`.
 
 #### Writing a task that runs tests
 
@@ -481,12 +473,10 @@ The following repository commands and test paths launch a browser:
 - The root `deno task test` command, which reaches browser-backed workspace
   package tests.
 - The unfiltered root `deno task integration` command. With no target, it
-  includes browser tests from `shell` and `patterns`. Unfiltered target runs
-  for `shell`, `patterns`, and `patterns-reload` also include browser tests.
+  includes browser tests from `shell` and `row-client`. Unfiltered runs for either package also launch Chrome.
 - A filtered integration run when the selected test launches a browser. A
   package name associated with browser tests does not by itself establish that
   a filtered test launches one.
-- The `deno task demo` command.
 - The `deno task test-gap` command, whenever what it chose to run includes
   browser tests; its dry run lists the units it would run, with their suites.
 - Tests that run `deno-web-test`, call `Browser.launch()`, or bind a
@@ -620,139 +610,14 @@ a focused browser regression with a plain Deno unit test for any extracted
 policy or state machine, because code executed inside Chrome does not enter
 Deno's V8 coverage profile.
 
-### Browser row reconnect acceptance
+### Running integration tests
 
-The row browser test can place real reader storage outages around remote color,
-profile, and removal writes. Its normal CI run covers connected readers. The
-reconnect mode requires a local relay and a shell compiled against that relay;
-the independent writer continues to use the toolshed directly.
-
-Start the local servers with offset 89, following
-[the local server procedure](LOCAL_DEV_SERVERS.md):
-
-```bash
-EXPERIMENTAL_SERVER_EXECUTION=false ./scripts/start-local-dev.sh --port-offset 89
-```
-
-This starts toolshed on port 8089 and the ordinary shell on port 5262. The test
-uses the separate relay-connected shell on port 5263 started below. Run this
-relay in another terminal from the repository root:
-
-```bash
-deno run -A patterns/integration/storage-network-gate-server.ts http://127.0.0.1:8089 58848 58849
-```
-
-The relay accepts a loopback API URL, a relay port, and a control port. It binds
-both listeners to loopback. Dedicate the relay to this run; its socket count
-includes every connected reader. Use free ports and substitute them consistently.
-Start a separate shell against the relay in another terminal:
-
-```bash
-TOOLSHED_PORT=58848 SHELL_PORT=5263 EXPERIMENTAL_SERVER_EXECUTION=false deno task --cwd runtime/shell dev-local
-```
-
-After the shell reports that it is listening, run the browser test:
-
-```bash
-API_URL=http://127.0.0.1:8089 FRONTEND_URL=http://127.0.0.1:5263/ EXPERIMENTAL_SERVER_EXECUTION=false CF_RECONNECT_CONTROL_URL=http://127.0.0.1:58849/ CF_REPRO_ARTIFACT_DIR=/tmp/row-reconnect deno test --shuffle=$(deno task -q test-seed) --no-check -A patterns/integration/reactive-vote-rows-browser.test.ts
-```
-
-Each outage asserts that the relay closed live socket endpoints before the
-writer changes data. Requests remain held until the test resumes the relay.
-The four cases cover nested and mapped rows with same-space and cross-space
-profiles, and assert rendered content after reconnect and after later updates.
-Captures include a `reconnect` field in their metadata. These are synthetic
-spaces; testing a live poll requires separate coordination. Stop the relay and
-the extra shell after testing.
-
-### Running a test under a server-execution posture
-
-`serverExecution`'s first-party default is the constant
-`SERVER_EXECUTION_DEFAULT_ENABLED`; the summary table in
-[EXPERIMENTAL_OPTIONS.md](EXPERIMENTAL_OPTIONS.md#serverexecution) states its
-current value. CI keeps stable `default` and
-`opposite` roles; `tasks/server-execution-ci.ts` derives their actual ON/OFF
-posture from the first-party default constant. The opposite toolshed binary is
-built with an explicit inverse so its browser shell, server, and test processes
-stay aligned. Web view-scoped replication is on by default under server
-execution, so the ON arm's browsers receive only what their views need without
-a variable of their own, and the ON arm's posture probe checks that the
-toolshed does not publish it off.
-[EXPERIMENTAL_OPTIONS.md](EXPERIMENTAL_OPTIONS.md#serverexecution) covers the
-flag itself.
-
-Running an explicit posture locally means putting the flag on every process the
-test spans, not only the one `deno test` starts. A pattern integration test
-drives a runtime in the test process and commits through a toolshed, and the
-per-class commit admission rows are enforced by the memory server under the
-flag, so a test process on the ON arm talking to a toolshed on the OFF arm is
-on neither arm. Start the servers with it too:
-
-```bash
-EXPERIMENTAL_SERVER_EXECUTION=true ./scripts/start-local-dev.sh
-cd patterns
-EXPERIMENTAL_SERVER_EXECUTION=true \
-  API_URL=http://localhost:8000/ \
-  deno test --shuffle=$(deno task -q test-seed) --no-check -A \
-  ./integration/<name>.test.ts
-```
-
-Then ask the server what posture it is in, rather than trusting the command
-that set it:
-
-```bash
-curl -fsS http://localhost:8000/api/health/stats | jq -e '.servingLoop != null'
-```
-
-`servingLoop` is null on the OFF arm and an object on the ON arm. A lane makes
-this check against every Toolshed server its capabilities start, through
-`verifyServerExecutionPosture()` in `tasks/server-execution-ci.ts`. That
-function also checks the shell half of server execution, the define baked into
-the shell, which `/api/meta` reports as `shellServerExecutionDefine`.
-
-The toolshed log records the same thing, but it accumulates NUL bytes, so
-`grep` can decide it is binary and print nothing rather than the line that is
-there; pass `grep -a` if you read it.
-
-`start-local-dev.sh` and `restart-local-dev.sh` inherit their caller's
-environment. Supply the flags on every start or restart, or export them in the
-calling shell; a variable supplied to an earlier command does not persist for
-the next one.
-
-A posture mismatch does not announce itself. It fails the test, which reads as
-the behavior under test being broken, so a run against a default-posture
-toolshed can report a test as failing at every commit while CI has that test
-green. That is enough to send a bisect to the wrong answer, which is the cost
-worth avoiding here.
-
-The shell receives these flags through build-time defines in `felt.config.ts`.
-Felt's development server builds with those defines before serving the shell,
-so flags supplied to `deno task integration` reach the server, test processes,
-and browser workers. The runtime-client integration helper also forwards the
-environment-selected flags into its workers. `/api/meta`'s
-`shellServerExecutionDefine` describes a packaged shell build and can be null
-with local dev servers; it does not report the defines in the dev bundle.
-
-The `generated-patterns` and `pattern-tests` targets host their storage in
-process. The integration runner explicitly disables `serverExecution` for
-these two harnesses while preserving the other inherited flags, so both run
-the OFF arm in every lane. Server-backed targets receive the supplied
-server-execution setting.
-
-View-scoped replication is on by default under server execution, so the
-complete default integration suite exercises it with:
-
-```bash
-EXPERIMENTAL_SERVER_EXECUTION=true deno task integration
-```
-
-The browser regression `shell/integration/view-scoped-replication.test.ts`
-checks the server's published posture and the shell's actual worker
-initialization. Run it through `deno task integration shell view-scoped` to
-test a flag combination, including `EXPERIMENTAL_WEB_VIEW_SCOPED_REPLICATION=false`
-overriding a true global default, or a true web override with the global default
-false. Restart the servers through the integration runner for each combination
-so the browser bundle is rebuilt with that environment.
+Use `deno task integration [package] [file filter]`. The shell and row-client
+suites build the native binaries and browser assets, then manage their own
+test servers. For example, `deno task integration shell row-shell-browser`
+runs the Chrome reload test. Use `cf-harness` for deployment integration
+with `API_URL`, `generated-patterns` for generated modules and
+`pattern-tests` for the compiled patterns under `patterns/`.
 
 ### The ON topology in one process
 
@@ -1012,8 +877,7 @@ A test, a test harness, or a runtime transport that starts a Deno web worker
 ends it that way. A termination needs the wait wherever it can be the last thing
 its process does, and under a shuffled order, or in a lane that runs one test
 from a file, any test's termination can be.
-`runtime/runtime-client/test/client/transport-web-worker-coverage.test.ts`
-fails when the runtime worker loses its profile. A Node `worker_threads` worker
+A Node `worker_threads` worker
 cannot be waited for this way, because Deno releases its locks when it is
 terminated.
 
@@ -1155,54 +1019,6 @@ So a double observes the transaction rather than reading through it. To ask
 whether the wrapped action wrote a particular document, walk the transaction's
 own write set with `getWriteDetails`, which adds nothing to the read set.
 `debug-view-deployment-lifecycle.test.ts` asks that way.
-
-### Recording browser integration tests as video demos
-
-Selected `patterns` and `shell` browser integration tests can be recorded with
-the same local servers, browser identities, UI events, waits, assertions, and
-cleanup used by the normal integration suite:
-
-```bash
-deno task demo patterns cfc-render-policy-demo
-deno task demo patterns cfc-render-policy-demo lunch-poll-vote
-deno task demo patterns lunch-poll-vote --output=tmp/demos/lunch-poll.mp4
-```
-
-Each file filter must resolve to exactly one `*.test.ts` file. The command runs
-each complete file sequentially because its `it` blocks may share suite setup
-and browser state. Every invocation writes an `index.html` video gallery beside
-the test-named MP4s and versioned diagnostic manifests beneath `tmp/demos/`.
-The gallery uses relative links, so its complete directory can be copied or
-served as-is.
-
-With one filter, `--output=PATH` copies the final MP4 to a chosen file. With
-multiple filters, `--output=DIRECTORY` copies the named MP4s and a portable
-`index.html` gallery into that directory.
-
-FFmpeg must be installed and available as `ffmpeg`, or its path must be set in
-`FFMPEG`. Normal integration tests do not require FFmpeg. Useful options are
-`--keep-frames`, `--viewport=WIDTHxHEIGHT`, and `--port-offset=N`.
-
-Presentation mode modifies the existing browser interaction paths rather than
-using demo-only clicks or typing. `<input>` fields type with a readable
-character delay, clicks show an injected cursor, and labeled scenario steps
-appear as captions. All presentation behavior is disabled during
-`deno task integration`.
-
-A `<textarea>` is the exception: the typing path resolves an `HTMLInputElement`
-and declines anything else, so `fillCfTextarea` sets the field's value and a
-recording shows the text arriving rather than being typed. A demo whose
-composer is a `cf-textarea` reads that way on purpose, not by mistake.
-
-Tests with multiple `ShellIntegration` instances retain their independent
-browsers and identities. Each page is recorded against one shared timeline and
-the streams are composed afterward: two participants are side by side, while
-three or four use a 2-by-2 grid. Configure stable labels and colors through the
-shell's `presentation` metadata.
-
-If a test, browser capture, or FFmpeg encode fails, the command exits nonzero
-and retains its manifest and available intermediate streams under the printed
-run directory.
 
 ## Patterns that read data files
 

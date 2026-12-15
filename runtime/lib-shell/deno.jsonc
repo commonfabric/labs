@@ -6,9 +6,7 @@
     "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check --allow-read --allow-write --allow-run --allow-env test/*.test.ts src/row/*.test.ts"
   },
   "exports": {
-    ".": "./src/index.ts",
-    "./credentials": "./src/credentials.ts",
-    "./row": "./src/row/mod.ts",
-    "./runtime": "./src/runtime.ts"
+    ".": "./src/row/mod.ts",
+    "./row": "./src/row/mod.ts"
   }
 }

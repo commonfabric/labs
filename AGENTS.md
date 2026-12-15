@@ -1,38 +1,32 @@
 # Repository Guidelines for AI Agents
 
-This repository represents the Common Fabric runtime: a fully integrated,
-reactive runtime and execution environment for user-created programs. These
-programs are known as patterns and somewhat similar to Solid.js components. Each
-pattern is comprised of reactive `Cell`s stored in `Space`s (defined by a DID).
-These cells enable durable communication between patterns. The reactivity is
-enabled by subscribing to the result of a query, defined by the schemas/type
-signatures.
+Common Fabric compiles patterns into plans. The engine executes them over
+labeled rows, and clients subscribe to projections of those rows. Start with
+`docs/specs/compiled-row-runtime/README.md` for the contracts. The Deno agent
+harness still loads the Cell runtime and its TypeScript compiler.
 
 ## Pace Layers
 
 This repository contains many packages that compose and stack to create the
 Common Fabric product. Each package is a directory inside `base/` or `runtime/`,
-or is one of the three top-level directories `connectors/`, `dashboard/`, and
-`patterns/`. `LAYOUT.md` says what each of these holds.
-`tasks/package-layout.ts` encodes the same rule for the repository's tools.
+or is one of the two top-level directories `dashboard/` and `patterns/`.
+`LAYOUT.md` says what each of these holds. `tasks/package-layout.ts` encodes the
+same rule for the repository's tools.
 
 These places are layers, and dependencies run between them in one order:
-`base/`, then `runtime/`, then `connectors/`, `dashboard/`, and `patterns/`
-together. A package imports from packages in its own layer or an earlier one.
-Inside `patterns/`, the categories are ordered the same way: `system`,
-`product`, `apps`, `examples`, `showcase`, `dev`. A pattern imports from its own
-category or an earlier one. `deno task check-dependency-direction` fails on a
-production import that runs against either order, and
-`deno task check-package-cycles` fails when two packages import each other.
+`base/`, then `runtime/`, then `dashboard/` and `patterns/` together. A package
+imports from packages in its own layer or an earlier one. Inside `patterns/`,
+the categories are ordered the same way: `system`, `product`, `apps`,
+`examples`, `showcase`, `dev`. A pattern imports from its own category or an
+earlier one. `deno task check-dependency-direction` fails on a production import
+that runs against either order, and `deno task check-package-cycles` fails when
+two packages import each other.
 
-Inside `runtime/`, the packages stack further. `runner` and `memory` are at the
-bottom. `piece`, `html`, and `navigation` come next, then `cf-harness`, `fuse`,
-and `state-inspector`, then `toolshed`, `shell`, `lib-shell`, and
-`runtime-client`, and `ui` is at the top. A package imports from its own level
-or a lower one. The other packages in `runtime/`, such as test support and the
-agent runner, sit outside that stack. No check enforces this order, and some
-imports in the tree run against it, so an existing import upward is not a
-precedent for the next one.
+Inside `runtime/`, the shell uses `lib-shell`, the row client and UI controls.
+FUSE uses the row client. Keep the browser and mount independent of the
+harness's Cell stack. Within that stack, `runner` and `memory` sit below
+`piece`, `html` and `navigation`, which sit below `cf-harness`. Avoid imports
+from a lower layer into a higher one.
 
 When a module looks as though it belongs to a higher layer but something lower
 needs it, decide by what the module actually touches rather than by what it is
@@ -128,7 +122,7 @@ reading or changing Topics on Estuary, use `skills/topics/SKILL.md`.
 If you are developing runtime code, start with:
 
 - `docs/development/LOCAL_DEV_SERVERS.md` - **CRITICAL**: How to start local dev
-  servers correctly (use `dev-local` for shell, not `dev`)
+  servers correctly (use `bin/cf dev`)
 - `docs/development/TESTING.md` - Running the test suites, and the hub that
   links the other testing docs
 - `docs/development/unit-test-coding-style.md` - How a unit test file is shaped.
@@ -156,11 +150,10 @@ their tests (`runtime/memory/test/v2-cfc-*.test.ts` and
 `runtime/memory/test/v2-envelope-admission.test.ts`), the render boundaries in
 `runtime/html/src/worker/reconciler.ts`,
 `runtime/html/src/worker/display-fit.ts` and
-`runtime/html/src/worker/display-fit-atoms.ts`, the worker's decision on a
-host's reads in `runtime/runtime-client/src/backends/host-read-gate.ts`, the
-harness's CFC enforcement in `runtime/cf-harness/src/` (`cfc-*.ts`,
-`contracts/cfc-*.ts`, `sandbox/runsc-cfc-result.ts`), the harness console's
-display ceiling in `runtime/cf-harness/console/display-ceiling.ts`, and every
+`runtime/html/src/worker/display-fit-atoms.ts`, the harness's CFC enforcement in
+`runtime/cf-harness/src/` (`cfc-*.ts`, `contracts/cfc-*.ts`,
+`sandbox/runsc-cfc-result.ts`), the harness console's display ceiling in
+`runtime/cf-harness/console/display-ceiling.ts`, and every
 `docs/specs/cfc-*.md`; the harness audit's clause derivation is
 `docs/specs/agent-harness/04-cfc-spec-correspondence.md`.
 
@@ -192,12 +185,12 @@ On macOS, a command that can launch a browser needs unsandboxed execution. Your
 harness reports whether your session is sandboxed: if it is, request unsandboxed
 execution rather than trying the command there first. The browser-launching
 commands are the root `deno task test`; the unfiltered root
-`deno task integration`; unfiltered integration runs for `shell`;
-`deno task demo`; `deno task test-gap` when what it chose includes browser
-tests; `deno-web-test`; and focused or filtered tests whose setup launches
-Chrome through Astral or `ShellIntegration`. Deno's `-A` flag does not escape
-the outer sandbox, and a browser startup failure caused by that sandbox is not
-test evidence. The complete rule is in
+`deno task integration`; unfiltered integration runs for `shell` and
+`row-client`; `deno task test-gap` when what it chose includes browser tests;
+`deno-web-test`; and focused or filtered tests whose setup launches Chrome
+through Astral or `ShellIntegration`. Deno's `-A` flag does not escape the outer
+sandbox, and a browser startup failure caused by that sandbox is not test
+evidence. The complete rule is in
 [`docs/development/TESTING.md`](docs/development/TESTING.md#browser-tests-in-agent-sandboxes).
 
 #### Starting Chrome without the launcher
@@ -221,8 +214,7 @@ type check is its own step: a package's `test` task runs its tests, and whatever
 those happen to type-check on the way is no substitute for checking the
 workspace. The workspace check uses the pattern language JSX declarations for
 `patterns/`. Run `deno task check-row-patterns` for native verification and
-`bin/cf test patterns/` for the pattern tests. `deno task cfcheck` covers
-connector sources.
+`bin/cf test patterns/` for the pattern tests.
 
 A pull request's `ci:` label changes how much its continuous integration runs
 ([details](docs/development/test-selection.md#how-continuous-integration-runs-the-lanes)).

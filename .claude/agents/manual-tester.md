@@ -40,19 +40,7 @@ Also read:
 
 ### 1. Ensure Local Dev Servers Are Running
 
-Check if servers are running, and start/restart if needed:
-
-```bash
-./scripts/check-local-dev.sh || ./scripts/restart-local-dev.sh --force
-```
-
-If a port offset is specified, pass it:
-
-```bash
-./scripts/restart-local-dev.sh --port-offset=200 --force
-```
-
-Default URLs (no offset): Toolshed http://localhost:8000, Shell http://localhost:5173
+Use `bin/cf dev` from the checkout root. Open the URL it prints. Select an alternate port with `--port` when necessary.
 
 ### 2. Deploy the Pattern
 

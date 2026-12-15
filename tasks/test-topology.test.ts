@@ -19,7 +19,6 @@ import { commandsWrittenIn } from "./check-test-shuffle.ts";
 import { collectMeasuredSetDebt } from "./coverage-metrics.ts";
 import { DENO_TEST_FILE } from "./test-topology/deno-task.ts";
 import { MEASURED_BATCH_SUFFIX } from "./lane-measurement.ts";
-import { serverExecutionCiLane } from "./server-execution-ci.ts";
 import { readWorkspaceMembers } from "./workspace-tests.ts";
 
 const root = path.dirname(path.dirname(path.fromFileUrl(import.meta.url)));
@@ -200,43 +199,6 @@ describe("the test topology", () => {
     expect(written).toEqual([]);
   });
 
-  it("lets a default suite and a variant suite hold one source file", () => {
-    const defaults = suites.find((suite) =>
-      suite.id === "package-integration"
-    )!;
-    const opposite = suites.find((suite) =>
-      suite.id === "package-integration-opposite"
-    )!;
-    // Pinned to a runner-scope file rather than whichever unit sorts
-    // first: a record's scope has to match the part that holds the file,
-    // and taking the first shared unit would make this fail for the
-    // wrong reason the day a whole-file skip changes the order.
-    const shared = defaults.units.filter((unit) =>
-      opposite.units.includes(unit) && unit.startsWith("runtime/runner/")
-    );
-    expect(shared.length > 0).toBe(true);
-    // They are distinct execution surfaces, so the same file being a unit
-    // of both is right; what must not happen is one identity reaching
-    // both, and the variant is what keeps them apart.
-    for (const unit of shared.slice(0, 1)) {
-      const record = {
-        test: { k: "integration", s: "runner", n: "x" },
-        file: unit,
-      };
-      expect(claimsFor(suites, record).map((claim) => claim.suite.id))
-        .toEqual(["package-integration"]);
-      expect(
-        claimsFor(suites, {
-          ...record,
-          test: {
-            ...record.test,
-            v: serverExecutionCiLane("opposite").recordVariant,
-          },
-        }).map((claim) => claim.suite.id),
-      ).toEqual(["package-integration-opposite"]);
-    }
-  });
-
   it("claims a recorded identity for exactly one suite", () => {
     // Every name here is one some suite claims, which is what the count
     // being one says. A name nothing claims satisfies "at most one" as
@@ -250,52 +212,19 @@ describe("the test topology", () => {
         test: {
           k: "gate",
           s: "repo",
-          n: "pattern-compat apps/annotation/annotation.tsx",
+          n: "pattern-compat system/fabrichat/room.tsx",
         },
       },
       // The vintage gate's wrapper record. Its per-fixture records are
       // named after fixtures in the tree, which `test-topology/gates.test.ts`
       // checks against the tree itself.
       { test: { k: "gate", s: "repo", n: "pattern-vintage" } },
-      {
-        test: {
-          k: "typecheck",
-          s: "repo",
-          n: "cfcheck patterns/apps/annotation/annotation.tsx",
-        },
-      },
       { test: { k: "typecheck", s: "memory", n: "deno-check" } },
-      {
-        test: {
-          k: "integration",
-          s: "cli",
-          n: "integration.sh verbs-walkthrough",
-        },
-      },
-      {
-        test: {
-          k: "integration",
-          s: "cli",
-          n: "fuse-exec.sh .status reads as a whole JSON document",
-        },
-      },
     ];
     for (const record of records) {
       const claims = claimsFor(suites, record);
       expect([record.test.n, claims.length]).toEqual([record.test.n, 1]);
     }
-  });
-
-  it("keeps the overlapping script record out of every unit", () => {
-    // `integration.sh` records its whole invocation as well as each step,
-    // and the same identity appears whichever arm dispatched it. Summing
-    // it with its own steps would double-count them.
-    const claims = claimsFor(suites, {
-      test: { k: "integration", s: "cli", n: "integration.sh" },
-    });
-    expect(claims.map((claim) => [claim.suite.id, claim.level])).toEqual([
-      ["cli-core", "suite"],
-    ]);
   });
 });
 
@@ -338,16 +267,22 @@ describe("type checking in a test run", () => {
     expect(started).toBeGreaterThan(0);
   });
 
-  it("passes `--no-check` to every `deno test` a manifest or script writes", async () => {
-    // Some tasks a lane runs as they stand, and every other one is how
-    // somebody runs the same tests by hand, so a task that checks is
-    // either a lane repeating the type check or a hand run unlike the
-    // lane's.
+  it("checks native suites independently and avoids duplicate checks in Deno lanes", async () => {
+    // The native and release workflows also run without a Deno typecheck lane.
     const written = (await commandsWrittenIn(root))
       .filter(({ command }) => startsDenoTest(command));
     expect(
       written
-        .filter(({ command }) => !/(^|\s)--no-check(\s|$)/.test(command))
+        .filter(({ where, command }) => {
+          if (
+            /^\.github\/workflows\/compiled-row-(core|publish)\.yml:/.test(
+              where,
+            )
+          ) {
+            return command.includes("--no-check");
+          }
+          return !/(^|\s)--no-check(\s|$)/.test(command);
+        })
         .map(({ where, command }) => `${where}: ${command}`),
     ).toEqual([]);
     expect(written.length).toBeGreaterThan(0);
@@ -426,45 +361,5 @@ describe("reading the topology as a whole", () => {
       { test: { k: "unit", s: "oven", n: "bakes", v: "server-execution" } },
     ]);
     expect(keys.size).toBe(2);
-  });
-});
-
-describe("what the command-line dispatch table becomes", () => {
-  /** Every step the dispatch script begins itself. */
-  async function recordedSteps(): Promise<string[]> {
-    const script = await Deno.readTextFile(
-      new URL("../runtime/cli/integration/integration.sh", import.meta.url),
-    );
-    return [
-      ...new Set(
-        [...script.matchAll(/^ {4}cf_test_step_begin (\S+)$/gm)]
-          .map((found) => found[1]!),
-      ),
-    ];
-  }
-
-  it("makes a unit of every recorded step, and of nothing else", async () => {
-    // Both halves matter. A step with no arm running it alone is a step
-    // nothing can be asked to run; a group arm that became a unit would
-    // run steps another unit already holds, and the packer would pay for
-    // them twice.
-    const steps = await recordedSteps();
-    const suite = suiteById(suites, "cli-core")!;
-    const fromSteps = suite.units
-      .filter((unit) => unit.startsWith("integration.sh "))
-      .map((unit) => unit.slice("integration.sh ".length));
-    expect(fromSteps.sort()).toEqual(steps.sort());
-  });
-
-  it("gives each recorded step's identity to its own unit", async () => {
-    for (const step of await recordedSteps()) {
-      const name = `integration.sh ${step}`;
-      expect([
-        name,
-        suiteById(suites, "cli-core")!.locate({
-          test: { k: "integration", s: "cli", n: name },
-        }),
-      ]).toEqual([name, { level: "unit", unit: name }]);
-    }
   });
 });

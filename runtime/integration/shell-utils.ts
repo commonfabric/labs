@@ -7,10 +7,6 @@ import {
   isAppViewEqual,
 } from "@commonfabric/navigation";
 import {
-  AppStateSerialized,
-  type SerializedIdentity,
-} from "@commonfabric/shell/app-state";
-import {
   afterAll,
   afterEach,
   beforeAll,
@@ -20,6 +16,7 @@ import {
 import { Browser } from "./browser.ts";
 import { describeThrown } from "./describe-thrown.ts";
 import * as env from "./env.ts";
+import type { AppStateSerialized, SerializedIdentity } from "./page-globals.ts";
 import { dismissDialogs, Page, pipeConsole } from "./page.ts";
 import {
   collectPatternCoverage,
@@ -34,8 +31,6 @@ import {
   readAndDescribeShellPage,
 } from "./shell-page-probe.ts";
 import { waitFor, waitForCondition } from "./utils.ts";
-
-import "../shell/src/globals.ts";
 
 /**
  * Blocks until the shell behind `page` is there to be driven.
