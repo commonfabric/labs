@@ -192,6 +192,20 @@ than descending into them (Section 2.3).
 > results (`"undefined"`, `"boolean"`, `"number"`, `"string"`, `"bigint"`,
 > `"object"`) have unconditional `FabricValue` arms.
 
+> **Reserved kinds.** The interchange specifications reserve the forms of two
+> kinds of value that this implementation does not produce, so that no later
+> change contradicts them. Neither is an arm of `FabricValue`.
+>
+> - A **message** is the name of a method and the arguments to call it with,
+>   as data. It hashes with `TAG_MESSAGE` (`2-hash-byte-format.md` Section
+>   4.23), and its FVJ1 form is `Message@1` (`3-json-encoding.md` Section 3).
+>   This implementation decodes that form as an `UnknownValue` (Section 3),
+>   whose hash is not the message's.
+> - A **unit-and-number value** pairs a unit string with a `bigint` or a
+>   `number`. It hashes with `TAG_QUANT`, or as the matching temporal type for
+>   four units (`2-hash-byte-format.md` Section 4.22). It has no FVJ1 form
+>   apart from those four types.
+
 #### `FabricConvertibleJsObject`
 
 A separate type — **outside** the `FabricValue` hierarchy — defines the raw
