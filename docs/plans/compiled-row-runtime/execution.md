@@ -139,6 +139,9 @@ of the specification is named neither by a work package nor here.
 | T-CORE-14 | The package that first adds a compiled function. No milestone of this plan adds one, so the test is written with that change. |
 | T-SERVER-12 | M3.6, with the setup tool that seeds the slice |
 | T-LABEL-11 | M8.6 |
+| T-EFFECT-20 | M9.3, with the blob connector's upload, receipt, and fetch |
+| T-LABEL-40 | M9.3 |
+| T-CLIENT-26 | M8.3 for the controls, after M9.3 |
 | T-LANG-25 | The language lane's L.11 for the compile errors, L.7 for plain evaluation, M5.6 for the read of a label, and M6.2 for a profile in another space |
 | T-LABEL-39 | M5.6, with the paired worlds of M3.4's harness |
 | T-CLIENT-25 | M8.3 |

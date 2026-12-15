@@ -318,13 +318,13 @@ deployment.
 | Issue a repeatable request from a derived value | EFFECT-19, EFFECT-21, EFFECT-29 | The request leaves while its value has a consumer, to a sink declared repeatable, within a budget. |
 | Show a response as it arrives | EFFECT-31, EFFECT-33 | Parts reach sessions that hold a hole bound to the response and are cleared for its label. |
 | Keep credentials out of patterns | EFFECT-3 | The core holds no credential, and the server host adds it after the commit that enqueued the request is durable. |
-| Read the bytes of a large result | EFFECT-50, EFFECT-51, CONN-13 | The row holds a content-addressed reference, and a client fetches the bytes under the row's label with its session's token in a header. |
+| Read the bytes of a large result or of a file | EFFECT-50, EFFECT-51, EFFECT-59, CONN-13 | The row holds a blob reference, and a client fetches the bytes by naming where it was sent the reference, with its session's token in a header. |
 | Check that a deployment is alive | CONN-4 | A separate location returns the same body for every caller. |
 | Learn and verify a deployment's identity | CONN-3, CONN-9 | The description states the key's identifier and is signed by it, and `welcome` carries a signature by the same key. |
 | Read counts and timings as an operator | SERVER-39, SERVER-40, SERVER-41 | Phases and counts are available to an authenticated operator and hold no field value of any row. |
 | Configure, stop, and restart a server | SERVER-42, SERVER-45, CONN-17 | Configuration is one file with overrides from the environment, a shutdown loses no acknowledged event, and sessions receive `closing` with `restart`. |
 | Back up and restore one space | SERVER-43, SERVER-46, SERVER-48, SERVER-49 | A space is one file, a restore raises its generation, and the restore journal brings back what the file must not forget. |
-| Upload a file or an image into a space | Not served | EFFECT-50 covers a sink's large response, and no requirement says how bytes a client sends become a reference a row holds. |
+| Upload a file or an image into a space | EFFECT-57, EFFECT-58, CLIENT-92 | The host uploads the bytes with the session's token and is given a receipt, and an event carries the receipt to a verb that stores the reference in a row. |
 | Accept a webhook or an ingest channel's append from a caller with a bearer secret | Not served | Every event comes from an authenticated session (SERVER-13), and the endpoint that would turn a secret into a call by a service's principal holding the `sender` role (SHARE-14) is not specified. |
 | Connect an account by OAuth and keep its token | Not served | EFFECT-3 leaves credentials with the server host, and no module says how a person connects an account or where the host keeps the token. |
 | Call a model or a web tool outside any pattern | Not served | A request leaves only from a committed outbox row (EFFECT-8). |
@@ -363,7 +363,6 @@ is undecided.
 | Carry a suggested profile and picture in an invitation | CFS and Loom | SHARE-3. |
 | Ask the person whose data is shared again when the audience grows | CFS and Loom | SPACE-18, and the ruling "Adding a member as a release" in module 21. |
 | Copy a person's root key to each device | Weaver | IDENT-10. Replacing a lost root key is an open question of module 22. |
-| Upload a file or an image into a space | Services outside a space | No requirement covers a client's upload. EFFECT-50 and EFFECT-51 cover storing and fetching. |
 | Accept a webhook or an ingest channel's append | Services outside a space | No requirement defines an endpoint for a caller with a bearer secret. Which endpoints the server serves at its first release is an open question of module 11. |
 | Connect an account by OAuth and keep its token | Services outside a space | EFFECT-3 places credentials with the server host. Binding a sink is an open question of module 10. |
 | Call a model or a web tool outside any pattern | Services outside a space | EFFECT-8. |

@@ -245,9 +245,9 @@ code it tests.
 | [Data model](05-data-model.md#tests) | `T-DATA-1` to `T-DATA-24` | 24 | M1 for identity, M2 for events, M5 for composition, M6 for wishes |
 | [Store and commit](06-store-and-commit.md#tests) | `T-STORE-1` to `T-STORE-26` | 26 | M2, M7 for bundles, and M8 for evidence of a gesture |
 | [Queries, views, and rules](07-queries-views-and-rules.md#tests) | `T-VIEW-1` to `T-VIEW-25` | 25 | M3 for the recomputing evaluator, M4 for views, M6 for rules across spaces |
-| [Labels and policy](08-labels-and-policy.md#tests) | `T-LABEL-1` to `T-LABEL-34`, `T-LABEL-38`, and `T-LABEL-39` | 36 | M1 for the kernel, M3 for the checks, M5 for writes through a reference, M7 for static verdicts and for reading source, M8 for trusted actions, M11 for carried data, for trust in a successor, and for an event no session sent (T-LABEL-34), and with each ruling |
-| [Client and rendering](09-client-and-rendering.md#tests) | `T-CLIENT-1` to `T-CLIENT-22`, `T-CLIENT-24`, and `T-CLIENT-25` | 24 | M3 for the first browser host, M7 for what the compiler reports about a binding, M8 |
-| [Effects and agents](10-effects-and-agents.md#tests) | `T-EFFECT-1` to `T-EFFECT-17` | 17 | M9 |
+| [Labels and policy](08-labels-and-policy.md#tests) | `T-LABEL-1` to `T-LABEL-34`, and `T-LABEL-38` to `T-LABEL-40` | 37 | M1 for the kernel, M3 for the checks, M5 for writes through a reference, M7 for static verdicts and for reading source, M8 for trusted actions, M11 for carried data, for trust in a successor, and for an event no session sent (T-LABEL-34), and with each ruling |
+| [Client and rendering](09-client-and-rendering.md#tests) | `T-CLIENT-1` to `T-CLIENT-22`, and `T-CLIENT-24` to `T-CLIENT-26` | 25 | M3 for the first browser host, M7 for what the compiler reports about a binding, M8 |
+| [Effects and agents](10-effects-and-agents.md#tests) | `T-EFFECT-1` to `T-EFFECT-17`, and `T-EFFECT-20` | 18 | M9 |
 | [Server host](11-server-host.md#tests) | `T-SERVER-1` to `T-SERVER-16` | 16 | M3 for the first server host, M6, and M7 for compiling |
 | [Across spaces and servers](12-across-spaces-and-servers.md#tests) | `T-XSPACE-1` to `T-XSPACE-15` | 15 | M6 on one server, M10 across servers |
 | [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-24` | 24 | M7 for the lock and for saving a pattern, M11, M12, and the contracts lane for the tools and for administration (T-LIFE-11, T-LIFE-16 to T-LIFE-22), with T-LIFE-23 at M11 and T-LIFE-24 at C.20 |
@@ -262,7 +262,7 @@ code it tests.
 | [Sharing and invitations](23-sharing-and-invitations.md#tests) | `T-SHARE-1` to `T-SHARE-12` | 12 | The contracts lane: C.10, and C.17 for the shipped protocols (T-SHARE-11) |
 | [Releases and following](25-releases-and-following.md#tests) | `T-FOLLOW-1` to `T-FOLLOW-16` | 16 | M11.9, with the statement vectors (T-FOLLOW-1) at C.1 and the commands (T-FOLLOW-16) at C.12 |
 
-There are 409 tests in all. The six tests of this module run for every
+There are 412 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules

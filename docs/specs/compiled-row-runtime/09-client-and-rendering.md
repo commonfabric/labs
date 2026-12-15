@@ -521,6 +521,19 @@ the server and in the browser.
   names (LANG-32), and a handler that addresses or admits someone by it
   checks it as LANG-34 says. No hole and no event gives a pattern's code
   the identifier as a string (LANG-81). The names are placeholders.
+- **CLIENT-92.** The file control lets a person pick files. When the
+  person picks, the host uploads each file (EFFECT-57) and then sends the
+  control's event once, with the name and the blob reference of each
+  file that was stored, each with its receipt. The progress of an upload
+  is the control's own display and is no state of the pattern. A file
+  whose upload is refused is left out, the control shows why, and no
+  event is sent where none was stored. An element that shows a file
+  takes a `BlobRef` (LANG-124). The host fetches the bytes (EFFECT-59)
+  and gives the element an object location that lasts as long as the
+  element. It puts in the page no location that names the bytes or
+  holds a token. It shows the bytes only through elements that run no
+  script from them, an image, an audio or a video element, and a
+  download, and it never navigates to them or places them in a frame.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
@@ -833,6 +846,14 @@ process, with the registered `cf-*` components.
   may not read is refused in the first control as in any hole. The plan
   of a pattern that uses both controls holds no string operation over a
   principal.
+- **T-CLIENT-26. A file in a view.** A person picks two files. The host
+  uploads both and sends one event with two entries. With the second
+  upload refused, the event carries the first, and the control shows the
+  reason for the second. An image and a video element show stored files
+  to a second member. The page's document, its history, and the requests
+  it sent hold no location with a token or a hash. A stored HTML file
+  and a stored picture that holds a script, shown as an image and
+  offered as a download, run no script in the shell's origin.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,

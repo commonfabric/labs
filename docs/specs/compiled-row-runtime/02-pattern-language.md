@@ -166,12 +166,13 @@ State is declared by TypeScript types, and by nothing else.
   `string`, a decimal, bytes, `Principal`, a `Vector` (SEARCH-6), a
   reference to an instance typed by an interface it exports (LANG-62), a
   pattern reference (LANG-86), a text field and an anchor (LANG-94), a
-  literal union, a record of fields, an array of values, a tagged union
-  of records, another row type, an array of a row type, or one of these
-  wrapped in a scope, a default, or a policy type. The wrappers nest in
-  one order, from the outside in: a wish (LANG-113), the scope type,
-  `Writable`, the policy types, the default, and the field's own type.
-  Each is optional, and a field has at most one scope and one default.
+  blob reference (LANG-124), a literal union, a record of fields, an
+  array of values, a tagged union of records, another row type, an array
+  of a row type, or one of these wrapped in a scope, a default, or a
+  policy type. The wrappers nest in one order, from the outside in: a
+  wish (LANG-113), the scope type, `Writable`, the policy types, the
+  default, and the field's own type. Each is optional, and a field has
+  at most one scope and one default.
   Another order is a compile error that shows the field's type in this
   order. A row may hold nested records, tagged unions, and arrays of
   values, to any depth, as `address: { street, city }` in a person's
@@ -866,6 +867,17 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   pattern supplies a subject. A statement's author is also its `issuer`
   (LANG-15). The spelling is a placeholder, and this requirement is
   proposed with LABEL-104.
+- **LANG-124.** `BlobRef` is the type of a blob reference (EFFECT-56): a
+  file's bytes, held outside the row. It is a field's type, an element
+  of an array, an event's argument, and an output. `file.type` is its
+  media type, a `string`, and `file.size` is its size in bytes, a
+  `number`. Two are compared with `===`. No expression reads the hash or
+  the bytes. The event of the file control carries, for each file a
+  person picked, the name the person's device gave it and its `BlobRef`
+  (CLIENT-92), and a handler stores a file as a row with whatever fields
+  the pattern chooses, as `files.push({ name, file })`. An image, an
+  audio or a video element, and a download control take a `BlobRef`
+  where they take a source. The spelling is a placeholder.
 - **LANG-64.** A pattern that returns a record built from its inputs, its
   stored fields, and its derived values exports each as an output. A reader
   of an output does not declare whether the field behind it is stored,
@@ -921,6 +933,7 @@ a checker of its own, by the rules of this section.
   | An interface (LANG-8), as the type of a value | `Row` |
   | An array of a row type, in declared state or as an input | `Collection` |
   | `Writable<T>` | `FieldRef` |
+  | `BlobRef` | `Blob` (LANG-124) |
   | `Verb<Event>` | `VerbRef` (LANG-111) |
   | A function type, as the type of an input (LANG-60) | `QueryRef` |
   | `Map<K, V>` and `Set<T>`, local to a function | `Map`, `Set` |

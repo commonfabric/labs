@@ -436,6 +436,22 @@ timing the engine reports, and an audit record.
   reader, so a label the reader cannot observe and a label that holds no
   such atom give one result. This requirement is proposed, and is a row
   of [Rulings needed](#rulings-needed).
+- **LABEL-105.** Bytes that a person uploads have no label of their own.
+  Until a row holds their reference, the receipt admits only the
+  principal that uploaded them (EFFECT-58). The reference in the event's
+  argument carries the integrity of a value the acting principal
+  supplied, and an `ExternalIngest` atom that the server mints at the
+  upload, bound to the hash, with the upload as its channel and the space
+  as its audience, as the atom registry of the CFC specification defines
+  that atom. Stored, the reference has the label of the field that holds
+  it, joined with what flowed into the write, and the bytes are released
+  only as that value is (EFFECT-59). The media type and the size carry
+  the reference's label. The same bytes held by two fields are released
+  under each field's label apart, and whether one exists is not
+  observable through the other (EFFECT-57). The file's name is an
+  argument the client supplied and is labeled as any argument is. This
+  requirement is proposed, and is a row of
+  [Rulings needed](#rulings-needed).
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
@@ -863,6 +879,15 @@ requirements are changed to say so when this engine implements D13.
   time where the profile's declared label decides it and at commit where
   a row's label does. A label record redacted for the reader gives
   `undefined`, in equal bytes with a profile that represents no one.
+- **T-LABEL-40. The label of an uploaded file.** A file stored in a
+  field that two tasters may read is fetched by each and refused to a
+  third member, in equal bytes with a fetch for a missing row. The
+  stored reference carries the `ExternalIngest` atom with the hash, and
+  a reference that a handler copies to a second field keeps it. In two
+  worlds that differ only in whether another principal stored the same
+  bytes in a field the viewer may not read, the viewer's upload, event,
+  and fetch observe nothing different. A migration tightens the field's
+  label, and a fetch by a principal the new label excludes is refused.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is
@@ -1046,6 +1071,7 @@ proposed.
 | The surface a trusted-action write names | LANG-121 and LABEL-103 name the handler and no surface: the surface is any endorsed template of the handler's own plan that binds the handler, and the action is that binding. §8.15.9 has a contract that names the trusted surface and the action. |
 | The arguments of a reviewed action | LANG-122 lets an argument read the rows of the lists the action sits in, disclosed values, and what the person entered, and nothing else. §3.8.4 requires integrity of the parameters of an intent and does not say which rendered values a parameter may be computed from. |
 | A principal read from a label | LANG-123 and LABEL-104 let a pattern read the subject of an `authored-by` or a `represents-principal` atom as a value, which carries the confidentiality of the labeled value and no integrity. §4.6.4.1 permits a bounded inspection of confidentiality labels and says nothing of reading an integrity atom's subject. |
+| The label and the integrity of bytes a person uploads | LABEL-105 gives the bytes no label apart from the field that holds their reference, and mints `ExternalIngest` at the upload, bound to the bytes' digest. The registry binds that atom to bytes a trusted host boundary admitted and does not name a member's upload as such a boundary, and nothing states that one stored copy may serve two fields with different labels. |
 | The members of a home space | SPACE-13 fixes a home space's owner and admits no `reader` or `writer`. §3.6.4 says a personal space has fixed membership and also that it can be converted. |
 | The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |
 | A profile that acts as itself | IDENT-11 and IDENT-12 let a person open a session as a profile through the profile's control statement, with no access of the person's. Not stated. |
