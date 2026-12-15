@@ -133,7 +133,8 @@ pub struct Part {
 pub struct Prompt {
     /// The parts.
     pub parts: Vec<Part>,
-    /// Whether the scenario expects the harness to refuse the request.
+    /// Whether the scenario expects the harness to refuse the request, with
+    /// a class.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
 }
@@ -189,6 +190,10 @@ pub enum Action {
     AwaitRequest(RequestCount),
     /// Wait until the run in flight has ended.
     AwaitRunEnd(Nothing),
+    /// Wait until the harness has closed the connection of the request that
+    /// is held at a step of the gateway's script, as a harness that stops a
+    /// model request does.
+    AwaitClose(StepRef),
     /// Send the response of a held step of the gateway's script.
     Release(StepRef),
     /// Kill the harness while the request of a held step is in flight, and
@@ -474,7 +479,9 @@ impl Scenario {
         let steps = self.gateway.steps.len();
         for action in &self.actions {
             match action {
-                Action::Release(StepRef { step }) | Action::Restart(StepRef { step }) => {
+                Action::Release(StepRef { step })
+                | Action::Restart(StepRef { step })
+                | Action::AwaitClose(StepRef { step }) => {
                     let held = step
                         .checked_sub(1)
                         .and_then(|index| self.gateway.steps.get(index))
@@ -535,6 +542,13 @@ fn base_profile(directory: &Path, name: &str) -> Result<Value, String> {
         .map_err(|error| format!("the profile {} cannot be read: {error}", path.display()))?;
     serde_json::from_str(&text)
         .map_err(|error| format!("the profile {} is not JSON: {error}", path.display()))
+}
+
+/// The kit's base profile, `scenarios/profiles/base.json`.
+pub fn kit_base_profile() -> Result<Profile, String> {
+    let profile = base_profile(&scenarios_directory(), "base")?;
+    serde_json::from_value(profile)
+        .map_err(|error| format!("the base profile is not a profile of the records crate: {error}"))
 }
 
 fn in_world(

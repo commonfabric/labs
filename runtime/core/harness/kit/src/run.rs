@@ -125,6 +125,13 @@ fn prompt(
                 "the harness refused prompt parts: {class}: {message}"
             ));
         }
+        (Accepted::Refused { class, message }, true) if class.trim().is_empty() => {
+            // A refusal has a class (T-RUN-2). Which class is the harness's
+            // to name, so the kit checks that there is one.
+            failures.push(format!(
+                "the harness refused prompt parts with no class: {message}"
+            ));
+        }
         _ => {}
     }
     Ok(accepted == Accepted::Accepted)
@@ -180,6 +187,15 @@ fn act(
             Action::AwaitRunEnd(_) => {
                 if !session.await_run_end(WAIT_LIMIT)? {
                     failures.push("a run did not end".into());
+                    return Ok(());
+                }
+            }
+            Action::AwaitClose(StepRef { step }) => {
+                if !gateway.wait_for_close(step - 1, WAIT_LIMIT) {
+                    failures.push(format!(
+                        "the harness did not close the connection of the request held at step \
+                         {step}"
+                    ));
                     return Ok(());
                 }
             }

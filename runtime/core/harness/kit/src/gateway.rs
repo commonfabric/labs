@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    http::{Address, Bind, Body, Handler, Reply, Request, Response, Server},
+    http::{Address, Bind, Body, Handler, Peer, Reply, Request, Response, Server},
     names::NameTable,
     wire::{Item, ModelReply, RequestView, WireFormat, read_request, write_reply},
 };
@@ -131,6 +131,9 @@ pub struct Recorded {
     /// When its response left. Absent while the response is held, and for a
     /// request that got none.
     pub left: Option<Duration>,
+    /// When the gateway saw, while it held the response, that the harness
+    /// had closed the request's connection.
+    pub closed: Option<Duration>,
 }
 
 impl Recorded {
@@ -338,7 +341,7 @@ impl Shared {
 }
 
 impl Handler for Shared {
-    fn handle(&self, request: Request) -> Reply {
+    fn handle(&self, request: Request, peer: &Peer<'_>) -> Reply {
         let format = WireFormat::of_path(request.path());
         let mut state = self.lock();
         let index = state.recorded.len();
@@ -351,6 +354,7 @@ impl Handler for Shared {
             step: None,
             arrived: self.started.elapsed(),
             left: None,
+            closed: None,
         });
         // Requests are numbered from 1 where a problem names one.
         let number = index + 1;
@@ -406,12 +410,20 @@ impl Handler for Shared {
 
         if expected.hold {
             state.waiting.insert(index);
-            state = self
-                .changed
-                .wait_while(state, |state| {
-                    !state.released.contains(&step) && !state.abandoned.contains(&index)
-                })
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !state.released.contains(&step) && !state.abandoned.contains(&index) {
+                // The wait ends when a scenario releases or abandons the
+                // request. Between two looks at that, the handler looks at
+                // whether the harness is still there.
+                state = self
+                    .changed
+                    .wait_timeout(state, CLOSED_INTERVAL)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0;
+                if state.recorded[index].closed.is_none() && peer.closed() {
+                    state.recorded[index].closed = Some(self.started.elapsed());
+                    self.changed.notify_all();
+                }
+            }
             state.waiting.remove(&index);
             if state.abandoned.remove(&index) {
                 self.changed.notify_all();
@@ -440,6 +452,10 @@ impl Handler for Shared {
         self.changed.notify_all();
     }
 }
+
+/// How often the handler of a held request looks at whether the harness
+/// has closed the request's connection.
+const CLOSED_INTERVAL: Duration = Duration::from_millis(20);
 
 /// How long a reader of the gateway's record waits for a response that is
 /// being written. A write to a peer that is there ends at once, and a write
@@ -517,6 +533,24 @@ impl Gateway {
             .shared
             .changed
             .wait_timeout_while(state, limit, |state| state.recorded.len() < count)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !waited.timed_out()
+    }
+
+    /// Waits until the harness has closed the connection of a request that
+    /// is held at `step`, which counts from 0. Returns whether it did before
+    /// `limit` passed.
+    pub fn wait_for_close(&self, step: usize, limit: Duration) -> bool {
+        let state = self.shared.lock();
+        let (_state, waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, limit, |state| {
+                !state
+                    .recorded
+                    .iter()
+                    .any(|request| request.step == Some(step) && request.closed.is_some())
+            })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         !waited.timed_out()
     }
@@ -861,6 +895,36 @@ mod tests {
         let reply = json(&asking.join().unwrap());
         assert_eq!(reply["output"][0]["content"][0]["text"], "late");
         assert!(gateway.recorded()[0].left.is_some());
+    }
+
+    #[test]
+    fn a_held_request_whose_sender_closes_the_connection_is_seen_as_closed() {
+        use std::{io::Write, net::TcpStream};
+
+        let step = Step {
+            hold: true,
+            ..message("too late")
+        };
+        let gateway = gateway(WireFormat::Responses, vec![step]);
+        let Address::Loopback(address) = gateway.address() else {
+            unreachable!("the gateway listens on a loopback address");
+        };
+        let body = json!({ "model": "m", "input": "go" }).to_string();
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /v1/responses HTTP/1.1\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        assert!(gateway.wait_for_requests(1, LIMIT));
+        // The sender is still there, so the wait for its close runs out.
+        assert!(!gateway.wait_for_close(0, CLOSED_INTERVAL * 5));
+        assert_eq!(gateway.recorded()[0].closed, None);
+        drop(stream);
+        assert!(gateway.wait_for_close(0, LIMIT));
+        gateway.release(0);
+        assert!(gateway.recorded()[0].closed.is_some());
     }
 
     #[test]

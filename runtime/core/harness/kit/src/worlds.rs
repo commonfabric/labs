@@ -276,6 +276,7 @@ mod tests {
             step: Some(0),
             arrived: Duration::ZERO,
             left: Some(Duration::ZERO),
+            closed: None,
         }
     }
 

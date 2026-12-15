@@ -367,6 +367,9 @@ pub struct ScriptedUsage {
     /// Input tokens read from a cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u64>,
+    /// Input tokens written to a cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
     /// Output tokens spent on reasoning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
@@ -398,16 +401,27 @@ fn arguments_of(call: &ScriptedCall) -> String {
         .unwrap_or_else(|| call.input.to_string())
 }
 
+/// The counts of input tokens read from and written to a cache, as both
+/// formats write them in the details of the input tokens, or nothing where
+/// the reply reports neither.
+fn input_details(usage: &ScriptedUsage) -> Option<Value> {
+    let mut details = Map::new();
+    if let Some(tokens) = usage.cached_input_tokens {
+        details.insert("cached_tokens".into(), tokens.into());
+    }
+    if let Some(tokens) = usage.cache_write_tokens {
+        details.insert("cache_write_tokens".into(), tokens.into());
+    }
+    (!details.is_empty()).then_some(Value::Object(details))
+}
+
 fn responses_usage(usage: &ScriptedUsage) -> Value {
     let mut object = Map::new();
     if let Some(tokens) = usage.input_tokens {
         object.insert("input_tokens".into(), tokens.into());
     }
-    if let Some(tokens) = usage.cached_input_tokens {
-        object.insert(
-            "input_tokens_details".into(),
-            json!({ "cached_tokens": tokens }),
-        );
+    if let Some(details) = input_details(usage) {
+        object.insert("input_tokens_details".into(), details);
     }
     if let Some(tokens) = usage.output_tokens {
         object.insert("output_tokens".into(), tokens.into());
@@ -429,11 +443,8 @@ fn chat_usage(usage: &ScriptedUsage) -> Value {
     if let Some(tokens) = usage.input_tokens {
         object.insert("prompt_tokens".into(), tokens.into());
     }
-    if let Some(tokens) = usage.cached_input_tokens {
-        object.insert(
-            "prompt_tokens_details".into(),
-            json!({ "cached_tokens": tokens }),
-        );
+    if let Some(details) = input_details(usage) {
+        object.insert("prompt_tokens_details".into(), details);
     }
     if let Some(tokens) = usage.output_tokens {
         object.insert("completion_tokens".into(), tokens.into());
@@ -682,6 +693,7 @@ mod tests {
                 input_tokens: Some(40),
                 output_tokens: Some(8),
                 cached_input_tokens: None,
+                cache_write_tokens: None,
                 reasoning_tokens: None,
             }),
             model: None,
@@ -825,6 +837,35 @@ mod tests {
         assert_eq!(
             body["usage"],
             json!({ "input_tokens": 40, "output_tokens": 8, "total_tokens": 48 })
+        );
+    }
+
+    #[test]
+    fn a_reply_reports_each_counter_of_its_usage_and_no_other() {
+        let reply = ModelReply {
+            usage: Some(ScriptedUsage {
+                input_tokens: Some(120),
+                output_tokens: None,
+                cached_input_tokens: Some(100),
+                cache_write_tokens: Some(20),
+                reasoning_tokens: Some(7),
+            }),
+            ..reply()
+        };
+        let body = |format| -> Value {
+            serde_json::from_slice(&write_reply(format, &reply, 1, "m", false).bytes()).unwrap()
+        };
+        assert_eq!(
+            body(WireFormat::Responses)["usage"],
+            json!({ "input_tokens": 120,
+                "input_tokens_details": { "cached_tokens": 100, "cache_write_tokens": 20 },
+                "output_tokens_details": { "reasoning_tokens": 7 } })
+        );
+        assert_eq!(
+            body(WireFormat::ChatCompletions)["usage"],
+            json!({ "prompt_tokens": 120,
+                "prompt_tokens_details": { "cached_tokens": 100, "cache_write_tokens": 20 },
+                "completion_tokens_details": { "reasoning_tokens": 7 } })
         );
     }
 

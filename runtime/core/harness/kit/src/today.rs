@@ -12,7 +12,10 @@
 //!   profiles become the parameters of `start_session` and the options of
 //!   the process. A profile that states anything else today's harness cannot
 //!   be given is refused as unsupported, so that no scenario passes over a
-//!   setting that was dropped.
+//!   setting that was dropped. The other limits, the mounts, and the working
+//!   directory cannot be given either, and every profile states them, so
+//!   the adapter takes the ones of the kit's base profile and refuses a
+//!   profile that changes one.
 //! - A turn of one prompt part becomes `start_turn`. Evidence that the kit
 //!   binds becomes the prompt-slot binding of the turn's policy, which is
 //!   how a caller of today's harness states a direct command.
@@ -117,10 +120,34 @@ fn enforcement(mode: EnforcementMode) -> &'static str {
 }
 
 /// The parameters of `start_session` that state the profile, or the first
-/// member of the profile today's harness cannot be given.
-fn policy_of(profile: &Profile, names: NameTable) -> Result<Value, DriverError> {
+/// member of the profile today's harness cannot be given. `base` is the
+/// kit's base profile.
+fn policy_of(profile: &Profile, base: &Profile, names: NameTable) -> Result<Value, DriverError> {
     if profile.instructions.is_some() {
         return unsupported("a profile's instructions");
+    }
+    // The limit on model requests is an option of the process. Today's
+    // harness takes no other limit, no table of mounts, and no working
+    // directory from its caller, so a scenario that changes one of them
+    // would run under today's own and not under what it states.
+    let unforwarded = |profile: &Profile| {
+        let mut limits = profile.limits.clone();
+        limits.model_requests = 0;
+        (
+            serde_json::to_value(limits).ok(),
+            serde_json::to_value(&profile.mounts).ok(),
+            profile.working_directory.clone(),
+        )
+    };
+    let ((limits, mounts, directory), (base_limits, base_mounts, base_directory)) =
+        (unforwarded(profile), unforwarded(base));
+    if limits != base_limits {
+        return unsupported(
+            "a limit other than the one on model requests that differs from the base profile's",
+        );
+    }
+    if mounts != base_mounts || directory != base_directory {
+        return unsupported("mounts or a working directory that differ from the base profile's");
     }
     if !profile.model.controls.is_empty() || !profile.model.native_tools.is_empty() {
         return unsupported("a profile's model controls and native tools");
@@ -349,7 +376,8 @@ impl Driver for Today {
     fn start(&self, setup: &Setup<'_>) -> Result<Box<dyn Session>, DriverError> {
         let names = self.names();
         let profile = setup.profile;
-        let policy = policy_of(profile, names)?;
+        let base = crate::scenario::kit_base_profile().map_err(failed)?;
+        let policy = policy_of(profile, &base, names)?;
         let model = profile.model.model.clone();
         if format_of_model(&model) != setup.format {
             return unsupported(format!(
@@ -838,6 +866,31 @@ mod tests {
                 "state": "completed", "message": "Done." } } } })
         );
         assert_eq!(translate(&json!({ "kind": "status_changed" }), names), None);
+    }
+
+    #[test]
+    fn a_profile_that_changes_what_cannot_be_forwarded_is_unsupported() {
+        let base = crate::scenario::kit_base_profile().unwrap();
+        let names = NameTable::today();
+        let changed = |change: &dyn Fn(&mut Value)| {
+            let mut profile = serde_json::to_value(&base).unwrap();
+            change(&mut profile);
+            let profile: Profile = serde_json::from_value(profile).unwrap();
+            policy_of(&profile, &base, names)
+        };
+        assert!(changed(&|_| {}).is_ok());
+        assert!(changed(&|profile| profile["limits"]["model_requests"] = json!(3)).is_ok());
+        for change in [
+            (&|profile: &mut Value| profile["limits"]["tool_calls"] = json!(2))
+                as &dyn Fn(&mut Value),
+            &|profile| profile["limits"]["elapsed_ms"] = json!(5),
+            &|profile| profile["limits"]["output_bytes"] = json!(10),
+            &|profile| profile["limits"]["context_tokens"] = json!(1000),
+            &|profile| profile["mounts"][0]["writable"] = json!(false),
+            &|profile| profile["working_directory"] = json!("/workspace/sub"),
+        ] {
+            assert!(matches!(changed(change), Err(DriverError::Unsupported(_))));
+        }
     }
 
     #[test]

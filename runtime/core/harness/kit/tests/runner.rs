@@ -316,6 +316,28 @@ fn a_turn_the_scenario_expects_refused_and_that_is_accepted_fails() {
 }
 
 #[test]
+fn a_refusal_the_scenario_expects_has_a_class() {
+    let overlapping = scenario(document(
+        json!([{ "hold": true, "respond": { "message": { "text": "Done." } } }]),
+        json!([
+            { "start": { "parts": [{ "role": "context", "text": "Wait." }] } },
+            { "await_request": { "count": 1 } },
+            { "start": { "parts": [{ "role": "context", "text": "Again." }], "refused": true } },
+            { "release": { "step": 1 } },
+            { "await_run_end": {} },
+        ]),
+        json!([{ "run": { "state": "completed" } }]),
+    ));
+    assert_eq!(run(&overlapping, &Toy::default()), Verdict::Passed);
+    let broken = Toy {
+        broken: Broken::RefusalWithoutClass,
+    };
+    let failures = failures(run(&overlapping, &broken));
+    assert_eq!(failures.len(), 1, "{failures:#?}");
+    assert!(failures[0].contains("with no class"), "{failures:#?}");
+}
+
+#[test]
 fn what_a_harness_cannot_be_asked_is_reported_as_unsupported() {
     let canceled = scenario(document(
         json!([message("Done.")]),

@@ -72,35 +72,71 @@ pub fn run_all(scenarios: &[&Loaded], driver: &dyn Driver) -> Summary {
     summary
 }
 
-fn run_command(arguments: &[String]) -> Result<bool, String> {
-    let mut driver: Option<Box<dyn Driver>> = None;
-    let mut kept_only = false;
+/// The harness a `run` command names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Harness {
+    Today,
+    Binary(PathBuf),
+}
+
+/// The options of a `run` command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunOptions {
+    harness: Harness,
+    tier: u8,
+    names: Vec<String>,
+}
+
+fn run_options(arguments: &[String]) -> Result<RunOptions, String> {
+    let mut harness: Option<Harness> = None;
     let mut tier = 1;
     let mut names = Vec::new();
     let mut rest = arguments.iter();
     while let Some(argument) = rest.next() {
-        match argument.as_str() {
-            "--today" => {
-                driver = Some(Box::new(Today::in_this_checkout()));
-                kept_only = true;
-            }
+        let named = match argument.as_str() {
+            "--today" => Harness::Today,
             "--binary" => {
                 let path = rest.next().ok_or("`--binary` takes a path")?;
-                driver = Some(Box::new(Binary {
-                    path: PathBuf::from(path),
-                }));
+                Harness::Binary(PathBuf::from(path))
             }
             "--tier" => {
                 tier = rest
                     .next()
                     .and_then(|tier| tier.parse().ok())
+                    .filter(|tier| (1..=3).contains(tier))
                     .ok_or("`--tier` takes 1, 2, or 3")?;
+                continue;
             }
-            name if !name.starts_with('-') => names.push(name.to_owned()),
+            name if !name.starts_with('-') => {
+                names.push(name.to_owned());
+                continue;
+            }
             other => return Err(format!("`{other}` is not an option of `run`")),
+        };
+        if harness.replace(named).is_some() {
+            return Err("`run` takes one of `--today` and `--binary PATH`, once".into());
         }
     }
-    let driver = driver.ok_or("`run` takes `--today` or `--binary PATH`")?;
+    Ok(RunOptions {
+        harness: harness.ok_or("`run` takes `--today` or `--binary PATH`")?,
+        tier,
+        names,
+    })
+}
+
+fn run_command(arguments: &[String]) -> Result<bool, String> {
+    let RunOptions {
+        harness,
+        tier,
+        names,
+    } = run_options(arguments)?;
+    // Against today's harness, a run of a whole tier is of the scenarios
+    // marked as kept (T-HTEST-7).
+    let kept_only = harness == Harness::Today;
+    let driver: Box<dyn Driver> = match harness {
+        Harness::Today => Box::new(Today::in_this_checkout()),
+        Harness::Binary(path) => Box::new(Binary { path }),
+    };
     let all = load_all(&scenarios_directory()).map_err(|error| error.to_string())?;
     for name in &names {
         if !all.iter().any(|loaded| &loaded.scenario.name == name) {
@@ -165,5 +201,48 @@ pub fn main(arguments: &[String]) -> i32 {
             eprintln!("{message}");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(arguments: &[&str]) -> Result<RunOptions, String> {
+        let arguments: Vec<String> = arguments.iter().map(|text| (*text).to_owned()).collect();
+        run_options(&arguments)
+    }
+
+    #[test]
+    fn a_run_names_one_harness_a_tier_and_scenarios() {
+        assert_eq!(
+            options(&["--binary", "bin/harness", "--tier", "2", "a-scenario"]),
+            Ok(RunOptions {
+                harness: Harness::Binary("bin/harness".into()),
+                tier: 2,
+                names: vec!["a-scenario".into()],
+            })
+        );
+        assert_eq!(options(&["--today"]).unwrap().tier, 1);
+    }
+
+    #[test]
+    fn a_run_that_names_two_harnesses_or_none_is_refused() {
+        for arguments in [
+            &["--today", "--binary", "bin/harness"][..],
+            &["--binary", "bin/harness", "--today"],
+            &["--today", "--today"],
+        ] {
+            assert!(options(arguments).unwrap_err().contains("one of"));
+        }
+        assert!(options(&["a-scenario"]).is_err());
+    }
+
+    #[test]
+    fn a_tier_that_is_not_one_of_the_three_is_refused() {
+        for tier in ["0", "4", "two", "-1"] {
+            assert!(options(&["--today", "--tier", tier]).is_err(), "{tier}");
+        }
+        assert!(options(&["--today", "--tier"]).is_err());
     }
 }

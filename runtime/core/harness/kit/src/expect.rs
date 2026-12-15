@@ -49,19 +49,59 @@ impl TextMatch {
 
 /// A condition on the value at a JSON Pointer of a document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "WhereFile")]
 pub struct Where {
     /// The pointer.
     pub pointer: String,
     /// The value there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub equals: Option<Value>,
     /// A text the string there holds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub contains: Option<String>,
+    /// The names an object there may give its members: it has no member of
+    /// another name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<String>>,
     /// Whether anything is there. Absent means that something is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub present: Option<bool>,
+}
+
+/// A [`Where`] as a scenario writes it, before it is checked.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WhereFile {
+    pointer: String,
+    #[serde(default)]
+    equals: Option<Value>,
+    #[serde(default)]
+    contains: Option<String>,
+    #[serde(default)]
+    only: Option<Vec<String>>,
+    #[serde(default)]
+    present: Option<bool>,
+}
+
+impl TryFrom<WhereFile> for Where {
+    type Error = String;
+
+    fn try_from(file: WhereFile) -> Result<Self, String> {
+        let about_a_value = file.equals.is_some() || file.contains.is_some() || file.only.is_some();
+        if file.present == Some(false) && about_a_value {
+            return Err(format!(
+                "the condition at `{}` says that nothing is there and also states what is there",
+                file.pointer
+            ));
+        }
+        Ok(Self {
+            pointer: file.pointer,
+            equals: file.equals,
+            contains: file.contains,
+            only: file.only,
+            present: file.present,
+        })
+    }
 }
 
 impl Where {
@@ -76,6 +116,11 @@ impl Where {
                 .contains
                 .as_deref()
                 .is_none_or(|part| found.as_str().is_some_and(|text| text.contains(part)))
+            && self.only.as_ref().is_none_or(|names| {
+                found
+                    .as_object()
+                    .is_some_and(|members| members.keys().all(|name| names.contains(name)))
+            })
     }
 }
 
@@ -274,6 +319,9 @@ pub struct EventsMatch {
     /// Events that were not sent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lacks: Vec<EventMatch>,
+    /// The last event that was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<EventMatch>,
 }
 
 /// How a run ended.
@@ -615,7 +663,7 @@ fn check_run(wanted: &RunMatch, events: &[Value], failures: &mut Vec<String>) {
         })
         .collect();
     let run = match wanted.number {
-        Some(number) => ended.get(number - 1),
+        Some(number) => number.checked_sub(1).and_then(|index| ended.get(index)),
         None => ended.last(),
     };
     let Some(run) = run else {
@@ -768,6 +816,18 @@ pub fn check(expectations: &[Expectation], observed: &Observed) -> Vec<String> {
                         ));
                     }
                 }
+                if let Some(pattern) = &wanted.last
+                    && !observed
+                        .events
+                        .last()
+                        .is_some_and(|event| pattern.matches(event))
+                {
+                    failures.push(format!(
+                        "the last event the harness sent does not meet {}; it sent {}",
+                        describe(pattern),
+                        describe(&observed.events.last())
+                    ));
+                }
             }
             Expectation::Run(wanted) => check_run(wanted, &observed.events, &mut failures),
             Expectation::Endpoint(wanted) => check_endpoint(wanted, observed, &mut failures),
@@ -824,6 +884,7 @@ mod tests {
             step: Some(0),
             arrived: Duration::ZERO,
             left: Some(Duration::ZERO),
+            closed: None,
         }
     }
 
@@ -931,6 +992,65 @@ mod tests {
         assert_eq!(failures(out_of_order).len(), 1);
         let lacking = json!({ "events": { "lacks": [{ "kind": "turn-started" }] } });
         assert_eq!(failures(lacking).len(), 1);
+        let last = |kind: &str| json!({ "events": { "last": { "kind": kind } } });
+        assert_eq!(failures(last("run-failed")), Vec::<String>::new());
+        assert_eq!(failures(last("turn-started")).len(), 1);
+    }
+
+    #[test]
+    fn a_condition_names_the_only_members_an_object_may_have() {
+        let record = |only: Value| {
+            json!({ "events": { "holds": [{ "kind": "tool-call-outcome",
+            "where": [{ "pointer": "/body/record", "only": only }] }] } })
+        };
+        assert_eq!(
+            failures(record(json!(["tool", "outcome", "raw"]))),
+            Vec::<String>::new()
+        );
+        assert_eq!(failures(record(json!(["tool"]))).len(), 1);
+        // A value that is no object has no members to name.
+        let text = json!({ "events": { "holds": [{ "kind": "tool-call-outcome",
+            "where": [{ "pointer": "/body/record/tool", "only": [] }] }] } });
+        assert_eq!(failures(text).len(), 1);
+    }
+
+    #[test]
+    fn a_condition_that_says_nothing_is_there_states_nothing_about_it() {
+        for other in [
+            json!({ "equals": 1 }),
+            json!({ "contains": "x" }),
+            json!({ "only": [] }),
+        ] {
+            let mut condition = json!({ "pointer": "/a", "present": false });
+            condition
+                .as_object_mut()
+                .unwrap()
+                .extend(other.as_object().unwrap().clone());
+            let error = serde_json::from_value::<Where>(condition).unwrap_err();
+            assert!(
+                error.to_string().contains("says that nothing is there"),
+                "{error}"
+            );
+        }
+        let absent: Where =
+            serde_json::from_value(json!({ "pointer": "/a", "present": false })).unwrap();
+        assert!(absent.matches(&json!({})));
+        assert!(!absent.matches(&json!({ "a": 1 })));
+    }
+
+    #[test]
+    fn a_run_numbered_zero_is_no_run() {
+        let wanted = RunMatch {
+            number: Some(0),
+            state: RunState::Failed,
+            message: None,
+            limit: None,
+            class: None,
+        };
+        let mut found = Vec::new();
+        check_run(&wanted, &observed().events, &mut found);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].starts_with("no such run ended"), "{found:#?}");
     }
 
     #[test]

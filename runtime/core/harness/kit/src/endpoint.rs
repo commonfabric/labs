@@ -19,7 +19,7 @@ use harness_records::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::http::{Address, Bind, Handler, Reply, Request, Response, Server};
+use crate::http::{Address, Bind, Handler, Peer, Reply, Request, Response, Server};
 
 /// The header that carries an endpoint's secret (TOOL-41). A header's name
 /// is compared without regard to case.
@@ -227,7 +227,7 @@ impl Shared {
 }
 
 impl Handler for Shared {
-    fn handle(&self, request: Request) -> Reply {
+    fn handle(&self, request: Request, _peer: &Peer<'_>) -> Reply {
         let authorized = self.authorized(&request);
         let mut state = self.lock();
         let index = state.received.len();

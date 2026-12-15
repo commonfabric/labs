@@ -47,6 +47,8 @@ pub enum Broken {
     NotResumed,
     /// A request to a tool endpoint carries no secret.
     SecretOmitted,
+    /// A turn started while a run is in flight is refused with no class.
+    RefusalWithoutClass,
     /// Which identifier a request repeats depends on what a child read:
     /// the session's where the last output the child read has an even
     /// length, and the identifier of the request before it otherwise.
@@ -458,7 +460,10 @@ impl Session for ToySession {
             let mut store = self.shared.lock();
             if store.running {
                 return Ok(Accepted::Refused {
-                    class: "busy".into(),
+                    class: match self.shared.broken {
+                        Broken::RefusalWithoutClass => String::new(),
+                        _ => "busy".into(),
+                    },
                     message: "a run of the session is in flight".into(),
                 });
             }

@@ -22,9 +22,10 @@ pub struct Renamed {
 ///
 /// AGENT-16 names the loop's four tools. Today's harness names two of them
 /// as this design does, `submit_result` and `report_progress`, so they have
-/// no row. Modules 26 to 28 state no name for a tool of a built-in provider,
-/// so a tool of the sandbox, of the web provider, and of the other built-in
-/// providers has a row once the package that builds its provider names it.
+/// no row. The tools of the sandbox provider and of the web provider are
+/// `bash`, `read_file`, `write_file`, `edit_file`, `view_image` (TOOL-21),
+/// and `web_fetch` (TOOL-27), the names today's harness uses, so they have
+/// no row either.
 pub const TODAY: &[Renamed] = &[
     Renamed {
         design: "finish",

@@ -123,11 +123,25 @@ pub enum Reply {
     Drop,
 }
 
+/// The connection a request arrived on, for a handler that holds a request
+/// and asks whether its sender is still there.
+pub struct Peer<'a> {
+    connection: &'a Connection,
+}
+
+impl Peer<'_> {
+    /// Whether the sender has closed the connection. A connection over a
+    /// Unix socket is never seen as closed.
+    pub fn closed(&self) -> bool {
+        self.connection.closed()
+    }
+}
+
 /// Decides the reply to each request. A handler may block, and the
 /// connection waits for it.
 pub trait Handler: Send + Sync + 'static {
-    /// Returns the reply to `request`.
-    fn handle(&self, request: Request) -> Reply;
+    /// Returns the reply to `request`, which arrived from `peer`.
+    fn handle(&self, request: Request, peer: &Peer<'_>) -> Reply;
 
     /// Hears that the response of a [`Reply::Tracked`] is no longer being
     /// written. `sent` is whether all of it was written and flushed.
@@ -135,7 +149,7 @@ pub trait Handler: Send + Sync + 'static {
 }
 
 impl<F: Fn(Request) -> Reply + Send + Sync + 'static> Handler for F {
-    fn handle(&self, request: Request) -> Reply {
+    fn handle(&self, request: Request, _peer: &Peer<'_>) -> Reply {
         self(request)
     }
 }
@@ -185,6 +199,24 @@ impl Connection {
             Self::Tcp(stream) => Self::Tcp(stream.try_clone()?),
             Self::Unix(stream) => Self::Unix(stream.try_clone()?),
         })
+    }
+
+    /// Whether the peer has closed the connection: a read would return no
+    /// byte and would not wait. Only the thread that reads the connection
+    /// asks, between two requests' bytes.
+    fn closed(&self) -> bool {
+        let Self::Tcp(stream) = self else {
+            return false;
+        };
+        if stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let closed = match stream.peek(&mut [0u8; 1]) {
+            Ok(read) => read == 0,
+            Err(error) => error.kind() != io::ErrorKind::WouldBlock,
+        };
+        let _ = stream.set_nonblocking(false);
+        closed
     }
 
     fn close(&self) {
@@ -309,7 +341,10 @@ fn serve(connection: Connection, handler: &dyn Handler) {
         let closes = request
             .header("connection")
             .is_some_and(|value| value.eq_ignore_ascii_case("close"));
-        let (response, tracked) = match handler.handle(request) {
+        let peer = Peer {
+            connection: reader.get_ref(),
+        };
+        let (response, tracked) = match handler.handle(request, &peer) {
             Reply::Respond(response) => (response, None),
             Reply::Tracked { response, request } => (response, Some(request)),
             Reply::Drop => break,
