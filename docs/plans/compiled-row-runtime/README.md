@@ -67,6 +67,10 @@ milestones 0 to 6.
       verifier, the plain-evaluation test, the four workload patterns
       compiled from source and holding Gate A's targets, and a pattern
       saved to a server as its source and compiled there.
+- [ ] [The large-store lane](large-store-lane.md), after M7. One space
+      holds a mirrored store of a million rows and ten gigabytes of text,
+      with every figure of the large-store targets flat from 1,000 rows
+      to that size.
 - [ ] [M8 The client](m8-client.md). Templates from JSX, bindings for the
       existing components, pending events, and trusted actions.
 - [ ] [M9 Effects and agents](m9-effects-and-agents.md). Sinks, requests
@@ -92,6 +96,7 @@ milestones 0 to 6.
 | Outside | M9, M10 | Gate A, and M7 for compiled workloads |
 | Lifecycle | M11, M12 | M7 and M8 |
 | Contracts | The contracts lane | M1 for its vectors and the address codec, M3 for sessions, then the milestone each package names |
+| Large stores | The large-store lane | M7 for the compiled workload, and C.1 and C.7 for the row client |
 
 Within a milestone, work packages that own different files run at the same
 time. Two work packages never write the same file.
