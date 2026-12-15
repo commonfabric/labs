@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::{
     chat,
     config::{Adapter, Entry, ModelEntry, WireFormat},
-    credentials::{CredentialFile, Stored, StoredSignIn},
+    credentials::{Bound, Contents, CredentialError, CredentialFile, Locked, Stored, StoredSignIn},
     failure::{self, Stated},
     http::{Client, Header, HttpError},
     recording::{Exchange, SHOWN_RESPONSE_HEADERS, Tap},
@@ -68,21 +68,175 @@ const RENEWAL_MARGIN_MS: u64 = 60_000;
 /// states no time, in milliseconds.
 const UNSTATED_LIFETIME_MS: u64 = 3_600_000;
 
-/// The sign-in a gateway sends requests with.
+/// The sign-in a gateway sends requests with, and what renewing it needs.
+#[derive(Clone)]
 pub(crate) struct Held {
     pub(crate) file: CredentialFile,
     pub(crate) owner: String,
+    /// The name of the gateway's entry, which the file keeps the sign-in
+    /// under.
+    pub(crate) gateway: String,
+    /// The origin of the gateway, which the stored sign-in is bound to.
+    pub(crate) origin: String,
     /// The account the sign-in belonged to when the gateway was selected.
     /// A session does not move to another account (AGENT-22, AH-INV-5).
     pub(crate) account: Secret,
     pub(crate) service: SignIn,
+    pub(crate) environment: Arc<dyn Environment>,
+}
+
+fn unusable(file: &CredentialFile, error: &CredentialError) -> GatewayFailure {
+    failure::fails(
+        "The credential file could not be used.",
+        Some(format!("The file {} {error}.", file.path().display())),
+    )
+}
+
+impl Held {
+    /// The stored sign-in, where it is still the one the gateway was
+    /// selected with and may be sent to this gateway.
+    fn stored<'a>(&self, contents: &'a Contents) -> Result<&'a StoredSignIn, GatewayFailure> {
+        let refused = |message: &str| failure::fails(message, None);
+        let Some(bound) = contents.get(&self.owner, &self.gateway) else {
+            return Err(refused(
+                "The credential file no longer holds the sign-in of the session's owner.",
+            ));
+        };
+        let Stored::SignIn(stored) = &bound.stored else {
+            return Err(refused(
+                "The credential of the session's owner is no longer a sign-in.",
+            ));
+        };
+        if bound.origin != self.origin || stored.issuer != self.service.issuer() {
+            return Err(refused(
+                "The stored sign-in is for another address than the gateway's.",
+            ));
+        }
+        if stored.account != self.account {
+            return Err(refused(
+                "The stored sign-in belongs to another account than the one the session was \
+                 opened with.",
+            ));
+        }
+        if stored.sign_in_again {
+            return Err(refused(
+                "The sign-in is no longer accepted. A person has to sign in again.",
+            ));
+        }
+        Ok(stored)
+    }
+
+    fn store(&self, locked: &mut Locked<'_>, stored: StoredSignIn) -> Result<(), GatewayFailure> {
+        locked.contents.set(
+            &self.owner,
+            &self.gateway,
+            Bound {
+                origin: self.origin.clone(),
+                stored: Stored::SignIn(stored),
+            },
+        );
+        locked.write().map_err(|error| unusable(&self.file, &error))
+    }
+
+    /// Renews the tokens of the sign-in under the file's lock, unless
+    /// another process renewed them since `seen` was read.
+    async fn renew_now(self, seen: Secret, wait: u64) -> Result<StoredSignIn, GatewayFailure> {
+        let mut locked = self
+            .file
+            .lock()
+            .await
+            .map_err(|error| unusable(&self.file, &error))?;
+        let stored = self.stored(&locked.contents)?.clone();
+        if stored.access_token != seen {
+            return Ok(stored);
+        }
+        let tokens = match self.service.refresh(&stored.refresh_token).await {
+            Ok(tokens) => tokens,
+            Err(error) if error.sign_in_again() => {
+                let mut ended = stored;
+                ended.sign_in_again = true;
+                self.store(&mut locked, ended)?;
+                return Err(failure::fails(
+                    "The sign-in is no longer accepted. A person has to sign in again.",
+                    Some(error.to_string()),
+                ));
+            }
+            Err(error) => {
+                let again = match &error {
+                    SignInError::Unreachable => true,
+                    SignInError::Refused { status, .. } => failure::status_is_retried(*status),
+                    _ => false,
+                };
+                let detail = Some(error.to_string());
+                let message = "The sign-in could not be renewed.";
+                return Err(if again {
+                    failure::retried(message, detail, wait)
+                } else {
+                    failure::fails(message, detail)
+                });
+            }
+        };
+        // Tokens of another account are not stored and not sent: a renewal
+        // does not move a session to another account (AGENT-22).
+        if tokens
+            .account
+            .as_ref()
+            .is_some_and(|account| *account != stored.account)
+        {
+            return Err(failure::fails(
+                "The sign-in service renewed the sign-in for another account, and the tokens \
+                 were not kept.",
+                None,
+            ));
+        }
+        let renewed = StoredSignIn {
+            access_token: tokens.access_token,
+            refresh_token: tokens.refresh_token.unwrap_or(stored.refresh_token),
+            expires_at_ms: self
+                .environment
+                .now_ms()
+                .saturating_add(tokens.expires_in_ms.unwrap_or(UNSTATED_LIFETIME_MS)),
+            ..stored
+        };
+        self.store(&mut locked, renewed.clone())?;
+        Ok(renewed)
+    }
+
+    /// Renews the tokens in a task of its own. A renewal spends the refresh
+    /// token, so one that has started runs to its end and stores the new
+    /// tokens even when the run that needed them is canceled meanwhile.
+    async fn renew(&self, seen: &Secret, wait: u64) -> Result<StoredSignIn, GatewayFailure> {
+        tokio::spawn(self.clone().renew_now(seen.clone(), wait))
+            .await
+            .unwrap_or_else(|_| {
+                Err(failure::fails(
+                    "The sign-in could not be renewed.",
+                    Some("The renewal was stopped before it ended.".into()),
+                ))
+            })
+    }
+
+    /// The tokens to send a request with, renewed where they are about to
+    /// expire.
+    async fn tokens(&self, wait: u64) -> Result<StoredSignIn, GatewayFailure> {
+        let contents = self
+            .file
+            .read()
+            .map_err(|error| unusable(&self.file, &error))?;
+        let stored = self.stored(&contents)?.clone();
+        let renew_at = stored.expires_at_ms.saturating_sub(RENEWAL_MARGIN_MS);
+        if self.environment.now_ms() < renew_at {
+            return Ok(stored);
+        }
+        self.renew(&stored.access_token, wait).await
+    }
 }
 
 /// The credential a gateway sends requests with.
 pub(crate) enum Credential {
     None,
     Key(Secret),
-    SignIn(Held),
+    SignIn(Box<Held>),
 }
 
 /// One model at one gateway.
@@ -93,7 +247,6 @@ pub(crate) struct ModelGateway {
     pub(crate) client: Client,
     pub(crate) credential: Credential,
     pub(crate) binding: CredentialBinding,
-    pub(crate) environment: Arc<dyn Environment>,
     pub(crate) tap: Option<Arc<dyn Tap>>,
 }
 
@@ -323,155 +476,6 @@ impl ModelGateway {
             .unwrap_or(self.entry.config.adapter == Adapter::OpenaiCompatible)
     }
 
-    /// The stored sign-in, where it is still the one the gateway was
-    /// selected with and may be sent to this gateway.
-    fn stored<'a>(
-        &self,
-        held: &Held,
-        contents: &'a crate::credentials::Contents,
-    ) -> Result<&'a StoredSignIn, GatewayFailure> {
-        let refused = |message: &str| failure::fails(message, None);
-        let Some(bound) = contents.get(&held.owner, &self.entry.name) else {
-            return Err(refused(
-                "The credential file no longer holds the sign-in of the session's owner.",
-            ));
-        };
-        let Stored::SignIn(stored) = &bound.stored else {
-            return Err(refused(
-                "The credential of the session's owner is no longer a sign-in.",
-            ));
-        };
-        if bound.origin != self.entry.target.origin() || stored.issuer != held.service.issuer() {
-            return Err(refused(
-                "The stored sign-in is for another address than the gateway's.",
-            ));
-        }
-        if stored.account != held.account {
-            return Err(refused(
-                "The stored sign-in belongs to another account than the one the session was \
-                 opened with.",
-            ));
-        }
-        if stored.sign_in_again {
-            return Err(refused(
-                "The sign-in is no longer accepted. A person has to sign in again.",
-            ));
-        }
-        Ok(stored)
-    }
-
-    /// Renews the tokens of the sign-in under the file's lock, unless
-    /// another process renewed them since `seen` was read.
-    async fn renew(
-        &self,
-        held: &Held,
-        seen: &Secret,
-        wait: u64,
-    ) -> Result<StoredSignIn, GatewayFailure> {
-        let unusable = |error: crate::credentials::CredentialError| {
-            failure::fails(
-                "The credential file could not be used.",
-                Some(format!("The file {} {error}.", held.file.path().display())),
-            )
-        };
-        let mut locked = held.file.lock().await.map_err(unusable)?;
-        let stored = self.stored(held, &locked.contents)?.clone();
-        if stored.access_token != *seen {
-            return Ok(stored);
-        }
-        let tokens = match held.service.refresh(&stored.refresh_token).await {
-            Ok(tokens) => tokens,
-            Err(error) if error.sign_in_again() => {
-                let mut ended = stored;
-                ended.sign_in_again = true;
-                self.store(held, &mut locked, ended).map_err(unusable)?;
-                return Err(failure::fails(
-                    "The sign-in is no longer accepted. A person has to sign in again.",
-                    Some(error.to_string()),
-                ));
-            }
-            Err(error @ SignInError::Unreachable) => {
-                return Err(failure::retried(
-                    "The sign-in could not be renewed.",
-                    Some(error.to_string()),
-                    wait,
-                ));
-            }
-            Err(SignInError::Refused { status, code }) if failure::status_is_retried(status) => {
-                return Err(failure::retried(
-                    "The sign-in could not be renewed.",
-                    Some(SignInError::Refused { status, code }.to_string()),
-                    wait,
-                ));
-            }
-            Err(error) => {
-                return Err(failure::fails(
-                    "The sign-in could not be renewed.",
-                    Some(error.to_string()),
-                ));
-            }
-        };
-        // Tokens of another account are not stored and not sent: a renewal
-        // does not move a session to another account (AGENT-22).
-        if tokens
-            .account
-            .as_ref()
-            .is_some_and(|account| *account != stored.account)
-        {
-            return Err(failure::fails(
-                "The sign-in service renewed the sign-in for another account, and the tokens \
-                 were not kept.",
-                None,
-            ));
-        }
-        let renewed = StoredSignIn {
-            access_token: tokens.access_token,
-            refresh_token: tokens.refresh_token.unwrap_or(stored.refresh_token),
-            expires_at_ms: self
-                .environment
-                .now_ms()
-                .saturating_add(tokens.expires_in_ms.unwrap_or(UNSTATED_LIFETIME_MS)),
-            ..stored
-        };
-        self.store(held, &mut locked, renewed.clone())
-            .map_err(unusable)?;
-        Ok(renewed)
-    }
-
-    fn store(
-        &self,
-        held: &Held,
-        locked: &mut crate::credentials::Locked<'_>,
-        stored: StoredSignIn,
-    ) -> Result<(), crate::credentials::CredentialError> {
-        locked.contents.set(
-            &held.owner,
-            &self.entry.name,
-            crate::credentials::Bound {
-                origin: self.entry.target.origin(),
-                stored: Stored::SignIn(stored),
-            },
-        );
-        locked.write()
-    }
-
-    /// The tokens to send a request with, renewed where they are about to
-    /// expire.
-    async fn tokens(&self, held: &Held, wait: u64) -> Result<StoredSignIn, GatewayFailure> {
-        let contents = held.file.read().map_err(|error| {
-            failure::fails(
-                "The credential file could not be used.",
-                Some(format!("The file {} {error}.", held.file.path().display())),
-            )
-        })?;
-        let stored = self.stored(held, &contents)?.clone();
-        let renew_at = stored.expires_at_ms.saturating_sub(RENEWAL_MARGIN_MS);
-        if self.environment.now_ms() < renew_at {
-            return Ok(stored);
-        }
-        self.renew(held, &stored.access_token, wait).await
-    }
-
     /// The headers of a request, and the secrets they hold.
     async fn headers(
         &self,
@@ -501,7 +505,7 @@ impl ModelGateway {
                 secrets.push(key.clone());
             }
             Credential::SignIn(held) => {
-                let tokens = self.tokens(held, wait).await?;
+                let tokens = held.tokens(wait).await?;
                 headers.push(Header::secret(
                     "authorization",
                     format!("Bearer {}", tokens.access_token.expose()),
@@ -659,7 +663,7 @@ impl ModelGateway {
     /// that the next run does not fail the same way. The attempt still
     /// fails, because a refused credential is not retried (AGENT-17).
     async fn after_refusal(&self, held: &Held, sent: &Secret, wait: u64) -> String {
-        match self.renew(held, sent, wait).await {
+        match held.renew(sent, wait).await {
             Ok(_) => " The sign-in was renewed after the refusal.".into(),
             Err(renewal) => format!(
                 " The sign-in could not be renewed after the refusal: {}",

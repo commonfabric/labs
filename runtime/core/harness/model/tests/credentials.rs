@@ -501,6 +501,55 @@ async fn a_refresh_token_the_service_no_longer_accepts_asks_for_a_new_sign_in() 
 }
 
 #[tokio::test]
+async fn a_renewal_that_has_started_is_kept_when_its_run_is_canceled() {
+    // The renewal spends the refresh token. Were it dropped with the run,
+    // the file would keep a refresh token the service no longer accepts.
+    let service = Server::start(|number, _| {
+        let mut acts = Vec::new();
+        if number == 1 {
+            acts.push(Act::Wait(Duration::from_millis(400)));
+        }
+        acts.extend(json_response(
+            200,
+            &tokens("made-up-account", &number.to_string(), 3600),
+        ));
+        acts
+    });
+    let signed = signed_in(vec![done()], service).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let first = secrets_of(signed.home.path());
+    *signed.environment.now_ms.lock().unwrap() = NOW + 3_600_000;
+
+    let ask = Ask::default();
+    let cancel = async {
+        while signed.service.seen().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ask.canceled.cancel();
+    };
+    let (result, ()) = tokio::join!(ask.send(&*gateway), cancel);
+    let failure = result.unwrap_err();
+    assert_eq!(failure.retry_after_ms, None, "{failure:?}");
+    assert!(signed.kit.recorded().is_empty());
+
+    let mut second = secrets_of(signed.home.path());
+    for _ in 0..500 {
+        if second[0] != first[0] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        second = secrets_of(signed.home.path());
+    }
+    assert_ne!(second[0], first[0]);
+    assert_ne!(second[1], first[1]);
+
+    // The next run sends the renewed token and renews nothing.
+    Ask::default().send(&*gateway).await.unwrap();
+    assert_eq!(bearer(&signed.kit, 0), second[0]);
+    assert_eq!(signed.service.seen().len(), 2);
+}
+
+#[tokio::test]
 async fn a_sign_in_service_that_cannot_be_reached_may_be_tried_again() {
     let service = Server::start(|number, _| match number {
         0 => json_response(200, &tokens("made-up-account", "0", 3600)),

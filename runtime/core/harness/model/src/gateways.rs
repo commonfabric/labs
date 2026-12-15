@@ -357,12 +357,15 @@ impl ModelGateways {
                     source: format!("credential-file:account-{}", account_mark(&stored.account)),
                 };
                 Ok((
-                    Credential::SignIn(Held {
+                    Credential::SignIn(Box::new(Held {
                         file: self.credentials.clone(),
                         owner: owner.to_owned(),
+                        gateway: entry.name.clone(),
+                        origin: entry.target.origin(),
                         account: stored.account,
                         service,
-                    }),
+                        environment: self.environment.clone(),
+                    })),
                     binding,
                 ))
             }
@@ -526,7 +529,6 @@ impl Gateways for ModelGateways {
             client: self.client(entry),
             credential,
             binding,
-            environment: self.environment.clone(),
             tap: self.tap.clone(),
         }))
     }

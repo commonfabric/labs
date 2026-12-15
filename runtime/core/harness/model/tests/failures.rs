@@ -438,6 +438,32 @@ async fn a_response_larger_than_the_bound_fails_at_once() {
 }
 
 #[tokio::test]
+async fn the_body_of_a_refusal_is_read_no_longer_than_the_gateway_may_send_nothing() {
+    let bounds = json!({ "stream": false, "bounds": { "idle_ms": 200, "retry_delay_ms": 10 } });
+    let server = Server::start(|_, _| {
+        // A body of which one byte arrives every 50 milliseconds, for
+        // 15 seconds: no pause is as long as the bound.
+        let head = "HTTP/1.1 503 Status\r\ncontent-type: text/plain\r\ncontent-length: 300\r\n\r\n";
+        let mut acts = vec![Act::Write(head.as_bytes().to_vec())];
+        for _ in 0..300 {
+            acts.push(Act::Wait(Duration::from_millis(50)));
+            acts.push(Act::Write(b"x".to_vec()));
+        }
+        acts
+    });
+    let gateway = select(WireFormat::Responses, &server.url(), bounds);
+    let started = std::time::Instant::now();
+    let failure = checked(Ask::default().send(&*gateway).await.unwrap_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(failure.retry_after_ms, Some(10), "{failure:?}");
+    assert!(server.wait_for_close(0, Duration::from_secs(5)));
+}
+
+#[tokio::test]
 async fn a_gateway_that_sends_nothing_for_too_long_may_be_sent_again() {
     let bounds = json!({ "bounds": { "idle_ms": 100, "retry_delay_ms": 10 } });
     for format in FORMATS {

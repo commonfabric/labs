@@ -590,6 +590,8 @@ impl Partial {
 pub(crate) struct Stream {
     dialect: Dialect,
     items: BTreeMap<u64, Partial>,
+    /// The items of events that state no index, in the order they arrived.
+    unplaced: Vec<Value>,
     /// The response of the last event.
     terminal: Option<Value>,
 }
@@ -599,6 +601,7 @@ impl Stream {
         Self {
             dialect,
             items: BTreeMap::new(),
+            unplaced: Vec::new(),
             terminal: None,
         }
     }
@@ -655,14 +658,15 @@ impl Stream {
                     self.items.entry(index).or_default().arguments = Some(arguments.to_owned());
                 }
             }
-            Some("response.output_item.done") => {
-                if let Some(item) = event.get("item") {
-                    // An event with no index is placed after the items
-                    // that have one.
-                    let index = index.unwrap_or(u64::MAX - self.items.len() as u64);
+            Some("response.output_item.done") => match (index, event.get("item")) {
+                (Some(index), Some(item)) => {
                     self.items.entry(index).or_default().done = Some(item.clone());
                 }
-            }
+                // An item with no index follows the items that have one,
+                // in the order it arrived.
+                (None, Some(item)) => self.unplaced.push(item.clone()),
+                (_, None) => {}
+            },
             Some(
                 "response.completed" | "response.done" | "response.incomplete" | "response.failed",
             ) => {
@@ -721,7 +725,9 @@ impl Stream {
             .and_then(Value::as_array)
             .is_some_and(|output| !output.is_empty());
         if !listed {
-            let streamed: Vec<Value> = self.items.into_values().filter_map(Partial::item).collect();
+            let mut streamed: Vec<Value> =
+                self.items.into_values().filter_map(Partial::item).collect();
+            streamed.extend(self.unplaced);
             response["output"] = streamed.into();
         }
         let output = settled(&response, wait).map_err(failed)?;

@@ -324,18 +324,23 @@ impl Reply {
     }
 
     /// The start of the body, up to `bound` bytes, for a response that is
-    /// read only to say why it failed. What does not arrive is left out.
+    /// read only to say why it failed. What does not arrive within the
+    /// time the gateway may send nothing is left out.
     pub(crate) async fn excerpt(&mut self, bound: usize) -> Vec<u8> {
         let mut body = Vec::new();
-        while body.len() < bound {
-            match self.chunk().await {
-                Ok(Some(chunk)) => {
-                    let room = bound - body.len();
-                    body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        let idle = self.idle;
+        let read = async {
+            while body.len() < bound {
+                match self.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let room = bound - body.len();
+                        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                    }
+                    Ok(None) | Err(_) => break,
                 }
-                Ok(None) | Err(_) => break,
             }
-        }
+        };
+        let _ = tokio::time::timeout(idle, read).await;
         body
     }
 }
