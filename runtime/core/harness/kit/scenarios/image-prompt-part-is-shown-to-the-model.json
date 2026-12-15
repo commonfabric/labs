@@ -67,23 +67,11 @@
           {
             "message": {
               "role": "user",
-              "images": [
-                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
-              ]
-            }
-          }
-        ]
-      }
-    },
-    {
-      "request": {
-        "number": 1,
-        "holds": [
-          {
-            "message": {
-              "role": "user",
               "contains": [
                 "What is this?"
+              ],
+              "images": [
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
               ]
             }
           }

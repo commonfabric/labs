@@ -136,6 +136,10 @@
             "kind": "run-completed",
             "where": [
               {
+                "pointer": "/body/report/mode",
+                "equals": "enforce-explicit"
+              },
+              {
                 "pointer": "/body/report/reduced_assurance/0/reason",
                 "equals": "unvouched-provider"
               },

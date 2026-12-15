@@ -160,6 +160,25 @@
       }
     },
     {
+      "events": {
+        "lacks": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "delegate"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
       "run": {
         "number": 2,
         "state": "completed",

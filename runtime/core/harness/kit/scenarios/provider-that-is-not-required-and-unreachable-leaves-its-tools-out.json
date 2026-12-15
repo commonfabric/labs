@@ -135,6 +135,9 @@
     {
       "endpoint": {
         "name": "bakery",
+        "requests": [
+          "GET /health"
+        ],
         "effects": {
           "list_flavors": 0
         }

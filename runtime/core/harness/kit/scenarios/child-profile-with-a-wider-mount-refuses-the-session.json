@@ -10,9 +10,7 @@
     "does": "Holds its child profiles itself and gives a child its parent's mounts, so no caller states a child's mounts."
   },
   "checks": {
-    "clauses": [
-      "AH-CONT-6"
-    ],
+    "clauses": [],
     "requirements": [
       "AGENT-39",
       "RUN-14"

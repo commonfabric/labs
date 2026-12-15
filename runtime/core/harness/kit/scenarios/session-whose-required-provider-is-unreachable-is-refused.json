@@ -105,6 +105,14 @@
       "requests": {
         "count": 0
       }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "requests": [
+          "GET /health"
+        ]
+      }
     }
   ]
 }

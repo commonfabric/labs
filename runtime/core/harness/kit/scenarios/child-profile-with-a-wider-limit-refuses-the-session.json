@@ -10,9 +10,7 @@
     "does": "Opens the session, and gives the child `default` a limit of 32 model requests of its own, whatever limit its parent's run has."
   },
   "checks": {
-    "clauses": [
-      "AH-CONT-6"
-    ],
+    "clauses": [],
     "requirements": [
       "AGENT-39",
       "RUN-14"

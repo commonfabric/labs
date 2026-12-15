@@ -10,7 +10,8 @@
   },
   "checks": {
     "clauses": [
-      "AH-CFC-3"
+      "AH-CFC-3",
+      "AH-CFC-5"
     ],
     "requirements": [
       "AGENT-50",

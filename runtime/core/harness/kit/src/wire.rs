@@ -1000,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn an_image_of_a_message_is_read_in_both_formats() {
+    fn an_image_of_a_message_is_read_in_each_format() {
         let responses = json!({ "model": "example-large", "input": [{ "role": "user", "content": [
             { "type": "input_text", "text": "What is this?" },
             { "type": "input_image", "detail": "auto", "image_url": "data:image/png;base64,AAEC" },
@@ -1009,9 +1009,11 @@ mod tests {
             { "type": "text", "text": "What is this?" },
             { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAEC" } },
         ] }] });
+        // The Codex format's requests are those of the Responses format.
         for (format, body) in [
-            (WireFormat::Responses, responses),
+            (WireFormat::Responses, responses.clone()),
             (WireFormat::ChatCompletions, chat),
+            (WireFormat::CodexResponses, responses),
         ] {
             let view = read_request(format, body.to_string().as_bytes()).unwrap();
             assert_eq!(

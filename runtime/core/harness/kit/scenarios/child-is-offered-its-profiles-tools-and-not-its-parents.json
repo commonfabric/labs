@@ -106,15 +106,12 @@
       "request": {
         "number": 2,
         "tools": {
-          "offers": [
+          "exactly": [
             "bash",
             "read_file",
             "view_image",
             "edit_file",
             "write_file"
-          ],
-          "omits": [
-            "delegate"
           ]
         }
       }

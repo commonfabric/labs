@@ -122,6 +122,46 @@
       }
     },
     {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "bash"
+              },
+              {
+                "pointer": "/body/record/input/text",
+                "contains": "cd /tmp"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "bash"
+              },
+              {
+                "pointer": "/body/record/input/text",
+                "contains": "pwd"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
       "run": {
         "state": "completed"
       }

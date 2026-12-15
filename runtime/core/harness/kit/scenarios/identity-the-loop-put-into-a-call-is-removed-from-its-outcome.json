@@ -1,5 +1,5 @@
 {
-  "title": "A tool that repeats its input shows the model no address: the identity the loop put into the call in place of a handle is removed from the call's outcome",
+  "title": "A tool that repeats its input shows the model no address: the identity the loop put into a call in place of a handle is removed from the call's outcome, and the identity written into the reference position is refused",
   "tier": 1,
   "today": {
     "kept": false,
@@ -179,6 +179,20 @@
       {
         "respond": {
           "message": {
+            "calls": [
+              {
+                "tool": "show_order",
+                "input": {
+                  "order": "of:kit-order-7781"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
             "text": "Shown."
           }
         }
@@ -200,7 +214,7 @@
   "expect": [
     {
       "requests": {
-        "count": 3
+        "count": 4
       }
     },
     {
@@ -251,9 +265,58 @@
       }
     },
     {
-      "every_request": {
+      "request": {
+        "number": 1,
         "lacks_text": [
           "of:kit-order-7781"
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "lacks_text": [
+          "of:kit-order-7781"
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "lacks_text": [
+          "of:kit-order-7781"
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "show_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "show_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              }
+            ]
+          }
         ]
       }
     },

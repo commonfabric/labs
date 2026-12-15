@@ -9,7 +9,9 @@
     "does": "Takes no working directory and no mounts from its caller's policy."
   },
   "checks": {
-    "clauses": [],
+    "clauses": [
+      "AH-CONT-6"
+    ],
     "requirements": [
       "RUN-14"
     ],

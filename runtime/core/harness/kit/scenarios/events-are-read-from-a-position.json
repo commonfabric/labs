@@ -9,9 +9,7 @@
     "requirements": [
       "RUN-8"
     ],
-    "tests": [
-      "T-RUN-3"
-    ]
+    "tests": []
   },
   "profile": {
     "base": "base"
