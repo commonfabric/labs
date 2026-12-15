@@ -146,6 +146,7 @@ and an implementer does not settle one silently.
 | Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 21, 24 |
 | Q23 | Does the cutover wait until every person to be carried has a binding, or is a person with none left out of every member relation and asked to join again (LIFE-76)? | 13 |
 | Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
+| Q27 | May a text search bound the rows it scores? An exact ranking of words that most rows hold costs a time proportional to the collection, and a bounded one returns the best of the rows examined | 15 |
 
 ## Rulings the CFC specification has to make
 

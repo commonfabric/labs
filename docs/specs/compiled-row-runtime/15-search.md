@@ -489,6 +489,15 @@ export default pattern((state: PatternState<Input>) => {
   inputs' statistics before any row is scored, as SEARCH-37 does for the
   collections of several spaces, and a nearest search merges the inputs'
   exact results.
+- **SEARCH-43.** A text search reads the text index, `search_rows`,
+  `search_stats`, and the rows of its window. It loads no relation
+  (STORE-84) and reads the text of no row outside its window, so the
+  memory it uses is its heap of scores and the window's rows, at any size
+  of the collection and of its text. Its time is what SEARCH-20 states:
+  proportional to the entries of the query's tokens. A query for words
+  that few rows hold costs the same in a collection of a million rows as
+  in one of a thousand. A query for words that most rows hold scores most
+  of the collection, and the plan's interface names that cost (SEARCH-22).
 
 ### The build
 
@@ -619,6 +628,12 @@ design is known to risk, and the evidence column is empty.
   report says that `Kept` would be accepted. A search over a map or over a
   filter by equality is not reported.
 
+- **T-SEARCH-18. Search without loading.** A text search over a collection
+  of 1,000,000 rows with 10 GB of text loads no relation, reads the text
+  of its window's rows and of no other, and stays within the space's
+  memory budget. A search for a token one row holds reads the same number
+  of index pages at 1,000 rows and at 1,000,000.
+
 ## Interfaces to other modules
 
 - [Pattern language](02-pattern-language.md) lists the added names, the
@@ -673,6 +688,14 @@ which the owner has ruled.
   over a range of values. Counts kept per value in an ordered table would
   let a range's statistics be summed, at the cost of a read per value in
   the range.
+- **A search for words that most rows hold.** SEARCH-20 scores every
+  match, so three words that most of a million rows hold cost a time
+  proportional to the collection, where the first 50 matches in the
+  index's order are read in a time that does not grow with it. A bound on
+  the rows scored would hold the time and would change what the search
+  returns: the window would be the best of the rows examined and not the
+  best of the matches. Whether a search may say that its ranking is
+  bounded is the owner's question, and LANG-2 would have to say so.
 - **The cost of a maintained text search.** SEARCH-21 computes a text
   search again at each commit that changes a readable class. Whether
   statistics may be taken at a coarser position, such as once per time
