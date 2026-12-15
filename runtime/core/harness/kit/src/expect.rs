@@ -390,11 +390,7 @@ impl Expectation {
             Self::Run(RunMatch {
                 number: Some(0), ..
             }) => Err("a run is counted from 1".into()),
-            Self::Run(RunMatch {
-                class: Some(_),
-                limit: None,
-                ..
-            }) if scenario.today.kept => Err(
+            Self::Run(RunMatch { class: Some(_), .. }) if scenario.today.kept => Err(
                 "a scenario marked as kept states no failure class, which today's harness \
                  writes another way"
                     .into(),

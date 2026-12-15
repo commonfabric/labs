@@ -3,7 +3,11 @@
 //! scenario of two worlds, that the requests a model was sent are the same
 //! bytes in both (HTEST-12).
 
-use std::{collections::BTreeMap, fs, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    time::{Duration, Instant},
+};
 
 use harness_records::{EndpointAddress, ProviderSource, SecretValue};
 
@@ -21,6 +25,10 @@ use crate::{
 /// run, or the arrival of a request. A scenario that passes never waits this
 /// long, since each wait ends on the event it waits for.
 pub const WAIT_LIMIT: Duration = Duration::from_secs(120);
+
+/// How often a wait for a call to a tool endpoint looks for the end of the
+/// run that was to send it.
+const RUN_END_INTERVAL: Duration = Duration::from_millis(100);
 
 /// How a scenario ended against one harness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,11 +173,17 @@ fn act(
                     .find(|served| served.name() == endpoint)
                     .expect("a scenario's actions name its own endpoints");
                 // The call's request has to have arrived before it can be
-                // resolved. Every request to the endpoint is an arrival.
-                let mut count = endpoint.received().len();
+                // resolved. Every request to the endpoint is an arrival, and
+                // the wait ends on one. A run that has ended sends no call,
+                // so the wait also looks, at a short interval, for the end
+                // of the run, and a scenario that fails here fails at once.
+                let deadline = Instant::now() + WAIT_LIMIT;
                 while endpoint.calls().len() < *call {
-                    count += 1;
-                    if !endpoint.wait_for_requests(count, WAIT_LIMIT) {
+                    let count = endpoint.received().len() + 1;
+                    let arrived = endpoint.wait_for_requests(count, RUN_END_INTERVAL);
+                    let over = !arrived
+                        && (Instant::now() >= deadline || session.await_run_end(Duration::ZERO)?);
+                    if over && endpoint.calls().len() < *call {
                         failures.push(format!(
                             "call {call} of the endpoint `{}` did not arrive",
                             endpoint.name()

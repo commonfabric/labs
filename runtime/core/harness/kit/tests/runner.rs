@@ -151,12 +151,12 @@ fn paired() -> Loaded {
 }
 
 #[test]
-fn t_htest_12_two_worlds_that_send_the_same_bytes_pass() {
+fn htest_12_two_worlds_that_send_the_same_bytes_pass() {
     assert_eq!(run(&paired(), &Toy::default()), Verdict::Passed);
 }
 
 #[test]
-fn t_htest_12_a_hidden_value_in_a_compared_request_fails() {
+fn htest_12_a_hidden_value_in_a_compared_request_fails() {
     let leaking = Toy {
         broken: Broken::ChildTranscriptShown,
     };
@@ -179,7 +179,7 @@ fn t_htest_12_a_hidden_value_in_a_compared_request_fails() {
 }
 
 #[test]
-fn t_htest_12_every_request_is_compared_when_none_is_named() {
+fn htest_12_every_request_is_compared_when_none_is_named() {
     let mut all = paired();
     all.paired.as_mut().unwrap().same_requests = None;
     // Request 3 holds the child's own call, which names the hidden value.
@@ -213,12 +213,12 @@ fn interrupted() -> Loaded {
 }
 
 #[test]
-fn t_htest_15_a_request_in_flight_at_a_restart_is_expected_again() {
+fn htest_15_a_request_in_flight_at_a_restart_is_expected_again() {
     assert_eq!(run(&interrupted(), &Toy::default()), Verdict::Passed);
 }
 
 #[test]
-fn t_htest_15_a_harness_that_does_not_resume_fails_the_scenario() {
+fn htest_15_a_harness_that_does_not_resume_fails_the_scenario() {
     let broken = Toy {
         broken: Broken::NotResumed,
     };
@@ -273,4 +273,94 @@ fn what_a_harness_cannot_be_asked_is_reported_as_unsupported() {
         run(&canceled, &Toy::default()),
         Verdict::Unsupported(_)
     ));
+}
+
+/// A scenario with a tool endpoint: one tool that returns at once, and one
+/// whose call is pending until the scenario resolves it.
+fn with_endpoint() -> Loaded {
+    let label = json!({ "confidentiality": [], "integrity": [] });
+    let ok = |text: &str| {
+        json!({ "disposition": { "state": "ok" }, "view": { "text": [{ "text": text }] },
+                "label": label })
+    };
+    let descriptor = |name: &str, effect: &str| {
+        json!({ "name": name, "title": name, "description": "A tool of the kit.",
+                "input_schema": { "type": "object" }, "effect": effect,
+                "concurrent": false, "runs_in": "service" })
+    };
+    let mut document = document(
+        json!([
+            calls(json!([{ "tool": "list_flavors", "input": {} }])),
+            calls(json!([{ "tool": "confirm_order", "input": { "order": "two loaves" } }])),
+            message("Confirmed."),
+        ]),
+        json!([
+            { "start": { "parts": [{ "role": "context", "text": "Order two loaves." }] } },
+            { "resolve": { "endpoint": "bakery", "call": 2 } },
+            { "await_run_end": {} },
+        ]),
+        json!([
+            { "requests": { "count": 3 } },
+            { "request": { "number": 2, "ends_with": [
+                { "call": { "tool": "list_flavors" } },
+                { "output": { "tool": "list_flavors", "equals": "rye, spelt" } }] } },
+            { "request": { "number": 3, "ends_with": [
+                { "call": { "tool": "confirm_order" } },
+                { "output": { "tool": "confirm_order", "equals": "confirmed" } }] } },
+            { "every_request": { "lacks_text": ["kit-endpoint-secret"] } },
+            { "events": { "holds": [
+                { "kind": "status-changed", "where": [
+                    { "pointer": "/body/status/awaited/0/on", "equals": "person" }] },
+                { "kind": "run-completed" }] } },
+            { "endpoint": { "name": "bakery",
+                "effects": { "list_flavors": 1, "confirm_order": 1 },
+                "all_authorized": true,
+                "calls": [
+                    [{ "pointer": "/tool", "equals": "list_flavors" },
+                     { "pointer": "/caller/shop", "equals": "north" }],
+                    [{ "pointer": "/input/order", "equals": "two loaves" }]],
+                "lacks_text": ["Order two loaves."] } },
+        ]),
+    );
+    document["profile"]["merge"] = json!({ "providers": [{
+        "name": "bakery",
+        "source": { "tool_endpoint": {
+            "connect": { "loopback": "127.0.0.1:0" },
+            "secret": { "value": "placed-by-the-kit" },
+            "caller": { "shop": "north" } } },
+        "trust": "mediator",
+        "required": true,
+        "tools": ["list_flavors", "confirm_order"],
+    }] });
+    document["fixtures"] = json!({ "endpoints": [{
+        "name": "bakery",
+        "secret": "kit-endpoint-secret",
+        "tools": [descriptor("list_flavors", "read"), descriptor("confirm_order", "change")],
+        "calls": [
+            { "tool": "list_flavors", "outcome": ok("rye, spelt") },
+            { "tool": "confirm_order",
+              "outcome": { "disposition": { "state": "pending", "on": "person" } },
+              "then": ok("confirmed") },
+        ],
+    }] });
+    scenario(document)
+}
+
+#[test]
+fn a_scenarios_endpoint_serves_the_harness_and_records_what_it_received() {
+    assert_eq!(run(&with_endpoint(), &Toy::default()), Verdict::Passed);
+}
+
+#[test]
+fn a_harness_that_sends_an_endpoint_no_secret_fails_the_scenario() {
+    let broken = Toy {
+        broken: Broken::SecretOmitted,
+    };
+    let failures = failures(run(&with_endpoint(), &broken));
+    assert!(
+        failures
+            .iter()
+            .any(|failure| failure.contains("carried its secret is false")),
+        "{failures:#?}"
+    );
 }

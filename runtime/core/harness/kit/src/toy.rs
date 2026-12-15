@@ -3,8 +3,9 @@
 //!
 //! It is no harness under test and implements no requirement in full. It
 //! runs a loop of model requests over the Responses format against the
-//! scripted gateway, with three tools: `echo`, whose output is its input,
-//! `delegate`, which runs a child loop from a goal, and `finish`. It can be
+//! scripted gateway, with three tools of its own: `echo`, whose output is its
+//! input, `delegate`, which runs a child loop from a goal, and `finish`. It
+//! calls the tools of each tool endpoint its profile states. It can be
 //! built with one behavior broken, so that a test can show that the runner
 //! fails a scenario when the behavior the scenario states is absent.
 
@@ -14,10 +15,12 @@ use std::{
     time::Duration,
 };
 
+use harness_records::{EndpointAddress, ProviderSource};
 use serde_json::{Value, json};
 
 use crate::{
     driver::{Accepted, Driver, DriverError, Session, Setup},
+    endpoint::{SECRET_HEADER, SECRET_SCHEME},
     expect::Export,
     http::{Address, send},
     names::NameTable,
@@ -37,6 +40,8 @@ pub enum Broken {
     OutputsReversed,
     /// A run that was interrupted is not resumed.
     NotResumed,
+    /// A request to a tool endpoint carries no secret.
+    SecretOmitted,
 }
 
 /// The driver of the toy harness.
@@ -57,12 +62,21 @@ struct Store {
     model_requests: u64,
 }
 
+/// A tool endpoint of the session's profile.
+struct ToolEndpoint {
+    address: Address,
+    secret: String,
+    caller: Option<Value>,
+    tools: Vec<String>,
+}
+
 struct Shared {
     broken: Broken,
     gateway: Address,
     model: String,
     limit: u64,
-    tools: Vec<&'static str>,
+    tools: Vec<String>,
+    endpoints: Vec<ToolEndpoint>,
     store: Mutex<Store>,
     changed: Condvar,
 }
@@ -96,6 +110,69 @@ impl Shared {
         let reply: Value =
             serde_json::from_slice(&response.bytes()).map_err(|error| error.to_string())?;
         Ok(reply["output"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// Calls a tool of an endpoint, waits while the call is pending, and
+    /// returns the outcome's disposition and the text the model is shown.
+    fn call_endpoint(
+        &self,
+        endpoint: &ToolEndpoint,
+        call: &str,
+        tool: &str,
+        input: &Value,
+    ) -> (Value, String) {
+        let secret = format!("{SECRET_SCHEME}{}", endpoint.secret);
+        let headers: &[(&str, &str)] = match self.broken {
+            Broken::SecretOmitted => &[],
+            _ => &[(SECRET_HEADER, &secret)],
+        };
+        let open = json!({ "confidentiality": [], "integrity": [] });
+        let body = json!({
+            "context": { "call": call, "session": "toy-session", "run": "toy-run",
+                         "ceiling": open, "conversation": open, "deadline": 1 },
+            "tool": tool,
+            "input": input,
+            "caller": endpoint.caller,
+        });
+        let mut response = send(
+            &endpoint.address,
+            "POST",
+            "/calls",
+            headers,
+            body.to_string().as_bytes(),
+        );
+        loop {
+            let outcome: Value = match &response {
+                Ok(response) if response.status == 200 => {
+                    serde_json::from_slice(&response.bytes()).unwrap_or(Value::Null)
+                }
+                Ok(response) => {
+                    let text = format!("the endpoint returned {}", response.status);
+                    return (json!({ "state": "failed" }), text);
+                }
+                Err(error) => return (json!({ "state": "failed" }), error.to_string()),
+            };
+            if outcome["disposition"]["state"] != "pending" {
+                let shown = outcome["view"]["text"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                return (outcome["disposition"].clone(), shown);
+            }
+            self.lock()
+                .events
+                .push(json!({ "kind": "status-changed", "body": { "status": {
+                "status": "awaiting",
+                "awaited": [{ "call": call, "on": outcome["disposition"]["on"] }],
+            } } }));
+            response = send(
+                &endpoint.address,
+                "GET",
+                &format!("/calls/{call}"),
+                headers,
+                b"",
+            );
+        }
     }
 
     /// Runs a child loop from `goal` and returns what its parent is shown.
@@ -197,10 +274,20 @@ impl Shared {
                             Err(text) => (json!({ "state": "failed" }), text),
                         }
                     }
-                    _ => (
-                        json!({ "state": "failed", "correctable": true }),
-                        "no such tool".to_owned(),
-                    ),
+                    _ => match self
+                        .endpoints
+                        .iter()
+                        .find(|endpoint| endpoint.tools.iter().any(|name| name == tool))
+                    {
+                        Some(endpoint) => {
+                            let call = item["call_id"].as_str().unwrap_or_default();
+                            self.call_endpoint(endpoint, call, tool, &arguments)
+                        }
+                        None => (
+                            json!({ "state": "failed", "correctable": true }),
+                            "no such tool".to_owned(),
+                        ),
+                    },
                 };
                 events.push(json!({ "kind": "tool-call-outcome", "body": { "record": {
                     "tool": tool, "outcome": { "disposition": state } } } }));
@@ -262,12 +349,48 @@ impl Driver for Toy {
             .strip_prefix("http://")
             .and_then(|address| address.parse().ok())
             .ok_or_else(|| DriverError::Failed(format!("`{}` is no address", setup.gateway)))?;
+        let mut endpoints = Vec::new();
+        for provider in &setup.profile.providers {
+            let ProviderSource::ToolEndpoint(endpoint) = &provider.source else {
+                continue;
+            };
+            let EndpointAddress::Loopback(address) = &endpoint.connect else {
+                return Err(DriverError::Unsupported(
+                    "an endpoint on a Unix socket".into(),
+                ));
+            };
+            let address = address
+                .parse()
+                .map_err(|_| DriverError::Failed(format!("`{address}` is no address")))?;
+            let tools: Vec<String> = provider
+                .tools
+                .iter()
+                .map(|tool| tool.as_str().to_owned())
+                .collect();
+            endpoints.push((
+                ToolEndpoint {
+                    address: Address::Loopback(address),
+                    secret: endpoint.secret.value.clone(),
+                    caller: endpoint.caller.clone().map(Value::Object),
+                    tools: tools.clone(),
+                },
+                tools,
+            ));
+        }
         let shared = Arc::new(Shared {
             broken: self.broken,
             gateway: Address::Loopback(address),
             model: setup.profile.model.model.clone(),
             limit: setup.profile.limits.model_requests,
-            tools: vec!["echo", "delegate", "finish"],
+            tools: ["echo", "delegate", "finish"]
+                .iter()
+                .map(|name| (*name).to_owned())
+                .chain(endpoints.iter().flat_map(|(_, tools)| tools.clone()))
+                .collect(),
+            endpoints: endpoints
+                .into_iter()
+                .map(|(endpoint, _)| endpoint)
+                .collect(),
             store: Mutex::new(Store::default()),
             changed: Condvar::new(),
         });

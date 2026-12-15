@@ -386,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn t_htest_11_an_id_with_none_of_the_three_fails() {
+    fn htest_11_an_id_with_none_of_the_three_fails() {
         let mut changed = inputs();
         changed.requirements.insert("AGENT-9".into());
         assert_eq!(
@@ -399,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn t_htest_11_an_owed_entry_a_scenario_now_lists_fails() {
+    fn htest_11_an_owed_entry_a_scenario_now_lists_fails() {
         let mut changed = inputs();
         changed.scenarios[0].requirements.push("AGENT-7".into());
         assert_eq!(
@@ -453,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn t_htest_11_this_checkout_passes() {
+    fn htest_11_this_checkout_passes() {
         let inputs = read_inputs(&checkout()).unwrap();
         assert_eq!(inputs.clauses.len(), 83);
         assert_eq!(failures(&inputs), Vec::<String>::new());
