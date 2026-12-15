@@ -248,8 +248,7 @@ async fn a_sign_in_in_a_browser_ends_with_tokens_in_the_credential_file() {
     assert_eq!(header("session-id"), Some("session-1"));
     assert_eq!(header("user-agent"), Some("cf-harness"));
     assert_eq!(header("x-client-request-id").map(str::len), Some(36));
-    // The Codex service is not the deployment's gateway, and is not sent
-    // the session's attribution unless the entry says so.
+    // The entry does not say that its requests carry attribution.
     assert!(header("x-cf-harness-session").is_none());
     let body: Value = serde_json::from_slice(&request.body).unwrap();
     assert_eq!(body["stream"], true);
@@ -507,6 +506,35 @@ async fn a_renewal_that_returns_no_refresh_token_keeps_the_one_it_was_made_with(
     assert_ne!(second[0], first[0]);
     assert_eq!(second[1], first[1]);
     assert_eq!(bearer(&signed.kit, 0), second[0]);
+}
+
+#[tokio::test]
+async fn a_renewal_that_names_no_account_is_of_the_stored_account() {
+    // The renewal returns a token that states no claims, and no identity
+    // token (AGENT-22).
+    let service = Server::start(|number, _| {
+        json_response(
+            200,
+            &if number == 0 {
+                tokens("made-up-account", "0", 3600)
+            } else {
+                json!({ "access_token": "made-up-opaque-token", "expires_in": 3600 })
+            },
+        )
+    });
+    let signed = signed_in(vec![done()], service).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let first = secrets_of(signed.home.path());
+    *signed.environment.now_ms.lock().unwrap() = NOW + 3_600_000;
+    Ask::default().send(&*gateway).await.unwrap();
+    let second = secrets_of(signed.home.path());
+    assert_eq!(second[0], "made-up-opaque-token");
+    assert_eq!(second[2], first[2]);
+    assert_eq!(bearer(&signed.kit, 0), second[0]);
+    assert_eq!(
+        header_of(&signed.kit, 0, "chatgpt-account-id"),
+        "made-up-account"
+    );
 }
 
 #[tokio::test]

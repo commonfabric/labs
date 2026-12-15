@@ -560,16 +560,6 @@ impl ModelGateway {
         self.format() == WireFormat::CodexResponses || self.entry.config.stream.unwrap_or(true)
     }
 
-    /// Whether a request carries the session's attribution: what the entry
-    /// says, and where it says nothing, only for the adapter whose gateway
-    /// is the deployment's own (AGENT-24).
-    fn sends_attribution(&self) -> bool {
-        self.entry
-            .config
-            .attribution
-            .unwrap_or(self.entry.config.adapter == Adapter::OpenaiCompatible)
-    }
-
     /// The headers of a request, and the secrets they hold.
     async fn headers(
         &self,
@@ -622,7 +612,9 @@ impl ModelGateway {
                 headers.push(Header::plain("x-client-request-id", id));
             }
         }
-        if self.sends_attribution() {
+        // Only an entry that says so sends the session's attribution
+        // (AGENT-24).
+        if self.entry.config.attribution {
             headers.extend(attribution_headers(request.attribution));
         } else {
             headers.push(Header::plain("user-agent", ORIGINATOR));

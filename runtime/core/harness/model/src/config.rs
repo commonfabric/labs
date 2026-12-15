@@ -271,14 +271,11 @@ pub struct GatewayEntry {
     /// Codex Responses stream is always one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
-    /// Whether a request carries the session's attribution as headers. The
-    /// entry says so, and a service that is not the deployment's own
-    /// gateway is sent none unless its entry does (AGENT-24). Absent, a
-    /// request of the adapter `openai-compatible` carries it, and a request
-    /// of the adapter `codex`, whose service is not the deployment's, does
-    /// not.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attribution: Option<bool>,
+    /// Whether a request carries the session's attribution as headers. An
+    /// entry that does not state it sends none, so attribution goes only
+    /// to a gateway the configuration names for it (AGENT-24).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attribution: bool,
     /// Whether the address may have the scheme `http` and a host that is
     /// not this machine. A request then carries its credential unencrypted.
     /// Without it a connection that is not encrypted is made to the

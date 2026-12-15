@@ -39,6 +39,7 @@ no address, no model name, and no price: each is in the configuration.
     "main": {
       "adapter": "openai-compatible",
       "format": "responses",
+      "attribution": true,
       "address": "https://gateway.example",
       "service": { "confidentiality": [], "integrity": [] },
       "credential": { "kind": "api-key", "variable": "MODEL_GATEWAY_KEY" },
@@ -66,6 +67,7 @@ no address, no model name, and no price: each is in the configuration.
     "codex": {
       "adapter": "codex",
       "format": "codex-responses",
+      "attribution": false,
       "address": "https://codex.example",
       "service": { "confidentiality": [], "integrity": [] },
       "credential": { "kind": "sign-in" },
@@ -102,10 +104,9 @@ refused. A credential is sent to its origin alone, over a connection that
 follows no redirect and that is encrypted unless the address is the loopback
 address or the entry states `plaintext` (AGENT-22).
 
-A request carries the session's attribution as headers when its entry's
-`attribution` says so. Where the entry says nothing, a request of
-`openai-compatible` carries it and a request of `codex` does not, because the
-Codex service is not the deployment's own gateway (AGENT-24).
+A request carries the session's attribution as headers only when its entry
+states `"attribution": true`. An entry that does not state it sends none,
+whichever its adapter (AGENT-24).
 
 ### Compaction by the service
 

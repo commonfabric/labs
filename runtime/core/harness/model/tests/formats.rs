@@ -1041,6 +1041,34 @@ fn attributed(principal: &str, session: &str) -> harness_records::Attribution {
 }
 
 #[tokio::test]
+async fn only_an_entry_that_says_so_sends_attribution() {
+    for way in WAYS {
+        for (change, sends) in [
+            (json!({}), false),
+            (json!({ "attribution": false }), false),
+            (json!({ "attribution": true }), true),
+        ] {
+            let pair = pair(way, vec![message("Done.")], change).await;
+            let ask = Ask {
+                attribution: attributed("made-up-principal", "made-up-group"),
+                ..Ask::default()
+            };
+            ask.send(&*pair.gateway).await.unwrap();
+            let recorded = pair.kit.recorded();
+            let sent = format!("{:?}", recorded[0].headers);
+            assert_eq!(sent.contains("made-up-principal"), sends, "{way:?}: {sent}");
+            assert_eq!(sent.contains("x-cf-harness-"), sends, "{way:?}: {sent}");
+            let agent = recorded[0]
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, value)| value.as_str());
+            assert_eq!(agent == Some("cf-harness"), !sends, "{way:?}: {agent:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn two_sessions_of_one_process_each_send_their_own_attribution() {
     for way in &WAYS[..4] {
         let mut hold = step(message("For alice."));
@@ -1051,7 +1079,7 @@ async fn two_sessions_of_one_process_each_send_their_own_attribution() {
         };
         let kit = Kit::start(script, NameTable::same()).unwrap();
         let home = tempfile::tempdir().unwrap();
-        let change = json!({ "stream": way.stream });
+        let change = json!({ "stream": way.stream, "attribution": true });
         let gateways = gateways_in(home.path(), entry(way.format, &kit.url(), change), keyed());
         let gateway = gateways.gateway(&model(), None).unwrap();
 
