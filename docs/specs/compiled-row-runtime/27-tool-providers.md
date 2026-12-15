@@ -110,7 +110,7 @@ trait Provider {
   | --- | --- |
   | Mediator | Accepts it. An outcome with no label is withheld under an enforcing mode (AH-CFC-6) |
   | Labeled by origin | Ignores it and assigns the label the kernel gives an external ingest of the origin the provider states |
-  | Unvouched | Joins it with the default label the configuration gives the provider, so a provider can raise its label and cannot lower it |
+  | Unvouched | Joins it with the default label the configuration gives the provider, so a provider can raise its label and cannot lower it. An entry with no default label is refused when a session opens under an enforcing mode, and `enforce-strict` refuses every unvouched entry (AGENT-33) |
 
   Nothing a provider returns changes its kind (AH-CFC-2). The harness
   holds no rule of its own for what label a kind of content has.

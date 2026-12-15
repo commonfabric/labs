@@ -183,7 +183,9 @@ kit is the set of tests that can.
   observations. Before the comparison, each identifier the harness minted
   for the run and each time is replaced by its order of first appearance,
   so two runs that differ only in those compare equal. The harness reports
-  the identifiers it minted, and the kit replaces no other value.
+  the identifiers it minted, and the kit replaces no other value. The two
+  worlds differ in exactly one value, and that value is neither a time
+  nor of the form of an identifier.
 - **HTEST-13.** The audit (RUN-19) runs on the export of every scenario and
   passes, or reports the defect the scenario injected.
 - **HTEST-14.** Scenarios are in three tiers. The first needs no sandbox
