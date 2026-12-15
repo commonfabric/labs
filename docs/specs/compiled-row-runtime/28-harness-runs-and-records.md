@@ -89,6 +89,7 @@ agent's work
 
   | Method | What it does |
   | --- | --- |
+  | `connect` | Presents the secret of RUN-12 and the keys of the sessions the connection asks to see. On a socket it is the first request, and a connection whose first request is another is closed with no response |
   | `describe` | Returns the capability description |
   | `session.open` | Opens a session from a profile's name or a profile, an optional idempotency key, and the caller's record |
   | `session.get`, `session.list` | Return a session's state with its calls in flight, or the sessions the connection may see |
@@ -97,7 +98,8 @@ agent's work
   | `turn.message` | Adds prompt parts to a run in flight, which the model receives with its next request |
   | `turn.cancel` | Cancels the run in flight (AGENT-18) |
   | `events.read` | Returns a session's events from a position |
-  | `events.follow` | Sends a session's events from a position as they are recorded, until stopped |
+  | `events.follow` | Sends a session's events from a position as they are recorded, until stopped. Every event and notice sent for it names the request that started it |
+  | `events.stop` | Ends the follow a request started. No event of that follow is sent after the response |
   | `export` | Writes a session's records to a directory the connection may write |
 
   A prompt part of `turn.start` and of `turn.message` is the part of
@@ -112,10 +114,12 @@ agent's work
   Everything a notice said is in a stored event that follows it or in
   `session.get`.
 - **RUN-9.** The kinds of stored event are: a session opened and closed; a
-  turn started, with its prompt parts; a run completed, failed, and
+  turn started, with its prompt parts; prompt parts added to a run in
+  flight; a run completed, failed, and
   canceled; a change of status, including `awaiting` with what is
   awaited; a model request's attempt; a complete message of a model; a
-  tool call's outcome, with the record of AGENT-51; a child started and
+  tool call's outcome, with the record of AGENT-51; a tool described again
+  (TOOL-18); a child started and
   completed; a decision of the gate or of the check of a label; a
   replacement of context; and usage. One set serves `run`, a job, and a
   page.
@@ -126,22 +130,27 @@ agent's work
   caller that follows may state a ceiling of its own, and an event whose
   label is above it is sent with its content withheld. An event of a
   decision says what was decided and not what it was decided on
-  (AGENT-34). Raw records are reached by `export` alone.
+  (AGENT-34). A terminal report as a caller is sent it names each resource
+  of TOOL-6 by its kind, how long it is kept, and how it is removed, and
+  not how it is found. A session's state as `session.get` returns it holds
+  the session's ceiling, which the profile states, and no other label.
+  Raw records are reached by `export` alone.
 - **RUN-11.** Opening a session may carry a _caller's record_: one JSON
   object of at most 16 KiB that the harness stores with the snapshot and
-  never reads. A caller puts its own identifiers there. The snapshot's
-  fields that the harness does read, among them the credential's owner and
-  the prompt parts, are fields of the protocol and not of the caller's
-  record.
+  never reads. A caller puts its own identifiers there. The
+  fields that the harness does read, among them the credential's owner in
+  the snapshot and the prompt parts of a turn (AGENT-7), are fields of the
+  protocol and not of the caller's record.
 
 ### Who may connect
 
 - **RUN-12.** `serve` on a Unix socket creates the socket readable and
   writable by its owner alone, and requires on every connection a secret it
-  wrote to a file beside the socket with the same mode. On standard input
+  wrote to a file beside the socket with the same mode, presented by
+  `connect` (RUN-7). On standard input
   and output the caller is the process that started the harness. The
   console's WebSocket is served on a loopback address and requires the
-  same secret. A connection sees the sessions it opened and those opened
+  same secret, presented the same way. A connection sees the sessions it opened and those opened
   with a key it presents.
 - **RUN-26.** Holding the secret lets a caller open sessions. It does not
   let a caller give a command authority. Evidence of a direct command is
@@ -316,7 +325,9 @@ Each test runs through
   event at a position it records, and reconnects after 500 more events. It
   receives each of the 500 once, in order. The same holds after the harness
   restarts, and no position the caller held before the restart names
-  another event after it.
+  another event after it. Two follows on one connection each receive their
+  session's events under their own request's identifier, and after
+  `events.stop` for one, only the other's arrive.
 - **T-RUN-4. Idempotency.** Two `session.open` requests with one key
   return one session, and the scripted gateway receives the requests of one
   turn. The same holds when the second arrives after a restart.
@@ -329,8 +340,9 @@ Each test runs through
   receives, for an event above it, the event's kind and position and
   nothing of its content, and the bytes it receives are the same in two
   worlds that differ only in that content. No message of the control
-  protocol other than the response to `export` holds an address, a label
-  a decision compared, or an entry of the handle table.
+  protocol other than the response to `export` holds an address, how a
+  resource is found, a label a decision compared other than the session's
+  ceiling, or an entry of the handle table.
 - **T-RUN-7. The caller's record.** An object of the caller's is in the
   snapshot and the export, byte for byte. One over 16 KiB refuses the
   session. A field of it that has the name of a protocol field has no
@@ -350,7 +362,8 @@ Each test runs through
   show a session's events over the WebSocket. A search of the pages'
   source finds no import outside the pages' own directory and the generated
   types.
-- **T-RUN-11. The socket.** A connection without the secret is refused. The
+- **T-RUN-11. The socket.** A connection without the secret is refused,
+  and so is one whose first request is not `connect`. The
   socket and the secret's file are readable by their owner alone.
 - **T-RUN-12. The worker.** A handler of a fixture pattern asks for a run.
   Two harnesses that hold the same person's chain both try to claim it,

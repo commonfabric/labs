@@ -84,13 +84,14 @@ trait Provider {
 - **TOOL-5.** A call's _context_ holds: the call's identifier (AGENT-12);
   the session's and the run's identifiers; the session's ceiling; the
   conversation's label and the evidence of the turn's direct commands
-  (AGENT-29); a deadline; and a signal that the call is canceled. Nothing
-  else of the session is given to a provider.
+  (AGENT-29); in a child, the identifier of the `delegate` call that
+  started it (AGENT-55); a deadline; and a signal that the call is
+  canceled. Nothing else of the session is given to a provider.
 - **TOOL-6.** A _tool outcome_ holds:
 
   | Field | What it is |
   | --- | --- |
-  | Disposition | `ok`; `failed`, with a class and whether the model can correct it; `refused`, with a class; `withheld`; or `pending`, on a person or on the provider |
+  | Disposition | `ok`; `failed`, with a class and whether the model can correct it; `refused`, with a class; `withheld`, with a class; or `pending`, on a person or on the provider |
   | Model view | What the model may be shown: text, typed fields, and attachments, within the tool's bound on size |
   | Raw output | The whole output, for the run's records and not for the model |
   | Label | The label of the model view |
