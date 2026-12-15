@@ -1223,10 +1223,40 @@ fn description_label(
     }
 }
 
+/// Whether a session's model is offered a tool as the provider at `entry`
+/// of the profile describes it, and the label of the description. A tool is
+/// not offered where its description is above the ceiling or has no label,
+/// where it changes something and nothing bounds the change, and where its
+/// schema holds a keyword the loop cannot check (AGENT-28, AGENT-29).
+pub(crate) fn offering(
+    profile: &SnapshotProfile,
+    entry: usize,
+    described: &Described,
+) -> (bool, Option<Label>) {
+    let mode = profile.enforcement;
+    let entry = &profile.providers[entry];
+    let descriptor = &described.descriptor;
+    let label = description_label(
+        entry.trust,
+        described.label.as_ref(),
+        entry.default_label.as_ref(),
+    );
+    let changes = descriptor.effect != ToolEffect::Read;
+    let bounded = entry.trust == TrustKind::Mediator || entry.mediator.is_some();
+    let shown = match &label {
+        _ if mode == EnforcementMode::Disabled => true,
+        Some(label) => !enforcing(mode) || labels::within(label, &profile.ceiling),
+        None => !enforcing(mode),
+    };
+    let offered = shown
+        && (!enforcing(mode) || !changes || bounded)
+        && schema_check::unsupported(&descriptor.input_schema).is_none();
+    (offered, label)
+}
+
 /// The tools of a session, with which of them its model is offered, and the
 /// conversation's label after their descriptions (AGENT-28, AGENT-29).
 fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>, Label), Failure> {
-    let mode = profile.enforcement;
     let mut tools: Vec<Tool> = Vec::new();
     let mut conversation = Label::default();
     for (place, opened) in assembled.providers.iter().enumerate() {
@@ -1245,21 +1275,7 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
                     "Two providers of the profile describe a tool of one name.",
                 ));
             }
-            let label = description_label(
-                entry.trust,
-                described.label.as_ref(),
-                entry.default_label.as_ref(),
-            );
-            let changes = descriptor.effect != ToolEffect::Read;
-            let bounded = entry.trust == TrustKind::Mediator || entry.mediator.is_some();
-            let shown = match &label {
-                _ if mode == EnforcementMode::Disabled => true,
-                Some(label) => !enforcing(mode) || labels::within(label, &profile.ceiling),
-                None => !enforcing(mode),
-            };
-            let offered = shown
-                && (!enforcing(mode) || !changes || bounded)
-                && schema_check::unsupported(&descriptor.input_schema).is_none();
+            let (offered, label) = offering(profile, opened.entry, described);
             if offered && let Some(label) = &label {
                 conversation = labels::join(&conversation, label);
             }

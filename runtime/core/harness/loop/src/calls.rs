@@ -168,6 +168,16 @@ fn assign(
     }
 }
 
+/// The place of an effect class in the order from a read to a change
+/// outside the deployment.
+fn width(class: EffectClass) -> u8 {
+    match class {
+        EffectClass::Read => 0,
+        EffectClass::Change => 1,
+        EffectClass::External => 2,
+    }
+}
+
 /// Cuts a view to `bound` bytes and states the cut in it (AGENT-53).
 fn cut(text: &mut String, fields: &mut Option<Value>, bound: u64) -> Option<Cut> {
     let whole = text.len() + fields.as_ref().map_or(0, |fields| fields.to_string().len());
@@ -390,7 +400,13 @@ impl Run {
         // holds accepted evidence of a direct command.
         if effect != EffectClass::Read && mode != EnforcementMode::Disabled {
             let evidence = self.evidence();
-            let allowed = !evidence.is_empty();
+            // A child's call passes only as a call of a class its
+            // `delegate` call passed the gate as (AGENT-55).
+            let granted = self
+                .grant
+                .as_ref()
+                .is_none_or(|grant| width(effect) <= width(grant.class));
+            let allowed = !evidence.is_empty() && granted;
             prepared.decisions.push(Decision {
                 check: Check::Gate,
                 subject: Subject::Call(prepared.call.call.clone()),
@@ -905,8 +921,7 @@ impl Run {
             return;
         }
         let provider = self.live.providers[place].name.clone();
-        let ceiling = self.live.profile().ceiling.clone();
-        let mode = self.mode();
+        let entry = self.live.providers[place].entry;
         for described in described {
             let mut tools = lock(&self.live.tools);
             let Some(tool) = tools.iter_mut().find(|tool| {
@@ -915,17 +930,15 @@ impl Run {
             }) else {
                 continue;
             };
-            let within = described
-                .label
-                .as_ref()
-                .is_none_or(|label| labels::within(label, &ceiling));
-            tool.offered = tool.offered
-                && (within || !enforcing(mode))
-                && schema_check::unsupported(&described.descriptor.input_schema).is_none();
+            // A description that arrives during a run passes the tests a
+            // description passes when the session is opened, and a tool
+            // that was not offered stays so.
+            let (offered, label) = crate::session::offering(self.live.profile(), entry, &described);
+            tool.offered = tool.offered && offered;
             tool.descriptor = described.descriptor.clone();
             let offered = tool.offered;
             drop(tools);
-            if offered && let Some(label) = &described.label {
+            if offered && let Some(label) = &label {
                 self.raise(label);
             }
             self.push(

@@ -55,6 +55,9 @@ pub(crate) struct Grant {
     pub(crate) evidence: Vec<PromptEvidence>,
     /// The `delegate` call.
     pub(crate) delegate: CallId,
+    /// The effect class the `delegate` call passed the gate as: the widest
+    /// class the child's profile granted when the child was started.
+    pub(crate) class: harness_records::EffectClass,
 }
 
 /// One tool call of a model's response.

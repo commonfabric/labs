@@ -301,6 +301,7 @@ impl Run {
         let store = self.h.setup().store.clone();
         let call = prepared.call.call.clone();
         let session = plan.session.clone();
+        let class = plan.class;
         let opened = match plan.draft {
             Some(draft) => self
                 .h
@@ -397,6 +398,7 @@ impl Run {
             let grant = Grant {
                 evidence: self.evidence(),
                 delegate: call.clone(),
+                class,
             };
             let driven = Box::pin(self.h.drive_with(&session, Some(grant))).await;
             if let Err(failure) = driven {
