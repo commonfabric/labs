@@ -242,7 +242,7 @@ describe("rapids-workflows", () => {
     });
     expect(relayed.code).toBe(0);
     expect(relayed.calls).toBe(
-      "-i /home/bastion/.ssh/id_ed25519 -o BatchMode=yes " +
+      "-o BatchMode=yes " +
         `deploy@estuary.saga-castor.ts.net python3 - ${infraSha}`,
     );
     expect(relayed.stdout).toMatch(

@@ -155,7 +155,7 @@ jobs:
           set -o pipefail
           ssh -F "$RUNNER_TEMP/bastion/config" bastion bash -s "${DEPLOY_SHA@Q}" <<'BASTION' | tee "$RUNNER_TEMP/remote-output"
           set -eu
-          ssh -i /home/bastion/.ssh/id_ed25519 -o BatchMode=yes deploy@estuary.saga-castor.ts.net python3 - "$1" <<'PY'
+          ssh -o BatchMode=yes deploy@estuary.saga-castor.ts.net python3 - "$1" <<'PY'
           import base64, concurrent.futures, datetime, json, sys, urllib.request
           expected = sys.argv[1]
           host = "estuary.saga-castor.ts.net"
