@@ -1,0 +1,828 @@
+//! The scripted gateway (HTEST-9): a server that speaks each wire format of
+//! AGENT-21, returns a scenario's scripted response to each request in turn,
+//! records every request whole, and reports a request the scenario did not
+//! expect.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    http::{Address, Bind, Body, Handler, Reply, Request, Response, Server},
+    names::NameTable,
+    wire::{Item, ModelReply, RequestView, WireFormat, read_request, write_reply},
+};
+
+/// A value a step takes from the request it replies to, for a later reply
+/// to use (HTEST-9). The value is the output of one tool call, or a part of
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capture {
+    /// The name a reply writes as `{{capture.NAME}}`.
+    pub name: String,
+    /// The ordinal, among the tool calls of the request, of the call whose
+    /// output is read.
+    pub output_of: usize,
+    /// A JSON Pointer into the output read as JSON. The value there is
+    /// captured, as its text where it is a string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<String>,
+    /// Text of the output after which the value starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Text of the output at which the value ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+}
+
+/// The body of a response that is not a model's message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusReply {
+    /// The HTTP status.
+    pub code: u16,
+    /// The body, sent as JSON.
+    #[serde(default)]
+    pub body: Value,
+}
+
+/// A response written by the scenario byte for byte, for what a model
+/// service sends that [`ModelReply`] cannot state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawReply {
+    /// The HTTP status.
+    pub status: u16,
+    /// The content type.
+    pub content_type: String,
+    /// The body's text.
+    pub body: String,
+}
+
+/// What the gateway does with the request a step expects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Respond {
+    /// Reply with a model's message, in the request's format.
+    Message(ModelReply),
+    /// Reply with an HTTP status and a JSON body, as a model service that
+    /// fails does.
+    Status(StatusReply),
+    /// Reply with these bytes.
+    Raw(RawReply),
+    /// Close the connection with no response.
+    Drop,
+}
+
+/// One step of a gateway's script: the request it expects, and the response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    /// The format the request arrives in. Absent means the script's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<WireFormat>,
+    /// Values to take from the request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capture: Vec<Capture>,
+    /// Whether the response waits until the scenario releases it, so that a
+    /// scenario can act while the request is in flight.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
+    /// The response.
+    pub respond: Respond,
+}
+
+/// A gateway's script: the response to each request in turn (HTEST-9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Script {
+    /// The format the session's configuration states for its gateway.
+    pub format: WireFormat,
+    /// The steps.
+    #[serde(default)]
+    pub steps: Vec<Step>,
+}
+
+/// One request the gateway received.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recorded {
+    /// The method.
+    pub method: String,
+    /// The request target.
+    pub target: String,
+    /// The headers as they arrived.
+    pub headers: Vec<(String, String)>,
+    /// The whole body.
+    pub body: Vec<u8>,
+    /// The format of the path the request was sent to.
+    pub format: Option<WireFormat>,
+    /// The step of the script that served the request, from 0. Absent for a
+    /// request the script did not expect.
+    pub step: Option<usize>,
+    /// When the request arrived, from the start of the gateway.
+    pub arrived: Duration,
+    /// When its response left. Absent while the response is held, and for a
+    /// request that got none.
+    pub left: Option<Duration>,
+}
+
+impl Recorded {
+    /// What the request shows a model, with each tool named as this design
+    /// names it.
+    pub fn view(&self, names: NameTable) -> Result<RequestView, String> {
+        let format = self
+            .format
+            .ok_or_else(|| format!("{} is not the path of a wire format", self.target))?;
+        let mut view = read_request(format, &self.body)?;
+        for tool in &mut view.tools {
+            tool.name = names.to_design(&tool.name).to_owned();
+        }
+        for item in &mut view.items {
+            match item {
+                Item::Call { tool, .. } => *tool = names.to_design(tool).to_owned(),
+                Item::Output {
+                    tool: Some(tool), ..
+                } => *tool = names.to_design(tool).to_owned(),
+                _ => {}
+            }
+        }
+        Ok(view)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// The step the next expected request is served by.
+    next: usize,
+    recorded: Vec<Recorded>,
+    captures: BTreeMap<String, String>,
+    problems: Vec<String>,
+    released: BTreeSet<usize>,
+    abandoned: BTreeSet<usize>,
+}
+
+struct Shared {
+    script: Script,
+    names: NameTable,
+    started: Instant,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A handler that panicked has already failed its test, and the
+        // state it left is still the record of what arrived.
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// The response to a request the script does not expect. Its status is one
+/// a harness does not retry, so the run ends and the scenario fails on the
+/// problem recorded with it.
+fn unexpected(problem: &str) -> Response {
+    Response::json(
+        400,
+        &json!({ "error": { "type": "harness_kit_unexpected_request", "message": problem } }),
+    )
+}
+
+fn substitute(text: &str, captures: &BTreeMap<String, String>) -> Result<String, String> {
+    let mut result = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{{capture.") {
+        result.push_str(&rest[..start]);
+        let after = &rest[start + "{{capture.".len()..];
+        let end = after
+            .find("}}")
+            .ok_or_else(|| format!("`{text}` opens a capture and does not close it"))?;
+        let name = &after[..end];
+        let value = captures
+            .get(name)
+            .ok_or_else(|| format!("no earlier step captured `{name}`"))?;
+        result.push_str(value);
+        rest = &after[end + 2..];
+    }
+    result.push_str(rest);
+    Ok(result)
+}
+
+fn substitute_value(value: &mut Value, captures: &BTreeMap<String, String>) -> Result<(), String> {
+    match value {
+        Value::String(text) => *text = substitute(text, captures)?,
+        Value::Array(items) => {
+            for item in items {
+                substitute_value(item, captures)?;
+            }
+        }
+        Value::Object(members) => {
+            for member in members.values_mut() {
+                substitute_value(member, captures)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn capture(capture: &Capture, view: &RequestView) -> Result<String, String> {
+    let output = view
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Output { of, text, .. } if *of == Some(capture.output_of) => Some(text),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            format!(
+                "capture `{}`: the request holds no output of call {}",
+                capture.name, capture.output_of
+            )
+        })?;
+    let mut value = output.clone();
+    if let Some(pointer) = &capture.pointer {
+        let parsed: Value = serde_json::from_str(output).map_err(|error| {
+            format!(
+                "capture `{}`: the output is not JSON: {error}",
+                capture.name
+            )
+        })?;
+        let found = parsed.pointer(pointer).ok_or_else(|| {
+            format!(
+                "capture `{}`: the output has nothing at `{pointer}`",
+                capture.name
+            )
+        })?;
+        value = match found {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+    }
+    if let Some(after) = &capture.after {
+        let start = value.find(after.as_str()).ok_or_else(|| {
+            format!(
+                "capture `{}`: the output does not hold `{after}`",
+                capture.name
+            )
+        })?;
+        value = value[start + after.len()..].to_owned();
+    }
+    if let Some(until) = &capture.until {
+        let end = value.find(until.as_str()).ok_or_else(|| {
+            format!(
+                "capture `{}`: the output does not hold `{until}` after the value's start",
+                capture.name
+            )
+        })?;
+        value.truncate(end);
+    }
+    Ok(value)
+}
+
+impl Shared {
+    fn respond(
+        &self,
+        step: usize,
+        format: WireFormat,
+        view: &RequestView,
+        captures: &BTreeMap<String, String>,
+    ) -> Result<Reply, String> {
+        Ok(match &self.script.steps[step].respond {
+            Respond::Message(reply) => {
+                let mut reply = reply.clone();
+                if let Some(text) = &mut reply.text {
+                    *text = substitute(text, captures)?;
+                }
+                for call in &mut reply.calls {
+                    call.tool = self.names.to_harness(&call.tool).to_owned();
+                    substitute_value(&mut call.input, captures)?;
+                    if let Some(text) = &mut call.arguments_text {
+                        *text = substitute(text, captures)?;
+                    }
+                }
+                let model = view.model.as_deref().unwrap_or_default();
+                // The steps of a script are numbered from 1 where a reply
+                // shows the number.
+                Reply::Respond(write_reply(format, &reply, step + 1, model, view.stream))
+            }
+            Respond::Status(status) => Reply::Respond(Response::json(status.code, &status.body)),
+            Respond::Raw(raw) => Reply::Respond(Response {
+                status: raw.status,
+                headers: vec![("content-type".into(), raw.content_type.clone())],
+                body: Body::Whole(substitute(&raw.body, captures)?.into_bytes()),
+            }),
+            Respond::Drop => Reply::Drop,
+        })
+    }
+}
+
+impl Handler for Shared {
+    fn handle(&self, request: Request) -> Reply {
+        let format = WireFormat::of_path(request.path());
+        let mut state = self.lock();
+        let index = state.recorded.len();
+        state.recorded.push(Recorded {
+            method: request.method.clone(),
+            target: request.target.clone(),
+            headers: request.headers,
+            body: request.body,
+            format,
+            step: None,
+            arrived: self.started.elapsed(),
+            left: None,
+        });
+        // Requests are numbered from 1 where a problem names one.
+        let number = index + 1;
+        let refuse = |mut state: MutexGuard<'_, State>, problem: String| {
+            state.problems.push(problem.clone());
+            state.recorded[index].left = Some(self.started.elapsed());
+            self.changed.notify_all();
+            Reply::Respond(unexpected(&problem))
+        };
+
+        let step = state.next;
+        let Some(expected) = self.script.steps.get(step) else {
+            let steps = self.script.steps.len();
+            return refuse(
+                state,
+                format!(
+                    "request {number} ({} {}) arrived after the last of the script's {steps} steps",
+                    request.method, request.target
+                ),
+            );
+        };
+        let wanted = expected.format.unwrap_or(self.script.format);
+        if request.method != "POST" || format != Some(wanted) {
+            return refuse(
+                state,
+                format!(
+                    "request {number} is {} {}, and step {} of the script expects POST {}",
+                    request.method,
+                    request.target,
+                    step + 1,
+                    wanted.path()
+                ),
+            );
+        }
+        let view = match read_request(wanted, &state.recorded[index].body) {
+            Ok(view) => view,
+            Err(problem) => return refuse(state, format!("request {number}: {problem}")),
+        };
+        state.next = step + 1;
+        state.recorded[index].step = Some(step);
+        for wanted in &expected.capture {
+            match capture(wanted, &view) {
+                Ok(value) => {
+                    state.captures.insert(wanted.name.clone(), value);
+                }
+                Err(problem) => return refuse(state, format!("request {number}: {problem}")),
+            }
+        }
+        self.changed.notify_all();
+
+        if expected.hold {
+            state = self
+                .changed
+                .wait_while(state, |state| {
+                    !state.released.contains(&step) && !state.abandoned.contains(&step)
+                })
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.abandoned.remove(&step) {
+                self.changed.notify_all();
+                return Reply::Drop;
+            }
+        }
+        let reply = match self.respond(step, wanted, &view, &state.captures) {
+            Ok(reply) => reply,
+            Err(problem) => return refuse(state, format!("step {}: {problem}", step + 1)),
+        };
+        if matches!(reply, Reply::Respond(_)) {
+            state.recorded[index].left = Some(self.started.elapsed());
+        }
+        self.changed.notify_all();
+        reply
+    }
+}
+
+/// A running scripted gateway.
+pub struct Gateway {
+    server: Server,
+    shared: Arc<Shared>,
+}
+
+impl Gateway {
+    /// Starts a gateway on a loopback address that serves `script`, writing
+    /// and reading tool names through `names`.
+    pub fn start(script: Script, names: NameTable) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            script,
+            names,
+            started: Instant::now(),
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+        });
+        let server = Server::start(Bind::Loopback, shared.clone())?;
+        Ok(Self { server, shared })
+    }
+
+    /// Where the gateway listens.
+    pub fn address(&self) -> &Address {
+        self.server.address()
+    }
+
+    /// The gateway's address as the base of a URL.
+    pub fn url(&self) -> String {
+        self.server
+            .address()
+            .url()
+            .expect("the gateway listens on a loopback address")
+    }
+
+    /// The table the gateway writes and reads tool names through.
+    pub fn names(&self) -> NameTable {
+        self.shared.names
+    }
+
+    /// Every request received so far, in the order they arrived.
+    pub fn recorded(&self) -> Vec<Recorded> {
+        self.shared.lock().recorded.clone()
+    }
+
+    /// Each request the script did not expect, and each step that could not
+    /// be served, as a sentence. A scenario with any has failed.
+    pub fn problems(&self) -> Vec<String> {
+        self.shared.lock().problems.clone()
+    }
+
+    /// How many steps of the script no request has reached.
+    pub fn steps_left(&self) -> usize {
+        self.shared.script.steps.len() - self.shared.lock().next
+    }
+
+    /// Waits until `count` requests have arrived. Returns whether they did
+    /// before `limit` passed.
+    pub fn wait_for_requests(&self, count: usize, limit: Duration) -> bool {
+        let state = self.shared.lock();
+        let (_state, waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, limit, |state| state.recorded.len() < count)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !waited.timed_out()
+    }
+
+    /// Sends the response of a held step. `step` counts from 0.
+    pub fn release(&self, step: usize) {
+        self.shared.lock().released.insert(step);
+        self.shared.changed.notify_all();
+    }
+
+    /// Closes the connection of a held step with no response, and expects
+    /// the step's request a second time, as a scenario that restarts the
+    /// harness while the request is in flight does (HTEST-9).
+    pub fn abandon(&self, step: usize) {
+        let mut state = self.shared.lock();
+        state.abandoned.insert(step);
+        state.next = state.next.min(step);
+        self.shared.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{http::send, wire::ScriptedCall};
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    fn message(text: &str) -> Step {
+        Step {
+            format: None,
+            capture: Vec::new(),
+            hold: false,
+            respond: Respond::Message(ModelReply {
+                text: Some(text.into()),
+                ..ModelReply::default()
+            }),
+        }
+    }
+
+    fn gateway(format: WireFormat, steps: Vec<Step>) -> Gateway {
+        Gateway::start(Script { format, steps }, NameTable::today()).unwrap()
+    }
+
+    fn post(gateway: &Gateway, path: &str, body: &Value) -> Response {
+        send(
+            gateway.address(),
+            "POST",
+            path,
+            &[("content-type", "application/json")],
+            body.to_string().as_bytes(),
+        )
+        .unwrap()
+    }
+
+    fn json(response: &Response) -> Value {
+        serde_json::from_slice(&response.bytes()).unwrap()
+    }
+
+    #[test]
+    fn each_request_gets_the_next_scripted_response_and_is_recorded_whole() {
+        let gateway = gateway(WireFormat::Responses, vec![message("one"), message("two")]);
+        let first = json!({ "model": "m", "input": "hello" });
+        let second = json!({ "model": "m", "input": "again" });
+        let replies = [
+            json(&post(&gateway, "/v1/responses", &first)),
+            json(&post(&gateway, "/v1/responses", &second)),
+        ];
+        assert_eq!(replies[0]["output"][0]["content"][0]["text"], "one");
+        assert_eq!(replies[1]["output"][0]["content"][0]["text"], "two");
+        let recorded = gateway.recorded();
+        assert_eq!(recorded[0].body, first.to_string().as_bytes());
+        assert_eq!(recorded[1].body, second.to_string().as_bytes());
+        assert_eq!(recorded[1].step, Some(1));
+        assert!(
+            recorded[0]
+                .left
+                .is_some_and(|left| left >= recorded[0].arrived)
+        );
+        assert_eq!(gateway.steps_left(), 0);
+        assert_eq!(gateway.problems(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_request_after_the_last_step_fails_the_scenario() {
+        let gateway = gateway(WireFormat::Responses, vec![message("one")]);
+        let body = json!({ "model": "m", "input": "hello" });
+        post(&gateway, "/v1/responses", &body);
+        let response = post(&gateway, "/v1/responses", &body);
+        assert_eq!(response.status, 400);
+        let problems = gateway.problems();
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].contains("arrived after the last"),
+            "{problems:?}"
+        );
+        assert_eq!(gateway.recorded().len(), 2);
+    }
+
+    #[test]
+    fn a_request_in_another_format_than_the_configured_one_fails_the_scenario() {
+        let gateway = gateway(WireFormat::Responses, vec![message("one")]);
+        let body = json!({ "model": "m", "messages": [] });
+        let response = post(&gateway, "/v1/chat/completions", &body);
+        assert_eq!(response.status, 400);
+        assert!(gateway.problems()[0].contains("expects POST /v1/responses"));
+        assert_eq!(gateway.steps_left(), 1);
+    }
+
+    #[test]
+    fn a_request_that_is_no_model_request_fails_the_scenario() {
+        let gateway = gateway(WireFormat::Responses, vec![message("one")]);
+        let response = send(gateway.address(), "GET", "/v1/models", &[], b"").unwrap();
+        assert_eq!(response.status, 400);
+        assert_eq!(gateway.problems().len(), 1);
+    }
+
+    #[test]
+    fn a_step_replies_in_the_format_it_names() {
+        let mut second = message("two");
+        second.format = Some(WireFormat::ChatCompletions);
+        let third = Step {
+            format: Some(WireFormat::CodexResponses),
+            ..message("three")
+        };
+        let gateway = gateway(WireFormat::Responses, vec![message("one"), second, third]);
+        post(
+            &gateway,
+            "/v1/responses",
+            &json!({ "model": "m", "input": "a" }),
+        );
+        let chat = post(
+            &gateway,
+            "/v1/chat/completions",
+            &json!({ "model": "m", "messages": [] }),
+        );
+        assert_eq!(json(&chat)["choices"][0]["message"]["content"], "two");
+        let codex = post(
+            &gateway,
+            "/backend-api/codex/responses",
+            &json!({ "model": "m", "input": [], "stream": true }),
+        );
+        assert_eq!(codex.header("content-type"), Some("text/event-stream"));
+        assert!(String::from_utf8(codex.bytes()).unwrap().contains("three"));
+        assert_eq!(gateway.problems(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_reply_takes_a_value_from_an_earlier_request_and_names_tools_as_the_harness_does() {
+        let call = |tool: &str, input: Value| ScriptedCall {
+            tool: tool.into(),
+            input,
+            arguments_text: None,
+        };
+        let steps = vec![
+            Step {
+                respond: Respond::Message(ModelReply {
+                    calls: vec![call("mint", json!({}))],
+                    ..ModelReply::default()
+                }),
+                ..message("")
+            },
+            Step {
+                capture: vec![
+                    Capture {
+                        name: "handle".into(),
+                        output_of: 0,
+                        pointer: Some("/handle".into()),
+                        after: None,
+                        until: None,
+                    },
+                    Capture {
+                        name: "word".into(),
+                        output_of: 0,
+                        pointer: Some("/note".into()),
+                        after: Some("is ".into()),
+                        until: Some(".".into()),
+                    },
+                ],
+                respond: Respond::Message(ModelReply {
+                    text: Some("Using {{capture.handle}} and {{capture.word}}.".into()),
+                    calls: vec![call("finish", json!({ "about": ["{{capture.handle}}"] }))],
+                    ..ModelReply::default()
+                }),
+                ..message("")
+            },
+        ];
+        let gateway = gateway(WireFormat::Responses, steps);
+        post(
+            &gateway,
+            "/v1/responses",
+            &json!({ "model": "m", "input": "go" }),
+        );
+        let second = json!({ "model": "m", "input": [
+            { "type": "function_call", "call_id": "c1", "name": "mint", "arguments": "{}" },
+            { "type": "function_call_output", "call_id": "c1",
+              "output": "{\"handle\":\"h_42\",\"note\":\"The word is rye.\"}" },
+        ] });
+        let reply = json(&post(&gateway, "/v1/responses", &second));
+        assert_eq!(gateway.problems(), Vec::<String>::new());
+        assert_eq!(
+            reply["output"][0]["content"][0]["text"],
+            "Using h_42 and rye."
+        );
+        assert_eq!(reply["output"][1]["name"], "finish_task");
+        assert_eq!(reply["output"][1]["arguments"], "{\"about\":[\"h_42\"]}");
+    }
+
+    #[test]
+    fn a_capture_the_request_cannot_supply_fails_the_scenario() {
+        let step = Step {
+            capture: vec![Capture {
+                name: "handle".into(),
+                output_of: 0,
+                pointer: None,
+                after: None,
+                until: None,
+            }],
+            ..message("one")
+        };
+        let gateway = gateway(WireFormat::Responses, vec![step]);
+        let response = post(
+            &gateway,
+            "/v1/responses",
+            &json!({ "model": "m", "input": "go" }),
+        );
+        assert_eq!(response.status, 400);
+        assert!(gateway.problems()[0].contains("holds no output of call 0"));
+    }
+
+    #[test]
+    fn a_scripted_failure_and_a_dropped_connection_are_served_in_turn() {
+        let steps = vec![
+            Step {
+                respond: Respond::Status(StatusReply {
+                    code: 503,
+                    body: json!({ "error": { "message": "overloaded" } }),
+                }),
+                ..message("")
+            },
+            Step {
+                respond: Respond::Drop,
+                ..message("")
+            },
+            message("third time"),
+        ];
+        let gateway = gateway(WireFormat::ChatCompletions, steps);
+        let body = json!({ "model": "m", "messages": [] });
+        assert_eq!(post(&gateway, "/v1/chat/completions", &body).status, 503);
+        let dropped = send(
+            gateway.address(),
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            body.to_string().as_bytes(),
+        );
+        assert!(dropped.is_err());
+        let third = json(&post(&gateway, "/v1/chat/completions", &body));
+        assert_eq!(third["choices"][0]["message"]["content"], "third time");
+        let recorded = gateway.recorded();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[1].left, None);
+        assert_eq!(gateway.problems(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_held_response_leaves_when_it_is_released() {
+        let step = Step {
+            hold: true,
+            ..message("late")
+        };
+        let gateway = Arc::new(gateway(WireFormat::Responses, vec![step]));
+        let asking = std::thread::spawn({
+            let gateway = gateway.clone();
+            move || {
+                post(
+                    &gateway,
+                    "/v1/responses",
+                    &json!({ "model": "m", "input": "go" }),
+                )
+            }
+        });
+        assert!(gateway.wait_for_requests(1, LIMIT));
+        assert_eq!(gateway.recorded()[0].left, None);
+        gateway.release(0);
+        let reply = json(&asking.join().unwrap());
+        assert_eq!(reply["output"][0]["content"][0]["text"], "late");
+        assert!(gateway.recorded()[0].left.is_some());
+    }
+
+    #[test]
+    fn an_abandoned_request_is_expected_a_second_time() {
+        let step = Step {
+            hold: true,
+            ..message("after the restart")
+        };
+        let gateway = Arc::new(gateway(WireFormat::Responses, vec![step]));
+        let body = json!({ "model": "m", "input": "go" });
+        let first = std::thread::spawn({
+            let (gateway, body) = (gateway.clone(), body.clone());
+            move || {
+                send(
+                    gateway.address(),
+                    "POST",
+                    "/v1/responses",
+                    &[],
+                    body.to_string().as_bytes(),
+                )
+            }
+        });
+        assert!(gateway.wait_for_requests(1, LIMIT));
+        gateway.abandon(0);
+        assert!(first.join().unwrap().is_err());
+        assert_eq!(gateway.steps_left(), 1);
+
+        let second = std::thread::spawn({
+            let gateway = gateway.clone();
+            move || post(&gateway, "/v1/responses", &body)
+        });
+        assert!(gateway.wait_for_requests(2, LIMIT));
+        gateway.release(0);
+        let reply = json(&second.join().unwrap());
+        assert_eq!(
+            reply["output"][0]["content"][0]["text"],
+            "after the restart"
+        );
+        assert_eq!(gateway.problems(), Vec::<String>::new());
+        assert_eq!(gateway.recorded().len(), 2);
+    }
+
+    #[test]
+    fn a_recorded_request_is_viewed_with_this_designs_tool_names() {
+        let gateway = gateway(WireFormat::Responses, vec![message("one")]);
+        let body = json!({ "model": "m", "input": [
+            { "type": "function_call", "call_id": "c1", "name": "finish_task", "arguments": "{}" },
+            { "type": "function_call_output", "call_id": "c1", "output": "done" },
+        ], "tools": [{ "type": "function", "name": "delegate_task", "description": "" }] });
+        post(&gateway, "/v1/responses", &body);
+        let view = gateway.recorded()[0].view(gateway.names()).unwrap();
+        assert_eq!(view.tool_names(), ["delegate"]);
+        assert_eq!(
+            view.items[1],
+            Item::Output {
+                of: Some(0),
+                tool: Some("finish".into()),
+                text: "done".into()
+            }
+        );
+    }
+}

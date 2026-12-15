@@ -1,0 +1,630 @@
+//! The kit's tool endpoint: a server of the external tools protocol
+//! (TOOL-39 to TOOL-46) that records the requests it receives and returns
+//! the outcomes a scenario states.
+//!
+//! Every body is a type of the records crate. The secret travels in the
+//! `authorization` header as a bearer token: TOOL-41 says that every request
+//! carries the secret and names no header, and [`SECRET_HEADER`] is the one
+//! place the kit states its choice.
+
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+use harness_records::{
+    CallId, CallRequest, Class, Disposition, EndpointError, Health, ToolDescriptor, ToolList,
+    ToolName, ToolOutcome,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::http::{Address, Bind, Handler, Reply, Request, Response, Server};
+
+/// The header that carries an endpoint's secret.
+pub const SECRET_HEADER: &str = "authorization";
+
+/// What precedes the secret in [`SECRET_HEADER`].
+pub const SECRET_SCHEME: &str = "Bearer ";
+
+/// How long `GET /calls/{id}` waits for a pending call before it returns
+/// the pending outcome again.
+const PENDING_WAIT: Duration = Duration::from_secs(20);
+
+/// The outcome a scenario states for one call of a tool.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptedOutcome {
+    /// The tool.
+    pub tool: ToolName,
+    /// The outcome `POST /calls` returns.
+    pub outcome: ToolOutcome,
+    /// For an outcome that is pending: what the call resolves to when the
+    /// scenario resolves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then: Option<ToolOutcome>,
+}
+
+/// A scenario's statement of one tool endpoint: its tools, and the outcome
+/// of each call.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointScript {
+    /// The endpoint's name, which is the name of its provider's entry in
+    /// the profile.
+    pub name: String,
+    /// The secret the endpoint requires.
+    pub secret: String,
+    /// The descriptors `GET /tools` returns.
+    pub tools: Vec<ToolDescriptor>,
+    /// The descriptors `GET /tools` returns from its second request on,
+    /// where they differ (TOOL-42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later_tools: Option<Vec<ToolDescriptor>>,
+    /// What `GET /health` returns. Absent means reachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
+    /// The outcomes. The first call of a tool gets the tool's first entry,
+    /// the second its second, and a call past the last entry gets the last
+    /// one again.
+    #[serde(default)]
+    pub calls: Vec<ScriptedOutcome>,
+}
+
+/// One request the endpoint received.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Received {
+    /// The method.
+    pub method: String,
+    /// The request target.
+    pub target: String,
+    /// The headers as they arrived.
+    pub headers: Vec<(String, String)>,
+    /// The whole body.
+    pub body: Vec<u8>,
+    /// Whether the request carried the endpoint's secret.
+    pub authorized: bool,
+    /// When the request arrived, from the start of the endpoint.
+    pub arrived: Duration,
+    /// When its response left.
+    pub left: Option<Duration>,
+}
+
+impl Received {
+    /// The body as a call request, for a `POST /calls`.
+    pub fn call(&self) -> Option<CallRequest> {
+        (self.method == "POST" && self.target == "/calls")
+            .then(|| serde_json::from_slice(&self.body).ok())
+            .flatten()
+    }
+}
+
+struct Call {
+    tool: ToolName,
+    outcome: ToolOutcome,
+    then: Option<ToolOutcome>,
+    canceled: bool,
+}
+
+#[derive(Default)]
+struct State {
+    received: Vec<Received>,
+    problems: Vec<String>,
+    /// The calls the endpoint holds, by identifier.
+    calls: BTreeMap<CallId, Call>,
+    /// The identifiers in the order their first request arrived.
+    order: Vec<CallId>,
+    /// How many calls of each tool have been given an outcome.
+    served: BTreeMap<ToolName, usize>,
+    tool_lists: usize,
+}
+
+struct Shared {
+    script: EndpointScript,
+    started: Instant,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A handler that panicked has already failed its test, and the
+        // state it left is still the record of what arrived.
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn authorized(&self, request: &Request) -> bool {
+        request
+            .header(SECRET_HEADER)
+            .and_then(|value| value.strip_prefix(SECRET_SCHEME))
+            .is_some_and(|secret| secret == self.script.secret)
+    }
+}
+
+fn class(name: &str) -> Class {
+    Class::new(name).expect("the kit writes a class in the form the records crate states")
+}
+
+fn refusal(status: u16, class_name: &str, message: &str) -> Response {
+    let error = EndpointError {
+        class: class(class_name),
+        message: message.into(),
+    };
+    Response::json(
+        status,
+        &serde_json::to_value(error).expect("an endpoint error encodes as JSON"),
+    )
+}
+
+fn body<T: Serialize>(value: &T) -> Response {
+    Response::json(
+        200,
+        &serde_json::to_value(value).expect("a record of the external tools protocol encodes"),
+    )
+}
+
+fn is_pending(outcome: &ToolOutcome) -> bool {
+    matches!(outcome.disposition, Disposition::Pending { .. })
+}
+
+impl Shared {
+    fn start_call(&self, state: &mut State, request: &Request) -> Response {
+        let call: CallRequest = match serde_json::from_slice(&request.body) {
+            Ok(call) => call,
+            Err(error) => {
+                let problem = format!("a call request does not decode: {error}");
+                state.problems.push(problem.clone());
+                return refusal(400, "invalid", &problem);
+            }
+        };
+        let id = call.context.call.clone();
+        if let Some(held) = state.calls.get(&id) {
+            // The same identifier again is the same call: its effect has
+            // happened once, and its outcome is the one held (TOOL-2).
+            return body(&held.outcome);
+        }
+        let entries: Vec<&ScriptedOutcome> = self
+            .script
+            .calls
+            .iter()
+            .filter(|entry| entry.tool == call.tool)
+            .collect();
+        let served = state.served.entry(call.tool.clone()).or_default();
+        let Some(entry) = entries.get(*served).or(entries.last()) else {
+            let problem = format!(
+                "the endpoint `{}` was sent a call of `{}`, and the scenario states no outcome for it",
+                self.script.name,
+                call.tool.as_str()
+            );
+            state.problems.push(problem.clone());
+            return refusal(404, "not-found", &problem);
+        };
+        *served += 1;
+        state.calls.insert(
+            id.clone(),
+            Call {
+                tool: call.tool,
+                outcome: entry.outcome.clone(),
+                then: entry.then.clone(),
+                canceled: false,
+            },
+        );
+        state.order.push(id);
+        body(&entry.outcome)
+    }
+}
+
+impl Handler for Shared {
+    fn handle(&self, request: Request) -> Reply {
+        let authorized = self.authorized(&request);
+        let mut state = self.lock();
+        let index = state.received.len();
+        state.received.push(Received {
+            method: request.method.clone(),
+            target: request.target.clone(),
+            headers: request.headers.clone(),
+            body: request.body.clone(),
+            authorized,
+            arrived: self.started.elapsed(),
+            left: None,
+        });
+        self.changed.notify_all();
+        let call_id = request
+            .path()
+            .strip_prefix("/calls/")
+            .map(|id| CallId(id.to_owned()));
+        let response = if !authorized {
+            refusal(
+                401,
+                "authority",
+                "The request does not carry the endpoint's secret.",
+            )
+        } else {
+            match (request.method.as_str(), request.path(), call_id) {
+                ("GET", "/tools", _) => {
+                    state.tool_lists += 1;
+                    let tools = match &self.script.later_tools {
+                        Some(later) if state.tool_lists > 1 => later.clone(),
+                        _ => self.script.tools.clone(),
+                    };
+                    body(&ToolList { tools })
+                }
+                ("GET", "/health", _) => body(&self.script.health.clone().unwrap_or(Health {
+                    reachable: true,
+                    detail: None,
+                })),
+                ("POST", "/calls", _) => self.start_call(&mut state, &request),
+                ("GET", _, Some(id)) => {
+                    state = self
+                        .changed
+                        .wait_timeout_while(state, PENDING_WAIT, |state| {
+                            state
+                                .calls
+                                .get(&id)
+                                .is_some_and(|call| is_pending(&call.outcome) && !call.canceled)
+                        })
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0;
+                    match state.calls.get(&id) {
+                        Some(call) => body(&call.outcome),
+                        None => refusal(404, "not-found", "The endpoint holds no such call."),
+                    }
+                }
+                ("DELETE", _, Some(id)) => match state.calls.get_mut(&id) {
+                    Some(call) => {
+                        call.canceled = true;
+                        Response::empty(204)
+                    }
+                    None => refusal(404, "not-found", "The endpoint holds no such call."),
+                },
+                _ => {
+                    let problem = format!(
+                        "the endpoint `{}` was sent {} {}, which is no request of the external tools protocol",
+                        self.script.name, request.method, request.target
+                    );
+                    state.problems.push(problem.clone());
+                    refusal(404, "unsupported", &problem)
+                }
+            }
+        };
+        state.received[index].left = Some(self.started.elapsed());
+        self.changed.notify_all();
+        Reply::Respond(response)
+    }
+}
+
+/// A running tool endpoint.
+pub struct Endpoint {
+    server: Server,
+    shared: Arc<Shared>,
+}
+
+impl Endpoint {
+    /// Starts an endpoint at `bind` that serves `script`.
+    pub fn start(script: EndpointScript, bind: Bind) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            script,
+            started: Instant::now(),
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+        });
+        let server = Server::start(bind, shared.clone())?;
+        Ok(Self { server, shared })
+    }
+
+    /// The endpoint's name.
+    pub fn name(&self) -> &str {
+        &self.shared.script.name
+    }
+
+    /// Where the endpoint listens.
+    pub fn address(&self) -> &Address {
+        self.server.address()
+    }
+
+    /// Every request received so far, in the order they arrived.
+    pub fn received(&self) -> Vec<Received> {
+        self.shared.lock().received.clone()
+    }
+
+    /// Each request the scenario did not expect, as a sentence. A scenario
+    /// with any has failed.
+    pub fn problems(&self) -> Vec<String> {
+        self.shared.lock().problems.clone()
+    }
+
+    /// The identifiers of the calls the endpoint holds, in the order their
+    /// first request arrived.
+    pub fn calls(&self) -> Vec<CallId> {
+        self.shared.lock().order.clone()
+    }
+
+    /// How many calls of `tool` took effect: one for each identifier, however
+    /// many times its request arrived.
+    pub fn effects(&self, tool: &str) -> usize {
+        let state = self.shared.lock();
+        state
+            .calls
+            .values()
+            .filter(|call| call.tool.as_str() == tool)
+            .count()
+    }
+
+    /// Whether the harness canceled the call `id`.
+    pub fn canceled(&self, id: &CallId) -> bool {
+        self.shared
+            .lock()
+            .calls
+            .get(id)
+            .is_some_and(|call| call.canceled)
+    }
+
+    /// Gives the pending call `id` the outcome the scenario states for it,
+    /// so that a request that waits on it returns. Returns whether the call
+    /// was pending and the scenario states what it resolves to.
+    pub fn resolve(&self, id: &CallId) -> bool {
+        let mut state = self.shared.lock();
+        let resolved = match state.calls.get_mut(id) {
+            Some(call) if is_pending(&call.outcome) => match call.then.take() {
+                Some(outcome) => {
+                    call.outcome = outcome;
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        self.shared.changed.notify_all();
+        resolved
+    }
+
+    /// Forgets every call the endpoint holds, as an endpoint whose time for
+    /// repeating a call has passed does (TOOL-12).
+    pub fn forget(&self) {
+        let mut state = self.shared.lock();
+        state.calls.clear();
+        self.shared.changed.notify_all();
+    }
+
+    /// Waits until `count` requests have arrived. Returns whether they did
+    /// before `limit` passed.
+    pub fn wait_for_requests(&self, count: usize, limit: Duration) -> bool {
+        let state = self.shared.lock();
+        let (_state, waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, limit, |state| state.received.len() < count)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !waited.timed_out()
+    }
+}
+
+/// Reads a JSON document of the records crate from this crate's own text,
+/// for a fixture a test or the reference scenario builds.
+pub fn decode<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).expect("the fixture is a document of the records crate")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        http::{Response, send},
+        temp::TempDir,
+    };
+    use serde_json::json;
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    fn descriptor(name: &str, effect: &str) -> ToolDescriptor {
+        decode(json!({
+            "name": name,
+            "title": name,
+            "description": format!("The kit's tool {name}."),
+            "input_schema": { "type": "object" },
+            "effect": effect,
+            "concurrent": false,
+            "runs_in": "service",
+        }))
+    }
+
+    fn ok(text: &str) -> ToolOutcome {
+        decode(json!({
+            "disposition": { "state": "ok" },
+            "view": { "text": [{ "text": text }] },
+            "label": { "confidentiality": [], "integrity": [] },
+        }))
+    }
+
+    fn script() -> EndpointScript {
+        EndpointScript {
+            name: "bakery".into(),
+            secret: "kit-secret".into(),
+            tools: vec![
+                descriptor("list_flavors", "read"),
+                descriptor("confirm_order", "change"),
+            ],
+            later_tools: Some(vec![descriptor("list_flavors", "read")]),
+            health: None,
+            calls: vec![
+                ScriptedOutcome {
+                    tool: ToolName::new("list_flavors").unwrap(),
+                    outcome: ok("rye"),
+                    then: None,
+                },
+                ScriptedOutcome {
+                    tool: ToolName::new("list_flavors").unwrap(),
+                    outcome: ok("spelt"),
+                    then: None,
+                },
+                ScriptedOutcome {
+                    tool: ToolName::new("confirm_order").unwrap(),
+                    outcome: decode(
+                        json!({ "disposition": { "state": "pending", "on": "person" } }),
+                    ),
+                    then: Some(ok("confirmed")),
+                },
+            ],
+        }
+    }
+
+    fn start() -> Endpoint {
+        Endpoint::start(script(), Bind::Loopback).unwrap()
+    }
+
+    fn ask(endpoint: &Endpoint, method: &str, target: &str, body: &[u8]) -> Response {
+        send(
+            endpoint.address(),
+            method,
+            target,
+            &[(SECRET_HEADER, "Bearer kit-secret")],
+            body,
+        )
+        .unwrap()
+    }
+
+    fn call(id: &str, tool: &str) -> Vec<u8> {
+        json!({
+            "context": {
+                "call": id,
+                "session": "ses_1",
+                "run": "run_1",
+                "ceiling": { "confidentiality": [], "integrity": [] },
+                "conversation": { "confidentiality": [], "integrity": [] },
+                "deadline": 1,
+            },
+            "tool": tool,
+            "input": {},
+            "caller": { "shop": "north" },
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(response: &Response) -> T {
+        serde_json::from_slice(&response.bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_request_without_the_secret_is_refused_and_recorded() {
+        let endpoint = start();
+        let none = send(endpoint.address(), "GET", "/tools", &[], b"").unwrap();
+        let wrong = send(
+            endpoint.address(),
+            "GET",
+            "/tools",
+            &[(SECRET_HEADER, "Bearer other")],
+            b"",
+        )
+        .unwrap();
+        assert_eq!((none.status, wrong.status), (401, 401));
+        let error: EndpointError = read(&none);
+        assert_eq!(error.class.as_str(), "authority");
+        let received = endpoint.received();
+        assert_eq!(received.len(), 2);
+        assert!(received.iter().all(|request| !request.authorized));
+    }
+
+    #[test]
+    fn the_tools_and_the_health_are_records_of_the_protocol() {
+        let endpoint = start();
+        let first: ToolList = read(&ask(&endpoint, "GET", "/tools", b""));
+        let second: ToolList = read(&ask(&endpoint, "GET", "/tools", b""));
+        assert_eq!(first.tools.len(), 2);
+        assert_eq!(second.tools.len(), 1);
+        let health: Health = read(&ask(&endpoint, "GET", "/health", b""));
+        assert!(health.reachable);
+    }
+
+    #[test]
+    fn each_call_of_a_tool_gets_the_next_outcome_and_the_last_repeats() {
+        let endpoint = start();
+        let texts: Vec<ToolOutcome> = ["c1", "c2", "c3"]
+            .iter()
+            .map(|id| read(&ask(&endpoint, "POST", "/calls", &call(id, "list_flavors"))))
+            .collect();
+        assert_eq!(texts[0], ok("rye"));
+        assert_eq!(texts[1], ok("spelt"));
+        assert_eq!(texts[2], ok("spelt"));
+        assert_eq!(endpoint.effects("list_flavors"), 3);
+        let request = endpoint.received()[0].call().unwrap();
+        assert_eq!(request.context.call.as_str(), "c1");
+        assert_eq!(request.caller.unwrap()["shop"], "north");
+    }
+
+    #[test]
+    fn a_call_sent_twice_under_one_identifier_takes_effect_once() {
+        let endpoint = start();
+        let first: ToolOutcome = read(&ask(
+            &endpoint,
+            "POST",
+            "/calls",
+            &call("c1", "list_flavors"),
+        ));
+        let again: ToolOutcome = read(&ask(
+            &endpoint,
+            "POST",
+            "/calls",
+            &call("c1", "list_flavors"),
+        ));
+        assert_eq!(first, again);
+        assert_eq!(endpoint.effects("list_flavors"), 1);
+        assert_eq!(endpoint.received().len(), 2);
+        let held: ToolOutcome = read(&ask(&endpoint, "GET", "/calls/c1", b""));
+        assert_eq!(held, first);
+        endpoint.forget();
+        assert_eq!(ask(&endpoint, "GET", "/calls/c1", b"").status, 404);
+    }
+
+    #[test]
+    fn a_pending_call_returns_its_outcome_when_the_scenario_resolves_it() {
+        let endpoint = Arc::new(start());
+        let pending: ToolOutcome = read(&ask(
+            &endpoint,
+            "POST",
+            "/calls",
+            &call("c1", "confirm_order"),
+        ));
+        assert!(is_pending(&pending));
+        let waiting = std::thread::spawn({
+            let endpoint = endpoint.clone();
+            move || ask(&endpoint, "GET", "/calls/c1", b"")
+        });
+        assert!(endpoint.wait_for_requests(2, LIMIT));
+        assert!(endpoint.resolve(&CallId("c1".into())));
+        let outcome: ToolOutcome = read(&waiting.join().unwrap());
+        assert_eq!(outcome, ok("confirmed"));
+        assert!(!endpoint.resolve(&CallId("c1".into())));
+    }
+
+    #[test]
+    fn a_canceled_call_is_recorded_as_canceled() {
+        let endpoint = start();
+        ask(&endpoint, "POST", "/calls", &call("c1", "confirm_order"));
+        assert_eq!(ask(&endpoint, "DELETE", "/calls/c1", b"").status, 204);
+        assert!(endpoint.canceled(&CallId("c1".into())));
+        assert_eq!(ask(&endpoint, "DELETE", "/calls/other", b"").status, 404);
+    }
+
+    #[test]
+    fn a_call_the_scenario_states_no_outcome_for_fails_the_scenario() {
+        let endpoint = start();
+        let response = ask(&endpoint, "POST", "/calls", &call("c1", "bake"));
+        assert_eq!(response.status, 404);
+        assert!(endpoint.problems()[0].contains("states no outcome"));
+        assert_eq!(ask(&endpoint, "POST", "/other", b"").status, 404);
+        assert_eq!(endpoint.problems().len(), 2);
+    }
+
+    #[test]
+    fn the_endpoint_serves_a_unix_socket() {
+        let directory = TempDir::new("endpoint").unwrap();
+        let endpoint = Endpoint::start(script(), Bind::Unix(directory.path().join("e"))).unwrap();
+        let list: ToolList = read(&ask(&endpoint, "GET", "/tools", b""));
+        assert_eq!(list.tools[0].name.as_str(), "list_flavors");
+    }
+}
