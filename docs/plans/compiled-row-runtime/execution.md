@@ -131,6 +131,7 @@ of the specification is named neither by a work package nor here.
 | T-LANG-16 | M11.1, with its parity harness, for the four workloads. M11.7 for each other pattern on the owner's list. |
 | T-LANG-17 | The language lane's L.11 for the compile errors, and M8.2 for the bakery example in a browser |
 | T-LANG-23 | The language lane's L.11 for the compile errors, L.7 for plain evaluation, and M7.6 for the plan's wishes |
+| T-LANG-24 | The language lane's L.11 for the compile errors, M5.11 for a site owned by an instance, M7.6 for the lowering, and M8.2 for the slot in a browser |
 | T-LANG-22 | The language lane's L.11 for the compile errors, M7.6 for the events through an input, and M8.2 for the button in a browser |
 | T-VIEW-25 | M4.7 for the operator, and M7.3 for the lowering of `concat` and of a spread |
 | T-PLAN-23 | M1.1 |

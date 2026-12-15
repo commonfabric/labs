@@ -241,7 +241,8 @@ A template holds:
   value of the view: while it is false the element sends no event for
   the binding;
 - _applications_ of other patterns, each resolved to that pattern's plan with
-  its inputs bound.
+  its inputs bound, or, for a pattern reference, to the plan the reference
+  names when the site runs (PLAN-88).
 
 - **CLIENT-27.** Every hole names a column of its view's row type, and the
   plan verifier checks the name and the type. Two holes that show different

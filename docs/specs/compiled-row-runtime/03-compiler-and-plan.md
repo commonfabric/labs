@@ -199,7 +199,7 @@ struct Plan {
 | Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
 | Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
-| Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
+| Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
 | Policies | The portable policy representation of every declaration | The kernel |
 | Label derivations | For each operator output column, each element's existence, each handler write, each effect request, and each function result: an expression over the labels of its inputs | The verifier, the executor |
 | Interface | What the plan exports and what it costs | Binding, installation, the gates |
@@ -272,6 +272,11 @@ struct Plan {
   runs, which the space holds already (DATA-72). The verifier checks the
   site against its own stated interface, and the core checks the named
   plan against that interface when the site first applies it (DATA-74).
+  A site is applied per row of a query, or once, where its owner is the
+  instance. It states where it reads the reference: an input, a field of
+  the instance's state, or a field of the row. The verifier rejects a
+  site whose reference is computed, and one that supplies an input or
+  reads an export its interface does not state.
 
 #### Queries
 
@@ -368,6 +373,7 @@ an `Apply`.
 | A call of an input typed as a function from parameters to rows | `Input`, with the arguments as its parameters |
 | A read of a collection whose type is an interface (LANG-62) | `Members`, with the interface |
 | `rows.map((row) => <row.kind ... />)`, where `row.kind` is a pattern reference | `PerRowRef`, with the site's interface (LANG-89) |
+| `<state.editor ... />` outside a `map`, and a call of a pattern reference in a pattern function | `ApplyRef`, with the site's interface (LANG-89) |
 | A read of rows typed `RequiresIntegrity<T, R>` | The read's row mode, with `label.meets` deciding which rows are withheld (LANG-91, LABEL-92) |
 | A guard such as `isPending(x)` or `hasIntegrity<R>(x)` | A guarded input of the computation (VIEW-81) |
 | `rows.flatMap(f)`, where `f` reads only its row | `Map` that gives one row per element of `f`'s result, each with a sub-key (DATA-41) |

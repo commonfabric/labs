@@ -239,7 +239,7 @@ code it tests.
 | Module | Tests | Count | Written in |
 | --- | --- | --- | --- |
 | [Targets and measurement](01-targets-and-measurement.md#tests) | `T-TGT-1` to `T-TGT-13` | 13 | M0, and the benchmark work package of each milestone |
-| [Pattern language](02-pattern-language.md#tests) | `T-LANG-1` to `T-LANG-23` | 23 | The language lane, then M7, M8 for the example in a browser, and M11 for parity |
+| [Pattern language](02-pattern-language.md#tests) | `T-LANG-1` to `T-LANG-24` | 24 | The language lane, then M7, M8 for the example in a browser, and M11 for parity |
 | [Compiler and plan](03-compiler-and-plan.md#tests) | `T-PLAN-1` to `T-PLAN-24` | 24 | The language lane for the checker and the static flow check, M1 for the plan format, M7 for lowering |
 | [Core execution](04-core-execution.md#tests) | `T-CORE-1` to `T-CORE-17` | 17 | M1, M3 for the executor, and M5 for one item of a list (T-CORE-17) |
 | [Data model](05-data-model.md#tests) | `T-DATA-1` to `T-DATA-24` | 24 | M1 for identity, M2 for events, M5 for composition, M6 for wishes |
@@ -262,7 +262,7 @@ code it tests.
 | [Sharing and invitations](23-sharing-and-invitations.md#tests) | `T-SHARE-1` to `T-SHARE-12` | 12 | The contracts lane: C.10, and C.17 for the shipped protocols (T-SHARE-11) |
 | [Releases and following](25-releases-and-following.md#tests) | `T-FOLLOW-1` to `T-FOLLOW-16` | 16 | M11.9, with the statement vectors (T-FOLLOW-1) at C.1 and the commands (T-FOLLOW-16) at C.12 |
 
-There are 402 tests in all. The six tests of this module run for every
+There are 403 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules

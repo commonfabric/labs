@@ -720,11 +720,41 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   LANG-58). Each call makes a new instance. The result is a reference to
   the instance, typed by `Output`, and it is a member like any other of a
   collection typed by that interface (LANG-62).
-- **LANG-89.** In a view, a pattern reference read from a row is applied
-  as an element, as `rows.map((row) => <row.kind flavor={row.flavor} />)`.
-  It is a sub-pattern applied per row (LANG-54): no instance is made, and
-  its state belongs to the row, kept apart for each plan the row has
-  named.
+- **LANG-89.** In a view, a pattern reference is applied as an element.
+  The element is named by the path that reads the reference, as
+  `<state.editor text={draft} />` for an input and
+  `rows.map((row) => <row.kind flavor={row.flavor} />)` for a field of a
+  row, or by a `const` that holds what such a path reads. The reference
+  is an input of the pattern, a field of its state, or a field of a row.
+  The site is a sub-pattern (LANG-54), and no instance is made. Inside a
+  `map` its state belongs to the row. Anywhere else its state belongs to
+  the instance whose view applies it. In both, state is kept apart for
+  each site and for each plan the reference has named there (DATA-77). A
+  pattern function that reads the outputs or the verbs of what it applies
+  calls the reference with its remaining inputs, as
+  `const editor = state.editor({ text: draft })`. That applies it once in
+  the same way, and gives its outputs, its verbs, and its view, as
+  calling a pattern by its name does (LANG-58).
+- **LANG-119.** A site that applies a pattern reference is checked in
+  two parts. When the host is compiled, the site's interface is the
+  reference's type: the attributes are checked against `Input`, and the
+  host reads only what `Output` declares (LANG-109, PLAN-88). A reference
+  whose type includes `undefined` is narrowed before it is applied
+  (LANG-106), so an optional input that nothing binds applies nothing and
+  the host says what is shown in its place. An element with children is a
+  compile error, because a view value is not an input (LANG-52): a host
+  hands content over as a value, a reference, a verb reference
+  (LANG-111), or another pattern reference. When the site first applies a
+  plan, the core checks that plan against the site's interface
+  (DATA-74). A plan that fails leaves that one site unavailable with the
+  reason `error` (VIEW-79) and changes nothing else in the view. Each
+  element and each call is a site of its own, so two sites that read one
+  reference keep separate state. The pattern applied runs under its own
+  plan. Its handlers count that plan in their integrity and not the
+  host's, a write through an input the host passed is decided at commit
+  against what the host's reference requires (LABEL-46, LABEL-47), and
+  applying a reference lends it nothing (DATA-75). What the site shows
+  carries the reference's label in its existence (DATA-76).
 - **LANG-90.** The spellings `PatternRef` and `bind` are placeholders that
   [the language survey](#the-language-survey) settles. A handler applied
   to its state, as `rate({ ratings })`, stays the form for a handler, and
@@ -1233,6 +1263,21 @@ implementation plan sets out.
   pattern whose exports lack a field of `Output` each fail to compile, with
   the input or the field named. A row's reference applied as an element
   has state per row.
+- **T-LANG-24. A slot.** A composer pattern has an input typed
+  `PatternRef<{ text: Writable<string> }, { title: string }>`. It applies
+  the input as an element outside any list and reads `title` from a call
+  of it. Two hosts bind two editor patterns to the input, and the
+  composer's plan is the same bytes for both. Each editor keeps a
+  `PerSession` flag, and two sites that read the one reference keep
+  separate flags. A host changes its binding to the other editor and
+  back, and the first editor's flag is as it was left. An optional slot
+  that nothing binds shows the host's fallback, and applying it with no
+  narrowing fails to compile, as do an attribute the reference's `Input`
+  lacks and an element with children. A reference to a plan that exports
+  no `title` leaves that site unavailable with the reason `error` and the
+  rest of the view drawn. The editor's handler writes `text`, and the
+  write is refused at commit when the host passed the field with a
+  requirement the editor's plan does not carry.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored
