@@ -1289,3 +1289,44 @@ async fn agent_47_a_resumed_request_records_its_destinations_gap_once() {
         assert_eq!(resumed, whole, "{halt}");
     }
 }
+
+#[tokio::test]
+async fn agent_18_a_request_to_cancel_that_names_no_turn_or_run_is_refused_as_a_record() {
+    for (turn, run) in [(false, true), (true, false)] {
+        let mut world = World::new(profile(), vec![]);
+        let session = world.open("one").await;
+        world
+            .harness
+            .start(
+                &session,
+                TurnStart {
+                    parts: vec![part(PromptRole::Context, "wait")],
+                    ..TurnStart::default()
+                },
+            )
+            .await
+            .unwrap();
+        let stored = world.store.session(&session).unwrap().unwrap();
+        world
+            .store
+            .record(
+                &session,
+                vec![harness_store::NewEvent {
+                    time: harness_records::Timestamp(1000),
+                    turn: stored.turn.filter(|_| turn),
+                    run: stored.run.filter(|_| run),
+                    body: EventBody::CancelRequested(harness_records::event::CancelRequested {}),
+                    labels: None,
+                }],
+            )
+            .unwrap();
+        world.store.sync().await.unwrap();
+        world.restart(None);
+        world.harness.restore(&session, None).await.unwrap();
+
+        let refused = world.harness.drive(&session).await.unwrap_err();
+
+        assert_eq!(refused.boundary, Boundary::Store, "{turn} {run}");
+        assert!(world.script.seen().is_empty());
+    }
+}

@@ -193,6 +193,13 @@ impl RunState {
                 }
             }
             EventBody::ContextReplaced(_) => self.summary_attempts = 0,
+            // A request to cancel is of a turn's run, and one that names
+            // none is not a record the loop wrote (AGENT-18). The schema
+            // leaves the envelope's turn and run optional for every kind,
+            // so the loop checks it where it reads the event.
+            EventBody::CancelRequested(_) if event.turn.is_none() || event.run.is_none() => {
+                return Err("a request to cancel names no turn or no run".into());
+            }
             EventBody::CancelRequested(_) => self.cancel_requested = true,
             EventBody::Decision(Decision {
                 subject: Subject::ModelRequest(attempt),
