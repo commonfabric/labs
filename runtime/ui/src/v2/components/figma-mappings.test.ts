@@ -123,7 +123,6 @@ describe("figma mappings", () => {
       "cf-button.figma.ts",
       "cf-card.figma.ts",
       "cf-list-item.figma.ts",
-      "cf-tab-bar.figma.ts",
     ]);
     const problems = Object.fromEntries(
       [...mappings].map((
@@ -135,7 +134,6 @@ describe("figma mappings", () => {
       "cf-button.figma.ts": [],
       "cf-card.figma.ts": [],
       "cf-list-item.figma.ts": [],
-      "cf-tab-bar.figma.ts": [],
     });
   });
 

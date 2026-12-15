@@ -6,11 +6,6 @@
 
 import { expect } from "@std/expect";
 
-import {
-  $conn,
-  CellHandle,
-  type RuntimeClient,
-} from "@commonfabric/runtime-client";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
@@ -26,14 +21,12 @@ const element = (): Element =>
   new MockDoc("<!DOCTYPE html><html><body></body></html>").document
     .createElement("div") as unknown as Element;
 
-const runtime = { [$conn]: () => ({}) } as unknown as RuntimeClient;
-const piece = (id: `of:${string}`) =>
-  new CellHandle(runtime, {
-    id,
-    space: "did:key:piece",
-    scope: "space",
-    path: [],
-  });
+const piece = (id: `of:${string}`) => ({
+  id,
+  space: "did:key:piece" as const,
+  scope: "space" as const,
+  path: [],
+});
 
 /** Dispatches a context request for `context` on `target`, and returns it. */
 const request = (target: Element, context: unknown, callback: unknown) => {
@@ -84,7 +77,7 @@ describe("space-context", () => {
       providePieceBoundary(target, piece("of:first"));
       const heard: (string | undefined)[] = [];
       const unsubscribe = subscribePieceBoundary(target, (boundary) => {
-        heard.push(boundary?.cell.ref().id);
+        heard.push(boundary?.cell.id);
       });
 
       providePieceBoundary(target, piece("of:first"));
@@ -93,7 +86,7 @@ describe("space-context", () => {
       providePieceBoundary(target, piece("of:third"));
 
       expect(heard).toEqual(["of:first", "of:second"]);
-      expect(getPieceBoundary(target)?.cell.ref().id).toBe("of:third");
+      expect(getPieceBoundary(target)?.cell.id).toBe("of:third");
     });
   });
 
@@ -110,7 +103,7 @@ describe("space-context", () => {
       providePieceBoundary(target, piece("of:refused"));
 
       expect(getPieceBoundary(target, () => false)).toBeUndefined();
-      expect(getPieceBoundary(target, () => true)?.cell.ref().id).toBe(
+      expect(getPieceBoundary(target, () => true)?.cell.id).toBe(
         "of:refused",
       );
     });

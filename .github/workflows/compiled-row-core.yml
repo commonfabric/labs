@@ -15,17 +15,19 @@ on:
       - "patterns/**"
       - "runtime/transition/**"
       - "runtime/state-inspector/**"
-      - "runtime/fuse/row-mount/**"
-      - "runtime/runner/bench/server-controls/**"
+      - "runtime/fuse/**"
+      - "base/**"
+      - "runtime/runner/**"
+      - "runtime/memory/**"
+      - "runtime/piece/**"
+      - "runtime/html/**"
+      - "runtime/navigation/**"
+      - "runtime/pattern-index/**"
       - "tasks/check-row-patterns.ts"
       - "tasks/test-topology/compiled-row.ts"
       - ".github/row-binaryen/**"
-      - "base/api/cfc-authoring.ts"
-      - "runtime/html/src/jsx.d.ts"
       - "deno.jsonc"
       - "deno.lock"
-      - "base/pattern-language/**"
-      - "base/pattern-compiler/**"
       - "docs/specs/compiled-row-runtime/**"
       - "docs/specs/agent-harness/**"
       - "docs/plans/compiled-row-runtime/**"
@@ -58,7 +60,7 @@ jobs:
         with:
           cache: "false"
 
-      - name: Check host boundary (SERVER-6)
+      - name: 🔎 Check host boundary (SERVER-6)
         working-directory: .
         run: deno task check-host-boundary
 
@@ -75,7 +77,7 @@ jobs:
         working-directory: .
         run: |
           if git diff --quiet HEAD^1 HEAD -- bin/cf runtime/core runtime/row-client \
-            patterns runtime/transition runtime/state-inspector runtime/fuse/row-mount \
+            patterns runtime/transition runtime/state-inspector runtime/fuse \
             runtime/runner/bench/server-controls \
             tasks/check-row-patterns.ts tasks/test-topology/compiled-row.ts .github/row-binaryen \
             base/api/cfc-authoring.ts runtime/html/src/jsx.d.ts 'runtime/ui/src/v2/row-components*.ts' \
@@ -89,29 +91,29 @@ jobs:
             fi
           fi
 
-      - name: Install the workspace toolchain
+      - name: 🔧 Install the workspace toolchain
         if: &build steps.changes.outputs.unchanged != 'true'
         run: rustup show
 
-      - name: Check the catalog and results script
+      - name: 🔎 Check the catalog and results script
         if: *build
         run: |
           python3 -B check-test-catalog.py
           python3 -B -m unittest test_results.py floors/test_check_test_catalog.py
           python3 -B harness/records/read_examples.py
 
-      - name: Check formatting
+      - name: 🔎 Check formatting
         if: *build
         run: cargo fmt --all --check
 
-      - name: Check native and WebAssembly lints
+      - name: 🔎 Check native and WebAssembly lints
         if: *build
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --workspace --target wasm32-unknown-unknown --all-targets -- -D warnings
           cargo clippy --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --all-targets -- -D warnings
 
-      - name: Run native tests
+      - name: 🧪 Run native tests
         if: *build
         run: cargo test --locked --workspace
 
@@ -120,11 +122,11 @@ jobs:
         working-directory: .
         run: deno test -A --frozen base/pattern-language/test/table-parity.test.ts --shuffle=$(deno task -q test-seed)
 
-      - name: Compare both ABI builds and reject the UTF-16 mutant
+      - name: 🔎 Compare both ABI builds and reject the UTF-16 mutant
         if: *build
         run: bash tests/two_builds/run.sh
 
-      - name: Run WebAssembly tests
+      - name: 🧪 Run WebAssembly tests
         if: *build
         run: |
           cargo test --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --lib
@@ -142,12 +144,14 @@ jobs:
     steps:
       - *checkout
 
-      - name: Check for harness changes
+      - name: 🔎 Check for harness changes
         id: harness
         if: github.event_name == 'pull_request'
         working-directory: .
         run: |
           if git diff --quiet HEAD^1 HEAD -- runtime/cf-harness runtime/core/harness \
+            base runtime/runner runtime/memory runtime/piece runtime/html runtime/navigation \
+            runtime/row-client runtime/pattern-index runtime/state-inspector \
             runtime/core/Cargo.toml runtime/core/Cargo.lock deno.jsonc deno.lock \
             docs/specs/agent-harness 'docs/specs/compiled-row-runtime/2[6-9]-*.md' \
             .github/workflows/compiled-row-core.yml; then
@@ -160,7 +164,7 @@ jobs:
         with:
           cache: "false"
 
-      - name: Install the workspace toolchain
+      - name: 🔧 Install the workspace toolchain
         if: *kit
         run: rustup show
 
@@ -208,13 +212,13 @@ jobs:
         if: *browser
         run: deno task row-assets
 
-      - name: Check and execute compiled row patterns
+      - name: 🔎 Check and execute compiled row patterns
         if: *browser
         run: |
           deno task check-row-patterns
           runtime/core/target/debug/cf test patterns/ --seed "$(deno task -q test-seed)"
 
-      - name: Run native client browser and unit tests
+      - name: 🧪 Run native client browser and unit tests
         if: *browser
         run: |
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
@@ -272,7 +276,7 @@ jobs:
         if: *browser
         run: deno task row-assets
 
-      - name: Run transition, scale, inspector, mount, vector and compiler tests
+      - name: 🧪 Run transition, scale, inspector, mount, vector and compiler tests
         if: *browser
         run: |
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
@@ -296,11 +300,11 @@ jobs:
         with:
           cache: "false"
 
-      - name: Install the workspace toolchain
+      - name: 🔧 Install the workspace toolchain
         if: *build
         run: rustup show
 
-      - name: Enforce the CORE-17 browser startup budget
+      - name: 🔎 Enforce the CORE-17 browser startup budget
         if: *build
         run: |
           npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"

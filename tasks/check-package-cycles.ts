@@ -19,7 +19,7 @@
  * all — the list may only shrink, and an entry that has been fixed has to go.
  *
  * Scope is production source. A test reaches for whatever it needs to drive the
- * thing under test — a runner test starts a toolshed server, a package's own
+ * thing under test — a shell test starts the native server, a package's own
  * integration tests import the harness that runs them — and treating that as a
  * layering claim would collapse most of the workspace into one group and say
  * nothing. Excluded, therefore: any file under a `test`, `tests`, `integration`,
@@ -33,11 +33,8 @@
  * the same dependency, and the second is common enough here that ignoring it
  * would leave a hole. Which package a file or a specifier belongs to is decided
  * by the workspace member list rather than by the shape of the path, because
- * neither follows from the other. A member's directory name is not its package
- * name — `connectors/agents/connector` publishes
- * `@commonfabric/agents-connector` — and a member can sit several directories
- * below the directory holding its package, as that one does, so the longest
- * matching member owns a file rather than the first path segment.
+ * neither follows from the other. A member declares its own package name.
+ * The longest matching member path owns a file.
  *
  * A type-only import counts. It disappears before the code runs, so it cannot
  * deadlock a module graph, but it still means one package's source cannot be
@@ -89,12 +86,6 @@ export const ALLOWLIST: readonly AllowedCycle[] = [
       "memory's interfaces and runner's traversal takes the shared scope_key " +
       "vocabulary (resolveScopeKey) from @commonfabric/memory/v2.",
   },
-  {
-    packages: ["html", "runtime-client"],
-    reason: "html's main-thread applicator and debug helpers speak the " +
-      "runtime-client protocol, while runtime-client's protocol types and " +
-      "worker backend are defined in terms of html's VDOM operations.",
-  },
 ];
 
 const CODE_EXTENSIONS = new Set([".ts", ".tsx", ".mts"]);
@@ -138,10 +129,7 @@ export function extractSpecifiers(source: string): string[] {
  * with the package's parent directory removed, or undefined for a path in no
  * member.
  *
- * The longest matching member wins, because a member can sit inside another
- * member's package directory: `connectors/agents/connector` is its
- * own package, and a file of its own is not a file of anything named
- * `connectors`.
+ * The longest matching member wins when workspace members nest.
  */
 export function packageOfPath(
   path: string,

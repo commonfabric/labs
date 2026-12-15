@@ -1,7 +1,6 @@
 /** Shared cf-theme rendering with scalar bindings for row hosts. */
 
 import type { IframePresentation } from "@commonfabric/iframe-sandbox";
-import type { CellHandle } from "@commonfabric/runtime-client";
 import { ContextConsumer, provide } from "@lit/context";
 import { css, html } from "lit";
 import { property } from "lit/decorators.js";
@@ -29,7 +28,7 @@ import {
  * Usage:
  * <cf-theme .theme=${partialTheme}><slot/></cf-theme>
  *
- * The component unwraps CellHandle values inside a partial theme, merges the
+ * The component merges the
  * result over the enclosing `cf-theme`'s theme, or over the defaults when there
  * is none, provides it via context, and sets CSS custom properties on the host
  * so descendants pick up tokens. A nested instance sets only the properties
@@ -62,11 +61,6 @@ export class RowCFThemeProvider extends BaseElement {
     return this.theme;
   }
 
-  /** A cell host follows the handles its theme reaches. */
-  protected get themeCells(): Set<CellHandle<unknown>> {
-    return new Set();
-  }
-
   /** Partial or full theme object (pattern-style supported) */
   @property({ attribute: false })
   accessor theme: any = {};
@@ -83,12 +77,6 @@ export class RowCFThemeProvider extends BaseElement {
   @provide({ context: iframePresentationContext })
   @property({ attribute: false })
   accessor _guestPresentation: IframePresentation | null = null;
-
-  /**
-   * The cells the theme reaches while connected,
-   * each with the cancel of its subscription.
-   */
-  readonly #followed = new Map<CellHandle<unknown>, () => void>();
 
   /** The enclosing `cf-theme`'s theme, or `undefined` for an outermost one. */
   #enclosing: CFTheme | undefined;
@@ -115,7 +103,6 @@ export class RowCFThemeProvider extends BaseElement {
     // Reconnected elsewhere, it is outermost unless a provider answers again.
     this.#enclosing = undefined;
     super.connectedCallback();
-    this.#follow();
     if (this.hasUpdated) this._recomputeAndApply();
     // Re-resolve when user toggles theme preference (data-theme attribute)
     document.addEventListener(
@@ -127,7 +114,6 @@ export class RowCFThemeProvider extends BaseElement {
   override updated(changed: Map<string | number | symbol, unknown>) {
     super.updated(changed);
     if (changed.has("theme")) {
-      this.#follow();
       this._recomputeAndApply();
     }
   }
@@ -177,41 +163,8 @@ export class RowCFThemeProvider extends BaseElement {
     this._guestPresentation = next;
   }
 
-  /**
-   * Subscribes to the cells the theme reaches while the element is connected,
-   * and to nothing otherwise: to each it does not yet follow, cancelling the
-   * subscription to each it no longer reaches. A cell's change recomputes the
-   * theme and follows again, since its new value can reach other cells. A
-   * subscription hears nothing of the value it starts with, which the theme
-   * was computed from.
-   */
-  #follow(): void {
-    const cells = this.isConnected
-      ? this.themeCells
-      : new Set<CellHandle<unknown>>();
-    for (const [cell, cancel] of this.#followed) {
-      if (cells.has(cell)) continue;
-      cancel();
-      this.#followed.delete(cell);
-    }
-    for (const cell of cells) {
-      if (this.#followed.has(cell)) continue;
-      let started = false;
-      const changed = () => {
-        if (!started) {
-          started = true;
-          return;
-        }
-        this._recomputeAndApply();
-        this.#follow();
-      };
-      this.#followed.set(cell, cell.subscribe(changed, { onRefused: changed }));
-    }
-  }
-
   override disconnectedCallback(): void {
     super.disconnectedCallback();
-    this.#follow();
     if (this._mediaQuery) {
       this._mediaQuery.removeEventListener("change", this._onMediaChange);
       this._mediaQuery = undefined;

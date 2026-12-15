@@ -173,9 +173,6 @@ a line for each new document to the index below.
 - [`invoking-handlers-outside-a-pattern.md`](invoking-handlers-outside-a-pattern.md)
   — calling a handler stream from `RuntimeProcessor`, or from anywhere else
   outside a pattern body
-- [`host-embedding.md`](host-embedding.md) — the seams a host that is not the
-  labs shell may bind to when it mounts our components and patterns, each one
-  pinned by a test that goes red if the contract changes
 - [`multi-document-runtime-attachment.md`](multi-document-runtime-attachment.md)
   — one worker serving several documents: what each of them owns separately,
   what all of them share, why an attach asserting a different security context

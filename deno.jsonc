@@ -43,18 +43,10 @@
     "./runtime/piece",
     "./runtime/row-client",
     "./runtime/runner",
-    "./runtime/runtime-client",
     "./runtime/shell",
     "./runtime/state-inspector",
     "./runtime/transition",
-    "./runtime/toolshed",
     "./runtime/ui",
-    "./connectors/agents/connector",
-    "./connectors/agents/debug-view",
-    "./connectors/agents/host",
-    "./connectors/github/activity-view",
-    "./connectors/github/connector",
-    "./connectors/github/host",
     "./tasks",
     "./scripts"
   ],
@@ -76,7 +68,6 @@
     "check-ruling-markers": "deno run --allow-read --allow-run=git ./tasks/check-ruling-markers.ts",
     "check-host-boundary": "deno run --allow-read ./tasks/check-host-boundary.ts",
     "check-dependency-direction": "deno run --allow-read --allow-run=git ./tasks/check-dependency-direction.ts",
-    "cfcheck": "deno run -A ./tasks/cfcheck.ts",
     "row-assets": "deno run -A --frozen runtime/shell/scripts/row-assets.ts",
     "bench-row-demos": "deno run -A --frozen runtime/row-client/scripts/bench-demos.ts",
     "check-row-patterns": "deno run -A --frozen ./tasks/check-row-patterns.ts",
@@ -94,18 +85,16 @@
     "fix-pattern-tiers": "deno run --allow-read --allow-write ./tasks/check-pattern-tiers.ts --write",
     "refresh-fabrichat-rehearsal": "deno run --allow-read --allow-write=patterns/integration/fixtures/fabrichat-update-rehearsal --allow-run=git ./tasks/refresh-fabrichat-rehearsal.ts",
     "check-skill-facts": "deno run --allow-read --allow-run=git ./tasks/check-skill-facts.ts",
-    "check-address-examples": "deno run --allow-read --allow-run=git ./tasks/check-address-examples.ts",
+    "check-address-examples": "deno run --allow-read --allow-run=git --allow-env ./tasks/check-address-examples.ts",
     "check-cfc-correspondence": "deno run --allow-read --allow-env --allow-run=git ./tasks/check-cfc-correspondence.ts",
     // Reads a specs checkout through git at a named revision and writes the
     // snapshot the gate above reads; the public build never runs it.
-    "cfc-spec-snapshot": "deno run --allow-read --allow-write=runtime/runner/src/cfc/kernel --allow-run=git --allow-env=CF_SPECS_DIR,HOME ./tasks/cfc-spec-snapshot.ts",
+    "cfc-spec-snapshot": "deno run --allow-read --allow-write=tasks/spec-snapshot.json --allow-run=git --allow-env=CF_SPECS_DIR,HOME ./tasks/cfc-spec-snapshot.ts",
     "check-completion-slots": "cd runtime/core && cargo test --locked -p commonfabric-core-cf --bin cf surface::completion_slots -- --exact",
     "check-command-docs": "cd runtime/core && cargo test --locked -p commonfabric-core-cf --bin cf surface::command_docs -- --exact",
     // Reports the docs/ link graph; --allow-write serves its --out flag.
     "docs-links": "deno run --allow-read --allow-write ./scripts/docs-links.ts",
     "cf": "ROOT=\"$(pwd)\" && cd \"$INIT_CWD\" && \"$ROOT/bin/cf\"",
-    "agents-host": "deno run -A ./connectors/agents/host/main.ts",
-    "github-host": "deno run -A ./connectors/github/host/main.ts",
     "test": "./tasks/workspace-tests.ts",
     // The seed each `deno test` in the workspace shuffles by. Every test
     // task substitutes this task's output into its own `--shuffle`, which
@@ -122,9 +111,7 @@
     "install-cf": "./scripts/install-cf.sh",
     "initialize-db": "deno run --allow-env --allow-read --allow-write --allow-ffi --allow-net=github.com,release-assets.githubusercontent.com,jsr.io runtime/memory/scripts/initialize-db.ts",
     "integration": "./tasks/integration.ts",
-    "demo": "./tasks/demo.ts",
-    "dashboard": "deno run --allow-net --allow-run=deno,git --allow-read --allow-write --allow-env dashboard/server.ts",
-    "profile": "./scripts/restart-local-dev.sh --inspect-brk"
+    "dashboard": "deno run --allow-net --allow-run=deno,git --allow-read --allow-write --allow-env dashboard/server.ts"
   },
   "compilerOptions": {
     "jsx": "react-jsx",
@@ -203,12 +190,7 @@
       // Generated, and its bytes are compared with what generates it.
       "base/data-model/test/fixtures/fvj1-conformance.json",
       "base/data-model/test/fixtures/hash-conformance.json",
-      "runtime/ui/src/v2/components/cf-chart/cf-chart.ts",
-      "runtime/ui/src/v2/components/cf-chart/lib/axes.ts",
-      "runtime/ui/src/v2/components/cf-chart/lib/render.ts",
       "runtime/ui/src/v2/components/cf-toggle/cf-toggle.ts",
-      "runtime/ui/src/v2/components/cf-checkbox/cf-checkbox.ts",
-      "runtime/ui/src/v2/components/cf-select/cf-select.ts",
       "docs/history/"
     ]
   },
@@ -234,7 +216,6 @@
     "@std/path": "jsr:@std/path@^1.1.6",
     "@std/testing": "jsr:@std/testing@^1.0.19",
     "@std/ulid": "jsr:@std/ulid@^1.0.0",
-    "dagre": "npm:dagre@^0.8.5",
     "hash-wasm": "npm:hash-wasm@^4.12.0",
     "lit": "npm:lit@^3.3.3",
     "multiformats": "npm:multiformats@^14.0.4",

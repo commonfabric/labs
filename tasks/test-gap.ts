@@ -32,7 +32,6 @@ import {
 import { pinShuffleSeed } from "@commonfabric/test-support/shuffle";
 import { maxOf } from "@commonfabric/collections/math";
 import {
-  cachedBinaries,
   CAPABILITIES,
   type Capability,
   type CapabilityId,
@@ -84,7 +83,6 @@ import {
   testTitle,
 } from "./test-summary.ts";
 import { loadTopology, type Suite } from "./test-topology.ts";
-import { BUILDING_SUITE } from "./test-topology/binaries.ts";
 import { changeReach, MODULE_EXTENSIONS } from "./typecheck.ts";
 
 /**
@@ -330,8 +328,7 @@ export async function machineLacks(
 /**
  * What opening each capability a run on a workstation opens is projected to
  * take, by the manifest's cost model: what a lane is charged for opening
- * it, and, for one that builds a binary, what the test building that binary
- * takes, since such a run builds it afresh where a lane mostly restores it.
+ * it.
  */
 export function setupCosts(manifest: Manifest): Map<CapabilityId, number> {
   const costs = new Map<CapabilityId, number>();
@@ -342,17 +339,6 @@ export function setupCosts(manifest: Manifest): Map<CapabilityId, number> {
         ? 0
         : manifest.calibration.setupCost[id] ?? 0,
     );
-  }
-  for (const entry of manifest.entries) {
-    for (const [id, capability] of CAPABILITIES) {
-      if (capability.builds === undefined) continue;
-      if (
-        entry.suite === BUILDING_SUITE[capability.builds] &&
-        entry.unit === cachedBinaries()[capability.builds].build
-      ) {
-        costs.set(id, (costs.get(id) ?? 0) + entry.cost);
-      }
-    }
   }
   return costs;
 }

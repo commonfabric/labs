@@ -2,9 +2,7 @@
  * Where the repository keeps its packages.
  *
  * A package is a directory directly under one of {@link PACKAGE_PARENTS}, or
- * one of {@link TOP_LEVEL_PACKAGES}. A package is usually one workspace
- * member, but it can hold several: `connectors` holds one member for each part
- * of each connector.
+ * one of {@link TOP_LEVEL_PACKAGES}.
  */
 
 import { existsSync } from "@std/fs/exists";
@@ -17,7 +15,6 @@ export const ROW_PATTERNS_DIR = "patterns";
 
 /** The packages that sit at the top level of the repository. */
 export const TOP_LEVEL_PACKAGES = [
-  "connectors",
   "dashboard",
   ROW_PATTERNS_DIR,
 ] as const;
@@ -50,7 +47,7 @@ export function packageDirOf(path: string): string | undefined {
 /**
  * A path with its package's parent directory removed. Test records name a
  * workspace member this way: `runtime/runner` is `runner`. A path below no
- * parent directory, such as `connectors/agents/host`, is returned unchanged.
+ * parent directory, such as `dashboard`, is returned unchanged.
  */
 export function withoutPackageParent(path: string): string {
   const parent = PACKAGE_PARENTS.find((dir) => path.startsWith(`${dir}/`));

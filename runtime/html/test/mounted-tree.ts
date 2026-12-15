@@ -4,10 +4,9 @@
  */
 
 import type { Cell } from "@commonfabric/runner";
-import type { CellRef } from "@commonfabric/runtime-client";
 import { clock } from "@commonfabric/test-support/fake-clock";
 
-import type { VDomOp } from "../src/vdom-ops.ts";
+import type { CellRef, VDomOp } from "../src/vdom-ops.ts";
 import { WorkerReconciler } from "../src/worker/reconciler.ts";
 import type {
   WorkerReconcilerOptions,

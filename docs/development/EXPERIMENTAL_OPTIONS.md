@@ -37,7 +37,7 @@ was last checked against the code.
 | [`readerSchemaPrecedence`](#readerschemaprecedence)                         | `EXPERIMENTAL_READER_SCHEMA_PRECEDENCE` env, or `RuntimeOptions.experimental`                                                                   | on                                                                                   | Robin McCollum (#6338)                                | graduate to unconditional behavior, then delete flag                                                                                                                                                                              | implemented, on by default                                                      |
 | [`viewScopedReplication` / `webViewScopedReplication`](#viewscopedreplication--webviewscopedreplication) | `EXPERIMENTAL_VIEW_SCOPED_REPLICATION` / `EXPERIMENTAL_WEB_VIEW_SCOPED_REPLICATION`, or `RuntimeOptions.experimental`; the shell adopts both from its deployment, and an explicit build define overrides it | on for a web client under server execution, no effect without it; web inherits global | Bernhard Seefeld (2026-09-09) | validate view selection and guarded previews, then graduate per client class | experimental, on by default under server execution |
 | [`viewScopedReplicationV1`](#viewscopedreplicationv1) | Memory hello capability | available when server execution is on | Bernhard Seefeld (2026-09-09) | retain as protocol negotiation until older clients and servers retire | optional capability |
-| [`serverExecution`](#serverexecution) | `EXPERIMENTAL_SERVER_EXECUTION` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment, and an explicit build define overrides it | **on** (`SERVER_EXECUTION_DEFAULT_ENABLED = true`; explicit `false` selects the other arm) | Bernhard Seefeld (#5339, server-execution v2 plan Phase 1 stage A; Phase 7 flip-ready #5849) | soak on main at the ON default, then delete the flag and OFF path | Serving stack and OW28 scoped compilation have direct coverage; the ON soak runs on main; the section's dated entries carry each flip; stable `default`/`opposite` CI roles keep both postures guarded and make a default flip data-only |
+| [`serverExecution`](#serverexecution) | `EXPERIMENTAL_SERVER_EXECUTION` env, or `RuntimeOptions.experimental` | **on** (`SERVER_EXECUTION_DEFAULT_ENABLED = true`; explicit `false` selects the other arm) | Bernhard Seefeld (#5339, server-execution v2 plan Phase 1 stage A; Phase 7 flip-ready #5849) | soak on main at the ON default, then delete the flag and OFF path | Serving stack and OW28 scoped compilation have direct coverage; the ON soak runs on main; the section's dated entries carry each flip; stable `default`/`opposite` CI roles keep both postures guarded and make a default flip data-only |
 | [`localSessionDocuments`](#localsessiondocuments) | `EXPERIMENTAL_LOCAL_SESSION_DOCUMENTS` env / shell build define, or `RuntimeOptions.experimental`; clients adopt the deployment value | off | Bernhard Seefeld (#8919) | validate local session semantics and performance, then graduate for client execution | implemented, opt-in; requires validation-only commit support |
 | [`sharedMemoryConnection`](#sharedmemoryconnection) | `EXPERIMENTAL_SHARED_MEMORY_CONNECTION` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment, and an explicit build define of the same name overrides it | off | Bernhard Seefeld (2026-09-29) | turn on once a deployment's routing serves a connection carrying several spaces, then delete the flag and the connection-per-space path | implemented, off by default |
 | [`localFold`](#localfold) | `EXPERIMENTAL_LOCAL_FOLD` env / shell build define, or `RuntimeOptions.experimental` | off | Robin McCollum (2026-10-14) | decide between the fold and reverting a refused derived write, then delete the flag and the losing arm | implemented, off by default |
@@ -95,8 +95,7 @@ are passed as `new Runtime({ experimental: { ... } })`. Each flag defaults to
 `cfcCommittedSubjectCandidates` default on;
 `serverExecution` resolves an unset flag to the ONE first-party default
 `SERVER_EXECUTION_DEFAULT_ENABLED` in the deployed-topology presets (the
-summary table above states its current value and its section carries the
-dated history), with an explicit value selecting either arm regardless (the
+summary table above states its current value), with an explicit value selecting either arm regardless (the
 single-process presets read no default and stay OFF — the section says how);
 the other flags in
 this category default off unless their section says otherwise.
@@ -340,279 +339,12 @@ flags it adopts from the deployment it runs against.
 
 ### `serverExecution`
 
-- **Toggle via.** `EXPERIMENTAL_SERVER_EXECUTION` environment variable (through
-  the canonical mapping described in the category note above), or
-  `RuntimeOptions.experimental.serverExecution`. The browser shell takes it
-  from the deployment it runs against, as `"deployment"` in
-  `SHELL_FLAG_SOURCES`
-  ([`runtime/runner/src/deployment-meta.ts`](../../runtime/runner/src/deployment-meta.ts)):
-  a toolshed publishes its resolved arm in the page it serves and on
-  `/api/meta`, and the shell adopts it unless the shell build define of the
-  same name pins it
-  ([`runtime/shell/felt.config.ts`](../../runtime/shell/felt.config.ts) /
-  [`runtime/shell/src/lib/env.ts`](../../runtime/shell/src/lib/env.ts)). The
-  ambient control point is `setServerExecutionConfig` in
-  [`runtime/memory/v2.ts`](../../runtime/memory/v2.ts): the runner owns the
-  feature, but the per-class commit admission rows are enforced by the memory
-  server under the flag, so the value lives beside the memory protocol flags.
-  It is not a handshake capability — admission enforcement is server-local and
-  nothing about it is negotiated per connection. A memory server does report,
-  in every `hello.ok`, whether server execution is attached to it
-  (`serverExecution`), as a fact a client reads before opening any session
-  rather than a capability the two agree on. A server that predates the flag
-  sends no `serverExecution` at all, and a client receiving none does not know
-  whether server execution is on. A Mode A router also omits it: the owning
-  toolsheds can differ or change posture when their links are replaced, so
-  routed clients treat execution posture as unknown.
-- **Added by.** Bernhard Seefeld, in server-execution v2 Phase 1 stage A
-  (#5339;
-  [`docs/plans/server-execution-v2.md`](../plans/server-execution-v2.md);
-  spec:
-  [`docs/history/specs/server-side-execution/v2/`](../history/specs/server-side-execution/v2/README.md)).
-- **Purpose.** The single flag of server-execution v2 — servers do all the
-  compute that is stored; clients commit nothing but intent. Exactly two
-  states, no shippable intermediates (spec README §3.4); deliberately named
-  unlike v1's `SERVER_PRIMARY_EXECUTION` so the archived v1 documents never
-  alias it. Both states, defined:
-  - **OFF (explicit `false` selects it regardless of the constant): client
-    execution.** Each client runtime runs derivations and handlers. Documents
-    of all scopes synchronize by default. The opt-in
-    [`localSessionDocuments`](#localsessiondocuments) flag keeps session
-    documents local while preserving mixed-transaction rollback. Every
-    client commit is `authored`-class. Commit class metadata is written, but
-    server-execution admission is disabled. `stream-data` runs on the client.
-  - **ON (explicit `true` selects it regardless of the constant): the v2
-    posture.** With stages A–F landed
-    this means: the per-class admission rows of protocol.md §2 are enforced
-    — the `derived` row is the stage-B lease equality check PLUS stage F's
-    derived-envelope defense-in-depth (the producing session must BE the
-    holder's own service session), reads may name an explicit
-    `entity_scope_key` (lease-holder-only; refused for anyone else), the
-    delegated authored row validates its acting-identity + capabilityRef
-    carriage, and the `authored`/`system` rows equal today's checks — the
-    deferred `stream-data` built-in is disabled with a runtime error naming
-    builtins.md §5 — AND the serving loop actually SERVES: toolshed
-    constructs an ExecutorHost over its memory server, spaces activate on
-    session open / authored admission, one SpaceServer per active space
-    holds the lease, runs demanded derivations through the
-    seal-into-wave machinery, commits ONE derived transaction per wave
-    carrying the watermark (protocol.md §4; `waitForSettled` rides it),
-    hosts the pattern-update watcher server-side (serving-loop.md §3e),
-    runs the pattern-lifecycle verbs a `cf` client sends it — `cf piece
-    new` compiles and materializes on the space's serving runtime rather
-    than in the client
-    ([`server-pattern-lifecycle.md`](../features/server-pattern-lifecycle.md)),
-    serves a bounded client's `db.query` under the read ceiling that client
-    declared in its signed `session.open` descriptor (a flag-ON client
-    runtime hands its `cfcReadMaxConfidentiality` to its sessions, and
-    the serving loop stamps it onto every run served as one of them —
-    `docs/history/specs/sqlite-builtin/06-cfc.md`, "Runtime read ceiling"),
-    and exposes the §7 `servingLoop` counters on `/api/health/stats`.
-    Narrowing writes chain the eager via-user hop (scopes.md §2's MUST).
-    Since Phase 2 (speculation.md), a flag-ON CLIENT no longer commits
-    derivations at all: derivation runs divert into the process-local
-    speculation overlay (the echo), and the store's only derivation
-    results are the SpaceServer's derived-class commits — the
-    two-deriver interim is over. Since Phase 3 (events-down;
-    events.md), client HANDLER runs divert to the overlay too and the
-    fire's ONE authored act is the EVENT APPEND to the stream's sidecar
-    doc (fired-order offline queue, LT9): the server drains undelivered
-    events, runs handlers authoritatively as the event's stamped actor,
-    marks consequences + advances the per-stream `eventWatermark` in the
-    same derived commit, and the client's echo retires on the
-    consequence signal (the client handler-write commit path — the old
-    F10 interim — is DELETED). Later stages add their surfaces under
-    this same flag; both halves of any coupled behavior move together
-    on it.
-- **Current default and planned end state.** The summary table's cell
-  states the current value of the ONE first-party default,
-  `SERVER_EXECUTION_DEFAULT_ENABLED` in
-  [`runtime/memory/v2/server-execution-default.ts`](../../runtime/memory/v2/server-execution-default.ts)
-  (a test pins the cell to the constant); the dated status entries below
-  carry its history (landed flip-ready dark at `false` 2026-08-16; flipped
-  ON 2026-08-28; rolled back 2026-09-03; flipped ON again 2026-11-11; each
-  flip has its own entry). OW28's served
-  `compileAndRun` lifecycle has direct acceptance coverage. The Phase-7
-  ordered gates still apply; a flip record does not establish their
-  current verdicts. The default
-  is read by every deployed-topology entry point — the `productionServer` / `remoteClient` construction presets
-  (toolshed's operator runtime, the CLI, every pieces controller and
-  integration harness against a toolshed),
-  toolshed's serving-host gate, its indexed-collection host, and its memory
-  ACL principal lists (under the flag, the DELEGATING class since OW31's
-  build — the process identity is no longer an implicit-OWNER service
-  principal there; OFF the flag the process identity is an OWNER-class
-  service principal, for the sessions of the indexed-collection host that
-  keeps every space's
-  [indexed collections](../features/indexed-collections.md#which-runtime-maintains)
-  current on that arm), and the browser
-  shell where neither its build define nor its deployment states an arm. An
-  UNSET flag resolves to it; an explicit
-  `EXPERIMENTAL_SERVER_EXECUTION=false` (or `experimental.serverExecution:
-  false`, or the shell define `"false"`) selects the OFF arm and an explicit
-  `true` the ON arm, regardless of the constant; whichever arm is not the
-  default is the per-deployment lever (the rollback lever whenever the
-  default is ON). CI resolves stable `default` and `opposite`
-  roles through `tasks/server-execution-ci.ts`: `default` leaves the flag
-  unset, while `opposite` explicitly selects the inverse and bakes that same
-  value into its toolshed shell. Web view-scoped replication is on by default
-  under server execution, so the ON arm is exercised with it while CI sets no
-  variable for it. Therefore changing the default is exactly:
-  `SERVER_EXECUTION_DEFAULT_ENABLED`, the summary cell above, a dated status
-  entry here, and a delta in the plan's live coordination block; workflow
-  job topology, probes, skip placement, coverage ownership, test record
-  variants, and every other document follow automatically.
-  A bare `new Runtime` and the `patternTest` / `localDev` / `unitTest`
-  presets do not read the constant: they have no serving host, so they
-  resolve the ambient baseline (OFF) by construction, and the unit suites
-  run the derive-and-commit model. A single-process harness that hosts a
-  serving loop does read it. `cf test` builds its runtimes with
-  `patternTest`, but resolves the posture itself as a deployed entry point
-  does, and hosts a serving loop beside its memory server when that is ON.
-  The integration runner sets the flag OFF for its `pattern-tests` and
-  `generated-patterns` targets, which is why the flip does not reach the
-  pattern-tests lane and its `apps/topics/multi-user.test.tsx`, the lane-posture
-  item the topics measurement report recorded for the flip decision. A test
-  that runs ON in one process needs a serving loop beside its memory
-  server, or the events its clients append are admitted and never
-  delivered;
-  `@commonfabric/runner/executor/serving-memory-server.deno` supplies one,
-  in-process (`startServingMemoryServer`) or on a localhost websocket for
-  `remoteClient` runtimes (`listenServingMemoryServer`), with its serving
-  runtimes built by the factory toolshed uses
-  ([TESTING.md](TESTING.md#the-on-topology-in-one-process)). The ON
-  posture's unit coverage sets the flag explicitly on clients of such a
-  server (the `executor-*` suites, the served-lifecycle verbs); the pattern
-  `MultiRuntimeHarness` and the CLI's agent-connections test resolve the
-  posture as a deployed entry point does and host a serving server when it
-  is ON, so they follow the default and the CI role; the rest of the
-  integration coverage is whichever CI role resolves ON. In CI (testing.md §2), `default`
-  follows the constant and `opposite` is its explicit inverse; both are
-  probed through the shared role
-  resolver; the opposite suites use the `toolshed-baked-opposite` capability,
-  whose shell define is baked from the resolved inverse, and the
-  `binaries-opposite` suite compiles that toolshed. The `deployed-topology`
-  suite exercises cf-harness's fabric session at the default resolution, and the
-  CLI suites probe the server their `cf` adopts its posture from — with ON-arm
-  skips and OFF-arm authored coverage following the resolved arm. Skips are only
-  through `tasks/server-execution-on-skips.ts`. The test topology declares each
-  entry unavailable in the ON suite, and the selection manifest records it with
-  its phase and reason. The registry was EMPTY at the flip, its stated
-  precondition. End state: after a soak on main at the ON default, the flag
-  retires and the OFF code path is removed — a separate post-soak PR (the plan's
-  Phase 7 task 2; it also removes the opposite suites and the
-  `toolshed-baked-opposite` capability).
-- **Status on 2026-11-11 (the re-FLIP).** The constant is `true` again, by
-  the owner's rollout decision. This is the data-only change the 2026-09-02
-  hygiene provides for: the constant, this entry and the summary cell, and a
-  delta in the plan's coordination block, with no workflow, test, role, or
-  build-job edit. The CI roles resolve `default` = ON and `opposite` = OFF:
-  the default lanes run the ON arm with the ON-arm skip registry, the
-  opposite lanes are the explicit-`false` OFF guard on the
-  `toolshed-baked-opposite` build with the `server-execution-off` record
-  variant, and authored-pattern coverage rides the opposite lanes. An
-  explicit `false` selects OFF per deployment and is the rollback lever.
-  The ON soak resumes at this change's merge.
-- **Status on 2026-10-31 (the verbs on the space's memory session).** Under
-  ON, the toolshed's memory server runs the verbs as `pattern.lifecycle`
-  requests and advertises `patternLifecycle`, and
-  `cf piece new` and `cf piece setsrc` send each verb on the space's memory
-  session, which reaches the process serving the space. The session request
-  is the only way a verb is sent
-  ([`server-pattern-lifecycle.md`](../features/server-pattern-lifecycle.md)).
-  OFF is unchanged.
-- **Status on 2026-10-27 (the shell follows its deployment).** The first-party
-  default is unchanged. The browser shell takes the arm from the toolshed that
-  serves it, where its build define leaves the flag unset, so a deployment
-  that sets `EXPERIMENTAL_SERVER_EXECUTION` runs its browsers on the same arm
-  as its serving loop. Before, a release build carried no define and its
-  shell ran the first-party default against any deployment.
-- **Status on 2026-09-11 (the served source update).** Under ON,
-  `setsrc` runs on the space's serving runtime as well, and `cf piece
-  setsrc` requests it: the update's setup transaction commits directly to
-  the store, outside the wave, since a source update's module authority
-  needs a transaction that commits to storage itself
-  ([`server-pattern-lifecycle.md`](../features/server-pattern-lifecycle.md)).
-  `cf piece setsrc --check` stays client-side. OFF is unchanged.
-- **Status on 2026-09-10 (the lifecycle verbs).** Under ON, `upload` and
-  `instantiate` run on the space's serving runtime as steps of a wave cycle
-  and `cf piece new` requests them
-  ([`server-pattern-lifecycle.md`](../features/server-pattern-lifecycle.md)).
-  OFF is unchanged.
-- **Status on 2026-09-10.** The first-party default remains OFF and
-  the ON soak is paused. OW28's served `compileAndRun` outbox/completion and
-  scoped child selection have direct lifecycle coverage. The Phase-7 gate
-  dispositions govern a renewed ON rollout. The
-  [coverage register](../history/specs/server-side-execution/v2/verification-coverage.md#current-status)
-  carries the current scope and the audit's evidence boundaries.
-- **Status on 2026-09-03 (the ROLLBACK).** The rollback PR (#6840)
-  returned the constant to `false` — the first data-only flip: this value
-  and this registry's current-status prose, with no workflow, test, or role
-  edits (the 2026-09-02 hygiene's promise, exercised). Everything the flip
-  PR built stays: the serving-side machinery, the deployed-topology gates,
-  and the two-arm lanes, whose roles now resolve `default` = OFF and
-  `opposite` = ON (an ON-built shell, carrying the EMPTY ON-arm skip
-  registry and the `server-execution` record marker; authored-pattern
-  coverage rides the default lanes). Explicit `true` selects ON per
-  deployment. Re-flipping is the same two-surface change back.
-- **Status on 2026-09-02 (toggle hygiene).** The default remained ON and runtime
-  behavior is unchanged. CI now expresses the two postures as stable roles
-  derived from the one default constant. A rollback-default PR can therefore
-  be a constant change plus its status documentation; it does not duplicate or
-  mechanically invert the workflow.
-- **Status on 2026-08-28 (the FLIP).** The flip PR set the constant `true`
-  after every ordered gate was met on main (the ON-skip registry EMPTY
-  across all four suites — the ruled-3b-close lift #6528; OW31's ruled
-  write/read-authority posture BUILT; the first-ON-CI gate's owed rows
-  OW45–OW53 CLOSED; the OW38(ii) performance bar RULED met by the owner
-  on the topics measurement). It carried the lane-role swap (default
-  lanes = the ON arm, probed; explicit-`false` lanes = the OFF guard on
-  the then-named `build-toolshed-off`), the deployed-topology gates (the
-  `bg-piece-service` binary and cf-harness's fabric session at the
-  default resolution; the CLI lanes probed as `cf`'s gate;
-  `PiecesController` hosts riding the default lanes), and the
-  env-else-default posture resolution for the Deno-side integration
-  clients. The soak on main runs from its merge; the OFF path, the OFF
-  guard lanes, and this flag retire in the post-soak removal PR.
-- **Status on 2026-08-16 (Phase 7 flip-READY, landed DARK).** Phases 1–6
-  landed; Phase 7 landed the flip's mechanism — the one constant and its
-  readers, OW27 per-stream send pacing in the event-append queue
-  (pace-never-drop, per-stream independence — README §3.8), the LT9
-  simplification (process-lifetime queue), served-wish read authority
-  (AT THE TIME: the process identity as a memory service principal —
-  implicit OWNER for its ordinary session traffic; that posture was
-  RULED away and RETIRED by OW31's build 2026-08-21 — the process
-  identity is now a DELEGATING principal whose serving sessions read as
-  the space's owner via the `actingAs` binding, and the operator's
-  service-DID list is used verbatim on both arms:
-  verification-coverage.md OW31), the demand-root chain in
-  the run supply (nested pieces, result-as-pattern children, and the list
-  builtins' element pieces) — with the constant `false`. Known ON-arm gaps,
-  carried on the plan's Phase 7 section and the register: the two-browser
-  journeys stall on an UNATTRIBUTED client-side scheduler-non-settling
-  loop (OW32, first gate); the serving replica's scope-name collapse at
-  scoped cardinality ≥ 2 (OW17, a bounded architectural leg with a known
-  fix shape); fresh `compile-and-run` inert until its serving port (OW28);
-  the ON-posture Deno-client family surfaced by the uniform ON lanes
-  (OW33); the topics-navigation / two-browser / lunch gates and three
-  package-suite items are ON-skip-listed with loud reasons.
-- **Status on 2026-08-05.** Phase 1 stages A–F landed (E re-keyed the
-  vocabulary per instance; F landed the serving loop itself): the
-  ExecutorHost + SpaceServer host one committing runtime per active space
-  — lease renewed on stage B's cadence, waves through stage D's machinery,
-  the watermark doc + `derivedThrough` + `waitForSettled`, M1 per-run
-  identity seams, M4 instance-keyed push, the read-row and
-  derived-envelope and delegated admission checks, the eager via-user
-  hop, the server-side pattern-update posture, and the §7 counters. All
-  still dark: OFF by default and byte-identical to today; the ON arm now
-  actually serves (with the documented two-deriver interim). Stage G
-  (effects + outbox) remains.
-- **Path to removal.** Soak on main at the ON default; then the post-soak PR
-  retires the flag, removes the OFF path (and the opposite regression-guard
-  suites and the `toolshed-baked-opposite` capability), and closes out this
-  entry.
-
----
+This flag selects the serving loop in the Cell runtime. The deployed presets
+use `SERVER_EXECUTION_DEFAULT_ENABLED` in
+`runtime/memory/v2/server-execution-default.ts`. Set
+`EXPERIMENTAL_SERVER_EXECUTION` or `RuntimeOptions.experimental.serverExecution`
+to choose an explicit value. A bare runtime and unit-test presets default to
+local execution. The compiled row server runs its own execution engine.
 
 ### `viewScopedReplication` / `webViewScopedReplication`
 
@@ -2041,7 +1773,7 @@ the per-epic implementation notes).
     (`ConnectOptions.syncCidReferences`), whose `hello` then advertises the
     capability. It is client-authoritative, so a client never adopts it from
     a deployment
-    ([host embedding](../features/host-embedding.md), seam 13).
+    ([host embedding](../history/features/host-embedding.md), seam 13).
 - **Purpose.** A schema document's bytes are the same in every space that
   stores it, so a client reading many spaces built from one pattern receives
   the same closure from each. On a connection where both sides are on, a server

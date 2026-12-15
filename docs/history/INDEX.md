@@ -415,6 +415,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Runtime specifications superseded at cutover
 
+- [cfc-render-boundary-composition.md](specs/cfc-render-boundary-composition.md) — Browser worker and live Cell render boundaries.
 - [PATTERN_TESTING_SPEC.md](specs/PATTERN_TESTING_SPEC.md) — Pattern testing.
 - [cell-reference-grammar.md](specs/cell-reference-grammar.md) — The cell reference grammar.
 - [cfc-commit-preparation.md](specs/cfc-commit-preparation.md) — CFC commit preparation.
@@ -468,6 +469,45 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 - [ts-transformer/](specs/ts-transformer/) — TypeScript pattern language, lowering and transformation stages. Start at [README.md](specs/ts-transformer/README.md).
 - [verifiable-execution/](specs/verifiable-execution/) — Verifiable state updates, capabilities and receipts. Start at [README.md](specs/verifiable-execution/README.md).
 - [webhook-ingress/](specs/webhook-ingress/) — Webhook routing and ingestion. Start at [README.md](specs/webhook-ingress/README.md).
+
+- [non-idempotent-detection.md](development/debugging/non-idempotent-detection.md) — Detecting Non-Idempotent Computations.
+- [host-embedding.md](features/host-embedding.md) — Host Embedding Contract.
+- [ChatIndexEntry.md](specs/fabrichat/ChatIndexEntry.md) — ChatIndexEntry.
+- [ChatManagerOutput.md](specs/fabrichat/ChatManagerOutput.md) — ChatManagerOutput.
+- [ChatMessage.md](specs/fabrichat/ChatMessage.md) — ChatMessage.
+- [ChatMessageList.md](specs/fabrichat/ChatMessageList.md) — ChatMessageList.
+- [ChatMessageWindow-cutover.md](specs/fabrichat/ChatMessageWindow-cutover.md) — ChatMessageWindow.
+- [ChatProfile.md](specs/fabrichat/ChatProfile.md) — ChatProfile.
+- [ChatReaction.md](specs/fabrichat/ChatReaction.md) — ChatReaction.
+- [ChatReply.md](specs/fabrichat/ChatReply.md) — ChatReply.
+- [ChatRoomAbout.md](specs/fabrichat/ChatRoomAbout.md) — ChatRoomAbout.
+- [ChatRoomOutput.md](specs/fabrichat/ChatRoomOutput.md) — ChatRoomOutput.
+- [ChatRoomPolicy.md](specs/fabrichat/ChatRoomPolicy.md) — ChatRoomPolicy.
+- [ChatThreadSummary.md](specs/fabrichat/ChatThreadSummary.md) — ChatThreadSummary.
+- [FabriChatAdapter.md](specs/fabrichat/FabriChatAdapter.md) — FabriChatAdapter.
+- [FabriChatManager.md](specs/fabrichat/FabriChatManager.md) — FabriChatManager.
+- [FabriChatPlacement.md](specs/fabrichat/FabriChatPlacement.md) — FabriChatPlacement.
+- [FabriChatRoom.md](specs/fabrichat/FabriChatRoom.md) — FabriChatRoom.
+- [README.md](specs/fabrichat/README.md) — FabriChat.
+- [clients.md](specs/fabrichat/clients.md) — FabriChat: requirements on clients.
+- [FileEntry.md](specs/fabrifile/FileEntry.md) — FileEntry.
+- [FileStore.md](specs/fabrifile/FileStore.md) — FileStore.
+- [FileStoreOutput.md](specs/fabrifile/FileStoreOutput.md) — FileStoreOutput.
+- [FileStoreView.md](specs/fabrifile/FileStoreView.md) — FileStoreView.
+- [README.md](specs/fabrifile/README.md) — FabriFile.
+- [clients.md](specs/fabrifile/clients.md) — FabriFile: requirements on clients.
+- [1-overview.md](specs/fuse-filesystem/1-overview.md) — 1. Overview and Motivation.
+- [10-cfc-filesystem-api-semantics.md](specs/fuse-filesystem/10-cfc-filesystem-api-semantics.md) — 10. CFC Filesystem API Semantics.
+- [11-entity-lookup-enumeration.md](specs/fuse-filesystem/11-entity-lookup-enumeration.md) — 11. Entity Lookup, Enumeration, and Performance.
+- [2-path-scheme.md](specs/fuse-filesystem/2-path-scheme.md) — 2. Path Scheme and Filesystem Layout.
+- [3-json-mapping.md](specs/fuse-filesystem/3-json-mapping.md) — 3. JSON-to-Filesystem Mapping.
+- [4-read-write.md](specs/fuse-filesystem/4-read-write.md) — 4. Read/Write Semantics.
+- [5-architecture.md](specs/fuse-filesystem/5-architecture.md) — 5. Architecture.
+- [6-reactivity.md](specs/fuse-filesystem/6-reactivity.md) — 6. Reactivity and Caching.
+- [7-open-questions.md](specs/fuse-filesystem/7-open-questions.md) — 7. Open Questions.
+- [8-fs-projections.md](specs/fuse-filesystem/8-fs-projections.md) — 8. Filesystem Projections (`[FS]`).
+- [9-cfc-annotations.md](specs/fuse-filesystem/9-cfc-annotations.md) — CFC FUSE Annotation Slice.
+- [README.md](specs/fuse-filesystem/README.md) — FUSE Filesystem for Common Fabric Spaces.
 
 ## Investigations, journals, and working notes
 

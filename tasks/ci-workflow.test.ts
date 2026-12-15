@@ -5,14 +5,9 @@ import { parse as parseYaml } from "@std/yaml";
 import { getBinary } from "@astral/astral";
 import { COVERAGE_ARTIFACT } from "@commonfabric/test-support/records";
 import { test } from "@commonfabric/test-support/test";
-import { BuildConfig } from "./build-binaries.ts";
 import { commandWords, withoutComments } from "./ci-workflow.ts";
 import { phaseOf } from "./ci-step-phases.ts";
-import {
-  BINARY_CACHE_DIR,
-  cachedBinaries,
-  COMPILE_CACHE_FILE,
-} from "./ci-capabilities.ts";
+import { COMPILE_CACHE_FILE } from "./ci-capabilities.ts";
 import {
   COVERAGE_REPORT_DIR,
   COVERAGE_REPORT_FILE,
@@ -172,23 +167,14 @@ test("cache-only binary builders install their entrypoint graphs", async () => {
   const installAction = await Deno.readTextFile(
     new URL("../.github/actions/deno-install/action.yml", import.meta.url),
   );
-  const toolshedDockerfile = await Deno.readTextFile(
-    new URL("../runtime/toolshed/Dockerfile", import.meta.url),
-  );
-  const root = fromFileUrl(new URL("../", import.meta.url));
-  const config = new BuildConfig({ root, toolshedFlags: [] });
   const expectedEntrypoints = [
-    config.toolshedEntryPath(),
-  ].map((entrypoint) => relative(root, entrypoint).replaceAll("\\", "/"));
+    "runtime/shell/scripts/row-assets.ts",
+    "runtime/shell/src/row/start.ts",
+    "runtime/row-client/src/worker/core-worker.ts",
+  ];
   const listedEntrypoints = installAction.match(
     /binary_entrypoints=\(\n(?<paths>(?: +\S+\n)+) +\)/,
   )?.groups?.paths.trim().split(/\s+/);
-  const dockerEntrypoints = toolshedDockerfile.match(
-    /deno install --entrypoint --frozen (?<entrypoints>\S+(?: +\S+)*)/,
-  )?.groups?.entrypoints.split(/ +/);
-  const dockerBuilds = toolshedDockerfile.match(
-    /deno task build-binaries (?<binaries>\S+(?: +\S+)*)/,
-  )?.groups?.binaries.split(/ +/);
 
   assertEquals(listedEntrypoints, expectedEntrypoints);
   assertStringIncludes(
@@ -199,8 +185,6 @@ test("cache-only binary builders install their entrypoint graphs", async () => {
     installAction,
     'deno install --entrypoint "${frozen_arg[@]}"',
   );
-  assertEquals(dockerEntrypoints, [expectedEntrypoints[0]]);
-  assertEquals(dockerBuilds, ["toolshed"]);
 });
 
 test("the test-selection publisher installs only what it runs", async () => {
@@ -372,7 +356,7 @@ test("every work step is bounded before its job is", async () => {
 
   // The shell deploy hands the work to Cloud Storage, and how long that takes
   // is not this workflow's to say. It carries no bound here.
-  const unboundedJobs = new Set(["deploy-shell-staging"]);
+  const unboundedJobs = new Set([] as string[]);
   const ci = await parsedWorkflow("deno.yml");
   for (const [jobId, job] of Object.entries(ci.jobs)) {
     if (unboundedJobs.has(jobId)) continue;
@@ -818,16 +802,7 @@ test("the plan reaches the lanes as a count, a list of lanes, and arguments", as
   );
 });
 
-test("a lane keeps each binary under an exact key and its compile cache by compiler", async () => {
-  // A lane runs a binary it restores without asking what it was built from,
-  // so each binary's key names everything it is built from and has no
-  // prefix to fall back on. A lane builds only the binaries it needs, so
-  // each has an entry of its own: one entry holding both would keep
-  // whichever the first lane to save happened to build. A compiled pattern
-  // is reused only where its source is unchanged, so the compile cache may
-  // fall back to another lane's, as long as the same compiler wrote it, and
-  // its key moves with the pattern sources so that a fallback is saved
-  // fresh.
+test("a lane keys its compile cache by compiler", async () => {
   const job = (await parsedWorkflow("deno.yml")).jobs.tests;
   const steps = job.steps ?? [];
   const at = (id: string) => steps.findIndex((step) => step.id === id);
@@ -838,20 +813,6 @@ test("a lane keeps each binary under an exact key and its compile cache by compi
     assert(index >= 0, `nothing caches ${path}`);
     return { index, step: steps[index]! };
   };
-
-  const names = Object.keys(cachedBinaries());
-  assert(names.length > 0, "no cached binary is declared");
-  for (const name of names) {
-    const binary = cacheOf(`${BINARY_CACHE_DIR}/${name}`);
-    assert(
-      at("binary-cache-key") >= 0 && at("binary-cache-key") < binary.index,
-    );
-    assertEquals(
-      binary.step.with?.key,
-      `lane-binary-${name}-\${{ steps.binary-cache-key.outputs.key }}`,
-    );
-    assertEquals(binary.step.with?.["restore-keys"], undefined);
-  }
 
   const fingerprint = "${{ steps.compile-cache-key.outputs.fingerprint }}";
   const compile = cacheOf(dirname(COMPILE_CACHE_FILE));
@@ -867,17 +828,6 @@ test("a lane keeps each binary under an exact key and its compile cache by compi
     String(compile.step.with?.["restore-keys"]).trim(),
     `cc-lane-${fingerprint}-`,
   );
-
-  // An empty key would name every build alike, so the step that resolves it
-  // fails rather than handing on nothing.
-  const resolve = steps[at("binary-cache-key")]!.run ?? "";
-  assertStringIncludes(resolve, "tasks/binary-cache-key.ts");
-  const resolving = (body: string) => runStep(resolve, {}, { deno: body });
-  const found = await resolving("echo abc123");
-  assertStepCode(found, 0, "a key fails");
-  assertEquals(found.output, "key=abc123\n", withStderr("a key", found));
-  assertStepFailed(await resolving("true"), "an empty key passes");
-  assertStepFailed(await resolving("exit 1"), "a failed key passes");
 });
 
 test("a lane uploads what Status and a reader of a failure need", async () => {
@@ -959,7 +909,7 @@ test("a lane uploads what Status and a reader of a failure need", async () => {
   assertEquals(namedStep(job, "🧪 Run the lane").id, "run-lane");
   assertEquals(
     failure.with?.path,
-    "${{ runner.temp }}/ci-lane-*\n!${{ runner.temp }}/ci-lane-*/toolshed-*/\n",
+    "${{ runner.temp }}/ci-lane-*\n",
   );
   const lane = namedStep(job, "🧪 Run the lane").run ?? "";
   assertStringIncludes(lane, "ulimit -c unlimited");
@@ -1028,7 +978,7 @@ test("Status waits for every job that runs a test", async () => {
 
 test("nothing is released that the full run has not passed", async () => {
   const ci = await parsedWorkflow("deno.yml");
-  for (const id of ["attest-binaries", "deploy-shell-staging"]) {
+  for (const id of ["attest-binaries"]) {
     assert(
       needsOf(ci.jobs[id]).includes("tests"),
       `${id} does not wait for the full run`,
@@ -1902,7 +1852,6 @@ test("the run in tomorrow's order runs the CI suites and ships nothing", async (
   );
   assertEquals(shipping.sort(), [
     "attest-binaries",
-    "deploy-shell-staging",
   ]);
   for (const id of shipping) {
     assertEquals(

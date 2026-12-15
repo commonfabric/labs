@@ -464,12 +464,6 @@ const exclusions: readonly Exclusion[] = [
     reason: "Its tests drive the browser harness end to end.",
   },
   {
-    member: "runtime/toolshed",
-    kind: "source",
-    reason: "Its tests want the service's own environment and its " +
-      "initialized database.",
-  },
-  {
     member: "runtime/integration",
     kind: "source",
     reason: "The coverage metric counts none of its lines, since it " +

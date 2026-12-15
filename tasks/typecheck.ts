@@ -1,8 +1,7 @@
 /**
  * The repository type check, run per package. Each owning scope's paths are
  * checked as their own `deno check` invocation, timed and recorded as that
- * scope's `typecheck`-kind test, the way cfcheck records each pattern it
- * checks; the invocations run concurrently and any failure fails the whole
+ * scope's `typecheck`-kind test. The invocations run concurrently and any failure fails the whole
  * task. tasks/check.sh owns the Deno version gate and delegates
  * here.
  *
@@ -40,12 +39,6 @@ const DIRS = [
   "runtime/agent-runner",
   "base/api",
   "runtime/cf-harness",
-  "connectors/agents/connector",
-  "connectors/agents/debug-view",
-  "connectors/agents/host",
-  "connectors/github/activity-view",
-  "connectors/github/connector",
-  "connectors/github/host",
   "base/content-hash",
   "dashboard",
   "base/data-model",
@@ -78,7 +71,6 @@ const DIRS = [
   "base/platform",
   "runtime/row-client",
   "runtime/runner",
-  "runtime/runtime-client",
   "base/schema-generator/src",
   "runtime/shell",
   "base/spec-model",
@@ -88,7 +80,6 @@ const DIRS = [
   "base/static/test",
   "base/test-support",
   "base/text",
-  "runtime/toolshed",
   "base/ts-transformers/lint-plugins",
   "base/ts-transformers/src",
   "base/ts-transformers/test/diagnostics",
@@ -102,7 +93,6 @@ const DIRS = [
 
 // Paths reached by pattern rather than named outright.
 const GLOBS = [
-  "connectors/*.ts",
   "scripts/*.ts",
   "base/static/*.ts",
   // `deno check` takes no exclusion, so a tree holding a `test/fixtures`
@@ -203,13 +193,6 @@ export const UNCHECKED_TREES: readonly UncheckedTree[] = [
 export function scopeOfPath(checkPath: string): string {
   const dir = packageDirOf(checkPath);
   if (dir === undefined) return checkPath.split("/")[0] || "repo";
-  // A connector's members sit two levels under `connectors`. A module directly
-  // under it belongs to no member, and all such modules share the `connectors`
-  // scope.
-  const parts = checkPath.split("/");
-  if (dir === "connectors" && parts.length >= 3) {
-    return parts.slice(0, 3).join("/");
-  }
   return withoutPackageParent(dir);
 }
 

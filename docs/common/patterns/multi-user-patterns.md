@@ -883,7 +883,7 @@ const addMember = handler<
 
 Both calls work only in a handler whose event is a trusted gesture, a person's
 action on a rendered surface or on a native host's reviewed control
-([host embedding, §11](../../features/host-embedding.md#11-policy-record-native-reviewed-acts-count-as-trusted-gestures));
+([host embedding, §11](../../history/features/host-embedding.md#11-policy-record-native-reviewed-acts-count-as-trusted-gestures));
 anywhere else, or for an event without one, they throw. The person who sent the
 event must hold `OWNER` in the space, which may not be their own Home space,
 and `principal` must be a DID other than theirs, the space's own, and `"*"`. A

@@ -31,7 +31,7 @@ Start here if you see any of the following:
 This guide is worker-first: in practice the most important work often happens
 off the main thread. First rule out a true non-idempotent loop with
 `await commonfabric.detectNonIdempotent()` — see
-[non-idempotent-detection](non-idempotent-detection.md). If `busyTime` is high
+[non-idempotent-detection](../../history/development/debugging/non-idempotent-detection.md). If `busyTime` is high
 but `nonIdempotent` and `cycles` are empty, you are looking at broad fan-out or
 slow convergence: continue here.
 
@@ -309,5 +309,5 @@ instrumentation rather than guessing. For what one full investigation
 measured, concluded, and recommended next, see the archived
 [March 2026 findings](../../history/development/debugging/settle-wave-2026-03-findings.md). The full
 `commonfabric.*` API reference is in [console-commands](console-commands.md),
-and [non-idempotent-detection](non-idempotent-detection.md) covers ruling out
+and [non-idempotent-detection](../../history/development/debugging/non-idempotent-detection.md) covers ruling out
 true loops.

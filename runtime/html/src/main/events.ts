@@ -10,7 +10,6 @@ import {
   isValidFabricValueLayer,
 } from "@commonfabric/data-model";
 import type { SigilLink } from "@commonfabric/runner/shared";
-import { isCellHandle } from "@commonfabric/runtime-client";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 import {
   type EventProvenance,
@@ -316,15 +315,7 @@ function copyDomScalars(
  * What one target property crosses as, or `undefined` where it crosses as
  * nothing.
  *
- * A `CellHandle` goes first and is recognized by its class rather than by its
- * offering a `toJSON()`, so that nothing else defining one is taken for a cell.
- * It is what a bound property holds: the applicator installs the handle on the
- * element (`setBinding()` in `./applicator.ts`) and the components leave it
- * there, `cf-input`'s controller binding `value` without replacing it and
- * `cf-checkbox`'s doing the same with `checked`. What crosses is the link that
- * reaches the cell, which is what makes each of these `T | SigilLink`.
- *
- * Otherwise the property is whatever its own scalar admits. One that admits
+ * The property is whatever its own scalar admits. One that admits
  * nothing else -- `value`, per {@link TARGET_PROPERTY_SCALARS} -- goes to the
  * general conversion; one that fails its scalar crosses as nothing, rather than
  * landing in a field that says it cannot hold it.
@@ -333,8 +324,6 @@ function carriedTargetValue(
   prop: typeof ALLOWLISTED_TARGET_PROPERTIES[number],
   value: unknown,
 ): FabricValue | undefined {
-  if (isCellHandle(value)) return value.toSigilLink();
-
   const scalar: DomScalar | undefined = TARGET_PROPERTY_SCALARS[
     prop as keyof typeof TARGET_PROPERTY_SCALARS
   ];
@@ -359,11 +348,6 @@ function carriedTargetValue(
  * bug and fails at the crossing, where the encoding names the member it cannot
  * take -- so a deep check here would spend a walk on every correct value to
  * reach a verdict the encoding reaches anyway.
- *
- * A `CellHandle` is the one thing a component exposes that is not fabric and
- * has a representation anyway: the link that reaches its cell. Recognized by
- * its class, and asked for its link by name -- nothing here reaches for a
- * serialization protocol that happens to yield one.
  *
  * Anything else is refused: a value whose very top layer has no fabric form.
  *
@@ -405,11 +389,8 @@ function carriedTargetValue(
 function toSerializableValue(value: unknown): FabricValue {
   if (isValidFabricValueLayer(value)) return value as FabricValue;
 
-  if (isCellHandle(value)) return value.toSigilLink();
-
   throw new Error(
-    "Cannot yet carry this value on a DOM event, it being neither a " +
-      `\`FabricValue\` nor a \`CellHandle\`: ${describeUnconvertible(value)}`,
+    `Cannot carry this value on a DOM event: ${describeUnconvertible(value)}`,
   );
 }
 

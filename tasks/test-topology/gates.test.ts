@@ -438,7 +438,8 @@ describe("the repository's gate suites", () => {
       new Set(["runtime/runner/src/cell.ts"]),
     );
     expect(shared).toContain("runner");
-    expect(shared).toContain("shell");
+    expect(shared).toContain("cf-harness");
+    expect(shared).not.toContain("shell");
     expect(shared).not.toContain("js-values");
     // A path no group checks makes nothing mandatory, rather than making
     // every group mandatory or throwing.
@@ -453,18 +454,9 @@ describe("the repository's gate suites", () => {
     expect(compat.sourcesOf?.("no/such-pattern.tsx")).toEqual([]);
   });
 
-  it("maps a changed path to the patterns whose contract it can change", () => {
+  it("selects recorded contracts when a baseline or accepted break changes", () => {
     const compat = byId("pattern-compat");
     const reached = (at: string) => compat.unitsForChange!(new Set([at]));
-    // A pattern's own source, though its unit is a key and not that path.
-    expect(reached("patterns/system/fabrichat/room.tsx")).toContain(
-      "system/fabrichat/room.tsx",
-    );
-    // A module the pattern imports, which is not a pattern itself.
-    expect(reached("patterns/system/fabrichat/room-records.tsx")).toContain(
-      "system/fabrichat/room.tsx",
-    );
-    // One of its recorded contracts.
     expect(
       reached("patterns/baselines/system/fabrichat/room.tsx/x.json"),
     ).toEqual(["system/fabrichat/room.tsx"]);
@@ -480,45 +472,12 @@ describe("the repository's gate suites", () => {
     expect(reached("README.md")).toEqual([]);
   });
 
-  it("keeps the type check and the pattern check apart by name", () => {
-    // Both record under `typecheck` and the pattern check under scope
-    // `repo`, so only the name separates them.
-    expect(
-      byId("typecheck").locate({
-        test: { k: "typecheck", s: "memory", n: "deno-check" },
-      }),
-    ).toEqual({ level: "unit", unit: "memory" });
-    const pattern = byId("cfcheck").units[0]!;
-    expect(
-      byId("cfcheck").locate({
-        test: { k: "typecheck", s: "repo", n: `cfcheck ${pattern}` },
-      }),
-    ).toEqual({ level: "unit", unit: pattern });
-    expect(
-      byId("typecheck").locate({
-        test: { k: "typecheck", s: "repo", n: `cfcheck ${pattern}` },
-      }),
-    ).toBeUndefined();
-    // The pattern check declines a name of its own surface that is
-    // neither its suite's nor one of its patterns', rather than reading
-    // the tail of any name at all as a path.
-    expect(
-      byId("cfcheck").locate({
-        test: { k: "typecheck", s: "repo", n: "deno-check" },
-      }),
-    ).toBeUndefined();
-    expect(
-      byId("cfcheck").locate({
-        test: { k: "typecheck", s: "repo", n: "cfcheck no/such/pattern.tsx" },
-      }),
-    ).toBeUndefined();
-  });
-
   it("restricts a pattern gate to the patterns it was given", async () => {
     // One `--only` per pattern: the flag takes a single value, so a run
     // handed a list after one flag would be rejected by the task for the
     // second value it found.
-    for (const id of ["cfcheck", "pattern-compat"]) {
+    {
+      const id = "pattern-compat";
       const suite = byId(id);
       const [invocation] = await suite.command(
         suite.units.slice(0, 2).map((unit) => ({ unit, skip: [] })),
@@ -536,7 +495,8 @@ describe("the repository's gate suites", () => {
   it("asks a pattern gate for everything without a filter", async () => {
     // A run given every unit is the task's own unfiltered run, so what a
     // person types and what a lane given everything runs are one command.
-    for (const id of ["cfcheck", "pattern-compat"]) {
+    {
+      const id = "pattern-compat";
       const suite = byId(id);
       const [invocation] = await suite.command(
         suite.units.map((unit) => ({ unit, skip: [] })),
@@ -551,7 +511,8 @@ describe("the repository's gate suites", () => {
     // so the identity is written on the command line rather than
     // inferred. `run-recorded <kind> <scope> <name> -- <command>` puts
     // that name three words along.
-    for (const id of ["cfcheck", "pattern-compat"]) {
+    {
+      const id = "pattern-compat";
       const suite = byId(id);
       const [invocation] = await suite.command(
         [{ unit: suite.units[0]!, skip: [] }],
@@ -573,24 +534,6 @@ describe("the repository's gate suites", () => {
         test: { k: "gate", s: "repo", n: "pattern-compat" },
       }),
     ).toEqual({ level: "suite" });
-    expect(
-      byId("cfcheck").locate({
-        test: { k: "typecheck", s: "repo", n: "cfcheck" },
-      }),
-    ).toEqual({ level: "suite" });
-  });
-
-  it("selects one pattern per `--only` the task is given", () => {
-    // A lane is charged for the units it asked for, so a filter the task
-    // reads more widely than the topology meant would check patterns
-    // nobody paid for. The task matches a filter as a substring, and what
-    // makes that exact here is that a unit is a whole path.
-    const units = byId("cfcheck").units;
-    const widened = units.filter((unit) => {
-      const hit = units.filter((file) => matchesPatternFilter(file, unit));
-      return hit.length !== 1 || hit[0] !== unit;
-    });
-    expect(widened).toEqual([]);
   });
 
   it("hands each compatibility unit an `--only` selecting that unit alone", async () => {
@@ -607,22 +550,6 @@ describe("the repository's gate suites", () => {
       terms.filter((item) => matchesPatternFilter(item, term)).length !== 1
     );
     expect(widened).toEqual([]);
-  });
-
-  it("names the pattern type check's units the way git names a file", async () => {
-    // A unit that is a path needs no `unitsForChange`: the census makes
-    // it mandatory from the diff naming it, so every unit has to be a
-    // path git reports, in git's own spelling.
-    const cfcheck = byId("cfcheck");
-    expect(cfcheck.unitsForChange).toBeUndefined();
-    const listed = await new Deno.Command("git", {
-      args: ["-C", root, "ls-files", "-z", "connectors", "patterns"],
-    }).output();
-    const tracked = new Set(
-      new TextDecoder().decode(listed.stdout).split("\0"),
-    );
-    expect(cfcheck.units.filter((unit) => !tracked.has(unit))).toEqual([]);
-    expect(cfcheck.units.length).toBeGreaterThan(0);
   });
 
   it("gives every fixture the tree holds a unit of its own", () => {
@@ -710,7 +637,6 @@ describe("the repository's gate suites", () => {
   });
 
   it("builds no command for units it does not hold", async () => {
-    expect(await byId("cfcheck").command([], context)).toEqual([]);
     expect(
       await byId("typecheck").command([{ unit: "nowhere", skip: [] }], context),
     ).toEqual([]);

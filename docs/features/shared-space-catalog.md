@@ -229,7 +229,7 @@ leaves its container saved and suppresses rediscovery through the declaration.
 Archiving the container leaves such a conversation out of the chat list, and
 restoring it lists the conversation again unless it was forgotten, with no write
 to either record. See
-[FabriChatManager](../specs/fabrichat/FabriChatManager.md).
+[FabriChatManager](../history/specs/fabrichat/FabriChatManager.md).
 
 FabriChat consumes the manager's flat fields through its room-specific schema.
 Shared-record handlers bind individual streams without materializing a manager

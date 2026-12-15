@@ -14,7 +14,6 @@
     "bench": "deno bench --allow-read --allow-write --allow-net --allow-ffi --allow-env --no-check bench/*.bench.ts"
   },
   "exports": {
-    "./client": "./src/client.ts",
     "./mock-doc": "./src/mock-doc.ts",
     "./in-process": "./src/in-process.ts",
     "./worker": "./src/worker/mod.ts",
@@ -25,8 +24,7 @@
     // The DOM-event shapes, which the worker protocol re-exports rather than
     // re-declaring. Narrow on purpose: the rest of `main/` would bring the
     // applicator with it, which nothing importing a message shape wants.
-    "./events": "./src/main/events.ts",
-    "./debug": "./src/debug.ts"
+    "./events": "./src/main/events.ts"
   },
   "imports": {
     // Dependency guide: ../../docs/development/DEPENDENCIES.md

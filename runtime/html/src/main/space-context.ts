@@ -1,12 +1,13 @@
 /** Element-level render contexts supplied through the standard protocol. */
 
-import type { CellHandle } from "@commonfabric/runtime-client";
+import { deepEqual } from "@commonfabric/js-values/deep-equal";
+import type { CellRef } from "../vdom-ops.ts";
 
 export const SPACE_CONTEXT_KEY = "space";
 const PIECE_BOUNDARY_CONTEXT_KEY = Symbol("commonfabric-piece-boundary");
 
 export interface PieceBoundaryContext {
-  cell: CellHandle;
+  cell: CellRef;
   element: Element;
 }
 
@@ -70,9 +71,9 @@ export function provideElementSpace(element: EventTarget, space: string) {
 }
 
 /** Provide the piece whose UI begins at an existing render root element. */
-export function providePieceBoundary(element: Element, cell: CellHandle): void {
+export function providePieceBoundary(element: Element, cell: CellRef): void {
   const state = ensureElementContext(element);
-  if (state.piece?.cell.equals(cell)) return;
+  if (deepEqual(state.piece?.cell, cell)) return;
   state.piece = { cell, element };
   state.pieceChanges?.dispatchEvent(new Event("change"));
 }

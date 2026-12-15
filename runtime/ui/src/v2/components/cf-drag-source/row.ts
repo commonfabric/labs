@@ -6,7 +6,6 @@ import { property } from "lit/decorators.js";
 import { BaseElement } from "../../core/base-element.ts";
 import {
   type DragItem,
-  type DragPreview,
   dragReference,
   endDrag,
   startDrag,
@@ -47,13 +46,6 @@ import {
  * </cf-drag-source>
  */
 export class RowCFDragSource extends BaseElement {
-  /** The cell renderer supplies its own clearance-checked preview. */
-  protected get preview():
-    | ((cell: Exclude<DragItem, string>) => DragPreview)
-    | undefined {
-    return undefined;
-  }
-
   static override styles = [
     BaseElement.baseStyles,
     css`
@@ -199,13 +191,7 @@ export class RowCFDragSource extends BaseElement {
 
   /** Starts resolving `cell` for the press under way. */
   #resolvePress(cell: DragItem): void {
-    const pressed = typeof cell === "string"
-      ? Promise.resolve(cell)
-      : cell.resolveAsCell();
-    // A drop zone reports a failure, where a drop waits for it; a press that
-    // drops nowhere has nothing to report.
-    pressed.catch(() => {});
-    this.#pressedCell = pressed;
+    this.#pressedCell = Promise.resolve(cell);
   }
 
   private _isInteractiveElement(element: HTMLElement): boolean {
@@ -231,16 +217,9 @@ export class RowCFDragSource extends BaseElement {
       body.classList.add("dragging");
     }
 
-    // Create preview element
-    const { preview, cleanup }: DragPreview =
-      typeof cell !== "string" && this.preview
-        ? this.preview(cell)
-        : { preview: document.createElement("div") };
-    if (typeof cell === "string") {
-      preview.textContent = this.type ?? "";
-      preview.style.cssText =
-        "position:fixed;pointer-events:none;z-index:10000";
-    }
+    const preview = document.createElement("div");
+    preview.textContent = this.type ?? "";
+    preview.style.cssText = "position:fixed;pointer-events:none;z-index:10000";
     this._preview = preview;
     document.body.appendChild(this._preview);
 
@@ -255,7 +234,6 @@ export class RowCFDragSource extends BaseElement {
       type: this.type,
       sourceElement: this,
       preview: this._preview,
-      previewCleanup: cleanup,
       pointerX: e.clientX,
       pointerY: e.clientY,
     });

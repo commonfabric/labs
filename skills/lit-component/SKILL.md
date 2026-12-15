@@ -290,15 +290,11 @@ Run with: `deno task test` (includes required flags)
 
 ## Package Structure
 
-Each component is declared in its own directory under
-`runtime/ui/src/v2/components/`. `runtime/ui/src/v2/index.ts` re-exports every
-component, and the package root re-exports that in turn, so consumers import
-them from `@commonfabric/ui`:
-
-```typescript
-// runtime/ui/src/v2/index.ts
-export * from "./components/cf-button/index.ts";
-```
+The components live in `runtime/ui/src/v2/components/`. Import each
+implementation in `runtime/ui/src/v2/row-components.ts` and add its tag to
+`registerRowComponents`. The shell calls this function after checking the first
+screen. Keep imports free of custom element registration side effects. Exercise
+the control in `runtime/ui/src/v2/row-components.browser.test.ts`.
 
 ## Reference Documentation
 

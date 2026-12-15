@@ -57,20 +57,6 @@ describe("typecheck", () => {
       expect(scopeOfPath("patterns/dev/catalog/ui/controls")).toBe(
         "patterns",
       );
-      expect(scopeOfPath("connectors/agents/connector")).toBe(
-        "connectors/agents/connector",
-      );
-      expect(
-        scopeOfPath("connectors/github/connector/src/client.ts"),
-      ).toBe(
-        "connectors/github/connector",
-      );
-      expect(scopeOfPath("connectors/github/host/src/host.ts")).toBe(
-        "connectors/github/host",
-      );
-      expect(scopeOfPath("connectors/pattern-sources.ts")).toBe(
-        "connectors",
-      );
       expect(scopeOfPath("base/data-model/src/x.ts")).toBe(
         "data-model",
       );

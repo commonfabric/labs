@@ -87,7 +87,7 @@ Each of these gates fails CI on its own, and none of them run as part of
   string. `tasks/check-address-examples.ts` states what counts as an example
 - `deno task check-cfc-correspondence` — the runtime's claim about which
   Contextual Flow Control specification it implements, held to the snapshot
-  committed at `runtime/runner/src/cfc/kernel/spec-snapshot.json`: a kernel
+  committed at `tasks/spec-snapshot.json`: a kernel
   function whose `@spec` header hash the snapshot no longer carries or that
   imports past the kernel, a manifest row in
   `runtime/runner/src/cfc/kernel/manifest.ts` naming a function the snapshot
