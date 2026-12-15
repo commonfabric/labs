@@ -744,6 +744,43 @@ export default pattern(() => {
     expect(uploaded.pattern).toEqual(created.pattern);
   });
 
+  it("instantiates, replaces the source of, and uploads into the Home space of the identity the serving runtime runs as", async () => {
+    // A deployment whose toolshed runs as the same identity its user signs
+    // with, as a single person's own deployment does: the user's Home space
+    // is then the serving runtime's own identity's Home, and a verb into it
+    // finds the space's cell without resolving whose Home it is.
+
+    const home = operator.did();
+    await genesisAcl(factory, operator, { [home]: "OWNER" });
+    const created = ok(
+      await processInstantiate(deps, home, {
+        space: home,
+        program: PROGRAM,
+        requestKey: "home-creation",
+        register: false,
+        start: false,
+      }),
+    );
+    expect(created.pieceId).toMatch(/\S/);
+    expect(created.registration.status).toBe("skipped");
+
+    const updated = ok(
+      await processSetSource(deps, home, {
+        space: home,
+        piece: created.pieceId,
+        program: NUMERIC_SEED_PROGRAM,
+        dangerouslyAllowIncompatibleSchema: true,
+        start: false,
+      }),
+    );
+    expect(updated.pieceId).toBe(created.pieceId);
+
+    const uploaded = ok(
+      await processUpload(deps, home, { space: home, program: PROGRAM }),
+    );
+    expect(uploaded.pattern).toEqual(created.pattern);
+  });
+
   it("replaces a piece's source for a writer, and refuses each other request with its code", async () => {
     const created = ok(
       await processInstantiate(deps, alice.did(), {
