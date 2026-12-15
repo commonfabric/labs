@@ -1,0 +1,874 @@
+//! One model at one gateway: the implementation of the loop's `Gateway`
+//! for both adapters (AGENT-20, AGENT-21).
+//!
+//! A `send` makes one attempt: one request on one connection. Whether the
+//! request is sent again is the loop's decision, from the failure this
+//! returns (AGENT-17).
+
+use std::{sync::Arc, time::Duration};
+
+use harness_loop::{
+    BoxFuture, Gateway, GatewayFailure, ModelRequest, ModelResponse, ModelSupport, NativeTool,
+    Parts, Purpose,
+};
+use harness_records::{Attribution, CredentialBinding};
+use serde_json::Value;
+
+use crate::{
+    chat,
+    config::{Adapter, Entry, ModelEntry, WireFormat},
+    credentials::{CredentialFile, Stored, StoredSignIn},
+    failure::{self, Stated},
+    http::{Client, Header, HttpError},
+    recording::{Exchange, SHOWN_RESPONSE_HEADERS, Tap},
+    render,
+    responses::{self, Dialect, FailedRead, Read},
+    secret::{Redactor, Secret},
+    sign_in::{ORIGINATOR, SignIn, SignInError},
+    sse::Events,
+    usage::{self, Pricing},
+};
+
+/// What the harness reads of the process it runs in. The binary supplies
+/// the process's own; a test supplies made-up values.
+pub trait Environment: Send + Sync {
+    /// The value of a variable of the environment.
+    fn variable(&self, name: &str) -> Option<String>;
+
+    /// The time now, in milliseconds since the epoch.
+    fn now_ms(&self) -> u64;
+}
+
+/// The environment and the clock of the process.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessEnvironment;
+
+impl Environment for ProcessEnvironment {
+    fn variable(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64)
+    }
+}
+
+/// The path of the request that asks a service to compact a context.
+const COMPACTION_PATH: &str = "/v1/responses/compact";
+
+/// How much of a refusal's body is read to say why the request failed.
+const REFUSAL_BOUND: usize = 64 * 1024;
+
+/// How long before a token expires it is renewed, in milliseconds.
+const RENEWAL_MARGIN_MS: u64 = 60_000;
+
+/// How long a renewed token is taken to last where the sign-in service
+/// states no time, in milliseconds.
+const UNSTATED_LIFETIME_MS: u64 = 3_600_000;
+
+/// The sign-in a gateway sends requests with.
+pub(crate) struct Held {
+    pub(crate) file: CredentialFile,
+    pub(crate) owner: String,
+    /// The account the sign-in belonged to when the gateway was selected.
+    /// A session does not move to another account (AGENT-22, AH-INV-5).
+    pub(crate) account: Secret,
+    pub(crate) service: SignIn,
+}
+
+/// The credential a gateway sends requests with.
+pub(crate) enum Credential {
+    None,
+    Key(Secret),
+    SignIn(Held),
+}
+
+/// One model at one gateway.
+pub(crate) struct ModelGateway {
+    pub(crate) entry: Arc<Entry>,
+    pub(crate) model_name: String,
+    pub(crate) model: ModelEntry,
+    pub(crate) client: Client,
+    pub(crate) credential: Credential,
+    pub(crate) binding: CredentialBinding,
+    pub(crate) environment: Arc<dyn Environment>,
+    pub(crate) tap: Option<Arc<dyn Tap>>,
+}
+
+/// How a response is read.
+#[derive(Clone, Copy)]
+enum Reading {
+    Responses(Dialect),
+    Chat,
+    Compaction,
+}
+
+/// The reader of a stream of either format.
+enum Reader {
+    Responses(responses::Stream),
+    Chat(chat::Stream),
+}
+
+impl Reader {
+    fn event(&mut self, data: &str, parts: &dyn Parts, wait: u64) -> Result<(), FailedRead> {
+        match self {
+            Self::Responses(stream) => stream.event(data, parts, wait),
+            Self::Chat(stream) => stream.event(data, parts, wait),
+        }
+    }
+
+    fn ended(&self) -> bool {
+        match self {
+            Self::Responses(stream) => stream.ended(),
+            Self::Chat(stream) => stream.ended(),
+        }
+    }
+
+    fn finish(self, model: &str, wait: u64) -> Result<Read, FailedRead> {
+        match self {
+            Self::Responses(stream) => stream.finish(model, wait),
+            Self::Chat(stream) => stream.finish(model, wait),
+        }
+    }
+}
+
+/// An attempt that failed, with what the response reported before it did.
+struct Failed {
+    failure: GatewayFailure,
+    usage: Option<Value>,
+    status: Option<u16>,
+}
+
+impl From<FailedRead> for Failed {
+    fn from(failed: FailedRead) -> Self {
+        Self {
+            failure: failed.failure,
+            usage: failed.usage,
+            status: None,
+        }
+    }
+}
+
+impl From<GatewayFailure> for Failed {
+    fn from(failure: GatewayFailure) -> Self {
+        Self {
+            failure,
+            usage: None,
+            status: None,
+        }
+    }
+}
+
+fn stated(field: &Option<harness_records::AttributionField>) -> Option<&str> {
+    field.as_ref().map(|field| field.value.as_str())
+}
+
+/// The fields of the attribution with the header each is sent in, in the
+/// order they are sent.
+fn attribution_fields(
+    attribution: &Attribution,
+) -> [(&'static str, &'static str, Option<&str>); 8] {
+    let of = attribution;
+    [
+        ("principal", "x-cf-harness-principal", stated(&of.principal)),
+        ("invoker", "x-cf-harness-invoker", stated(&of.invoker)),
+        ("session", "x-cf-harness-session", stated(&of.session)),
+        ("service", "x-cf-harness-service", stated(&of.service)),
+        ("agent", "x-cf-harness-agent", stated(&of.agent)),
+        ("command", "x-cf-harness-command", stated(&of.command)),
+        ("ci", "x-cf-harness-ci", stated(&of.ci)),
+        ("dispatch", "x-cf-harness-dispatch", stated(&of.dispatch)),
+    ]
+}
+
+/// The headers that carry a session's attribution: one for each field the
+/// session states, and a `user-agent` that repeats them for a gateway that
+/// keeps only that header (AGENT-24). They are built from the request, so
+/// two sessions of one process each send their own.
+fn attribution_headers(attribution: &Attribution) -> Vec<Header> {
+    let mut headers = Vec::new();
+    let mut summary = Vec::new();
+    for (name, header, value) in attribution_fields(attribution) {
+        let Some(value) = value else {
+            continue;
+        };
+        headers.push(Header::plain(header, value));
+        // The session's identifier is cut in the summary, which a gateway
+        // may show where the whole identifier does not belong.
+        let shown = if name == "session" {
+            &value[..value.len().min(8)]
+        } else {
+            value
+        };
+        summary.push(format!("{name}={shown}"));
+    }
+    let agent = if summary.is_empty() {
+        ORIGINATOR.to_owned()
+    } else {
+        format!("{ORIGINATOR} ({})", summary.join("; "))
+    };
+    headers.push(Header::plain("user-agent", agent));
+    headers
+}
+
+/// An identifier for one request, in the form of a version 4 UUID.
+fn request_id() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+/// The wait before the next attempt where the gateway states none: the
+/// entry's delay, doubled for each attempt after the first.
+fn backoff(delay: u64, number: u32) -> u64 {
+    delay.saturating_mul(1u64 << (number.saturating_sub(1)).min(16))
+}
+
+fn transport(error: HttpError, wait: u64, bound: u64, idle: Duration) -> GatewayFailure {
+    match error {
+        HttpError::Request => failure::fails("The model request could not be written.", None),
+        HttpError::Connect(detail) => failure::retried(
+            "The model gateway could not be reached.",
+            Some(detail),
+            wait,
+        ),
+        HttpError::Idle => failure::retried(
+            format!(
+                "The model gateway sent nothing for {} milliseconds.",
+                idle.as_millis()
+            ),
+            None,
+            wait,
+        ),
+        HttpError::Broken(detail) => failure::cut_short(detail, wait),
+        HttpError::TooLarge => failure::fails(
+            format!("The model gateway's response is larger than the bound of {bound} bytes."),
+            None,
+        ),
+    }
+}
+
+/// The failure of a request the gateway answered with a status that is not
+/// a success (AGENT-17).
+fn refusal(status: u16, reply: &crate::http::Reply, body: &[u8], wait: u64) -> Failed {
+    let payload: Option<Value> = serde_json::from_slice(body).ok();
+    let mut detail = format!("The gateway returned the status {status}");
+    let request = ["x-request-id", "request-id"]
+        .into_iter()
+        .find_map(|name| reply.header(name))
+        .filter(|id| id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_graphic()));
+    if let Some(request) = request {
+        detail.push_str(&format!(" to the request `{request}`"));
+    }
+    detail.push('.');
+    if let Some(stated) = payload.as_ref().and_then(Stated::of) {
+        detail.push_str(&format!(" The model service stated: {}", stated.describe()));
+    }
+    let detail = Some(detail);
+    let failure = match status {
+        401 | 403 => failure::fails("The model gateway refused the credential.", detail),
+        _ if failure::status_is_retried(status) => failure::retried(
+            format!("The model gateway returned the status {status}."),
+            detail,
+            failure::retry_after(&reply.headers).unwrap_or(wait),
+        ),
+        300..=399 => failure::fails(
+            "The model gateway returned a redirect, and the harness follows none.",
+            detail,
+        ),
+        _ => failure::fails(
+            format!("The model gateway refused the request with the status {status}."),
+            detail,
+        ),
+    };
+    Failed {
+        failure,
+        usage: payload.and_then(|payload| payload.get("usage").cloned()),
+        status: Some(status),
+    }
+}
+
+impl ModelGateway {
+    fn format(&self) -> WireFormat {
+        self.entry.config.format
+    }
+
+    fn pricing(&self) -> Pricing<'_> {
+        Pricing {
+            table: self.entry.config.prices.as_ref(),
+            cache_counters: self.entry.config.cache_counters,
+        }
+    }
+
+    fn streams(&self) -> bool {
+        self.format() == WireFormat::CodexResponses || self.entry.config.stream.unwrap_or(true)
+    }
+
+    fn sends_attribution(&self) -> bool {
+        self.entry
+            .config
+            .attribution
+            .unwrap_or(self.entry.config.adapter == Adapter::OpenaiCompatible)
+    }
+
+    /// The stored sign-in, where it is still the one the gateway was
+    /// selected with and may be sent to this gateway.
+    fn stored<'a>(
+        &self,
+        held: &Held,
+        contents: &'a crate::credentials::Contents,
+    ) -> Result<&'a StoredSignIn, GatewayFailure> {
+        let refused = |message: &str| failure::fails(message, None);
+        let Some(bound) = contents.get(&held.owner, &self.entry.name) else {
+            return Err(refused(
+                "The credential file no longer holds the sign-in of the session's owner.",
+            ));
+        };
+        let Stored::SignIn(stored) = &bound.stored else {
+            return Err(refused(
+                "The credential of the session's owner is no longer a sign-in.",
+            ));
+        };
+        if bound.origin != self.entry.target.origin() || stored.issuer != held.service.issuer() {
+            return Err(refused(
+                "The stored sign-in is for another address than the gateway's.",
+            ));
+        }
+        if stored.account != held.account {
+            return Err(refused(
+                "The stored sign-in belongs to another account than the one the session was \
+                 opened with.",
+            ));
+        }
+        if stored.sign_in_again {
+            return Err(refused(
+                "The sign-in is no longer accepted. A person has to sign in again.",
+            ));
+        }
+        Ok(stored)
+    }
+
+    /// Renews the tokens of the sign-in under the file's lock, unless
+    /// another process renewed them since `seen` was read.
+    async fn renew(
+        &self,
+        held: &Held,
+        seen: &Secret,
+        wait: u64,
+    ) -> Result<StoredSignIn, GatewayFailure> {
+        let unusable = |error: crate::credentials::CredentialError| {
+            failure::fails(
+                "The credential file could not be used.",
+                Some(format!("The file {} {error}.", held.file.path().display())),
+            )
+        };
+        let mut locked = held.file.lock().await.map_err(unusable)?;
+        let stored = self.stored(held, &locked.contents)?.clone();
+        if stored.access_token != *seen {
+            return Ok(stored);
+        }
+        let tokens = match held.service.refresh(&stored.refresh_token).await {
+            Ok(tokens) => tokens,
+            Err(error) if error.sign_in_again() => {
+                let mut ended = stored;
+                ended.sign_in_again = true;
+                self.store(held, &mut locked, ended).map_err(unusable)?;
+                return Err(failure::fails(
+                    "The sign-in is no longer accepted. A person has to sign in again.",
+                    Some(error.to_string()),
+                ));
+            }
+            Err(error @ SignInError::Unreachable) => {
+                return Err(failure::retried(
+                    "The sign-in could not be renewed.",
+                    Some(error.to_string()),
+                    wait,
+                ));
+            }
+            Err(SignInError::Refused { status, code }) if failure::status_is_retried(status) => {
+                return Err(failure::retried(
+                    "The sign-in could not be renewed.",
+                    Some(SignInError::Refused { status, code }.to_string()),
+                    wait,
+                ));
+            }
+            Err(error) => {
+                return Err(failure::fails(
+                    "The sign-in could not be renewed.",
+                    Some(error.to_string()),
+                ));
+            }
+        };
+        // Tokens of another account are not stored and not sent: a renewal
+        // does not move a session to another account (AGENT-22).
+        if tokens
+            .account
+            .as_ref()
+            .is_some_and(|account| *account != stored.account)
+        {
+            return Err(failure::fails(
+                "The sign-in service renewed the sign-in for another account, and the tokens \
+                 were not kept.",
+                None,
+            ));
+        }
+        let renewed = StoredSignIn {
+            access_token: tokens.access_token,
+            refresh_token: tokens.refresh_token.unwrap_or(stored.refresh_token),
+            expires_at_ms: self
+                .environment
+                .now_ms()
+                .saturating_add(tokens.expires_in_ms.unwrap_or(UNSTATED_LIFETIME_MS)),
+            ..stored
+        };
+        self.store(held, &mut locked, renewed.clone())
+            .map_err(unusable)?;
+        Ok(renewed)
+    }
+
+    fn store(
+        &self,
+        held: &Held,
+        locked: &mut crate::credentials::Locked<'_>,
+        stored: StoredSignIn,
+    ) -> Result<(), crate::credentials::CredentialError> {
+        locked.contents.set(
+            &held.owner,
+            &self.entry.name,
+            crate::credentials::Bound {
+                origin: self.entry.target.origin(),
+                stored: Stored::SignIn(stored),
+            },
+        );
+        locked.write()
+    }
+
+    /// The tokens to send a request with, renewed where they are about to
+    /// expire.
+    async fn tokens(&self, held: &Held, wait: u64) -> Result<StoredSignIn, GatewayFailure> {
+        let contents = held.file.read().map_err(|error| {
+            failure::fails(
+                "The credential file could not be used.",
+                Some(format!("The file {} {error}.", held.file.path().display())),
+            )
+        })?;
+        let stored = self.stored(held, &contents)?.clone();
+        let renew_at = stored.expires_at_ms.saturating_sub(RENEWAL_MARGIN_MS);
+        if self.environment.now_ms() < renew_at {
+            return Ok(stored);
+        }
+        self.renew(held, &stored.access_token, wait).await
+    }
+
+    /// The headers of a request, and the secrets they hold.
+    async fn headers(
+        &self,
+        request: &ModelRequest<'_>,
+        stream: bool,
+        wait: u64,
+    ) -> Result<(Vec<Header>, Vec<Secret>), GatewayFailure> {
+        let mut headers = vec![
+            Header::plain("content-type", "application/json"),
+            Header::plain(
+                "accept",
+                if stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            ),
+        ];
+        let mut secrets = Vec::new();
+        match &self.credential {
+            Credential::None => {}
+            Credential::Key(key) => {
+                headers.push(Header::secret(
+                    "authorization",
+                    format!("Bearer {}", key.expose()),
+                ));
+                secrets.push(key.clone());
+            }
+            Credential::SignIn(held) => {
+                let tokens = self.tokens(held, wait).await?;
+                headers.push(Header::secret(
+                    "authorization",
+                    format!("Bearer {}", tokens.access_token.expose()),
+                ));
+                headers.push(Header::secret(
+                    "chatgpt-account-id",
+                    tokens.account.expose(),
+                ));
+                secrets.extend([tokens.access_token, tokens.account, tokens.refresh_token]);
+            }
+        }
+        if self.entry.config.adapter == Adapter::Codex {
+            headers.push(Header::plain("originator", ORIGINATOR));
+            headers.push(Header::plain("openai-beta", "responses=experimental"));
+            headers.push(Header::plain(
+                "session-id",
+                render::affinity_key(request.session),
+            ));
+            if let Some(id) = request_id() {
+                headers.push(Header::plain("x-client-request-id", id));
+            }
+        }
+        if self.sends_attribution() {
+            headers.extend(attribution_headers(request.attribution));
+        } else {
+            headers.push(Header::plain("user-agent", ORIGINATOR));
+        }
+        Ok((headers, secrets))
+    }
+
+    async fn read(
+        &self,
+        reply: &mut crate::http::Reply,
+        reading: Reading,
+        parts: &dyn Parts,
+        wait: u64,
+        seen: &mut Exchange,
+    ) -> Result<Read, Failed> {
+        let bounds = &self.entry.config.bounds;
+        let bound = bounds.response_bytes;
+        let transport =
+            |error| transport(error, wait, bound, Duration::from_millis(bounds.idle_ms));
+        let model = self.model_name.as_str();
+        let streamed = reply
+            .header("content-type")
+            .is_some_and(|kind| kind.trim_start().starts_with("text/event-stream"));
+        if !streamed {
+            let body = reply.collect(bound).await.map_err(transport)?;
+            if self.tap.is_some() {
+                seen.response_body.clone_from(&body);
+            }
+            let response: Value = serde_json::from_slice(&body)
+                .map_err(|_| failure::unreadable("the response's body is not JSON"))?;
+            return Ok(match reading {
+                Reading::Responses(dialect) => {
+                    responses::read_whole(&response, dialect, model, wait)
+                }
+                Reading::Chat => chat::read_whole(&response, model, wait),
+                Reading::Compaction => responses::read_compaction(&response, model),
+            }?);
+        }
+        let mut reader = match reading {
+            Reading::Responses(dialect) => Reader::Responses(responses::Stream::new(dialect)),
+            Reading::Chat => Reader::Chat(chat::Stream::default()),
+            Reading::Compaction => {
+                return Err(failure::unreadable("the compaction arrived as a stream").into());
+            }
+        };
+        let mut events = Events::default();
+        let mut size = 0u64;
+        'body: while let Some(chunk) = reply.chunk().await.map_err(transport)? {
+            size += chunk.len() as u64;
+            if size > bound {
+                return Err(transport(HttpError::TooLarge).into());
+            }
+            if self.tap.is_some() {
+                seen.response_body.extend_from_slice(&chunk);
+            }
+            events.push(&chunk);
+            while let Some(data) = events.next() {
+                reader.event(&data, parts, wait)?;
+                // Nothing after the last event is part of the response, so
+                // the connection is not waited on.
+                if reader.ended() {
+                    break 'body;
+                }
+            }
+        }
+        if !reader.ended() && events.incomplete() {
+            return Err(failure::cut_short("the stream ended inside an event", wait).into());
+        }
+        Ok(reader.finish(model, wait)?)
+    }
+
+    async fn exchange(
+        &self,
+        path: &str,
+        headers: &[Header],
+        body: Vec<u8>,
+        reading: Reading,
+        parts: &dyn Parts,
+        wait: u64,
+    ) -> Result<Read, Failed> {
+        let bounds = &self.entry.config.bounds;
+        let mut seen = Exchange {
+            path: path.to_owned(),
+            request_headers: headers
+                .iter()
+                .filter(|header| !header.secret)
+                .map(|header| (header.name.to_owned(), header.value.clone()))
+                .collect(),
+            request_body: if self.tap.is_some() {
+                body.clone()
+            } else {
+                Vec::new()
+            },
+            status: None,
+            response_headers: Vec::new(),
+            response_body: Vec::new(),
+        };
+        let result = async {
+            let mut reply = self
+                .client
+                .send(&self.entry.target, "POST", path, headers, body)
+                .await
+                .map_err(|error| {
+                    transport(
+                        error,
+                        wait,
+                        bounds.response_bytes,
+                        Duration::from_millis(bounds.idle_ms),
+                    )
+                })?;
+            seen.status = Some(reply.status);
+            seen.response_headers = SHOWN_RESPONSE_HEADERS
+                .iter()
+                .filter_map(|name| Some(((*name).to_owned(), reply.header(name)?.to_owned())))
+                .collect();
+            if !(200..300).contains(&reply.status) {
+                let body = reply.excerpt(REFUSAL_BOUND).await;
+                let failed = refusal(reply.status, &reply, &body, wait);
+                seen.response_body = body;
+                return Err(failed);
+            }
+            self.read(&mut reply, reading, parts, wait, &mut seen).await
+        }
+        .await;
+        if let Some(tap) = &self.tap {
+            tap.exchange(&seen);
+        }
+        result
+    }
+
+    /// After the gateway refused the tokens of a sign-in: renews them, so
+    /// that the next run does not fail the same way. The attempt still
+    /// fails, because a refused credential is not retried (AGENT-17).
+    async fn after_refusal(&self, held: &Held, sent: &Secret, wait: u64) -> String {
+        match self.renew(held, sent, wait).await {
+            Ok(_) => " The sign-in was renewed after the refusal.".into(),
+            Err(renewal) => format!(
+                " The sign-in could not be renewed after the refusal: {}",
+                renewal.message
+            ),
+        }
+    }
+
+    async fn attempt(
+        &self,
+        request: ModelRequest<'_>,
+        parts: &dyn Parts,
+        wait: u64,
+        redactor: &mut Redactor,
+    ) -> Result<ModelResponse, GatewayFailure> {
+        if request.model.gateway != self.entry.name || request.model.model != self.model_name {
+            return Err(failure::fails(
+                "The request names another model than the one its gateway was selected for.",
+                None,
+            ));
+        }
+        let format = self.format();
+        let compaction = request.purpose == Purpose::Summary && self.model.compaction;
+        let stream = !compaction && self.streams();
+        let (path, body, reading) = match (format, compaction) {
+            (_, true) => (
+                COMPACTION_PATH,
+                responses::compaction_body(&request)?,
+                Reading::Compaction,
+            ),
+            (WireFormat::Responses, _) => (
+                format.path(),
+                responses::body(&request, Dialect::Gateway, &self.model, stream)?,
+                Reading::Responses(Dialect::Gateway),
+            ),
+            (WireFormat::CodexResponses, _) => (
+                format.path(),
+                responses::body(&request, Dialect::Codex, &self.model, stream)?,
+                Reading::Responses(Dialect::Codex),
+            ),
+            (WireFormat::ChatCompletions, _) => (
+                format.path(),
+                chat::body(&request, &self.model, stream)?,
+                Reading::Chat,
+            ),
+        };
+        let (headers, secrets) = self.headers(&request, stream, wait).await?;
+        let sent = secrets.first().cloned();
+        *redactor = Redactor::new(secrets);
+        let pricing = self.pricing();
+        let reported =
+            |usage: Option<&Value>| usage::read(format, usage, &self.model_name, pricing);
+        match self
+            .exchange(
+                path,
+                &headers,
+                body.to_string().into_bytes(),
+                reading,
+                parts,
+                wait,
+            )
+            .await
+        {
+            Ok(read) => {
+                let reported = reported(read.usage.as_ref());
+                Ok(ModelResponse {
+                    text: read.text,
+                    calls: read.calls,
+                    continuation: read.continuation,
+                    // The usage of a compaction is the cost of making it,
+                    // and says nothing of the size of what replaced the
+                    // context.
+                    context_tokens: reported
+                        .as_ref()
+                        .filter(|_| !compaction)
+                        .and_then(|reported| reported.context_tokens),
+                    usage: reported.map(|reported| reported.usage),
+                })
+            }
+            Err(failed) => {
+                let mut failure = failed.failure;
+                failure.usage = reported(failed.usage.as_ref()).map(|reported| reported.usage);
+                if failed.status == Some(401)
+                    && let (Credential::SignIn(held), Some(sent)) = (&self.credential, &sent)
+                {
+                    let renewal = self.after_refusal(held, sent, wait).await;
+                    failure.detail = Some(failure.detail.unwrap_or_default() + &renewal);
+                }
+                Err(failure)
+            }
+        }
+    }
+}
+
+impl Gateway for ModelGateway {
+    fn support(&self) -> ModelSupport {
+        let config = &self.entry.config;
+        let controls: &[&str] = match config.format {
+            WireFormat::Responses | WireFormat::CodexResponses => &responses::CONTROLS,
+            WireFormat::ChatCompletions => &chat::CONTROLS,
+        };
+        ModelSupport {
+            adapter: config.adapter.name().into(),
+            format: config.format.name().into(),
+            context_tokens: self.model.context_tokens,
+            native_tools: self
+                .model
+                .native_tools
+                .iter()
+                .map(|(name, tool)| NativeTool {
+                    name: name.clone(),
+                    destination: tool.destination.clone(),
+                })
+                .collect(),
+            controls: controls.iter().map(|name| (*name).to_owned()).collect(),
+            compacts: self.model.compaction,
+            service: config.service.clone(),
+            credential: self.binding.clone(),
+        }
+    }
+
+    fn send<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        parts: &'a dyn Parts,
+    ) -> BoxFuture<'a, Result<ModelResponse, GatewayFailure>> {
+        Box::pin(async move {
+            let wait = backoff(
+                self.entry.config.bounds.retry_delay_ms,
+                request.number.get(),
+            );
+            let mut redactor = Redactor::default();
+            let result = tokio::select! {
+                biased;
+                // Leaving this branch drops the attempt and with it the
+                // connection, so nothing more is received or paid for
+                // (AGENT-18).
+                () = request.canceled.canceled() => Err(failure::canceled()),
+                result = self.attempt(request, parts, wait, &mut redactor) => result,
+            };
+            result.map_err(|mut failure| {
+                failure.message = redactor.redact(&failure.message);
+                failure.detail = failure.detail.map(|detail| redactor.redact(&detail));
+                failure
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harness_records::{AttributionField, AttributionSource, AttributionValue};
+
+    use super::*;
+
+    fn field(value: &str) -> Option<AttributionField> {
+        Some(AttributionField {
+            value: AttributionValue::new(value).unwrap(),
+            source: AttributionSource::Caller,
+        })
+    }
+
+    #[test]
+    fn each_stated_field_of_the_attribution_is_a_header() {
+        let attribution = Attribution {
+            principal: field("did:key:alice"),
+            session: field("session-0123456789"),
+            ci: field("run-7"),
+            ..Attribution::default()
+        };
+        let headers: Vec<(&str, String)> = attribution_headers(&attribution)
+            .into_iter()
+            .map(|header| (header.name, header.value))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                ("x-cf-harness-principal", "did:key:alice".to_owned()),
+                ("x-cf-harness-session", "session-0123456789".to_owned()),
+                ("x-cf-harness-ci", "run-7".to_owned()),
+                (
+                    "user-agent",
+                    "cf-harness (principal=did:key:alice; session=session-; ci=run-7)".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_session_with_no_attribution_sends_only_the_harness_name() {
+        let headers = attribution_headers(&Attribution::default());
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].value, "cf-harness");
+    }
+
+    #[test]
+    fn the_wait_doubles_for_each_attempt_after_the_first() {
+        assert_eq!(backoff(1000, 1), 1000);
+        assert_eq!(backoff(1000, 2), 2000);
+        assert_eq!(backoff(1000, 3), 4000);
+        assert_eq!(backoff(0, 9), 0);
+        assert_eq!(backoff(u64::MAX, 40), u64::MAX);
+    }
+
+    #[test]
+    fn a_request_identifier_has_the_form_of_a_uuid() {
+        let id = request_id().unwrap();
+        assert_eq!(id.len(), 36);
+        assert_eq!(id.as_bytes()[14], b'4');
+        assert_ne!(id, request_id().unwrap());
+    }
+}

@@ -765,6 +765,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-model"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "getrandom 0.4.4",
+ "harness-kit",
+ "harness-loop",
+ "harness-records",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "harness-records"
 version = "0.0.0"
 dependencies = [

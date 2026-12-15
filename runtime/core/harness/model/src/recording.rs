@@ -1,0 +1,423 @@
+//! Recorded traffic: one request to a model service and its response, in a
+//! form a test replays (HTEST-14, HTEST-16, T-HTEST-6).
+//!
+//! A recording holds what the adapter was asked to send, the request it
+//! wrote, the response the service returned, and what the adapter read from
+//! it. It holds no credential: a [`Tap`] is never shown a header that
+//! carries one. Identifiers and times are left out of a recording before it
+//! is kept, so two recordings of one exchange are the same file.
+
+use std::collections::BTreeMap;
+
+use harness_records::{Attribution, ModelChoice, PromptRole, ShownOutcome, TokenCounts};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::WireFormat;
+
+/// One request an adapter sent and the response it got, as a [`Tap`] sees
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exchange {
+    /// The path the request was sent to, under the gateway's address.
+    pub path: String,
+    /// The request's headers, without those that carry a credential.
+    pub request_headers: Vec<(String, String)>,
+    /// The request's body.
+    pub request_body: Vec<u8>,
+    /// The response's status, where one arrived.
+    pub status: Option<u16>,
+    /// The response's headers that say how its body is read and when the
+    /// request may be sent again.
+    pub response_headers: Vec<(String, String)>,
+    /// The response's body, as far as it arrived.
+    pub response_body: Vec<u8>,
+}
+
+/// Receives each exchange of the gateways it is given to. The tool that
+/// records traffic is one.
+pub trait Tap: Send + Sync {
+    /// One exchange, after its response was read or failed.
+    fn exchange(&self, exchange: &Exchange);
+}
+
+/// The response headers a tap is shown.
+pub(crate) const SHOWN_RESPONSE_HEADERS: [&str; 3] =
+    ["content-type", "retry-after", "retry-after-ms"];
+
+/// Where a recording comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Origin {
+    /// The response was received from a model service.
+    Recorded,
+    /// The response was written by hand, from the source the recording
+    /// names.
+    Constructed,
+}
+
+/// One item of a recorded request's context.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum RecordedItem {
+    /// A part of a prompt.
+    Prompt {
+        /// The part's role.
+        role: PromptRole,
+        /// The part's text.
+        text: String,
+    },
+    /// A response of the model.
+    Model {
+        /// The text the model wrote.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// The calls the model requested.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        calls: Vec<RecordedCall>,
+        /// What the adapter returned with the response for the next
+        /// request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuation: Option<Value>,
+    },
+    /// The outcome of a call.
+    Outcome {
+        /// The call's identifier.
+        call: String,
+        /// The tool's name.
+        tool: String,
+        /// The outcome, as the model is shown it.
+        outcome: ShownOutcome,
+    },
+    /// A summary that replaced the earlier conversation.
+    Summary {
+        /// The summary.
+        text: String,
+    },
+}
+
+/// One call of a recorded response.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedCall {
+    /// The identifier the harness gave the call. A response's own calls
+    /// have none yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
+    /// The tool's name.
+    pub tool: String,
+    /// The call's input.
+    pub input: Value,
+}
+
+/// One tool a recorded request offers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedTool {
+    /// The tool's name.
+    pub name: String,
+    /// The tool's description.
+    pub description: String,
+    /// The schema of the tool's input.
+    pub input_schema: Value,
+}
+
+/// What the adapter was asked to send.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedRequest {
+    /// The session's identifier.
+    pub session: String,
+    /// Whether the request asks for a summary and not for a step.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary: bool,
+    /// The model, its controls, and the native tools turned on.
+    pub model: ModelChoice,
+    /// The instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// The tools offered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<RecordedTool>,
+    /// The context.
+    pub context: Vec<RecordedItem>,
+    /// The session's attribution.
+    #[serde(default)]
+    pub attribution: Attribution,
+}
+
+/// The response of a recorded exchange.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedResponse {
+    /// The status.
+    pub status: u16,
+    /// The headers a tap is shown.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// The body, where it is one JSON value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<Value>,
+    /// The body, where it is a stream: the data of each event, as JSON or
+    /// as the text it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<Value>>,
+    /// The body, where it is neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// What the adapter read from a recorded response.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expected {
+    /// The text the model wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The calls the model requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<RecordedCall>,
+    /// The parts of the text, in the order followers received them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<String>,
+    /// The counters the response reported. A counter it did not report is
+    /// absent here and is absent from the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<TokenCounts>,
+    /// The cost the response reported, in US dollars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost: Option<f64>,
+    /// The tokens the context held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// Whether the adapter returned data for the next request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continuation: bool,
+    /// The failure, where the attempt failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ExpectedFailure>,
+}
+
+/// The failure of a recorded attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedFailure {
+    /// The failure's class.
+    pub class: String,
+    /// Whether the request may be sent again.
+    pub retried: bool,
+    /// The wait before it is sent again, where the service stated one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
+/// One recorded exchange.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recording {
+    /// What the recording shows, in a sentence.
+    pub about: String,
+    /// Whether the response was received from a model service.
+    pub origin: Origin,
+    /// Where the response comes from: the test or the document a
+    /// constructed one was taken from, or the service and the date of a
+    /// recorded one.
+    pub source: String,
+    /// The wire format.
+    pub format: WireFormat,
+    /// Members of the gateway's entry that differ from the replay's own,
+    /// such as `stream` or the model's `compaction`.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub entry: Value,
+    /// What the adapter was asked to send.
+    pub request: RecordedRequest,
+    /// The path the request was sent to.
+    pub path: String,
+    /// The body of the request the adapter wrote.
+    pub sent: Value,
+    /// The response.
+    pub response: RecordedResponse,
+    /// What the adapter read.
+    pub expect: Expected,
+}
+
+/// The members of a body whose values are identifiers or times: they
+/// differ between two recordings of one exchange and say nothing of what
+/// the adapter read (HTEST-16).
+const VOLATILE: [&str; 7] = [
+    "created",
+    "created_at",
+    "completed_at",
+    "system_fingerprint",
+    "service_tier",
+    "sequence_number",
+    "obfuscation",
+];
+
+/// Whether a string is an identifier a service assigned that no later
+/// request names: a response's, a message's, or a completion's. The
+/// identifier of a call or of a reasoning item is kept, because a later
+/// request sends it back.
+fn assigned(name: &str, text: &str) -> bool {
+    matches!(name, "id" | "item_id" | "response_id")
+        && ["resp", "msg_", "chatcmpl", "req_"]
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+}
+
+/// Leaves the identifiers and times out of a recorded body.
+pub fn scrub(value: &mut Value) {
+    match value {
+        Value::Object(members) => {
+            members.retain(|name, member| {
+                !VOLATILE.contains(&name.as_str())
+                    && !member.as_str().is_some_and(|text| assigned(name, text))
+            });
+            members.values_mut().for_each(scrub);
+        }
+        Value::Array(items) => items.iter_mut().for_each(scrub),
+        _ => {}
+    }
+}
+
+impl RecordedResponse {
+    /// Reads the response of an exchange into the form a recording keeps,
+    /// with identifiers and times left out.
+    pub fn of(exchange: &Exchange) -> Self {
+        let headers: BTreeMap<String, String> = exchange.response_headers.iter().cloned().collect();
+        let streamed = headers
+            .get("content-type")
+            .is_some_and(|kind| kind.starts_with("text/event-stream"));
+        let mut response = Self {
+            status: exchange.status.unwrap_or(0),
+            headers,
+            json: None,
+            events: None,
+            text: None,
+        };
+        if streamed {
+            let mut events = crate::sse::Events::default();
+            events.push(&exchange.response_body);
+            let mut read = Vec::new();
+            while let Some(data) = events.next() {
+                read.push(match serde_json::from_str::<Value>(&data) {
+                    Ok(mut event) => {
+                        scrub(&mut event);
+                        event
+                    }
+                    Err(_) => Value::String(data),
+                });
+            }
+            response.events = Some(read);
+        } else if let Ok(mut body) = serde_json::from_slice::<Value>(&exchange.response_body) {
+            scrub(&mut body);
+            response.json = Some(body);
+        } else {
+            response.text = Some(String::from_utf8_lossy(&exchange.response_body).into_owned());
+        }
+        response
+    }
+
+    /// The content type and the bytes of the response's body, for a replay.
+    pub fn body(&self) -> (String, Vec<u8>) {
+        let stated = self.headers.get("content-type").cloned();
+        if let Some(events) = &self.events {
+            let mut body = String::new();
+            for event in events {
+                let data = match event {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                if let Some(kind) = event.get("type").and_then(Value::as_str) {
+                    body.push_str(&format!("event: {kind}\n"));
+                }
+                body.push_str(&format!("data: {data}\n\n"));
+            }
+            return (
+                stated.unwrap_or_else(|| "text/event-stream".into()),
+                body.into_bytes(),
+            );
+        }
+        if let Some(json) = &self.json {
+            return (
+                stated.unwrap_or_else(|| "application/json".into()),
+                json.to_string().into_bytes(),
+            );
+        }
+        (
+            stated.unwrap_or_else(|| "text/plain".into()),
+            self.text.clone().unwrap_or_default().into_bytes(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn identifiers_and_times_are_left_out_and_the_identifier_of_a_call_is_kept() {
+        let mut body = json!({
+            "id": "resp_0a1b", "created_at": 1765000000, "status": "completed",
+            "output": [
+                { "type": "message", "id": "msg_9f", "content": [] },
+                { "type": "function_call", "id": "fc_12", "call_id": "call_ab", "name": "read" },
+            ],
+            "usage": { "input_tokens": 3 },
+        });
+        scrub(&mut body);
+        assert_eq!(
+            body,
+            json!({
+                "status": "completed",
+                "output": [
+                    { "type": "message", "content": [] },
+                    { "type": "function_call", "id": "fc_12", "call_id": "call_ab", "name": "read" },
+                ],
+                "usage": { "input_tokens": 3 },
+            })
+        );
+    }
+
+    #[test]
+    fn a_streamed_response_is_kept_as_its_events_and_written_back_as_a_stream() {
+        let exchange = Exchange {
+            path: "/v1/chat/completions".into(),
+            request_headers: Vec::new(),
+            request_body: Vec::new(),
+            status: Some(200),
+            response_headers: vec![("content-type".into(), "text/event-stream".into())],
+            response_body:
+                b"data: {\"id\":\"chatcmpl-1\",\"created\":5,\"choices\":[]}\n\ndata: [DONE]\n\n"
+                    .to_vec(),
+        };
+        let response = RecordedResponse::of(&exchange);
+        assert_eq!(
+            response.events,
+            Some(vec![json!({ "choices": [] }), json!("[DONE]")])
+        );
+        let (kind, body) = response.body();
+        assert_eq!(kind, "text/event-stream");
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "data: {\"choices\":[]}\n\ndata: [DONE]\n\n"
+        );
+    }
+
+    #[test]
+    fn a_response_that_is_not_json_is_kept_as_text() {
+        let exchange = Exchange {
+            path: "/v1/responses".into(),
+            request_headers: Vec::new(),
+            request_body: Vec::new(),
+            status: Some(502),
+            response_headers: vec![("content-type".into(), "text/html".into())],
+            response_body: b"<html>bad gateway</html>".to_vec(),
+        };
+        let response = RecordedResponse::of(&exchange);
+        assert_eq!(response.text.as_deref(), Some("<html>bad gateway</html>"));
+        assert_eq!(response.body().0, "text/html");
+    }
+}
