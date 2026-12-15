@@ -5855,7 +5855,7 @@ fn scoped_handles_and_identity_reads_keep_their_labels() {
     for i in 0..3 {
         let value = input(&w, &mut labels, i).unwrap();
         let label = labels.resolve(&value.label).unwrap();
-        for name in ["binding", "row", "field"] {
+        for name in ["binding", "row"] {
             assert!(
                 label
                     .confidentiality()
@@ -5863,18 +5863,39 @@ fn scoped_handles_and_identity_reads_keep_their_labels() {
             );
         }
         match i {
-            0 => assert!(matches!(
-                *value.value,
-                Value::Reference(Reference::Handle(_))
-            )),
-            1 => assert!(matches!(
-                *value.value,
-                Value::Reference(Reference::Field { .. })
-            )),
-            _ => assert_eq!(
-                label.integrity(),
-                labels.resolve(&witnesses).unwrap().integrity()
-            ),
+            0 => {
+                assert!(matches!(
+                    *value.value,
+                    Value::Reference(Reference::Handle(_))
+                ));
+                assert!(
+                    !label
+                        .confidentiality()
+                        .contains(&vec![Atom::User("field".into())])
+                );
+            }
+            1 => {
+                assert!(matches!(
+                    *value.value,
+                    Value::Reference(Reference::Field { .. })
+                ));
+                assert!(
+                    !label
+                        .confidentiality()
+                        .contains(&vec![Atom::User("field".into())])
+                );
+            }
+            _ => {
+                assert!(
+                    label
+                        .confidentiality()
+                        .contains(&vec![Atom::User("field".into())])
+                );
+                assert_eq!(
+                    label.integrity(),
+                    labels.resolve(&witnesses).unwrap().integrity()
+                );
+            }
         }
     }
     w.existence.insert(REL, labels.public());
@@ -5899,6 +5920,13 @@ fn scoped_handles_and_identity_reads_keep_their_labels() {
         .dereference(&link)
     };
     let value = read(&w, &mut labels).unwrap().unwrap();
+    assert!(
+        labels
+            .resolve(&value.label)
+            .unwrap()
+            .confidentiality()
+            .contains(&vec![Atom::User("reader".into())])
+    );
     assert_eq!(
         labels.resolve(&value.label).unwrap().integrity(),
         labels.resolve(&witnesses).unwrap().integrity()

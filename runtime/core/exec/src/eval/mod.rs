@@ -662,25 +662,20 @@ impl<'a> Evaluator<'a> {
         {
             binding = cfc::observe(labels, &binding, existence)?;
         }
-        let declared = self.world.field_labels.get(&(row.relation, *field));
         if matches!(
             self.plan.types.get(def.ty.0 as usize),
             Some(TypeDef::Reference {
                 kind: RefKind::Collection { .. }
             })
         ) {
-            // A collection binding may name the relation without a physical row.
-            if let Some(label) = declared {
-                binding = cfc::observe(labels, &binding, label)?;
-            }
+            // A collection binding carries the relation and row existence
+            // confidentiality without reading an individual field's content.
             return Ok(Datum::new(
                 Value::Reference(crate::Reference::Handle(row.id)),
                 binding,
             ));
         }
         let data = data.ok_or(Refusal::Missing)?;
-        let declared = declared.ok_or(Refusal::Refused)?;
-        binding = cfc::observe(labels, &binding, declared)?;
         if let InputKind::Reference { writes, .. } = &def.kind
             && !matches!(
                 self.plan.types[def.ty.0 as usize],
@@ -689,6 +684,8 @@ impl<'a> Evaluator<'a> {
                 }
             )
         {
+            // A field reference names the slot without reading its content;
+            // every dereference observes the field's declared label.
             return Ok(Datum::new(
                 Value::Reference(crate::Reference::Field {
                     row: row.clone(),
@@ -698,6 +695,12 @@ impl<'a> Evaluator<'a> {
                 binding,
             ));
         }
+        let declared = self
+            .world
+            .field_labels
+            .get(&(row.relation, *field))
+            .ok_or(Refusal::Refused)?;
+        binding = cfc::observe(labels, &binding, declared)?;
         let value = data.fields.get(field);
         let value = self
             .session_inputs
