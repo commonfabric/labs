@@ -746,9 +746,11 @@ dependencies = [
 name = "harness-kit"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "harness-records",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

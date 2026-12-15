@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use base64::Engine;
 use harness_records::{Label, Profile, PromptEvidence, PromptRole};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -245,7 +246,8 @@ impl SandboxFile {
     /// The file's bytes.
     pub fn bytes(&self) -> Result<Vec<u8>, String> {
         match &self.base64 {
-            Some(base64) => crate::bytes::base64_decode(base64)
+            Some(text) => base64::engine::general_purpose::STANDARD
+                .decode(text)
                 .map_err(|error| format!("the fixture file `{}`: {error}", self.path)),
             None => Ok(self.text.clone().into_bytes()),
         }
@@ -1048,6 +1050,20 @@ mod tests {
         let mut names = BTreeSet::new();
         for scenario in &loaded {
             assert!(names.insert(scenario.scenario.name.clone()));
+        }
+    }
+
+    #[test]
+    fn a_fixture_files_base64_is_decoded_and_text_that_is_not_base64_is_refused() {
+        let file = |base64: &str| SandboxFile {
+            path: "loaf.png".into(),
+            text: String::new(),
+            base64: Some(base64.into()),
+        };
+        assert_eq!(file("TWE=").bytes().unwrap(), b"Ma");
+        assert_eq!(file("AAEC/v8=").bytes().unwrap(), [0, 1, 2, 254, 255]);
+        for text in ["TWF", "TW=u", "T===", "TWF-", "TR==", "TQ==TWFu"] {
+            assert!(file(text).bytes().is_err(), "{text}");
         }
     }
 }

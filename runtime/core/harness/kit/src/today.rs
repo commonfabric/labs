@@ -42,6 +42,7 @@ use harness_records::{
     PromptRole, ProviderSource,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     driver::{Accepted, Driver, DriverError, Session, Setup},
@@ -723,7 +724,9 @@ impl TodaySession {
                 "hostPath": path,
                 "mediaType": image.media_type,
                 "bytes": bytes.len(),
-                "digest": format!("sha256:{}", crate::bytes::sha256_hex(&bytes)),
+                // The records crate states a digest's form and computes none.
+                // Once it has `Digest::of`, the kit takes the digest from it.
+                "digest": format!("sha256:{:x}", Sha256::digest(&bytes)),
             }));
         }
         let role = match part.role {
