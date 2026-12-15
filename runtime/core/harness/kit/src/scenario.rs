@@ -590,9 +590,21 @@ fn base_profile(directory: &Path, name: &str) -> Result<Value, String> {
 
 /// The kit's base profile, `scenarios/profiles/base.json`.
 pub fn kit_base_profile() -> Result<Profile, String> {
-    let profile = base_profile(&scenarios_directory(), "base")?;
-    serde_json::from_value(profile)
-        .map_err(|error| format!("the base profile is not a profile of the records crate: {error}"))
+    kit_profile("base")
+}
+
+/// The kit's profile of a child, `scenarios/profiles/child.json`: the tools,
+/// the limits, and the mounts today's harness gives the child it names
+/// `default`.
+pub fn kit_child_profile() -> Result<Profile, String> {
+    kit_profile("child")
+}
+
+fn kit_profile(name: &str) -> Result<Profile, String> {
+    let profile = base_profile(&scenarios_directory(), name)?;
+    serde_json::from_value(profile).map_err(|error| {
+        format!("the profile `{name}` is not a profile of the records crate: {error}")
+    })
 }
 
 fn in_world(

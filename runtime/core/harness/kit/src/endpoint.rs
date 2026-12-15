@@ -13,7 +13,7 @@ use std::{
 };
 
 use harness_records::{
-    CallId, CallRequest, Class, Disposition, EndpointError, Health, ToolDescriptor, ToolList,
+    CallId, CallRequest, Class, Disposition, EndpointError, Health, Span, ToolDescriptor, ToolList,
     ToolName, ToolOutcome,
 };
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,11 @@ pub struct ScriptedOutcome {
     /// scenario resolves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub then: Option<ToolOutcome>,
+    /// Whether the endpoint adds the call's input, as JSON, to the end of
+    /// the text the model may be shown: a tool that repeats what it was
+    /// sent (AGENT-32).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeats_input: bool,
 }
 
 /// A scenario's statement of one tool endpoint: its tools, and the outcome
@@ -212,10 +217,18 @@ impl Shared {
             return refusal(404, "not-found", &problem);
         };
         *served += 1;
+        let mut outcome = entry.outcome.clone();
+        if entry.repeats_input {
+            outcome
+                .view
+                .get_or_insert_with(Default::default)
+                .text
+                .push(Span::Text(call.input.to_string()));
+        }
         state.calls.insert(
             id.clone(),
             Call {
-                outcome: entry.outcome.clone(),
+                outcome: outcome.clone(),
                 then: entry.then.clone(),
                 canceled: false,
             },
@@ -223,7 +236,7 @@ impl Shared {
         if !state.order.contains(&id) {
             state.order.push(id);
         }
-        body(&entry.outcome)
+        body(&outcome)
     }
 }
 
@@ -500,11 +513,13 @@ mod tests {
                     tool: ToolName::new("list_flavors").unwrap(),
                     outcome: ok("rye"),
                     then: None,
+                    repeats_input: false,
                 },
                 ScriptedOutcome {
                     tool: ToolName::new("list_flavors").unwrap(),
                     outcome: ok("spelt"),
                     then: None,
+                    repeats_input: false,
                 },
                 ScriptedOutcome {
                     tool: ToolName::new("confirm_order").unwrap(),
@@ -512,6 +527,7 @@ mod tests {
                         json!({ "disposition": { "state": "pending", "on": "person" } }),
                     ),
                     then: Some(ok("confirmed")),
+                    repeats_input: false,
                 },
             ],
         }
@@ -687,5 +703,23 @@ mod tests {
         let endpoint = Endpoint::start(script(), Bind::Unix(directory.path().join("e"))).unwrap();
         let list: ToolList = read(&ask(&endpoint, "GET", "/tools", b""));
         assert_eq!(list.tools[0].name.as_str(), "list_flavors");
+    }
+
+    #[test]
+    fn a_tool_that_repeats_its_input_shows_it_at_the_end_of_its_view() {
+        let mut script = script();
+        script.calls[0].repeats_input = true;
+        let endpoint = Endpoint::start(script, Bind::Loopback).unwrap();
+        let mut request: Value = serde_json::from_slice(&call("call_1", "list_flavors")).unwrap();
+        request["input"] = json!({ "order": "of:kit-order" });
+        let body = request.to_string();
+        let outcome: ToolOutcome = read(&ask(&endpoint, "POST", "/calls", body.as_bytes()));
+        assert_eq!(
+            outcome.view.unwrap().text,
+            [
+                Span::Text("rye".into()),
+                Span::Text(r#"{"order":"of:kit-order"}"#.into())
+            ]
+        );
     }
 }
