@@ -401,6 +401,91 @@ async fn agent_38_a_withheld_value_passes_by_handle_to_a_tool_that_may_hold_it()
     assert_eq!(world.harness.conversation(&session), Some(Label::default()));
 }
 
+/// A world whose `vault` returns a value under `label`, a label above the
+/// ceiling or none, and whose `take` takes any held value at `/value`, after
+/// a turn that called `vault`. The model's view of the outcome is returned.
+async fn vault_world(label: Option<Label>) -> (World, harness_records::SessionId, String) {
+    let mut take = descriptor("take", ToolEffect::Read);
+    take.references = vec![ReferencePosition {
+        pointer: "/value".into(),
+        kind: None,
+    }];
+    let world = World::new(
+        profile(),
+        vec![
+            tool_with(descriptor("vault", ToolEffect::Read), move |_| {
+                Ok(outcome("the launch code is 1234", label.clone()))
+            }),
+            tool_with(take, |_| Ok(outcome("taken", Some(Label::default())))),
+        ],
+    );
+    world.script.push([calls(&[("vault", json!({}))])]);
+    let session = world.open("one").await;
+    world.script.push([says("withheld")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "open the vault")])
+        .await;
+    let (_, text) = shown_outcomes(&world.script.seen()[1].context).remove(0);
+    (world, session, text)
+}
+
+#[tokio::test]
+async fn agent_27_a_value_withheld_for_want_of_a_label_has_no_handle_and_no_token_reaches_it() {
+    // The token a labeled value of the same call under the same salt is
+    // held behind.
+    let (_, _, labeled) = vault_world(Some(secret("alice"))).await;
+    let token = labeled
+        .split_whitespace()
+        .find(|word| word.starts_with("h_"))
+        .unwrap()
+        .trim_end_matches(',')
+        .to_owned();
+    let (world, session, text) = vault_world(None).await;
+
+    // The model is shown the fixed text and the class, and no handle.
+    let recorded = world.outcomes(&session)[0].record.outcome.clone();
+    assert_eq!(
+        recorded.disposition,
+        Disposition::Withheld {
+            class: Class::new("unlabeled").unwrap()
+        }
+    );
+    let view = recorded.view.unwrap();
+    assert_eq!(view, harness_records::ShownView::withheld(None));
+    assert_eq!(view.held(), None);
+    assert_eq!(text, harness_records::WITHHELD_TEXT);
+    assert!(!text.contains("h_"));
+    // No handle is minted.
+    assert!(world.store.handles(&session).unwrap().is_empty());
+
+    // No token reaches the value: the one the labeled value was held
+    // behind, one never minted, and text that is not one.
+    let attempts = [json!(token), json!("h_0123456789abcdef"), json!("")];
+    world.script.push(
+        attempts
+            .iter()
+            .map(|value| calls(&[("take", json!({ "value": value }))]))
+            .chain([says("done")]),
+    );
+    world
+        .turn(&session, vec![part(PromptRole::Context, "pass it on")])
+        .await;
+
+    assert!(world.kit.invoked_of("take").is_empty());
+    let outcomes = world.outcomes(&session);
+    assert_eq!(outcomes.len(), 1 + attempts.len());
+    for outcome in &outcomes[1..] {
+        assert_eq!(
+            outcome.record.outcome.disposition,
+            Disposition::Refused {
+                class: Class::new("handle").unwrap()
+            }
+        );
+    }
+    assert!(world.store.handles(&session).unwrap().is_empty());
+    assert!(!world.script.shown().concat().contains("launch code"));
+}
+
 /// What a provider that repeats its input returns for a call: the input's
 /// text, the referent's space, and the input again as fields.
 fn repeated(call: &harness_loop::Call<'_>) -> ToolOutcome {

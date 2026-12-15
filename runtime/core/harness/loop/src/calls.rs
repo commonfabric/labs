@@ -532,7 +532,10 @@ impl Run {
     /// whatever its descriptor says, since a read changes nothing. Any
     /// other call is sent again only while its descriptor's time for
     /// repeating lasts, counted from the response's event, and otherwise
-    /// the model is told that the call was interrupted (AGENT-47).
+    /// the model is told that the call was interrupted (AGENT-47). Nothing
+    /// is stored when a call starts, so a call that had not started when the
+    /// process ended is resumed the same way and may be shown as
+    /// interrupted too (AGENT-47).
     async fn perform(&self, head: &Head, prepared: &Prepared) -> Step<Performed> {
         let (place, resume) = match &prepared.action {
             Action::Invoke { place, resume } => (*place, *resume),
@@ -988,7 +991,8 @@ impl Run {
     /// trust kind requires one that is missing. An outcome within the
     /// ceiling is shown with a handle in place of each referent, cut to its
     /// tool's bound. Any other is withheld: the model is shown a fixed text
-    /// and a class, and the session holds the value behind a handle.
+    /// and a class, and the session holds a labeled value behind a handle.
+    /// An outcome with no label is shown with no handle.
     async fn mediate(
         &mut self,
         prepared: &mut Prepared,
@@ -1034,7 +1038,9 @@ impl Run {
             if verdict == Verdict::Withheld {
                 // The session holds a labeled value, and the model may pass
                 // it on by its handle without being shown it. The handle is
-                // derived from the call, so it says nothing of the value.
+                // derived from the call, so it says nothing of the value. A
+                // value with no label cannot be passed on, so none is held
+                // and no handle is minted for it (AGENT-27).
                 let held = match &assigned {
                     Some(label) => {
                         let held = json!({ "view": view, "referents": outcome.referents });

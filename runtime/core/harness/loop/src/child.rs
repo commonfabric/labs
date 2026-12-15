@@ -127,7 +127,7 @@ fn wider<S, T>(child: &Profile<S>, parent: &Profile<T>) -> Option<&'static str> 
 }
 
 /// Whether `path` is `root` or below it, read as it is written. A path
-/// with a component that names a parent is below no root: `/data/../etc`
+/// with a `..` component is outside every root (RUN-14): `/data/../etc`
 /// begins with `/data` and names what is outside it.
 fn inside(path: &str, root: &str) -> bool {
     let path = Path::new(path);
