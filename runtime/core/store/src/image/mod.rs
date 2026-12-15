@@ -12,7 +12,14 @@ mod snapshots;
 mod storage;
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+mod blobs;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 mod sqlite;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub use sqlite::SpaceArena;
+
+/// Leaves room under the 200 MB process target for SQLite and execution.
+pub const DEFAULT_MEMORY_BUDGET: usize = 96 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests;
@@ -251,6 +258,26 @@ pub struct RelationColumnSpec {
     pub indexes: PlanTable<Index, Vec<OrderKey>>,
 }
 
+impl RelationColumnSpec {
+    /// Estimates a dense image before a pass. The 96-byte header covers two
+    /// identifiers, partition, five labels and version. Variable fields use
+    /// an end offset and a digest. Sparse optional columns and inline lengths
+    /// are accounted at their actual capacities during construction.
+    pub fn estimated_bytes(&self, rows: usize) -> usize {
+        let mut width = Map::<RowId, Slot>::node_bytes() + 96 + self.indexes.len() * 4;
+        for field in self.fields.values() {
+            width += match field {
+                FieldKind::Ref(_) => 40 + Map::<(RowId, Slot), ()>::node_bytes(),
+                FieldKind::Handle => 32,
+                FieldKind::Value(key::Kind::Number) => 9,
+                FieldKind::Value(kind) => kind.fixed_width().unwrap_or(32 + size_of::<usize>()),
+            };
+        }
+        rows.saturating_mul(width)
+            .saturating_add(size_of::<RelationImage>())
+    }
+}
+
 /// A bounded window in one visibility class approved by the kernel.
 pub struct Window<'a> {
     pub index: Index,
@@ -301,6 +328,11 @@ pub struct DeltaBatch {
 pub enum Error {
     InvalidValue,
     Format(&'static str),
+}
+
+impl Error {
+    /// A pass that cannot fit the space's budget (STORE-84).
+    pub const BUDGET_EXCEEDED: Self = Self::Format("budget");
 }
 
 impl fmt::Display for Error {
@@ -618,7 +650,24 @@ pub struct Image<const ORDERED: bool> {
 impl<const ORDERED: bool> Image<ORDERED> {
     /// Creates an image with no loaded relations at the space's durable position.
     pub fn new(positions: Positions) -> Self {
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        let arena = MemoryAccounting::bounded(DEFAULT_MEMORY_BUDGET);
+        #[cfg(not(all(feature = "server", not(target_arch = "wasm32"))))]
         let arena = MemoryAccounting::default();
+        Self::in_arena(positions, arena)
+    }
+
+    /// Creates a space with a byte limit covering its live and pinned images.
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub fn with_budget(positions: Positions, bytes: usize) -> Result<Self> {
+        let image = Self::in_arena(positions, MemoryAccounting::bounded(bytes));
+        image.arena.check_room(0)?;
+        Ok(image)
+    }
+
+    fn in_arena(positions: Positions, arena: MemoryAccounting) -> Self {
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        arena.published(positions.batch);
         let positions = Positions {
             partitions: positions.partitions.in_arena(&arena),
             ..positions
@@ -638,6 +687,13 @@ impl<const ORDERED: bool> Image<ORDERED> {
     }
 
     /// Returns the space's arena handle for off-sequencer loading.
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub fn accounting(&self) -> SpaceArena {
+        SpaceArena(self.arena.clone())
+    }
+
+    /// Returns the space's arena handle.
+    #[cfg(not(all(feature = "server", not(target_arch = "wasm32"))))]
     pub fn accounting(&self) -> MemoryAccounting {
         self.arena.clone()
     }
@@ -662,8 +718,11 @@ impl<const ORDERED: bool> Image<ORDERED> {
         self.require_durable()?;
         let mut next = (*self.sequenced).clone();
         let changed = next.apply::<ORDERED>(&self.arena, batch)?;
+        self.arena.check_room(0)?;
         if ORDERED && !changed.is_empty() {
             let buffers = size_of_val(&*changed);
+            self.arena
+                .check_room(buffers + arc_bytes::<Allocation<Box<[RelationKey]>>>())?;
             self.staged_relations = Some(self.arena.allocate(changed, buffers));
         }
         self.sequenced = Arc::new(next);
@@ -672,6 +731,8 @@ impl<const ORDERED: bool> Image<ORDERED> {
 
     /// Publishes the sequenced root after the matching store batch is durable.
     pub fn publish_durable(&mut self) {
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        self.arena.published(self.sequenced.positions.batch);
         self.reader.publish(self.sequenced.clone());
         if ORDERED && let Some(changed) = self.staged_relations.take() {
             for key in changed.iter() {
@@ -742,6 +803,7 @@ impl<const ORDERED: bool> Image<ORDERED> {
         }
         let mut next = (*self.sequenced).clone();
         next.insert_relation(loaded);
+        self.arena.check_room(0)?;
         self.sequenced = Arc::new(next);
         self.publish_durable();
         Ok(())
@@ -809,7 +871,10 @@ impl MemoryAccounting {
         spec: &RelationColumnSpec,
         rows: impl IntoIterator<Item = Row>,
     ) -> Result<Arc<RelationImage>> {
+        let rows = rows.into_iter();
+        self.check_room(spec.estimated_bytes(rows.size_hint().0))?;
         let mut image = RelationImage::new::<ORDERED>(self, relation, spec)?;
+        self.check_room(0)?;
         for row in rows {
             if image.lookup_slot(&row.id).is_some() {
                 return Err(Error::Format(

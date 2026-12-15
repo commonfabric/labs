@@ -227,6 +227,8 @@ impl FixedColumn {
 }
 
 pub(super) struct VarChunk {
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    external: Bitmap,
     present: Bitmap,
     ends: [usize; CHUNK_ROWS],
     bytes: Vec<u8>,
@@ -245,13 +247,48 @@ impl VarColumn {
             .then(|| &chunk.bytes[chunk.start(offset)..chunk.ends[offset]])
     }
 
-    fn set(&mut self, arena: &MemoryAccounting, slot: Slot, bytes: Option<&[u8]>) {
-        if self.get(slot) == bytes {
-            return;
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    fn external(&self, slot: Slot) -> bool {
+        self.0
+            .get(slot.chunk())
+            .is_some_and(|chunk| chunk.external.get(slot.offset()))
+    }
+
+    fn set(&mut self, arena: &MemoryAccounting, slot: Slot, bytes: Option<&[u8]>) -> Result<()> {
+        self.store(arena, slot, bytes, false)
+    }
+
+    fn store(
+        &mut self,
+        arena: &MemoryAccounting,
+        slot: Slot,
+        bytes: Option<&[u8]>,
+        external: bool,
+    ) -> Result<()> {
+        #[cfg(not(all(feature = "server", not(target_arch = "wasm32"))))]
+        let same = !external;
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        let same = self.external(slot) == external;
+        if same && self.get(slot) == bytes {
+            return Ok(());
+        }
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        if let Some(bytes) = bytes {
+            let (len, capacity) = self
+                .0
+                .get(slot.chunk())
+                .map_or((0, 0), |chunk| (chunk.bytes.len(), chunk.bytes.capacity()));
+            let required = len - self.get(slot).map_or(0, <[u8]>::len) + bytes.len();
+            if required > capacity {
+                let growth = required.max(capacity.saturating_mul(2)).max(8) - capacity;
+                arena.check_room(growth)?;
+            }
         }
         let chunk = self.0.edit(slot.chunk(), arena, || {
             (
                 VarChunk {
+                    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+                    external: Bitmap::default(),
                     present: Bitmap::default(),
                     ends: [0; CHUNK_ROWS],
                     bytes: Vec::new(),
@@ -260,6 +297,8 @@ impl VarColumn {
             )
         });
         let offset = slot.offset();
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        chunk.external.set(offset, external);
         let start = chunk.start(offset);
         let end = chunk.ends[offset];
         let replacement = bytes.unwrap_or_default();
@@ -278,7 +317,7 @@ impl VarColumn {
             chunk.bytes.shrink_to_fit();
         }
         let capacity = chunk.bytes.capacity();
-        chunk.resize(capacity);
+        chunk.resize(capacity)
     }
 
     fn bytes(&self) -> usize {
@@ -291,6 +330,8 @@ impl Clone for VarChunk {
         let mut bytes = Vec::with_capacity(self.bytes.capacity());
         bytes.extend_from_slice(&self.bytes);
         Self {
+            #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+            external: self.external,
             present: self.present,
             ends: self.ends,
             bytes,
@@ -416,8 +457,7 @@ impl Column {
                 if let (Kind::Text, Some(Value::Text(bytes))) = (*kind, value)
                     && std::str::from_utf8(bytes).is_ok()
                 {
-                    column.set(arena, slot, Some(bytes));
-                    return Ok(());
+                    return column.set(arena, slot, Some(bytes));
                 }
                 *kind
             }
@@ -434,10 +474,33 @@ impl Column {
         let bytes = value.map(|v| kind.store(v)).transpose()?;
         match self {
             Self::Fixed(column) => column.set(arena, slot, bytes.as_deref()),
-            Self::Var(_, column) => column.set(arena, slot, bytes.as_deref()),
+            Self::Var(_, column) => column.set(arena, slot, bytes.as_deref())?,
             Self::Ref(_) => unreachable!("Reference stored by identifier"),
         }
         Ok(())
+    }
+
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub(super) fn set_hash(
+        &mut self,
+        arena: &MemoryAccounting,
+        slot: Slot,
+        hash: &[u8; 32],
+    ) -> Result<()> {
+        let Self::Var(_, column) = self else {
+            return Err(Error::Format("External value in fixed column"));
+        };
+        column.store(arena, slot, Some(hash), true)
+    }
+
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub(super) fn address(&self, slot: Slot) -> Option<(Kind, [u8; 32])> {
+        if let Self::Var(kind, column) = self
+            && column.external(slot)
+        {
+            return Some((*kind, column.get(slot)?.try_into().expect("Blob address")));
+        }
+        None
     }
 
     pub(super) fn value(&self, slot: Slot) -> Option<Value> {
@@ -462,12 +525,13 @@ impl Column {
         Some(kind.load(bytes).expect("Validated column bytes"))
     }
 
-    pub(super) fn delete(&mut self, arena: &MemoryAccounting, slot: Slot) {
+    pub(super) fn delete(&mut self, arena: &MemoryAccounting, slot: Slot) -> Result<()> {
         match self {
-            Self::Var(_, column) => column.set(arena, slot, None),
+            Self::Var(_, column) => column.set(arena, slot, None)?,
             Self::Ref(column) => column.unlist(slot),
             Self::Fixed(_) => {}
         }
+        Ok(())
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -488,6 +552,8 @@ impl Column {
 
 #[derive(Clone)]
 pub(super) struct FieldColumns {
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub(super) external: bool,
     pub(super) value: Column,
     pub(super) label: Sparse<LabelClassId>,
     pub(super) reference_labels: Sparse<ReferenceLabels>,
@@ -496,6 +562,8 @@ pub(super) struct FieldColumns {
 impl FieldColumns {
     pub(super) fn new(kind: FieldKind) -> Self {
         Self {
+            #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+            external: false,
             value: Column::new(kind),
             label: Sparse::default(),
             reference_labels: Sparse::default(),
@@ -569,7 +637,7 @@ impl HeaderColumns {
         }
     }
 
-    pub(super) fn set(&mut self, arena: &MemoryAccounting, slot: Slot, row: &Row) {
+    pub(super) fn set(&mut self, arena: &MemoryAccounting, slot: Slot, row: &Row) -> Result<()> {
         self.set_live(arena, slot, true);
         self.id.set(arena, slot, row.id);
         self.partition.set(arena, slot, row.partition);
@@ -582,7 +650,7 @@ impl HeaderColumns {
         self.link.set(arena, slot, row.labels.link);
         self.expiry.set(arena, slot, row.expiry);
         self.version.set(arena, slot, row.version);
-        self.occurrence.set(arena, slot, row.occurrence.as_deref());
+        self.occurrence.set(arena, slot, row.occurrence.as_deref())
     }
 
     pub(super) fn row(&self, slot: Slot) -> Row {
@@ -599,9 +667,9 @@ impl HeaderColumns {
         }
     }
 
-    pub(super) fn delete(&mut self, arena: &MemoryAccounting, slot: Slot) {
+    pub(super) fn delete(&mut self, arena: &MemoryAccounting, slot: Slot) -> Result<()> {
         self.set_live(arena, slot, false);
-        self.occurrence.set(arena, slot, None);
+        self.occurrence.set(arena, slot, None)
     }
 
     pub(super) fn bytes(&self) -> usize {
