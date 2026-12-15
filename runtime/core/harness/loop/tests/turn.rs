@@ -1064,7 +1064,14 @@ async fn t_agent_19_a_command_without_accepted_evidence_is_context() {
         evidence: None,
         ..command(text)
     };
-    for part in [no_evidence, unnamed_surface, other_bytes] {
+    // Evidence that names no capture of its surface.
+    let mut unnamed_capture = evidence("console", text);
+    unnamed_capture.influence.0.event_id = None;
+    let no_capture = PromptPart {
+        evidence: Some(unnamed_capture),
+        ..command(text)
+    };
+    for part in [no_evidence, unnamed_surface, other_bytes, no_capture] {
         let world = World::new(profile(), vec![change()]);
         world
             .script
@@ -1119,6 +1126,307 @@ async fn t_agent_19_evidence_of_one_turn_authorizes_no_change_in_the_next() {
         second[0],
         (PromptRole::DirectCommand, "delete the draft".to_owned())
     );
+}
+
+/// A direct command of `text` with the evidence of the capture `capture`.
+fn captured_command(text: &str, capture: &str) -> PromptPart {
+    PromptPart {
+        evidence: Some(captured("console", text, capture)),
+        ..command(text)
+    }
+}
+
+/// Starts a turn of `parts` whose model calls `change`, and says whether
+/// the call was made and what role the model was shown the last part in.
+async fn changed_by(
+    world: &World,
+    session: &SessionId,
+    parts: Vec<PromptPart>,
+) -> (bool, PromptRole) {
+    let before = world.kit.invoked_of("change").len();
+    let requests = world.script.seen().len();
+    world
+        .script
+        .push([calls(&[("change", json!({}))]), says("done")]);
+    world.turn(session, parts).await;
+    let shown = prompts(&world.script.seen()[requests].context);
+    (
+        world.kit.invoked_of("change").len() > before,
+        shown.last().unwrap().0,
+    )
+}
+
+#[tokio::test]
+async fn agent_50_a_capture_authorizes_one_turn_of_one_session() {
+    let text = "delete the draft";
+    let mut world = World::new(profile(), vec![change()]);
+    let session = world.open("one").await;
+
+    // The turn that presents the capture first is authorized by it.
+    assert_eq!(
+        changed_by(&world, &session, vec![captured_command(text, "capture-a")]).await,
+        (true, PromptRole::DirectCommand)
+    );
+    // The same evidence in a second turn of the session is context.
+    assert_eq!(
+        changed_by(&world, &session, vec![captured_command(text, "capture-a")]).await,
+        (false, PromptRole::Context)
+    );
+    // And so it is in a turn of another session.
+    let other = world.open("two").await;
+    assert_eq!(
+        changed_by(&world, &other, vec![captured_command(text, "capture-a")]).await,
+        (false, PromptRole::Context)
+    );
+    // Another capture of the same words authorizes its own turn.
+    assert_eq!(
+        changed_by(&world, &other, vec![captured_command(text, "capture-b")]).await,
+        (true, PromptRole::DirectCommand)
+    );
+
+    // The store holds the captures, so a new process refuses them too, in
+    // the session that used one and in a session opened after.
+    world.restart(None);
+    world.harness.restore(&session, None).await.unwrap();
+    assert_eq!(
+        changed_by(&world, &session, vec![captured_command(text, "capture-a")]).await,
+        (false, PromptRole::Context)
+    );
+    let later = world.open("three").await;
+    assert_eq!(
+        changed_by(&world, &later, vec![captured_command(text, "capture-b")]).await,
+        (false, PromptRole::Context)
+    );
+    // The record of a refused part holds no evidence.
+    let refused = world
+        .events(&later)
+        .into_iter()
+        .find_map(|event| match event.body {
+            EventBody::TurnStarted(started) => Some(started.parts),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(refused[0].role, PromptRole::Context);
+    assert!(refused[0].raw.as_ref().unwrap().evidence.is_none());
+}
+
+#[tokio::test]
+async fn agent_50_a_turn_started_again_under_its_key_keeps_its_evidence() {
+    let world = World::new(profile(), vec![change()]);
+    world
+        .script
+        .push([calls(&[("change", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    let start = || TurnStart {
+        parts: vec![captured_command("delete the draft", "capture-a")],
+        idempotency_key: Some("turn-key".into()),
+        ..TurnStart::default()
+    };
+
+    let first = world.harness.start(&session, start()).await.unwrap();
+    let again = world.harness.start(&session, start()).await.unwrap();
+    world.harness.drive(&session).await.unwrap();
+
+    // The second start is the first turn, and the turn is authorized by the
+    // capture it was started with.
+    assert!(!first.existing);
+    assert!(again.existing);
+    assert_eq!((&again.turn, &again.run), (&first.turn, &first.run));
+    assert_eq!(world.kit.invoked_of("change").len(), 1);
+    let started: Vec<_> = world
+        .events(&session)
+        .into_iter()
+        .filter(|event| event.body.kind() == EventKind::TurnStarted)
+        .collect();
+    assert_eq!(started.len(), 1);
+}
+
+#[tokio::test]
+async fn agent_50_a_message_that_presents_a_used_capture_is_context() {
+    let world = World::new(
+        profile(),
+        vec![
+            change(),
+            KitTool {
+                descriptor: descriptor("ask", ToolEffect::Read),
+                label: Some(Label::default()),
+                behavior: Behavior::Pending(Arc::new(|_| {
+                    Ok(outcome("approved", Some(Label::default())).into())
+                })),
+            },
+        ],
+    );
+    let session = world.open("one").await;
+    assert_eq!(
+        changed_by(
+            &world,
+            &session,
+            vec![captured_command("delete the draft", "capture-a")]
+        )
+        .await,
+        (true, PromptRole::DirectCommand)
+    );
+    world.script.push([
+        calls(&[("ask", json!({}))]),
+        calls(&[("change", json!({}))]),
+        says("done"),
+    ]);
+    world
+        .harness
+        .start(
+            &session,
+            TurnStart {
+                parts: vec![part(PromptRole::Context, "ask")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (report, ()) = tokio::join!(world.harness.drive(&session), async {
+        until(|| {
+            matches!(
+                world.harness.view(&session).map(|view| view.status),
+                Some(RunStatus::Awaiting { .. })
+            )
+        })
+        .await;
+        world
+            .harness
+            .message(
+                &session,
+                vec![captured_command("delete the draft", "capture-a")],
+                &Label::default(),
+            )
+            .await
+            .unwrap();
+        world.kit.settle();
+    });
+
+    report.unwrap();
+    // The message authorizes nothing: the capture was another turn's.
+    assert_eq!(world.kit.invoked_of("change").len(), 1);
+    let message = world
+        .events(&session)
+        .into_iter()
+        .find_map(|event| match event.body {
+            EventBody::TurnMessage(message) => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(message.source, harness_records::MessageSource::Caller);
+    assert_eq!(message.parts[0].role, PromptRole::Context);
+}
+
+#[tokio::test]
+async fn tool_8_a_profile_whose_entry_would_leave_an_outcome_unlabeled_opens_no_enforcing_session()
+{
+    // Whether a session opens from a profile whose one provider has the
+    // kind `trust` and the default label `default`, under `mode`.
+    let opens = async |trust: TrustKind, default: Option<Label>, mode: EnforcementMode| {
+        let mut profile = profile();
+        profile.enforcement = mode;
+        profile.providers[0].trust = trust;
+        profile.providers[0].default_label = default;
+        let world = World::new(profile, vec![look()]);
+        match world.harness.open(world.request("one")).await {
+            Ok(_) => None,
+            Err(failure) => {
+                // The refusal is recorded nowhere as a session.
+                assert!(world.store.session(&"one".into()).unwrap().is_none());
+                Some((failure.class, failure.boundary))
+            }
+        }
+    };
+    let refused = Some((Class::configuration(), Boundary::Configuration));
+    let public = || Some(Label::default());
+    let explicit = EnforcementMode::EnforceExplicit;
+    let strict = EnforcementMode::EnforceStrict;
+
+    // An unvouched entry states a default label under an enforcing mode.
+    assert_eq!(opens(TrustKind::Unvouched, None, explicit).await, refused);
+    assert_eq!(opens(TrustKind::Unvouched, public(), explicit).await, None);
+    // `enforce-strict` refuses every unvouched entry.
+    assert_eq!(opens(TrustKind::Unvouched, None, strict).await, refused);
+    assert_eq!(opens(TrustKind::Unvouched, public(), strict).await, refused);
+    // An entry labeled by origin states the label of its descriptions.
+    for mode in [explicit, strict] {
+        assert_eq!(opens(TrustKind::LabeledByOrigin, None, mode).await, refused);
+        assert_eq!(
+            opens(TrustKind::LabeledByOrigin, public(), mode).await,
+            None
+        );
+        assert_eq!(opens(TrustKind::Mediator, None, mode).await, None);
+    }
+    // A mode that enforces nothing refuses none of them.
+    for mode in [EnforcementMode::Observe, EnforcementMode::Disabled] {
+        assert_eq!(opens(TrustKind::Unvouched, None, mode).await, None);
+        assert_eq!(opens(TrustKind::LabeledByOrigin, None, mode).await, None);
+    }
+}
+
+#[tokio::test]
+async fn agent_33_observe_records_each_failed_check_as_a_gap_and_disabled_records_none() {
+    // A session whose every check fails: its unvouched provider states no
+    // label, its changing call has no evidence, and the call's input leaves
+    // for a destination nothing flows to.
+    let run = async |mode: EnforcementMode| {
+        let mut profile = profile();
+        profile.enforcement = mode;
+        profile.ceiling = secret("bob");
+        profile.providers[0].trust = TrustKind::Unvouched;
+        profile.providers[0].mediator = Some("the server".into());
+        profile.providers[0].destination = Some(Destination::OpenInternet {});
+        let world = World::new(
+            profile,
+            vec![tool_with(descriptor("post", ToolEffect::External), |_| {
+                Ok(outcome("posted", None).into())
+            })],
+        );
+        world.script.support.lock().unwrap().service = secret("bob");
+        world
+            .script
+            .push([calls(&[("post", json!({}))]), says("done")]);
+        let session = world.open("one").await;
+        let report = world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+        let decisions: Vec<(Check, Verdict)> = world
+            .decisions(&session)
+            .into_iter()
+            .map(|decision| (decision.check, decision.verdict))
+            .collect();
+        let shown = shown_outcomes(&world.script.seen()[1].context).remove(0);
+        (world.kit.invoked_of("post").len(), shown, decisions, report)
+    };
+
+    // `observe` runs every check, records each failed one, and goes on.
+    let (invoked, shown, decisions, report) = run(EnforcementMode::Observe).await;
+    assert_eq!(invoked, 1);
+    assert_eq!(shown, (Disposition::Ok, "posted".to_owned()));
+    assert_eq!(
+        decisions,
+        [
+            (Check::Gate, Verdict::Gap),
+            (Check::Destination, Verdict::Gap),
+            (Check::Ceiling, Verdict::Gap),
+        ]
+    );
+    // The report says that nothing was enforced.
+    assert_eq!(report.mode, EnforcementMode::Observe);
+    assert!(report.reduced_assurance.contains(&ReducedAssurance::Mode {
+        mode: EnforcementMode::Observe
+    }));
+
+    // `disabled` runs no check and records none.
+    let (invoked, shown, decisions, report) = run(EnforcementMode::Disabled).await;
+    assert_eq!(invoked, 1);
+    assert_eq!(shown, (Disposition::Ok, "posted".to_owned()));
+    assert_eq!(decisions, []);
+    assert_eq!(report.mode, EnforcementMode::Disabled);
+    assert!(report.reduced_assurance.contains(&ReducedAssurance::Mode {
+        mode: EnforcementMode::Disabled
+    }));
 }
 
 #[tokio::test]
@@ -1918,6 +2226,7 @@ async fn agent_29_a_changing_tool_with_nothing_to_bound_its_change_is_not_offere
         let mut profile = profile();
         profile.enforcement = mode;
         profile.providers[0].trust = trust;
+        profile.providers[0].default_label = Some(Label::default());
         profile.providers[0].mediator = mediator.map(Into::into);
         let world = World::new(profile, vec![change(), look()]);
         let session = world.open("one").await;
@@ -2287,6 +2596,7 @@ async fn agent_49_a_session_forgotten_by_its_process_keeps_its_context_for_the_n
 async fn agent_29_a_tool_described_again_as_a_change_nothing_bounds_is_no_longer_offered() {
     let mut profile = profile();
     profile.providers[0].trust = TrustKind::Unvouched;
+    profile.providers[0].default_label = Some(Label::default());
     let world = World::new(
         profile,
         vec![tool_with(descriptor("shift", ToolEffect::Read), |_| {
