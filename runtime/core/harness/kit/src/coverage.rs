@@ -6,12 +6,15 @@
 //! of: a scenario that lists it, a stated other check, and an entry in the
 //! owed list.
 //!
-//! The owed list, `owed.json`, names for each clause and
-//! requirement that has no scenario yet the work package of the harness
-//! lane that owes it. An entry whose clause or requirement a scenario now
-//! lists fails the script until the entry is removed, so the list only gets
-//! shorter. `other-checks.json` states, for a clause or requirement
-//! that no scenario can check, the check that does.
+//! The owed list, `owed.json`, names each clause and requirement for which
+//! a work package of the harness lane still owes a scenario, with that
+//! package. An entry can stand beside scenarios that check part of what it
+//! names. The package that owes the scenario removes the entry when its
+//! scenarios check the rest, and the gate of module 29 requires the list to
+//! be empty at the cutover. `other-checks.json` states, for a clause or
+//! requirement that no scenario can check, the check that does, so an entry
+//! there for something a scenario lists, or something that is owed a
+//! scenario, fails the script.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -96,17 +99,20 @@ pub struct Inputs {
     pub other: Vec<OtherCheck>,
 }
 
-/// What the script found.
+/// What the script found. Each clause and requirement is counted once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     /// Each thing that fails the script, as a sentence.
     pub failures: Vec<String>,
-    /// How many clauses and requirements a scenario lists.
-    pub covered: usize,
-    /// How many have a stated other check and no scenario.
+    /// How many a scenario lists and the owed list does not name.
+    pub listed: usize,
+    /// How many a scenario lists and the owed list names, by the work
+    /// package that owes the rest.
+    pub listed_and_owed: BTreeMap<String, usize>,
+    /// How many the owed list names and no scenario lists, by work package.
+    pub owed_only: BTreeMap<String, usize>,
+    /// How many have a stated other check.
     pub other: usize,
-    /// How many are owed, by work package.
-    pub owed: BTreeMap<String, usize>,
 }
 
 /// Each identifier in `text` that starts a statement, written in bold with a
@@ -189,6 +195,14 @@ fn is_package(text: &str) -> bool {
     })
 }
 
+/// The number of the work package `H.N`, for the order of a report. A text
+/// that names no work package has failed the check, and is ordered first.
+fn package_number(text: &str) -> u32 {
+    text.strip_prefix("H.")
+        .and_then(|number| number.parse().ok())
+        .unwrap_or(0)
+}
+
 /// Checks the inputs.
 pub fn check(inputs: &Inputs) -> Report {
     let mut failures = Vec::new();
@@ -243,12 +257,6 @@ pub fn check(inputs: &Inputs) -> Report {
         if entry.tests.is_empty() {
             failures.push(format!("the owed entry for {} names no test", entry.id));
         }
-        if listed.contains(&entry.id) {
-            failures.push(format!(
-                "{} is in the owed list and a scenario now lists it: remove the entry",
-                entry.id
-            ));
-        }
     }
     let mut other: BTreeMap<&String, &OtherCheck> = BTreeMap::new();
     for entry in &inputs.other {
@@ -273,20 +281,32 @@ pub fn check(inputs: &Inputs) -> Report {
                 entry.id
             ));
         }
+        if listed.contains(&entry.id) {
+            failures.push(format!(
+                "{} has a stated other check and a scenario lists it: an other check is for \
+                 what no scenario can check",
+                entry.id
+            ));
+        }
     }
 
     let mut report = Report::default();
     for id in &known {
-        if listed.contains(id) {
-            report.covered += 1;
-        } else if other.contains_key(id) {
-            report.other += 1;
-        } else if let Some(entry) = owed.get(id) {
-            *report.owed.entry(entry.package.clone()).or_default() += 1;
-        } else {
-            failures.push(format!(
+        match (listed.contains(id), owed.get(id)) {
+            (true, None) => report.listed += 1,
+            (true, Some(entry)) => {
+                *report
+                    .listed_and_owed
+                    .entry(entry.package.clone())
+                    .or_default() += 1;
+            }
+            (false, _) if other.contains_key(id) => report.other += 1,
+            (false, Some(entry)) => {
+                *report.owed_only.entry(entry.package.clone()).or_default() += 1;
+            }
+            (false, None) => failures.push(format!(
                 "{id} has no scenario, no stated other check, and no entry in the owed list"
-            ));
+            )),
         }
     }
     report.failures = failures;
@@ -309,15 +329,26 @@ pub fn command() -> Result<bool, String> {
         inputs.requirements.len(),
         inputs.scenarios.len(),
     );
-    println!("listed by a scenario: {}", report.covered);
-    println!("stated other check:   {}", report.other);
-    let owed: usize = report.owed.values().sum();
-    println!("owed:                 {owed}");
-    let mut packages: Vec<(&String, &usize)> = report.owed.iter().collect();
-    packages.sort_by_key(|(package, _)| package[2..].parse::<u32>().unwrap_or(0));
-    for (package, count) in packages {
-        println!("    {package:<5} {count}");
-    }
+    let by_package = |counts: &BTreeMap<String, usize>| {
+        let mut packages: Vec<(&String, &usize)> = counts.iter().collect();
+        packages.sort_by_key(|(package, _)| package_number(package));
+        for (package, count) in packages {
+            println!("    {package:<5} {count}");
+        }
+    };
+    let total = |counts: &BTreeMap<String, usize>| counts.values().sum::<usize>();
+    println!("listed by a scenario and not owed: {}", report.listed);
+    println!(
+        "listed by a scenario and owed:     {}",
+        total(&report.listed_and_owed)
+    );
+    by_package(&report.listed_and_owed);
+    println!(
+        "owed only:                         {}",
+        total(&report.owed_only)
+    );
+    by_package(&report.owed_only);
+    println!("stated other check:                {}", report.other);
     println!("scenarios of behavior the design changes (T-HTEST-7):");
     for scenario in inputs.scenarios.iter().filter(|scenario| !scenario.kept) {
         println!("    {}: {}", scenario.name, scenario.changed_by.join(", "));
@@ -381,8 +412,9 @@ mod tests {
     fn each_id_with_a_scenario_an_other_check_or_an_owed_entry_passes() {
         let report = check(&inputs());
         assert_eq!(report.failures, Vec::<String>::new());
-        assert_eq!((report.covered, report.other), (1, 1));
-        assert_eq!(report.owed, BTreeMap::from([("H.5".to_owned(), 1)]));
+        assert_eq!((report.listed, report.other), (1, 1));
+        assert_eq!(report.listed_and_owed, BTreeMap::new());
+        assert_eq!(report.owed_only, BTreeMap::from([("H.5".to_owned(), 1)]));
     }
 
     #[test]
@@ -399,13 +431,26 @@ mod tests {
     }
 
     #[test]
-    fn htest_11_an_owed_entry_a_scenario_now_lists_fails() {
+    fn htest_11_an_owed_entry_stands_beside_a_scenario_that_checks_a_part() {
         let mut changed = inputs();
         changed.scenarios[0].requirements.push("AGENT-7".into());
+        let report = check(&changed);
+        assert_eq!(report.failures, Vec::<String>::new());
+        assert_eq!(report.listed, 1);
         assert_eq!(
-            failures(&changed),
-            ["AGENT-7 is in the owed list and a scenario now lists it: remove the entry"]
+            report.listed_and_owed,
+            BTreeMap::from([("H.5".to_owned(), 1)])
         );
+        assert_eq!(report.owed_only, BTreeMap::new());
+    }
+
+    #[test]
+    fn htest_11_an_other_check_for_what_a_scenario_lists_fails() {
+        let mut changed = inputs();
+        changed.scenarios[0].requirements.push("AGENT-8".into());
+        let found = failures(&changed);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].starts_with("AGENT-8 has a stated other check and a scenario lists it"));
     }
 
     #[test]
@@ -433,6 +478,13 @@ mod tests {
         });
         let found = failures(&changed);
         assert_eq!(found.len(), 5, "{found:#?}");
+    }
+
+    #[test]
+    fn a_package_is_ordered_by_its_number_whatever_its_text() {
+        let mut packages = ["H.10", "H", "H.2", "", "é", "H.x"];
+        packages.sort_by_key(|package| package_number(package));
+        assert_eq!(packages[4..], ["H.2", "H.10"]);
     }
 
     #[test]
