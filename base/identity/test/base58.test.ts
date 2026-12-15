@@ -37,6 +37,15 @@ test("encodeBase58btc() returns what multiformats returns for inputs of every si
   }
 });
 
+test("encodeBase58btc() matches multiformats for large and small views of the same buffer", () => {
+  const buffer = new Uint8Array(8193).fill(0xff);
+  buffer[1] = 0;
+  for (const size of [4096, 8192, 34]) {
+    const bytes = buffer.subarray(1, 1 + size);
+    expect(`z${encodeBase58btc(bytes)}`).toBe(base58btc.encode(bytes));
+  }
+});
+
 test("encodeBase58btc() returns different digits for inputs that differ in one bit", () => {
   const bytes = crypto.getRandomValues(new Uint8Array(1954));
   const changed = bytes.slice();

@@ -12,16 +12,27 @@
  * divisions rather than one pass per digit.
  */
 
+import { bytesToHex } from "@noble/hashes/utils.js";
+
 const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 /** Nine base58 digits per leaf: 58^9 is below 2^53, so each fits a Number. */
 const LEAF_DIGITS = 9;
 const LEAF = 58n ** BigInt(LEAF_DIGITS);
 
-const HEX = Array.from(
-  { length: 256 },
-  (_, byte) => byte.toString(16).padStart(2, "0"),
-);
+/** Successive squares of `LEAF` through the first power above `value`. */
+function powersFor(value: bigint): readonly bigint[] {
+  const powers = [LEAF];
+  while (powers[powers.length - 1] <= value) {
+    const last = powers[powers.length - 1];
+    powers.push(last * last);
+  }
+  return powers;
+}
+
+// Share the divisors for inputs up to 4 KiB, including tagged public keys.
+// A larger input needs its extra powers only for the duration of that call.
+const POWERS = powersFor(1n << (4096n * 8n));
 
 /**
  * The base58btc encoding of `bytes`, without a multibase prefix: a `1` for
@@ -32,16 +43,11 @@ export function encodeBase58btc(bytes: Uint8Array): string {
   let zeros = 0;
   while (zeros < bytes.length && bytes[zeros] === 0) zeros++;
   if (zeros === bytes.length) return "1".repeat(zeros);
-  let hex = "";
-  for (let i = zeros; i < bytes.length; i++) hex += HEX[bytes[i]];
+  const hex = bytesToHex(zeros === 0 ? bytes : bytes.subarray(zeros));
   const value = BigInt(`0x${hex}`);
-  // powers[i] is LEAF^(2^i); the last one exceeds the value.
-  const powers = [LEAF];
-  while (powers[powers.length - 1] <= value) {
-    const last = powers[powers.length - 1];
-    powers.push(last * last);
-  }
-  const digits = paddedDigits(value, powers, powers.length - 1);
+  const powers = value < POWERS[POWERS.length - 1] ? POWERS : powersFor(value);
+  const level = powers.findIndex((power) => value < power);
+  const digits = paddedDigits(value, powers, level);
   return "1".repeat(zeros) + digits.replace(/^1+/, "");
 }
 
