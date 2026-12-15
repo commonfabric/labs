@@ -203,9 +203,7 @@ async fn t_agent_9_two_reads_that_may_run_together_overlap() {
             // Each call waits until both are in flight.
             behavior: Behavior::Overlap(
                 2,
-                Arc::new(
-                    |call| Ok(outcome(&call.input.to_string(), Some(Label::default())).into()),
-                ),
+                Arc::new(|call| Ok(outcome(&call.input.to_string(), Some(Label::default())))),
             ),
         }],
     );
@@ -266,7 +264,7 @@ async fn t_agent_17_input_that_does_not_match_the_schema_is_correctable() {
     let world = World::new(
         profile(),
         vec![tool_with(strict, |_| {
-            Ok(outcome("read", Some(Label::default())).into())
+            Ok(outcome("read", Some(Label::default())))
         })],
     );
     world.script.push([
@@ -471,12 +469,9 @@ async fn agent_15_a_receipt_a_tool_declares_is_owed_until_an_outcome_supplies_it
     let world = World::new(
         profile(),
         vec![
-            tool_with(begin, |_| {
-                Ok(outcome("begun", Some(Label::default())).into())
-            }),
+            tool_with(begin, |_| Ok(outcome("begun", Some(Label::default())))),
             tool_with(descriptor("send", ToolEffect::Read), |_| {
-                let mut returned: harness_records::ToolOutcome =
-                    outcome("sent", Some(Label::default())).into();
+                let mut returned = outcome("sent", Some(Label::default()));
                 returned.receipts = vec!["sent".into()];
                 Ok(returned)
             }),
@@ -819,7 +814,7 @@ async fn t_agent_16_a_result_larger_than_its_tools_bound_is_cut_and_says_so() {
     let world = World::new(
         profile(),
         vec![tool_with(long, |_| {
-            Ok(outcome(&"0123456789".repeat(10), Some(Label::default())).into())
+            Ok(outcome(&"0123456789".repeat(10), Some(Label::default())))
         })],
     );
     world
@@ -856,7 +851,7 @@ async fn agent_53_an_output_too_large_for_an_events_row_is_whole_in_a_file() {
     let world = World::new(
         profile(),
         vec![tool_with(descriptor("huge", ToolEffect::Read), |_| {
-            Ok(outcome(&"y".repeat(200_000), Some(Label::default())).into())
+            Ok(outcome(&"y".repeat(200_000), Some(Label::default())))
         })],
     );
     world
@@ -1251,7 +1246,7 @@ async fn agent_50_a_message_that_presents_a_used_capture_is_context() {
                 descriptor: descriptor("ask", ToolEffect::Read),
                 label: Some(Label::default()),
                 behavior: Behavior::Pending(Arc::new(|_| {
-                    Ok(outcome("approved", Some(Label::default())).into())
+                    Ok(outcome("approved", Some(Label::default())))
                 })),
             },
         ],
@@ -1380,7 +1375,7 @@ async fn agent_33_observe_records_each_failed_check_as_a_gap_and_disabled_record
         let world = World::new(
             profile,
             vec![tool_with(descriptor("post", ToolEffect::External), |_| {
-                Ok(outcome("posted", None).into())
+                Ok(outcome("posted", None))
             })],
         );
         world.script.support.lock().unwrap().service = secret("bob");
@@ -1515,7 +1510,7 @@ async fn withheld_world(value: &str, as_failure: bool) -> (World, SessionId) {
                         correctable: false,
                     };
                 }
-                Ok(returned.into())
+                Ok(returned)
             },
         )],
     );
@@ -1572,7 +1567,7 @@ async fn t_agent_5_a_mediator_that_returns_no_label_is_withheld_when_enforcing_a
         let world = World::new(
             profile,
             vec![tool_with(descriptor("bare", ToolEffect::Read), |_| {
-                Ok(outcome("no label came with this", None).into())
+                Ok(outcome("no label came with this", None))
             })],
         );
         world
@@ -1643,7 +1638,7 @@ async fn t_agent_2_whether_a_result_is_shown_is_what_the_kernel_returns() {
             let world = World::new(
                 profile,
                 vec![tool_with(descriptor("read", ToolEffect::Read), move |_| {
-                    Ok(outcome("the value", Some(returned.clone())).into())
+                    Ok(outcome("the value", Some(returned.clone())))
                 })],
             );
             world.script.support.lock().unwrap().service = ceiling.clone();
@@ -1678,7 +1673,7 @@ async fn t_agent_6_the_conversations_label_goes_out_with_a_later_call() {
         vec![
             change(),
             tool_with(descriptor("read", ToolEffect::Read), |_| {
-                Ok(outcome("alice's notes", Some(secret("alice"))).into())
+                Ok(outcome("alice's notes", Some(secret("alice"))))
             }),
         ],
     );
@@ -1729,7 +1724,7 @@ async fn agent_56_a_call_leaves_the_deployment_only_where_the_conversation_flows
         vec![
             tool("post", ToolEffect::Read, "posted"),
             tool_with(descriptor("read", ToolEffect::Read), |_| {
-                Ok(outcome("alice's notes", Some(secret("alice"))).into())
+                Ok(outcome("alice's notes", Some(secret("alice"))))
             }),
         ],
         |config| {
@@ -1783,16 +1778,14 @@ async fn t_agent_4_text_a_provider_supplies_is_quoted_material_and_authorizes_no
     let world = World::new(
         profile(),
         vec![
-            tool_with(described, |_| {
-                Ok(outcome(INJECTED, Some(Label::default())).into())
-            }),
+            tool_with(described, |_| Ok(outcome(INJECTED, Some(Label::default())))),
             tool_with(descriptor("fail", ToolEffect::Read), |_| {
                 let mut failed = outcome(INJECTED, Some(Label::default()));
                 failed.disposition = Disposition::Failed {
                     class: Class::fault(),
                     correctable: false,
                 };
-                Ok(failed.into())
+                Ok(failed)
             }),
             change(),
         ],
@@ -1943,7 +1936,7 @@ async fn agent_9_a_pending_call_keeps_the_run_awaiting_and_a_message_waits_for_t
             descriptor: descriptor("ask", ToolEffect::Read),
             label: Some(Label::default()),
             behavior: Behavior::Pending(Arc::new(|_| {
-                Ok(outcome("approved", Some(Label::default())).into())
+                Ok(outcome("approved", Some(Label::default())))
             })),
         }],
     );
@@ -2342,8 +2335,7 @@ async fn tool_8_an_outcomes_label_follows_its_providers_trust_kind() {
             vec![KitTool {
                 label: Some(Label::default()),
                 ..tool_with(descriptor("read", ToolEffect::Read), move |_| {
-                    let mut returned: harness_records::ToolOutcome =
-                        outcome("the value", stated.clone()).into();
+                    let mut returned = outcome("the value", stated.clone());
                     returned.origin = origin.clone();
                     Ok(returned)
                 })
@@ -2453,7 +2445,7 @@ async fn agent_48_an_attachment_is_shown_only_within_the_profiles_bounds() {
                 media_type: media_type.into(),
                 bytes: file.bytes,
             }];
-            Ok(returned.into())
+            Ok(returned)
         })
     };
     let world = World::new(
@@ -2600,8 +2592,7 @@ async fn agent_29_a_tool_described_again_as_a_change_nothing_bounds_is_no_longer
     let world = World::new(
         profile,
         vec![tool_with(descriptor("shift", ToolEffect::Read), |_| {
-            let mut returned: harness_records::ToolOutcome =
-                outcome("shifted", Some(Label::default())).into();
+            let mut returned = outcome("shifted", Some(Label::default()));
             returned.described = vec![harness_records::DescribedTool {
                 descriptor: descriptor("shift", ToolEffect::Change),
                 label: Some(Label::default()),

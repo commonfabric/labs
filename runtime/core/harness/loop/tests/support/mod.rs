@@ -279,7 +279,7 @@ pub fn tool(name: &str, effect: ToolEffect, text: &str) -> KitTool {
         descriptor: descriptor(name, effect),
         label: Some(Label::default()),
         behavior: Behavior::Return(Arc::new(move |_| {
-            Ok(outcome(&text, Some(Label::default())).into())
+            Ok(outcome(&text, Some(Label::default())))
         })),
     }
 }

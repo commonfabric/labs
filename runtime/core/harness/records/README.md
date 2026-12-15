@@ -9,36 +9,35 @@ this crate (RUN-17 in
 
 ## What the crate holds
 
-| Module     | Types                                                                                                |
-| ---------- | ---------------------------------------------------------------------------------------------------- |
-| `ids`      | Identifiers of sessions, turns, runs, requests, events, and calls; classes, digests, and times       |
-| `label`    | A label in the kernel's serialized form, with a schema written by hand                               |
-| `prompt`   | Prompt parts and the kernel's evidence for one                                                       |
-| `profile`  | A profile and everything it holds                                                                    |
-| `snapshot` | The snapshot of a session                                                                            |
-| `tool`     | Tool descriptors, the context of a call, tool outcomes, trust kinds                                  |
-| `loop_tools` | The loop's four tools: their descriptors and inputs, and the classes the loop gives a failure |
-| `usage`    | Usage records and totals                                                                             |
-| `run`      | Failures, decisions, model attempts and messages, tool call records, handles, child records, reports |
-| `event`    | Stored events and notices                                                                            |
-| `sent`     | What a caller is sent of a stored event and of a terminal report                                     |
-| `control`  | The control protocol: requests, responses, frames, and the parameters and result of each method      |
-| `external` | The bodies of the external tools protocol                                                            |
-| `export`   | The files of an export, the transcript, the usage of a session, and the record of a removed session  |
-| `worker`   | The worker's claim on a request and its result                                                       |
-| `raw`      | JSON that is kept as the text that arrived, and the caller's record                                  |
-| `schema`   | The name and revision of a schema, and the stamp a record carries                                    |
+| Module       | Types                                                                                                |
+| ------------ | ---------------------------------------------------------------------------------------------------- |
+| `ids`        | Identifiers of sessions, turns, runs, requests, events, and calls; classes, digests, and times       |
+| `label`      | A label in the kernel's serialized form, with a schema written by hand                               |
+| `prompt`     | Prompt parts and the kernel's evidence for one                                                       |
+| `profile`    | A profile and everything it holds                                                                    |
+| `snapshot`   | The snapshot of a session                                                                            |
+| `tool`       | Tool descriptors, the context of a call, tool outcomes, trust kinds                                  |
+| `loop_tools` | The loop's four tools: their descriptors and inputs, and the classes the loop gives a failure        |
+| `usage`      | Usage records and totals                                                                             |
+| `run`        | Failures, decisions, model attempts and messages, tool call records, handles, child records, reports |
+| `event`      | Stored events and notices                                                                            |
+| `sent`       | What a caller is sent of a stored event and of a terminal report                                     |
+| `control`    | The control protocol: requests, responses, frames, and the parameters and result of each method      |
+| `external`   | The bodies of the external tools protocol                                                            |
+| `export`     | The files of an export, the transcript, the usage of a session, and the record of a removed session  |
+| `worker`     | The worker's claim on a request and its result                                                       |
+| `raw`        | JSON that is kept as the text that arrived, and the caller's record                                  |
+| `schema`     | The name and revision of a schema, and the stamp a record carries                                    |
 
 The crate holds no behavior beyond encoding and decoding. A type may refuse a
 malformed value when it decodes, and may offer a constructor. What two crates
 must agree on is stated here once: the order of the effect classes
 (`EffectClass`), the descriptors of the loop's tools (`LoopTool::descriptor`),
 the header and the scheme of a tool endpoint's secret, and the digest of some
-bytes (`Digest::of`). A stored record
-converts to the form a caller is sent, and the conversion copies members and
-decides nothing. A check, a decision, a default that depends on a session, and
-anything that reads a file or a clock belong to the crate that uses the record.
-No type is named for a product.
+bytes (`Digest::of`). A stored record converts to the form a caller is sent, and
+the conversion copies members and decides nothing. A check, a decision, a
+default that depends on a session, and anything that reads a file or a clock
+belong to the crate that uses the record. No type is named for a product.
 
 The crate is empty on WebAssembly. A label can hold the kernel's atom for prompt
 influence, and the kernel defines that atom only in its native build.

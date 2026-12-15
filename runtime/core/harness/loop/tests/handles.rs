@@ -64,11 +64,9 @@ fn tools() -> Vec<KitTool> {
     vec![
         tool_with(descriptor("find", ToolEffect::Read), |call| {
             let identity = call.input["identity"].as_str().unwrap_or(IDENTITY);
-            Ok(found(identity).into())
+            Ok(found(identity))
         }),
-        tool_with(open, |_| {
-            Ok(outcome("opened", Some(Label::default())).into())
-        }),
+        tool_with(open, |_| Ok(outcome("opened", Some(Label::default())))),
     ]
 }
 
@@ -239,7 +237,7 @@ async fn agent_36_a_handle_of_another_kind_is_refused_at_a_position_that_names_a
     tools.push(tool_with(descriptor("other", ToolEffect::Read), |_| {
         let mut found = found("of:another");
         found.referents[0].kind = "piece".into();
-        Ok(found.into())
+        Ok(found)
     }));
     let world = World::new(profile(), tools);
     world.script.push([calls(&[("other", json!({}))])]);
@@ -325,7 +323,7 @@ async fn agent_32_a_view_that_names_a_referent_its_outcome_does_not_list_fails_t
         vec![tool_with(descriptor("find", ToolEffect::Read), |_| {
             let mut found = found(IDENTITY);
             found.referents.clear();
-            Ok(found.into())
+            Ok(found)
         })],
     );
     world
@@ -358,15 +356,13 @@ async fn agent_38_a_withheld_value_passes_by_handle_to_a_tool_that_may_hold_it()
         profile(),
         vec![
             tool_with(descriptor("vault", ToolEffect::Read), |_| {
-                Ok(outcome("the launch code is 1234", Some(secret("alice"))).into())
+                Ok(outcome("the launch code is 1234", Some(secret("alice"))))
             }),
             tool_with(take, |call| {
                 // The tool is given the value with its label.
                 let held = call.references[0].held.as_ref().unwrap();
                 let text = format!("held under {:?}", held.label);
-                let returned: harness_records::ToolOutcome =
-                    outcome(&text, Some(Label::default())).into();
-                Ok(returned)
+                Ok(outcome(&text, Some(Label::default())))
             }),
         ],
     );
@@ -609,7 +605,7 @@ async fn t_agent_8_text_of_the_form_of_an_address_with_no_referent_mints_no_hand
                 failed.raw = Some(Content::Inline(json!({
                     "error": format!("no such cell {IDENTITY}")
                 })));
-                Ok(failed.into())
+                Ok(failed)
             }),
         ],
     );

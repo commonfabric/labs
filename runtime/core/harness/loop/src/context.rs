@@ -212,9 +212,11 @@ impl Context {
         }
     }
 
-    /// The size of the context in tokens: what the model service last
-    /// counted and an estimate of what was added since, or an estimate of
-    /// all of it where the service has counted nothing.
+    /// The size of the context in tokens, which is what the threshold for
+    /// replacing it and the limit on its size are measured on: the count
+    /// the adapter reported with the last response, and for what was added
+    /// since `bytes_per_token` bytes to a token, or that estimate for all of
+    /// it where the adapter has reported no count (AGENT-19).
     pub(crate) fn tokens(&self, bytes_per_token: u64) -> u64 {
         let per_token = bytes_per_token.max(1);
         let queued: u64 = self.queued.iter().map(|(_, item)| size(item)).sum();

@@ -139,7 +139,8 @@ pub(crate) fn run(records: &[UsageRecord], children: Vec<UsageTotal>) -> RunUsag
 
 /// What a total has cost in `currency`: the cost the services reported
 /// where the total states one, and otherwise the estimate. `None` where the
-/// total states neither in that currency.
+/// total states neither in that currency. A profile's limit on cost is
+/// tested against this figure for the run with its children (AGENT-10).
 pub(crate) fn spent(total: &UsageTotal, currency: &str) -> Option<f64> {
     match (&total.reported_cost, &total.estimated_cost) {
         (CostTotal::Total(cost), _) if cost.currency == currency => Some(cost.amount),

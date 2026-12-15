@@ -109,7 +109,10 @@ pub(crate) struct RunState {
     pub(crate) response: Option<Response>,
     /// How many tool calls have an outcome.
     pub(crate) calls: u64,
-    /// The bytes of the model's messages and of its calls' inputs.
+    /// What the profile's limit on output bytes counts: the bytes of the
+    /// text of the model's messages and of the inputs of its calls. What a
+    /// tool returned is not the model's output and is not counted
+    /// (AGENT-10).
     pub(crate) output_bytes: u64,
     pub(crate) usage: Vec<UsageRecord>,
     pub(crate) children: Vec<ChildRecord>,
@@ -162,9 +165,7 @@ impl RunState {
                 MessageSource::Caller => {
                     self.last_message = Some(event.position);
                     self.arrived.extend(
-                        evidence_of(&message.parts)
-                            .into_iter()
-                            .map(|evidence| (event.position, evidence)),
+                        evidence_of(&message.parts).map(|evidence| (event.position, evidence)),
                     );
                 }
                 MessageSource::Loop => {
@@ -753,7 +754,9 @@ impl Run {
         Ok(())
     }
 
-    /// What the run and its children have cost in `currency`.
+    /// What the run and its children have cost in `currency`, which is what
+    /// the profile's limit on cost counts: for each total, the cost the
+    /// services reported and otherwise the estimate (AGENT-10, AGENT-23).
     fn spent(&mut self, currency: &str) -> Step<Option<f64>> {
         let children = self.children_usage()?;
         Ok(usage::spent(

@@ -20,7 +20,7 @@ use support::*;
 fn send(repeatable_for_ms: Option<u64>, stall: bool) -> KitTool {
     let mut send = descriptor("send", ToolEffect::Change);
     send.repeatable_for_ms = repeatable_for_ms;
-    let run: Run = Arc::new(|_| Ok(outcome("sent", Some(Label::default())).into()));
+    let run: Run = Arc::new(|_| Ok(outcome("sent", Some(Label::default()))));
     KitTool {
         descriptor: send,
         label: Some(Label::default()),
@@ -233,9 +233,7 @@ async fn agent_47_a_read_in_flight_at_a_kill_is_sent_again_whatever_its_descript
     let read = KitTool {
         descriptor: descriptor("look", ToolEffect::Read),
         label: Some(Label::default()),
-        behavior: Behavior::StallOnce(Arc::new(|_| {
-            Ok(outcome("seen", Some(Label::default())).into())
-        })),
+        behavior: Behavior::StallOnce(Arc::new(|_| Ok(outcome("seen", Some(Label::default()))))),
     };
     assert_eq!(read.descriptor.repeatable_for_ms, None);
     let (mut world, session) = started(read, None).await;
@@ -628,7 +626,7 @@ async fn agent_46_each_record_is_durable_before_what_follows_it_starts() {
         let name_owned = name.to_owned();
         tool_with(descriptor(name, effect), move |call| {
             observe(&name_owned, &call.context.session);
-            Ok(outcome("ok", Some(Label::default())).into())
+            Ok(outcome("ok", Some(Label::default())))
         })
     };
     let world = World::new(
