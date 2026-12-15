@@ -520,17 +520,34 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("expected a regular expression literal"));
         };
         let flags = r.regex.flags;
-        if flags.intersects(RegExpFlags::D | RegExpFlags::V | RegExpFlags::Y) {
+        if flags.intersects(RegExpFlags::D | RegExpFlags::Y)
+            || flags.contains(RegExpFlags::U | RegExpFlags::V)
+        {
             return Err(f.fail("unsupported regex flags"));
         }
         let id = ConstantId(self.plan.constants.len() as u32);
-        self.plan.constants.push(Constant::Regex {
-            source: r.regex.pattern.text.as_str().into(),
-            global: flags.contains(RegExpFlags::G),
-            ignore_case: flags.contains(RegExpFlags::I),
-            multiline: flags.contains(RegExpFlags::M),
-            dot_all: flags.contains(RegExpFlags::S),
-            unicode: flags.contains(RegExpFlags::U),
+        let source = r.regex.pattern.text.as_str().into();
+        let global = flags.contains(RegExpFlags::G);
+        let ignore_case = flags.contains(RegExpFlags::I);
+        let multiline = flags.contains(RegExpFlags::M);
+        let dot_all = flags.contains(RegExpFlags::S);
+        self.plan.constants.push(if flags.contains(RegExpFlags::V) {
+            Constant::RegexSets {
+                source,
+                global,
+                ignore_case,
+                multiline,
+                dot_all,
+            }
+        } else {
+            Constant::Regex {
+                source,
+                global,
+                ignore_case,
+                multiline,
+                dot_all,
+                unicode: flags.contains(RegExpFlags::U),
+            }
         });
         Ok(id)
     }
@@ -687,11 +704,14 @@ impl<'a> Lower<'a, '_> {
                     .collect::<Result<_>>()?;
                 return Ok(self.library(f, op, TypeDef::Number, values));
             }
-            (Ty::Builtin(owner), "isFinite" | "isSafeInteger") if owner == "Number" => {
-                let op = if name == "isFinite" {
-                    Op::NumberIsFinite
-                } else {
-                    Op::NumberIsSafeInteger
+            (Ty::Builtin(owner), "isFinite" | "isInteger" | "isNaN" | "isSafeInteger")
+                if owner == "Number" =>
+            {
+                let op = match name.as_str() {
+                    "isFinite" => Op::NumberIsFinite,
+                    "isInteger" => Op::NumberIsInteger,
+                    "isNaN" => Op::NumberIsNaN,
+                    _ => Op::NumberIsSafeInteger,
                 };
                 let value = self.expr(f, args[0])?;
                 return Ok(self.library(f, op, TypeDef::Bool, vec![value]));
@@ -876,6 +896,27 @@ impl<'a> Lower<'a, '_> {
                     Ok(this.append(inner, &empty, value))
                 })?
                 .unwrap());
+        }
+        if name == "concat" && !scalar {
+            let mut arrays = vec![array.id];
+            let mut trace = array.trace;
+            for arg in args {
+                let item = self.expr(f, arg)?;
+                let part = if item.ty == element {
+                    f.push(
+                        array.ty,
+                        Operation::ArrayNew {
+                            elements: vec![item.id],
+                        },
+                        item.trace,
+                    )
+                } else {
+                    self.cast_value(f, item, array.ty)?
+                };
+                arrays.push(part.id);
+                trace.extend(part.trace);
+            }
+            return Ok(f.push(array.ty, Operation::ArrayConcat { arrays }, trace));
         }
         if name == "join" && !scalar {
             let Ty::Array(item, _) = receiver.as_ref() else {

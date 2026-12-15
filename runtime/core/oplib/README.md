@@ -59,14 +59,18 @@ roots use the pinned software implementation.
 
 - `validate_regexp(source, flags)` lets a plan verifier parse a UTF-16 regexp
   constant without executing it. It shares the parser with execution. The subset
-  includes `gimsu`, classes, standard character escapes, numbered and
-  ASCII-named captures, alternation, anchors, word boundaries, and greedy or
-  lazy repetition of consuming terms. Property escapes are `ASCII`,
+  includes `gims` with either `u` or `v`, classes, standard character escapes,
+  numbered and ASCII-named captures, alternation, anchors, word boundaries, and
+  greedy or lazy repetition of consuming terms. Property escapes are `ASCII`,
   `ASCII_Hex_Digit`, `Any`, and `White_Space`, with their supported aliases.
+  With `v`, nested classes, intersection, difference, quoted strings, and the
+  seven Unicode properties of strings share the same prioritized machine.
+  `generate-emoji.py` builds `emoji.bin` from Unicode 17.0 sequence data under
+  the [Unicode license](../../../base/pattern-language/UNICODE-LICENSE.txt).
   Backreferences, lookaround, nullable repetitions, non-ASCII case-insensitive
-  literals and ranges, and negated property escapes under case-insensitive
-  matching are syntax faults. The parser caps the source at 256 code units,
-  nesting and captures at 16 each, and the compiled body at 1,024 instructions.
+  literals and ranges, and negated property escapes under `iu` matching are
+  syntax faults. The parser caps the source at 256 code units, nesting and
+  captures at 16 each, and the compiled body at 1,024 instructions.
 - `collections::run_array_with_callback` supplies the callback's arguments and
   the operation's fuel budget to the caller's evaluator.
   `collections::parse_json` likewise takes the caller's validator for the

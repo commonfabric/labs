@@ -495,7 +495,13 @@ impl<'a> Checker<'a, '_> {
             BooleanLiteral(x) => T::Boolean(x.value),
             NumericLiteral(x) => T::Numeric(x.value.to_string()),
             StringLiteral(x) => T::Literal(literal(x)),
-            BigIntLiteral(_) => T::Int,
+            BigIntLiteral(n) => {
+                n.value
+                    .as_str()
+                    .parse::<i64>()
+                    .map_err(|_| c.error(s, "expected a signed 64-bit integer"))?;
+                T::Int
+            }
             NullLiteral(_) => T::Null,
             RegExpLiteral(_) => T::Regex,
             Identifier(id) => c.identifier(id)?,
@@ -536,7 +542,34 @@ impl<'a> Checker<'a, '_> {
             BinaryExpression(b) => {
                 let a = c.expr(&b.left, None)?;
                 let r = c.expr(&b.right, None)?;
-                c.binary(b.operator.as_str(), a, r, s)?
+                let op = b.operator.as_str();
+                if matches!(op, "<" | ">" | "<=" | ">=" | "===" | "!==") {
+                    let literal = match (a.wide(), r.wide()) {
+                        (T::Int, T::Number) => Some(&b.right),
+                        (T::Number, T::Int) => Some(&b.left),
+                        _ => None,
+                    };
+                    if let Some(expr) = literal
+                        && let NumericLiteral(n) = expr.get_inner_expression()
+                        && n.value.fract() == 0.0
+                        && n.value < 2_f64.powi(63)
+                    {
+                        return Err(c.error(
+                            s,
+                            &format!(
+                                "invalid operands for {op}: use {}n to compare bigint values",
+                                n.value
+                            ),
+                        ));
+                    }
+                }
+                c.binary(op, a, r, s)?
+            }
+            UnaryExpression(u)
+                if u.operator.as_str() == "-"
+                    && matches!(u.argument.get_inner_expression(),BigIntLiteral(n) if n.value.as_str()=="9223372036854775808") =>
+            {
+                T::Int
             }
             UnaryExpression(u) => {
                 let t = c.expr(&u.argument, None)?.wide();

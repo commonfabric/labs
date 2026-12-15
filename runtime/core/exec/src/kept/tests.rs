@@ -31,10 +31,37 @@ fn filter_map_and_union_keep_identity_and_branch_occurrence() {
             after: Some(row(1, (6, 8)))
         }
     );
-    let changes = union([(2, vec![mapped.clone()]), (5, vec![mapped])]).collect::<Vec<_>>();
+    let space = SpaceIdentity::new(&[42; 32]);
+    let mut union = Union::default();
+    let changes = union
+        .update(&space, 3, [(5, vec![mapped.clone()]), (2, vec![mapped])])
+        .unwrap();
     assert_eq!(changes[0].after.as_ref().unwrap().branch, 2);
     assert_eq!(changes[1].after.as_ref().unwrap().branch, 5);
     assert_eq!(changes[0].after.as_ref().unwrap().element, row(1, (6, 8)));
+    let duplicate = changes[1].after.as_ref().unwrap().element.id;
+    assert_ne!(duplicate, id(1));
+    let changes = union
+        .update(
+            &space,
+            3,
+            [(
+                2,
+                vec![Change {
+                    before: Some(row(1, (6, 8))),
+                    after: None,
+                }],
+            )],
+        )
+        .unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.after.is_none() && c.before.as_ref().unwrap().element.id == duplicate)
+    );
+    let promoted = changes.iter().find_map(|c| c.after.as_ref()).unwrap();
+    assert_eq!(promoted.branch, 5);
+    assert_eq!(promoted.element, row(1, (6, 8)));
 }
 
 #[test]

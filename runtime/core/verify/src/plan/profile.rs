@@ -27,7 +27,9 @@ pub(super) fn library_call(
     let groups = match (operation.regex, regex) {
         (Regex::None, None) => 0,
         (mode, Some(regex)) if mode != Regex::None => {
-            let Constant::Regex { global, .. } = schema.constant(regex)? else {
+            let (Constant::Regex { global, .. } | Constant::RegexSets { global, .. }) =
+                schema.constant(regex)?
+            else {
                 return Err(InvalidConstant);
             };
             require(

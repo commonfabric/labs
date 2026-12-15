@@ -828,6 +828,16 @@ impl<'a> Checker<'a, '_> {
                             receiver = Some(t);
                         }
                     }
+                    'N' => {
+                        let ty = self.expr(x, None)?;
+                        if ty.wide() != T::Number
+                            && !matches!(ty, T::Optional(inner) if inner.wide() == T::Number)
+                        {
+                            return Err(
+                                self.error(x.span(), "expected number or number | undefined")
+                            );
+                        }
+                    }
                     'r' => {
                         if !matches!(self.expr(x, None)?.wide(), T::String | T::Regex) {
                             return Err(

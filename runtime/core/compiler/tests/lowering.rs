@@ -3949,3 +3949,57 @@ fn session_local_needs_only_session_state_and_no_server_authority() {
         .replace("onClick={set(s)}", "onClick={()=>set(s)({n:1})}");
     assert_eq!(prediction(&trusted), Prediction::ConfirmedOnly);
 }
+
+#[test]
+fn t_lang_3_numeric_and_unicode_set_operands() {
+    let source = |expression: &str| {
+        request(&format!(
+            r#"
+        import {{pattern,type PatternState}} from '@commonfabric/pattern-language';
+        export const App=pattern((s:PatternState<{{count:bigint; n?:number; text:string}}>)=>({{ok:{expression}}}));
+    "#
+        ))
+    };
+    for op in ["<", "<=", ">", ">=", "===", "!=="] {
+        let (_, plan) = accepted(&source(&format!("s.count {op} 10n")));
+        assert!(plan.functions.iter().any(|f| {
+            f.body
+                .instructions
+                .iter()
+                .any(|i| matches!(i.operation, Operation::IntCompare { .. }))
+        }));
+        let result = compile_in_process(&source(&format!("s.count {op} 10")));
+        assert!(
+            matches!(&result,CompileResponse::Rejected(ds) if ds[0].message.contains("10n")),
+            "{result:?}"
+        );
+    }
+    for expr in [
+        r"/^\p{RGI_Emoji}$/v.test(s.text)",
+        r"/[[a-z]--[aeiou]]/v.test(s.text)",
+        r"/[[a-z]&&[aeiou]]/v.test(s.text)",
+        "Number.isFinite(s.n)",
+        "Number.isNaN(NaN)",
+        "Number.isInteger(-Infinity)",
+        "Number.isSafeInteger(1)",
+    ] {
+        accepted(&source(expr));
+    }
+    for expr in [
+        "s.count < 9223372036854775808n",
+        "s.count > -9223372036854775809n",
+        "Number.isFinite(s.text)",
+        "Number.isInteger(s.count)",
+        "Number.isSafeInteger(true)",
+        "Number.isNaN(s.n) && s.n > 1",
+        "/x/uv.test(s.text)",
+    ] {
+        assert!(
+            matches!(
+                compile_in_process(&source(expr)),
+                CompileResponse::Rejected(_)
+            ),
+            "{expr}"
+        );
+    }
+}

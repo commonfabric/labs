@@ -336,7 +336,7 @@ fn regular_expression_validation_rejects_unsupported_syntax() {
             Err(Fault::Syntax)
         );
     }
-    for flags in ["gg", "y", "v", "d"] {
+    for flags in ["gg", "y", "uv", "vu", "vv", "d"] {
         assert_eq!(
             collections::validate_regexp(&[97], &flags.encode_utf16().collect::<Vec<_>>()),
             Err(Fault::Syntax)
@@ -544,6 +544,81 @@ fn profile_string_operations_preserve_utf16_and_compose_nfc() {
         assert_eq!(
             run(StringCodePointAt, vec![emoji.clone(), Data::number(index)]),
             expected
+        );
+    }
+}
+
+#[test]
+fn t_lang_3_unicode_sets_match_complete_sequences_and_prefer_longest() {
+    let test = |pattern: &str, input: &str| {
+        collections::run_text(
+            "test",
+            vec![Data::text(pattern), Data::text("v"), Data::text(input)],
+            &mut Fuel::new(2_000_000),
+        )
+        .unwrap()
+            == Data::Scalar(ScalarValue::Bool(true))
+    };
+    for (name, input) in [
+        ("Basic_Emoji", "😀"),
+        ("Emoji_Keycap_Sequence", "1️⃣"),
+        ("RGI_Emoji_Flag_Sequence", "🇨🇭"),
+        ("RGI_Emoji_ZWJ_Sequence", "👨‍👩‍👧‍👦"),
+        ("RGI_Emoji_Modifier_Sequence", "👍🏾"),
+        (
+            "RGI_Emoji_Tag_Sequence",
+            "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+        ),
+    ] {
+        assert!(test(&format!(r"^\p{{{name}}}$"), input), "{name}");
+        assert!(test(r"^\p{RGI_Emoji}$", input));
+        assert_eq!(
+            test(r"^[\p{RGI_Emoji}--\p{Basic_Emoji}]$", input),
+            name != "Basic_Emoji"
+        );
+    }
+    for input in ["😀😀", "🇨", "a", ""] {
+        assert!(!test(r"^\p{RGI_Emoji}$", input));
+    }
+    assert!(test(r"^[[a-z]--[aeiou]]+$", "bcd"));
+    assert!(!test(r"^[[a-z]--[aeiou]]+$", "bad"));
+    assert!(test(r"^[[a-z]&&[def]]+$", "fed"));
+    assert!(!test(r"^[[a-z]&&[def]]+$", "fex"));
+    assert!(test(r"^[\q{ab|a}]b$", "ab"));
+    assert!(test(r"^[\q{foo|bar}&&\q{bar|baz}]$", "bar"));
+    assert!(test(r"^[\q{|a}]$", ""));
+    assert!(!test(r"^[\q{a|aa}]+b$", &"a".repeat(4096)));
+    for (pattern, input, output) in [
+        (r"[\q{a|ab}]", "abc", "!c"),
+        (r"\p{RGI_Emoji}", "👍🏾!", "!!"),
+    ] {
+        assert_eq!(
+            collections::run_text(
+                "replace",
+                vec![
+                    Data::text(pattern),
+                    Data::text("v"),
+                    Data::text(input),
+                    Data::text("!")
+                ],
+                &mut Fuel::new(10000)
+            )
+            .unwrap(),
+            Data::text(output)
+        );
+    }
+    for source in [
+        r"\P{RGI_Emoji}",
+        r"[^\q{ab}]",
+        r"[a&&b--c]",
+        r"[a--]",
+        r"[a&&&b]",
+        r"\p{Unknown}",
+    ] {
+        assert_eq!(
+            collections::validate_regexp(&source.encode_utf16().collect::<Vec<_>>(), &[118]),
+            Err(Fault::Syntax),
+            "{source}"
         );
     }
 }

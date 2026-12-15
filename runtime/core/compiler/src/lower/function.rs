@@ -909,6 +909,22 @@ impl<'a> Lower<'a, '_> {
                 _ => Err(f.fail("unsupported optional call")),
             },
             Expression::NewExpression(n) => self.construct(f, n),
+            Expression::Identifier(id)
+                if matches!(id.name.as_str(), "Infinity" | "NaN")
+                    && self.graph.symbol(&f.file, id).is_none() =>
+            {
+                Ok(self.literal(
+                    f,
+                    TypeDef::Number,
+                    Literal::Number {
+                        value: Number::new(if id.name == "NaN" {
+                            f64::NAN
+                        } else {
+                            f64::INFINITY
+                        }),
+                    },
+                ))
+            }
             Expression::NumericLiteral(n) => Ok(self.literal(
                 f,
                 TypeDef::Number,
@@ -952,6 +968,14 @@ impl<'a> Lower<'a, '_> {
                 },
             )),
             Expression::UnaryExpression(u) => {
+                if u.operator.as_str() == "-"
+                    && let Expression::BigIntLiteral(n) = u.argument.get_inner_expression()
+                {
+                    let value = format!("-{}", n.value)
+                        .parse()
+                        .map_err(|_| f.fail("expected a signed 64-bit integer"))?;
+                    return Ok(self.literal(f, TypeDef::Int, Literal::Int { value }));
+                }
                 let v = self.expr(f, &u.argument)?;
                 let operation = match u.operator.as_str() {
                     "!" => {
@@ -1245,6 +1269,7 @@ impl<'a> Lower<'a, '_> {
                     && matches!(
                         init,
                         Expression::NumericLiteral(_)
+                            | Expression::BigIntLiteral(_)
                             | Expression::BooleanLiteral(_)
                             | Expression::StringLiteral(_)
                     )
@@ -1638,6 +1663,7 @@ impl<'a> Lower<'a, '_> {
                     Ok(eq)
                 }
             }
+            TypeDef::Int => Ok(f.push(ty, Operation::IntCompare { op, left, right }, trace)),
             TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
             _ => Err(f.fail("use a numeric or boolean comparison")),
         }

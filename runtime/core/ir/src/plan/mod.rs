@@ -504,6 +504,53 @@ tagged! {
         0 => Value { ty: TypeId, value: Literal },
         1 => Regex { source: Text, global: bool, ignore_case: bool, multiline: bool,
                       dot_all: bool, unicode: bool },
+        2 => RegexSets { source: Text, global: bool, ignore_case: bool, multiline: bool,
+                          dot_all: bool },
+    }
+}
+
+impl Constant {
+    /// Returns the literal and its canonical ECMAScript flags. The two wire
+    /// tags make Unicode and Unicode sets mutually exclusive.
+    pub fn regexp(&self) -> Option<(&Text, Vec<u16>)> {
+        let (source, global, ignore_case, multiline, dot_all, unicode, sets) = match self {
+            Self::Regex {
+                source,
+                global,
+                ignore_case,
+                multiline,
+                dot_all,
+                unicode,
+            } => (
+                source,
+                global,
+                ignore_case,
+                multiline,
+                dot_all,
+                *unicode,
+                false,
+            ),
+            Self::RegexSets {
+                source,
+                global,
+                ignore_case,
+                multiline,
+                dot_all,
+            } => (source, global, ignore_case, multiline, dot_all, false, true),
+            Self::Value { .. } => return None,
+        };
+        let flags = [
+            (b'g', *global),
+            (b'i', *ignore_case),
+            (b'm', *multiline),
+            (b's', *dot_all),
+            (b'u', unicode),
+            (b'v', sets),
+        ]
+        .into_iter()
+        .filter_map(|(flag, on)| on.then_some(u16::from(flag)))
+        .collect();
+        Some((source, flags))
     }
 }
 

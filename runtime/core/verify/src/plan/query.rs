@@ -733,6 +733,9 @@ impl QueryCheck<'_, '_> {
                 right: right.node,
                 site: *site,
             },
+            Operator::Union { sources } if sources.iter().all(traced) => {
+                ElementIdentity::Input { from: node }
+            }
             Operator::IndexedSearch { sources, .. } if sources.len() == 1 => {
                 trace(&sources[0].from)
             }

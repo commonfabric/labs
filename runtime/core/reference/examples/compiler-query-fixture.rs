@@ -94,6 +94,18 @@ fn operations(
 ) -> Result<BTreeMap<LibraryOpId, LibraryOp>, Box<dyn std::error::Error>> {
     Ok(BTreeMap::from([
         (
+            LibraryOpId(BootstrapLibraryOp::NumberIsFinite as u32),
+            LibraryOp::Numeric("isFinite"),
+        ),
+        (
+            LibraryOpId(BootstrapLibraryOp::NumberIsInteger as u32),
+            LibraryOp::Numeric("isInteger"),
+        ),
+        (
+            LibraryOpId(BootstrapLibraryOp::RegExpReplace as u32),
+            LibraryOp::RegExp("replace"),
+        ),
+        (
             LibraryOpId(BootstrapLibraryOp::NumberIsSafeInteger as u32),
             LibraryOp::Numeric("isSafeInteger"),
         ),

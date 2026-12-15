@@ -64,29 +64,11 @@ impl LibraryOp {
                 )
             }
             Self::RegExp(op) => {
-                let Some(Constant::Regex {
-                    source,
-                    global,
-                    ignore_case,
-                    multiline,
-                    dot_all,
-                    unicode,
-                }) = regex
-                else {
-                    return Err(RunFault::InvalidPlan);
-                };
+                let (source, flags) = regex
+                    .and_then(Constant::regexp)
+                    .ok_or(RunFault::InvalidPlan)?;
                 fuel.charge(source.index_key().len() as u64)
                     .map_err(fault)?;
-                let flags: String = [
-                    ('g', global),
-                    ('i', ignore_case),
-                    ('m', multiline),
-                    ('s', dot_all),
-                    ('u', unicode),
-                ]
-                .into_iter()
-                .filter_map(|(flag, enabled)| enabled.then_some(flag))
-                .collect();
                 let mut data = arguments
                     .iter()
                     .map(to_data)
@@ -95,7 +77,7 @@ impl LibraryOp {
                     return Err(RunFault::InvalidValue);
                 }
                 data.insert(0, Data::Scalar(ScalarValue::String(source.to_utf16())));
-                data.insert(1, Data::text(&flags));
+                data.insert(1, Data::Scalar(ScalarValue::String(flags)));
                 from_data(
                     collections::run_text(op, data, fuel).map_err(library_fault)?,
                     label,
@@ -214,7 +196,15 @@ fn numeric(op: &str, args: &[Datum], fuel: &mut Fuel) -> Result<Value, RunFault>
         _ => None,
     };
     if let Some(predicate) = predicate {
-        return predicate.test(n(0)?, fuel).map(Value::Bool).map_err(fault);
+        let value = match arg(0)? {
+            Value::Undefined => None,
+            Value::Some(inner) => Some(as_number(&inner.value)?),
+            value => Some(as_number(value)?),
+        };
+        return predicate
+            .test_optional(value, fuel)
+            .map(Value::Bool)
+            .map_err(fault);
     }
     match op {
         "pow" => ops::power(n(0)?, n(1)?, fuel).map(number),

@@ -235,7 +235,13 @@ pub enum Predicate {
 impl Predicate {
     /// Tests one binary64 operand and consumes 8 fuel.
     pub fn test(self, n: f64, fuel: &mut Fuel) -> Result<bool, Fault> {
+        self.test_optional(Some(n), fuel)
+    }
+
+    /// Tests an optional number without converting an absent value to NaN.
+    pub fn test_optional(self, n: Option<f64>, fuel: &mut Fuel) -> Result<bool, Fault> {
         fuel.charge(8)?;
+        let Some(n) = n else { return Ok(false) };
         Ok(match self {
             Self::Finite => n.is_finite(),
             Self::Integer => n.fract() == 0.0,
