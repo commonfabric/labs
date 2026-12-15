@@ -496,8 +496,28 @@ export default pattern((state: PatternState<Input>) => {
   of the collection and of its text. Its time is what SEARCH-20 states:
   proportional to the entries of the query's tokens. A query for words
   that few rows hold costs the same in a collection of a million rows as
-  in one of a thousand. A query for words that most rows hold scores most
-  of the collection, and the plan's interface names that cost (SEARCH-22).
+  in one of a thousand. A query of which every word is in most rows scores
+  most of the collection (SEARCH-45), and the plan's interface names that
+  cost (SEARCH-22).
+- **SEARCH-44.** A text search gives the rows its order puts first, up to
+  a bound of the language that is proposed at 1,000 (D46). Its result
+  holds no more rows than the bound, so the length of a result is not the
+  number of rows that match, and a window ends at the bound. A pattern
+  that needs a row past it narrows the query. The reference
+  implementation (SEARCH-5) applies the same bound.
+- **SEARCH-45.** The engine may leave a row unscored where the statistics
+  show that it is not among the rows SEARCH-44 gives. The most a word `t`
+  can add to a row's score is `idf(t)` times the sum over the fields of
+  `w(f) * (k1 + 1)`. With `match: "any"`, a row that holds none of the
+  query's rarer words scores at most the sum of that amount over the
+  other words. Once as many rows as the bound that hold a rarer word
+  score above that sum, no other row is among the best, and the lists of
+  the other words are read only at the rows the rarer words name. With
+  `match: "all"`, every result holds every word, and the lists are read by
+  seeking from the entries of the rarest word. The rows and the scores are
+  those SEARCH-20 gives, bit for bit. Neither form bounds a query of
+  which every word is in most rows, which the open question below is
+  about.
 
 ### The build
 
@@ -546,6 +566,8 @@ design is known to risk, and the evidence column is empty.
 | An extension is loaded from a file at run time | SEARCH-34 | T-SEARCH-12 | None recorded |
 | A search over a mapped or filtered collection scans every row at each search, though the collection's index could answer it | SEARCH-38, SEARCH-39 | T-SEARCH-15, T-SEARCH-17 | None recorded |
 | An author keeps a computed collection by writing a copy in a handler, and the copy drifts from the rows it came from | LANG-51, LANG-83, SEARCH-41 | T-SEARCH-16 | None recorded |
+| A search loads the relation it searches, or reads the text of rows outside its window, so its memory grows with the collection | SEARCH-43, STORE-84 | T-SEARCH-18 | None recorded |
+| A search scores every row that holds a frequent word where a rarer word decides the best rows, or returns a row past the bound | SEARCH-44, SEARCH-45 | T-SEARCH-19 | None recorded |
 
 ## Tests
 
@@ -633,6 +655,15 @@ design is known to risk, and the evidence column is empty.
   of its window's rows and of no other, and stays within the space's
   memory budget. A search for a token one row holds reads the same number
   of index pages at 1,000 rows and at 1,000,000.
+- **T-SEARCH-19. The best rows.** A search whose query matches more rows
+  than the bound of SEARCH-44 gives the bound's count of rows, a window
+  past them is empty, and the reference gives the same rows. For
+  generated queries with `match: "any"` and with `match: "all"`, over a
+  collection in which some words are in most rows and some in few, the
+  engine's rows and scores equal the reference's bit for bit, and the
+  engine scores the rows that hold one of the rarer words and no other
+  row. A variant that takes a word's most possible contribution to be
+  lower than SEARCH-45 states makes it fail.
 
 ## Interfaces to other modules
 
@@ -688,14 +719,18 @@ which the owner has ruled.
   over a range of values. Counts kept per value in an ordered table would
   let a range's statistics be summed, at the cost of a read per value in
   the range.
-- **A search for words that most rows hold.** SEARCH-20 scores every
-  match, so three words that most of a million rows hold cost a time
-  proportional to the collection, where the first 50 matches in the
-  index's order are read in a time that does not grow with it. A bound on
-  the rows scored would hold the time and would change what the search
-  returns: the window would be the best of the rows examined and not the
-  best of the matches. Whether a search may say that its ranking is
-  bounded is the owner's question, and LANG-2 would have to say so.
+- **A search of which every word is in most rows.** SEARCH-45 skips the
+  list of a frequent word where the query also holds a rarer one. Where
+  every word of the query is in most rows, finding the best rows still
+  scores every match, because the index lists a word's rows in the order
+  of the rows and not of their scores: three such words in a million rows
+  cost a time proportional to the collection. Three answers are open. The
+  search keeps that cost. Or it scores a bounded number of the matches,
+  the newest first, and the window is then the best of the rows scored
+  and not the best of the matches, which LANG-2 would have to say. Or the
+  store keeps a second index of each word's rows in the order of their
+  scores, which costs disk and a write for each token. Which of them is
+  the owner's question.
 - **The cost of a maintained text search.** SEARCH-21 computes a text
   search again at each commit that changes a readable class. Whether
   statistics may be taken at a coarser position, such as once per time

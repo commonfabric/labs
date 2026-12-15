@@ -69,6 +69,7 @@ alternative is what was considered and not taken.
 | D29 | A save's condition on the lineage's revision, separate from the claim about the plan's hash | One check, on the hash of the plan the space runs | Two editors who change only comments produce equal plans, so a hash does not see the second one overwrite the first | LIFE-63 to LIFE-66 |
 | D31 | The transition carries a principal as the identifier of its bound ML-DSA-65 key, gives a carried profile a new key, and makes carried spaces as an ordinary client | The engine holds bindings and accepts the bound form. Or a host operation writes carried spaces and their members | D30 rules out the first, and D19 the second. A principal with no binding, and a home space, are left behind | LIFE-76, LIFE-77 |
 | D41 | A grant carries by the identifier it names or by a succession statement. A release statement is one, and a follow names the publisher for its owners' own statements only | Every statement by hash carries to any plan the space installs for the lineage. Or none carries, and each is issued again | The first lets a follow speak for a third principal who endorsed one plan. The second strands every endorsement at each release, which the owner ruled out | FOLLOW-36 to FOLLOW-38, LABEL-97 |
+| D46 | A text search gives its best rows up to a bound, proposed at 1,000, and no row past it | Every match, to any depth | The owner's assumption of 2026-12-14: a ranked search is read from the top, and a search that needs more than about a thousand rows would be surprising. The bound is what lets the engine leave unscored a row that cannot be among them | SEARCH-44, SEARCH-45 |
 
 ## New primitives
 
@@ -146,7 +147,7 @@ and an implementer does not settle one silently.
 | Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 21, 24 |
 | Q23 | Does the cutover wait until every person to be carried has a binding, or is a person with none left out of every member relation and asked to join again (LIFE-76)? | 13 |
 | Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
-| Q27 | May a text search bound the rows it scores? An exact ranking of words that most rows hold costs a time proportional to the collection, and a bounded one returns the best of the rows examined | 15 |
+| Q27 | What does a text search do where every word of the query is in most rows? SEARCH-45 skips a frequent word's list where the query holds a rarer word. Without one, the best rows cost a time proportional to the collection. A search that scores a bounded number of the newest matches returns the best of the rows scored, and an index in the order of the scores costs disk and writes | 15 |
 
 ## Rulings the CFC specification has to make
 
