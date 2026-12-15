@@ -1125,6 +1125,91 @@ async fn a_cited_message_whose_text_was_changed_goes_back_without_its_sources() 
     assert!(!body.to_string().contains("example.com/forecast"));
 }
 
+/// A response of `way` with the text "Done." that names `model` as the
+/// model the service used.
+fn naming(way: Way, model: &str) -> Respond {
+    let events = |events: &[Value]| {
+        let body: String = events
+            .iter()
+            .map(|event| match event {
+                Value::String(text) => format!("data: {text}\n\n"),
+                other => format!("data: {other}\n\n"),
+            })
+            .collect();
+        ("text/event-stream", body)
+    };
+    let (content_type, body) = match (way.format, way.stream) {
+        (WireFormat::ChatCompletions, false) => (
+            "application/json",
+            json!({ "model": model, "choices": [{ "index": 0, "finish_reason": "stop",
+                "message": { "role": "assistant", "content": "Done." } }] })
+            .to_string(),
+        ),
+        (WireFormat::ChatCompletions, true) => events(&[
+            json!({ "model": model, "choices": [{ "index": 0, "delta": { "content": "Done." } }] }),
+            json!({ "model": model, "choices": [{ "index": 0, "delta": {},
+                "finish_reason": "stop" }] }),
+            json!("[DONE]"),
+        ]),
+        (_, stream) => {
+            let response = json!({ "status": "completed", "model": model, "output": [
+                { "type": "message", "role": "assistant",
+                  "content": [{ "type": "output_text", "text": "Done." }] }] });
+            if stream {
+                events(&[json!({ "type": "response.completed", "response": response })])
+            } else {
+                ("application/json", response.to_string())
+            }
+        }
+    };
+    Respond::Raw(RawReply {
+        status: 200,
+        content_type: content_type.into(),
+        body,
+    })
+}
+
+#[tokio::test]
+async fn a_response_that_names_a_more_specific_model_is_the_selected_models() {
+    let dated = format!("{MODEL}-2026-11-20");
+    for way in WAYS {
+        let replies = vec![naming(way, &dated), naming(way, MODEL), message("Next.")];
+        let pair = pair(way, replies, json!({})).await;
+        // The service names a dated variant of the selected model. The
+        // response is accepted, and the name it reported is kept.
+        let first = Ask::default().send(&*pair.gateway).await.unwrap();
+        assert_eq!(first.text.as_deref(), Some("Done."), "{way:?}");
+        assert_eq!(
+            first.continuation,
+            Some(json!({
+                "format": way.format.name(),
+                "model": MODEL,
+                "reported_model": dated,
+            })),
+            "{way:?}"
+        );
+        // A service that repeats the selected name adds nothing to keep.
+        let same = Ask::default().send(&*pair.gateway).await.unwrap();
+        assert_eq!(same.text.as_deref(), Some("Done."));
+        assert_eq!(same.continuation, None, "{way:?}");
+
+        // The next request holds the response as the model's own message.
+        let mut ask = Ask::default();
+        ask.context.push(said(&first, &[]));
+        ask.context.push(command("Go on."));
+        ask.send(&*pair.gateway).await.unwrap();
+        assert_clean(&pair.kit);
+        let view = pair.kit.recorded()[2].view(NameTable::same()).unwrap();
+        let assistant = view.items.iter().any(|item| {
+            matches!(item, Item::Message { role, text, .. } if role == "assistant" && text == "Done.")
+        });
+        assert!(assistant, "{way:?}: {:?}", view.items);
+        let body: Value = serde_json::from_slice(&pair.kit.recorded()[2].body).unwrap();
+        assert_eq!(body["model"], MODEL);
+        assert!(!body.to_string().contains(&dated), "{way:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_continuation_of_another_model_or_format_is_left_out() {
     let pair = pair(WAYS[0], vec![message("Done.")], json!({})).await;

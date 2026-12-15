@@ -58,6 +58,10 @@ impl Environment for ProcessEnvironment {
 /// The path of the request that asks a service to compact a context.
 const COMPACTION_PATH: &str = "/v1/responses/compact";
 
+/// The member of a continuation that holds the model the service says it
+/// used.
+const REPORTED_MODEL: &str = "reported_model";
+
 /// How much of a refusal's body is read to say why the request failed.
 const REFUSAL_BOUND: usize = 64 * 1024;
 
@@ -476,6 +480,25 @@ impl ModelGateway {
             .unwrap_or(self.entry.config.adapter == Adapter::OpenaiCompatible)
     }
 
+    /// Keeps the model the service says it used, where that is another
+    /// name than the selected one, in the continuation of the response. A
+    /// service often names a more specific model than the request did, and
+    /// the response is the selected model's all the same (AGENT-20).
+    fn with_reported_model(
+        &self,
+        continuation: Option<Value>,
+        reported: Option<String>,
+    ) -> Option<Value> {
+        let Some(reported) = reported.filter(|reported| *reported != self.model_name) else {
+            return continuation;
+        };
+        let mut continuation = continuation.unwrap_or_else(
+            || serde_json::json!({ "format": self.format().name(), "model": self.model_name }),
+        );
+        continuation[REPORTED_MODEL] = reported.into();
+        Some(continuation)
+    }
+
     /// The headers of a request, and the secrets they hold.
     async fn headers(
         &self,
@@ -732,7 +755,7 @@ impl ModelGateway {
                 Ok(ModelResponse {
                     text: read.text,
                     calls: read.calls,
-                    continuation: read.continuation,
+                    continuation: self.with_reported_model(read.continuation, read.reported_model),
                     // The usage of a compaction is the cost of making it,
                     // and says nothing of the size of what replaced the
                     // context.

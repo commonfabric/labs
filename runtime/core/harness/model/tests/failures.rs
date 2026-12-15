@@ -260,15 +260,11 @@ async fn a_failure_a_stream_states_is_retried_only_where_waiting_can_clear_it() 
         "status": "failed", "error": { "code": code, "message": "The response failed." },
         "usage": { "input_tokens": 11, "output_tokens": 0 } } })
     };
-    let incomplete = json!({ "type": "response.incomplete", "response": {
-        "status": "incomplete", "incomplete_details": { "reason": "max_output_tokens" },
-        "output": [] } });
     let cases = [
         (transient, true),
         (lasting, false),
         (failed("server_error"), true),
         (failed("invalid_prompt"), false),
-        (incomplete, false),
     ];
     let replies = cases
         .iter()
@@ -285,8 +281,7 @@ async fn a_failure_a_stream_states_is_retried_only_where_waiting_can_clear_it() 
         }
     }
 
-    // Chat completions states a failure as a chunk with an `error` member,
-    // and ends a response that ran out of room with a finish reason.
+    // Chat completions states a failure as a chunk with an `error` member.
     let cases = [
         (
             json!({ "error": { "type": "server_error", "message": "Try again." } }),
@@ -297,29 +292,124 @@ async fn a_failure_a_stream_states_is_retried_only_where_waiting_can_clear_it() 
             false,
         ),
     ];
-    let mut replies: Vec<(Respond, bool)> = cases
+    let replies: Vec<(Respond, bool)> = cases
         .iter()
         .map(|(event, _)| (sse(std::slice::from_ref(event)), false))
         .collect();
-    replies.push((
-        sse(&[
-            json!({ "choices": [{ "index": 0, "delta": { "content": "Cut" }, "finish_reason": "length" }] }),
-            json!("[DONE]"),
-        ]),
-        false,
-    ));
     let kit = scripted(WireFormat::ChatCompletions, replies);
     let gateway = select(WireFormat::ChatCompletions, &kit.url(), json!({}));
     for (event, retried) in &cases {
         let failure = checked(Ask::default().send(&*gateway).await.unwrap_err());
         assert_eq!(failure.retry_after_ms.is_some(), *retried, "{event}");
     }
-    let failure = checked(Ask::default().send(&*gateway).await.unwrap_err());
-    assert_eq!(failure.retry_after_ms, None);
-    assert_eq!(
-        failure.message,
-        "The model's response stopped before it was complete."
-    );
+}
+
+#[tokio::test]
+async fn a_response_cut_at_the_services_limit_of_output_fails_with_a_class_of_its_own() {
+    let incomplete = |reason: &str| {
+        json!({ "status": "incomplete", "incomplete_details": { "reason": reason },
+            "output": [{ "type": "message", "content": [{ "type": "output_text", "text": "Cut" }] }],
+            "usage": { "input_tokens": 11, "output_tokens": 64 } })
+    };
+    let finished = |reason: &str| {
+        json!({ "choices": [{ "index": 0, "message": { "role": "assistant", "content": "Cut" },
+            "finish_reason": reason }],
+            "usage": { "prompt_tokens": 11, "completion_tokens": 64 } })
+    };
+    let chunk = |reason: &str| json!({ "choices": [{ "index": 0, "delta": { "content": "Cut" }, "finish_reason": reason }] });
+    let whole = |body: Value| {
+        Respond::Raw(RawReply {
+            status: 200,
+            content_type: "application/json".into(),
+            body: body.to_string(),
+        })
+    };
+    // For each format, whole and as a stream: the limit of output, the
+    // content filter, and for Responses a reason the adapter does not know.
+    let cases: Vec<(WireFormat, Respond, &str)> = vec![
+        (
+            WireFormat::Responses,
+            whole(incomplete("max_output_tokens")),
+            "limit",
+        ),
+        (
+            WireFormat::Responses,
+            whole(incomplete("content_filter")),
+            "filter",
+        ),
+        (
+            WireFormat::Responses,
+            whole(incomplete("another_reason")),
+            "other",
+        ),
+        (
+            WireFormat::Responses,
+            sse(&[json!({ "type": "response.incomplete",
+                "response": incomplete("max_output_tokens") })]),
+            "limit",
+        ),
+        (
+            WireFormat::Responses,
+            sse(&[json!({ "type": "response.incomplete",
+                "response": incomplete("content_filter") })]),
+            "filter",
+        ),
+        (
+            WireFormat::ChatCompletions,
+            whole(finished("length")),
+            "limit",
+        ),
+        (
+            WireFormat::ChatCompletions,
+            whole(finished("content_filter")),
+            "filter",
+        ),
+        (
+            WireFormat::ChatCompletions,
+            sse(&[chunk("length"), json!("[DONE]")]),
+            "limit",
+        ),
+        (
+            WireFormat::ChatCompletions,
+            sse(&[chunk("content_filter"), json!("[DONE]")]),
+            "filter",
+        ),
+    ];
+    for (number, (format, reply, kind)) in cases.into_iter().enumerate() {
+        let kit = scripted(format, vec![(reply, false)]);
+        let gateway = select(format, &kit.url(), json!({}));
+        let failure = Ask::default().send(&*gateway).await.unwrap_err();
+        assert!(!failure_text(&failure).contains(KEY));
+        // None of them is sent again: the same request stops at the same
+        // place.
+        assert_eq!(failure.retry_after_ms, None, "case {number}: {failure:?}");
+        let (class, message) = match kind {
+            "limit" => (
+                Class::new(harness_model::OUTPUT_LIMIT).unwrap(),
+                "The model's response reached the model service's limit of output before it \
+                 was complete.",
+            ),
+            "filter" => (
+                Class::gateway(),
+                "The model service's content filter stopped the response.",
+            ),
+            _ => (
+                Class::gateway(),
+                "The model's response stopped before it was complete.",
+            ),
+        };
+        assert_eq!(failure.class, class, "case {number}");
+        assert_eq!(failure.message, message, "case {number}");
+        // What the cut response used is still reported, where the service
+        // reported it with the response.
+        if let Some(usage) = &failure.usage {
+            assert_eq!(usage.tokens.input, Some(11), "case {number}");
+            assert_eq!(usage.tokens.output, Some(64), "case {number}");
+        } else {
+            assert_eq!(format, WireFormat::ChatCompletions, "case {number}");
+        }
+    }
+    assert_eq!(harness_model::OUTPUT_LIMIT, "output-limit");
 }
 
 #[tokio::test]

@@ -11,7 +11,7 @@ use crate::{
     config::{ModelEntry, WireFormat},
     failure::{self, Stated},
     render,
-    responses::{FailedRead, Read},
+    responses::{self, FailedRead, Read},
 };
 
 /// The controls a profile may state for this format.
@@ -190,15 +190,15 @@ struct Call {
     arguments: String,
 }
 
-/// Why a response stopped where the model did not end it itself.
+/// Why a response stopped where the model did not end it itself. A
+/// response cut at the service's limit of output is not a message
+/// (AGENT-20).
 fn stopped_early(reason: Option<&str>) -> Option<GatewayFailure> {
-    let reason = reason?;
-    matches!(reason, "length" | "content_filter").then(|| {
-        failure::fails(
-            "The model's response stopped before it was complete.",
-            Some(format!("The model service stated the reason: {reason}")),
-        )
-    })
+    match reason? {
+        "length" => Some(failure::output_limit()),
+        "content_filter" => Some(failure::filtered()),
+        _ => None,
+    }
 }
 
 fn finish(
@@ -206,6 +206,7 @@ fn finish(
     calls: Vec<Call>,
     model: &str,
     usage: Option<Value>,
+    reported_model: Option<String>,
 ) -> Result<Read, GatewayFailure> {
     let mut requested = Vec::new();
     let mut stated = Vec::new();
@@ -238,6 +239,7 @@ fn finish(
         }),
         calls: requested,
         usage,
+        reported_model,
     })
 }
 
@@ -293,7 +295,14 @@ pub(crate) fn read_whole(response: &Value, model: &str, wait: u64) -> Result<Rea
             }
         })
         .collect();
-    finish(text, calls, model, usage.clone()).map_err(failed)
+    finish(
+        text,
+        calls,
+        model,
+        usage.clone(),
+        responses::reported_model(response),
+    )
+    .map_err(failed)
 }
 
 /// Reads the chunks of a chat completions stream as they arrive.
@@ -303,6 +312,8 @@ pub(crate) struct Stream {
     calls: BTreeMap<u64, Call>,
     usage: Option<Value>,
     reason: Option<String>,
+    /// The model the chunks name.
+    reported_model: Option<String>,
     done: bool,
 }
 
@@ -334,6 +345,9 @@ impl Stream {
         }
         if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
             self.usage = Some(usage.clone());
+        }
+        if let Some(model) = responses::reported_model(&chunk) {
+            self.reported_model = Some(model);
         }
         let Some(choice) = chunk.pointer("/choices/0") else {
             return match chunk.get("error").and_then(Stated::of) {
@@ -400,6 +414,7 @@ impl Stream {
             self.calls.into_values().collect(),
             model,
             usage.clone(),
+            self.reported_model,
         )
         .map_err(failed)
     }

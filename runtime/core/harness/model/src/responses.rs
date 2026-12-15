@@ -325,6 +325,19 @@ pub(crate) struct Read {
     pub(crate) calls: Vec<RequestedCall>,
     pub(crate) continuation: Option<Value>,
     pub(crate) usage: Option<Value>,
+    /// The model the service says it used. A service often names a more
+    /// specific one than the request did, such as a dated variant.
+    pub(crate) reported_model: Option<String>,
+}
+
+/// The model a response or an event of a stream names.
+pub(crate) fn reported_model(payload: &Value) -> Option<String> {
+    const BOUND: usize = 128;
+    payload
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty() && model.len() <= BOUND)
+        .map(str::to_owned)
 }
 
 /// The text of a message item: its text parts and its refusals, in order.
@@ -456,6 +469,7 @@ pub(crate) fn read_output(
             })
         }),
         usage: None,
+        reported_model: None,
     })
 }
 
@@ -472,15 +486,12 @@ fn settled(response: &Value, wait: u64) -> Result<Vec<Value>, GatewayFailure> {
         Some("incomplete") => {
             let reason = response
                 .pointer("/incomplete_details/reason")
-                .and_then(Value::as_str)
-                .unwrap_or("none");
-            return Err(failure::fails(
-                "The model's response stopped before it was complete.",
-                Some(format!(
-                    "The model service stated the reason: {}",
-                    reason.chars().take(64).collect::<String>()
-                )),
-            ));
+                .and_then(Value::as_str);
+            return Err(match reason {
+                Some("max_output_tokens") => failure::output_limit(),
+                Some("content_filter") => failure::filtered(),
+                other => failure::stopped(other.unwrap_or("none")),
+            });
         }
         Some("cancelled") => {
             return Err(failure::fails(
@@ -532,6 +543,7 @@ pub(crate) fn read_whole(
     let output = settled(response, wait).map_err(failed)?;
     let mut read = read_output(&output, dialect, model).map_err(failed)?;
     read.usage = usage.clone();
+    read.reported_model = reported_model(response);
     Ok(read)
 }
 
@@ -730,6 +742,7 @@ impl Stream {
         let output = settled(&response, wait).map_err(failed)?;
         let mut read = read_output(&output, self.dialect, model).map_err(failed)?;
         read.usage = usage.clone();
+        read.reported_model = reported_model(&response);
         Ok(read)
     }
 }
@@ -767,5 +780,6 @@ pub(crate) fn read_compaction(response: &Value, model: &str) -> Result<Read, Fai
             "output": kept,
         })),
         usage,
+        reported_model: reported_model(response),
     })
 }

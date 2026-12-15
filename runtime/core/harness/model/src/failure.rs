@@ -197,6 +197,47 @@ pub(crate) fn stated(stated: &Stated, wait: u64) -> GatewayFailure {
     }
 }
 
+/// The class of a failure whose response the model service cut at its
+/// limit of output.
+pub const OUTPUT_LIMIT: &str = "output-limit";
+
+/// The failure of an attempt whose response stopped at the service's limit
+/// of output. The response is not complete, so it is not a message, and
+/// the same request would stop at the same place, so it is not sent again
+/// (AGENT-20).
+pub(crate) fn output_limit() -> GatewayFailure {
+    GatewayFailure {
+        // The name has the form of a class, so the fallback is never used.
+        class: Class::new(OUTPUT_LIMIT).unwrap_or_else(|_| Class::gateway()),
+        ..fails(
+            "The model's response reached the model service's limit of output before it was \
+             complete.",
+            None,
+        )
+    }
+}
+
+/// The failure of an attempt whose response the service's content filter
+/// stopped.
+pub(crate) fn filtered() -> GatewayFailure {
+    fails(
+        "The model service's content filter stopped the response.",
+        None,
+    )
+}
+
+/// The failure of an attempt whose response stopped before it was
+/// complete for a reason the adapter does not know.
+pub(crate) fn stopped(reason: &str) -> GatewayFailure {
+    fails(
+        "The model's response stopped before it was complete.",
+        Some(format!(
+            "The model service stated the reason: {}",
+            reason.chars().take(64).collect::<String>()
+        )),
+    )
+}
+
 /// The failure of an attempt whose response is not what its format
 /// defines. Sending the request again would get the same response.
 pub(crate) fn unreadable(what: impl AsRef<str>) -> GatewayFailure {

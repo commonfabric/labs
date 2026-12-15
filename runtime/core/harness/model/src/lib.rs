@@ -50,6 +50,7 @@ pub use config::{
     ModelEntry, NativeToolEntry, PriceTable, Prices, SignInEntry, WireFormat,
 };
 pub use credentials::CredentialFile;
+pub use failure::OUTPUT_LIMIT;
 pub use gateway::{Environment, ProcessEnvironment};
 pub use gateways::{CredentialState, ModelGateways};
 pub use recording::{Exchange, Tap};
