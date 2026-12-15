@@ -13,9 +13,10 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fmt,
-    fs::{self, File, OpenOptions},
-    io::{self, Write as _},
+    fs::{self, File},
+    io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -128,9 +129,12 @@ impl Contents {
 pub(crate) enum CredentialError {
     /// The file system refused an operation.
     Io(&'static str, io::ErrorKind),
-    /// The file is not a regular file, or others than its owner may read
-    /// or write it.
+    /// The file is not a regular file of the harness's user, or another
+    /// user may read or write it.
     Exposed,
+    /// The file's directory is not a directory of the harness's user that
+    /// no other user may change.
+    OpenDirectory,
     /// The file's text is not a credential file of this version.
     Malformed,
     /// Another process held the lock for longer than a change waits.
@@ -143,6 +147,10 @@ impl fmt::Display for CredentialError {
             Self::Io(action, kind) => write!(formatter, "could not {action} ({kind})"),
             Self::Exposed => formatter.write_str(
                 "is not a regular file that only its owner may read and write, so it is not used",
+            ),
+            Self::OpenDirectory => formatter.write_str(
+                "is not in a directory that only its owner may change, or that directory is a \
+                 link, so it is not used",
             ),
             Self::Malformed => {
                 formatter.write_str("does not hold credentials in the form of this version")
@@ -162,56 +170,179 @@ pub struct CredentialFile {
     path: PathBuf,
 }
 
+/// The directory of a credential file, held open. Every file in it is
+/// opened, renamed, and removed through this handle, so a directory put in
+/// its place later is not used.
 #[cfg(unix)]
-mod owner_only {
+mod directory {
     use std::{
-        fs::{DirBuilder, Metadata, OpenOptions},
-        os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
+        ffi::OsStr,
+        fs::{DirBuilder, File, Metadata},
+        io,
+        os::unix::fs::{DirBuilderExt as _, MetadataExt as _},
         path::Path,
     };
 
-    pub(super) fn options(options: &mut OpenOptions) -> Result<(), super::CredentialError> {
-        options.mode(0o600);
-        Ok(())
+    use rustix::{
+        fs::{AtFlags, Mode, OFlags},
+        io::Errno,
+    };
+
+    use super::{CredentialError, io_error};
+
+    pub(super) struct Directory(File);
+
+    /// Whether the user the harness runs as owns a file or a directory.
+    fn owned(metadata: &Metadata) -> bool {
+        metadata.uid() == rustix::process::geteuid().as_raw()
     }
 
-    pub(super) fn kept(metadata: &Metadata) -> bool {
-        metadata.permissions().mode() & 0o077 == 0
+    /// Whether an open failed because a link, or something other than a
+    /// directory, stands at the path.
+    fn misplaced(error: Errno) -> bool {
+        matches!(error, Errno::LOOP | Errno::NOTDIR | Errno::MLINK)
     }
 
-    pub(super) fn create_directory(path: &Path) -> std::io::Result<()> {
-        DirBuilder::new().recursive(true).mode(0o700).create(path)
+    impl Directory {
+        /// Opens the directory, without following a link at its path, and
+        /// checks the directory that was opened: its owner is the user the
+        /// harness runs as, and no other user may add, rename, or remove a
+        /// file in it.
+        pub(super) fn open(path: &Path) -> Result<Self, CredentialError> {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let opened = match rustix::fs::open(path, flags, Mode::empty()) {
+                Ok(opened) => File::from(opened),
+                Err(error) if misplaced(error) => return Err(CredentialError::OpenDirectory),
+                Err(error) => return Err(io_error("open its directory")(error.into())),
+            };
+            let metadata = opened.metadata().map_err(io_error("read its directory"))?;
+            if !owned(&metadata) || metadata.mode() & 0o022 != 0 {
+                return Err(CredentialError::OpenDirectory);
+            }
+            Ok(Self(opened))
+        }
+
+        /// Opens the directory, and makes it where there is none.
+        pub(super) fn made(path: &Path) -> Result<Self, CredentialError> {
+            if std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            {
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path)
+                    .map_err(io_error("create its directory"))?;
+            }
+            Self::open(path)
+        }
+
+        /// Opens a file of the directory once, without following a link at
+        /// its name, and checks the file that was opened: it is a regular
+        /// file, its owner is the user the harness runs as, and no other
+        /// user may read or write it.
+        fn file(
+            &self,
+            name: &OsStr,
+            flags: OFlags,
+            action: &'static str,
+        ) -> Result<File, CredentialError> {
+            // A pipe at the name would otherwise hold the open until
+            // something writes to it.
+            let flags = flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let opened = match rustix::fs::openat(&self.0, name, flags, Mode::RUSR | Mode::WUSR) {
+                Ok(opened) => File::from(opened),
+                Err(error) if misplaced(error) => return Err(CredentialError::Exposed),
+                Err(error) => return Err(io_error(action)(error.into())),
+            };
+            let metadata = opened.metadata().map_err(io_error(action))?;
+            if !metadata.is_file() || !owned(&metadata) || metadata.mode() & 0o077 != 0 {
+                return Err(CredentialError::Exposed);
+            }
+            Ok(opened)
+        }
+
+        pub(super) fn read(&self, name: &OsStr) -> Result<File, CredentialError> {
+            self.file(name, OFlags::RDONLY, "read it")
+        }
+
+        pub(super) fn lock(&self, name: &OsStr) -> Result<File, CredentialError> {
+            self.file(name, OFlags::WRONLY | OFlags::CREATE, "open its lock")
+        }
+
+        /// Makes a new file. A file or a link at the name is refused.
+        pub(super) fn create(&self, name: &OsStr) -> Result<File, CredentialError> {
+            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+            self.file(name, flags, "write it")
+        }
+
+        pub(super) fn rename(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+            Ok(rustix::fs::renameat(&self.0, from, &self.0, to)?)
+        }
+
+        pub(super) fn remove(&self, name: &OsStr) {
+            let _ = rustix::fs::unlinkat(&self.0, name, AtFlags::empty());
+        }
+
+        pub(super) fn sync(&self) {
+            let _ = self.0.sync_all();
+        }
     }
 }
 
+// This system has no permission that keeps a file to its owner, so no
+// credential file is read or written on it.
 #[cfg(not(unix))]
-mod owner_only {
-    use std::{
-        fs::{Metadata, OpenOptions},
-        path::Path,
-    };
+mod directory {
+    use std::{ffi::OsStr, fs::File, io, path::Path};
 
-    // This system has no permission that keeps a file to its owner, so no
-    // credential file is written on it.
-    pub(super) fn options(_: &mut OpenOptions) -> Result<(), super::CredentialError> {
-        Err(super::CredentialError::Io(
-            "keep it to its owner on this system",
-            std::io::ErrorKind::Unsupported,
-        ))
-    }
+    use super::CredentialError;
 
-    pub(super) fn kept(_: &Metadata) -> bool {
-        false
-    }
+    pub(super) enum Directory {}
 
-    pub(super) fn create_directory(path: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(path)
+    impl Directory {
+        pub(super) fn open(_: &Path) -> Result<Self, CredentialError> {
+            Err(CredentialError::Io(
+                "keep it to its owner on this system",
+                io::ErrorKind::Unsupported,
+            ))
+        }
+
+        pub(super) fn made(path: &Path) -> Result<Self, CredentialError> {
+            Self::open(path)
+        }
+
+        pub(super) fn read(&self, _: &OsStr) -> Result<File, CredentialError> {
+            match *self {}
+        }
+
+        pub(super) fn lock(&self, _: &OsStr) -> Result<File, CredentialError> {
+            match *self {}
+        }
+
+        pub(super) fn create(&self, _: &OsStr) -> Result<File, CredentialError> {
+            match *self {}
+        }
+
+        pub(super) fn rename(&self, _: &OsStr, _: &OsStr) -> io::Result<()> {
+            match *self {}
+        }
+
+        pub(super) fn remove(&self, _: &OsStr) {
+            match *self {}
+        }
+
+        pub(super) fn sync(&self) {
+            match *self {}
+        }
     }
 }
+
+use directory::Directory;
 
 /// The lock of a credential file and the contents read under it.
 pub(crate) struct Locked<'a> {
     file: &'a CredentialFile,
+    directory: Directory,
     pub(crate) contents: Contents,
     // The lock is held until this is dropped.
     _lock: File,
@@ -229,25 +360,39 @@ impl CredentialFile {
         &self.path
     }
 
-    fn sibling(&self, suffix: &str) -> PathBuf {
+    fn directory(&self) -> &Path {
+        match self.path.parent() {
+            Some(directory) if !directory.as_os_str().is_empty() => directory,
+            _ => Path::new("."),
+        }
+    }
+
+    /// The name of the file, with `suffix` after it.
+    fn name(&self, suffix: &str) -> OsString {
         let mut name = self.path.file_name().unwrap_or_default().to_os_string();
         name.push(suffix);
-        self.path.with_file_name(name)
+        name
     }
 
     /// Reads the file. A file that does not exist holds no credential.
     pub(crate) fn read(&self) -> Result<Contents, CredentialError> {
-        let metadata = match fs::symlink_metadata(&self.path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        match Directory::open(self.directory()) {
+            Ok(directory) => self.read_in(&directory),
+            Err(CredentialError::Io(_, io::ErrorKind::NotFound)) => Ok(Contents::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_in(&self, directory: &Directory) -> Result<Contents, CredentialError> {
+        let mut file = match directory.read(&self.name("")) {
+            Ok(file) => file,
+            Err(CredentialError::Io(_, io::ErrorKind::NotFound)) => {
                 return Ok(Contents::default());
             }
-            Err(error) => return Err(io_error("read it")(error)),
+            Err(error) => return Err(error),
         };
-        if !metadata.is_file() || !owner_only::kept(&metadata) {
-            return Err(CredentialError::Exposed);
-        }
-        let text = fs::read(&self.path).map_err(io_error("read it"))?;
+        let mut text = Vec::new();
+        file.read_to_end(&mut text).map_err(io_error("read it"))?;
         let contents: Contents =
             serde_json::from_slice(&text).map_err(|_| CredentialError::Malformed)?;
         if contents.version != VERSION {
@@ -258,19 +403,8 @@ impl CredentialFile {
 
     /// Takes the file's lock and reads the file under it.
     pub(crate) async fn lock(&self) -> Result<Locked<'_>, CredentialError> {
-        if let Some(directory) = self
-            .path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-        {
-            owner_only::create_directory(directory).map_err(io_error("create its directory"))?;
-        }
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        owner_only::options(&mut options)?;
-        let lock = options
-            .open(self.sibling(".lock"))
-            .map_err(io_error("open its lock"))?;
+        let directory = Directory::made(self.directory())?;
+        let lock = directory.lock(&self.name(".lock"))?;
         let waited = tokio::time::Instant::now();
         loop {
             match lock.try_lock() {
@@ -285,8 +419,9 @@ impl CredentialFile {
             }
         }
         Ok(Locked {
-            contents: self.read()?,
+            contents: self.read_in(&directory)?,
             file: self,
+            directory,
             _lock: lock,
         })
     }
@@ -299,31 +434,24 @@ impl Locked<'_> {
         getrandom::fill(&mut random)
             .map_err(|_| CredentialError::Io("name a new file", io::ErrorKind::Other))?;
         let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let temporary = self.file.sibling(&format!(".{suffix}.new"));
+        let temporary = self.file.name(&format!(".{suffix}.new"));
         let mut text = serde_json::to_vec_pretty(&self.contents)
             .map_err(|_| CredentialError::Io("write it", io::ErrorKind::InvalidData))?;
         text.push(b'\n');
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        owner_only::options(&mut options)?;
+        let mut file = self.directory.create(&temporary)?;
         let written = (|| {
-            let mut file = options.open(&temporary)?;
             file.write_all(&text)?;
             file.sync_all()?;
-            fs::rename(&temporary, &self.file.path)
+            self.directory.rename(&temporary, &self.file.name(""))
         })();
         if let Err(error) = written {
             // The new file holds credentials, so it is not left behind.
-            let _ = fs::remove_file(&temporary);
+            self.directory.remove(&temporary);
             return Err(io_error("write it")(error));
         }
         // The rename lasts through a loss of power once the directory is
         // written. A file system that cannot do this keeps the rename.
-        if let Some(directory) = self.file.path.parent()
-            && let Ok(directory) = File::open(directory)
-        {
-            let _ = directory.sync_all();
-        }
+        self.directory.sync();
         Ok(())
     }
 }
@@ -362,7 +490,7 @@ mod tests {
 
         assert_eq!(mode(file.path()), 0o600);
         assert_eq!(mode(file.path().parent().unwrap()), 0o700);
-        assert_eq!(mode(&file.sibling(".lock")), 0o600);
+        assert_eq!(mode(&file.path().with_file_name(file.name(".lock"))), 0o600);
         assert_eq!(file.read().unwrap().get("alice", "main"), Some(&key()));
         assert_eq!(file.read().unwrap().get("bob", "main"), None);
         let names: Vec<_> = fs::read_dir(file.path().parent().unwrap())
@@ -473,5 +601,95 @@ mod tests {
         assert!(contents.remove("alice", "main"));
         assert!(!contents.remove("alice", "main"));
         assert_eq!(contents, Contents::default());
+    }
+
+    async fn stored(file: &CredentialFile) {
+        let mut locked = file.lock().await.unwrap();
+        locked.contents.set("alice", "main", key());
+        locked.write().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_directory_others_may_change_or_a_link_to_one_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let real = home.path().join("real");
+        let file = CredentialFile::new(real.join("credentials.json"));
+        stored(&file).await;
+        for mode in [0o770, 0o702, 0o777] {
+            fs::set_permissions(&real, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(file.read().unwrap_err(), CredentialError::OpenDirectory);
+            assert_eq!(
+                file.lock().await.err(),
+                Some(CredentialError::OpenDirectory),
+                "{mode:o}"
+            );
+        }
+        // Others may read the directory: the file in it is its owner's.
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(file.read().is_ok());
+
+        let linked = home.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let through = CredentialFile::new(linked.join("credentials.json"));
+        assert_eq!(through.read().unwrap_err(), CredentialError::OpenDirectory);
+        assert_eq!(
+            through.lock().await.err(),
+            Some(CredentialError::OpenDirectory)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lock_that_is_a_link_or_that_others_may_open_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let file = CredentialFile::new(home.path().join("credentials.json"));
+        let lock = home.path().join("credentials.json.lock");
+        let other = home.path().join("other");
+        fs::write(&other, "kept").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&other, &lock).unwrap();
+        assert_eq!(file.lock().await.err(), Some(CredentialError::Exposed));
+        fs::remove_file(&lock).unwrap();
+        // A link to a file that is not there makes no file.
+        let absent = home.path().join("absent");
+        std::os::unix::fs::symlink(&absent, &lock).unwrap();
+        assert_eq!(file.lock().await.err(), Some(CredentialError::Exposed));
+        assert!(!absent.exists());
+        fs::remove_file(&lock).unwrap();
+
+        stored(&file).await;
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(file.lock().await.err(), Some(CredentialError::Exposed));
+    }
+
+    #[tokio::test]
+    async fn a_directory_put_in_the_place_of_the_locked_one_gets_no_credential() {
+        let home = tempfile::tempdir().unwrap();
+        let (real, moved) = (home.path().join("real"), home.path().join("moved"));
+        let file = CredentialFile::new(real.join("credentials.json"));
+        stored(&file).await;
+        let mut locked = file.lock().await.unwrap();
+        fs::rename(&real, &moved).unwrap();
+        fs::create_dir(&real).unwrap();
+        locked.contents.set("bob", "main", key());
+        locked.write().unwrap();
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+        let written = CredentialFile::new(moved.join("credentials.json"));
+        assert_eq!(written.read().unwrap().get("bob", "main"), Some(&key()));
+    }
+
+    #[test]
+    fn a_pipe_in_the_place_of_the_file_is_refused_and_not_waited_on() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("credentials.json");
+        let made = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert_eq!(
+            CredentialFile::new(path).read().unwrap_err(),
+            CredentialError::Exposed
+        );
     }
 }
