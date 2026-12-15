@@ -483,6 +483,8 @@ impl Run {
                 content: goal.into(),
                 label: Some(head.conversation.clone()),
                 evidence: None,
+                signature: None,
+                data: None,
             }];
             if !held.is_empty() {
                 // What a handle names was described by a provider, so the
@@ -492,6 +494,8 @@ impl Run {
                     content: format!("The handles this run holds:{held}").into(),
                     label: Some(head.conversation.clone()),
                     evidence: None,
+                    signature: None,
+                    data: None,
                 });
             }
             let turn = TurnStart {

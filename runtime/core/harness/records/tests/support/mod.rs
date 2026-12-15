@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use harness_records::{AttributionValue, Class, Digest, ToolName};
+use harness_records::{AttributionValue, Class, Digest, EvidenceSignature, ToolName};
 use serde_json::Value;
 
 /// Keywords that say nothing about whether an instance is valid.
@@ -302,6 +302,7 @@ fn pattern_matches(pattern: &str, text: &str) -> bool {
         ToolName::PATTERN => ToolName::matches(text),
         Class::PATTERN => Class::matches(text),
         Digest::PATTERN => Digest::matches(text),
+        EvidenceSignature::PATTERN => EvidenceSignature::matches(text),
         AttributionValue::PATTERN => AttributionValue::matches(text),
         unknown => panic!("the validator knows no pattern {unknown}"),
     }

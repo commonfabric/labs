@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::{
-    ids::Digest,
+    ids::{Digest, EvidenceSignature, SessionId},
     label::{Label, PromptInfluence},
     tool::Attachment,
 };
@@ -80,6 +80,58 @@ impl PromptEvidence {
             label: captured.label.into(),
         }
         .into()
+    }
+
+    /// The message a surface signs to state that it captured this command for
+    /// `session` (RUN-26): the whole of the evidence, with a name that no
+    /// other signed message starts with, and the session the command is for.
+    ///
+    /// The message is a sequence of fields, each its length in bytes as 8
+    /// bytes, the most significant first, and then its bytes: the name
+    /// `commonfabric.harness.prompt-evidence`; the session; the source; the
+    /// role as a record writes it; the kernel's name; the surface; the
+    /// subject; the capture; the 32 bytes of the slot's digest and of the
+    /// value's; the snapshot's digest; the target path; and the label as its
+    /// JSON text with no space between tokens. Each field that can be absent
+    /// (the capture, the snapshot's digest, and the target path) is one byte
+    /// 0 where it is absent, and one byte 1 followed by its bytes where it is
+    /// present.
+    pub fn signed_message(&self, session: &SessionId) -> Vec<u8> {
+        let influence = &self.influence.0;
+        let optional = |value: Option<&[u8]>| match value {
+            None => vec![0],
+            Some(bytes) => [&[1], bytes].concat(),
+        };
+        let role = match influence.role {
+            kernel::PromptSlotRole::DirectCommand => "direct-command",
+            kernel::PromptSlotRole::Context => "context",
+            kernel::PromptSlotRole::Quote => "quote",
+        };
+        let capture = optional(influence.event_id.as_deref().map(str::as_bytes));
+        let snapshot = optional(influence.snapshot_digest.as_ref().map(|digest| &digest[..]));
+        let target = optional(influence.target_path.as_deref().map(str::as_bytes));
+        let label = serde_json::to_string(&self.label).expect("a label encodes as JSON");
+        let fields: [&[u8]; 13] = [
+            b"commonfabric.harness.prompt-evidence",
+            session.as_str().as_bytes(),
+            self.source.as_bytes(),
+            role.as_bytes(),
+            influence.kernel_name.as_bytes(),
+            influence.surface.as_bytes(),
+            influence.subject.as_bytes(),
+            &capture,
+            &influence.slot_digest,
+            &influence.value_digest,
+            &snapshot,
+            &target,
+            label.as_bytes(),
+        ];
+        let mut message = Vec::new();
+        for field in fields {
+            message.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            message.extend_from_slice(field);
+        }
+        message
     }
 
     /// The identifier of the surface's capture, where the evidence names
@@ -207,6 +259,28 @@ pub struct PromptPart {
     /// The evidence of a direct command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<PromptEvidence>,
+    /// The signature of the surface the evidence names, over
+    /// `PromptEvidence::signed_message`. Evidence whose signature is absent
+    /// or does not verify is not accepted, and the part is context (RUN-26).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<EvidenceSignature>,
+    /// For a part that is an image: the image's bytes. A sender leaves them
+    /// out where the session already holds the file `image` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<ImageData>,
+}
+
+/// The bytes of an image a prompt part carries, in the standard base64
+/// alphabet with padding. The harness stores them as the file the part's
+/// `image` names, and no record holds them.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct ImageData(pub String);
+
+impl std::fmt::Debug for ImageData {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "ImageData({} characters)", self.0.len())
+    }
 }
 
 /// One part of a prompt as the harness recorded it.

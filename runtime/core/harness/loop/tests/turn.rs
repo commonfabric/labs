@@ -3237,6 +3237,8 @@ async fn agent_50_an_image_of_the_prompt_is_an_attachment_the_gateway_reads_from
         }),
         label: None,
         evidence: None,
+        signature: None,
+        data: None,
     };
 
     // An image of a type or a size outside the profile's bounds, or one

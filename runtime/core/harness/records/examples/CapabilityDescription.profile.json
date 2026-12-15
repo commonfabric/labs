@@ -59,11 +59,11 @@
   "schemas": [
     {
       "name": "Message",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "Request",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "Response",
@@ -115,11 +115,11 @@
     },
     {
       "name": "TurnStartParams",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "TurnMessageParams",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "TurnResult",
@@ -191,7 +191,7 @@
     },
     {
       "name": "TranscriptEntry",
-      "revision": 1
+      "revision": 2
     },
     {
       "name": "SessionRemoval",

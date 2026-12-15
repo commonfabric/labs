@@ -17,8 +17,8 @@ use harness_records::{
     BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, CapturedCommand, Class, Digest, EffectClass,
     Ending, Event, INDEX_FILE, Label, LoopClass, LoopTool, METHODS, Message, PartContent, Profile,
     PromptEvidence, PromptPart, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS, Request,
-    RunOutcome, SecretDigest, SentEvent, SentReport, SentRunOutcome, ShownEvent, Snapshot,
-    TerminalReport, ToolEffect, ToolOutcome, WithheldEvent, WorkerResult, bundle, index,
+    RunOutcome, SecretDigest, SentEvent, SentReport, SentRunOutcome, SessionId, ShownEvent,
+    Snapshot, TerminalReport, ToolEffect, ToolOutcome, WithheldEvent, WorkerResult, bundle, index,
     label::KERNEL_FORMS, reencode, schema_revisions,
 };
 use serde_json::{Value, json};
@@ -2299,6 +2299,54 @@ fn agent_50_evidence_made_over_a_parts_bytes_is_what_the_kernel_accepts() {
     let stated: kernel::PromptSlotBound = stated.into();
     let bytes = text_of(&part["parts"][0]["text"]).as_bytes();
     assert_eq!(stated.influence.value_digest, Digest::of(bytes).to_bytes());
+}
+
+#[test]
+fn run_26_the_message_a_surface_signs_states_every_field_of_the_evidence_and_the_session() {
+    let captured = CapturedCommand {
+        source: "prompt".into(),
+        kernel_name: "harness".into(),
+        surface: "console".into(),
+        subject: "did:key:z6MkAda".into(),
+        capture: "capture-1".into(),
+        slot_digest: [17; 32],
+        label: Label::default(),
+    };
+    let session = SessionId::from("ses_1");
+    let evidence = PromptEvidence::direct_command(captured, "Order two loaves.");
+    let message = evidence.signed_message(&session);
+
+    // The first two fields, each with its length before it.
+    let name = b"commonfabric.harness.prompt-evidence";
+    assert_eq!(message[..8], (name.len() as u64).to_be_bytes());
+    assert_eq!(message[8..8 + name.len()], name[..]);
+    let rest = &message[8 + name.len()..];
+    assert_eq!(rest[..8], 5u64.to_be_bytes());
+    assert_eq!(rest[8..13], b"ses_1"[..]);
+
+    let mut messages = vec![message, evidence.signed_message(&SessionId::from("ses_2"))];
+    let changes: [fn(&mut PromptEvidence); 10] = [
+        |evidence| evidence.source = "other".into(),
+        |evidence| evidence.influence.0.role = kernel::PromptSlotRole::Quote,
+        |evidence| evidence.influence.0.kernel_name = "other".into(),
+        |evidence| evidence.influence.0.surface = "other".into(),
+        |evidence| evidence.influence.0.subject = "other".into(),
+        |evidence| evidence.influence.0.event_id = None,
+        |evidence| evidence.influence.0.event_id = Some(String::new()),
+        |evidence| evidence.influence.0.value_digest = [18; 32],
+        |evidence| evidence.influence.0.snapshot_digest = Some([19; 32]),
+        |evidence| evidence.influence.0.target_path = Some("prompt".into()),
+    ];
+    for change in changes {
+        let mut changed = evidence.clone();
+        change(&mut changed);
+        messages.push(changed.signed_message(&session));
+    }
+    let mut labeled = evidence;
+    labeled.label.0.confidentiality = vec![vec![kernel::Atom::User("ada".into())]];
+    messages.push(labeled.signed_message(&session));
+    let distinct: BTreeSet<&Vec<u8>> = messages.iter().collect();
+    assert_eq!(distinct.len(), messages.len());
 }
 
 fn text_of(value: &Value) -> &str {

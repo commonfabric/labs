@@ -2528,6 +2528,11 @@
       ],
       "type": "object"
     },
+    "EvidenceSignature": {
+      "description": "A string that is an Ed25519 signature of 128 lowercase hexadecimal digits.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
     "ExportParams": {
       "description": "The parameters of `export`.",
       "properties": {
@@ -2956,6 +2961,10 @@
     },
     "IdempotencyKey": {
       "description": "A key a caller states so that a request delivered twice starts one session or one turn (RUN-4).",
+      "type": "string"
+    },
+    "ImageData": {
+      "description": "The bytes of an image a prompt part carries, in the standard base64 alphabet with padding. The harness stores them as the file the part's `image` names, and no record holds them.",
       "type": "string"
     },
     "IngestSource": {
@@ -4579,6 +4588,17 @@
         }
       ],
       "properties": {
+        "data": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageData"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For a part that is an image: the image's bytes. A sender leaves them out where the session already holds the file `image` names."
+        },
         "evidence": {
           "anyOf": [
             {
@@ -4604,6 +4624,17 @@
         "role": {
           "$ref": "#/$defs/PromptRole",
           "description": "The role the sender states. The loop gives a part with no accepted evidence the role `context`, whatever is stated here."
+        },
+        "signature": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EvidenceSignature"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The signature of the surface the evidence names, over `PromptEvidence::signed_message`. Evidence whose signature is absent or does not verify is not accepted, and the part is context (RUN-26)."
         }
       },
       "required": [
@@ -8428,19 +8459,41 @@
           "description": "A prompt part the model was shown.",
           "properties": {
             "body": {
+              "description": "What a part of a prompt holds: text, or an image (AGENT-50). The alternative is a member of the part itself, `text` or `image`.",
+              "oneOf": [
+                {
+                  "description": "Text. Its bytes are the text's UTF-8 encoding, and their type is plain text.",
+                  "properties": {
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "text"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "description": "An image: a file of the session named by the digest of its bytes, with its media type and its size. It is an attachment, and is tested against the profile's bounds before a model is shown it (AGENT-48).",
+                  "properties": {
+                    "image": {
+                      "$ref": "#/$defs/Attachment"
+                    }
+                  },
+                  "required": [
+                    "image"
+                  ],
+                  "type": "object"
+                }
+              ],
               "properties": {
                 "role": {
                   "$ref": "#/$defs/PromptRole",
                   "description": "The role the loop gave the part."
-                },
-                "text": {
-                  "description": "The part's text.",
-                  "type": "string"
                 }
               },
               "required": [
-                "role",
-                "text"
+                "role"
               ],
               "type": "object"
             },

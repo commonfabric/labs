@@ -121,8 +121,8 @@ macro_rules! records {
 
 records!(
     // The control protocol.
-    Message = 2,
-    Request = 2,
+    Message = 3,
+    Request = 3,
     Response = 2,
     EventFrame = 2,
     NoticeFrame = 1,
@@ -135,8 +135,8 @@ records!(
     SessionListParams = 1,
     SessionResult = 2,
     SessionListResult = 1,
-    TurnStartParams = 2,
-    TurnMessageParams = 2,
+    TurnStartParams = 3,
+    TurnMessageParams = 3,
     TurnResult = 1,
     EventsReadParams = 1,
     EventsReadResult = 2,
@@ -156,7 +156,7 @@ records!(
     Failure = 2,
     HandleTable = 1,
     UsageLedger = 2,
-    TranscriptEntry = 1,
+    TranscriptEntry = 2,
     SessionRemoval = 1,
     // Profiles.
     Profile = 2,
