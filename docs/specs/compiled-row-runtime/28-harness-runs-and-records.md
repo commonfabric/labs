@@ -145,12 +145,14 @@ agent's work
 ### Who may connect
 
 - **RUN-12.** `serve` on a Unix socket creates the socket readable and writable
-  by its owner alone, and requires on every connection a secret it wrote to a
-  file beside the socket with the same mode, presented by `connect` (RUN-7). On
-  standard input and output the caller is the process that started the harness.
-  The console's WebSocket is served on a loopback address and requires the same
-  secret, presented the same way. A connection sees the sessions it opened and
-  those opened with a key it presents.
+  by its owner alone, and requires on every connection a secret, presented by
+  `connect` (RUN-7). The harness makes one secret for each connection entry of
+  its configuration (RUN-26) and writes each to a file of its own beside the
+  socket, with the same mode. On standard input and output the caller is the
+  process that started the harness. The console's WebSocket is served on a
+  loopback address and requires the secret of an entry, presented the same way.
+  A connection sees the sessions it opened and those opened with a key it
+  presents.
 - **RUN-26.** Whether a caller may give a direct command is a property of its
   connection. The process that starts the harness gives it the agent's key and
   its configuration, so it is trusted: on standard input and output, and through
