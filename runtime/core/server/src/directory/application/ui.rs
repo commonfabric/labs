@@ -249,7 +249,7 @@ pub(super) fn collection(
     let Some(input) = inputs::member_input(&installed.plan) else {
         return Some(None);
     };
-    let program = compose::Program::load(live.core.store(), installed)?;
+    let program = compose::Program::load(live, installed)?;
     Some(Some(
         crate::exec_core::composition::Collection::new(
             &program.declaration(),
@@ -260,7 +260,7 @@ pub(super) fn collection(
     ))
 }
 
-type Defaults = BTreeMap<FieldUse, (views::Field, commonfabric_core_exec::Datum)>;
+type Defaults = BTreeMap<FieldUse, (views::Field, Option<commonfabric_core_exec::Datum>)>;
 
 /// CLIENT-90 binds a review to the same session-scoped controls used to
 /// project the mounted template, including conditionally visible actions.
@@ -276,11 +276,29 @@ pub(super) fn apply_controls(
         let key = client::session_key(policy.instance, field.relation, policy.partition);
         let ty = &plan.relations[&field.relation].fields[&field.field].ty;
         let value = packed.restore(plan, ty, labels).ok()?;
-        if let Some(default) = world.rows.get_mut(&key)?.fields.insert(field.field, value) {
-            saved.insert(field.clone(), (packed.clone(), default));
-        }
+        let default = world.rows.get_mut(&key)?.fields.insert(field.field, value);
+        saved.insert(field.clone(), (packed.clone(), default));
     }
     Some(saved)
+}
+
+/// The handler receives its own admitted session inputs. A field absent
+/// before review must also be absent when the handler starts.
+pub(super) fn restore_controls(
+    saved: Defaults,
+    policy: &BrowserPolicy,
+    world: &mut World,
+) -> Option<()> {
+    for (field, (_, default)) in saved {
+        let key = client::session_key(policy.instance, field.relation, policy.partition);
+        let fields = &mut world.rows.get_mut(&key)?.fields;
+        if let Some(value) = default {
+            fields.insert(field.field, value);
+        } else {
+            fields.remove(&field.field);
+        }
+    }
+    Some(())
 }
 
 /// A live subscription owns the only strong reference to its controls.
@@ -356,10 +374,14 @@ impl Browser {
         dependencies: &mut BTreeSet<[u8; 32]>,
         delta: bool,
     ) -> Option<Vec<u8>> {
-        let plan = &installed.plan;
+        let plan = installed.plan.as_ref();
         let mut windows = windows::Windows::default();
         let assets = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
-            Some(windows.assets(live, installed.hash)?)
+            Some(
+                live.application
+                    .assets(live.core.store(), installed.hash)
+                    .ok()?,
+            )
         } else {
             None
         };
@@ -441,7 +463,7 @@ impl Browser {
                     if let Some(editor) = verified.text_editor(template_id, hole_id)
                         && let Some(field) = policy.inputs.get(&editor.input)
                         && field.field == editor.field
-                        && let Some((control, default)) = saved.get(field)
+                        && let Some((control, Some(default))) = saved.get(field)
                     {
                         crate::exec_core::restore_editor(output, hole.field, control, default);
                     }
@@ -765,6 +787,57 @@ fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_restores_labeled_defaults_and_missing_session_fields() {
+        use commonfabric_core_exec::{Datum, Row, Value};
+        let policy = BrowserPolicy {
+            instance: [2; 32],
+            partition: 3,
+            ..Default::default()
+        };
+        let relation = RelationId(7);
+        let key = client::session_key(policy.instance, relation, policy.partition);
+        let mut labels = LabelDictionary::new();
+        let label = labels
+            .intern(event::authored(PrincipalId([4; 32])))
+            .unwrap();
+        let prior = Datum::new(Value::Int(1), label);
+        let shown = Datum::new(Value::Int(2), labels.public());
+        let mut world = World::default();
+        world.rows.insert(
+            key.clone(),
+            Row {
+                existence: labels.public(),
+                fields: [(FieldId(0), shown.clone()), (FieldId(1), shown)].into(),
+            },
+        );
+        let packed = views::Field {
+            wrapped: false,
+            value: None,
+            labels: vec![],
+            references: Default::default(),
+        };
+        let saved = [
+            (
+                FieldUse {
+                    relation,
+                    field: FieldId(0),
+                },
+                (packed.clone(), Some(prior.clone())),
+            ),
+            (
+                FieldUse {
+                    relation,
+                    field: FieldId(1),
+                },
+                (packed, None),
+            ),
+        ]
+        .into();
+        restore_controls(saved, &policy, &mut world).unwrap();
+        assert_eq!(world.rows[&key].fields, [(FieldId(0), prior)].into());
+    }
 
     #[test]
     fn frame_merges_provider_plans_and_rejects_conflicting_bytes() {

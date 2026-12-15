@@ -3223,19 +3223,14 @@ fn profile_tabs_compile() {
 fn admin_role_alias_carries_its_exact_certification() {
     use commonfabric_core_ir::plan::atom_kind;
     let admin = include_str!("../../../../patterns/system/cfc/admin/mod.ts");
-    let begin = admin.find("export interface AdminRoleAssignment").unwrap();
-    let end = admin
-        .find("export interface AdminRegistryStoredValue")
-        .unwrap();
-    let src = [
-        r#"import {pattern,type PatternState,type AddIntegrity} from "@commonfabric/pattern-language";
-           type Profile={name:string};
-           type AdminSubject=Profile;"#,
-        &admin[begin..end],
-        r#"type State = {role:ActiveAdminRole<Profile,"project-admin">};
+    let mut req = request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+           import type {ActiveAdminRole,Profile} from "./admin.ts";
+           type State = {role:ActiveAdminRole<Profile,"project-admin">};
            export default pattern((s:PatternState<State>)=>({name:s.role.displayName}));"#,
-    ].concat();
-    let (_, plan) = accepted(&request(&src));
+    );
+    req.modules.insert("admin.ts".into(), admin.into());
+    let (_, plan) = accepted(&req);
     let claim = plan
         .policies
         .values()

@@ -30,7 +30,7 @@ impl Windows {
         if let Some(assets) = self.assets.get(&hash) {
             return Some(assets.clone());
         }
-        let assets = PlanAssets::from_store(live.core.store(), hash).ok()?;
+        let assets = live.application.assets(live.core.store(), hash).ok()?;
         for key in assets.entries.keys() {
             self.assets.insert(*key, assets.clone());
         }
@@ -139,9 +139,7 @@ impl Windows {
                                 let Some(source) = live.instance_plan(peer, origin, None) else {
                                     continue;
                                 };
-                                let Some(program) =
-                                    compose::Program::load(live.core.store(), &source)
-                                else {
+                                let Some(program) = compose::Program::load(live, &source) else {
                                     continue;
                                 };
                                 let d = program.declaration();
@@ -364,9 +362,6 @@ fn application(
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_ir::plan::Binding as Capture;
-    let mut world = eval.world.clone();
-    world.inputs.clear();
-    world.query_parameters.clear();
     let mut relations = std::collections::BTreeSet::new();
     let mut values = configured.clone();
     for (&id, binding) in captures {
@@ -412,6 +407,7 @@ fn application(
             return None;
         }
     }
+    let mut parameters = BTreeMap::new();
     for (id, value) in values {
         if let Value::Reference(Reference::Row(key)) = &*value.value {
             relations.insert(key.relation);
@@ -419,15 +415,74 @@ fn application(
         for (&q, query) in &child.queries {
             for param in &query.parameters {
                 if matches!(param.source,ParameterSource::Input{input} if input==id) {
-                    world.query_parameters.insert((q, param.id), value.clone());
+                    parameters.insert((q, param.id), value.clone());
                 }
             }
         }
     }
-    world.rows.retain(|key, _| {
-        relations.contains(&key.relation) && child.relations.contains_key(&key.relation)
-    });
+    relations.retain(|id| child.relations.contains_key(id));
+    let mut world = captured_world(eval.world, &relations);
+    world.query_parameters = parameters;
     Some(world)
+}
+
+/// A mounted child inherits the authenticated context. Copy row values and
+/// occurrence labels only for relations selected by its bindings.
+fn captured_world(parent: &World, relations: &std::collections::BTreeSet<RelationId>) -> World {
+    let mut world = World {
+        instance_roles: parent.instance_roles.clone(),
+        references: parent.references.clone(),
+        deferred: parent.deferred.clone(),
+        configured: parent.configured.clone(),
+        listing_omissions: parent.listing_omissions.clone(),
+        scoped_fields: parent.scoped_fields.clone(),
+        member_writers: parent.member_writers.clone(),
+        reviewed_events: parent.reviewed_events.clone(),
+        member_unavailable: parent.member_unavailable.clone(),
+        member_values: parent.member_values.clone(),
+        member_text: parent.member_text.clone(),
+        borrowed_text: parent.borrowed_text.clone(),
+        positions: parent.positions.clone(),
+        text: parent.text.clone(),
+        wishes: parent.wishes.clone(),
+        inputs: Default::default(),
+        embeddings: parent.embeddings.clone(),
+        partitions: parent.partitions.clone(),
+        policies: parent.policies.clone(),
+        rows: Default::default(),
+        tombstones: parent.tombstones.clone(),
+        existence: parent.existence.clone(),
+        existence_ceilings: parent.existence_ceilings.clone(),
+        row_order: Default::default(),
+        cursors: parent.cursors.clone(),
+        query_parameters: Default::default(),
+        field_labels: parent.field_labels.clone(),
+        context: parent.context.clone(),
+        reasons: parent.reasons.clone(),
+        destinations: parent.destinations.clone(),
+        integrity: parent.integrity.clone(),
+    };
+    for &relation in relations {
+        let start = commonfabric_core_exec::RowKey {
+            relation,
+            id: Id::from_bytes([0; 32]),
+        };
+        for (key, row) in parent
+            .rows
+            .range(start.clone()..)
+            .take_while(|(k, _)| k.relation == relation)
+        {
+            world.rows.insert(key.clone(), row.clone());
+        }
+        for (key, order) in parent
+            .row_order
+            .range(start..)
+            .take_while(|(k, _)| k.relation == relation)
+        {
+            world.row_order.insert(key.clone(), order.clone());
+        }
+    }
+    world
 }
 
 /// Rebuilds only bindings of a currently mounted control under the viewer's display ceiling.
@@ -439,6 +494,11 @@ pub(in crate::directory) struct Action {
     pub positions: Positions,
 }
 
+pub(super) enum Review<'a> {
+    Fresh(&'a mut LabelDictionary),
+    Shared(PlanHash, &'a mut Projection),
+}
+
 impl Live {
     pub(in crate::directory) fn template_action(
         &self,
@@ -447,6 +507,17 @@ impl Live {
         handler: HandlerId,
         action: &commonfabric_core_abi::space::TemplateReview,
         dictionary: &mut LabelDictionary,
+    ) -> Option<Action> {
+        self.review_action(peer, instance, handler, action, Review::Fresh(dictionary))
+    }
+
+    pub(super) fn review_action(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        handler: HandlerId,
+        action: &commonfabric_core_abi::space::TemplateReview,
+        source: Review<'_>,
     ) -> Option<Action> {
         let mut installed = self.instance_plan(peer, instance, None)?;
         let plan = &installed.plan;
@@ -467,15 +538,30 @@ impl Live {
             return None;
         }
         installed.ui = Some(Ui::load(self.core.store(), plan, instance)?);
-        let mut projection = self.composed(
-            peer,
-            instance,
-            &installed,
-            true,
-            std::mem::take(dictionary),
-            0,
-        )?;
-        let assets = PlanAssets::from_store(self.core.store(), installed.hash).ok()?;
+        let mut fresh;
+        let (projection, dictionary) = match source {
+            Review::Fresh(dictionary) => {
+                fresh = self.composed(
+                    peer,
+                    instance,
+                    &installed,
+                    true,
+                    std::mem::take(dictionary),
+                    0,
+                )?;
+                (&mut fresh, Some(dictionary))
+            }
+            Review::Shared(hash, projection) => {
+                if installed.hash != hash || projection.policy.instance != instance {
+                    return None;
+                }
+                (projection, None)
+            }
+        };
+        let assets = self
+            .application
+            .assets(self.core.store(), installed.hash)
+            .ok()?;
         let verified = assets.root(installed.hash)?.installed.verified();
         let request = BrowserSubscription {
             id: 1,
@@ -492,7 +578,7 @@ impl Live {
             .mounts
             .borrow()
             .get(peer, 0, instance, installed.hash)?;
-        ui::apply_controls(
+        let saved = ui::apply_controls(
             &controls,
             plan,
             &projection.policy,
@@ -584,7 +670,11 @@ impl Live {
                 _ => return None,
             }
         }
-        *dictionary = projection.labels;
+        if let Some(dictionary) = dictionary {
+            *dictionary = std::mem::take(&mut projection.labels);
+        } else {
+            ui::restore_controls(saved, &projection.policy, &mut projection.world)?;
+        }
         Some(Action {
             disclosed,
             inputs,
@@ -593,4 +683,43 @@ impl Live {
             positions: projection.positions,
         })
     }
+}
+
+#[test]
+fn child_captures_keep_only_selected_rows_and_their_labeled_order() {
+    use commonfabric_core_exec::{Row, RowKey};
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(super::event::authored(
+            commonfabric_core_store::events::PrincipalId([7; 32]),
+        ))
+        .unwrap();
+    let key = |relation, byte| RowKey {
+        relation: RelationId(relation),
+        id: Id::from_bytes([byte; 32]),
+    };
+    let mut parent = World::default();
+    for row in [key(1, 255), key(2, 0), key(2, 255), key(3, 0)] {
+        parent.rows.insert(
+            row.clone(),
+            Row {
+                existence: private.clone(),
+                fields: Default::default(),
+            },
+        );
+        parent.row_order.insert(row, (17, private.clone()));
+    }
+    parent.inputs.insert(InputId(0), (key(1, 255), FieldId(1)));
+    let mut child = captured_world(&parent, &[RelationId(2)].into());
+    assert_eq!(child.rows.len(), 2);
+    assert_eq!(child.row_order.len(), 2);
+    for row in [key(2, 0), key(2, 255)] {
+        assert_eq!(child.rows[&row], parent.rows[&row]);
+        assert_eq!(child.row_order[&row], (17, private.clone()));
+    }
+    assert!(child.inputs.is_empty());
+    child.rows.remove(&key(2, 0));
+    assert_eq!(parent.rows.len(), 4);
+    let empty = captured_world(&parent, &Default::default());
+    assert!(empty.rows.is_empty() && empty.row_order.is_empty());
 }
