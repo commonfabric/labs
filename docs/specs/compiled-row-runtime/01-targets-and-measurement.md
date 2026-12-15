@@ -342,7 +342,7 @@ name.
 | A shared note | One Markdown text of 100,000 characters in space scope, edited by five people at once through the code editor, with 200 comments that each hold a range and a thread of replies, a list of the comments beside the text, and a verb that appends a line while people type | The shared-text targets |
 | Chat extensions | [Module 16](16-chat-extensions-workload.md): a chat whose source names no message kind and no reaction kind, with ten message kinds, an eleventh compiled while it is open, reaction kinds passed as pattern references between two chats, and a note edited by several people at once, at 1,000 and 10,000 messages | None of its own. It passes or fails on counts and observations. |
 | A search | The Topics board's topics at 10,000 and 100,000, with bodies of about 200 words, searched by words over titles and bodies and by meaning | The search targets |
-| A mirrored store | A mail connector's store mirrored into one space: one row for each message, with its conversation, its sender, its subject, a snippet, its time, and its body, at 1,000, 10,000, 100,000, 215,000, and 1,000,000 messages. The bodies average 7.3 KB to 215,000 messages, which is 1.6 GB of text there, and 10 KB at 1,000,000, which is 10 GB. A connector appends messages in batches and sends changed messages again by their key. A reader subscribes to the 50 newest messages, to one conversation, and to the newest message of each of the 50 most recent conversations, and searches the subjects, bodies, and senders. The data is generated from a seed and no real store is read. | The large-store targets |
+| A mirrored store | A mail connector's store mirrored into one space: one row for each message, with its conversation, its sender, its subject, a snippet, its time, and its body, at 1,000, 10,000, 100,000, 215,000, and 1,000,000 messages. The bodies average 7.3 KB to 215,000 messages, which is 1.6 GB of text there, and 10 KB at 1,000,000, which is 10 GB. A connector appends messages in batches and sends changed messages again by their key. A reader subscribes to the 50 newest messages, to one conversation, and to the newest message of each of the 50 most recent conversations, and searches the subjects, bodies, and senders. About one message in eight joins one of the 5,000 most recent conversations and the others start one, and a sender is drawn from 3,000 so that the most frequent holds about one message in nine. The data is generated from a seed and no real store is read. | The large-store targets |
 
 ## How a figure is taken
 
@@ -494,8 +494,12 @@ transaction with one sync.
   95th percentile in the native build and, for what a browser does, in the
   WebAssembly build. A target that combines operations, such as a cold open
   or a read across servers, has as its floor a stated sum of the floors of
-  its parts and of its injected round trips. The implementation plan holds
-  the table that maps every target to its floors.
+  its parts and of its injected round trips. A floor for a rate, for
+  memory, or for a size on disk is one figure at each size it is stated at.
+  A target that bounds a size or a count the engine accepts, such as what
+  one event carries, has no floor: a test asserts it. The implementation
+  plan holds the table that maps every target to its floors, and it names
+  each target that has none.
 - **TGT-19.** Every engine figure is printed beside its floor.
 - **TGT-20.** An engine figure more than five times its floor is investigated
   before anything is built on it. A target missed while its counts of work
@@ -669,7 +673,8 @@ separately.
 
 - **T-TGT-1.** The results script runs every benchmark at one commit and
   writes one table. It fails if a row lacks a floor or its stated sum of
-  floors, a control where one exists, or its counts.
+  floors, a control where one exists, or its counts. A row for a target
+  that TGT-18 gives no floor names the test that asserts it.
 - **T-TGT-2.** For each read benchmark, the harness asserts that the sample
   set contains first reads, reads after a write, and reads by another viewer,
   and reports them separately.
@@ -716,7 +721,12 @@ separately.
   whose window is answered by a pass over the relation makes it fail. For
   the text search, it fails at any size where the figure passes twice its
   floor, or where the search reads an entry of the index that is not an
-  entry of one of the query's words.
+  entry of one of the query's words. For the rows that bound a size or a
+  count, it sends one event of 1,000 rows and one of 8 MB, and stores and
+  reads back one text value of 1 MiB, and fails when any of them is
+  refused. It sends a request past a bound, and fails when the refusal
+  lacks the bound's name or its value, or when the next request is not
+  answered.
 
 ## Open questions
 

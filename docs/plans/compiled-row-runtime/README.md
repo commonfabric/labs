@@ -47,9 +47,11 @@ milestones 0 to 6.
       across spaces, and waking parked spaces.
 - [ ] **Gate A.** Every target in
       [Targets and measurement](../../specs/compiled-row-runtime/01-targets-and-measurement.md#the-gate)
-      holds on hand-written plans, apart from the targets across servers.
-      Those need a second server host and are decided at
-      [M10](m10-two-servers.md)'s gate, as the specification's gate says.
+      holds on hand-written plans, apart from the targets across servers
+      and the large-store targets. The first need a second server host and
+      are decided at [M10](m10-two-servers.md)'s gate, and the second are
+      decided at the gate of [the large-store lane](large-store-lane.md),
+      as the specification's gate says.
       The result is recorded, and a person decides whether the work
       continues.
 - [ ] [The language lane](language-lane.md), beside M0 to M6. The language
@@ -69,8 +71,8 @@ milestones 0 to 6.
       saved to a server as its source and compiled there.
 - [ ] [The large-store lane](large-store-lane.md), after M7. One space
       holds a mirrored store of a million rows and ten gigabytes of text,
-      with every figure of the large-store targets flat from 1,000 rows
-      to that size.
+      with every figure of the large-store targets held at each size from
+      1,000 rows to that one, within the ratio TGT-42 states.
 - [ ] [M8 The client](m8-client.md). Templates from JSX, bindings for the
       existing components, pending events, and trusted actions.
 - [ ] [M9 Effects and agents](m9-effects-and-agents.md). Sinks, requests
