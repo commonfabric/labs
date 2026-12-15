@@ -30,8 +30,8 @@ distinct through every layer up to the consumer's plan:
 | Result | Meaning |
 | --- | --- |
 | Rows | The source answered. Zero rows means the source holds none. |
-| Refused | The source or the kernel refused, for instance because a contributor is withheld under a strict row-set read. |
-| Unavailable | There is no source: the binding is missing, the space does not exist, the lease has lapsed, or the server cannot be reached. |
+| Refused | The source or the kernel refused: a contributor is withheld under a strict row-set read, or the reader has no role in the space. A space that never existed and a deleted space give this result too ([ADDR-15](18-addresses.md#resolution)). |
+| Unavailable | There is no source to ask: the binding is missing, the lease has lapsed, or the server cannot be reached. |
 
 - **XSPACE-1.** A refusal reaches the consumer as a refusal, and an
   unavailable source as unavailable. Neither is turned into zero rows
@@ -68,6 +68,24 @@ a stated durable position ([Store and commit](06-store-and-commit.md)).
 - **XSPACE-8.** A query over many spaces issues its reads together. A space
   parked on disk is read through the wake path, and the wakes run in
   parallel.
+- **XSPACE-56.** A stored reference into another space (DATA-16) is read
+  at each use as the reader of that use: the viewer in a view, and the
+  acting principal in a handler and in a rule (XSPACE-4, DATA-11). Each
+  reference has its own result. In a list whose rows each hold a
+  reference into a different space, a column read through one row's
+  reference is unavailable for that row alone, with that row's reason,
+  and a guard on the column (LANG-92) is how the list shows an entry
+  that cannot be opened. A filter, an order, or an aggregate over such a
+  column is a row-set read, and VIEW-82 decides it. A reader with no
+  role in the space, a space that never existed, and a deleted space
+  give one result: `refused`, with no kind and no message
+  ([ADDR-15](18-addresses.md#resolution), VIEW-83). No pattern tells
+  the three apart. A source that is not loaded or cannot be reached
+  reads as `syncing`. A handler that reads through the reference is not
+  run while the target is unavailable (VIEW-84), and a handler that only
+  stores, passes, or compares the reference reads nothing and runs
+  (DATA-14). `principalOf` over the reference reads the label of the row
+  it names, across the boundary as XSPACE-42 carries it (LANG-123).
 
 ### Writes across spaces
 
@@ -406,6 +424,18 @@ Label identifiers are local to a space
 - **T-XSPACE-14. Mirror equals direct read.** At each position, a read
   through a mirror equals a direct read of the source at that position for
   the same viewer.
+- **T-XSPACE-15. A stored reference into another space.** A list holds
+  ten rooms, each a reference to the root of a different space, and
+  shows each room's title to a viewer with a role in all ten. The
+  viewer's role in one space is revoked, a second space is deleted, a
+  third row is seeded with a reference to a space that was never made,
+  and a fourth space is on a server that is stopped. The first three
+  rows read as `refused` in equal bytes, the fourth reads as `syncing`,
+  and the other six still show their titles. A count of the rooms whose
+  title is not empty is refused under a strict read. A handler that
+  reads the revoked room's title is not run, and a handler that stores
+  its reference in a second list runs. Two viewers with different roles
+  in one room each read it as themselves through the one stored row.
 
 ## Interfaces to other modules
 
