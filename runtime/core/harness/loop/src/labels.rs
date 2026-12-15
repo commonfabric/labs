@@ -8,13 +8,10 @@ use crate::config::Capture;
 
 /// The clearance test: whether a reader whose bound is `bound` may hold
 /// something with the label `value`. Every test of a label against a
-/// ceiling or a destination in the harness is a call of this function.
-///
-/// It is the kernel's `can_write(value, bound)`. The kernel is to gain a
-/// function `within_ceiling(label, ceiling)` beside `can_write`, and this
-/// body becomes a call of it when it does.
+/// ceiling or a destination in the harness is a call of this function, and
+/// it is the kernel's `within_ceiling`.
 fn clears(value: &Label, bound: &Label) -> bool {
-    kernel::can_write(&value.0, &bound.0)
+    kernel::within_ceiling(&value.0, &bound.0)
 }
 
 /// Whether something with the label `value` may be shown to a reader whose
