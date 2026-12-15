@@ -1,5 +1,7 @@
 //! The snapshot of a session's configuration (AGENT-7, AH-INV-2).
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -247,4 +249,10 @@ pub struct Snapshot {
     /// The caller's record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<CallerRecord>,
+    /// The child profiles the session was opened with beside its profile,
+    /// each with the digest of each secret in the secret's place. A child
+    /// started after a resume uses the profile the session was opened with
+    /// (RUN-13).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_profiles: BTreeMap<ProfileName, SnapshotProfile>,
 }

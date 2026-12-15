@@ -77,6 +77,7 @@ fn snapshot(id: &str, key: Option<&str>) -> Snapshot {
         attribution: Attribution::default(),
         parent: None,
         caller: None,
+        child_profiles: std::collections::BTreeMap::new(),
     }
 }
 

@@ -14,6 +14,7 @@ use harness_records::{
     ToolName, Usage, Verdict,
     usage::{CostTotal, Money, TokenCounts},
 };
+use harness_records::{ProfileChoice, ProfileName};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use support::*;
@@ -1001,4 +1002,106 @@ async fn agent_55_a_child_makes_no_call_of_a_class_wider_than_its_delegate_call_
         }
     );
     assert_eq!(world.kit.invoked_of("shift").len(), 1);
+}
+
+/// The request to open the session `one` from the profile `parent`, sent
+/// with the child profile `helper`, as a connection sends a profile of its
+/// own (RUN-13).
+fn inline_request(world: &World, parent: Profile, helper: Profile) -> harness_loop::OpenRequest {
+    let mut request = world.request("one");
+    request.profile = ProfileChoice::Inline(Box::new(parent));
+    request.child_profiles = [("helper".into(), helper)].into();
+    request
+}
+
+/// The working directory each child session was opened with.
+fn child_directories(world: &World) -> Vec<String> {
+    world
+        .kit
+        .openings
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(session, ..)| session.as_str().starts_with("child-"))
+        .map(|(_, directory, _)| directory.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn run_13_a_child_starts_from_a_profile_the_session_was_opened_with() {
+    let mut sent = helper(&["peek"]);
+    sent.working_directory = "/sent".into();
+    // The configuration holds no profile `helper`.
+    let world = World::new(parent(), kit_tools());
+    let request = inline_request(&world, parent(), sent.clone());
+    let session = world.harness.open(request).await.unwrap().session;
+    world
+        .script
+        .push([delegate("count the files"), says("counted"), says("done")]);
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(child_requests(&world).len(), 1);
+    assert_eq!(child_directories(&world), ["/sent"]);
+    // The snapshot holds the child profile.
+    let stored = world.store.session(&session).unwrap().unwrap();
+    let held: Vec<_> = stored.snapshot.child_profiles.keys().cloned().collect();
+    assert_eq!(held, [ProfileName::from("helper")]);
+    assert_eq!(
+        stored.snapshot.child_profiles[&ProfileName::from("helper")].working_directory,
+        sent.working_directory
+    );
+}
+
+#[tokio::test]
+async fn run_13_a_child_started_after_a_resume_uses_the_profile_the_session_was_opened_with() {
+    let mut sent = helper(&["peek"]);
+    sent.working_directory = "/sent".into();
+    let mut world = World::new(parent(), kit_tools());
+    let request = inline_request(&world, parent(), sent);
+    let session = world.harness.open(request).await.unwrap().session;
+    world.script.push([says("ready")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "wait")])
+        .await;
+
+    // A new process whose configuration holds none of the profiles, and
+    // then one whose configuration holds another profile `helper`.
+    for configured in [None, Some(helper(&["peek", "look"]))] {
+        world.reconfigure(|config| {
+            config.profiles.clear();
+            if let Some(configured) = configured {
+                config.profiles.insert("helper".into(), configured);
+            }
+        });
+        world
+            .harness
+            .restore(&session, Some(parent()))
+            .await
+            .unwrap();
+        world
+            .script
+            .push([delegate("count the files"), says("counted"), says("done")]);
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+    }
+
+    // Each child was opened from the profile the session was opened with.
+    assert_eq!(child_requests(&world).len(), 2);
+    assert_eq!(child_directories(&world), ["/sent", "/sent"]);
+}
+
+#[tokio::test]
+async fn run_13_a_child_profile_neither_the_session_nor_the_configuration_holds_refuses_it() {
+    let world = World::new(parent(), kit_tools());
+
+    let refused = refused(&world).await;
+
+    assert_eq!(refused.class, Class::configuration());
+    assert_eq!(refused.field.as_deref(), Some("child_profiles.helper"));
+    assert_eq!(world.kit.instances.load(Ordering::SeqCst), 0);
+    assert!(world.store.sessions().unwrap().is_empty());
 }

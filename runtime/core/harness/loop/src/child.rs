@@ -18,7 +18,6 @@ use harness_store::digest_bytes;
 
 use crate::{
     calls::{Head, Performed, Prepared, Shown},
-    config::Profiles,
     failure::{self, Step, Stop},
     handles::Handles,
     labels,
@@ -45,6 +44,10 @@ pub(crate) struct ChildPlan {
     /// The child's session, assembled and not yet stored. `None` where the
     /// store holds the session already, from before a resume.
     draft: Option<Draft>,
+    /// The profile a child the store holds is restored with, where the
+    /// child was opened from one of the profiles its parent's session was
+    /// opened with (RUN-13).
+    inline: Option<Profile>,
     goal: String,
     /// The handles the child is to hold, each with the parent's token.
     handles: Vec<(String, Reference)>,
@@ -150,10 +153,14 @@ fn inside_mounts<S>(profile: &Profile<S>) -> bool {
 /// Checks a profile that a session is opened from, and every child profile
 /// it names and those name in turn: each working directory is inside its
 /// profile's mounts, and no child profile is wider than the profile that
-/// names it (AGENT-39, RUN-14). The refusal names the field at fault. A
-/// name the configuration does not hold is left to the `delegate` call that
-/// names it.
-pub(crate) fn check_profiles(profiles: &dyn Profiles, profile: &Profile) -> Result<(), Failure> {
+/// names it (AGENT-39, RUN-14). `resolve` gives the child profile of a
+/// name: one the session is opened with, or else the configuration's. A
+/// name it gives none for refuses the session (RUN-13). The refusal names
+/// the field at fault.
+pub(crate) fn check_profiles(
+    resolve: &dyn Fn(&ProfileName) -> Option<Profile>,
+    profile: &Profile,
+) -> Result<(), Failure> {
     if !inside_mounts(profile) {
         return Err(failure::configuration_at(
             "working_directory",
@@ -162,9 +169,9 @@ pub(crate) fn check_profiles(profiles: &dyn Profiles, profile: &Profile) -> Resu
     }
     let mut seen = BTreeSet::new();
     let mut next = Vec::new();
-    check_children(profiles, profile, &mut seen, &mut next)?;
+    check_children(resolve, profile, &mut seen, &mut next)?;
     while let Some(parent) = next.pop() {
-        check_children(profiles, &parent, &mut seen, &mut next)?;
+        check_children(resolve, &parent, &mut seen, &mut next)?;
     }
     Ok(())
 }
@@ -172,14 +179,20 @@ pub(crate) fn check_profiles(profiles: &dyn Profiles, profile: &Profile) -> Resu
 /// Checks the child profiles `parent` names against it, and adds to `next`
 /// each that `seen` does not hold.
 fn check_children(
-    profiles: &dyn Profiles,
+    resolve: &dyn Fn(&ProfileName) -> Option<Profile>,
     parent: &Profile,
     seen: &mut BTreeSet<ProfileName>,
     next: &mut Vec<Profile>,
 ) -> Result<(), Failure> {
     for name in &parent.child_profiles {
-        let Some(child) = profiles.profile(name) else {
-            continue;
+        let Some(child) = resolve(name) else {
+            return Err(failure::configuration_at(
+                format!("child_profiles.{name}"),
+                format!(
+                    "The profile names the child profile `{name}`, which neither the session nor \
+                     the configuration holds."
+                ),
+            ));
         };
         if let Some(field) = wider(&child, parent) {
             return Err(failure::configuration_at(
@@ -231,18 +244,19 @@ impl Run {
         ));
         let store = self.h.setup().store.clone();
         let stored = store.session(&session)?;
-        let child: SnapshotProfile = match &stored {
-            Some(stored) => stored.snapshot.profile.clone(),
-            None => match self.h.setup().profiles.profile(&input.profile) {
-                Some(profile) => crate::session::digests(&profile),
-                None => {
-                    return Ok(Err(Shown::failed(
-                        Class::not_found(),
-                        true,
-                        NO_SUCH_PROFILE,
-                    )));
-                }
-            },
+        // The child's profile is one the session was opened with, which the
+        // snapshot holds, or else the configuration's (RUN-13).
+        let resolved = self.h.child_profile(&self.live, &input.profile);
+        let child: SnapshotProfile = match (&stored, &resolved) {
+            (Some(stored), _) => stored.snapshot.profile.clone(),
+            (None, Some((profile, _))) => crate::session::digests(profile),
+            (None, None) => {
+                return Ok(Err(Shown::failed(
+                    Class::not_found(),
+                    true,
+                    NO_SUCH_PROFILE,
+                )));
+            }
         };
 
         // The kernel tests the child's ceiling against the parent's, and
@@ -304,7 +318,7 @@ impl Run {
             }
         }
 
-        let (draft, class) = match &stored {
+        let (draft, class, inline) = match &stored {
             Some(stored) => {
                 let snapshot = &stored.snapshot;
                 let offered = snapshot
@@ -312,7 +326,12 @@ impl Run {
                     .iter()
                     .flat_map(|provider| &provider.tools)
                     .filter(|tool| snapshot.tools.contains(&tool.name));
-                (None, widest(offered))
+                let inline = snapshot
+                    .profile_name
+                    .is_none()
+                    .then(|| resolved.map(|(profile, _)| profile))
+                    .flatten();
+                (None, widest(offered), inline)
             }
             None => {
                 // The child's handles are derived from the parent's salt and
@@ -320,9 +339,18 @@ impl Run {
                 // show their models the same handles.
                 let mut salt = self.live.salt.to_vec();
                 salt.extend_from_slice(call.as_str().as_bytes());
+                // A child opened from a profile its parent's session was
+                // opened with is opened from that profile, and with the
+                // parent's child profiles, so that its own children are
+                // found as its parent's are.
+                let profile = match resolved {
+                    Some((profile, true)) => ProfileChoice::Inline(Box::new(profile)),
+                    _ => ProfileChoice::Name(input.profile.clone()),
+                };
                 let request = OpenRequest {
                     session: session.clone(),
-                    profile: ProfileChoice::Name(input.profile.clone()),
+                    profile,
+                    child_profiles: self.live.child_profiles.clone(),
                     idempotency_key: None,
                     credential_owner: Some(self.live.snapshot.credential.owner.clone()),
                     attribution: self.live.snapshot.attribution.clone(),
@@ -334,7 +362,7 @@ impl Run {
                 match self.h.draft(request, Some(&parent)).await {
                     Ok(draft) => {
                         let class = widest(draft.offered());
-                        (Some(draft), class)
+                        (Some(draft), class, None)
                     }
                     Err(_) => {
                         return Ok(Err(Shown::failed(
@@ -351,6 +379,7 @@ impl Run {
             profile: input.profile,
             class,
             draft,
+            inline,
             goal: input.goal,
             handles,
         }))
@@ -398,7 +427,7 @@ impl Run {
                 .commit(draft, Some(self.parent_ref(prepared)))
                 .await
                 .err(),
-            None => self.h.restore(&session, None).await.err(),
+            None => self.h.restore(&session, plan.inline).await.err(),
         };
         if let Some(failure) = opened {
             if of_store(&failure) {

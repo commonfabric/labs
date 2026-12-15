@@ -934,6 +934,7 @@ impl World {
             caller: None,
             workspace: "/workspace".into(),
             salt: Some([9; 32]),
+            child_profiles: BTreeMap::new(),
         }
     }
 

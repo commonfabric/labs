@@ -119,8 +119,10 @@ pub struct Failure {
     pub owed: Vec<Owed>,
     /// The field at fault, where one field is: the field of a profile, or
     /// of a request to open a session, that refuses the session (RUN-14).
+    // A boxed string keeps a failure small enough to be the error of a
+    // result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub field: Option<String>,
+    pub field: Option<Box<str>>,
 }
 
 //

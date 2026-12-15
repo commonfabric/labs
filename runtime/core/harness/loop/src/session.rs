@@ -2,7 +2,7 @@
 //! one, and closing one (AGENT-6, AGENT-7, AGENT-49, RUN-3 to RUN-5).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -13,11 +13,12 @@ use harness_records::{
     Attribution, CallInFlight, CallerRecord, CancelRequested, Check, Class, Decision,
     DecisionBasis, DescribedTool, EnforcementMode, Event, EventBody, EventLabels, Failure,
     IdempotencyKey, Label, LabelRole, LoopClass, LoopTool, MessageSource, ModelSnapshot,
-    NetworkPosture, ParentRef, Profile, ProfileChoice, ProfileOwed, PromptEvidence, PromptPart,
-    PromptRole, ProviderName, ProviderSnapshot, ProviderState, RecordedPart, RecordedPartRaw,
-    ReducedAssurance, RunId, RunStatus, SecretDigest, SessionClosed, SessionId, SessionOpened,
-    SessionStatus, Snapshot, SnapshotProfile, Stamp, Subject, TerminalReport, ToolDescriptor,
-    ToolEffect, TrustKind, TurnId, TurnMessage, TurnStarted, Verdict, run::ComparedLabel,
+    NetworkPosture, ParentRef, Profile, ProfileChoice, ProfileName, ProfileOwed, PromptEvidence,
+    PromptPart, PromptRole, ProviderName, ProviderSnapshot, ProviderState, RecordedPart,
+    RecordedPartRaw, ReducedAssurance, RunId, RunStatus, SecretDigest, SecretValue, SessionClosed,
+    SessionId, SessionOpened, SessionStatus, Snapshot, SnapshotProfile, Stamp, Subject,
+    TerminalReport, ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage, TurnStarted,
+    Verdict, run::ComparedLabel,
 };
 use harness_store::{Created, NewEvent, NewSession, StoreError, StoredSession, digest};
 
@@ -72,6 +73,10 @@ pub struct OpenRequest {
     /// The salt the session's handles are derived from, where a harness
     /// that compares two runs of one scenario states it (AGENT-37).
     pub salt: Option<[u8; 32]>,
+    /// The child profiles the session may start beside the configuration's,
+    /// by name. A name both hold is this map's. The snapshot holds them
+    /// (RUN-13).
+    pub child_profiles: BTreeMap<ProfileName, Profile>,
 }
 
 /// What became of a request to open a session.
@@ -204,6 +209,10 @@ pub(crate) struct Live {
     pub(crate) tools: Mutex<Vec<Tool>>,
     pub(crate) conversation: Mutex<Label>,
     pub(crate) flight: Mutex<Option<Arc<Flight>>>,
+    /// The child profiles the session was opened with, with their secrets.
+    /// A restored session holds those of the snapshot's that hold no
+    /// secret.
+    pub(crate) child_profiles: BTreeMap<ProfileName, Profile>,
 }
 
 impl Live {
@@ -360,10 +369,18 @@ impl Harness {
         if let Some(refusal) = unlabeled_entry(&profile) {
             return Err(refusal);
         }
-        // A profile that names a child profile wider than itself is refused
-        // here, before a provider opens, and not at the `delegate` call
-        // (AGENT-39).
-        crate::child::check_profiles(setup.profiles.as_ref(), &profile)?;
+        // A profile that names a child profile wider than itself, or one
+        // neither the request nor the configuration holds, is refused here,
+        // before a provider opens, and not at the `delegate` call (AGENT-39,
+        // RUN-13).
+        let resolve = |name: &ProfileName| {
+            request
+                .child_profiles
+                .get(name)
+                .cloned()
+                .or_else(|| setup.profiles.profile(name))
+        };
+        crate::child::check_profiles(&resolve, &profile)?;
         let digests = digests(&profile);
         let assembled = self
             .assemble(
@@ -480,6 +497,11 @@ impl Harness {
             parent,
             caller: request.caller,
             profile: digests,
+            child_profiles: request
+                .child_profiles
+                .iter()
+                .map(|(name, profile)| (name.clone(), self::digests(profile)))
+                .collect(),
         };
         let created = setup
             .store
@@ -510,6 +532,7 @@ impl Harness {
             tools: Mutex::new(tools),
             conversation: Mutex::new(conversation),
             flight: Mutex::new(None),
+            child_profiles: request.child_profiles,
         };
         let stored = match created {
             Ok(Created::New(_)) => setup.store.session(&live.id),
@@ -622,7 +645,7 @@ impl Harness {
                     // The fault's class and message stay the provider's,
                     // and the field is the entry's (RUN-14).
                     refused = Some(Failure {
-                        field: Some(format!("providers.{index}")),
+                        field: Some(format!("providers.{index}").into()),
                         ..fault.into()
                     });
                     break;
@@ -794,7 +817,13 @@ impl Harness {
             (true, Some(turn), Some(run)) => Some(Flight::new(turn, run, Canceled::new())),
             _ => None,
         };
+        let child_profiles = snapshot
+            .child_profiles
+            .iter()
+            .filter_map(|(name, held)| Some((name.clone(), without_secrets(held)?)))
+            .collect();
         Ok(Live {
+            child_profiles,
             id: stored.id,
             snapshot,
             salt: stored.salt,
@@ -805,6 +834,22 @@ impl Harness {
             conversation: Mutex::new(conversation),
             flight: Mutex::new(flight),
         })
+    }
+
+    /// The child profile `name` a session may start, and whether it is one
+    /// the session was opened with: those come first, and the
+    /// configuration's second (RUN-13). Where the snapshot holds a profile
+    /// of the name that this process does not, as one with a secret after a
+    /// restart, the configuration's is taken only if it is that profile.
+    pub(crate) fn child_profile(&self, live: &Live, name: &ProfileName) -> Option<(Profile, bool)> {
+        if let Some(profile) = live.child_profiles.get(name) {
+            return Some((profile.clone(), true));
+        }
+        let configured = self.setup().profiles.profile(name)?;
+        match live.snapshot.child_profiles.get(name) {
+            Some(held) => (digests(&configured) == *held).then_some((configured, true)),
+            None => Some((configured, false)),
+        }
     }
 
     /// The session this process holds under `session`.
@@ -1313,6 +1358,19 @@ impl Harness {
 /// session with no run in flight (AGENT-11, AGENT-18).
 fn no_run() -> Failure {
     caller(LoopClass::Ended.into(), "The session has no run in flight.")
+}
+
+/// The profile a snapshot holds, where it holds no secret. A profile with
+/// a secret cannot be made from its digest.
+fn without_secrets(held: &SnapshotProfile) -> Option<Profile> {
+    let mut secret = false;
+    let profile = held.clone().map_secrets(|_| {
+        secret = true;
+        SecretValue {
+            value: String::new(),
+        }
+    });
+    (!secret).then_some(profile)
 }
 
 /// A profile with the digest of each secret in the secret's place, as a

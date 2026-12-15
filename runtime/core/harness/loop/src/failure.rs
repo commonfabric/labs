@@ -60,7 +60,7 @@ pub(crate) fn configuration(message: impl Into<String>) -> Failure {
 /// profile or of the request to open a session (RUN-14).
 pub(crate) fn configuration_at(field: impl Into<String>, message: impl Into<String>) -> Failure {
     Failure {
-        field: Some(field.into()),
+        field: Some(field.into().into_boxed_str()),
         ..configuration(message)
     }
 }

@@ -7102,6 +7102,13 @@
           ],
           "description": "The caller's record."
         },
+        "child_profiles": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SnapshotProfile"
+          },
+          "description": "The child profiles the session was opened with beside its profile, each with the digest of each secret in the secret's place. A child started after a resume uses the profile the session was opened with (RUN-13).",
+          "type": "object"
+        },
         "credential": {
           "$ref": "#/$defs/CredentialBinding",
           "description": "The credential's owner and where the credential came from."
