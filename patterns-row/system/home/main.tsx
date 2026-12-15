@@ -390,7 +390,6 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                 {state.tab === "favorites" && (
                   <section style="padding:20px 24px">
                     <h2 style="font-size:19px;margin:0 0 12px">Favorites</h2>
-                    {state.favorites.length === 0 && <p>No favorites yet.</p>}
                     <cf-input
                       aria-label="Tag"
                       placeholder="Tag"

@@ -1886,21 +1886,25 @@ fn watched_imports_advance_the_revision_and_preserve_the_last_committed_lock() {
         let line = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         serde_json::from_str::<Value>(&line).unwrap()
     };
+    let write_atomic = |target: &Path, content: &str| {
+        let staging = target.with_extension("tmp");
+        fs::write(&staging, content).unwrap();
+        fs::rename(&staging, target).unwrap();
+    };
     let lock = || fs::read_to_string(dir.join("pattern.lock")).unwrap();
     let first = next();
     assert_eq!(first["revision"], 1);
     assert_eq!(first["lock"], lock());
-    fs::write(api, format!("{language}\n// edited import\n")).unwrap();
+    write_atomic(&api, &format!("{language}\n// edited import\n"));
     let second = next();
     assert_eq!(second["revision"], 2);
-    fs::write(&entry, MAIN.replace("count:s.", "size:s.")).unwrap();
+    write_atomic(&entry, &MAIN.replace("count:s.", "size:s."));
     assert_eq!(next()["status"], "rejected");
     assert_eq!(second["lock"], lock());
-    fs::write(
-        entry,
-        MAIN.replace("count:s.", "extra:s.items.length,count:s."),
-    )
-    .unwrap();
+    write_atomic(
+        &entry,
+        &MAIN.replace("count:s.", "extra:s.items.length,count:s."),
+    );
     let third = next();
     assert_eq!(third["revision"], 3);
     assert_ne!(second["lock"], lock());

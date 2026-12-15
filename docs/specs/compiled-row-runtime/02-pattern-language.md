@@ -437,6 +437,15 @@ ends.
   event's budget is not enough for the whole collection, the event is
   refused and writes nothing. Work over a large collection is written as a
   rule, or as a verb that takes and returns a cursor.
+- **LANG-126.** A `find` or a `filter` in a handler whose predicate compares
+  fields for equality with values the handler holds is a lookup by those
+  values. Its work is the rows it returns, at any size of the collection,
+  so it is not work over a large collection under LANG-39. A handler that
+  is sent a thousand records, looks each up by its key, and changes the
+  row it finds or creates one does a thousand lookups and reads no other
+  row. The language has no operation that creates a row or replaces one
+  under a key (LANG-37): the lookup and the write that follows it are the
+  whole of it, and they are safe for the reason LANG-38 gives.
 - **LANG-40.** A handler refuses by `throw new Error(reason)`. The event
   then writes nothing, and its outcome is a refusal with that reason,
   labeled as [Labels and policy](08-labels-and-policy.md#observations)
@@ -523,6 +532,34 @@ ends.
   compares several fields in turn, each ascending or descending, is an
   order by those fields. An author does not pack several order keys into
   one number.
+- **LANG-127.** The distinct values of a field are written
+  `[...new Set(rows.map((row) => row.field))]`. The engine keeps them as a
+  derived collection with one element for each value some row holds, and
+  does not build the set at a read.
+- **LANG-128.** The first row of a group in an order is written inside the
+  `map` over the collection of groups, as
+  `messages.filter((m) => m.conversation === conversation).toSorted(newest)[0]`,
+  and is absent for a group with no row. The engine reads it from an index
+  and sorts nothing. Where the groups are the distinct values of that
+  field (LANG-127), a `toSorted` of the result by the same comparator
+  followed by a `slice` is a window whose work is its count
+  ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest
+  message of each of the 50 most recent conversations reads about 50
+  messages, whatever the collection holds.
+
+  ```ts
+  // Shown for illustration only.
+  const newest = (a: Message, b: Message) => b.sentAt - a.sentAt;
+  const conversations = [...new Set(messages.map((m) => m.conversation))];
+  const threads = conversations
+    .map((conversation) =>
+      messages
+        .filter((m) => m.conversation === conversation)
+        .toSorted(newest)[0]
+    )
+    .toSorted(newest)
+    .slice(0, 50);
+  ```
 - **LANG-51.** Data that follows from other stored data is a derived value
   and is not written by a handler. An index of mentions in a text is a
   derived value over the text, so editing the text changes it. Where an
@@ -1503,6 +1540,15 @@ implementation plan sets out.
   wish from `home` with a scope type, and a view that reads a wished
   collection as rows with no account of a refusal (XSPACE-39). Under
   plain evaluation the harness supplies the wished inputs as bindings.
+
+- **T-LANG-27. Lookups and groups.** A handler that looks up each of
+  1,000 records by a field, changes the row it finds, and creates a row
+  for a record it does not find reads 1,000 index ranges and no other row,
+  at 1,000 rows and at 1,000,000. The three expressions of LANG-127 and
+  LANG-128 compile to the operators of the lowering table with no `Apply`,
+  and each gives the value its plain evaluation gives, on generated rows
+  that include empty groups, groups whose rows tie in the order, and a
+  group with every row.
 
 ## Interfaces to other modules
 

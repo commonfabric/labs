@@ -238,13 +238,13 @@ code it tests.
 
 | Module | Tests | Count | Written in |
 | --- | --- | --- | --- |
-| [Targets and measurement](01-targets-and-measurement.md#tests) | `T-TGT-1` to `T-TGT-13` | 13 | M0, and the benchmark work package of each milestone |
-| [Pattern language](02-pattern-language.md#tests) | `T-LANG-1` to `T-LANG-26` | 26 | The language lane, then M7, M8 for the example in a browser, and M11 for parity |
-| [Compiler and plan](03-compiler-and-plan.md#tests) | `T-PLAN-1` to `T-PLAN-24` | 24 | The language lane for the checker and the static flow check, M1 for the plan format, M7 for lowering |
-| [Core execution](04-core-execution.md#tests) | `T-CORE-1` to `T-CORE-17` | 17 | M1, M3 for the executor, and M5 for one item of a list (T-CORE-17) |
+| [Targets and measurement](01-targets-and-measurement.md#tests) | `T-TGT-1` to `T-TGT-14` | 14 | M0, the benchmark work package of each milestone, and the large-store lane for the large store (T-TGT-14) |
+| [Pattern language](02-pattern-language.md#tests) | `T-LANG-1` to `T-LANG-27` | 27 | The language lane, then M7, M8 for the example in a browser, and M11 for parity, and the large-store lane (T-LANG-27) |
+| [Compiler and plan](03-compiler-and-plan.md#tests) | `T-PLAN-1` to `T-PLAN-25` | 25 | The language lane for the checker and the static flow check, M1 for the plan format, M7 for lowering, and the large-store lane (T-PLAN-25) |
+| [Core execution](04-core-execution.md#tests) | `T-CORE-1` to `T-CORE-19` | 19 | M1, M3 for the executor, and M5 for one item of a list (T-CORE-17), and the large-store lane (T-CORE-18, T-CORE-19) |
 | [Data model](05-data-model.md#tests) | `T-DATA-1` to `T-DATA-24` | 24 | M1 for identity, M2 for events, M5 for composition, M6 for wishes |
-| [Store and commit](06-store-and-commit.md#tests) | `T-STORE-1` to `T-STORE-26` | 26 | M2, M7 for bundles, and M8 for evidence of a gesture |
-| [Queries, views, and rules](07-queries-views-and-rules.md#tests) | `T-VIEW-1` to `T-VIEW-25` | 25 | M3 for the recomputing evaluator, M4 for views, M6 for rules across spaces |
+| [Store and commit](06-store-and-commit.md#tests) | `T-STORE-1` to `T-STORE-29` | 29 | M2, M7 for bundles, and M8 for evidence of a gesture, and the large-store lane (T-STORE-27, T-STORE-28, T-STORE-29) |
+| [Queries, views, and rules](07-queries-views-and-rules.md#tests) | `T-VIEW-1` to `T-VIEW-26` | 26 | M3 for the recomputing evaluator, M4 for views, M6 for rules across spaces, and the large-store lane (T-VIEW-26) |
 | [Labels and policy](08-labels-and-policy.md#tests) | `T-LABEL-1` to `T-LABEL-40` | 40 | M1 for the kernel, M3 for the checks, M5 for writes through a reference, M7 for static verdicts and for reading source, M8 for trusted actions, M11 for carried data, for trust in a successor, and for an event no session sent (T-LABEL-34), and with each ruling, including prompt and ingest checks (T-LABEL-36 and T-LABEL-37) |
 | [Client and rendering](09-client-and-rendering.md#tests) | `T-CLIENT-1` to `T-CLIENT-27` | 27 | M3 for the first browser host, M7 for what the compiler reports about a binding, M8, and C.6 and C.7 for labels across sessions (T-CLIENT-23) |
 | [Effects and agents](10-effects-and-agents.md#tests) | `T-EFFECT-1` to `T-EFFECT-20` | 20 | M9 and H.16 |
@@ -252,7 +252,7 @@ code it tests.
 | [Across spaces and servers](12-across-spaces-and-servers.md#tests) | `T-XSPACE-1` to `T-XSPACE-15` | 15 | M6 on one server, M10 across servers |
 | [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-25` | 25 | M7 for the lock and for saving a pattern, M11, M12, and the contracts lane for the tools and for administration (T-LIFE-11, T-LIFE-16 to T-LIFE-22), with T-LIFE-23 at M11 and T-LIFE-24 at C.20 |
 | [Verification](14-verification.md#tests) | `T-VERIFY-1` to `T-VERIFY-5` | 5 | M0 for the catalog's script, M1 to M6 as each of the six tests first applies, and M5, M7, and M8 for the chat extensions (T-VERIFY-5) |
-| [Search](15-search.md#tests) | `T-SEARCH-1` to `T-SEARCH-17` | 17 | M4 for text and vector indexes and kept collections, M6 across spaces, M7 for what the compiler reports, M8 for a pending event, M9 for embeddings |
+| [Search](15-search.md#tests) | `T-SEARCH-1` to `T-SEARCH-20` | 20 | M4 for text and vector indexes and kept collections, M6 across spaces, M7 for what the compiler reports, M8 for a pending event, M9 for embeddings, and the large-store lane (T-SEARCH-18, T-SEARCH-19, T-SEARCH-20) |
 | [Connection and compatibility](17-connection-and-compatibility.md#tests) | `T-CONN-1` to `T-CONN-15` | 15 | The contracts lane: C.1 and C.2 from M3, and C.3 at M8 for builds and assets |
 | [Addresses](18-addresses.md#tests) | `T-ADDR-1` to `T-ADDR-10` | 10 | The contracts lane: C.1 and C.4 from M1 for the codec, C.5 at M5 for resolution, C.12 for the tools |
 | [Interface and reads](19-interface-and-reads.md#tests) | `T-READ-1` to `T-READ-9` | 9 | The contracts lane: C.6 at M4, and M7 for descriptions (T-READ-8), H.16 for person evidence (T-READ-9) |
@@ -266,7 +266,7 @@ code it tests.
 | [Harness runs and records](28-harness-runs-and-records.md#tests) | `T-RUN-1` to `T-RUN-15` | 15 | The harness lane: H.1 for schemas, H.5, H.8 for the audit, H.13 for the worker, H.14 for the console |
 | [Harness targets and conformance](29-harness-targets-and-conformance.md#tests) | `T-HTEST-1` to `T-HTEST-8` | 8 | The harness lane: H.2 for behavior that is kept, H.4 for the adapters, H.5 for the kit's own tests, H.6, H.15 for the figures |
 
-There are 487 tests in all. The six tests of this module run for every
+There are 499 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules
