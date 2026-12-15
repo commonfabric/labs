@@ -52,6 +52,7 @@ struct Config {
     dev_reload: bool,
     valid_for_ms: Option<u64>,
     events_per_second: Option<u32>,
+    presence: Option<commonfabric_core_protocol::presence::PresenceLimits>,
     data_dir: Option<PathBuf>,
     server: Option<String>,
     max_sessions: Option<u32>,
@@ -101,6 +102,7 @@ impl Config {
             config.creation = None;
         }
         override_json!("CREATION", config.creation);
+        override_json!("PRESENCE", config.presence);
         override_json!("MAX_SESSIONS", config.max_sessions);
         override_json!("LIFETIME_MS", config.lifetime_ms);
         override_json!("VALID_FOR_MS", config.valid_for_ms);
@@ -189,6 +191,7 @@ pub async fn serve(
     let mut settings = SessionConfig {
         authority: config.authority,
         features: config.features,
+        presence: config.presence,
         ..Default::default()
     };
     settings.valid_for_ms = config.valid_for_ms.unwrap_or(settings.valid_for_ms);

@@ -136,3 +136,12 @@ export {
   type TextEdit,
   textHandler,
 } from "./collaborative.ts";
+export {
+  decodePresence,
+  encodePresence,
+  type PresenceEntry,
+  type PresenceLimits,
+  type PresenceMessage,
+  type PresenceRoom,
+  type PresentMessage,
+} from "./presence.ts";

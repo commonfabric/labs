@@ -662,7 +662,7 @@ async fn multiplex(
                 let number = next;
                 next = next.checked_add(1)?;
                 let routing = register(state,&lease,session,verified)?;
-                write(socket, number, Some(limit), welcome.encode()?).await?;
+                write(socket, number, Some(limit), welcome.encode_with_presence(lease.presence)?).await?;
                 let (tx, rx) = mpsc::channel(32);
                 let worker = workers.spawn(run(state.clone(), number, lease, kind, routing, rx, outgoing.clone()));
                 sessions.insert(number, (tx, worker));

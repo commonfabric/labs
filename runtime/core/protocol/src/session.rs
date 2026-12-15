@@ -3,6 +3,7 @@
 
 use crate::{
     Error, Result,
+    presence::PresenceLimits,
     wire::{Reader, Writer, text},
 };
 use std::collections::BTreeMap;
@@ -218,17 +219,22 @@ impl<'a> Fields<'a> {
 impl Control {
     /// Decodes one known kind, rejecting duplicate fields and trailing bytes.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
+        Self::decode_with_presence(bytes).map(|(message, _)| message)
+    }
+
+    /// Returns the negotiated welcome extension alongside the base control.
+    pub fn decode_with_presence(bytes: &[u8]) -> Option<(Self, Option<PresenceLimits>)> {
         let message = Self::parse(bytes).ok()?;
         Routing::decode(bytes)?;
         Some(message)
     }
 
-    fn parse(bytes: &[u8]) -> Result<Self> {
+    fn parse(bytes: &[u8]) -> Result<(Self, Option<PresenceLimits>)> {
         let (kind, mut reader) = Reader::message(bytes)?;
         let last_tag = match kind {
             13 => 5,
             14 => 10,
-            15 => 11,
+            15 => 12,
             16 => 3,
             17 => 1,
             18 | 19 => 2,
@@ -244,7 +250,12 @@ impl Control {
             }
         }
         reader.finish()?;
-        Ok(match kind {
+        let presence = if kind == 15 && f.0.contains_key(&12) {
+            Some(f.read(12, PresenceLimits::read)?)
+        } else {
+            None
+        };
+        let message = match kind {
             13 => Self::Challenge {
                 nonce: f.array(1)?,
                 identity: f.did(2)?,
@@ -347,14 +358,23 @@ impl Control {
                 retry_after_ms: f.optional_u32(2)?,
             },
             _ => return Err(Error::Encoding),
-        })
+        };
+        Ok((message, presence))
     }
 
     /// Emits the fields in ascending tag order.
     pub fn encode(&self) -> Option<Vec<u8>> {
-        self.write().ok()
+        self.encode_with_presence(None)
     }
-    fn write(&self) -> Result<Vec<u8>> {
+
+    /// Includes field 12 only on a welcome for a client that listed presence.
+    pub fn encode_with_presence(&self, limits: Option<PresenceLimits>) -> Option<Vec<u8>> {
+        if limits.is_some() && !matches!(self, Self::Welcome { .. }) {
+            return None;
+        }
+        self.write(limits).ok()
+    }
+    fn write(&self, presence: Option<PresenceLimits>) -> Result<Vec<u8>> {
         let mut fields = Vec::new();
         let mut add = |tag, bytes: &[u8]| fields.push((tag, bytes.to_vec()));
         let tag = match self {
@@ -438,6 +458,9 @@ impl Control {
                 }
                 if let Some(bytes) = limits.max_value_bytes {
                     add(11, &bytes.to_le_bytes());
+                }
+                if let Some(p) = presence {
+                    add(12, &p.encode()?);
                 }
                 15
             }

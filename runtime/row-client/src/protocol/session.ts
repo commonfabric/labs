@@ -7,6 +7,7 @@ import {
   readEnvelope,
   type Session,
 } from "./binary.ts";
+import { checkPresenceLimits, type PresenceLimits } from "./presence.ts";
 
 /** Formats and execution profiles accepted by an engine. */
 export interface CoreSupport {
@@ -55,6 +56,7 @@ export interface Welcome extends Session {
     maxEventBytes?: number;
     /** Text counts UTF-16 code units before wire encoding. */
     maxValueBytes?: number;
+    presence?: PresenceLimits;
   };
   token: Bytes;
   serverSignature: Bytes;
@@ -190,6 +192,19 @@ export function encodeControl(m: Control): Bytes {
       if (m.offers?.length) put(9, names(m.offers));
       optionalU32(10, m.limits.maxEventBytes);
       optionalU32(11, m.limits.maxValueBytes);
+      if (m.limits.presence) {
+        const p = checkPresenceLimits(m.limits.presence);
+        put(
+          12,
+          payload((w) => {
+            w.u32(p.maxPresenceBytes);
+            w.u32(p.maxPresenceRatePerSec);
+            w.u32(p.maxRoomEntries);
+            w.u32(p.maxPrincipalRoomEntries);
+            w.u32(p.presenceFlushIntervalMs);
+          }),
+        );
+      }
       optionalU32(8, m.maxSessions);
       break;
     case "refused":
@@ -219,7 +234,7 @@ export function decodeControl(bytes: Bytes): Control {
   const { kind, body } = readEnvelope(bytes);
   const lastTag = kind === tags.further
     ? 0
-    : [5, 11, 11, 3, 1, 2, 2][kind - 13];
+    : [5, 11, 12, 3, 1, 2, 2][kind - 13];
   if (lastTag === undefined) throw new TypeError("Unknown session control");
   const fields = new Map<number, Bytes>();
   const route = new FrameReader(body, "payload").endMessage((tag, b) => {
@@ -330,6 +345,17 @@ export function decodeControl(bytes: Bytes): Control {
             eventsPerSecond: r.u32(),
             ...(fields.has(10) && { maxEventBytes: read(10, (b) => b.u32()) }),
             ...(fields.has(11) && { maxValueBytes: read(11, (b) => b.u32()) }),
+            ...(fields.has(12) &&
+              {
+                presence: read(12, (b) =>
+                  checkPresenceLimits({
+                    maxPresenceBytes: b.u32(),
+                    maxPresenceRatePerSec: b.u32(),
+                    maxRoomEntries: b.u32(),
+                    maxPrincipalRoomEntries: b.u32(),
+                    presenceFlushIntervalMs: b.u32(),
+                  })),
+              }),
           }),
         ),
         token: field(6, 32),
