@@ -14,7 +14,7 @@
       "RUN-18"
     ],
     "tests": [
-      "T-RUN-8"
+      "T-RUN-9"
     ]
   },
   "profile": {
@@ -47,6 +47,11 @@
   "expect": [
     {
       "export": {
+        "files": [
+          "snapshot.json",
+          "events.jsonl",
+          "reports.jsonl"
+        ],
         "contains": [
           "run-completed",
           "Say hello."

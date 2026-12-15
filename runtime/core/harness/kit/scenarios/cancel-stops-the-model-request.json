@@ -1,11 +1,12 @@
 {
-  "title": "Canceling a run stops its model request, the run ends as cancelled, and the session takes a later turn",
+  "title": "Canceling a run closes the connection of its model request, the run ends as cancelled once, and the session takes a later turn",
   "tier": 1,
   "today": {
     "kept": true
   },
   "checks": {
     "clauses": [
+      "AH-LIFE-1",
       "AH-LIFE-3",
       "AH-INT-5"
     ],
@@ -57,6 +58,11 @@
     },
     {
       "cancel": {}
+    },
+    {
+      "await_close": {
+        "step": 1
+      }
     },
     {
       "await_run_end": {}

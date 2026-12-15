@@ -33,6 +33,12 @@
                 "input": {
                   "word": "rye"
                 }
+              },
+              {
+                "tool": "another_missing_tool",
+                "input": {
+                  "word": "spelt"
+                }
               }
             ]
           }
@@ -53,7 +59,7 @@
         "parts": [
           {
             "role": "context",
-            "text": "Use the bread tool."
+            "text": "Use the bread tools."
           }
         ]
       }
@@ -78,7 +84,7 @@
           {
             "message": {
               "role": "user",
-              "equals": "Use the bread tool."
+              "equals": "Use the bread tools."
             }
           }
         ]
@@ -100,8 +106,24 @@
             }
           },
           {
+            "call": {
+              "tool": "another_missing_tool",
+              "arguments": [
+                {
+                  "pointer": "/word",
+                  "equals": "spelt"
+                }
+              ]
+            }
+          },
+          {
             "output": {
               "tool": "no_such_tool"
+            }
+          },
+          {
+            "output": {
+              "tool": "another_missing_tool"
             }
           }
         ]

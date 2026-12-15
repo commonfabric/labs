@@ -1,20 +1,15 @@
 {
-  "title": "A call of `finish` in a turn that holds a direct command ends the turn",
+  "title": "A call of `finish` ends the turn, and the run completes with the call's message",
   "tier": 1,
   "today": {
     "kept": true
   },
   "checks": {
-    "clauses": [
-      "AH-TOOL-4"
-    ],
+    "clauses": [],
     "requirements": [
-      "AGENT-16",
-      "AGENT-30"
+      "AGENT-16"
     ],
-    "tests": [
-      "T-AGENT-7"
-    ]
+    "tests": []
   },
   "profile": {
     "base": "base"
@@ -96,7 +91,10 @@
     },
     {
       "run": {
-        "state": "completed"
+        "state": "completed",
+        "message": {
+          "equals": "The task is done."
+        }
       }
     }
   ]

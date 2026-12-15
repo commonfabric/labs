@@ -94,6 +94,15 @@
       "events": {
         "holds": [
           {
+            "kind": "turn-started",
+            "where": [
+              {
+                "pointer": "/body/parts/0/role",
+                "equals": "context"
+              }
+            ]
+          },
+          {
             "kind": "tool-call-outcome",
             "where": [
               {

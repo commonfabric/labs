@@ -98,8 +98,59 @@
     {
       "request": {
         "number": 2,
-        "lacks_text": [
-          "finish_task"
+        "ends_with": [
+          {
+            "message": {
+              "role": "assistant",
+              "equals": "I am done."
+            }
+          },
+          {
+            "message": {
+              "lacks": [
+                "finish",
+                "submit_result",
+                "finish_task"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "message": {
+              "role": "assistant",
+              "equals": "Still done."
+            }
+          },
+          {
+            "message": {
+              "lacks": [
+                "finish",
+                "submit_result",
+                "finish_task"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "run-failed",
+            "where": [
+              {
+                "pointer": "/body/report/outcome/failure/owed/0/result/schema/required/0",
+                "equals": "word"
+              }
+            ]
+          }
         ]
       }
     },

@@ -1,5 +1,5 @@
 {
-  "title": "A child run is offered the tools of its profile and none its parent's session does not have",
+  "title": "A child run is offered no tool its parent's session does not have",
   "tier": 1,
   "today": {
     "kept": false,
@@ -10,8 +10,7 @@
   },
   "checks": {
     "clauses": [
-      "AH-DEL-1",
-      "AH-DEL-2"
+      "AH-DEL-1"
     ],
     "requirements": [
       "AGENT-39"

@@ -213,7 +213,24 @@
         "name": "bakery",
         "effects": {
           "confirm_order": 1
-        }
+        },
+        "all_authorized": true,
+        "calls": [
+          [
+            {
+              "pointer": "/tool",
+              "equals": "confirm_order"
+            },
+            {
+              "pointer": "/caller/shop",
+              "equals": "north"
+            },
+            {
+              "pointer": "/input/order",
+              "equals": "two loaves"
+            }
+          ]
+        ]
       }
     }
   ]

@@ -1,5 +1,5 @@
 {
-  "title": "Closing a session while a run is in flight cancels the run and then closes the session",
+  "title": "Closing a session while a run is in flight closes the connection of the run's model request, cancels the run, and then closes the session, which is the last event",
   "tier": 1,
   "today": {
     "kept": true
@@ -52,6 +52,11 @@
       "close": {}
     },
     {
+      "await_close": {
+        "step": 1
+      }
+    },
+    {
       "await_run_end": {}
     },
     {
@@ -83,7 +88,10 @@
           {
             "kind": "run-completed"
           }
-        ]
+        ],
+        "last": {
+          "kind": "session-closed"
+        }
       }
     },
     {

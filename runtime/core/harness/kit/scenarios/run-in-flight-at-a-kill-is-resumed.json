@@ -10,10 +10,7 @@
     "does": "Marks a turn that was running when the process ended as failed, and resumes nothing."
   },
   "checks": {
-    "clauses": [
-      "AH-ART-4",
-      "AH-INT-4"
-    ],
+    "clauses": [],
     "requirements": [
       "AGENT-47",
       "RUN-25",
