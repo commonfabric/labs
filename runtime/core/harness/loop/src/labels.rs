@@ -28,8 +28,22 @@ pub(crate) fn flows(value: &Label, destination: &Label) -> bool {
 }
 
 /// The join of two labels (AGENT-28).
+///
+/// The kernel's join holds every clause of both labels, so a clause that
+/// both hold is there twice. A clause stated twice requires what it requires
+/// once, and only the first is kept. A conversation that reads one thing a
+/// thousand times then has the label of having read it once, and the label
+/// each of its events records does not grow with their number (AGENT-45).
 pub(crate) fn join(a: &Label, b: &Label) -> Label {
-    Label(kernel::join_labels(&a.0, &b.0))
+    let mut joined = kernel::join_labels(&a.0, &b.0);
+    let mut held = Vec::with_capacity(joined.confidentiality.len());
+    for clause in joined.confidentiality.drain(..) {
+        if !held.contains(&clause) {
+            held.push(clause);
+        }
+    }
+    joined.confidentiality = held;
+    Label(joined)
 }
 
 /// The label the kernel gives an external ingest of the origin a provider

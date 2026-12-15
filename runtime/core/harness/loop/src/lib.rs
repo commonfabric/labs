@@ -37,3 +37,4 @@ pub use gateway::{
 pub use provider::{Call, Fault, Files, Opening, Progress, Provider, Providers, Reference};
 pub use session::{Harness, Offer, OpenRequest, Opened, RunView, Started, TurnStart};
 pub use signal::{BoxFuture, Canceled, Clock};
+pub use usage::run as run_usage;

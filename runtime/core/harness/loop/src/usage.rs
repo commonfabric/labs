@@ -151,7 +151,7 @@ pub(crate) fn total<'a>(records: impl IntoIterator<Item = &'a UsageRecord>) -> U
 /// The three totals of a run: its own attempts, the model calls its
 /// providers reported, and both with its children's, where `children` holds
 /// each child's total with its own children.
-pub(crate) fn run(records: &[UsageRecord], children: Vec<UsageTotal>) -> RunUsage {
+pub fn run(records: &[UsageRecord], children: Vec<UsageTotal>) -> RunUsage {
     let attempt = |record: &&UsageRecord| matches!(record.source, UsageSource::Attempt { .. });
     let direct = total(records.iter().filter(attempt));
     let tool_calls = total(records.iter().filter(|record| !attempt(record)));

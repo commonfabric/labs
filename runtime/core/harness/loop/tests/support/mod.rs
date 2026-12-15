@@ -764,7 +764,6 @@ pub fn part(role: PromptRole, text: &str) -> PromptPart {
         content: text.into(),
         label: None,
         evidence: None,
-        signature: None,
         data: None,
     }
 }
@@ -800,7 +799,6 @@ pub fn command(text: &str) -> PromptPart {
         content: text.into(),
         label: None,
         evidence: Some(evidence("console", text)),
-        signature: None,
         data: None,
     }
 }

@@ -659,6 +659,22 @@ impl Harness {
                         });
                         break;
                     }
+                    if !health.reachable {
+                        // A call of a provider that is not reachable fails
+                        // its run, so the session is opened without one it
+                        // does not require (RUN-14).
+                        provider.close().await;
+                        states.push((
+                            ProviderState::LeftOut {
+                                reason: health
+                                    .detail
+                                    .unwrap_or_else(|| "The provider is not reachable.".into()),
+                            },
+                            Vec::new(),
+                            None,
+                        ));
+                        continue;
+                    }
                     states.push((ProviderState::Opened, described, provider.authority()));
                     providers.push(OpenProvider {
                         name: entry.name.clone(),

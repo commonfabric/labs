@@ -3237,7 +3237,6 @@ async fn agent_50_an_image_of_the_prompt_is_an_attachment_the_gateway_reads_from
         }),
         label: None,
         evidence: None,
-        signature: None,
         data: None,
     };
 
@@ -3750,4 +3749,30 @@ async fn tool_1_a_provider_that_describes_other_tools_when_it_is_opened_again_re
     let other = tool("other", ToolEffect::Read, "other");
     *world.kit.tools.lock().unwrap() = vec![peek("Looks."), other];
     world.harness.restore(&session, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_45_a_label_read_twice_is_in_the_conversations_label_once() {
+    let mut profile = profile();
+    profile.ceiling = secret("ada");
+    let world = World::new(
+        profile,
+        vec![KitTool {
+            label: Some(secret("ada")),
+            ..tool("look", ToolEffect::Read, "it is there")
+        }],
+    );
+    world.script.support.lock().unwrap().service = secret("ada");
+    let session = world.open("one").await;
+    world.script.push([
+        calls(&[("look", json!({})), ("look", json!({}))]),
+        calls(&[("look", json!({}))]),
+        says("done"),
+    ]);
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "look")])
+        .await;
+
+    assert_eq!(world.harness.conversation(&session), Some(secret("ada")));
 }

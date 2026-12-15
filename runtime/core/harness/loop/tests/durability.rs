@@ -1330,3 +1330,36 @@ async fn agent_18_a_request_to_cancel_that_names_no_turn_or_run_is_refused_as_a_
         assert!(world.script.seen().is_empty());
     }
 }
+
+#[tokio::test]
+async fn agent_17_the_attempt_that_fails_a_run_and_the_runs_end_are_stored_together() {
+    // The store has room for the attempt and none for the run's end.
+    let mut world = World::new(profile(), Vec::new());
+    world.restart(Some(3));
+    world.script.push([fails(Class::gateway(), false)]);
+    let session = world.open("one").await;
+    world
+        .harness
+        .start(
+            &session,
+            TurnStart {
+                parts: vec![part(PromptRole::Context, "go")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.harness.drive(&session).await.unwrap_err();
+
+    world.restart(None);
+    assert_eq!(world.events(&session).len(), 2);
+    world.script.push([fails(Class::gateway(), false)]);
+    world.harness.restore(&session, None).await.unwrap();
+    let report = world.harness.drive(&session).await.unwrap();
+
+    let RunOutcome::Failed { failure } = report.outcome else {
+        panic!("the run did not fail");
+    };
+    assert_eq!(failure.message, "The gateway failed.");
+    assert_eq!(world.events(&session).len(), 4);
+}

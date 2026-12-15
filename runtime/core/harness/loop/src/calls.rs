@@ -749,6 +749,9 @@ impl Run {
             })
             .collect();
         if pending.is_empty() {
+            // A run resumed while it was awaiting may be given the outcome
+            // at once, and no longer waits (AGENT-47).
+            self.awaiting(Vec::new())?;
             return Ok(performed);
         }
         self.awaiting(pending.iter().map(|(_, awaited)| awaited.clone()).collect())?;

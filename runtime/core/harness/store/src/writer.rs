@@ -197,6 +197,11 @@ impl Writer {
                                 rustix::process::getpid(),
                                 rustix::process::Signal::KILL,
                             );
+                            // Nobody is told of the commit before the
+                            // signal arrives.
+                            loop {
+                                std::thread::park();
+                            }
                         }
                         self.shared.halted.store(true, Ordering::Release);
                     }

@@ -452,6 +452,11 @@ pub(crate) struct Run {
     pub(crate) child_usage: HashMap<SessionId, UsageTotal>,
     /// The events the run has made and not yet appended.
     pending: Vec<NewEvent>,
+    /// The events of the attempt that fails the run. They are appended with
+    /// the run's terminal event, so no log holds the one without the other,
+    /// and a run that is resumed sends no request again that had failed it
+    /// (AGENT-17, AGENT-47).
+    last_attempt: Vec<NewEvent>,
     /// Whether the run was about to complete when a caller's message was
     /// found that no request had held, so that the next step is a request
     /// (AGENT-11).
@@ -496,6 +501,7 @@ impl Run {
             deadline: Timestamp(0),
             child_usage: HashMap::new(),
             pending: Vec::new(),
+            last_attempt: Vec::new(),
             files,
             h,
             live,
@@ -1185,10 +1191,11 @@ impl Run {
                     if let Some(usage) = response.usage {
                         self.push(self.usage_of(&attempt, usage, response.model), None);
                     }
-                    self.flush()?;
                     if retried {
+                        self.flush()?;
                         continue;
                     }
+                    self.last_attempt = std::mem::take(&mut self.pending);
                     return Err(Stop::Fail(failure::failure(
                         LoopClass::EmptyResponse.into(),
                         harness_records::Boundary::Run,
@@ -1207,8 +1214,8 @@ impl Run {
             if let Some(usage) = failed.usage {
                 self.push(self.usage_of(&attempt, *usage, None), None);
             }
-            self.flush()?;
             let Some(wait) = wait else {
+                self.last_attempt = std::mem::take(&mut self.pending);
                 return Err(Stop::Fail(Failure {
                     detail: failed.detail.map(String::from),
                     ..failure::failure(
@@ -1218,6 +1225,7 @@ impl Run {
                     )
                 }));
             };
+            self.flush()?;
             let until = Timestamp(self.now().0.saturating_add(wait));
             self.attend(self.h.setup().clock.at(until)).await?;
         }
@@ -1353,7 +1361,12 @@ impl Run {
     async fn close(&mut self, outcome: RunOutcome) -> Step<Option<TerminalReport>> {
         // What the run had made and not appended belongs to a step that
         // did not complete.
-        self.pending.clear();
+        self.pending = std::mem::take(&mut self.last_attempt);
+        let mut spent = self.state.usage.clone();
+        spent.extend(self.pending.iter().filter_map(|event| match &event.body {
+            EventBody::Usage(record) => Some(record.clone()),
+            _ => None,
+        }));
         let open: Vec<(ResponseId, usize, ResponseCall)> = match &self.state.response {
             Some(response) => response
                 .calls
@@ -1409,7 +1422,7 @@ impl Run {
                 ended: self.now(),
                 mode: snapshot.profile.enforcement,
                 reduced_assurance: snapshot.reduced_assurance.clone(),
-                usage: usage::run(&self.state.usage, children),
+                usage: usage::run(&spent, children),
                 children: self.state.children.clone(),
                 resources: self.state.resources.clone(),
             };

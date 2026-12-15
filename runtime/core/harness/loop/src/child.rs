@@ -487,7 +487,6 @@ impl Run {
                 content: goal.into(),
                 label: Some(head.conversation.clone()),
                 evidence: None,
-                signature: None,
                 data: None,
             }];
             if !held.is_empty() {
@@ -498,7 +497,6 @@ impl Run {
                     content: format!("The handles this run holds:{held}").into(),
                     label: Some(head.conversation.clone()),
                     evidence: None,
-                    signature: None,
                     data: None,
                 });
             }
