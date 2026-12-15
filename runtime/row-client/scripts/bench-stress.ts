@@ -177,7 +177,7 @@ export async function seedPoll(
 ) {
   await using resources = new AsyncDisposableStack();
   const host = await writer(demo, url, 0, resources);
-  await host("entry#join", args());
+  await host("entry#join", args(text("Voter 1")));
   const ids: string[] = [];
   for (let i = 1; i <= options; i++) {
     const result = await host("entry#addOption", detail("Place " + i));
@@ -187,7 +187,7 @@ export async function seedPoll(
   const voter = async (index: number) => {
     await using sessions = new AsyncDisposableStack();
     const cast = index === 0 ? host : await writer(demo, url, index, sessions);
-    if (index) await cast("entry#join", args());
+    if (index) await cast("entry#join", args(text("Voter " + (index + 1))));
     // The final voter is reserved for the measured vote on a read-scale board.
     for (let i = 0; i < options && index * options + i < votes; i++) {
       await cast("entry#cast", vote(demo.optionRelation, ids[i], 0));

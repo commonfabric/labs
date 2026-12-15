@@ -814,25 +814,40 @@ async fn instantiate_bound_root(
         &commonfabric_core_compiler::PlanLock,
     ) -> std::collections::BTreeMap<u32, Value>,
 ) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
+    install_instance(server, 10, entry, modules, bindings, true).await
+}
+
+async fn install_instance(
+    server: &Server,
+    number: u8,
+    entry: &str,
+    modules: &[(&str, &str)],
+    bindings: impl FnOnce(
+        &commonfabric_core_compiler::PlanLock,
+    ) -> std::collections::BTreeMap<u32, Value>,
+    rooted: bool,
+) -> (FrameMessage, commonfabric_core_compiler::PlanLock, Space) {
     use commonfabric_core_compiler::PlanLock;
     use commonfabric_core_ir::plan::LineageId;
 
     let mut owner = server.connect(1).await;
     let lineage = LineageId([42; 32]);
-    let mut space = genesis(10, 1, 7);
-    space.genesis.root = Some(lineage);
-    space.genesis.signature = key(10)
+    let mut space = genesis(number, 1, 7);
+    space.genesis.root = rooted.then_some(lineage);
+    space.genesis.signature = key(number)
         .try_sign(&space.genesis.signing_bytes())
         .unwrap()
         .to_vec();
-    let target = (id(10), create(&mut owner, &space).await);
-    commit(
-        &mut owner,
-        target,
-        3,
-        SpaceVerb::Grant(person(2), Role::Writer),
-    )
-    .await;
+    let target = (id(number), create(&mut owner, &space).await);
+    if number != 1 {
+        commit(
+            &mut owner,
+            target,
+            3,
+            SpaceVerb::Grant(person(2), Role::Writer),
+        )
+        .await;
+    }
     let lock = PlanLock::new(hex::encode(lineage.0)).unwrap();
     let save = SourceMessage::SavePattern {
         request_id: 4,
@@ -857,7 +872,7 @@ async fn instantiate_bound_root(
         &[
             (1, Value::Bytes(lineage.0.to_vec())),
             (2, Value::Record(bindings(&lock))),
-            (3, Value::Bool(true)),
+            (3, Value::Bool(rooted)),
         ]
         .into(),
     )
@@ -1069,7 +1084,7 @@ export const Page = pattern((s: PatternState<State>) => ({
 }
 
 #[tokio::test]
-async fn fresh_root_does_not_hide_an_unavailable_home_export() {
+async fn optional_wish_is_absent_before_and_after_installing_home_without_the_export() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let source = r#"
@@ -1094,17 +1109,144 @@ export const Page = pattern((s: PatternState<State>) => ({
         &rows(&mut owner, app, message, None).await,
         Value::text(&"No title".into()),
     );
-    create(&mut owner, &genesis(1, 1, 8)).await;
-    let bytes = exchange(
-        &mut open().await,
-        subscription(id(10), instance.as_slice().try_into().unwrap(), view),
+    let (home, _, _) = install_instance(
+        &server,
+        1,
+        "main.tsx",
+        &[("main.tsx", SOURCE)],
+        |_| Default::default(),
+        true,
     )
     .await;
-    assert!(matches!(
-        ServerMessage::decode(&bytes).unwrap(),
-        ServerMessage::Refusal(_)
-    ));
+    assert!(matches!(result(&home), Value::Bytes(_)));
+    socket::subscription(open().await, id(10).to_vec(), instance.clone(), false, view).await;
+    assert_value(
+        &rows(&mut owner, app, message, None).await,
+        Value::text(&"No title".into()),
+    );
     server.stop().await;
+}
+
+#[tokio::test]
+async fn rootless_browser_event_updates_the_addressed_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {handler, pattern, type PatternState, type Default, UI, type Wish} from '@commonfabric/pattern-language';
+type State = {title?: Wish<string,"space","missing">, status: Default<string,"waiting">};
+const update = handler<{},State>((_,s) => {s.status = "done";});
+export const Page = pattern((s: PatternState<State>) => ({
+    status: s.status,
+    [UI]: <button onClick={update(s)}>{s.title ?? s.status}</button>
+}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let request = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let desc = Described::decode(&exchange(&mut owner, request).await).unwrap();
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let (mut browser, _) = socket::subscription(
+        browser,
+        app.0.to_vec(),
+        instance.clone(),
+        false,
+        lock.views.active["entry#Page.[UI]"],
+    )
+    .await;
+    let mut action = event(app, 8, SpaceVerbId::Leave, vec![0; 4], None);
+    action.plan = Some(desc.plan_hash.0);
+    assert_eq!(lock.handlers.active.len(), 1);
+    action.handler = *lock.handlers.active.values().next().unwrap();
+    let reply = invoke(&mut browser, action).await;
+    assert_eq!(result(&reply), &Value::Unit);
+    assert_eq!(reply.deltas.len(), 1);
+    assert_value(
+        &rows(
+            &mut owner,
+            app,
+            lock.views.active["entry#Page.status"],
+            None,
+        )
+        .await,
+        Value::text(&"done".into()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn rootless_directory_releases_explicit_browser_instances() {
+    type Case = (&'static str, &'static [(&'static str, &'static str)]);
+    let cases: &[Case] = &[
+        (
+            "Topics",
+            &[(
+                "main.tsx",
+                include_str!("../../../../patterns-row/apps/topics/ui.tsx"),
+            )],
+        ),
+        (
+            "LunchPoll",
+            &[(
+                "main.tsx",
+                include_str!("../../../../patterns-row/apps/lunch-poll/main.tsx"),
+            )],
+        ),
+        ("FabriChat", fabrichat_modules()),
+    ];
+    for (name, modules) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (frame, lock, target) = install_instance(
+            &server,
+            10,
+            "main.tsx",
+            modules,
+            |lock| {
+                if *name == "FabriChat" {
+                    [(
+                        lock.exports.active["input:entry#FabriChat.attachments"],
+                        Value::Array(vec![]),
+                    )]
+                    .into()
+                } else {
+                    Default::default()
+                }
+            },
+            false,
+        )
+        .await;
+        let Value::Bytes(instance) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        let view = lock
+            .views
+            .active
+            .iter()
+            .find(|(k, _)| k.starts_with("entry#") && k.ends_with(".[UI]"))
+            .unwrap()
+            .1;
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, *view).await;
+        server.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -2891,3 +3033,6 @@ async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_one
     let current = Settled::decode(&exchange(&mut owner, query(2)).await).unwrap();
     assert!(matches!(current.state, SettledState::Found(_)));
 }
+
+#[path = "support/harness.rs"]
+mod harness;

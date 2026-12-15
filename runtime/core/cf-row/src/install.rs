@@ -157,6 +157,63 @@ fn committed(reply: Value) -> Result<Value> {
 /// Returns the same instance on a repeat and resumes after a committed
 /// genesis or save. An existing root is never replaced by setup.
 pub async fn home(client: &mut Client, entry: &Path, path: Option<&Path>) -> Result<Value> {
+    use commonfabric_core_server::directory::system::{PROPOSALS, PROPOSALS_SOURCE};
+
+    let mut home = home_root(client, entry, path).await?;
+    let base = client.home_address()?;
+    let lock = &PROPOSALS.compiled.updated_lock;
+    let lineage = fixed(&lock.lineage)?;
+    if let Some((hash, _)) = client.installed_lineage(&base, lineage).await? {
+        if hash != PROPOSALS.hash().0 {
+            return Err("Installed proposals plan differs from the bundled plan".into());
+        }
+    } else {
+        let bundle = commonfabric_core_client::SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), PROPOSALS_SOURCE.into())].into(),
+            lock: Some(
+                lock.to_json()
+                    .map_err(|_| "Invalid proposals lock")?
+                    .into_bytes(),
+            ),
+        };
+        let saved = committed(
+            client
+                .send_save(
+                    &base,
+                    Save {
+                        bundle,
+                        condition: Condition::First,
+                        check: false,
+                        update_lock: false,
+                        event_id: random()?,
+                    },
+                )
+                .await?,
+        )?;
+        if saved["plan_hash"] != hex::encode(PROPOSALS.hash().0) {
+            return Err("Server and bundled proposals plans disagree".into());
+        }
+    }
+    home["proposals"] = if let Some(row) = client.catalog_row(&base, "instances", lineage).await? {
+        let instance = fixed(row["1"].as_str().ok_or("Missing proposals instance")?)?;
+        json!(at(&base, Entity::Row(instance), vec![])?.to_string())
+    } else {
+        let owner = lock.principal_input("owner").ok_or("Missing owner")?;
+        let bindings = json!({owner.to_string():client.principal().as_str()});
+        let args = json!({"lineage":lock.lineage,"bindings":bindings,"root":false});
+        let verb = at(&base, Entity::SpaceInstance, vec!["instantiate".into()])?;
+        committed(
+            client
+                .call(&verb, args, random()?, &mut |_| Ok(false))
+                .await?,
+        )?["instance"]
+            .clone()
+    };
+    Ok(home)
+}
+
+async fn home_root(client: &mut Client, entry: &Path, path: Option<&Path>) -> Result<Value> {
     let base = client.home_address()?;
     let root = at(&base, Entity::Root, vec![])?;
     let exists = resolve(client, &base).await?.is_some();
@@ -239,7 +296,8 @@ pub async fn home(client: &mut Client, entry: &Path, path: Option<&Path>) -> Res
     if let Some(path) = path {
         write_lock(path, &text)?;
     }
-    let bindings = crate::source::root_bindings(client, &base, lineage, json!({})).await?;
+    let bindings =
+        crate::source::instance_bindings(client, &base, lineage, json!({}), true).await?;
     let mut args = json!({"lineage":lock.lineage,"bindings":bindings,"root":true});
     if let Some(&relation) = lock
         .relations

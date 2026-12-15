@@ -100,6 +100,33 @@ fn restrict() -> bool {
     if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) } != 0 {
         return false;
     }
+    let Some(mut filter) = syscall_filter() else {
+        return false;
+    };
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: The kernel copies the live filter array during the call.
+    unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+            && libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) == 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn syscall_filter() -> Option<Vec<libc::sock_filter>> {
+    // Linux audit.h combines the ELF machine number with 64-bit and
+    // little-endian flags. Unsupported ABIs cannot enter confinement.
+    let arch = match (
+        std::env::consts::ARCH,
+        cfg!(target_endian = "little"),
+        usize::BITS,
+    ) {
+        ("x86_64", true, 64) => 0xc000_003e,
+        ("aarch64", true, 64) => 0xc000_00b7,
+        _ => return None,
+    };
     // The child needs anonymous memory, thread support, and its existing
     // pipes. No path or socket operations are admitted after startup.
     let allow = [
@@ -140,11 +167,26 @@ fn restrict() -> bool {
         jf,
         k,
     };
-    let mut filter = vec![instruction(
-        libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
-        0,
-        0,
-    )];
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    // System call numbers are meaningful only in the native audit ABI.
+    let mut filter = vec![
+        instruction(
+            load,
+            0,
+            std::mem::offset_of!(libc::seccomp_data, arch) as u32,
+        ),
+        libc::sock_filter {
+            jt: 1,
+            ..instruction(equal, 0, arch)
+        },
+        instruction(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            libc::SECCOMP_RET_KILL_PROCESS,
+        ),
+        instruction(load, 0, std::mem::offset_of!(libc::seccomp_data, nr) as u32),
+    ];
     for syscall in allow {
         filter.push(instruction(
             libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
@@ -162,15 +204,40 @@ fn restrict() -> bool {
         0,
         libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
     ));
-    let program = libc::sock_fprog {
-        len: filter.len() as u16,
-        filter: filter.as_mut_ptr(),
-    };
-    // SAFETY: The kernel copies the live filter array during the call.
-    unsafe {
-        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-            && libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) == 0
+    Some(filter)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn kills_foreign_architectures_before_loading_syscall_number() {
+    let filter = syscall_filter();
+    if !cfg!(all(
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_endian = "little",
+        target_pointer_width = "64"
+    )) {
+        assert!(filter.is_none());
+        return;
     }
+    let filter = filter.expect("native audit architecture");
+    let expected = if cfg!(target_arch = "x86_64") {
+        0xc000_003e
+    } else {
+        0xc000_00b7
+    };
+    let prefix = filter[..4]
+        .iter()
+        .map(|i| (i.code, i.jt, i.jf, i.k))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        prefix,
+        [
+            (0x20, 0, 0, 4),
+            (0x15, 1, 0, expected),
+            (0x06, 0, 0, libc::SECCOMP_RET_KILL_PROCESS),
+            (0x20, 0, 0, 0),
+        ]
+    );
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

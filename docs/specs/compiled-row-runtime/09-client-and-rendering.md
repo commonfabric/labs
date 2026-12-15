@@ -115,7 +115,7 @@ that a reader can skip
 | `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, and gesture evidence where the action is trusted |
 | `first` | Server to client | The answer to a `subscribe`: the plans the client lacks, the window's rows, the support rows, a filled change list, and the positions the rows are current at |
 | `frame` | Server to client | A session sequence number, positions, the deltas of every subscription that changed, the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
-| `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-19) |
+| `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20) |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
 | `save` | Client to server | A request identifier, the space, a bundle, the compile's options, and optionally the hash of the plan the client expects ([LIFE-54](13-lifecycle-and-migration.md#saving-a-pattern)) |
 | `saved` | Server to client | The response to a `save`: the diagnostics, and where the compile reported no error, the hash of each plan, the lock as the compile changed it, and the outcome of the event that installed them |

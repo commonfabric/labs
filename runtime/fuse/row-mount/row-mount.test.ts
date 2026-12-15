@@ -85,6 +85,7 @@ const exportsFor = (id: string): InterfaceExport[] =>
       id: 4,
       name: "add",
       kind: "verb",
+      needsPerson: false,
       callable: "atCommit",
       event: record("title"),
       result: { kind: "scalar", name: "unit" },

@@ -245,11 +245,10 @@ function script() {
 function poll(): Scenario {
   const { steps, after } = script();
   // Two principals with the same display name must still vote independently.
-  const seeds =
-    JSON.parse(source("runtime/row-client/demo/lunch-poll.json")).rows;
-  for (const row of seeds) {
-    if (row.relation === "people.profile/row") row.fields.name = "Alex";
-  }
+  after(
+    { event: "profile", actor: 0, tag: "", text: "Alex" },
+    { event: "profile", actor: 1, tag: "", text: "Alex" },
+  );
   const joined = after(click("Join poll"));
   const empty = after(enter("  "), {
     ...submit("  "),
@@ -313,7 +312,8 @@ function poll(): Scenario {
     name: "LunchPoll",
     files: ["main.tsx"],
     signers: [1, 2],
-    seeds,
+    profile: source("base/pattern-language/fidelity/profile/main.tsx"),
+    seeds: [],
     shared: {
       people: collection(),
       options: collection(),
@@ -323,7 +323,7 @@ function poll(): Scenario {
       host: undefined,
     },
     preferences: (principal) => ({
-      profile: { principal, name: "Alex" },
+      profile: principal === 1 ? { principal, name: "Ada" } : undefined,
       editing: undefined,
     }),
     personal: () => ({ optionDraft: "", confirmReset: false }),

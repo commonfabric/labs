@@ -382,6 +382,7 @@ async fn t_call_4_5_6_live_row_instance_and_membership() {
     };
     *result = Shown::Withheld;
     minted.clear();
+    expected.observation = None;
     for private in [false, true] {
         if private {
             let mut store = Store::open(&db).unwrap();

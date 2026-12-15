@@ -4997,3 +4997,177 @@ fn exchange_verifies_the_policy_reference_and_bound_code_after_round_trip() {
         p.interface.transformations.get_mut(&id).unwrap().symbol = "relay".into()
     });
 }
+
+#[test]
+fn templates_accept_only_known_html_components_and_static_geometry() {
+    let mut plan = query_fixture();
+    plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    let element = |name: &str, children| TemplateNode::Element {
+        tag: name.into(),
+        attributes: PlanTable::new(),
+        events: PlanTable::new(),
+        children,
+    };
+    for tag in [
+        "script",
+        "SCRIPT",
+        "iframe",
+        "object",
+        "embed",
+        "base",
+        "meta",
+        "link",
+        "style",
+        "applet",
+        "math",
+        "frame",
+        "frameset",
+        "fencedframe",
+        "foreignObject",
+        "portal",
+        "unknown-tag",
+        "cf-iframe",
+        "path",
+    ] {
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = element(tag, vec![]);
+        assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)), "{tag}");
+    }
+    for (tag, valid) in [("script", false), ("cf-unknown", false), ("cf-card", true)] {
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+            component: tag.into(),
+            properties: PlanTable::new(),
+            events: PlanTable::new(),
+            children: vec![],
+        };
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag}");
+    }
+    for (child, valid) in [
+        ("path", true),
+        ("script", false),
+        ("foreignObject", false),
+        ("a", false),
+    ] {
+        plan.templates.get_mut(&TEMPLATE).unwrap().root =
+            element("svg", vec![element(child, vec![])]);
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{child}");
+    }
+}
+
+#[test]
+fn constant_attributes_obey_the_destination_and_value_grammar() {
+    for (tag, name, text, valid) in [
+        ("button", "onClick", "x", false),
+        ("img", "ONERROR", "x", false),
+        ("p", "innerHTML", "x", false),
+        ("p", "outerHTML", "x", false),
+        ("div", "srcdoc", "x", false),
+        ("input", "formaction", "https://example.org", false),
+        ("form", "action", "/submit", false),
+        ("img", "srcset", "x", false),
+        ("a", "href", "javascript:x", false),
+        ("img", "SrC", "data:text/html,x", false),
+        ("section", "style", "background-image:url(x)", false),
+        ("section", "STYLE", "color:expression(x)", false),
+        ("section", "style", "position:fixed", false),
+        ("section", "style", "color:red;display:flex", true),
+        ("a", "href", "https://example.org", true),
+        ("a", "href", "/relative", true),
+        ("img", "alt", "value", true),
+    ] {
+        let mut plan = query_fixture();
+        let id = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty: STRING,
+            value: Literal::String { value: text.into() },
+        });
+        plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Element {
+            tag: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            attributes: [(name.into(), Attribute::Constant { value: id })].into(),
+        };
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name} {text}");
+    }
+}
+
+#[test]
+fn previews_accept_only_https_with_public_host_syntax_and_nonzero_ports() {
+    for url in [
+        "http://example.org",
+        "/local",
+        "https://example.org:0",
+        "https://example.org:65536",
+        "https://localhost",
+        "https://a.localhost",
+        "https://example.local",
+        "https://metadata.google.internal",
+        "https://router.home",
+        "https://router.home.arpa",
+        "https://127.0.0.1",
+        "https://127.255.1.9",
+        "https://127.1",
+        "https://0177.0.0.1",
+        "https://0x7f.0.0.0x1",
+        "https://2130706433",
+        "https://169.254.169.254",
+        "https://10.0.0.1",
+        "https://172.16.0.1",
+        "https://172.31.255.255",
+        "https://192.168.1.1",
+        "https://100.64.0.0",
+        "https://100.127.255.255",
+        "https://0.0.0.0",
+        "https://[::]",
+        "https://[::1]",
+        "https://[fe80::1]",
+        "https://[febf::1]",
+        "https://[fc00::1]",
+        "https://[fdff::1]",
+        "https://[::ffff:127.0.0.1]",
+        "https://[::ffff:8.8.8.8]",
+        "https://[2606:4700::1111]:0",
+        "https://example.org@localhost",
+        "https://localhost.",
+    ] {
+        assert!(!safe_preview_url(url), "{url}");
+    }
+    for url in [
+        "https://example.org",
+        "HTTPS://Example.org:443/a?b",
+        "https://8.8.8.8",
+        "https://[2606:4700::1111]:8443/",
+    ] {
+        assert!(safe_preview_url(url), "{url}");
+    }
+}
+
+#[test]
+fn static_component_properties_check_preview_urls_and_guest_capabilities() {
+    for (tag, name, text, valid) in [
+        ("cf-link-preview", "url", "https://example.org/", true),
+        ("cf-link-preview", "URL", "https://localhost", false),
+        ("cf-link-preview", "url", "http://example.org", false),
+        ("cf-link-preview", "url", "https://169.254.169.254", false),
+        ("cf-iframe", "script", "x", false),
+        ("cf-iframe", "srcdoc", "x", false),
+        ("cf-input", "oninput", "x", false),
+        ("cf-card", "style", "color:red", true),
+        ("cf-card", "style", "background:url(x)", false),
+    ] {
+        let mut plan = query_fixture();
+        let id = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty: STRING,
+            value: Literal::String { value: text.into() },
+        });
+        plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+            component: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            properties: [(name.into(), Attribute::Constant { value: id })].into(),
+        };
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name} {text}");
+    }
+}

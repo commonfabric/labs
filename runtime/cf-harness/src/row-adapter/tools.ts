@@ -34,7 +34,7 @@ export interface ToolOptions {
 function classify(entry: InterfaceExport): RowTool["toolClass"] {
   if (entry.kind !== "verb") return "read";
   if (
-    requiresGesture(entry.name) ||
+    entry.needsPerson || requiresGesture(entry.name) ||
     [...entry.requirements, ...entry.effects].some((item) =>
       /^(?:review(?:ed)?|(?:owner-|human-)?gesture|evidence|proposal-required)(?:$|\()/
         .test(item)

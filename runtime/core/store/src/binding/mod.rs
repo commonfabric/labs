@@ -363,7 +363,8 @@ fn active_plan_key(lineage: LineageId) -> String {
 }
 
 impl Store {
-    pub(crate) fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
+    /// The executable selected by this lineage's latest committed installation.
+    pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
         Ok(self
             .db
             .query(

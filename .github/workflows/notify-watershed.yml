@@ -1,0 +1,37 @@
+name: Notify Watershed
+
+on:
+  workflow_run:
+    workflows: [Compiled row publish]
+    types: [completed]
+    branches: [compiled-row/v2]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'compiled-row/v2' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/compiled-row-publish.yml' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Create an infra-only dispatch token
+        id: token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RAPIDS_APP_ID }}
+          private-key: ${{ secrets.RAPIDS_APP_PRIVATE_KEY }}
+          owner: commonfabric
+          repositories: infra
+          permission-actions: write
+
+      - name: Roll watershed
+        env:
+          PRODUCER_RUN: ${{ github.event.workflow_run.id }}
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          gh api --method POST repos/commonfabric/infra/actions/workflows/watershed.yml/dispatches \
+            -f ref=main -f "inputs[run_id]=$PRODUCER_RUN"

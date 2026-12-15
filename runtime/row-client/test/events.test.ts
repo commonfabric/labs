@@ -2,8 +2,6 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
-import { editorCodec } from "../src/boot/editors.ts";
 import {
   type Change,
   componentBindings,
@@ -11,6 +9,7 @@ import {
   type RenderEvent,
   type RenderIssue,
 } from "../src/mod.ts";
+import { trackEditReply } from "../src/render/renderer.ts";
 import {
   binding,
   element,
@@ -171,53 +170,40 @@ describe("events", () => {
         );
         expect(renderer.apply([mount(2, 1)])).toEqual([]);
         const peer = root.elements(tag)[1];
-        let changes: Change[] = [];
-        const codec = editorCodec({
-          ...browserCoreCodec,
-          decodeSubmit: () => ({ changes }),
-        }, undefined);
         const type = (value: string) => {
           inner.value = value;
           host.dispatch(new CustomEvent("cf-input", { detail: { value } }));
         };
-        const reply = (value: string) => {
-          changes = [setHole(1, 0, value), setHole(2, 0, value)];
-          const batch = codec.decodeSubmit(new Uint8Array());
-          expect(renderer.apply(batch.changes)).toEqual([]);
+        const reply = (gesture: RenderEvent, value: string) => {
+          const changes = [setHole(1, 0, value), setHole(2, 0, value)];
+          trackEditReply(gesture, changes);
+          expect(renderer.apply(changes)).toEqual([]);
           expect(peer.value).toBe(value);
         };
         type("ab");
-        codec.encodeGesture(events[0]);
         type("");
         type("ax");
-        reply("ab");
+        reply(events[0], "ab");
         expect(inner.value).toBe("ax");
-        codec.encodeGesture(events[1]);
-        reply("");
+        reply(events[1], "");
         expect(inner.value).toBe("ax");
         submit(host.value);
         expect(events[3].payload?.value).toBe("ax");
-        codec.encodeGesture(events[2]);
-        reply("ax");
+        reply(events[2], "ax");
         expect(host.value).toBe("ax");
-        codec.encodeGesture(events[3]);
-        reply("");
+        reply(events[3], "");
         expect([host.value, inner.value]).toEqual(["", ""]);
       });
 
       it("keeps a buffered edit when the preceding change returns", () => {
         const { renderer, host, inner, events } = textField(tag, "cf-change");
-        const codec = editorCodec({
-          ...browserCoreCodec,
-          decodeSubmit: () => ({ changes: [setHole(1, 0, "a")] }),
-        }, undefined);
         inner.value = "a";
         host.dispatch(new CustomEvent("cf-change", { detail: { value: "a" } }));
-        codec.encodeGesture(events[0]);
         inner.value = "ab";
         host.dispatch(new Event("input"));
-        const batch = codec.decodeSubmit(new Uint8Array());
-        expect(renderer.apply(batch.changes)).toEqual([]);
+        const changes = [setHole(1, 0, "a")];
+        trackEditReply(events[0], changes);
+        expect(renderer.apply(changes)).toEqual([]);
         expect(inner.value).toBe("ab");
         expect(renderer.apply([setHole(1, 0, "a")])).toEqual([]);
         expect(inner.value).toBe("a");

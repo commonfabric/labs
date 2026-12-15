@@ -43,6 +43,7 @@ const initialDeviceLink = consumeDeviceLinkFragment();
 /** Pins a same-origin deployment before sending a device proof. */
 async function deployment(): Promise<Deployment> {
   const base = new URL(location.origin);
+  let now: Deployment["now"];
   let identity = document.querySelector<HTMLMetaElement>("meta[name=server]")
     ?.content;
   if (!identity) {
@@ -52,11 +53,19 @@ async function deployment(): Promise<Deployment> {
       cache: "no-store",
     });
     if (!response.ok) throw new Error("Server description unavailable");
+    const date = Date.parse(response.headers.get("Date") ?? "");
+    if (Number.isFinite(date)) {
+      const received = performance.now();
+      // HTTP Date has whole-second precision. A device link with a finer
+      // start time can appear to be in the future on an immediate reload.
+      now = () =>
+        BigInt(date + 1000 * Math.floor((performance.now() - received) / 1000));
+    }
     identity = (await response.json()).identity;
   }
   if (!identity) throw new Error("Deployment identity unavailable");
   spaceDigest(identity);
-  return { base, identity };
+  return { base, identity, now };
 }
 
 /** Keeps the worker and core together when the entry uses a signed listing. */
@@ -103,7 +112,7 @@ async function browserRuntime(
   const device = await login.authenticate((_verb, bytes) => {
     localStorage.setItem(statementKey, bytes.toBase64());
     return Promise.resolve();
-  });
+  }, server.now);
   const principal = device.principal;
   if (route === "personal") {
     history.replaceState(
@@ -220,7 +229,7 @@ async function browserRuntime(
     host: current?.embed && origin
       ? {
         origin,
-        expires: BigInt(Date.now() + 10000),
+        lifetimeMs: 10_000n,
         prompt: promptRoot,
         record,
       }

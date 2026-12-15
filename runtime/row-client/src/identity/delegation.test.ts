@@ -229,7 +229,10 @@ describe("delegation", () => {
     expect(verifyDelegation(link, 1n)).toBe(true);
     expect(issue().id).not.toEqual(link.id);
     expect(() => signRevocation(device, key.did, link.id)).toThrow();
-    const record = signRevocation(key, key.did, link.id);
+    const direct = signRevocation(key, key.did, link.id);
+    expect(verifyRevocation(direct, [], 1n, () => false)).toBe(true);
+    expect(verifyRevocation(direct, [link], 1n, () => false)).toBe(false);
+    const record = signRevocation(device, key.did, link.id, [link], 1n);
     expect(verifyRevocation(record, [link], 1n, () => false)).toBe(true);
     expect(() => verifyRevocation(record, [link], 1n, () => true)).toThrow();
     expect(revokes(record, link)).toBe(true);

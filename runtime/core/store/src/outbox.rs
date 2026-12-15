@@ -304,8 +304,13 @@ impl Outbox {
     }
 
     pub fn request(&self, id: RequestId) -> Result<Option<Request>> {
+        Self::lookup(self.store(), id)
+    }
+
+    /// Reads a request during a writer turn without opening a second dispatcher.
+    pub fn lookup(store: &Store, id: RequestId) -> Result<Option<Request>> {
         let mut result = None;
-        self.store().db().scan(
+        store.db().scan(
             "SELECT sink_id,payload_bytes,digest,request_label,principal,binding,
             enqueued_at_ms,expires_at_ms,repeatable,canceled,state,attempt,batch FROM outbox
             WHERE idempotency_key=? AND binding IS NOT NULL",

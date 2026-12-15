@@ -136,6 +136,24 @@ the authority used in the signed exchange. For a loopback development proxy an
 exact origin such as `https://example.ts.net:8090` can be supplied with
 `--dev-origin`. Omit paths, trailing slashes, credentials and wildcards.
 
+## Local harness requests
+
+Install `directory::system::REQUESTS_SOURCE` with the lock from
+`REQUESTS.compiled.updated_lock` and instantiate it in the requesting space.
+Register that instance and the workers' signing keys with
+`Registry::register_harness` before opening `Directory::with_effects`. Bind the
+originating executable and effect as for any other M9 site. Use a
+non-repeatable, idempotent sink with a sink integrity stamp and a live send
+grant. Workers also need write access to the instance.
+
+A handler enqueues text. A direct read of a text field of the person's event
+preserves authorship. The server writes the request locally and releases the
+writer. Workers follow `requests`, call `claim` with `requestId` and their
+signing DID in `worker`, then call `recordResult` with the same two fields and
+the text `result`. The claim is exclusive and does not transfer automatically.
+See `tests/support/harness_delivery.rs` for the complete server and worker
+setup.
+
 ## Open a session
 
 1. Fetch the signed description at `/.well-known/cf-server`. Check the

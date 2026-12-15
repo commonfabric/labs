@@ -211,10 +211,43 @@ fn issued_ids_are_fresh_and_revocations_are_issuer_local() {
         Target::Delegate(delegate.did().clone()),
     )
     .unwrap();
-    all.verify(std::slice::from_ref(&link), 1, |_| false)
-        .unwrap();
-    assert!(all.verify(&[link], 1, |_| true).is_err());
+    all.verify(&[], 1, |_| false).unwrap();
+    assert!(all.verify(&[link], 1, |_| false).is_err());
     assert!(all.revokes(&another));
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+#[test]
+fn only_the_live_representative_can_sign_a_delegated_revocation() {
+    let root = SigningKey::from_seed(&[1; 32]);
+    let device = SigningKey::from_seed(&[2; 32]);
+    let stranger = SigningKey::from_seed(&[3; 32]);
+    let issue = |kind| {
+        Delegation::issue(&root, device.did().clone(), kind, Scope::ALL, 1, Some(10)).unwrap()
+    };
+    let chain = [issue(Kind::Represents)];
+    let agent = [issue(Kind::ActsFor)];
+    let sign = |key, links: &[Delegation]| {
+        Revocation::sign_with_chain(
+            key,
+            root.did().clone(),
+            Target::Id([1; 16]),
+            links,
+            2,
+            |_| false,
+        )
+    };
+    let mut proof = sign(&device, &chain).unwrap();
+    proof.verify(&chain, 2, |_| false).unwrap();
+    assert!(proof.verify(&[], 2, |_| false).is_err());
+    assert!(proof.verify(&agent, 2, |_| false).is_err());
+    assert!(proof.verify(&chain, 10, |_| false).is_err());
+    assert!(proof.verify(&chain, 2, |_| true).is_err());
+    assert!(sign(&stranger, &chain).is_err());
+    assert!(sign(&root, &chain).is_err());
+    assert!(sign(&device, &agent).is_err());
+    proof.signature[0] ^= 1;
+    assert!(proof.verify(&chain, 2, |_| false).is_err());
 }
 
 #[test]

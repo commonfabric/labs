@@ -103,7 +103,7 @@ export const TextSwapper = pattern((s: PatternState<Swapper>) => {
           {s.rightText}
         </button>
         {editing && (
-          <div style="position:fixed;inset:0;display:grid;place-items:center;background:#0005">
+          <div style="position:absolute;inset:0;display:grid;place-items:center;background:#0005">
             <button
               type="button"
               aria-label="Dismiss"

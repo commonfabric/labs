@@ -15,13 +15,10 @@ use commonfabric_core_exec::{
         release::{CheckedFrame, Recipient, Release},
         views,
     },
-    eval::{Evaluator, constant_datum},
+    eval::Evaluator,
 };
 use commonfabric_core_ir::{identity::Id, plan::ViewId};
 use std::collections::BTreeMap;
-
-/// The fuel of one read of a view.
-const FUEL: u64 = 16_777_216;
 
 pub(crate) struct Read {
     initial: Option<Box<InstancePlan>>,
@@ -214,20 +211,43 @@ impl Read {
             &authority,
         );
         let params = commonfabric_core_abi::view_parameters(&demand.parameters)?;
-        let args = params
-            .iter()
-            .map(|v| constant_datum(v, &labels.public()))
-            .collect::<Vec<_>>();
         let view = self.slot;
-        let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
+        let ViewWindow { cursor, count } = &demand.window;
+        if *count > 65536 {
+            return None;
+        }
+        let window = commonfabric_core_exec::subs::ViewWindow {
+            after: if cursor.is_empty() {
+                None
+            } else {
+                Some(Id::from_bytes(cursor.as_slice().try_into().ok()?))
+            },
+            count: Some(*count),
+        };
+        let subscription = client::BrowserSubscription {
+            id: sub,
+            space: live.core.space_id().to_vec(),
+            instance: self.instance.to_vec(),
+            plan: installed.hash,
+            view,
+            params,
+            window: window.clone(),
+        };
+        let template = installed.plan.views[&view].template.is_some();
         self.limit = None;
-        let mut output = match eval.read_view(view, &args, None, &mut labels, FUEL, &mut counters) {
-            Ok(output) => output,
-            Err(refusal) => {
-                // Which bound an evaluation reached depends on everything it
-                // read (LABEL-34). The session learns it only where it may be
-                // shown every row the evaluation was given.
-                if refusal == commonfabric_core_exec::Refusal::Limit
+        let image = match super::ui::view_image(
+            &installed.plan,
+            &subscription,
+            &eval,
+            &display,
+            &mut labels,
+            template,
+        ) {
+            Ok(image) => image,
+            Err(limit) => {
+                // The session learns the bound only where it may be shown
+                // every row the evaluation was given.
+                if limit.is_some()
                     && world.rows.iter().all(|(_, row)| {
                         row.fields
                             .values()
@@ -236,42 +256,31 @@ impl Read {
                             .all(|label| labels.can_access_id(&display, label) == Ok(true))
                     })
                 {
-                    self.limit = counters.limit;
+                    self.limit = limit;
                 }
                 return None;
             }
         };
-        let ViewWindow { cursor, count } = &demand.window;
-        if *count > 65536 {
-            return None;
+        for packed in image.values() {
+            if !peer.verified.admits_label(&packed.existence)
+                || packed.rows.iter().chain(packed.support.values()).any(|r| {
+                    !peer.verified.admits_label(&r.label)
+                        || r.fields
+                            .values()
+                            .flat_map(|f| &f.labels)
+                            .any(|l| !peer.verified.admits_label(l))
+                })
+            {
+                return None;
+            }
         }
-        let mut window = commonfabric_core_exec::subs::ViewWindow {
-            after: None,
-            count: Some(*count),
-        };
-        if !cursor.is_empty() {
-            let after = Id::from_bytes(cursor.as_slice().try_into().ok()?);
-            let at = output.rows.iter().position(|row| row.id == after)?;
-            output.rows.drain(..=at);
-            window.after = Some(after);
-        }
-        output.rows.truncate(*count as usize);
-        let packed = views::pack(&eval, &display, view, &output, &mut labels).ok()?;
-        if !peer.verified.admits_label(&packed.existence)
-            || packed.rows.iter().chain(packed.support.values()).any(|r| {
-                !peer.verified.admits_label(&r.label)
-                    || r.fields
-                        .values()
-                        .flat_map(|f| &f.labels)
-                        .any(|l| !peer.verified.admits_label(l))
-            })
-        {
-            return None;
-        }
-        let image = views::Image::from([((view, 0), packed)]);
-        // This interface releases only the checked view. Its recipient has
-        // no local state rows with which to resolve private singleton slots.
-        policy.inputs.clear();
+        // Check direct editor copies against session defaults, as on a
+        // browser mount. A row client receives no durable singleton state.
+        policy.inputs.retain(|_, field| {
+            template
+                && installed.plan.relations[&field.relation].scope
+                    == commonfabric_core_ir::plan::Scope::PerSession
+        });
         let classes = policy
             .bindings
             .values()
@@ -322,15 +331,7 @@ impl Read {
                 request_id: demand.request,
                 policy: policy.clone(),
                 session: session.clone(),
-                subscription: client::BrowserSubscription {
-                    id: sub,
-                    space: live.core.space_id().to_vec(),
-                    instance: self.instance.to_vec(),
-                    plan: installed.hash,
-                    view,
-                    params,
-                    window,
-                },
+                subscription,
                 space_position: positions.space,
                 user_position: positions.user,
                 rows: vec![],

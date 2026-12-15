@@ -385,6 +385,7 @@ pub(crate) struct Shared {
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) tasks: tokio_util::task::TaskTracker,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
+    pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
     pub(super) root: PathBuf,
     pub(crate) policy: CreationPolicy,
     pub(super) previews: Mutex<space_instance::SenderQueueQuota>,
@@ -429,6 +430,8 @@ impl Directory {
         policy: CreationPolicy,
         effects: Arc<Effects>,
     ) -> HostResult<Self> {
+        let mut policy = policy;
+        policy.reviewed_actions.extend(super::system::decisions());
         let mut actions = std::collections::BTreeSet::new();
         for surface in &policy.reviewed_actions {
             if decode_hex::<32>(&surface.plan).is_none_or(|hash| hex(&hash) != surface.plan)
@@ -491,6 +494,7 @@ impl Directory {
             stop: Default::default(),
             tasks: tokio_util::task::TaskTracker::new(),
             deliveries: Arc::new(tokio::sync::Semaphore::new(8)),
+            worker_timers: Default::default(),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
             policy,

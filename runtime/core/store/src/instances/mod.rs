@@ -505,6 +505,14 @@ fn state(db: &Database, key: StateKey<'_>, owners: &[Id]) -> Result<BTreeMap<Id,
 }
 
 impl Snapshot<'_> {
+    /// A designation survives removal as evidence that the root was made.
+    pub fn has_root_event(&self) -> Result<bool> {
+        Ok(!self
+            .db()
+            .query("SELECT 1 FROM root_events LIMIT 1", [], |_| Ok(()))?
+            .is_empty())
+    }
+
     /// Reads the designation and its instance in the same snapshot.
     pub fn root_instance(&self) -> Result<Option<Instance>> {
         match self

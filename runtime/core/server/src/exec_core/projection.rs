@@ -458,21 +458,7 @@ impl Read<'_> {
                     let Some(default) = saved[&key].fields.get(&field.field) else {
                         continue;
                     };
-                    let Value::Text(text) = &*default.value else {
-                        continue;
-                    };
-                    for row in &mut output.rows {
-                        if let Some(copy) = row.fields.get_mut(&column.0)
-                            && copy.value.is_some()
-                            && copy.value == control.value
-                            && copy
-                                .labels
-                                .iter()
-                                .any(|label| !label.confidentiality.is_empty())
-                        {
-                            copy.value = Some(Stored::text(text));
-                        }
-                    }
+                    restore_editor(output, *column, control, default);
                 }
             }
             Ok((result, applied))
@@ -770,5 +756,30 @@ impl ExecSpaceCore {
             return Err("Expected resume frame".into());
         };
         Ok(frame)
+    }
+}
+
+/// Restore the private baseline only for a direct copy of the checked draft.
+/// The client overlays its current text after release.
+pub(crate) fn restore_editor(
+    output: &mut views::Output,
+    column: FieldId,
+    control: &views::Field,
+    default: &Datum,
+) {
+    let Value::Text(text) = &*default.value else {
+        return;
+    };
+    for row in &mut output.rows {
+        if let Some(copy) = row.fields.get_mut(&column.0)
+            && copy.value.is_some()
+            && copy.value == control.value
+            && copy
+                .labels
+                .iter()
+                .any(|label| !label.confidentiality.is_empty())
+        {
+            copy.value = Some(Stored::text(text));
+        }
     }
 }

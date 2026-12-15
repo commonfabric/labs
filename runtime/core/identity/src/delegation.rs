@@ -197,9 +197,20 @@ impl Revocation {
     /// Signs the record with the issuer's key (IDENT-7).
     #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
     pub fn sign(key: &SigningKey, issuer: MlDsa65Did, target: Target) -> Result<Self> {
-        if key.did() != &issuer {
-            return Err(Invalid);
-        }
+        Self::sign_with_chain(key, issuer, target, &[], 0, |_| false)
+    }
+
+    /// Signs with the last live representative of the issuer.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+    pub fn sign_with_chain(
+        key: &SigningKey,
+        issuer: MlDsa65Did,
+        target: Target,
+        chain: &[Delegation],
+        time: u64,
+        revoked: impl Fn(&Delegation) -> bool,
+    ) -> Result<Self> {
+        Self::check_signer(&issuer, key.did(), chain, time, revoked)?;
         let mut statement = Self {
             issuer,
             target,
@@ -217,12 +228,23 @@ impl Revocation {
         revoked: impl Fn(&Delegation) -> bool,
     ) -> Result<()> {
         let signer = chain.last().map_or(&self.issuer, |link| &link.delegate);
+        Self::check_signer(&self.issuer, signer, chain, time, revoked)?;
+        verify_principal_signature(signer.as_str(), &self.signing_bytes(), &self.signature)?;
+        Ok(())
+    }
+
+    fn check_signer(
+        issuer: &MlDsa65Did,
+        signer: &MlDsa65Did,
+        chain: &[Delegation],
+        time: u64,
+        revoked: impl Fn(&Delegation) -> bool,
+    ) -> Result<()> {
         let authority = verify_chain(chain, signer, None, time, revoked)?;
         // RULING-PENDING(IDENT-15) RULING-PENDING(IDENT-18)
-        if authority.acts_for || authority.principal != self.issuer {
+        if authority.acts_for || &authority.principal != issuer {
             return Err(Invalid);
         }
-        verify_principal_signature(self.issuer.as_str(), &self.signing_bytes(), &self.signature)?;
         Ok(())
     }
 

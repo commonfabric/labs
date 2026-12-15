@@ -194,7 +194,8 @@ fn main() {
         use commonfabric_core_ir::plan::{InputKind, TypeDef};
         let mut inputs = Vec::new();
         let plan = decode_executable(&std::fs::read(&plans[0]).unwrap()).unwrap();
-        let mut imported = !plan.interface.requires.is_empty();
+        let mut imported = !plan.interface.requires.is_empty()
+            || std::env::args().nth(1).as_deref() == Some("--import");
         for (id, def) in &plan.inputs {
             if def.wish.is_some() || def.default.is_some() || !matches!(def.kind, InputKind::Value)
             {

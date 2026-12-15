@@ -206,7 +206,8 @@ export async function adoptFirst(
       if (node.localName !== target.localName) {
         throw new Error("Invalid template order");
       }
-      target.replaceChildren(...node.childNodes);
+      target.replaceChildren();
+      while (node.firstChild) target.appendChild(node.firstChild);
       node.replaceWith(target);
     }
   });

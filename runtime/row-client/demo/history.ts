@@ -58,6 +58,9 @@ export function spaceHistory(
       route(bytes: Uint8Array<ArrayBuffer>) {
         if (active === undefined) return bytes;
         const request = decodeClientMessage(bytes);
+        // The previous connection closed its editor rooms. Late presence
+        // traffic from that view has no destination in a history preview.
+        if (request.kind === "editor") return;
         if (request.kind === "unsubscribe" || request.kind === "window") {
           return bytes;
         }

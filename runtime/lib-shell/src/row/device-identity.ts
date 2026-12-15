@@ -115,14 +115,23 @@ export class DeviceIdentity {
   readonly #key: SigningKey;
   readonly #statement: Bytes;
   readonly #principal: string;
+  readonly #expires: bigint;
+  #now: () => bigint;
 
-  private constructor(key: SigningKey, statement: Bytes, principal: string) {
+  private constructor(
+    key: SigningKey,
+    statement: Bytes,
+    principal: string,
+    now: () => bigint,
+  ) {
     const link = decodeDelegation(statement);
     if (
       link.kind !== "represents" || link.expires === undefined ||
       link.issuer !== principal || principal === key.did
     ) throw new Error("Invalid device identity");
-    verifyChain([link], key.did, undefined, BigInt(Date.now()), () => false);
+    verifyChain([link], key.did, undefined, now(), () => false);
+    this.#expires = link.expires;
+    this.#now = now;
     this.#key = key;
     this.#statement = statement;
     this.#principal = principal;
@@ -131,6 +140,11 @@ export class DeviceIdentity {
   /** Public identifier of the person represented by this device. */
   get principal() {
     return this.#principal;
+  }
+
+  /** Whether the device has at most one session left before expiry. */
+  get needsRenewal() {
+    return this.#expires - this.#now() <= 3_600_000n;
   }
 
   /** Binds an authenticated socket without exposing the device signing key. */
@@ -149,6 +163,8 @@ export class DeviceIdentity {
     if (identity !== challenge.identity || !parseDid(identity)) {
       throw new Error("Unexpected deployment");
     }
+    const started = performance.now();
+    const serverTime = challenge.time;
     const clientNonce = crypto.getRandomValues(new Uint8Array(16));
     const message: Open = {
       kind: "open",
@@ -179,6 +195,8 @@ export class DeviceIdentity {
           throw new Error("Invalid device session");
         }
         used = true;
+        this.#now = () =>
+          serverTime + BigInt(Math.floor(performance.now() - started));
       },
     };
   }
@@ -200,7 +218,12 @@ export class DeviceIdentity {
     const copy = typeof target === "string" ? target : target.slice();
     const statement = await this.#withRoot(
       prompt,
-      (key) => encodeRevocation(signRevocation(key, this.#principal, copy)),
+      () =>
+        encodeRevocation(
+          signRevocation(this.#key, this.#principal, copy, [
+            decodeDelegation(this.#statement),
+          ], this.#now()),
+        ),
     );
     await record("revoke-delegation", statement);
   }
@@ -213,12 +236,12 @@ export class DeviceIdentity {
       delegate: string;
       space: string;
       proof: Bytes;
-      expires: bigint;
+      lifetimeMs: bigint;
     },
     prompt: RootPrompt,
     record: RecordStatement,
   ) {
-    const { origin, challenge, delegate, space, proof, expires } = request;
+    const { origin, challenge, delegate, space, proof, lifetimeMs } = request;
     if (
       !parseDid(space) || delegate === this.#key.did ||
       delegate === this.#principal ||
@@ -227,36 +250,41 @@ export class DeviceIdentity {
         hostProofBytes(challenge, origin, space),
         proof,
       ) ||
-      expires <= BigInt(Date.now())
+      lifetimeMs <= 0n || lifetimeMs > 3_600_000n
     ) throw new Error("Invalid delegation request");
     await confirmInShell(
-      "Allow read access?",
+      "Share read-only access?",
       [
-        origin,
-        "Key " + delegate,
-        "Space " + space,
-        "Until " + new Date(Number(expires)).toISOString(),
-        "Read only. No further delegation.",
+        `${origin} will be able to read space …${space.slice(-10)} for ${
+          Number(lifetimeMs) / 1000
+        } seconds.`,
+        `The receiving device (…${
+          delegate.slice(-10)
+        }) cannot make changes or share this access with others.`,
       ].join("\n"),
     );
-    const statement = await this.#withRoot(
-      prompt,
-      (key) =>
-        encodeDelegation(issueDelegation(key, {
-          kind: "acts-for",
-          delegate,
-          notBefore: BigInt(Date.now()),
-          expires,
-          scope: { spaces: [space], role: "reader", verbs: [], further: false },
-        })),
-    );
+    const statement = await this.#withRoot(prompt, (key) => {
+      const notBefore = this.#now();
+      if (notBefore >= this.#expires) throw new Error("Device access expired");
+      return encodeDelegation(issueDelegation(key, {
+        kind: "acts-for",
+        delegate,
+        notBefore,
+        expires: notBefore + lifetimeMs,
+        scope: { spaces: [space], role: "reader", verbs: [], further: false },
+      }));
+    });
     await record("record-delegation", statement.slice());
     return statement;
   }
 
   /** Obtains a template challenge through the authenticated session. */
   async reviewPattern(fetchReview: () => Promise<Review>) {
-    return await confirmAction(await fetchReview(), this.#key);
+    return await confirmAction(
+      await fetchReview(),
+      this.#key,
+      () => Number(this.#now()),
+    );
   }
 
   /** Binds the trusted disclosure to the frozen argument bytes and server nonce. */
@@ -279,7 +307,7 @@ export class DeviceIdentity {
     const reply = await exchange({ kind: "review", space, verbId, requestId });
     if (
       reply.kind !== "nonce" || reply.requestId !== requestId ||
-      reply.expiresAtMs <= BigInt(Date.now())
+      reply.expiresAtMs <= this.#now()
     ) {
       throw new Error("Invalid review challenge");
     }
@@ -287,6 +315,7 @@ export class DeviceIdentity {
     const gestureTimeMs = await confirmInShell(
       "Confirm space action — " + actions[verbId],
       space + "\n" + description,
+      () => this.#now(),
     );
     if (gestureTimeMs >= expiresAtMs) throw new Error("Review expired");
     const signed = spaceReviewSigningBytes({
@@ -320,6 +349,7 @@ export class DeviceIdentity {
     prompt: RootPrompt,
     expires: bigint,
     record: RecordStatement,
+    now = () => BigInt(Date.now()),
   ) {
     const seed = crypto.getRandomValues(new Uint8Array(32));
     try {
@@ -328,11 +358,11 @@ export class DeviceIdentity {
         delegate: key.did,
         kind: "represents",
         scope: fullScope,
-        notBefore: BigInt(Date.now()),
+        notBefore: now(),
         expires,
       });
       const statement = encodeDelegation(link);
-      const device = new DeviceIdentity(key, statement, link.issuer);
+      const device = new DeviceIdentity(key, statement, link.issuer, now);
       await record("record-delegation", statement.slice());
       const text = JSON.stringify({
         principal: link.issuer,
@@ -350,7 +380,7 @@ export class DeviceIdentity {
   }
 
   /** Restores a device without opening an authenticator prompt. */
-  static restore(storage: StoragePort) {
+  static restore(storage: StoragePort, now = () => BigInt(Date.now())) {
     const text = storage.getItem(storageKey);
     if (text === null) return;
     const data: unknown = JSON.parse(text);
@@ -361,13 +391,14 @@ export class DeviceIdentity {
     ) throw new Error("Invalid stored device");
     const statement = Uint8Array.fromBase64(data.chain[0]);
     const { expires } = decodeDelegation(statement);
-    if (expires !== undefined && expires <= BigInt(Date.now())) return;
+    if (expires !== undefined && expires <= now()) return;
     const seed = Uint8Array.fromHex(data.deviceSeed);
     try {
       return new DeviceIdentity(
         new SigningKey(seed),
         statement,
         data.principal,
+        now,
       );
     } finally {
       seed.fill(0);

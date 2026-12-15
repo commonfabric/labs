@@ -2,12 +2,10 @@
 
 import { spaceArguments } from "@commonfabric/row-client/protocol";
 
-import { mountRowGuest } from "./embed-bridge.ts";
 import type { HistoryDelivery } from "./history-scrubber.ts";
 
-/** Keeps row order and releases each sandbox when its row is withdrawn. */
+/** Displays scalar fields as text in the order supplied by the projection. */
 export function projectedRows(app: HTMLElement) {
-  const guests = new Map<HTMLElement, () => void>();
   const list = document.createElement("ol");
   const notice = document.createElement("p");
   const commands = document.createElement("div");
@@ -16,8 +14,6 @@ export function projectedRows(app: HTMLElement) {
   /** Applies only server-released edits. The pattern supplies all action labels. */
   function render(delivery?: HistoryDelivery) {
     if (!delivery) {
-      for (const close of guests.values()) close();
-      guests.clear();
       commands.replaceChildren();
       app.textContent = "View unavailable at this position.";
       rows.clear();
@@ -54,12 +50,6 @@ export function projectedRows(app: HTMLElement) {
       const item = rows.get(edit.id) ?? document.createElement("li");
       rows.set(edit.id, item);
       if (edit.kind === "remove") {
-        for (const [cell, close] of guests) {
-          if (item.contains(cell)) {
-            close();
-            guests.delete(cell);
-          }
-        }
         item.remove();
         rows.delete(edit.id);
       } else if (edit.kind === "place") {
@@ -72,19 +62,9 @@ export function projectedRows(app: HTMLElement) {
             item.querySelector<HTMLSpanElement>(`span[data-field="${id}"]`) ??
               document.createElement("span");
           cell.dataset.field = String(id);
-          guests.get(cell)?.();
-          guests.delete(cell);
           cell.replaceChildren();
           item.append(cell);
-          if (column?.field.name === "guestHtml" && value?.kind === "text") {
-            guests.set(
-              cell,
-              mountRowGuest(cell, value.value, {
-                fields: new Map(),
-                verbs: new Map(),
-              }, 60),
-            );
-          } else if (
+          if (
             value && "value" in value && typeof value.value !== "object"
           ) {
             cell.textContent = String(value.value);

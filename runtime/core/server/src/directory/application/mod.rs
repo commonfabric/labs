@@ -137,6 +137,52 @@ struct Execution<'a> {
 }
 
 impl Live {
+    /// Registers the viewer-dependent policy classes for a directory mount.
+    pub(in crate::directory) fn prepare_view(
+        mut self,
+        peer: &Peer,
+        instance: [u8; 32],
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let actor = peer.session.principal;
+        let name = did(&actor.0);
+        let Some(plan) = self.instance_plan(peer, instance, None) else {
+            return Ok(self);
+        };
+        let bindings = self
+            .reader
+            .borrow_mut()
+            .read(|s| s.bindings(Id::from_bytes(instance)))?;
+        let Some(roles) = inputs::roles(&plan.plan, &bindings) else {
+            return Ok(self);
+        };
+        let mut labels = LabelStore::open(self.core.store())?;
+        let mut missing = Vec::new();
+        for def in plan.plan.policies.values() {
+            let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
+                continue;
+            };
+            if labels.find_class(&label.clone().try_into()?).is_none() {
+                missing.push(label);
+            }
+        }
+        if !missing.is_empty() {
+            let mut store = self.core.into_store()?;
+            labels.write(&mut store, |tx| {
+                for label in missing {
+                    tx.intern_class(label)?;
+                }
+                Ok(())
+            })?;
+            self.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
+                store,
+                settings.sender_role,
+            )?;
+            settings.configure(&mut self.core);
+        }
+        Ok(self)
+    }
+
     /// Reserves the first application ingress under the exclusive space turn.
     fn with_ingress(mut self, settings: &CreationPolicy) -> HostResult<Self> {
         if self.application.admission.needs_ingress() {
@@ -670,7 +716,16 @@ impl Execution<'_> {
         let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
         let home_inputs = if fallback.needs_binding() {
             let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-            let verified = commonfabric_core_verify::verify_plan(plan).ok()?;
+            // A linked consumer needs the same verified imports for its
+            // Home parameters as it does for the view itself.
+            let assets;
+            let verified = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+                assets =
+                    crate::http::PlanAssets::from_store(self.core?.store(), installed.hash).ok()?;
+                assets.root(installed.hash)?.installed.verified()
+            } else {
+                commonfabric_core_verify::verify_plan(plan).ok()?
+            };
             fallback
                 .bind(
                     &verified,
@@ -700,6 +755,7 @@ impl Execution<'_> {
                     continue;
                 }
                 let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
+                    world.wishes.no_root(live.core.space_id());
                     continue;
                 };
                 let Some(bytes) = reader.read(|s| s.plan_bytes(root.plan)).ok()? else {

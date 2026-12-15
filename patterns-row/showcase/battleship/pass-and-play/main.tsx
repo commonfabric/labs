@@ -286,7 +286,7 @@ export default pattern((s: PatternState<Match>) => {
                 )}
               </div>
               <div style="display:flex;gap:2rem;flex-wrap:wrap;justify-content:center">
-                <div style="width:min(100%,24rem)">
+                <div style="width:100%;max-width:24rem">
                   <h3>Your Fleet</h3>
                   <div style={grid}>
                     <span />
@@ -303,7 +303,7 @@ export default pattern((s: PatternState<Match>) => {
                     ))}
                   </div>
                 </div>
-                <div style="width:min(100%,24rem)">
+                <div style="width:100%;max-width:24rem">
                   <h3>Enemy Waters</h3>
                   <div style={grid}>
                     <span />

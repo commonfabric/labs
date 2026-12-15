@@ -209,7 +209,7 @@ export const EditPerson = pattern((s: PatternState<State>) => {
           <section
             role="dialog"
             aria-label={title}
-            style="position:fixed;inset:0;display:grid;place-content:center;background:#0005"
+            style="position:absolute;inset:0;display:grid;place-items:center;background:#0005"
           >
             <div style="background:white;padding:1.5rem;color:#182435;border-radius:0.5rem">
               <h3>{title}</h3>

@@ -153,7 +153,8 @@ function relay(
           bytes.length,
         );
         try {
-          upstream.send(history?.route(payload) ?? payload);
+          const routed = history ? history.route(payload) : payload;
+          if (routed) upstream.send(routed);
           return true;
         } catch {
           return false;
@@ -494,6 +495,9 @@ export async function provision(
         const db = spaceDatabase(data, ids[i]);
         if (!seedRows) await beforeInstall?.(db);
         const job = new Deno.Command(loader.fixture, {
+          // Seed rows belong to the first installation. An online instantiate
+          // would persist an empty descriptor before the fixture can supply them.
+          args: !seedRows && item.bootstrap?.rows?.length ? ["--import"] : [],
           stdin: "piped",
           stdout: "piped",
           stderr: "inherit",

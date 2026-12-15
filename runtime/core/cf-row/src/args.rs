@@ -366,11 +366,19 @@ pub enum Command {
     Instantiate {
         space: String,
         lineage: String,
+        /// JSON object keyed by input name or ID. Use [] for an empty collection.
         #[arg(long, default_value = "{}")]
         #[arg(value_parser=parse_json)]
         bindings: Value,
         #[arg(long)]
         root: bool,
+    },
+    /// Designate an existing instance of the space's genesis root lineage
+    SetRoot {
+        #[arg(value_hint = clap::ValueHint::Url)]
+        space: String,
+        #[arg(value_hint = clap::ValueHint::Url)]
+        instance: String,
     },
     /// Change one input binding by numeric ID
     Bind {

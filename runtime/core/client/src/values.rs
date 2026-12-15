@@ -33,7 +33,7 @@ pub fn export(e: &Export) -> Json {
     json!({"id":e.id,"name":e.name,"kind":format!("{:?}",e.kind).to_lowercase(),
         "description":e.description,"parameters":e.parameters.iter().map(field).collect::<Vec<_>>(),
         "rows":e.rows.as_ref().map(ty),"event":e.event.as_ref().map(ty),"result":e.result.as_ref().map(ty),
-        "effects":e.effects,"requirements":e.requirements,"callable":e.callable.map(|v|format!("{v:?}"))})
+        "effects":e.effects,"requirements":e.requirements,"needs_person":e.needs_person,"callable":e.callable.map(|v|format!("{v:?}"))})
 }
 
 pub(crate) fn output(value: &Value, base: &Address) -> Result<Json> {
@@ -288,7 +288,8 @@ fn binding(v: &Json) -> Result<Value> {
         Json::Object(map) if map.len() == 1 && v["int"].is_i64() => {
             Value::Int(v["int"].as_i64().unwrap())
         }
-        _ => return Err(usage("Expected scalar binding").into()),
+        Json::Array(items) if items.is_empty() => Value::Array(Vec::new()),
+        _ => return Err(usage("Expected a scalar binding or an empty collection []").into()),
     })
 }
 
@@ -315,18 +316,19 @@ pub fn reserved(export: &Export, args: &Json) -> Result<Vec<u8>> {
                     Value::Bytes(hex::decode(text(v)?).map_err(|_| usage("Expected hex bytes"))?)
                 }
                 "value" => binding(v)?,
-                "record" => Value::Record(
-                    v.as_object()
+                "record" => {
+                    let mut bindings = BTreeMap::new();
+                    for (key, value) in v
+                        .as_object()
                         .ok_or_else(|| usage("Expected binding object"))?
-                        .iter()
-                        .map(|(k, v)| {
-                            Ok((
-                                k.parse().map_err(|_| usage("Expected input ID"))?,
-                                binding(v)?,
-                            ))
-                        })
-                        .collect::<Result<_>>()?,
-                ),
+                    {
+                        let id = key.parse().map_err(|_| usage("Expected input ID"))?;
+                        if bindings.insert(id, binding(value)?).is_some() {
+                            return Err(usage(&format!("Repeated input {key}")).into());
+                        }
+                    }
+                    Value::Record(bindings)
+                }
                 "text" | "string" => Value::text(&text(v)?.into()),
                 _ => return Err(usage("Unknown space verb field type").into()),
             },

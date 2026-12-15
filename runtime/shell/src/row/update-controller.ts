@@ -46,7 +46,7 @@ export interface Runtime {
   device: DeviceIdentity;
   deployment: Deployment;
   peer: Omit<RecoveryPeer, "warn">;
-  host?: Pick<HostBindings, "expires" | "record" | "prompt"> & {
+  host?: Pick<HostBindings, "lifetimeMs" | "record" | "prompt"> & {
     origin: string;
   };
   display(state: RowLocation): void;

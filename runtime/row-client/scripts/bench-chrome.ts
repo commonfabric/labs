@@ -386,9 +386,10 @@ async function viewer(
         if (roster.length !== scenario.users) {
           throw new Error("Unexpected voter count");
         }
-        for (const [index, key] of demo.signers.keys.entries()) {
-          if (!roster.includes(key.did)) {
-            throw new Error("Missing Voter " + (index + 1));
+        for (let index = 0; index < demo.signers.keys.length; index++) {
+          const name = "Voter " + (index + 1);
+          if (!roster.includes(name)) {
+            throw new Error("Missing " + name);
           }
         }
       }

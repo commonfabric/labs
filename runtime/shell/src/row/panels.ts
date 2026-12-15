@@ -34,6 +34,7 @@ import {
 import { type RowLocation, rowLocation } from "./location.ts";
 import { committed, membersPanel } from "./members.ts";
 import { membershipTarget, openDirectory } from "./membership.ts";
+import { proposalsPanel } from "./proposals.ts";
 import { projectedRows } from "./projected-rows.ts";
 
 /** Connects each space under the same device and deployment. */
@@ -117,14 +118,26 @@ function inspect(
 
 /** Offers to instantiate an installed lineage only to owners of an empty space. */
 async function empty(panel: HTMLElement, driver: RowDriver, instance: string) {
-  panel.append(element("h2", "This space is empty"));
+  panel.append(
+    element("h2", "This space has no root instance"),
+    element(
+      "p",
+      "Open an instance directly using its address.",
+    ),
+  );
   const api = await driver.describe(instance);
   if (!api.exports.some((e) => e.name === "lineages")) return;
+  const space = await driver.read(2, { instance }, api);
+  const metadata = space.edits.find((edit) => edit.kind === "update");
+  const root = metadata?.fields.get(2)?.value;
+  if (root?.kind !== "bytes") return;
   const rows = await driver.read(8, { instance }, api);
   for (const edit of rows.edits) {
     if (edit.kind !== "update") continue;
     const lineage = edit.fields.get(1)?.value;
-    if (lineage?.kind !== "bytes") continue;
+    if (
+      lineage?.kind !== "bytes" || lineage.value.toHex() !== root.value.toHex()
+    ) continue;
     action(panel, "Set root " + lineage.value.toHex(), async () => {
       const args = spaceArguments(
         new Map<number, ResultValue>([
@@ -208,6 +221,9 @@ export async function displayPanels(
     " ",
   );
   action(sidebar, "Create a space", create);
+  if (!state.embed && did === principal) {
+    await proposalsPanel(sidebar, device, connection);
+  }
   try {
     const personal = await directory();
     for (const run of await personal.pending()) {

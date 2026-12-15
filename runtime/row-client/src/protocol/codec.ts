@@ -813,14 +813,22 @@ export function queryFields(
 }
 
 /** Checks every known field once, including fields after unknown extensions. */
-export function readQueryFields(r: FrameReader, count: number) {
+export function readQueryFields(
+  r: FrameReader,
+  count: number,
+  optional?: number,
+) {
   const fields = new Map<number, Bytes>();
   const route = r.endMessage((tag, bytes) => {
-    if (tag < 1 || tag > count) return;
+    if (tag !== optional && (tag < 1 || tag > count)) return;
     if (fields.has(tag)) throw new TypeError("Duplicate required field");
     fields.set(tag, bytes);
   });
-  if (fields.size !== count || fields.get(1)?.length !== 4) {
+  if (
+    fields.size !==
+      count + Number(optional !== undefined && fields.has(optional)) ||
+    fields.get(1)?.length !== 4
+  ) {
     throw new TypeError("Invalid required fields");
   }
   const requestId = positive(new FrameReader(fields.get(1)!, "payload").u32());

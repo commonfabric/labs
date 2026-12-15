@@ -1,5 +1,6 @@
 /** Mounts the owner timeline outside the pattern's rendered subtree. */
 
+import { confirmRecovery } from "../trusted/confirmation.ts";
 import type { HistorySession } from "../../demo/history.ts";
 
 /** The relay serializes unsigned positions as decimal strings. */
@@ -197,10 +198,11 @@ export function mountHistory(
       navigator.userActivation.isActive
     ) void run("recover");
   };
-  socket.addEventListener(
-    "close",
-    () => pending?.reject(new Error("History disconnected")),
-  );
+  const review = new AbortController();
+  socket.addEventListener("close", () => {
+    review.abort();
+    pending?.reject(new Error("History disconnected"));
+  });
   const refresh = () => run("refresh");
   void refresh();
   return {
@@ -209,10 +211,11 @@ export function mountHistory(
       const reply = JSON.parse(data);
       if (reply.review) {
         const { space, position } = reply.review;
-        const approved = globalThis.confirm(
-          `Recover space ${space} to #${position}?\nThis restores main for everyone. Branch edits will stay separate.`,
-        );
-        socket.send(approved ? "confirm" : "cancel");
+        confirmRecovery(space, position, review.signal).then((approved) => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(approved ? "confirm" : "cancel");
+          }
+        });
       } else if (reply.error) {
         active = reply.active;
         pending?.reject(new Error(reply.error));

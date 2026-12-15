@@ -49,6 +49,8 @@ pub struct Export {
     pub effects: Vec<String>,
     pub requirements: Vec<String>,
     pub work: WorkCounts,
+    /// READ-19. Only verbs can require a person's evidence.
+    pub needs_person: bool,
     pub callable: Option<Callable>,
 }
 
@@ -71,7 +73,7 @@ pub enum Type {
     Optional(Box<Type>),
 }
 
-fn envelope(kind: u8, seq: Option<u64>, id: u32, fields: &[&[u8]]) -> Option<Vec<u8>> {
+fn envelope(kind: u8, seq: Option<u64>, id: u32, fields: &[Option<&[u8]>]) -> Option<Vec<u8>> {
     if id == 0 || seq == Some(0) {
         return None;
     }
@@ -79,11 +81,12 @@ fn envelope(kind: u8, seq: Option<u64>, id: u32, fields: &[&[u8]]) -> Option<Vec
     if let Some(n) = seq {
         w.u64(n).ok()?;
     }
-    w.len(fields.len() + 1).ok()?;
-    for (i, v) in std::iter::once(id.to_le_bytes().as_slice())
+    w.len(fields.iter().flatten().count() + 1).ok()?;
+    for (i, v) in std::iter::once(Some(id.to_le_bytes().as_slice()))
         .chain(fields.iter().copied())
         .enumerate()
     {
+        let Some(v) = v else { continue };
         w.byte((i + 1) as u8).ok()?;
         w.len(v.len()).ok()?;
         w.bytes(v).ok()?;
@@ -102,7 +105,7 @@ impl Describe {
             DESCRIBE,
             None,
             self.request_id,
-            &[&self.space, &self.instance],
+            &[Some(&self.space), Some(&self.instance)],
         )
     }
 
@@ -313,6 +316,7 @@ impl Export {
             rows,
             event,
             result,
+            needs_person: false,
             callable,
             effects,
             requirements,
@@ -333,20 +337,37 @@ impl Described {
         let mut w = Writer::payload();
         count(&mut w, self.exports.len()).ok()?;
         let mut seen = BTreeSet::new();
+        let mut evidence = Vec::new();
         for export in &self.exports {
+            if export.kind == ExportKind::Verb {
+                evidence.push(u8::from(export.needs_person));
+            } else if export.needs_person {
+                return None;
+            }
             if !seen.insert((export.kind as u8, export.id)) {
                 return None;
             }
             export.write(&mut w).ok()?;
         }
         let body = w.finish();
-        let mut fields = vec![self.lineage.0.as_slice(), &self.plan_hash.0, &body];
-        let encoded;
-        if let Some(entry) = &self.existence {
-            encoded = crate::outcome::encode_label(entry).ok()?;
-            fields.push(&encoded);
-        }
-        envelope(DESCRIBED, Some(self.seq), self.request_id, &fields)
+        let encoded = self
+            .existence
+            .as_ref()
+            .map(crate::outcome::encode_label)
+            .transpose()
+            .ok()?;
+        envelope(
+            DESCRIBED,
+            Some(self.seq),
+            self.request_id,
+            &[
+                Some(&self.lineage.0),
+                Some(&self.plan_hash.0),
+                Some(&body),
+                encoded.as_deref(),
+                (!evidence.is_empty()).then_some(&evidence),
+            ],
+        )
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
@@ -357,7 +378,14 @@ impl Described {
         if seq == 0 {
             return None;
         }
-        let [Some(id), Some(lineage), Some(hash), Some(body), entry] = r.optional_fields().ok()?
+        let [
+            Some(id),
+            Some(lineage),
+            Some(hash),
+            Some(body),
+            entry,
+            evidence,
+        ] = r.optional_fields().ok()?
         else {
             return None;
         };
@@ -367,8 +395,14 @@ impl Described {
         };
         let mut r = Reader::payload(body);
         let mut seen = BTreeSet::new();
+        let mut evidence = evidence.map(Reader::payload);
         let exports = list(&mut r, |r| {
-            let e = Export::read(r)?;
+            let mut e = Export::read(r)?;
+            if e.kind == ExportKind::Verb
+                && let Some(flags) = &mut evidence
+            {
+                e.needs_person = flag(flags)?;
+            }
             if !seen.insert((e.kind as u8, e.id)) {
                 return Err(Error::Encoding);
             }
@@ -376,6 +410,7 @@ impl Described {
         })
         .ok()?;
         r.finish().ok()?;
+        evidence.map(Reader::finish).transpose().ok()?;
         Some(Self {
             seq,
             existence,
