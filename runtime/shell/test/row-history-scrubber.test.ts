@@ -428,16 +428,15 @@ describe("HistoryScrubberController", () => {
         expect(base).toEqual(original);
         const [branch] = await reader.branches();
         const recover = button("Recover to This Point");
-        page.once("dialog", (dialog) => dialog.dismiss());
         await recover.click();
+        const dialog = page.getByRole("dialog");
+        await dialog.getByRole("button", { name: "Cancel" }).click();
         await panel.getByText(/Preview #/).waitFor();
         expect(await main()).toEqual(merged);
-        let prompt = "";
-        page.once("dialog", (dialog) => {
-          prompt = dialog.message();
-          return dialog.accept();
-        });
         await recover.click();
+        await dialog.waitFor();
+        const prompt = await dialog.innerText();
+        await dialog.getByRole("button", { name: "Recover main" }).click();
         await liveHead.waitFor();
         expect(prompt).toContain("position #" + branch.basePosition);
         expect(await main()).toEqual(base);

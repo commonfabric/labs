@@ -61,7 +61,7 @@ const ready = (page: Page) =>
 const text = (page: Page, value: string) =>
   page.getByText(value, { exact: true });
 const area = (page: Page, name: string) =>
-  page.locator(`cf-textarea[aria-label="${name}"] textarea`);
+  page.locator(`[aria-label="${name}"] textarea`);
 
 /** Waits for an interactive view with the expected owner's controls. */
 async function open(page: Page, url?: string) {
@@ -184,13 +184,13 @@ async function exercise(owner: Page, origin: string) {
     await text(owner, drafts[0]).waitFor();
     const recover = "Recover space to this point";
     for (const approve of [false, true]) {
-      const dialog = owner.waitForEvent("dialog");
-      const clicked = click(recover);
-      const prompt = await dialog;
-      expect(prompt.message()).toContain("restores main for everyone");
-      if (approve) await prompt.accept();
-      else await prompt.dismiss();
-      await clicked;
+      await click(recover);
+      const dialog = owner.getByRole("dialog");
+      await dialog.waitFor();
+      expect(await dialog.innerText()).toContain("restores main for everyone");
+      await dialog.getByRole("button", {
+        name: approve ? "Recover main" : "Cancel",
+      }).click();
       await ready(owner);
       if (!approve) await text(peer, drafts[1]).waitFor();
     }

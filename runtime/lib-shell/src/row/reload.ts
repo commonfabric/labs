@@ -37,6 +37,9 @@ export interface Deployment {
   /** Pinned deployment DID. */
   identity: string;
 
+  /** Deployment clock estimate for linking before the first handshake. */
+  now?: () => bigint;
+
   /** Transport for the description and immutable assets. */
   request?: typeof fetch;
 }
@@ -118,15 +121,18 @@ export class RowSession {
   async boot() {
     this.#connecting = true;
     try {
-      this.#store.load();
-      this.#readable = true;
-    } catch (error) {
-      if (!(error instanceof StorageUnavailable)) throw error;
-      // Private browsing can prevent even a read. Retain new actions in memory.
+      try {
+        this.#store.load();
+        this.#readable = true;
+      } catch (error) {
+        if (!(error instanceof StorageUnavailable)) throw error;
+        // Private browsing can prevent even a read. Retain new actions in memory.
+      }
+      await this.#peer.connect(this.#principal);
+      await this.#peer.subscribeFresh();
+    } finally {
+      this.#connecting = false;
     }
-    await this.#peer.connect(this.#principal);
-    await this.#peer.subscribeFresh();
-    this.#connecting = false;
     this.#resend();
   }
 

@@ -124,7 +124,7 @@ export async function withHistoryDemo(
       "--frozen",
       "--platform",
       "browser",
-      "runtime/shell/src/row/history-demo.ts",
+      "runtime/shell/scripts/history-demo.ts",
       "-o",
       join(assets, "main.js"),
     ]);

@@ -78,7 +78,9 @@ pub(crate) fn sink_at(
         }
         SinkClass::Style
             if *datum.value == Value::Undefined
-                || string.as_deref().is_some_and(super::css::safe_style) =>
+                || string
+                    .as_deref()
+                    .is_some_and(commonfabric_core_verify::safe_style) =>
         {
             return Ok(true);
         }

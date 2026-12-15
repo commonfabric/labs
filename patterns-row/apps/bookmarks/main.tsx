@@ -93,7 +93,7 @@ export const Bookmarks = pattern((s: PatternState<BookmarksInput>) => {
                 title="Remove bookmark"
                 aria-label={`Remove ${b.url}`}
                 onClick={() => discard({ bookmark: b })}
-                style="position:absolute;top:4px;right:4px;background:rgba(0,0,0,0.5);color:white;border:none;border-radius:50%;width:24px;height:24px;cursor:pointer;font-size:12px"
+                style="position:absolute;top:4px;right:4px;background-color:rgba(0,0,0,0.5);color:white;border:none;border-radius:50%;width:24px;height:24px;cursor:pointer;font-size:12px"
               >
                 ✕
               </button>

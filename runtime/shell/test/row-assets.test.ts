@@ -143,19 +143,21 @@ async function build(dir: string) {
   });
   expect(result.success, new TextDecoder().decode(result.stderr)).toBe(true);
   const core = new URL("runtime/core/", root);
+  const release = Deno.env.get("CF_ROW_RELEASE");
   await run("cargo", [
     "build",
     "--locked",
-    "--bin",
-    "cf-row",
+    ...(release ? [] : ["--bin", "cf-row"]),
     "--bin",
     "commonfabric-row-server",
     "--bin",
     "commonfabric-compiler",
   ], core);
   const binary = (name: string) =>
-    fromFileUrl(new URL("target/debug/" + name, core));
-  return { assets, binary };
+    name === "cf-row" && release
+      ? release
+      : fromFileUrl(new URL("target/debug/" + name, core));
+  return { assets, binary, release };
 }
 
 type Page = Parameters<Parameters<typeof chrome>[0]>[0];
@@ -190,7 +192,7 @@ interface Deployment {
 async function withPatterns(visit: (deployment: Deployment) => Promise<void>) {
   const dir = await Deno.makeTempDir();
   try {
-    const { assets, binary } = await build(dir);
+    const { assets, binary, release } = await build(dir);
     const cli = binary("cf-row");
     const key = join(dir, "owner.key");
     await run(cli, ["keygen", key]);
@@ -204,7 +206,7 @@ async function withPatterns(visit: (deployment: Deployment) => Promise<void>) {
     ]);
     await withServer(
       cli,
-      ["serve", dir, "--assets", assets],
+      release ? ["serve", dir] : ["serve", dir, "--assets", assets],
       (host) =>
         chrome(async (page) => {
           const base = new URL("http://" + host);

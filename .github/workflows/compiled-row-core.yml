@@ -20,11 +20,16 @@ on:
       - "docs/plans/compiled-row-runtime/**"
       - ".github/workflows/compiled-row-core.yml"
 
+concurrency:
+  group: compiled-row-core-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   rust:
+    timeout-minutes: 60
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -109,6 +114,7 @@ jobs:
           cargo test --locked --workspace --target wasm32-unknown-unknown --lib
 
   browser-and-harness:
+    timeout-minutes: 60
     runs-on: ubuntu-24.04
     steps:
       - *checkout
@@ -160,6 +166,7 @@ jobs:
         run: deno test -A --frozen runtime/cf-harness/src/row-adapter/ --shuffle=$(deno task -q test-seed)
 
   wasm-budget:
+    timeout-minutes: 60
     runs-on: ubuntu-24.04
     defaults:
       run:

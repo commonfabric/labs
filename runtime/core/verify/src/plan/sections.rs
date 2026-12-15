@@ -609,34 +609,32 @@ impl Schema<'_> {
             _ => false,
         };
         require(valid, InvalidTemplate)?;
-        for (name, prop) in props {
+        for name in props.keys() {
             let key = name.index_key();
-            let allowed = match (tag, key) {
-                (_, b"class" | b"id" | b"title" | b"role" | b"aria-label" | b"slot") => true,
+            let allowed = matches!(
+                (tag, key),
                 (
+                    _,
+                    b"class" | b"id" | b"title" | b"role" | b"aria-label" | b"slot"
+                ) | (
                     b"cf-cfc-label",
                     b"value" | b"kind" | b"atom" | b"variant" | b"text" | b"data-cfc-label-surface",
-                ) => true,
-                (b"cf-custody-answer", b"terms" | b"policy" | b"output") => true,
-                (b"cf-cfc-render-boundary", b"maxConfidentiality" | b"value") => true,
-                (b"cf-cfc-authorship", b"avatar") => {
-                    matches!(prop, Attribute::Hole { .. })
-                        || matches!(constant(prop), Some(Constant::Value{value:Literal::String{value},..}) if String::from_utf16(&value.to_utf16()).is_ok_and(|s| safe_preview_url(&s)))
-                }
-                (
-                    b"cf-cfc-authorship",
-                    b"value"
-                    | b"author"
-                    | b"authorName"
-                    | b"badgePlacement"
-                    | b"data-badge-placement"
-                    | b"data-authorship-surface"
-                    | b"verifyTextIntegrity"
-                    | b"allowLiteralText"
-                    | b"requiredTextIntegrity",
-                ) => true,
-                _ => false,
-            };
+                ) | (b"cf-custody-answer", b"terms" | b"policy" | b"output")
+                    | (b"cf-cfc-render-boundary", b"maxConfidentiality" | b"value")
+                    | (
+                        b"cf-cfc-authorship",
+                        b"value"
+                            | b"author"
+                            | b"avatar"
+                            | b"authorName"
+                            | b"badgePlacement"
+                            | b"data-badge-placement"
+                            | b"data-authorship-surface"
+                            | b"verifyTextIntegrity"
+                            | b"allowLiteralText"
+                            | b"requiredTextIntegrity",
+                    )
+            );
             require(allowed, InvalidTemplate)?;
         }
         Ok(())
@@ -680,6 +678,94 @@ impl Schema<'_> {
         Ok(())
     }
 
+    /// Accepts static geometry only. No other template node inherits this namespace.
+    fn static_svg(&self, node: &TemplateNode) -> Check {
+        let children = match node {
+            TemplateNode::Text { value }
+                if value.index_key().iter().all(u8::is_ascii_whitespace) =>
+            {
+                return Ok(());
+            }
+            TemplateNode::Fragment { children } => children,
+            TemplateNode::Element {
+                tag,
+                events,
+                attributes,
+                children,
+            } if events.is_empty()
+                && matches!(
+                    tag.index_key(),
+                    b"svg"
+                        | b"g"
+                        | b"path"
+                        | b"circle"
+                        | b"rect"
+                        | b"line"
+                        | b"polyline"
+                        | b"polygon"
+                        | b"ellipse"
+                ) =>
+            {
+                for (name, attribute) in attributes {
+                    let Attribute::Constant { value } = attribute else {
+                        return Err(InvalidTemplate);
+                    };
+                    let Constant::Value { value, .. } = self.constant(*value)? else {
+                        return Err(InvalidTemplate);
+                    };
+                    let text = literal_text(value).ok_or(InvalidTemplate)?;
+                    let numeric = |s: &str| s.parse::<f64>().is_ok_and(f64::is_finite);
+                    let valid = match name.index_key() {
+                        b"aria-hidden" => matches!(text.as_str(), "true" | "false"),
+                        b"fill" | b"stroke" => {
+                            !text.is_empty()
+                                && (text.bytes().all(|b| b.is_ascii_alphabetic())
+                                    || text.strip_prefix('#').is_some_and(|v| {
+                                        matches!(v.len(), 3 | 4 | 6 | 8)
+                                            && v.bytes().all(|b| b.is_ascii_hexdigit())
+                                    }))
+                        }
+                        b"stroke-linecap" => matches!(text.as_str(), "butt" | "round" | "square"),
+                        b"stroke-linejoin" => matches!(text.as_str(), "round" | "bevel" | "miter"),
+                        b"opacity" => text.parse::<f64>().is_ok_and(|v| (0.0..=1.0).contains(&v)),
+                        b"viewBox" | b"points" => {
+                            let mut values = text
+                                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                                .filter(|v| !v.is_empty());
+                            let n = values.clone().count();
+                            (if name.index_key() == b"viewBox" {
+                                n == 4
+                            } else {
+                                n > 0 && n.is_multiple_of(2)
+                            }) && values.all(numeric)
+                        }
+                        b"d" => {
+                            text.starts_with(['M', 'm'])
+                                && text.bytes().all(|b| {
+                                    b.is_ascii_whitespace()
+                                        || b"MmZzLlHhVvCcSsQqTtAaEe0123456789.,+-".contains(&b)
+                                })
+                        }
+                        b"width" | b"height" | b"cx" | b"cy" | b"r" | b"rx" | b"ry" | b"x"
+                        | b"y" | b"x1" | b"x2" | b"y1" | b"y2" | b"stroke-width" => numeric(
+                            text.strip_suffix('%')
+                                .or_else(|| text.strip_suffix("px"))
+                                .unwrap_or(&text),
+                        ),
+                        _ => false,
+                    };
+                    require(valid, InvalidTemplate)?;
+                }
+                children
+            }
+            _ => return Err(InvalidTemplate),
+        };
+        for child in children {
+            self.static_svg(child)?;
+        }
+        Ok(())
+    }
+
     fn template_node(
         &self,
         template: &TemplateDef,
@@ -704,6 +790,14 @@ impl Schema<'_> {
                 events,
                 ..
             } => {
+                if tag.index_key() == b"svg" {
+                    return self.static_svg(node);
+                }
+                let native = node.uses_native_properties();
+                require(allowed_tag(tag, native), InvalidTemplate)?;
+                if tag.index_key() == b"cf-iframe" {
+                    require(attributes.is_empty(), InvalidTemplate)?;
+                }
                 for (name, event) in events {
                     self.event_binding(template, event, row, bound)?;
                     if name.index_key() == b"cf-selection-change" {
@@ -735,7 +829,6 @@ impl Schema<'_> {
                     }
                 }
                 let editor = self.editor(node);
-                let native = node.uses_native_properties();
                 let cfc = [
                     b"cf-cfc-label".as_slice(),
                     b"cf-cfc-authorship",
@@ -790,19 +883,10 @@ impl Schema<'_> {
                     }
                     match attribute {
                         Attribute::Constant { value } => {
-                            self.value_constant(*value)?;
-                            if tag.index_key().eq_ignore_ascii_case(b"cf-link-preview")
-                                && name.index_key().eq_ignore_ascii_case(b"url")
-                            {
-                                require(
-                                    matches!(
-                                        self.plan.constants.get(value.0 as usize),
-                                        Some(Constant::Value { value: Literal::String { value }, .. })
-                                            if String::from_utf16(&value.to_utf16()).is_ok_and(|s| safe_preview_url(&s))
-                                    ),
-                                    InvalidTemplate,
-                                )?;
-                            }
+                            let Constant::Value { value, .. } = self.constant(*value)? else {
+                                return Err(InvalidConstant);
+                            };
+                            require(constant_sink(tag, name, value, native), InvalidTemplate)?;
                         }
                         Attribute::Hole { hole } => {
                             let id = *hole;
@@ -1575,6 +1659,60 @@ pub(super) fn instruction_site<'a>(
         .operation)
 }
 
+/// Accepts the renderer's HTML surface and declared row components. SVG
+/// uses its own grammar because it changes the namespace of its children.
+fn allowed_tag(tag: &Text, native: bool) -> bool {
+    const HTML: &str = "
+        a abbr address area article aside audio b bdi bdo blockquote br button canvas caption
+        cite code col colgroup data datalist dd del details dfn dialog div dl dt em fieldset
+        figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr i img input ins kbd
+        label legend li main map mark menu meter nav ol optgroup option output p picture pre
+        progress q rp rt ruby s samp search section select selectedcontent slot small source
+        span strong sub summary sup table tbody td template textarea tfoot th thead time tr
+        track u ul var video wbr
+    ";
+    const COMPONENTS: &str = "
+        cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
+        cf-cfc-render-boundary cf-checkbox cf-code-editor cf-copy-button cf-custody-answer
+        cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-hstack cf-iframe cf-image-input
+        cf-input cf-link-preview cf-markdown cf-message-input cf-pattern-install
+        cf-profile-badge cf-render cf-screen cf-select cf-submit-input cf-tab cf-tab-list
+        cf-tab-panel cf-tabs cf-tags cf-textarea cf-theme cf-vstack
+    ";
+    let names = if native { HTML } else { COMPONENTS };
+    names
+        .split_ascii_whitespace()
+        .any(|name| name.as_bytes() == tag.index_key())
+}
+
+fn literal_text(value: &Literal) -> Option<String> {
+    let Literal::String { value } = value else {
+        return None;
+    };
+    String::from_utf16(&value.to_utf16()).ok()
+}
+
+fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool {
+    let Some(sink) = destination(name) else {
+        return false;
+    };
+    if !attribute_sink(tag, name, &sink, native) {
+        return false;
+    }
+    if !native
+        && (name.index_key().eq_ignore_ascii_case(b"url")
+            || name.index_key().eq_ignore_ascii_case(b"avatar"))
+    {
+        return literal_text(value).is_some_and(|s| safe_preview_url(&s));
+    }
+    match sink {
+        SinkClass::Style => literal_text(value).is_some_and(|s| crate::safe_style(&s)),
+        SinkClass::Url => literal_text(value).is_some_and(|s| safe_url(&s)),
+        SinkClass::Attribute => true,
+        _ => false,
+    }
+}
+
 /// Matches the browser renderer's restrictions on named component properties.
 pub fn safe_property(name: &Text) -> bool {
     matches!(destination(name), Some(SinkClass::Attribute))
@@ -1584,13 +1722,7 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
     let Some(expected) = destination(name) else {
         return false;
     };
-    if (tag.index_key().eq_ignore_ascii_case(b"form")
-        && name.index_key().eq_ignore_ascii_case(b"action"))
-        || ([b"input".as_slice(), b"button"]
-            .iter()
-            .any(|t| tag.index_key().eq_ignore_ascii_case(t))
-            && name.index_key().eq_ignore_ascii_case(b"formaction"))
-    {
+    if tag.index_key() == b"form" && name.index_key().eq_ignore_ascii_case(b"action") {
         return false;
     }
     if let SinkClass::ComponentProperty { property } = sink {
@@ -1645,13 +1777,13 @@ fn destination(name: &Text) -> Option<SinkClass> {
         b"srcset",
         b"textcontent",
         b"form",
+        b"formaction",
     ];
     const URLS: &[&[u8]] = &[
         b"action",
         b"background",
         b"cite",
         b"data",
-        b"formaction",
         b"href",
         b"longdesc",
         b"manifest",
@@ -1715,6 +1847,9 @@ fn checked_url(text: &str, preview: bool) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if preview {
+        return text.starts_with("https://") && public_authority(authority);
+    }
     let host = if let Some((host, port)) = authority.split_once(':') {
         if port.parse::<u16>().is_err() {
             return false;
@@ -1727,4 +1862,69 @@ fn checked_url(text: &str, preview: bool) -> bool {
         !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     }) && (host.parse::<std::net::Ipv4Addr>().is_ok()
         || host.ends_with(|c: char| c.is_ascii_alphabetic()))
+}
+
+/// Checks the written authority. A fetcher must also check resolved addresses
+/// and each redirect before connecting.
+fn public_authority(authority: &str) -> bool {
+    let port =
+        |s: &str| s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok_and(|n| n != 0);
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((address, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        if !suffix.is_empty() && !suffix.strip_prefix(':').is_some_and(port) {
+            return false;
+        }
+        let Ok(ip) = address.parse::<std::net::Ipv6Addr>() else {
+            return false;
+        };
+        let [a, b, ..] = ip.segments();
+        // Global unicast, excluding special-purpose, documentation and transition prefixes.
+        return (0x2000..=0x3fff).contains(&a)
+            && !matches!(
+                (a, b),
+                (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
+            );
+    }
+    let host = match authority.split_once(':') {
+        Some((host, p)) if port(p) => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return !(ip.is_private()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_documentation()
+            || matches!(
+                ip.octets(),
+                [0 | 224.., ..]
+                    | [100, 64..=127, ..]
+                    | [192, 0, 0, _]
+                    | [192, 88, 99, _]
+                    | [198, 18 | 19, ..]
+            ));
+    }
+    // A DNS suffix beginning with a letter excludes alternate numeric IPv4 forms.
+    let Some((_, suffix)) = host.rsplit_once('.') else {
+        return false;
+    };
+    const PRIVATE_SUFFIXES: &[&str] = &[
+        ".local",
+        ".localhost",
+        ".internal",
+        ".lan",
+        ".home",
+        ".arpa",
+    ];
+    !PRIVATE_SUFFIXES.iter().any(|s| host.ends_with(s))
+        && suffix.starts_with(|c: char| c.is_ascii_alphabetic())
+        && host.len() <= 253
+        && host.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }

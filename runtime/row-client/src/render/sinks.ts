@@ -116,6 +116,98 @@ const SAFE_PROPERTIES = new Set([
   "selected",
   "value",
 ]);
+// Only data properties exposed by the row component table can use the
+// default writer. Guest capabilities belong to the trusted host.
+const componentProperties = new Map<string, readonly string[]>([
+  ["cf-avatar", "alt name size".split(" ")],
+  ["cf-badge", "color removable size variant".split(" ")],
+  ["cf-button", "color disabled name outline size type variant".split(" ")],
+  ["cf-card", "clickable".split(" ")],
+  ["cf-cell-link", "cell label link spaceName static".split(" ")],
+  [
+    "cf-cfc-authorship",
+    "allowLiteralText author authorName avatar badgePlacement requiredTextIntegrity value verifyTextIntegrity"
+      .split(" "),
+  ],
+  ["cf-cfc-label", "atom kind text value variant".split(" ")],
+  ["cf-cfc-render-boundary", "maxConfidentiality value".split(" ")],
+  ["cf-checkbox", "checked disabled indeterminate".split(" ")],
+  [
+    "cf-code-editor",
+    "disabled highlights language lineNumbers placeholder readonly value wordWrap"
+      .split(" "),
+  ],
+  [
+    "cf-copy-button",
+    "disabled feedbackDuration iconOnly size text variant".split(" "),
+  ],
+  ["cf-custody-answer", "output policy terms".split(" ")],
+  ["cf-drag-source", "cell disabled type".split(" ")],
+  ["cf-drop-zone", "accept".split(" ")],
+  ["cf-empty-state", "message".split(" ")],
+  [
+    "cf-fab",
+    "expanded messages pending pinCount placeholder position previewMessage variant"
+      .split(" "),
+  ],
+  [
+    "cf-hstack",
+    "align gap justify padding pb pl pr pt px py reverse wrap".split(" "),
+  ],
+  [
+    "cf-image-input",
+    "buttonText disabled includeData maxImages maxSizeBytes multiple previewSize removable showPreview size variant"
+      .split(" "),
+  ],
+  [
+    "cf-input",
+    "accept autocomplete autofocus disabled error inputmode length list max maxlength min minlength multiple name pattern placeholder readonly required showValidation size spellcheck step timingDelay timingStrategy type validationPattern value"
+      .split(" "),
+  ],
+  ["cf-link-preview", "url".split(" ")],
+  ["cf-markdown", "compact content streaming variant".split(" ")],
+  [
+    "cf-message-input",
+    "appearance buttonText disabled name placeholder size value".split(" "),
+  ],
+  [
+    "cf-pattern-install",
+    "author destinationName disabled patternId patternTitle".split(" "),
+  ],
+  [
+    "cf-profile-badge",
+    "fallbackName noNavigate profile showName size variant".split(" "),
+  ],
+  ["cf-render", "cell variant".split(" ")],
+  ["cf-screen", "scrollable".split(" ")],
+  [
+    "cf-select",
+    "disabled items multiple name placeholder required size value visibleRows"
+      .split(" "),
+  ],
+  [
+    "cf-submit-input",
+    "buttonText disabled initialValue multiline placeholder rows value".split(
+      " ",
+    ),
+  ],
+  ["cf-tab", "disabled selected value".split(" ")],
+  ["cf-tab-list", "orientation variant".split(" ")],
+  ["cf-tab-panel", "value".split(" ")],
+  ["cf-tabs", "orientation value".split(" ")],
+  ["cf-tags", "readonly tags".split(" ")],
+  [
+    "cf-textarea",
+    "autoResize autocomplete autofocus cols disabled error maxlength minlength name placeholder readonly required resize rows size spellcheck timingDelay timingStrategy value wrap"
+      .split(" "),
+  ],
+  ["cf-theme", "theme".split(" ")],
+  [
+    "cf-vstack",
+    "align gap justify padding pb pl pr pt px py reverse wrap".split(" "),
+  ],
+]);
+
 const BLOCKED_PROPERTIES = new Set([
   "__proto__",
   "constructor",
@@ -282,6 +374,7 @@ function propertyWriter(
   registry: ComponentBindingRegistry | undefined,
   component: boolean,
 ): Writer {
+  if (element.localName === "cf-iframe") return { write: () => false };
   if (component && element.localName === "cf-tabs" && property === "$value") {
     property = "value";
   }
@@ -311,16 +404,28 @@ function propertyWriter(
     URL_ATTRIBUTES.has(lower) || isFormDestination(element.localName, lower)
   ) return { write: () => false };
 
-  // Hyphenated ARIA names are attributes even on custom elements.
-  if (component && lower.startsWith("aria-")) {
+  // Preserve the editor's title binding before falling back to HTML metadata.
+  if (element.localName === "cf-code-editor" && property === "title") {
+    const title = registry?.bindProperty?.(element, property);
+    if (title) return bindingWriter(title);
+  }
+  if (
+    component && (lower.startsWith("aria-") ||
+      (lower.startsWith("data-") && !lower.startsWith("data-ui-")) ||
+      lower === "id" || lower === "title" || lower === "role")
+  ) {
     return {
       write: (value) => writeAttribute(element, lower, value, "Attribute"),
     };
   }
   const binding = registry?.bindProperty?.(element, property);
   if (binding) return bindingWriter(binding);
-  const custom = component && element.localName.includes("-");
-  if (!custom && !SAFE_PROPERTIES.has(property)) return { write: () => false };
+  const custom = element.localName.includes("-");
+  const allowed = custom
+    ? component &&
+      componentProperties.get(element.localName)?.includes(property)
+    : SAFE_PROPERTIES.has(property);
+  if (!allowed) return { write: () => false };
   const existed = property in element;
   const initial = Reflect.get(element, property);
   if (typeof initial === "function") return { write: () => false };

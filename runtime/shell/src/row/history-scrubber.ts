@@ -17,6 +17,7 @@ import {
   RowUnavailable,
   type SpaceBranch,
 } from "../../../row-client/src/driver/mod.ts";
+import { confirmRecovery } from "../../../row-client/src/trusted/confirmation.ts";
 
 /** Operations used by the toolbar on the same session as the app. */
 type Client = Pick<
@@ -535,22 +536,24 @@ export async function mountHistoryScrubber(
   button("live").onclick = () => run(controller.live());
   button("merge").onclick = () => run(controller.merge());
   button("discard").onclick = () => run(controller.discard());
+  const review = new AbortController();
   button("recover").onclick = (event) => {
     if (
       !event.isTrusted || document.defaultView !== globalThis.top ||
       !navigator.userActivation.isActive
     ) return;
-    run(controller.recover((space, position) =>
-      globalThis.confirm(
-        `Recover main to position #${position}?\n\nSpace ${space}\nThis restores the space for everyone. Changes on this branch will not be applied.`,
-      )
-    ));
+    run(
+      controller.recover((space, position) =>
+        confirmRecovery(space, position, review.signal)
+      ),
+    );
   };
   parent.append(host);
   controller.addEventListener("change", render);
   async function unmount() {
     globalThis.removeEventListener("pagehide", leave);
     controller.removeEventListener("change", render);
+    review.abort();
     host.remove();
     await controller.disconnect();
   }

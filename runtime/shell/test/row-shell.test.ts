@@ -148,7 +148,7 @@ function browser(href = "https://shell.invalid/") {
 }
 
 /** Links the shell and exposes only the authenticator prompt count and public records. */
-async function linked() {
+async function linked(now = () => BigInt(Date.now())) {
   const root = new SigningKey(new Uint8Array(32).fill(67));
   let prompts = 0;
   let text = "";
@@ -161,7 +161,7 @@ async function linked() {
     records.push(statement);
     return Promise.resolve();
   };
-  const expires = BigInt(Date.now() + 60000);
+  const expires = now() + 60_000n;
   const device = await DeviceIdentity.link(
     {
       getItem: () => text,
@@ -172,6 +172,7 @@ async function linked() {
     prompt,
     expires,
     record,
+    now,
   );
   return {
     device,
@@ -214,11 +215,13 @@ function invitations() {
 
 describe("Row shell browser", () => {
   it("accepts navigation and returns only a confirmed, scoped delegation to a proven host key (T-IDENT-9)", async () => {
-    const identity = await linked();
+    let now = BigInt(Date.now());
+    const identity = await linked(() => now);
     using page = browser();
     const visits: string[] = [];
     const bindings = {
       ...identity,
+      lifetimeMs: 10_000n,
       navigate: (value: string) => visits.push(value),
     };
     const host = hostChannel(origin, bindings);
@@ -257,10 +260,13 @@ describe("Row shell browser", () => {
     expect(await hostChannel(origin, bindings).receive(request)).toEqual({
       kind: "refused",
     });
+    now += 15_000n;
     const pending = host.receive(request);
     const modal = await page.shown;
-    expect(modal.children[1].textContent).toContain(external.did);
-    expect(modal.children[1].textContent).toContain(space);
+    expect(modal.children[1].textContent).toContain(origin);
+    expect(modal.children[1].textContent).toContain(space.slice(-10));
+    expect(modal.children[1].textContent).toContain("10 seconds");
+    expect(modal.children[1].textContent).not.toContain("did:peer:");
     const confirm = modal.children[3];
     confirm.onclick!({ isTrusted: false });
     page.activation.isActive = false;
@@ -269,6 +275,7 @@ describe("Row shell browser", () => {
     expect(identity.prompts).toBe(1);
     expect(identity.records).toHaveLength(1);
     page.activation.isActive = true;
+    now += 15_000n;
     confirm.onclick!({ isTrusted: true });
     const reply = await pending;
     if (reply.kind !== "delegation") throw new Error("Expected a delegation");
@@ -280,11 +287,13 @@ describe("Row shell browser", () => {
     expect(reply.statement.toHex().includes("43".repeat(32))).toBe(false);
     const link = decodeDelegation(reply.statement);
     expect(link.issuer).toBe(identity.device.principal);
+    expect(link.notBefore).toBe(now);
+    expect(link.expires).toBe(now + 10_000n);
     const checked = verifyChain(
       [link],
       external.did,
       undefined,
-      BigInt(Date.now()),
+      now,
       () => false,
     );
     expect(checked.actsFor).toBe(true);
