@@ -5,8 +5,8 @@ use std::path::Path;
 
 use harness_records::{
     Class, Decision, Disposition, EffectClass, EnforcementMode, EventBody, HandleSource, ModelView,
-    ParentRef, ProfileChoice, ProfileName, PromptPart, PromptRole, RunOutcome, SessionId,
-    SnapshotProfile, Span, Subject, ToolDescriptor, ToolEffect, ToolOutcome, Verdict,
+    ParentRef, ProfileChoice, ProfileName, ProfileOwed, PromptPart, PromptRole, RunOutcome,
+    SessionId, SnapshotProfile, Span, Subject, ToolDescriptor, ToolEffect, ToolOutcome, Verdict,
     event::{ChildCompleted, ChildStarted},
     run::ChildRecord,
 };
@@ -20,6 +20,7 @@ use crate::{
     owed_to_records::{DelegateInput, class},
     provider::Reference,
     run::{Grant, Run, last_report, terminal},
+    schema_check,
     session::{Draft, OpenRequest, TurnStart, enforcing},
 };
 
@@ -27,6 +28,7 @@ const NO_SUCH_PROFILE: &str = "This session's profile names no child profile of 
 const NOT_WITHIN: &str = "The child's profile is not within the bounds of this session.";
 const NOT_STARTED: &str = "The child run could not be started.";
 const TOO_LARGE: &str = "What the child run returned is larger than its bound.";
+const NO_MATCH: &str = "What the child run returned does not match the schema of its return.";
 
 /// A child run that a `delegate` call has passed its checks for, and that
 /// has not started.
@@ -418,11 +420,29 @@ impl Run {
             return Err(Stop::Cancel);
         }
 
+        // The return is checked against the schema the child's profile
+        // states for it, whatever the child's own run checked (AGENT-42).
+        let schema = stored
+            .snapshot
+            .profile
+            .owes
+            .iter()
+            .find_map(|owed| match owed {
+                ProfileOwed::Result { schema } => Some(schema),
+                ProfileOwed::Receipt { .. } => None,
+            });
         Ok(match report.outcome {
             RunOutcome::Completed { result, message } => {
                 let size = message.as_ref().map_or(0, String::len)
                     + result.as_ref().map_or(0, |result| result.to_string().len());
-                if size as u64 > self.h.setup().options.child_return_bytes {
+                let matches = schema.is_none_or(|schema| {
+                    result
+                        .as_ref()
+                        .is_some_and(|result| schema_check::check(schema, result).is_ok())
+                });
+                if !matches {
+                    Performed::Shown(Shown::failed(Class::invalid(), false, NO_MATCH))
+                } else if size as u64 > self.h.setup().options.child_return_bytes {
                     Performed::Shown(Shown::failed(Class::invalid(), false, TOO_LARGE))
                 } else {
                     // The return carries the child's conversation label, and
