@@ -164,34 +164,79 @@ pub(crate) fn substitute(
     let scrub = |text: &mut String| {
         for (identifier, replacement) in &replacements {
             if text.contains(identifier) {
-                *text = text.replace(identifier, replacement);
+                *text = replace_whole(text, identifier, replacement);
             }
         }
     };
     scrub(&mut text);
     if let Some(fields) = &mut fields {
-        scrub_value(fields, &scrub);
+        scrub_value(fields, &scrub)?;
     }
     Ok(Substituted { text, fields })
 }
 
-fn scrub_value(value: &mut Value, scrub: &impl Fn(&mut String)) {
+/// Whether `character` can be part of an identity, so that an identity
+/// next to it is part of a longer one.
+fn in_identity(character: char) -> bool {
+    character.is_alphanumeric()
+}
+
+/// `text` with each whole occurrence of `identifier` replaced: one not
+/// preceded or followed by a character that would make it part of a longer
+/// identity, such as `of:abc123` inside `of:abc1234` (AGENT-32). An edge of
+/// `identifier` that is itself no such character, such as a final `/`, is
+/// whole whatever is next to it.
+fn replace_whole(text: &str, identifier: &str, replacement: &str) -> String {
+    let joins_before = identifier.chars().next().is_some_and(in_identity);
+    let joins_after = identifier.chars().next_back().is_some_and(in_identity);
+    let mut replaced = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, _) in text.match_indices(identifier) {
+        if start < copied {
+            continue;
+        }
+        let end = start + identifier.len();
+        let longer_before =
+            joins_before && text[..start].chars().next_back().is_some_and(in_identity);
+        let longer_after = joins_after && text[end..].chars().next().is_some_and(in_identity);
+        if longer_before || longer_after {
+            continue;
+        }
+        replaced.push_str(&text[copied..start]);
+        replaced.push_str(replacement);
+        copied = end;
+    }
+    replaced.push_str(&text[copied..]);
+    replaced
+}
+
+/// Scrubs every string of `value`, member names included. Two members
+/// whose names are one name once scrubbed fail the mediation: neither is
+/// dropped for the other.
+fn scrub_value(value: &mut Value, scrub: &impl Fn(&mut String)) -> Result<(), String> {
     match value {
         Value::String(text) => scrub(text),
-        Value::Array(items) => items.iter_mut().for_each(|item| scrub_value(item, scrub)),
+        Value::Array(items) => {
+            for item in items {
+                scrub_value(item, scrub)?;
+            }
+        }
         Value::Object(members) => {
-            let scrubbed = std::mem::take(members)
-                .into_iter()
-                .map(|(mut name, mut member)| {
-                    scrub(&mut name);
-                    scrub_value(&mut member, scrub);
-                    (name, member)
-                })
-                .collect();
+            let mut scrubbed = serde_json::Map::new();
+            for (mut name, mut member) in std::mem::take(members) {
+                scrub(&mut name);
+                scrub_value(&mut member, scrub)?;
+                if scrubbed.insert(name, member).is_some() {
+                    return Err(
+                        "two fields have one name once their identifiers are removed".into(),
+                    );
+                }
+            }
             *members = scrubbed;
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// A reference position of an input, found.
@@ -277,6 +322,88 @@ mod tests {
             substituted.fields,
             Some(json!({ "row": "h_1", "note": "see h_1", "h_1": ["[removed]"] }))
         );
+    }
+
+    /// The view of a text and a field that each hold `text`.
+    fn plain(text: &str) -> ModelView {
+        ModelView {
+            text: vec![Span::Text(text.into())],
+            fields: Some(json!({ "note": text })),
+            field_referents: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn agent_32_an_identity_inside_a_longer_one_is_text() {
+        let substituted = substitute(
+            &plain("of:abc1234 and xof:abc123 and of:abc123"),
+            &[referent("of:abc123", None)],
+            &[Handle("h_1".into())],
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(substituted.text, "of:abc1234 and xof:abc123 and h_1");
+        assert_eq!(
+            substituted.fields,
+            Some(json!({ "note": "of:abc1234 and xof:abc123 and h_1" }))
+        );
+    }
+
+    #[test]
+    fn agent_32_a_listed_identity_never_survives_next_to_punctuation_quotes_or_slashes() {
+        for around in [
+            "{}", "\"{}\"", "'{}'", "({})", "[{}]", "<{}>", "{},", "{}.", "{}:", "{};", "/{}",
+            "{}/", "{}/x", "x/{}", "see {}", "{} here", "\n{}\n", "`{}`", "{}?", "{}-", "-{}",
+            "_{}", "{}_",
+        ] {
+            let text = around.replace("{}", "of:abc123");
+            let substituted = substitute(
+                &plain(&text),
+                &[referent("of:abc123", Some("did:key:space"))],
+                &[Handle("h_1".into())],
+                &["/work/out/"],
+                &[],
+            )
+            .unwrap();
+            assert!(!substituted.text.contains("of:abc123"), "{text}");
+            assert!(substituted.text.contains("h_1"), "{text}");
+            let fields = substituted.fields.unwrap().to_string();
+            assert!(!fields.contains("of:abc123"), "{text}");
+        }
+        // A locator whose last character is no part of an identity is
+        // replaced whatever follows it.
+        let substituted = substitute(
+            &plain("kept at /work/out/x"),
+            &[],
+            &[],
+            &["/work/out/"],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(substituted.text, "kept at [removed]x");
+    }
+
+    #[test]
+    fn agent_32_two_fields_whose_names_become_one_fail_the_mediation() {
+        let view = ModelView {
+            text: Vec::new(),
+            fields: Some(json!({ "https://a.example": 1, "https://b.example": 2 })),
+            field_referents: Vec::new(),
+            attachments: Vec::new(),
+        };
+
+        let failed = substitute(
+            &view,
+            &[],
+            &[],
+            &["https://a.example", "https://b.example"],
+            &[],
+        );
+
+        assert!(failed.is_err());
     }
 
     #[test]
