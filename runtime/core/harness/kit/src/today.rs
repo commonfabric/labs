@@ -642,7 +642,7 @@ impl TodaySession {
         };
         let mut policy = self.policy.clone();
         match &part.evidence {
-            Some(Evidence::Kit { subject }) => {
+            Some(Evidence::Kit { subject, .. }) => {
                 policy["promptSlot"] = json!({
                     "type": PROMPT_SLOT_BOUND,
                     "source": "harness-kit",

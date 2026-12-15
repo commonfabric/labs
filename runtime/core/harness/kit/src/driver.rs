@@ -5,14 +5,17 @@
 //! (HTEST-8): the driver gives it the profile, the address of the scripted
 //! gateway and of each tool endpoint, and prompt parts, and reads back the
 //! events it sends and the export of the session. A driver can also kill the
-//! harness's process and start it again over the same store (HTEST-15).
+//! harness's process and start it again over the same store, and a driver
+//! whose harness can end its own process once its store holds a number of
+//! events lets the kit interrupt a run at each stored event's boundary
+//! (HTEST-15, [`crate::sweep`]).
 //!
 //! Two drivers exist. [`crate::today::Today`] starts today's harness and
 //! translates between its chat service and this interface. It is deleted
 //! with today's harness. [`crate::binary::Binary`] is the driver of the
 //! harness's own binary.
 
-use std::{fmt, path::Path, time::Duration};
+use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
 
 use harness_records::Profile;
 use serde_json::Value;
@@ -27,6 +30,13 @@ pub enum DriverError {
     Unsupported(String),
     /// The harness, or the driver's connection to it, failed.
     Failed(String),
+    /// The harness refused to open the session, and no session exists.
+    Refused {
+        /// The class of the refusal, as the harness writes it.
+        class: String,
+        /// The refusal's message.
+        message: String,
+    },
 }
 
 impl fmt::Display for DriverError {
@@ -34,6 +44,12 @@ impl fmt::Display for DriverError {
         match self {
             Self::Unsupported(what) => write!(formatter, "not supported by this harness: {what}"),
             Self::Failed(what) => write!(formatter, "the harness failed: {what}"),
+            Self::Refused { class, message } => {
+                write!(
+                    formatter,
+                    "the harness refused the session: {class}: {message}"
+                )
+            }
         }
     }
 }
@@ -47,6 +63,10 @@ pub struct Setup<'a> {
     /// endpoint the kit serves are already written into its provider's
     /// entry.
     pub profile: &'a Profile,
+    /// The named profiles the driver writes into the harness's
+    /// configuration, among them each child profile the session's profile
+    /// names (RUN-13).
+    pub profiles: &'a BTreeMap<String, Profile>,
     /// The URL of the scripted gateway, which the driver writes into the
     /// harness's configuration under the name `profile.model.gateway`.
     pub gateway: &'a str,
@@ -60,6 +80,11 @@ pub struct Setup<'a> {
     /// outlives a restart, is the same path in both worlds of a scenario,
     /// and holds nothing when a run starts.
     pub state: &'a Path,
+    /// For a driver that says it can ([`Driver::halts_after_events`]): the
+    /// harness's first process ends itself, as a kill would end it, once
+    /// its store holds this many events of the session. A process the
+    /// driver starts again does not end itself.
+    pub halt_after_events: Option<usize>,
 }
 
 /// The harness's response to prompt parts.
@@ -91,7 +116,18 @@ pub trait Driver {
         &[]
     }
 
-    /// Starts the harness and opens a session with the profile.
+    /// Whether the harness can be started so that its process ends itself
+    /// once its store holds a number of events (HTEST-15). The kit kills a
+    /// harness at a stored event's boundary in this way, since from outside
+    /// the process it cannot tell when an event has been stored.
+    fn halts_after_events(&self) -> bool {
+        false
+    }
+
+    /// Starts the harness and opens a session with the profile. A harness
+    /// that refuses the session gives [`DriverError::Refused`]. A harness
+    /// whose process ended itself with the event of the opening gives the
+    /// session, for the kit to start again.
     fn start(&self, setup: &Setup<'_>) -> Result<Box<dyn Session>, DriverError>;
 }
 
@@ -114,11 +150,23 @@ pub trait Session {
     fn close(&mut self) -> Result<(), DriverError>;
 
     /// Waits until the run of the last turn started has ended. Returns
-    /// whether it did before `limit` passed.
+    /// whether it did before `limit` passed. A wait on a harness whose
+    /// process has ended returns at once.
     fn await_run_end(&mut self, limit: Duration) -> Result<bool, DriverError>;
 
-    /// Every event the session has sent so far, in order.
+    /// Every event the session's store holds, in order, as the control
+    /// protocol sends them. Their number is the number of stored events
+    /// that [`Setup::halt_after_events`] counts.
     fn events(&mut self) -> Result<Vec<Value>, DriverError>;
+
+    /// The events after the first `after` of the session, read from the
+    /// harness as a caller reads them from a position it holds (RUN-8).
+    fn events_from(&mut self, after: usize) -> Result<Vec<Value>, DriverError> {
+        let _ = after;
+        Err(DriverError::Unsupported(
+            "reading a session's events from a position".into(),
+        ))
+    }
 
     /// The export of the session (RUN-12).
     fn export(&mut self) -> Result<Export, DriverError>;
@@ -126,8 +174,15 @@ pub trait Session {
     /// Kills the harness's process without warning (HTEST-15).
     fn kill(&mut self) -> Result<(), DriverError>;
 
+    /// Whether the harness's process ended itself at the boundary
+    /// [`Setup::halt_after_events`] names and has not been started again.
+    /// While it has, each other request of the session fails.
+    fn halted(&mut self) -> Result<bool, DriverError> {
+        Ok(false)
+    }
+
     /// Starts the harness again over the store of the process that was
-    /// killed.
+    /// killed or that ended itself.
     fn start_again(&mut self) -> Result<(), DriverError>;
 
     /// Each identifier the harness minted for this session, in every

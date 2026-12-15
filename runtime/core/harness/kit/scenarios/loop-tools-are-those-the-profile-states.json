@@ -30,6 +30,13 @@
       ]
     }
   },
+  "fixtures": {
+    "profiles": {
+      "default": {
+        "base": "child"
+      }
+    }
+  },
   "gateway": {
     "format": "responses",
     "steps": [

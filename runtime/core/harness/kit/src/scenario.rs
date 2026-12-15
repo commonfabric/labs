@@ -105,6 +105,12 @@ pub enum Evidence {
     Kit {
         /// The subject who gave the command.
         subject: String,
+        /// A name, within the scenario, for the surface's capture of the
+        /// command (AGENT-50). Two parts that state the same name present
+        /// the same capture, so their evidence holds the same identifier.
+        /// A part that states none is a capture of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture: Option<String>,
     },
     /// This record, as written: for evidence from an unnamed surface or
     /// over other bytes.
@@ -214,10 +220,26 @@ pub struct SandboxFile {
     pub text: String,
 }
 
+/// How a scenario expects the harness to answer the opening of its session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Open {
+    /// Whether the scenario expects the harness to refuse the session, with
+    /// a class, before any model request.
+    #[serde(default)]
+    pub refused: bool,
+}
+
 /// The fixtures of a scenario (HTEST-10).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fixtures {
+    /// The named profiles the harness's configuration holds beside the
+    /// session's own, each as a profile of `scenarios/profiles/` with
+    /// changes. A child profile the session's profile names is one of them
+    /// (RUN-13).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, ProfileSource>,
     /// The tool endpoints the kit serves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<EndpointScript>,
@@ -269,6 +291,8 @@ struct File {
     checks: Checks,
     profile: ProfileSource,
     #[serde(default)]
+    open: Open,
+    #[serde(default)]
     fixtures: Fixtures,
     #[serde(default)]
     worlds: Option<Worlds>,
@@ -293,6 +317,10 @@ pub struct Scenario {
     pub checks: Checks,
     /// The profile.
     pub profile: Profile,
+    /// The named profiles of [`Fixtures::profiles`], each read.
+    pub profiles: BTreeMap<String, Profile>,
+    /// How the harness is to answer the opening of the session.
+    pub open: Open,
     /// The fixtures.
     pub fixtures: Fixtures,
     /// The gateway's script.
@@ -476,6 +504,22 @@ impl Scenario {
                     .into(),
             );
         }
+        if self.open.refused && !(self.actions.is_empty() && self.gateway.steps.is_empty()) {
+            return Err(
+                "a scenario that expects its session to be refused states no action and no \
+                 step of the gateway's script, since no session exists"
+                    .into(),
+            );
+        }
+        for name in &self.profile.child_profiles {
+            if !self.profiles.contains_key(name.as_str()) {
+                return Err(format!(
+                    "the profile names the child profile `{}`, and no fixture is a profile \
+                     of that name",
+                    name.as_str()
+                ));
+            }
+        }
         let steps = self.gateway.steps.len();
         for action in &self.actions {
             match action {
@@ -565,6 +609,17 @@ fn in_world(
     }
     let profile: Profile = serde_json::from_value(profile)
         .map_err(|error| format!("the profile is not a profile of the records crate: {error}"))?;
+    let mut profiles = BTreeMap::new();
+    for (named, source) in &file.fixtures.profiles {
+        let mut value = base_profile(directory, &source.base)?;
+        if let Some(patch) = &source.merge {
+            merge(&mut value, patch);
+        }
+        let read: Profile = serde_json::from_value(value).map_err(|error| {
+            format!("the profile `{named}` is not a profile of the records crate: {error}")
+        })?;
+        profiles.insert(named.clone(), read);
+    }
     let scenario = Scenario {
         name: name.to_owned(),
         title: file.title,
@@ -572,6 +627,8 @@ fn in_world(
         today: file.today,
         checks: file.checks,
         profile,
+        profiles,
+        open: file.open,
         fixtures: file.fixtures,
         gateway: file.gateway,
         actions: file.actions,

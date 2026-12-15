@@ -155,6 +155,24 @@ impl<'a> Numbering<'a> {
     }
 }
 
+/// Each of `texts` with each of `identifiers` and each time replaced by the
+/// order of its first appearance in the texts up to it, as the requests of
+/// a world are written before they are compared.
+pub fn numbered<'a>(
+    texts: impl IntoIterator<Item = &'a [u8]>,
+    identifiers: &[String],
+) -> Vec<Vec<u8>> {
+    let mut numbering = Numbering::new(identifiers);
+    texts
+        .into_iter()
+        .map(|text| {
+            let mut result = Vec::with_capacity(text.len());
+            numbering.write(text, &mut result);
+            result
+        })
+        .collect()
+}
+
 /// One request as the bytes a model service receives: the request line, the
 /// headers with their names as received, and the body.
 fn bytes_sent(request: &Recorded, minted_headers: &[&str], numbering: &mut Numbering) -> Vec<u8> {

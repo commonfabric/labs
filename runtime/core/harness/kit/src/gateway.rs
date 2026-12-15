@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    clock::{self, Wait, WaitedOn},
     http::{Address, Bind, Body, Handler, Peer, Reply, Request, Response, Server},
     names::NameTable,
     wire::{Item, ModelReply, RequestView, WireFormat, read_request, write_reply},
@@ -569,6 +570,39 @@ impl Gateway {
     pub fn abandon(&self, step: usize) {
         self.shared.lock().abandon(step);
         self.shared.changed.notify_all();
+    }
+
+    /// Abandons each request that waits at a held step, as [`Self::abandon`]
+    /// does for one step: for a harness whose process ended while its
+    /// requests were in flight.
+    pub fn abandon_held(&self) {
+        let mut state = self.shared.lock();
+        let steps: BTreeSet<usize> = state
+            .waiting
+            .iter()
+            .filter_map(|request| state.recorded[*request].step)
+            .collect();
+        // The latest step first, so that the script goes on from the
+        // earliest of them.
+        for step in steps.into_iter().rev() {
+            state.abandon(step);
+        }
+        self.shared.changed.notify_all();
+    }
+
+    /// Each request so far as a wait of the harness on the gateway
+    /// (HTEST-1): from the request's arrival to the departure of its
+    /// response. A request with no response yet is a wait with no end.
+    pub fn waits(&self) -> Vec<Wait> {
+        let started = clock::at(self.shared.started);
+        self.recorded()
+            .iter()
+            .map(|request| Wait {
+                on: WaitedOn::Gateway,
+                from: started + request.arrived,
+                to: request.left.map(|left| started + left),
+            })
+            .collect()
     }
 }
 

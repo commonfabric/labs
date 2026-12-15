@@ -404,6 +404,16 @@ pub struct ExportMatch {
     pub contains: Vec<String>,
 }
 
+/// What a caller that reads a session's events from a position receives
+/// (RUN-8): each event after the position once, in order, and no other.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CursorMatch {
+    /// How many events precede the position: the caller holds the first
+    /// `after` events and asks for the rest.
+    pub after: usize,
+}
+
 /// One expectation of a scenario.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -422,6 +432,8 @@ pub enum Expectation {
     Endpoint(EndpointMatch),
     /// Conditions on the export of the session.
     Export(ExportMatch),
+    /// What a read of the events from a position returns.
+    Cursor(CursorMatch),
 }
 
 impl Expectation {
@@ -460,6 +472,14 @@ impl Expectation {
     pub fn reads_export(&self) -> bool {
         matches!(self, Self::Export(_))
     }
+
+    /// The position the expectation reads the session's events from.
+    pub fn reads_from(&self) -> Option<usize> {
+        match self {
+            Self::Cursor(CursorMatch { after }) => Some(*after),
+            _ => None,
+        }
+    }
 }
 
 /// What one tool endpoint received in a run.
@@ -491,6 +511,10 @@ pub struct Observed {
     pub endpoints: Vec<EndpointObserved>,
     /// The export, where an expectation reads it.
     pub export: Option<Export>,
+    /// What the harness returned for a read of the session's events from
+    /// each position an expectation names, by the number of events before
+    /// the position.
+    pub cursors: BTreeMap<usize, Vec<Value>>,
 }
 
 fn holds_in_order<P, T>(patterns: &[P], items: &[T], matches: impl Fn(&P, &T) -> bool) -> usize {
@@ -772,6 +796,26 @@ pub fn check(expectations: &[Expectation], observed: &Observed) -> Vec<String> {
     let mut failures = Vec::new();
     for expectation in expectations {
         match expectation {
+            Expectation::Cursor(CursorMatch { after }) => {
+                let all = &observed.events;
+                match observed.cursors.get(after) {
+                    None => failures.push(format!(
+                        "the events after the first {after} were not read from the harness"
+                    )),
+                    Some(_) if *after >= all.len() => failures.push(format!(
+                        "the session has {} events, and an expectation reads those after the \
+                         first {after}",
+                        all.len()
+                    )),
+                    Some(read) if read[..] != all[*after..] => failures.push(format!(
+                        "a read of the events after the first {after} returned {}, and the \
+                         session's events after them are {}",
+                        Value::Array(read.clone()),
+                        Value::Array(all[*after..].to_vec())
+                    )),
+                    Some(_) => {}
+                }
+            }
             Expectation::Requests(Count { count }) => {
                 if observed.requests.len() != *count {
                     failures.push(format!(
@@ -917,6 +961,7 @@ mod tests {
             ],
             endpoints: Vec::new(),
             export: None,
+            cursors: BTreeMap::new(),
         }
     }
 

@@ -19,6 +19,7 @@ use harness_records::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::clock::{self, Wait, WaitedOn};
 use crate::http::{Address, Bind, Handler, Peer, Reply, Request, Response, Server};
 
 /// The header that carries an endpoint's secret (TOOL-41). A header's name
@@ -356,6 +357,21 @@ impl Endpoint {
             .wait_timeout_while(state, WRITE_LIMIT, |state| state.writing > 0)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.received.clone()
+    }
+
+    /// Each request so far as a wait of the harness on the endpoint
+    /// (HTEST-1): from the request's arrival to the departure of its
+    /// response. A request with no response yet is a wait with no end.
+    pub fn waits(&self) -> Vec<Wait> {
+        let started = clock::at(self.shared.started);
+        self.received()
+            .iter()
+            .map(|request| Wait {
+                on: WaitedOn::Endpoint,
+                from: started + request.arrived,
+                to: request.left.map(|left| started + left),
+            })
+            .collect()
     }
 
     /// Each request the scenario did not expect, as a sentence. A scenario

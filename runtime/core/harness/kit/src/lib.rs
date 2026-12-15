@@ -7,6 +7,7 @@
 
 pub mod binary;
 pub mod cli;
+pub mod clock;
 pub mod coverage;
 pub mod driver;
 pub mod endpoint;
@@ -16,6 +17,7 @@ pub mod http;
 pub mod names;
 pub mod run;
 pub mod scenario;
+pub mod sweep;
 pub mod temp;
 pub mod today;
 pub mod toy;

@@ -5,8 +5,11 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use harness_kit::{
-    run::{Verdict, run},
+    binary::Binary,
+    driver::DriverError,
+    run::{Places, Verdict, run, run_world},
     scenario::{Loaded, parse, scenarios_directory},
+    sweep::sweep,
     toy::{Broken, Toy},
 };
 use serde_json::{Value, json};
@@ -353,6 +356,25 @@ fn what_a_harness_cannot_be_asked_is_reported_as_unsupported() {
 /// A scenario with a tool endpoint: one tool that returns at once, and one
 /// whose call is pending until the scenario resolves it.
 fn with_endpoint() -> Loaded {
+    scenario(endpoint_document())
+}
+
+/// A scenario of one read of the endpoint's, with no call that waits.
+fn with_read() -> Loaded {
+    let mut document = endpoint_document();
+    document["gateway"]["steps"] = json!([
+        calls(json!([{ "tool": "list_flavors", "input": {} }])),
+        message("Rye and spelt."),
+    ]);
+    document["actions"] = json!([turn("Which flavors?")]);
+    document["expect"] = json!([
+        { "endpoint": { "name": "bakery", "effects": { "list_flavors": 1 } } },
+        { "run": { "state": "completed" } },
+    ]);
+    scenario(document)
+}
+
+fn endpoint_document() -> Value {
     let label = json!({ "confidentiality": [], "integrity": [] });
     let ok = |text: &str| {
         json!({ "disposition": { "state": "ok" }, "view": { "text": [{ "text": text }] },
@@ -418,7 +440,7 @@ fn with_endpoint() -> Loaded {
               "then": ok("confirmed") },
         ],
     }] });
-    scenario(document)
+    document
 }
 
 #[test]
@@ -437,5 +459,189 @@ fn a_harness_that_sends_an_endpoint_no_secret_fails_the_scenario() {
             .iter()
             .any(|failure| failure.contains("carried its secret is false")),
         "{failures:#?}"
+    );
+}
+
+#[test]
+fn htest_15_a_run_interrupted_at_each_stored_event_ends_as_the_run_that_was_not() {
+    // Seven events: the session's opening, the turn's start, the outcome of
+    // a read, the wait on a person, the outcome of the change, the model's
+    // message, and the run's end.
+    let swept = sweep(&with_endpoint().scenario, &Toy::default()).unwrap();
+    assert_eq!(swept.failures, Vec::<String>::new());
+    assert_eq!(swept.boundaries, 7);
+
+    let swept = sweep(&in_order().scenario, &Toy::default()).unwrap();
+    assert_eq!(swept.failures, Vec::<String>::new());
+    assert_eq!(swept.boundaries, 6);
+
+    // A child's run is inside its parent's call, between two boundaries.
+    let swept = sweep(&paired().scenario, &Toy::default()).unwrap();
+    assert_eq!(swept.failures, Vec::<String>::new());
+    assert!(swept.boundaries > 4, "{swept:?}");
+}
+
+#[test]
+fn htest_15_an_effect_that_happens_twice_after_a_resume_fails_the_sweep() {
+    let broken = Toy {
+        broken: Broken::CallRepeatedOnResume,
+    };
+    let swept = sweep(&with_read().scenario, &broken).unwrap();
+    assert_eq!(swept.boundaries, 5);
+    // The read has its outcome at the third event, so a process that
+    // starts after it repeats the call.
+    let twice = "interrupted after event 3: the tool `list_flavors` of the endpoint `bakery` \
+                 took effect 2 times in the interrupted run, and 1 times in the run that was \
+                 not interrupted";
+    assert!(
+        swept.failures.iter().any(|failure| failure == twice),
+        "{:#?}",
+        swept.failures
+    );
+    // Before the call has an outcome there is nothing to repeat.
+    assert!(
+        !swept
+            .failures
+            .iter()
+            .any(|failure| failure.starts_with("interrupted after event 1:")
+                || failure.starts_with("interrupted after event 2:")),
+        "{:#?}",
+        swept.failures
+    );
+}
+
+#[test]
+fn htest_15_an_event_lost_at_a_resume_fails_the_sweep() {
+    let broken = Toy {
+        broken: Broken::EventLostOnResume,
+    };
+    let swept = sweep(&with_endpoint().scenario, &broken).unwrap();
+    // The event of the read's outcome is lost at the third boundary, and
+    // every later event is one place early.
+    assert!(
+        swept.failures.iter().any(|failure| failure
+            .starts_with("interrupted after event 3: the events differ at place 3:")),
+        "{:#?}",
+        swept.failures
+    );
+    assert!(
+        swept.failures.iter().any(|failure| failure.starts_with(
+            "interrupted after event 7: the lines of the export's file `events.jsonl` differ"
+        )),
+        "{:#?}",
+        swept.failures
+    );
+}
+
+#[test]
+fn htest_15_a_harness_that_cannot_end_its_process_at_a_boundary_is_not_swept() {
+    let binary = Binary {
+        path: "no-such-binary".into(),
+    };
+    assert!(matches!(
+        sweep(&in_order().scenario, &binary),
+        Err(DriverError::Unsupported(_))
+    ));
+}
+
+fn refused_at_open() -> Value {
+    let mut document = document(
+        json!([]),
+        json!([]),
+        json!([{ "requests": { "count": 0 } }]),
+    );
+    document["profile"]["merge"] = json!({ "model": { "model": "" } });
+    document["open"] = json!({ "refused": true });
+    document
+}
+
+#[test]
+fn a_session_the_scenario_expects_refused_is_refused_with_a_class() {
+    let refused = scenario(refused_at_open());
+    assert_eq!(run(&refused, &Toy::default()), Verdict::Passed);
+
+    let broken = Toy {
+        broken: Broken::OpensWithoutModel,
+    };
+    let failures = failures(run(&refused, &broken));
+    assert_eq!(
+        failures,
+        ["the harness opened a session the scenario expects it to refuse"]
+    );
+}
+
+#[test]
+fn a_session_refused_that_the_scenario_expects_opened_fails() {
+    let mut document = document(json!([message("Done.")]), json!([turn("Go.")]), json!([]));
+    document["profile"]["merge"] = json!({ "model": { "model": "" } });
+    let failures = failures(run(&scenario(document), &Toy::default()));
+    assert!(
+        failures[0].starts_with("the harness refused the session: configuration:"),
+        "{failures:#?}"
+    );
+}
+
+#[test]
+fn a_scenario_that_expects_a_refused_session_states_no_action() {
+    let mut document = refused_at_open();
+    document["actions"] = json!([turn("Go.")]);
+    let problem = parse("a-scenario", &document.to_string(), &scenarios_directory()).unwrap_err();
+    assert!(problem.contains("states no action"), "{problem}");
+}
+
+fn read_from_a_position(after: usize) -> Loaded {
+    scenario(document(
+        json!([
+            calls(json!([{ "tool": "echo", "input": {} }])),
+            message("Done.")
+        ]),
+        json!([turn("Echo.")]),
+        json!([{ "cursor": { "after": after } }, { "run": { "state": "completed" } }]),
+    ))
+}
+
+#[test]
+fn a_read_of_the_events_from_a_position_returns_each_later_event_once() {
+    assert_eq!(
+        run(&read_from_a_position(2), &Toy::default()),
+        Verdict::Passed
+    );
+    assert_eq!(
+        run(&read_from_a_position(0), &Toy::default()),
+        Verdict::Passed
+    );
+    let broken = Toy {
+        broken: Broken::CursorSkipsAnEvent,
+    };
+    let failures = failures(run(&read_from_a_position(2), &broken));
+    assert_eq!(failures.len(), 1, "{failures:#?}");
+    assert!(
+        failures[0].starts_with("a read of the events after the first 2 returned"),
+        "{failures:#?}"
+    );
+    // A position after the last event reads nothing, which states nothing.
+    let failures = failures_of(&read_from_a_position(40));
+    assert!(
+        failures[0].contains("the session has 5 events"),
+        "{failures:#?}"
+    );
+}
+
+fn failures_of(loaded: &Loaded) -> Vec<String> {
+    failures(run(loaded, &Toy::default()))
+}
+
+#[test]
+fn htest_1_the_time_of_a_run_is_divided_between_the_harness_and_its_waits() {
+    let places = Places::new().unwrap();
+    let ran = run_world(&with_endpoint().scenario, &Toy::default(), &places, None).unwrap();
+    assert_eq!(ran.failures, Vec::<String>::new());
+    let time = ran.time;
+    assert_eq!(time.harness + time.waited, time.elapsed);
+    // The toy waited on the gateway three times and on the endpoint for
+    // each call, and it did some work of its own.
+    assert!(
+        !time.waited.is_zero() && !time.harness.is_zero(),
+        "{time:?}"
     );
 }
