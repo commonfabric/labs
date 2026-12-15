@@ -466,6 +466,7 @@ name = "commonfabric-core-workloads"
 version = "0.0.0"
 dependencies = [
  "commonfabric-core-abi",
+ "commonfabric-core-client",
  "commonfabric-core-exec",
  "commonfabric-core-identity",
  "commonfabric-core-ir",

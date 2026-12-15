@@ -22,6 +22,7 @@ commonfabric-core-identity = { path = "../identity" }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 commonfabric-core-reference = { path = "../reference" }
 commonfabric-core-server = { path = "../server" }
+commonfabric-core-client = { path = "../client" }
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread","net","sync","time"] }
 tokio-tungstenite = "0.29"
@@ -59,3 +60,11 @@ path = "effects/tests.rs"
 [[test]]
 name = "chat-extensions"
 path = "chat-extensions/tests.rs"
+
+[[test]]
+name = "mail"
+path = "mail/tests.rs"
+
+[[example]]
+name = "mail-store"
+path = "mail/figures.rs"

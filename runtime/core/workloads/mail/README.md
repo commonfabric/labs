@@ -1,0 +1,124 @@
+# Mail store workload
+
+A space that mirrors a mail connector's store: one row for each message, with
+its headers and its body text. The workload measures whether the row runtime
+holds such a store at 215,000 messages with 1.6 GB of body text, and at
+1,000,000 messages with 10 GB.
+
+Run from `runtime/core`.
+
+```sh
+cargo test --locked -p commonfabric-core-workloads --test mail
+cargo build --release --locked -p commonfabric-core-cf-row
+cargo build --release --locked -p commonfabric-core-workloads --example mail-store
+target/release/examples/mail-store --work /tmp/mail --sizes 1000,10000,215000 --floor > /tmp/mail-figures.jsonl
+```
+
+[The driver](driver.rs) starts `cf-row serve` as a process of its own on a
+deployment under `--work`, installs [the pattern](main.ts), and writes generated
+messages through the pattern's `append` verb. At each size in `--sizes` it stops
+and takes every read and write figure, so one run shows how each figure grows
+with the store. It prints one JSON line for each figure. Delete the work
+directory when a run is done: a store with bodies is about four times its text.
+
+| Option                          | Meaning                                                                           |
+| ------------------------------- | --------------------------------------------------------------------------------- |
+| `--sizes`                       | The message counts at which figures are taken, ascending                          |
+| `--body-bytes`                  | The mean body length. `0` writes header-only rows of about 265 bytes of text      |
+| `--body-cap`                    | The longest body. `0` sets no bound                                               |
+| `--batch-rows`, `--batch-bytes` | The most rows and the most text bytes in one `append` call                        |
+| `--samples`                     | Samples for each timed figure. A 95th percentile is printed from 300              |
+| `--floor`                       | Also run the same reads and writes on [a hand-written SQLite store](floor.rs)     |
+| `--text-units`                  | The length in UTF-16 units of the one text value the driver writes and reads back |
+| `--cf-row`, `--port`, `--seed`  | The server binary, its loopback port, and the generator's seed                    |
+
+## What is generated
+
+[The generator](generate.rs) is seeded and gives the same messages on every
+platform. Words are drawn from a 30,000-word vocabulary with a Zipf
+distribution, bodies are whole paragraphs from a pool of 4,000, and body lengths
+are exponential around the mean. Each message carries one token that no other
+message holds, so a search for one message has one answer. A message joins one
+of the 5,000 most recent conversations with probability 0.12 and starts a
+conversation otherwise. All of the data is synthetic.
+
+## What is measured
+
+Each timed figure runs from the row client's request to its reply, over a
+loopback socket. A call's reply follows the durable commit. A read or a call
+through the client is a resolve, a describe, and the operation, and a call also
+syncs the client's journal, so each figure includes those. The server's own
+figure for the operation is smaller. The driver does not yet read it.
+
+| Figure                                              | What it times                                                                                                    |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `bulk`                                              | Rows and megabytes of text per second through `append`, over the whole fill, its first tenth, and its last tenth |
+| `read.number.repeated`                              | The exported count, read again with nothing changed                                                              |
+| `event.insert_by_key`                               | `upsert` of one message whose key is not stored                                                                  |
+| `read.window.after_write`                           | The 50 newest messages, after a write                                                                            |
+| `read.newest_per_key.after_write`                   | The newest message of each of the 50 most recent conversations, after a write                                    |
+| `event.update_by_key`                               | `upsert` of one message whose key is stored, at keys spread over the store                                       |
+| `event.unrelated_value`                             | A write to one value that no message row depends on                                                              |
+| `read.rows_with_key.after_write`                    | The messages of one conversation, after that conversation is selected                                            |
+| `read.search.rare_term`, `read.search.common_terms` | The first 50 hits for a token one message holds, and for three common words                                      |
+| `fresh.write_to_subscriber`                         | From sending one new message until a subscriber of the conversation list has it                                  |
+| `memory.*`                                          | The server's resident memory after the figures at a size, and with the subscriber                                |
+| `disk`                                              | Bytes under the deployment's `data` directory over bytes of text written                                         |
+| `text.one_value`                                    | Whether one text value of `--text-units` is written and read back                                                |
+| `limit.event_bytes`, `limit.commit_size`            | What a call past a bound returns, and whether the space answers a read afterwards                                |
+| `wake.first_read.*`                                 | The first read after the server process starts                                                                   |
+
+A figure whose request is refused prints the refusal in place of a time, and its
+status is `refused`. A figure whose answer has the wrong number of rows has the
+status `wrong`.
+
+## Not yet measured
+
+- The page path. The pattern has no view template, so every figure is taken
+  through the row client.
+- The server's own times, as
+  [the targets module](../../../../docs/specs/compiled-row-runtime/01-targets-and-measurement.md)
+  defines them. The figures here are taken by the client.
+- Several clients at once.
+
+## Targets and figures
+
+The targets are the ones the mail store has to meet at 1,000,000 messages. Times
+are medians in milliseconds unless a row says otherwise. The machine the figures
+were taken on was loaded during every run so far (a load average between 35 and
+60 on 18 cores), so compare a figure with the floor taken in the same run rather
+than with the target directly.
+
+### At `fe0f8b0933`, before any change
+
+[Header-only rows](figures/fe0f8b0933-headers.jsonl) to 40,000 messages, and
+[rows with bodies](figures/fe0f8b0933-bodies.jsonl), which stop at 760 messages
+because the space goes offline.
+
+| Target                                   | Target at 1,000,000 messages                                             |                                                   1,000 rows |            10,000 rows |                                                                                                                       40,000 rows |
+| ---------------------------------------- | ------------------------------------------------------------------------ | -----------------------------------------------------------: | ---------------------: | --------------------------------------------------------------------------------------------------------------------------------: |
+| Flatness of every figure                 | Within 2 times from 1,000 rows                                           |                                                              | 7 times for one number |                                                                                                           19 times for one number |
+| Read one number                          | Flat                                                                     |                                                         12.4 |                   87.0 |                                                                                                                             239.7 |
+| Read a 50-row window by an indexed order | 0.1, and at most 2 times the floor plus 1 ms                             |                                                         59.7 |                refused |                                                                                                                           refused |
+| Read the rows with one key               | 0.1                                                                      |                                                         16.4 |                  223.9 |                                                                                                                           refused |
+| Newest row for each key, 50-row window   | 5                                                                        |                                                         77.3 |                refused |                                                                                                                           refused |
+| Text search, 50-row window               | At most 2 times the floor                                                |                                       22.0 rare, 25.1 common |                refused |                                                                                                                           refused |
+| One event, durable, a new key            | 1.5                                                                      |                                                        106.0 |                refused |                                                                                                                           refused |
+| One event, durable, a stored key         | 1.5                                                                      |                                                         95.0 |                refused |                                                                                                                           refused |
+| One event, durable, an unrelated value   | 1.5                                                                      |                                                         63.6 |                  174.3 |                                                                                                                             437.7 |
+| A new record until a subscriber has it   | 10                                                                       |                                192.2 at 760 rows with bodies |                        |                                                                                                                   no first answer |
+| Bulk write, header-only rows per second  | 400, the same at the end as at the start                                 |                                                          372 |                    282 |                                                                                                                                89 |
+| Bulk write with bodies                   | 400 messages and 3 MB of text per second, 1,000 rows or 8 MB in one call | 173 messages and 1.3 MB per second, then offline at 760 rows |                        |                                                                                                                                   |
+| Wake and answer a read                   | 15                                                                       |                                 84.6 at 760 rows with bodies |                        |                                                                                   1,432 for one number, and the window is refused |
+| Server memory for one space              | Under 200 MB with a conversation list and one conversation subscribed    |                                                        43 MB |                 106 MB |                                                                                                294 MB, and 316 MB during the fill |
+| Disk over text                           | 3, and at most 5                                                         |                                                         14.4 |                    7.3 |                                                                                                  7.0 header-only, 3.8 with bodies |
+| A limit that is reached                  | A refusal that names the limit and its value, and the space stays usable |                                                              |                        | The session is closed and the space is offline until the server restarts, for an event over 1 MiB and for a commit over 512 pages |
+| One text value                           | 1,048,576 UTF-16 units                                                   |                                                              |                        |                                                                                         Rejected as an invalid event above 32,768 |
+
+The floor in the same header-only run, at 40,000 rows: a 50-row window 0.014,
+the rows with one key 0.006, one row by key 0.005, the newest of each key 0.026,
+search 0.05 for a rare term and 0.69 for common words, an insert 4.3, and an
+update by key 4.1.
+
+Every refused read above is refused as `not-found`, and every refused event as
+`budget` with no detail.
