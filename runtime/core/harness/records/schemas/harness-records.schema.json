@@ -2535,11 +2535,6 @@
       ],
       "type": "object"
     },
-    "EvidenceSignature": {
-      "description": "A string that is an Ed25519 signature of 128 lowercase hexadecimal digits.",
-      "pattern": "^[0-9a-f]{128}$",
-      "type": "string"
-    },
     "ExportParams": {
       "description": "The parameters of `export`.",
       "properties": {
@@ -4657,17 +4652,6 @@
         "role": {
           "$ref": "#/$defs/PromptRole",
           "description": "The role the sender states. The loop gives a part with no accepted evidence the role `context`, whatever is stated here."
-        },
-        "signature": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/EvidenceSignature"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The signature of the surface the evidence names, over `PromptEvidence::signed_message`. Evidence whose signature is absent or does not verify is not accepted, and the part is context (RUN-26)."
         }
       },
       "required": [

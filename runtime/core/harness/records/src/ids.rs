@@ -221,10 +221,6 @@ fn lower_or_digit(byte: u8) -> bool {
     byte.is_ascii_lowercase() || byte.is_ascii_digit()
 }
 
-fn lower_hexadecimal(byte: u8) -> bool {
-    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
-}
-
 fn starts_lower_then(text: &str, rest: fn(u8) -> bool) -> bool {
     let bytes = text.as_bytes();
     bytes.first().is_some_and(u8::is_ascii_lowercase) && bytes[1..].iter().all(|&byte| rest(byte))
@@ -258,17 +254,9 @@ formed_string!(
     "^[0-9a-f]{64}$",
     None,
     |text| text.len() == 64
-        && text.bytes().all(lower_hexadecimal)
-);
-
-formed_string!(
-    /// The Ed25519 signature a surface makes over the evidence of a direct
-    /// command, as `PromptEvidence::signed_message` writes it (RUN-26).
-    EvidenceSignature,
-    "an Ed25519 signature of 128 lowercase hexadecimal digits",
-    "^[0-9a-f]{128}$",
-    None,
-    |text| text.len() == 128 && text.bytes().all(lower_hexadecimal)
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 );
 
 formed_string!(
@@ -292,46 +280,23 @@ impl Digest {
 
     /// The digest whose 32 bytes are `bytes`.
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(hexadecimal(&bytes))
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut text = String::with_capacity(64);
+        for byte in bytes {
+            text.push(DIGITS[usize::from(byte >> 4)] as char);
+            text.push(DIGITS[usize::from(byte & 15)] as char);
+        }
+        Self(text)
     }
 
     /// The digest's 32 bytes.
     pub fn to_bytes(&self) -> [u8; 32] {
-        from_hexadecimal(&self.0)
-    }
-}
-
-/// `bytes` in lowercase hexadecimal.
-fn hexadecimal(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(2 * bytes.len());
-    for byte in bytes {
-        text.push(DIGITS[usize::from(byte >> 4)] as char);
-        text.push(DIGITS[usize::from(byte & 15)] as char);
-    }
-    text
-}
-
-/// The bytes `digits` denotes: `N` bytes as `2 * N` lowercase hexadecimal
-/// digits, which a type's constructor has checked.
-fn from_hexadecimal<const N: usize>(digits: &str) -> [u8; N] {
-    let value = |digit: u8| match digit {
-        b'0'..=b'9' => digit - b'0',
-        _ => digit - b'a' + 10,
-    };
-    let digits = digits.as_bytes();
-    std::array::from_fn(|index| value(digits[2 * index]) << 4 | value(digits[2 * index + 1]))
-}
-
-impl EvidenceSignature {
-    /// The signature of these 64 bytes.
-    pub fn from_bytes(bytes: [u8; 64]) -> Self {
-        Self(hexadecimal(&bytes))
-    }
-
-    /// The signature's 64 bytes.
-    pub fn to_bytes(&self) -> [u8; 64] {
-        from_hexadecimal(&self.0)
+        let value = |digit: u8| match digit {
+            b'0'..=b'9' => digit - b'0',
+            _ => digit - b'a' + 10,
+        };
+        let digits = self.0.as_bytes();
+        std::array::from_fn(|index| value(digits[2 * index]) << 4 | value(digits[2 * index + 1]))
     }
 }
 

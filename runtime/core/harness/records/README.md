@@ -101,22 +101,10 @@ reaches a record that an export alone holds, or a label in a place the test does
 not list (T-RUN-6). A new member of a stored record that a caller may see is
 added to the sent type as well, and the same test file fails until it is.
 
-## The signature of a direct command
+## An image of a prompt part
 
-A prompt part's `evidence` states who gave a command, and its `signature` shows
-that the surface the evidence names made the statement (RUN-26). The surface
-signs `PromptEvidence::signed_message`, whose comment states each field of the
-message and its order, with the Ed25519 key whose public half the harness's
-configuration holds for the surface. The session is part of the message, so a
-signature for one session is worth nothing in another.
-
-`examples/TurnStartParams.command.json` holds a command signed with the key
-whose seed is 32 bytes of value 7 and whose public half is
-`ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c`. Another
-program's signer reproduces that signature from the rest of the example.
-
-A part that is an image carries the image's bytes in `data`, as base64, unless
-the session holds the file already. A `RecordedPart` has neither member.
+A prompt part that is an image carries the image's bytes in `data`, as base64,
+unless the session holds the file already. A `RecordedPart` has no such member.
 
 ## Schema names and revisions
 
