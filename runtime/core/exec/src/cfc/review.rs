@@ -135,6 +135,38 @@ impl Session {
         Ok(())
     }
 
+    /// Verifies a template challenge for exactly one admitted event.
+    pub fn verify_template(
+        &mut self,
+        crypto: &impl SessionCrypto,
+        tx: &mut impl Transaction,
+        request: Request<'_>,
+        target: (ir::PlanHash, ir::HandlerId, u64),
+    ) -> Result<(), Refusal> {
+        self.template_review = None;
+        let evidence = crypto
+            .decode(&request.gesture.ok_or(Refusal::Missing)?.payload)
+            .ok_or(Refusal::Missing)?;
+        if evidence.plan_hash != hex(&target.0.0)
+            || request.session != hex(&self.trust_context)
+            || self.trust_context.is_empty()
+        {
+            return Err(Refusal::Target);
+        }
+        trusted::commit(crypto, tx, request)?;
+        self.template_review = Some(target);
+        Ok(())
+    }
+
+    pub(crate) fn permits_template(
+        &self,
+        plan: ir::PlanHash,
+        handler: ir::HandlerId,
+        ingress: u64,
+    ) -> bool {
+        self.template_review == Some((plan, handler, ingress))
+    }
+
     pub(crate) fn reviewed(
         &self,
         plan: ir::PlanHash,

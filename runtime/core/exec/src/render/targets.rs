@@ -89,8 +89,10 @@ impl Target {
         // Conditional string literals can be enum cases. Validate the exact
         // text written to the DOM, leaving the typed row intact for events.
         let mut value = datum.clone();
-        if matches!(sink, SinkClass::Style | SinkClass::Url)
-            || matches!(sink, SinkClass::ComponentProperty { property } if self.local && property.index_key() == b"content")
+        if matches!(
+            sink,
+            SinkClass::Style | SinkClass::Url | SinkClass::BlobSource
+        ) || matches!(sink, SinkClass::ComponentProperty { property } if self.local && property.index_key() == b"content")
         {
             let mut ty = hole.ty;
             while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {

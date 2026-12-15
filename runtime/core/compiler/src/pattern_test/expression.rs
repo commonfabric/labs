@@ -225,6 +225,8 @@ impl Context<'_> {
                 let name = member.property.name.to_string();
                 let ty = match t {
                     S::Array(_) | S::String | S::Literal(_) if name == "length" => S::Number,
+                    S::Blob if name == "type" => S::String,
+                    S::Blob if name == "size" => S::Number,
                     S::Record(mut fs) => fs.remove(&name).ok_or_else(|| {
                         m.error(member.property.span, format!("unknown field `{name}`"))
                     })?,
@@ -238,6 +240,18 @@ impl Context<'_> {
                 };
                 let i = self.check(&member.expression, &S::Number, false, env)?;
                 (Expr::Index(Box::new(x), Box::new(i)), *t)
+            }
+            E::CallExpression(c) if m.function(&c.callee) == Some("mockFile") => {
+                let args = m.args(c, 2)?;
+                let [E::StringLiteral(media), E::StringLiteral(content)] = args.as_slice() else {
+                    return Err(
+                        m.error(c.span, "mockFile requires a literal media type and content")
+                    );
+                };
+                (
+                    Expr::MockFile(media.value.to_string(), content.value.to_string()),
+                    S::Blob,
+                )
             }
             E::CallExpression(c) if env.read.is_some() && env.read.as_deref() == id(&c.callee) => {
                 let args = m.args(c, c.arguments.len())?;

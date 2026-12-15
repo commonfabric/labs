@@ -11,6 +11,29 @@ use commonfabric_core_kernel::TimedLabel;
 
 use super::QueryCursor;
 
+/// RULING-PENDING(LABEL-105) The upload channel binds the server's
+/// receipt identifier to this digest and space across same-space copies.
+pub fn file_evidence(
+    file: &commonfabric_core_store::schema::BlobRef,
+) -> Option<commonfabric_core_kernel::IntegrityAtom> {
+    use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
+    fn hex(id: &[u8; 32]) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(64);
+        for byte in id {
+            write!(out, "{byte:02x}").expect("hex digit");
+        }
+        out
+    }
+    let upload = file.upload.as_ref()?;
+    Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+        channel: format!("upload/{}", hex(&upload.id)),
+        audience: hex(&file.space),
+        received_at: upload.received_at.to_string(),
+        value_digest: hex(&file.hash),
+    }))
+}
+
 /// A row's stable identity and its owning relation.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RowKey {
@@ -266,6 +289,8 @@ impl Value {
                 values.len().saturating_mul(DATUM_ACCOUNTED_BYTES)
             }
             Self::Map(entries) => entries.len().saturating_mul(2 * DATUM_ACCOUNTED_BYTES),
+            Self::Blob(file) => 80 + file.media_type.len(),
+            Self::Upload(input) => 104 + input.0.media_type.len() + input.1.len(),
             Self::Vector { components, .. } => components.len().saturating_mul(4),
             Self::Reference(Reference::Pattern { bindings, .. }) => {
                 btree_allocation_bytes(bindings.len())
@@ -350,6 +375,9 @@ pub enum Value {
     },
     Text(Text),
     Trusted(PolicyId, Text),
+    Blob(Box<commonfabric_core_store::schema::BlobRef>),
+    /// An event input awaiting admission at the host boundary.
+    Upload(Box<(commonfabric_core_store::schema::BlobRef, Vec<u8>)>),
     Bytes(Bytes),
     Principal(Text),
     Time(i64),

@@ -252,6 +252,7 @@ fn shape(t: &Ty) -> Shape {
         Ty::Int => Shape::Int,
         Ty::Undefined | Ty::Void => Shape::Undefined,
         Ty::Principal => Shape::Principal,
+        Ty::Blob => Shape::Blob,
         Ty::Verb(e) => Shape::Verb(boxed(e)),
         Ty::Optional(t) => Shape::Optional(boxed(t)),
         Ty::Array(e, _) => Shape::Array(boxed(e)),
@@ -430,7 +431,14 @@ impl Module<'_> {
             } else if spec == MODULE
                 && matches!(
                     export.as_str(),
-                    "test" | "button" | "field" | CONTROL_FUNCTION | "wait" | "mock" | "including"
+                    "test"
+                        | "button"
+                        | "field"
+                        | CONTROL_FUNCTION
+                        | "wait"
+                        | "mock"
+                        | "mockFile"
+                        | "including"
                 )
             {
                 self.functions.insert(local, export);

@@ -294,6 +294,55 @@ impl Peer {
         query.image(bytes)
     }
 
+    /// Resolves a stored target within a signed export, including its link
+    /// evidence. A failed transport affects only this reference.
+    pub fn read_reference(
+        &self,
+        query: &Query,
+        target: commonfabric_core_ir::identity::Id,
+        plan: &commonfabric_core_ir::plan::ExecutablePlan,
+        relation: commonfabric_core_ir::plan::RelationId,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> commonfabric_core_exec::runtime::ReferenceRead {
+        use commonfabric_core_exec::{
+            Row,
+            availability::{Reason, Unavailable},
+            runtime::ReferenceRead,
+        };
+        let result = self
+            .read(query)
+            .and_then(|image| {
+                let row = image
+                    .rows
+                    .into_iter()
+                    .find(|row| row.id == target)
+                    .ok_or(Refusal)?;
+                let mut existence = labels.intern((*image.labels).clone()).map_err(invalid)?;
+                for evidence in [&row.label, &row.header[4]] {
+                    let mark = labels.intern((**evidence).clone()).map_err(invalid)?;
+                    existence = labels.join_ids(&existence, &mark).map_err(invalid)?;
+                }
+                let definition = plan.relations.get(&relation).ok_or(Refusal)?;
+                let fields = row
+                    .fields
+                    .into_iter()
+                    .map(|(id, value)| {
+                        let ty = &definition.fields.get(&id).ok_or(Refusal)?.ty;
+                        Ok((id, value.restore(plan, ty, labels)?))
+                    })
+                    .collect::<Outcome<_>>()?;
+                Ok(Row { fields, existence })
+            })
+            .map_err(|fault| Unavailable {
+                label: labels.public(),
+                reason: match fault {
+                    Refusal => Reason::Refused,
+                    Failure::Unavailable(_) => Reason::Syncing,
+                },
+            });
+        ReferenceRead::new(query.viewer().as_str().into(), result)
+    }
+
     /// Issue all requests in one write before collecting any reply.
     pub fn fanout(&self, queries: &[Query]) -> Outcome<Vec<Outcome<RemoteStageResponse>>> {
         if queries.len() > 64 {

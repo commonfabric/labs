@@ -155,7 +155,7 @@ fn opens_metadata_and_keeps_indexed_windows_out_of_the_relation_image() {
 }
 
 #[test]
-fn catalog_follows_hashes_and_mounted_interface_children_without_extra_roots() {
+fn catalog_follows_mounted_hashes_and_child_interfaces_without_extra_roots() {
     let dir = tempfile::tempdir().unwrap();
     let interface = InterfaceId(13);
     let contract = MinimumInterface {
@@ -165,27 +165,31 @@ fn catalog_follows_hashes_and_mounted_interface_children_without_extra_roots() {
         verbs: Default::default(),
         allow_skip: false,
     };
-    let grandchild = write(dir.path(), &fixture());
+    let mut provider = fixture();
+    provider
+        .interface
+        .provides
+        .insert(interface, contract.clone());
+    let grandchild = write(dir.path(), &provider);
     let mut child = fixture();
-    child.interface.provides.insert(interface, contract.clone());
+    child.interface.requires.insert(interface, contract);
     let site = SubPlanUseId(4);
     child.sub_plans.insert(
         site,
         SubPlanUse {
             site: SiteId([13; 32]),
-            target: SubPlanTarget::Plan { hash: grandchild },
+            target: SubPlanTarget::Reference { interface },
             mode: SubPlanMode::Once,
             bindings: Default::default(),
         },
     );
     let library = write(dir.path(), &child);
     let mut root = fixture();
-    root.interface.requires.insert(interface, contract);
     root.sub_plans.insert(
         site,
         SubPlanUse {
             site: SiteId([17; 32]),
-            target: SubPlanTarget::Reference { interface },
+            target: SubPlanTarget::Plan { hash: library },
             mode: SubPlanMode::Once,
             bindings: Default::default(),
         },
@@ -201,7 +205,7 @@ fn catalog_follows_hashes_and_mounted_interface_children_without_extra_roots() {
         ],
     };
     let hash = write(dir.path(), &root);
-    let assets = PlanAssets::catalog(dir.path(), hash, &[library]).unwrap();
+    let assets = PlanAssets::catalog(dir.path(), hash, &[grandchild]).unwrap();
     assert_eq!(
         assets.roots().map(|(&id, _)| id).collect::<Vec<_>>(),
         vec![hash]
@@ -226,7 +230,7 @@ fn catalog_follows_hashes_and_mounted_interface_children_without_extra_roots() {
         .path()
         .join(format!("{}.plan", crate::auth::hex(&grandchild.0)));
     std::fs::write(path, encode_executable(&root).unwrap()).unwrap();
-    assert!(PlanAssets::catalog(dir.path(), hash, &[library]).is_err());
+    assert!(PlanAssets::catalog(dir.path(), hash, &[grandchild]).is_err());
 }
 
 #[test]

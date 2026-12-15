@@ -144,6 +144,7 @@ const componentProperties = new Map<string, readonly string[]>([
   ["cf-drag-source", "cell disabled type".split(" ")],
   ["cf-drop-zone", "accept".split(" ")],
   ["cf-empty-state", "message".split(" ")],
+  ["cf-file", ["name"]],
   [
     "cf-fab",
     "expanded messages pending pinCount placeholder position previewMessage variant"
@@ -164,6 +165,8 @@ const componentProperties = new Map<string, readonly string[]>([
       .split(" "),
   ],
   ["cf-link-preview", "url".split(" ")],
+  ["cf-principal", []],
+  ["cf-principal-input", []],
   ["cf-markdown", "compact content streaming variant".split(" ")],
   [
     "cf-message-input",
@@ -264,6 +267,7 @@ function textOrAttributeWriter(
   const element = node as DomElement;
   switch (sink.kind) {
     case "Text":
+    case "BlobSource":
     case "ComponentProperty":
       return () => false;
     case "Attribute":

@@ -1,3 +1,5 @@
+import { parseDid } from "@commonfabric/identity/peer";
+
 import type {
   Change,
   InstanceId,
@@ -15,6 +17,7 @@ import type {
   DomNode,
   DomSelection,
 } from "./dom.ts";
+import { bindPicker, type FileSession, fileWriter } from "./files.ts";
 import type { HoleId, TemplateDef, TemplateKey } from "./ir.ts";
 import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
@@ -71,6 +74,7 @@ interface List {
 }
 
 interface Mounted {
+  readonly shown: Map<HoleId, string>;
   readonly instance: InstanceRef;
   readonly templateKey: TemplateKey;
   readonly first: DomNode;
@@ -147,12 +151,32 @@ interface Destination {
 
 /** Browser callbacks for declared gestures and core-side refusals. */
 export interface RendererOptions {
+  /** Receives only the values written to this control by its template. */
+  readonly onSpaceAct?: (
+    proposal: Readonly<Record<string, unknown>>,
+    plan: string,
+  ) => Promise<void>;
+
+  readonly onReview?: (target: {
+    planHash: string;
+    templateHash: string;
+    handler: number;
+    node: number;
+    owningRow?: string;
+    disclosed: Record<string, string>;
+  }) => ((event: RenderEvent) => void) | undefined;
   readonly onEvent?: (event: RenderEvent) => void;
+  readonly onUnavailable?: (
+    change: Extract<Change, { kind: "SlotError" }>,
+  ) => void;
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
   /** Receives rejected writes flushed after an IME composition ends. */
   readonly onDeferredIssue?: (issue: SinkIssue) => void;
 
   readonly components?: ComponentBindingRegistry;
+
+  /** Uploads selections and reads files for the mounted session. */
+  readonly files?: FileSession;
 
   /** Binds a code editor to the coordinates of its value hole. */
   readonly bindEditor?: (
@@ -272,6 +296,12 @@ export class Renderer {
     switch (change.kind) {
       case "Mount":
         return this.#mount(change, report);
+      case "SlotError":
+        if (!this.#instance(change.instance)?.slots[change.slot]) {
+          return "unknown-target";
+        }
+        this.#options.onUnavailable?.(change);
+        return;
       case "Minimum": {
         const slot = this.#instance(change.instance)?.slots[change.slot];
         if (!slot?.anchor.parentNode) return "unknown-target";
@@ -389,7 +419,7 @@ export class Renderer {
     try {
       return this.#bindTemplate(
         blueprint,
-        entry.definition.view,
+        entry.definition,
         instance,
         templateKey,
         cleanups,
@@ -408,16 +438,52 @@ export class Renderer {
   /** Binds the clone and records each resource as soon as it is acquired. */
   #bindTemplate(
     blueprint: Blueprint,
-    view: number,
+    definition: TemplateDef,
     instance: InstanceRef,
     templateKey: TemplateKey,
     cleanups: (() => void)[],
     report: Report,
   ): Prepared {
+    const { view } = definition;
     const fragment = this.#document.importNode?.(blueprint.tree, true) ??
       blueprint.tree.cloneNode(true);
     const holes = new Map<HoleId, readonly HoleWriter[]>();
     const components = this.#options.components;
+    const proposals = new Map<DomNode, Record<string, unknown>>();
+    for (const path of blueprint.spaceActs) {
+      const element = atPath(fragment, path) as DomElement;
+      const proposal: Record<string, unknown> = Object.create(null);
+      proposals.set(element, proposal);
+      const act = this.#options.onSpaceAct;
+      if (!act) continue;
+      Reflect.set(element, "active", true);
+      let pending = false;
+      const invoke: EventListener = (event) => {
+        if (
+          !event.isTrusted || pending || this.#disposed || this.#applying ||
+          !this.#root.contains(element)
+        ) return;
+        pending = true;
+        void act(structuredClone(proposal), templateKey.planHash).finally(() =>
+          pending = false
+        );
+      };
+      element.addEventListener("click", invoke);
+      cleanups.push(() => element.removeEventListener("click", invoke));
+    }
+    function proposed(node: DomNode, name?: string) {
+      const values = proposals.get(node);
+      if (!values || !name) return;
+      return {
+        dispose: undefined,
+        write(value: unknown) {
+          values[name] = value;
+          if (name === "act") Reflect.set(node, name, value);
+          return true;
+        },
+      };
+    }
+
     if (this.#options.bindEditor) {
       for (const [hole, targets] of blueprint.holes) {
         for (const { path, component, name } of targets) {
@@ -439,13 +505,20 @@ export class Renderer {
         hole,
         targets.map(({ path, name, sink, component }) => {
           const node = atPath(fragment, path);
-          const { write, dispose } = makeWriter(
-            node,
-            name,
-            sink,
-            components,
-            component,
-          );
+          const { write, dispose } = sink.kind === "BlobSource"
+            ? fileWriter(node, name, this.#options.files, () => {
+              let owner = this.#instance(instance);
+              while (owner && !owner.item) owner = owner.owner;
+              const row = owner ? String(owner.item!.key) : "0".repeat(64);
+              return { view, row, column: definition.holes.get(hole)!.field };
+            })
+            : proposed(node, name) ?? makeWriter(
+              node,
+              name,
+              sink,
+              components,
+              component,
+            );
           if (dispose) cleanups.push(dispose);
           return {
             node,
@@ -474,13 +547,53 @@ export class Renderer {
       anchor: atPath(fragment, path),
     }));
     for (
-      const [bindingIndex, { path, eventType, handles, payload }] of blueprint
-        .events
-        .entries()
+      const [bindingIndex, { path, eventType, handles, payload, review }]
+        of blueprint
+          .events
+          .entries()
     ) {
       const element = atPath(fragment, path) as DomElement;
+      if (
+        element.localName === "cf-file" && eventType === "cf-files" &&
+        payload.includes("files")
+      ) {
+        cleanups.push(bindPicker(element, this.#options.files, (files) => {
+          if (this.#disposed || !this.#root.contains(element)) return;
+          this.#options.onEvent?.({
+            instance,
+            bindingIndex,
+            eventType,
+            handles: {},
+            payload: { files },
+          });
+        }));
+        continue;
+      }
       const editor = this.#bindEditor(element, eventType, cleanups);
+      let challenge: ((event: RenderEvent) => void) | undefined;
+      const focus = () => {
+        if (!review || challenge || this.#disposed || this.#applying) return;
+        let owner: Mounted | undefined = mounted;
+        while (owner && !owner.item) owner = owner.owner;
+        const disclosed: Record<string, string> = {};
+        for (const id of review.discloses) {
+          const value = mounted.shown.get(id);
+          if (value === undefined) return;
+          disclosed[id] = value;
+        }
+        challenge = this.#options.onReview?.({
+          ...review,
+          planHash: templateKey.planHash,
+          owningRow: owner?.item?.key.toString(),
+          disclosed,
+        });
+      };
+      if (review) {
+        element.addEventListener("focusin", focus);
+        cleanups.push(() => element.removeEventListener("focusin", focus));
+      }
       const listener: EventListener = (event) => {
+        if (review) focus();
         this.#dispatch(
           instance,
           element,
@@ -489,6 +602,13 @@ export class Renderer {
           handles,
           payload,
           editor,
+          review
+            ? (event) => {
+              const send = challenge;
+              challenge = undefined;
+              send?.(event);
+            }
+            : this.#options.onEvent,
         );
       };
       element.addEventListener(eventType, listener);
@@ -501,13 +621,14 @@ export class Renderer {
       cleanups.push(() => form.removeEventListener("submit", preventSubmit));
     }
     for (const { path, name, sink, component, value } of blueprint.constants) {
-      const { write, dispose } = makeWriter(
-        atPath(fragment, path),
-        name,
-        sink,
-        components,
-        component,
-      );
+      const { write, dispose } = proposed(atPath(fragment, path), name) ??
+        makeWriter(
+          atPath(fragment, path),
+          name,
+          sink,
+          components,
+          component,
+        );
       if (dispose) cleanups.push(dispose);
       if (!write(value)) report({ kind: "sink-violation", templateKey });
     }
@@ -519,7 +640,8 @@ export class Renderer {
     const last = this.#document.createComment("");
     fragment.insertBefore(first, fragment.childNodes[0] ?? null);
     fragment.insertBefore(last, null);
-    const mounted = {
+    const mounted: Mounted = {
+      shown: new Map(),
       instance,
       templateKey,
       first,
@@ -628,6 +750,12 @@ export class Renderer {
       if (!write(value)) accepted = false;
     }
     if (!accepted) report(issue);
+    if (
+      accepted &&
+      ["boolean", "string", "number", "bigint"].includes(typeof value)
+    ) {
+      mounted.shown.set(hole, String(value));
+    } else mounted.shown.delete(hole);
   }
 
   /** Applies the latest suspended value for each editing destination. */
@@ -816,6 +944,7 @@ export class Renderer {
     handleNames: readonly string[],
     payloadNames: readonly string[],
     editor: Editor | undefined,
+    send: RendererOptions["onEvent"],
   ): void {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
@@ -860,6 +989,11 @@ export class Renderer {
       );
       return value === undefined ? [] : [[name, value] as const];
     }));
+    if (
+      element.localName === "cf-principal-input" &&
+      (event.type !== "cf-change" || !Object.is(event.target, element) ||
+        typeof payload.value !== "string" || !parseDid(payload.value))
+    ) return;
     const gesture: RenderEvent = {
       instance,
       bindingIndex,
@@ -873,7 +1007,7 @@ export class Renderer {
         edits.set(gesture, { editor, revision: ++editor.revision, value });
       }
     }
-    this.#options.onEvent?.(gesture);
+    send?.(gesture);
   }
 }
 

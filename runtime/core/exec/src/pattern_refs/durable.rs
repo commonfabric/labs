@@ -37,7 +37,8 @@ fn kind(plan: &ExecutablePlan, ty: TypeId) -> Result<Kind> {
         | TypeDef::Record { .. }
         | TypeDef::Row { .. }
         | TypeDef::Union { .. }
-        | TypeDef::Vector { .. } => Kind::Compound,
+        | TypeDef::Vector { .. }
+        | TypeDef::Blob => Kind::Compound,
         _ => return Err(invalid()),
     })
 }

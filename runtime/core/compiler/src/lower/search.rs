@@ -258,7 +258,149 @@ impl<'a> Lower<'a, '_> {
         args: &[&'a Expression<'a>],
         name: &str,
     ) -> Result<Value> {
+        if name == "myRole" {
+            let viewer = f
+                .context
+                .get("viewer")
+                .filter(|_| f.pure)
+                .ok_or_else(|| {
+                    self.graph.error(
+                        &f.file,
+                        c.span,
+                        "LANG-125",
+                        "myRole is available only in views and derived values",
+                    )
+                })?
+                .id;
+            let mut trace = Trace::new();
+            trace.insert(self.influence(f, "viewer", c.span, None, true));
+            let reference = if let [arg] = args {
+                match self.binding(f, arg) {
+                    Some(Binding::Row(_, id)) => Some(id),
+                    _ => {
+                        let value = self.expr(f, arg)?;
+                        let value = if self.is_instance(value.ty) {
+                            self.instance(f, value)?.0
+                        } else {
+                            value
+                        };
+                        trace.extend(value.trace);
+                        Some(value.id)
+                    }
+                }
+            } else {
+                None
+            };
+            let ty = self.ty(viewer_role_type());
+            return Ok(f.push(ty, Operation::MyRole { viewer, reference }, trace));
+        }
+        if name == "principalOf" {
+            let source = match self.binding(f, args[0]) {
+                Some(Binding::Row(relation, id)) => Value {
+                    id,
+                    ty: self.plan.relations[&relation].row_type,
+                    trace: Trace::new(),
+                },
+                _ => self.expr(f, args[0])?,
+            };
+            let Expression::StringLiteral(literal) = args[1].get_inner_expression() else {
+                return Err(f.fail("expected a literal principal kind"));
+            };
+            let kind = if literal.value == "authored-by" {
+                atom_kind::AUTHORED_BY
+            } else {
+                atom_kind::REPRESENTS_PRINCIPAL
+            };
+            let mut trace = source.trace.clone();
+            let mut values = vec![];
+            let span = args[0].get_inner_expression().span();
+            let ty = self.graph.checked(&f.file, span)?;
+            let fields = match ty {
+                Ty::Ref(key) => self.row_types.get(key).map(|(_, fields)| fields),
+                _ => ty.fields(),
+            };
+            if let Some(fields) = fields {
+                let names: Vec<_> = fields.keys().cloned().collect();
+                for name in names {
+                    let field = self.member(f, source.clone(), &name, span)?;
+                    trace.extend(field.trace);
+                    values.push(field.id);
+                }
+            }
+            if values.is_empty() {
+                values.push(source.id);
+            }
+            let principal = self.ty(TypeDef::Principal);
+            let result = self.optional(principal);
+            return Ok(f.push(result, Operation::PrincipalOf { values, kind }, trace));
+        }
+        if matches!(
+            name,
+            "isReady" | "isUnavailable" | "isRefused" | "isSyncing"
+        ) && let Some(member) = args[0].get_inner_expression().as_member_expression()
+            && let Some((_, column)) = member.static_property_info()
+            && matches!(
+                self.graph.checked(&f.file, member.object().span()),
+                Ok(Ty::Row(..) | Ty::Ref(_))
+            )
+            && !matches!(self.binding(f, member.object()), Some(Binding::Row(..)))
+        {
+            let link = self.expr(f, member.object())?;
+            let relation = self.relation(link.ty)?;
+            let field = FieldId(
+                *self.lock.fields[&relation.0]
+                    .active
+                    .get(column)
+                    .ok_or_else(|| f.fail("unknown reference field"))?,
+            );
+            let def = &self.plan.relations[&relation].fields[&field];
+            let mut trace = link.trace;
+            trace.insert(self.influence(f, column, member.span(), def.floor, true));
+            let reason = match name {
+                "isRefused" => Some(UnavailableReason::Refused),
+                "isSyncing" => Some(UnavailableReason::Syncing),
+                _ => None,
+            };
+            let boolean = self.ty(TypeDef::Bool);
+            let probe = f.push(
+                boolean,
+                Operation::RowProbe {
+                    relation,
+                    row: link.id,
+                    field,
+                    reason,
+                },
+                trace,
+            );
+            return Ok(if name == "isReady" {
+                f.push(boolean, Operation::Not { value: probe.id }, probe.trace)
+            } else {
+                probe
+            });
+        }
         if matches!(name, "isReady" | "isUnavailable" | "isRefused") {
+            if matches!(name, "isRefused" | "isReady")
+                && let Expression::CallExpression(call) = args[0].get_inner_expression()
+                && matches!(self.graph.facts.calls.get(&(f.file.clone(), call.span.start, call.span.end)), Some((_,Ty::Author(name),_)) if name == "myRole")
+            {
+                let role = self.expr(f, args[0])?;
+
+                let boolean = self.ty(TypeDef::Bool);
+                let missing = f.push(
+                    boolean,
+                    Operation::Library {
+                        op: LibraryOpId::UNAVAILABLE,
+                        arguments: vec![role.id],
+                        regex: None,
+                    },
+                    role.trace,
+                );
+                return Ok(if name == "isReady" {
+                    f.push(boolean, Operation::Not { value: missing.id }, missing.trace)
+                } else {
+                    missing
+                });
+            }
             if name == "isUnavailable"
                 && !matches!(self.binding(f,args[0]),Some(Binding::Field(ref n)) if f.slots.contains_key(&format!("?{n}")))
             {

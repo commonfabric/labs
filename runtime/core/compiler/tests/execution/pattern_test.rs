@@ -273,12 +273,12 @@ export default pattern((s: PatternState<State>):{amount:Confidential<number,Team
 
 #[test]
 fn reviewed_chain_checks_each_copy_before_publication() {
-    let main = r#"import {pattern, handler, type PatternState, type Default, type TrustedActionWrite, type TrustedActionWriteWithIntegrity, type TrustedActionUiContract, type RequiresIntegrity, type Cfc, type CurrentPrincipal} from "@commonfabric/pattern-language";
+    let main = r#"import {pattern, handler, type PatternState, type Default, type TrustedActionWriteWithIntegrity, type TrustedActionUiContract, type RequiresIntegrity, type Cfc, type CurrentPrincipal} from "@commonfabric/pattern-language";
     type State = {
-        saved: Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","SaveSurface">,{ownerPrincipal:CurrentPrincipal}>;
+        saved: Cfc<TrustedActionWriteWithIntegrity<Default<string,"">,typeof save,"Save","SaveSurface",["SaveSurface"]>,{ownerPrincipal:CurrentPrincipal}>;
         receipt: TrustedActionUiContract<Default<string,"">,"Save","SaveSurface">;
         reviewed: TrustedActionWriteWithIntegrity<RequiresIntegrity<Default<string,"">,["SaveSurface"]>,typeof review,"Review","ReviewSurface",["ReviewSurface","Rendered"]>;
-        published: TrustedActionWrite<RequiresIntegrity<Default<string,"">,["ReviewSurface","Rendered"]>,typeof publish,"Publish","PublishSurface">;
+        published: TrustedActionWriteWithIntegrity<RequiresIntegrity<Default<string,"">,["ReviewSurface","Rendered"]>,typeof publish,"Publish","PublishSurface",["PublishSurface"]>;
         attempts: Default<number,0>;
     };
     const save = handler<{title:string},State>((e,s)=>{s.attempts+=1;s.receipt=e.title;s.saved=e.title;});
@@ -575,8 +575,8 @@ export const check=test("digest",t=>{
 #[test]
 fn dialog_tool_cannot_supply_a_persons_review() {
     let report = run(
-        r#"import {pattern,handler,llmDialog,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
-type State={title:TrustedActionWrite<Default<string,"draft">,typeof rename,"Rename","Review">};
+        r#"import {pattern,handler,llmDialog,type PatternState,type Default,type TrustedActionWriteWithIntegrity} from "@commonfabric/pattern-language";
+type State={title:TrustedActionWriteWithIntegrity<Default<string,"draft">,typeof rename,"Rename","Review",["Review"]>};
 const rename=handler<{input:string},State>(({input},s)=>{s.title=input;});
 export default pattern((s:PatternState<State>)=>{
  const update=rename(s);

@@ -1149,7 +1149,7 @@ impl<'a> Lower<'a, '_> {
             projection.item = true;
             f.branch.extend(pipe.trace.iter().cloned());
             let root = self.template_root(&mut f, &mut projection, body.returned())?;
-            self.install_template(template, root, &mut projection);
+            self.install_template(Some(&f), template, root, &mut projection)?;
             let fields = projection
                 .values
                 .iter()
@@ -1373,6 +1373,7 @@ impl<'a> Lower<'a, '_> {
         }
         let last = self.pipeline_labels(query, &mut pipe);
         self.sinks.push(Sink {
+            write: false,
             destination: Trace::new(),
             site: last.ok_or_else(|| f.fail("missing list projection"))?,
             at: self.graph.error(&f.file, c.span, "D18", "list"),

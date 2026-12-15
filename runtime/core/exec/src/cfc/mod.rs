@@ -29,11 +29,14 @@ use crate::{Datum, Refusal, Value, World};
 /// Facts supplied by the authenticated host for one execution or delivery.
 #[derive(Clone)]
 pub struct Session {
+    pub(crate) viewer_role: Option<commonfabric_core_store::schema::Role>,
     principal: Datum,
     session_key: Text,
     owner: Option<Text>,
     #[cfg(not(target_arch = "wasm32"))]
     review: Option<Rc<ReviewTarget>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    template_review: Option<(ir::PlanHash, ir::HandlerId, u64)>,
     clearance: Clearance,
     partition: Vec<u8>,
     trust_context: Vec<u8>,
@@ -51,11 +54,14 @@ impl Session {
         time: i64,
     ) -> Self {
         Self {
+            viewer_role: None,
             session_key: principal.clone(),
             principal: Datum::new(Value::Principal(principal), principal_label),
             owner: None,
             #[cfg(not(target_arch = "wasm32"))]
             review: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            template_review: None,
             clearance,
             partition,
             trust_context,
@@ -68,9 +74,33 @@ impl Session {
         self.session_key = key;
     }
 
+    pub(crate) fn with_role(mut self, role: Option<commonfabric_core_store::schema::Role>) -> Self {
+        self.viewer_role = role;
+        self
+    }
+
+    pub(crate) fn viewer_label(
+        &self,
+        labels: &mut LabelDictionary,
+    ) -> Result<TimedLabel, KernelFault> {
+        let Value::Principal(name) = &*self.principal.value else {
+            unreachable!()
+        };
+        labels.intern(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![Atom::User(
+                String::from_utf8_lossy(name.index_key()).into_owned(),
+            )]],
+            integrity: vec![],
+        })
+    }
+
     /// Binds the owner recorded by the authenticated host for this instance.
     pub fn bind_owner(&mut self, owner: Text) {
         self.owner = Some(owner);
+    }
+
+    pub(crate) fn is_reader(&self, reader: &Text) -> bool {
+        matches!(&*self.principal.value, Value::Principal(actor) if actor == reader)
     }
 
     pub(crate) fn owns(&self, required: &Text) -> bool {

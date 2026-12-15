@@ -61,6 +61,8 @@ export function visible(
     }
     case "vector":
       return value.bits;
+    case "blob":
+      return { type: value.mediaType, size: value.size };
     case "decimal":
       return { coefficient: value.coefficient, scale: value.scale };
     default:

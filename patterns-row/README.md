@@ -30,6 +30,10 @@ originals remains open.
 - [FabriChat](system/fabrichat/main.tsx) includes message rows and attachment
   providers. See the
   [delivery limits](../base/pattern-language/fidelity/fabrichat/GAPS.md).
+- [FabriFile](system/fabrifile/main.tsx) stores file references, previews
+  images, audio, and video, and offers each file for download. Run its
+  [native tests](system/fabrifile/main.test.ts) with
+  `cf-row test patterns-row/system/fabrifile/main.test.ts`.
 - [Home](system/home/main.tsx) presents the owner's directory.
   [Home protocols](system/home-protocols/main.tsx) is a separate locked plan for
   spaces and offers. Its

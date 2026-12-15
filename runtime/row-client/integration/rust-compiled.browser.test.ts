@@ -393,7 +393,7 @@ describe("Rust-compiled browser plans", { ignore: unitOnly }, () => {
     ]);
     await chrome(async (page) => {
       await page.addScriptTag({ type: "module", content: script });
-      const meter = page.locator("cf-card div");
+      const meter = page.locator("css:light=cf-card > div");
       expect(
         await meter.evaluate((node) => {
           const before = node.getAttribute("style");

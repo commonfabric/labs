@@ -6,6 +6,7 @@ import { editorCodec } from "../src/boot/editors.ts";
 import { selectViewer } from "../src/boot/viewer.ts";
 import {
   componentBindings,
+  fileSession,
   firstTransport,
   openWorkerCore,
   RowClientHost,
@@ -19,7 +20,7 @@ const { origin, signers } = browserFixture(viewer);
 const editors = JSON.parse(
   document.getElementById("editors")?.textContent ?? "{}",
 );
-const { frame, planHash, sub, request, sessionId, socket, viewers } =
+const { frame, planHash, sub, request, sessionId, socket, viewers, token } =
   await openSession(
     origin,
     viewer,
@@ -55,6 +56,9 @@ const host = new RowClientHost({
   onSubscriptionRefused: () => console.error("View refused"),
   renderer: {
     components: componentBindings,
+    files: sub.instance && sub.branch === undefined
+      ? fileSession(new URL(origin), token, sub.space, sub.instance)
+      : undefined,
     onRefused: () => console.warn("Action refused"),
   },
 });

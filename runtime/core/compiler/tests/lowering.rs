@@ -119,6 +119,43 @@ export const List = pattern((s:PatternState<State>)=>({add:add(s),edit:edit(s)})
     assert_eq!(accepted(&req).0.updated_lock, lock);
 }
 
+// T-SHARE-13
+#[test]
+fn ownership_follows_the_imported_event_wrapper_only() {
+    let source = COUNTER.replacen("handler<void", "handler<Restricted<void>", 1);
+    for declaration in [
+        "import type { RequiresOwner as Restricted } from '@commonfabric/pattern-language';",
+        "import type { RequiresOwner } from '@commonfabric/pattern-language'; type Restricted<T> = RequiresOwner<T>;",
+    ] {
+        let (compiled, plan) = accepted(&request(&format!("{declaration}\n{source}")));
+        let handler = commonfabric_core_ir::plan::HandlerId(
+            compiled.updated_lock.handlers.active["entry#increment"],
+        );
+        assert!(plan.interface.owner_handlers.contains(&handler));
+        assert_eq!(plan.interface.owner_handlers.len(), 1);
+    }
+    let local = source.replace("Restricted", "RequiresOwner");
+    assert!(
+        accepted(&request(&format!("type RequiresOwner<T> = T;\n{local}")))
+            .1
+            .interface
+            .owner_handlers
+            .is_empty()
+    );
+    for (event, code) in [
+        ("RequiresOwner<AdmitsSender<void>>", "SHARE-22"),
+        ("AdmitsSender<RequiresOwner<void>>", "SHARE-23"),
+    ] {
+        let body = source.replace("Restricted<void>", event);
+        refused(
+            &request(&format!(
+                "import type {{ RequiresOwner, AdmitsSender }} from '@commonfabric/pattern-language';\n{body}"
+            )),
+            code,
+        );
+    }
+}
+
 #[test]
 fn sender_admission_follows_the_declaration_and_changes_only_the_interface() {
     let (writer, mut expected) = accepted(&request(COUNTER));
@@ -2943,12 +2980,12 @@ fn structured_integrity_aliases_preserve_both_claims_and_the_writer() {
 #[test]
 fn trusted_contracts_resolve_and_require_enforceable_gesture_evidence() {
     let src = r#"
-    import {handler,pattern,type PatternState,type TrustedActionWrite as Save,type TrustedActionUiContract,type TrustedActionWriteWithIntegrity,type Cfc,type WriteAuthorizedBy,type AuthoredByCurrentUser} from '@commonfabric/pattern-language';
+    import {handler,pattern,type PatternState,type TrustedActionWriteWithIntegrity as Save,type TrustedActionUiContract,type TrustedActionWriteWithIntegrity,type Cfc,type WriteAuthorizedBy,type AuthoredByCurrentUser} from '@commonfabric/pattern-language';
     const save=handler<void,{title:string}>((_,s)=>{s.title="ok"});
     type State={title:POLICY};
     export const App=pattern((s:PatternState<State>)=>({save:save(s)}));"#;
     for policy in [
-        r#"AuthoredByCurrentUser<Save<string,typeof save,"Save","Surface">>"#,
+        r#"AuthoredByCurrentUser<Save<string,typeof save,"Save","Surface",["Surface"]>>"#,
         r#"TrustedActionUiContract<string,"Save","Surface",["Surface"]>"#,
         r#"TrustedActionWriteWithIntegrity<string,typeof save,"Save","Surface",["Visible","Reviewed"]>"#,
         r#"Cfc<WriteAuthorizedBy<string,typeof save>,{uiContract:{helper:"UiAction";action:"Save";trustedPattern:"Surface";requiredEventIntegrity:["Visible","Reviewed"]}}>"#,
@@ -3051,16 +3088,16 @@ export default pattern((s:PatternState<State>)=>({title:s.title}));"#;
 fn trusted_aliases_preserve_action_surface_writer_and_every_required_claim() {
     let src = r#"
     import {handler,pattern,type PatternState,type Cfc,type WriteAuthorizedBy,
-        type TrustedActionWrite,type TrustedActionWriteWithIntegrity} from "@commonfabric/pattern-language";
+        type TrustedActionWriteWithIntegrity} from "@commonfabric/pattern-language";
     const save=handler<void,{title:string}>((_,s)=>{s.title="ok"});
     const other=handler<void,{title:string}>((_,s)=>{s.title="other"});
     interface Base {title:Cfc<WriteAuthorizedBy<string,typeof save>,{uiContract:{
         helper:"UiAction";action:"Save";trustedPattern:"Surface";requiredEventIntegrity:["Surface"]
     }}>}
-    interface Input extends Base {title:TrustedActionWrite<string,typeof save,"Save","Surface">}
+    interface Input extends Base {title:TrustedActionWriteWithIntegrity<string,typeof save,"Save","Surface",["Surface"]>}
     export const App=pattern((s:PatternState<Input>)=>({save:save(s)}));"#;
     let explicit = src.replace(
-        r#"TrustedActionWrite<string,typeof save,"Save","Surface">"#,
+        r#"TrustedActionWriteWithIntegrity<string,typeof save,"Save","Surface",["Surface"]>"#,
         r#"TrustedActionWriteWithIntegrity<string,typeof save,"Save","Surface",["Visible","Reviewed"]>"#)
         .replace(
             r#"requiredEventIntegrity:["Surface"]"#,
@@ -4009,4 +4046,326 @@ fn t_lang_3_numeric_and_unicode_set_operands() {
             "{expr}"
         );
     }
+}
+
+#[test]
+fn blob_refs_expose_only_metadata_equality_and_non_navigating_sources() {
+    use commonfabric_core_ir::plan::{SinkClass, TypeDef};
+    let source = r#"
+import {pattern, handler, type PatternState, type BlobRef, UI} from "@commonfabric/pattern-language";
+type State = { file: BlobRef, other: BlobRef, files: BlobRef[] };
+const store = handler<{file: BlobRef}, State>(({file}, s) => {s.file=file;});
+export default pattern((s: PatternState<State>) => ({
+    file:s.file, files:s.files, store:store(s), equal:s.file===s.other,
+    media:s.file.type, size:s.file.size,
+    [UI]: <div><img src={s.file} alt="Image"/><video controls src={s.file}/>
+        <audio controls src={s.file}/><cf-file src={s.file}/></div>
+}));
+"#;
+    let (_, mut plan) = accepted(&request(source));
+    let instructions = plan
+        .functions
+        .iter()
+        .flat_map(|function| &function.body.instructions)
+        .map(|instruction| &instruction.operation)
+        .collect::<Vec<_>>();
+    assert!(
+        instructions
+            .iter()
+            .any(|op| matches!(op, Operation::BlobEq { .. }))
+    );
+    assert!(
+        instructions
+            .iter()
+            .any(|op| matches!(op, Operation::BlobType { .. }))
+    );
+    assert!(
+        instructions
+            .iter()
+            .any(|op| matches!(op, Operation::BlobSize { .. }))
+    );
+    let mut sources = plan
+        .templates
+        .values_mut()
+        .flat_map(|template| template.holes.values_mut())
+        .filter(|hole| plan.types[hole.ty.0 as usize] == TypeDef::Blob)
+        .collect::<Vec<_>>();
+    assert_eq!(sources.len(), 4);
+    assert!(
+        sources
+            .iter()
+            .all(|hole| hole.sink == SinkClass::BlobSource)
+    );
+    sources[0].sink = SinkClass::Url;
+    assert!(verify_plan(&plan).is_err());
+
+    for replacement in [
+        "s.file.hash",
+        "s.file.bytes",
+        "s.file.space",
+        "s.file.receipt",
+        "s.file < s.other",
+    ] {
+        assert!(
+            matches!(
+                parity(&request(&source.replace("s.file.type", replacement))),
+                CompileResponse::Rejected(_)
+            ),
+            "{replacement}"
+        );
+    }
+    for replacement in [
+        "<a href={s.file}>Download</a>",
+        "<cf-file src=\"javascript:foo\"/>",
+        "<cf-file oncf-files={store(s)} />",
+    ] {
+        assert!(
+            matches!(
+                parity(&request(
+                    &source.replace("<cf-file src={s.file}/>", replacement)
+                )),
+                CompileResponse::Rejected(_)
+            ),
+            "{replacement}"
+        );
+    }
+}
+
+#[test]
+fn t_lang_25_and_t_client_25_principal_labels_and_controls() {
+    use commonfabric_core_ir::plan::*;
+    let src = r#"
+    import {handler,pattern,type PatternState,UI,type Principal,principalOf,type AuthoredByCurrentUser} from '@commonfabric/pattern-language';
+    type State={message:AuthoredByCurrentUser<string>; member:Principal};
+    const admit=handler<{value:Principal},State>(({value},s)=>{
+        if(principalOf(s.message,"authored-by")===value) s.member=value;
+    });
+    export default pattern((s:PatternState<State>,ctx)=>({
+        author:principalOf(s.message,"authored-by"),
+        [UI]:<div><cf-principal value={ctx.viewer}/><cf-principal-input oncf-change={admit(s)}/></div>
+    }));"#;
+    let (_, mut plan) = accepted(&request(src));
+    assert!(plan.functions.iter().any(|f| {
+        f.body
+            .instructions
+            .iter()
+            .any(|i| matches!(i.operation, Operation::PrincipalOf { .. }))
+    }));
+    let hole = plan
+        .templates
+        .values_mut()
+        .flat_map(|t| t.holes.values_mut())
+        .find(|h| plan.types[h.ty.0 as usize] == TypeDef::Principal)
+        .unwrap();
+    assert_eq!(hole.sink, SinkClass::Text);
+    hole.sink = SinkClass::Attribute;
+    assert!(verify_plan(&plan).is_err());
+    for expr in [
+        "String(ctx.viewer)",
+        "`${ctx.viewer}`",
+        "JSON.stringify({member:ctx.viewer})",
+    ] {
+        let bad = src.replace(
+            r#"author:principalOf(s.message,"authored-by")"#,
+            &format!("author:{expr}"),
+        );
+        let CompileResponse::Rejected(ds) = parity(&request(&bad)) else {
+            panic!("{expr}")
+        };
+        assert!(ds[0].message.contains("cf-principal"), "{ds:?}");
+    }
+}
+
+#[test]
+fn t_label_38_t_client_24_reviewed_writers_and_disclosed_holes() {
+    use commonfabric_core_ir::plan::*;
+    let source = r#"import {pattern,handler,UI,type PatternState,type TrustedActionWrite,type Default} from "@commonfabric/pattern-language";
+    type Note = { text:string };
+    type State = { title:Default<string,"Room">; notes:TrustedActionWrite<Note[], typeof addNote> };
+    const addNote = handler<{text:string},State>(({text},s)=>{s.notes.push({text});});
+    export default pattern((s:PatternState<State>)=>({[UI]:<div>{s.title}<cf-submit-input discloses={[s.title]} onSubmit={addNote(s)} /></div>}));"#;
+    let list=source.replace("<div>{s.title}<cf-submit-input discloses={[s.title]} onSubmit={addNote(s)} /></div>","<div>{s.notes.map(note=><div>{note.text}<cf-submit-input discloses={[note.text]} onSubmit={addNote(s)} /></div>)}</div>");
+    accepted(&request(&list));
+    let second = source.replace("export default", "const other = handler<{text:string},State>(({text},s)=>{s.notes.push({text});}); export default")
+        .replace("</div>","<cf-submit-input onSubmit={other(s)} /></div>");
+    assert!(matches!(
+        parity(&request(&second)),
+        CompileResponse::Rejected(_)
+    ));
+    let either=second.replace("type TrustedActionWrite,","type TrustedActionWrite,type WritePolicyAnyOf,")
+        .replace("TrustedActionWrite<Note[], typeof addNote>", "WritePolicyAnyOf<Note[],[TrustedActionWrite<unknown, typeof addNote>,TrustedActionWrite<unknown,typeof other>]>");
+    let (_, mut both) = accepted(&request(&either));
+    assert_eq!(both.interface.reviewed_writers.len(), 2);
+    let clause = both
+        .policies
+        .values_mut()
+        .find_map(|p| p.authorized_writers.as_mut())
+        .unwrap()
+        .clauses
+        .iter()
+        .next()
+        .unwrap()
+        .clone();
+    let mut changed = clause.clone();
+    changed.alternatives.pop_last();
+    let writers = both
+        .policies
+        .values_mut()
+        .find_map(|p| p.authorized_writers.as_mut())
+        .unwrap();
+    writers.clauses.remove(&clause);
+    writers.clauses.insert(changed);
+    assert!(verify_plan(&both).is_err());
+    let capture = source
+        .replace("=>({[UI]", "=>{const send=addNote(s);return {[UI]")
+        .replace(
+            "onSubmit={addNote(s)}",
+            "onSubmit={()=>send({text:s.title})}",
+        )
+        .replace("</div>}));", "</div>};});");
+    accepted(&request(&capture));
+    assert!(matches!(
+        parity(&request(&capture.replace("discloses={[s.title]}", ""))),
+        CompileResponse::Rejected(_)
+    ));
+    let (_, mut plan) = accepted(&request(source));
+    let t = plan.templates.values_mut().next().unwrap();
+    let TemplateNode::Element { children, .. } = &mut t.root else {
+        panic!()
+    };
+    let TemplateNode::Component { events, .. } = &mut children[1] else {
+        panic!()
+    };
+    let event = events.values_mut().next().unwrap();
+    let EventBindingTarget::Reviewed {
+        handler,
+        ref discloses,
+        ..
+    } = event.target
+    else {
+        panic!()
+    };
+    assert_eq!(discloses.len(), 1);
+    event.target = EventBindingTarget::Handler { handler };
+    assert!(verify_plan(&plan).is_err());
+    for bad in [
+        source.replace("{s.title}", ""),
+        source.replace("typeof addNote>", "typeof addNote, \"Send\", \"Surface\">"),
+    ] {
+        assert!(matches!(
+            parity(&request(&bad)),
+            CompileResponse::Rejected(_)
+        ));
+    }
+}
+
+#[test]
+fn t_label_39_confidential_attestation_cannot_be_published() {
+    let source = r#"import {handler,pattern,principalOf,type PatternState,type Principal,type Confidential,type RepresentsCurrentUser} from '@commonfabric/pattern-language';
+    type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+    type State={secret:Confidential<RepresentsCurrentUser<string>,Team>; visible:Principal};
+    const copy=handler<void,State>((_,s)=>{
+        const p=principalOf(s.secret,"represents-principal");
+        if (p!==undefined) s.visible=p;
+    });
+    export default pattern((s:PatternState<State>)=>({copy:copy(s)}));"#;
+    let diagnostic = refused(&request(source), "D18");
+    assert!(diagnostic.message.contains("alice"));
+}
+
+#[test]
+fn t_lang_24_slots_once_and_per_row() {
+    use commonfabric_core_ir::plan::*;
+    let source = r#"import {pattern,UI,type PatternState,type PatternRef} from "@commonfabric/pattern-language";
+    type Editor = PatternRef<{text:string},{title:string}>;
+    interface Item { kind:Editor; text:string }
+    type State = {editor:Editor; draft:string; items: Item[]};
+    export default pattern((s:PatternState<State>)=>{
+        const EditorView = s.editor;
+        return {[UI]:<div><s.editor text={s.draft}/><EditorView text='copy'/>{s.items.map(row=><row.kind text={row.text}/>)}</div>};
+    });"#;
+    let writable = r#"import {pattern,UI,type PatternState,type PatternRef,type Writable} from "@commonfabric/pattern-language";
+    type Editor = PatternRef<{text:Writable<string>},{title:string}>;
+    type State = {editor:Editor; draft:Writable<string>};
+    export default pattern((s:PatternState<State>)=>({[UI]:<div><s.editor text={s.draft}/></div>}));"#;
+    accepted(&request(writable));
+    let call = writable
+        .replace(
+            "=>({[UI]:<div>",
+            "=>{const editor=s.editor({text:s.draft});return {[UI]:<div>{editor.title}",
+        )
+        .replace("</div>}));", "</div>};});");
+    let (_, called) = accepted(&request(&call));
+    assert_eq!(called.interface.ref_outputs.len(), 1);
+    let optional = writable.replace("editor:Editor", "editor?:Editor").replace(
+        "<s.editor text={s.draft}/>",
+        "{s.editor ? <s.editor text={s.draft}/> : <span>fallback</span>}",
+    );
+    accepted(&request(&optional));
+    let (_, mut plan) = accepted(&request(source));
+    assert_eq!(plan.interface.ref_sites.len(), 3);
+    assert_eq!(
+        plan.sub_plans
+            .values()
+            .filter(|s| s.mode == SubPlanMode::Once)
+            .count(),
+        2
+    );
+    *plan.interface.ref_sites.values_mut().next().unwrap() = Binding::Compute {
+        function: FunctionId(0),
+    };
+    assert!(verify_plan(&plan).is_err());
+    for bad in [
+        source.replace("text='copy'", "absent='copy'"),
+        source.replace("text='copy'/>", "text='copy'>child</EditorView>"),
+        source.replace("editor:Editor", "editor?:Editor"),
+        source.replace(
+            "EditorView = s.editor",
+            "EditorView = s.draft === '' ? s.editor : s.editor",
+        ),
+    ] {
+        assert!(
+            matches!(parity(&request(&bad)), CompileResponse::Rejected(_)),
+            "{bad}"
+        );
+    }
+}
+
+// T-LANG-26
+#[test]
+fn viewer_role_is_private_to_view_evaluation() {
+    let control = COUNTER.replace(
+        "<span>{doubled}</span>",
+        r#"<cf-space-act act="delete" verb="reset"/>"#,
+    );
+    accepted(&request(&control));
+
+    let (_, references) = accepted(&request(
+        r#"
+        import {pattern, myRole, isRefused, type PatternState, type Members} from "@commonfabric/pattern-language";
+        interface Room { title:string }
+        export default pattern((s:PatternState<{rooms:Members<Room>}>) => ({
+            roles:s.rooms.map(room => ({role:myRole(room),removed:isRefused(myRole(room))}))
+        }));"#,
+    ));
+    assert!(references.queries.values().any(|q| q.viewer_dependent));
+    let import = "import { myRole } from '@commonfabric/pattern-language';";
+    let view = COUNTER.replace(
+        "{doubled}</span>",
+        "{myRole() === 'owner' ? 'Remove' : 'Read'}</span>",
+    );
+    let (_, plan) = accepted(&request(&format!("{import}\n{view}")));
+    assert!(plan.queries.values().any(|q| q.viewer_dependent));
+    let body = COUNTER.replace("s.count=0;", "if (myRole() === 'owner') s.count=0;");
+    refused(&request(&format!("{import}\n{body}")), "LANG-125");
+    refused(
+        &request(
+            r#"import { pattern, generateText, myRole, type PatternState } from "@commonfabric/pattern-language";
+    export default pattern((s:PatternState<{path:string}>)=>{
+        const text=generateText({prompt:myRole()});
+        return {pending:text.pending};
+    });"#,
+        ),
+        "LANG-125",
+    );
 }

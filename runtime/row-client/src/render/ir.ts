@@ -72,7 +72,7 @@ export interface Hole {
 
 /** The browser operation permitted for a hole. */
 export type SinkClass =
-  | { readonly kind: "Text" | "Attribute" | "Url" | "Style" }
+  | { readonly kind: "Text" | "Attribute" | "Url" | "Style" | "BlobSource" }
   | { readonly kind: "Trusted"; readonly policy: number }
   | { readonly kind: "ComponentProperty"; readonly property: string };
 
@@ -89,6 +89,13 @@ export interface EventBinding {
 /** The core-side destination of a gesture. */
 export type EventBindingTarget =
   | { readonly kind: "Handler"; readonly handler: number }
+  | {
+    readonly kind: "Reviewed";
+    readonly handler: number;
+    readonly node: number;
+    readonly templateHash: string;
+    readonly discloses: readonly number[];
+  }
   | { readonly kind: "VerbRef" | "FieldRef"; readonly reference: unknown };
 
 /** One argument to a declared gesture. The host supplies handles and payloads. */

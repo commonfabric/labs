@@ -12,6 +12,7 @@ import {
 
 /** Event identity and dependencies retained until settlement. */
 interface Pending {
+  readonly reviewed: boolean;
   /** Subscription that produced the event. */
   readonly subId: number;
 
@@ -137,7 +138,12 @@ export class PendingEvents {
         if (outcome.kind !== "committed" && outcome.kind !== "undisclosed") {
           failed.add(outcome.clientEventId);
         }
-        if (outcome.kind === "plan-changed") {
+        // A stale review requires a fresh disclosure from the subscribed view.
+        if (
+          outcome.kind === "plan-changed" ||
+          (pending.reviewed && outcome.kind === "refused" &&
+            outcome.reason.class === "evidence")
+        ) {
           let subs = reload.get(pending.space);
           if (!subs) reload.set(pending.space, subs = new Set());
           subs.add(pending.subId);
@@ -268,6 +274,7 @@ export class PendingEvents {
       throw new TypeError("Invalid pending event identity");
     }
     this.#events.set(id, {
+      reviewed: event.evidence !== undefined,
       subId,
       space: event.space,
       dependencies: [...event.dependencies],

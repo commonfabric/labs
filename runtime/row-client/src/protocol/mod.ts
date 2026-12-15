@@ -1,3 +1,4 @@
+export type { BlobRef } from "./blob.ts";
 export {
   type Bytes,
   FrameReader,

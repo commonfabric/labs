@@ -128,6 +128,21 @@ impl SpaceInstance {
 }
 
 impl ReviewNonceStore<'_> {
+    /// Imports a grant challenge from the creator's live session before publication.
+    pub fn register_creation_grant(
+        &mut self,
+        nonce: commonfabric_core_store::space::ReviewNonce,
+        now: i64,
+    ) -> Result<(), Error> {
+        if nonce.space != self.0.space_id()
+            || nonce.principal != self.0.founder
+            || nonce.verb != SpaceVerbId::Grant as u32
+        {
+            return Err(Error::Format("Invalid creation grant"));
+        }
+        self.0.store.issue_review_nonce(nonce, now)
+    }
+
     /// Records a challenge scoped to the space, verb and direct principal.
     pub fn issue_nonce(
         &mut self,

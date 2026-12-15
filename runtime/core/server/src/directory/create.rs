@@ -46,6 +46,14 @@ pub struct CreationPolicy {
     #[serde(skip)]
     pub composition: CompositionPolicy,
     #[serde(default)]
+    pub max_file_bytes: usize,
+    #[serde(default)]
+    pub max_pending_file_bytes: u64,
+    #[serde(default)]
+    pub upload_lifetime_ms: u64,
+    #[serde(default)]
+    pub file_retention_ms: u64,
+    #[serde(default)]
     pub default: Option<usize>,
     #[serde(default)]
     pub creators: BTreeMap<String, usize>,
@@ -63,6 +71,8 @@ pub struct CreationPolicy {
     pub preview_rate: Option<u32>,
     #[serde(default)]
     pub reviewed_actions: Vec<super::Surface>,
+    #[serde(default)]
+    pub max_unspent_reviews: Option<usize>,
     /// CALL-15 ceilings keyed by the hex-encoded invocation target.
     #[serde(default)]
     pub outcome_policies: BTreeMap<String, crate::exec_core::OutcomePolicy>,
@@ -318,6 +328,9 @@ impl Sweeper {
                 let mut swept = Instant::now();
                 while !shared.stop.is_cancelled() {
                     if swept.elapsed() >= interval {
+                        if let Err(error) = shared.collect_files() {
+                            eprintln!("File collection failed: {error}");
+                        }
                         if let Err(error) = shared.sweep(idle) {
                             eprintln!("Directory parking failed: {error}");
                         }
@@ -378,6 +391,7 @@ impl Drop for Directory {
 }
 
 pub(crate) struct Shared {
+    pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -439,7 +453,12 @@ impl Directory {
                     .is_none_or(|hash| hex(&hash) != surface.template)
                 || surface.action.is_empty()
                 || surface.purpose.is_empty()
-                || !actions.insert((&surface.plan, surface.verb))
+                || !actions.insert((
+                    &surface.plan,
+                    surface.verb,
+                    &surface.template,
+                    &surface.action,
+                ))
                 || surface.inputs.values().any(String::is_empty)
                 || surface
                     .inputs
@@ -487,6 +506,7 @@ impl Directory {
         let catalog = Catalog::open(&root, import)?;
         let resume = reconcile(&root, &policy, &effects, &catalog)?;
         let shared = Arc::new(Shared {
+            file_deadlines: Default::default(),
             homes: Default::default(),
             watchers: Default::default(),
             authority: Default::default(),
@@ -523,6 +543,11 @@ impl Directory {
     /// Parks unsubscribed spaces that have been idle for at least `idle_after`.
     pub fn park_idle(&self, idle_after: Duration) -> HostResult<usize> {
         self.shared.sweep(idle_after)
+    }
+
+    /// Sweeps uploaded bytes under each available space's writer turn.
+    pub fn collect_files(&self) -> HostResult<()> {
+        self.shared.collect_files()
     }
 
     /// Counts live, queued and fenced slots, including temporary metadata.
@@ -796,6 +821,7 @@ impl SpaceSlot {
                 directory.prepare_live(id, &live, self.home(id))?;
                 let mut live = live;
                 directory.following.watch(&mut live)?;
+                directory.file_deadlines.lock().unwrap().remove(&id);
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
             } else {
@@ -952,7 +978,17 @@ impl Shared {
         &self,
         actor: PrincipalId,
         g: &Genesis,
+        turn: Turn,
+    ) -> HostResult<CreateResult> {
+        self.create_reviewed(actor, g, turn, Vec::new())
+    }
+
+    pub(super) fn create_reviewed(
+        &self,
+        actor: PrincipalId,
+        g: &Genesis,
         mut turn: Turn,
+        reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
     ) -> HostResult<CreateResult> {
         use CreateResult::*;
         let id = g.space_id;
@@ -986,7 +1022,7 @@ impl Shared {
         }
         slot.fence();
         let initialize = || {
-            let (record, live) = self.initialize(actor, g, digest)?;
+            let (record, live) = self.initialize(actor, g, digest, reviews)?;
             let directory = publish(&self.root, id, &record)?;
             HostResult::Ok((record, live, directory))
         };
@@ -1013,6 +1049,7 @@ impl Shared {
         actor: PrincipalId,
         g: &Genesis,
         digest: [u8; 32],
+        reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
     ) -> HostResult<(Registration, Live)> {
         let id = g.space_id;
         let created_at_ms = i64::try_from(g.created_at_ms)?;
@@ -1035,6 +1072,10 @@ impl Shared {
             },
             self.policy.sender_role,
         )?;
+        let now = crate::lifecycle::now() as i64;
+        for review in reviews.into_iter().filter(|n| n.expires_at_ms > now) {
+            core.reviews().register_creation_grant(review, now)?;
+        }
         self.policy.configure(&mut core);
         checkpoint(&self.root, id, core.store())?;
         let generation = core

@@ -478,6 +478,11 @@ impl Transaction<'_, '_> {
             let (handler, argument) = checked(
                 Member { instance, plan }.resolve_send(&reader, &provider, &entry, source),
             )?;
+            if definition.interface.owner_handlers.contains(&handler)
+                && role(actor.principal, &host.roots.roles) != Some(Role::Owner)
+            {
+                return Err("Member verb requires an owner".into());
+            }
             let mut target = participants.remove(&plan).unwrap();
             let projection = &mut target.projection;
             let dictionary = &mut projection.dictionary;

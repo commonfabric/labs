@@ -145,6 +145,28 @@ impl Field {
         datum: &Datum,
         labels: &LabelDictionary,
     ) -> Result<Self, Refusal> {
+        // The projection carries only a site ID. Bound inputs stay in the
+        // originating world and never become caller-controlled arguments.
+        let inner = match &*datum.value {
+            Value::Some(v) => v,
+            _ => datum,
+        };
+        if let Value::Reference(Reference::Pattern { use_id, .. }) = &*inner.value {
+            fn joined(v: &Datum, labels: &LabelDictionary) -> Result<Label, Refusal> {
+                let mut result = portable(labels, &v.label)?;
+                for child in v.children() {
+                    result =
+                        commonfabric_core_kernel::join_labels(&result, &joined(child, labels)?);
+                }
+                Ok(result)
+            }
+            return Ok(Self {
+                wrapped: matches!(*datum.value, Value::Some(_)),
+                value: Some(Stored::Opaque(use_id.0.to_le_bytes().to_vec())),
+                labels: vec![joined(datum, labels)?],
+                references: Default::default(),
+            });
+        }
         let mut field = Self {
             wrapped: ty.optional
                 && matches!(*datum.value, Value::Some(_))
@@ -167,6 +189,41 @@ impl Field {
         ty: &FieldType,
         labels: &mut LabelDictionary,
     ) -> Result<Datum, Refusal> {
+        let optional = matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. });
+        let inner = match plan.types[ty.ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty.ty,
+        };
+        if matches!(
+            plan.types[inner.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::PatternRef { .. }
+            }
+        ) && let Some(Stored::Opaque(bytes)) = &self.value
+        {
+            let [label] = self.labels.as_slice() else {
+                return Err(Refusal::InvalidInput);
+            };
+            let label = labels.intern(label.clone()).map_err(|_| Refusal::Refused)?;
+            let use_id = SubPlanUseId(u32::from_le_bytes(
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refusal::InvalidInput)?,
+            ));
+            let value = Datum::new(
+                Value::Reference(Reference::Pattern {
+                    use_id,
+                    bindings: Default::default(),
+                }),
+                label.clone(),
+            );
+            return match (self.wrapped, optional || ty.optional) {
+                (true, true) => Ok(Datum::new(Value::Some(value), label)),
+                (false, _) => Ok(value),
+                _ => Err(Refusal::InvalidInput),
+            };
+        }
         let mut value = match &self.value {
             Some(stored) => image::decode(
                 plan,

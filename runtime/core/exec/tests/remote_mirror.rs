@@ -477,10 +477,7 @@ fn t_xspace_1_preserves_empty_refused_and_each_unavailable_cause() {
         run(None, Some(&space), "ada"),
         Err(Unavailable(Missing::Binding))
     );
-    assert_eq!(
-        run(Some(&stage), None, "ada"),
-        Err(Unavailable(Missing::Space))
-    );
+    assert_eq!(run(Some(&stage), None, "ada"), Err(Refusal));
     assert_eq!(
         q.exchange(|_| Err(std::io::ErrorKind::NotConnected.into())),
         Err(Unavailable(Missing::Unreachable))

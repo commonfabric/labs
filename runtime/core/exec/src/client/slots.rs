@@ -295,7 +295,9 @@ impl Trees {
                     id(instance)?;
                     id(explicit(&mut parent.instance))?;
                 }
-                Command::Minimum { parent, .. } => id(explicit(&mut parent.instance))?,
+                Command::Minimum { parent, .. } | Command::SlotError { parent } => {
+                    id(explicit(&mut parent.instance))?
+                }
                 Command::Render(change) => match change {
                     Change::Mount {
                         instance, parent, ..
@@ -570,6 +572,15 @@ impl<'a> Library<'a> {
 }
 
 impl render::Snapshot for Library<'_> {
+    fn slot_input(&self, hash: PlanHash, field: ExportFieldId) -> Option<InputId> {
+        self.plans
+            .get(&hash)?
+            .verified()
+            .interface
+            .ref_inputs
+            .get(&field)
+            .copied()
+    }
     fn minimum(
         &self,
         interface: InterfaceId,

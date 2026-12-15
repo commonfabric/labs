@@ -73,6 +73,8 @@ export async function linkTool(
     if (
       [
         "commonfabric_core_compiler",
+        "commonfabric_core_abi",
+        "commonfabric_core_identity",
         "commonfabric_core_ir",
         "commonfabric_core_verify",
         "commonfabric_core_store",

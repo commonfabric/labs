@@ -8,6 +8,41 @@ impl InstructionCheck<'_, '_, '_> {
         let s = self.schema();
         let effects = &self.body.function.effects;
         let origins = match operation {
+            Operation::RowProbe {
+                relation,
+                row,
+                field,
+                reason,
+            } => {
+                let rel = s.relation(*relation)?;
+                self.operand(
+                    *row,
+                    &TypeDef::Reference {
+                        kind: RefKind::RowRef {
+                            row_type: rel.row_type,
+                        },
+                    },
+                )?;
+                require(
+                    matches!(rel.source, RelationSource::Stored)
+                        && rel.fields.contains_key(field)
+                        && matches!(
+                            reason,
+                            None | Some(UnavailableReason::Refused | UnavailableReason::Syncing)
+                        ),
+                    InvalidBinding,
+                )?;
+                require(
+                    effects.reads.relations.contains(relation)
+                        && effects.reads.fields.contains(&FieldUse {
+                            relation: *relation,
+                            field: *field,
+                        }),
+                    UndeclaredRead,
+                )?;
+                self.result_kind(kind::BOOL)?;
+                0
+            }
             Operation::RowGet { row, field } => {
                 let value = self.value(*row)?;
                 let row = self.row_type(value, false)?;
@@ -433,6 +468,44 @@ impl InstructionCheck<'_, '_, '_> {
                     require(bindings.is_empty(), InvalidBinding)?;
                 }
                 value.provenance.origins
+            }
+            Operation::MyRole { viewer, reference } => {
+                require(
+                    self.body.function.kind == FunctionKind::Pure,
+                    InvalidBinding,
+                )?;
+                self.operand(*viewer, &TypeDef::Principal)?;
+                if let Some(id) = reference {
+                    require(
+                        matches!(
+                            self.ty(*id)?,
+                            TypeDef::Row { .. }
+                                | TypeDef::Reference {
+                                    kind: RefKind::Instance { .. } | RefKind::RowRef { .. }
+                                }
+                        ),
+                        InvalidReferenceKind,
+                    )?;
+                }
+                self.result(&viewer_role_type())?;
+                0
+            }
+            Operation::PrincipalOf { values, kind } => {
+                require(
+                    matches!(
+                        *kind,
+                        atom_kind::AUTHORED_BY | atom_kind::REPRESENTS_PRINCIPAL
+                    ) && !values.is_empty(),
+                    InvalidBinding,
+                )?;
+                for id in values {
+                    self.value(*id)?;
+                }
+                let TypeDef::Optional { value } = self.outcome()? else {
+                    return Err(InvalidBinding);
+                };
+                require(matches!(s.ty(*value)?, TypeDef::Principal), InvalidBinding)?;
+                0
             }
             Operation::LabelMeets { value, requirement } => {
                 self.value(*value)?;

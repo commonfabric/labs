@@ -30,6 +30,7 @@ import { membershipTarget } from "./membership.ts";
 import { directoryFor, displayPanels, localSpace } from "./panels.ts";
 import { mountPattern, type PatternAssets } from "./pattern.ts";
 import { deviceLogin, promptRoot } from "./sign-in.ts";
+import { proposeSpaceAct } from "./space-act.ts";
 import {
   bootRowShell,
   type Runtime,
@@ -313,6 +314,22 @@ async function browserRuntime(
               session,
               end,
               report,
+              current.embed || self !== top || !sub.instance
+                ? undefined
+                : async (input, planHash) => {
+                  try {
+                    await proposeSpaceAct(
+                      device,
+                      connect,
+                      current.address,
+                      sub.instance!,
+                      planHash,
+                      input,
+                    );
+                  } catch (error) {
+                    report(error);
+                  }
+                },
             );
             if (stopped || ending || !root.isConnected) {
               await active?.close();

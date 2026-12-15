@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use commonfabric_core_abi::{
-    event_arguments,
+    Core,
     resolve::{Kind, Resolved},
 };
 use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
@@ -71,7 +71,8 @@ impl SessionIds {
         if event.arguments.is_empty() {
             return true;
         }
-        event_arguments(&event.arguments, &label).is_some_and(|args| self.known(space, &args))
+        Core::pending_arguments(&event.arguments, &label)
+            .is_some_and(|args| self.known(space, &args))
     }
 
     fn known(&self, space: Identifier, value: &Datum) -> bool {
@@ -130,8 +131,8 @@ impl Resolver<'_> {
             .get(&HandlerId(event.handler))
             .ok_or(NotFound)?
             .argument_row_type;
-        let value =
-            event_arguments(&event.arguments, &LabelDictionary::new().public()).ok_or(Invalid)?;
+        let value = Core::pending_arguments(&event.arguments, &LabelDictionary::new().public())
+            .ok_or(Invalid)?;
         self.argument(store, &plan.plan, ty, &value)
     }
 

@@ -122,6 +122,7 @@ function checkTarget(directory: PersonalDirectory, target: MembershipTarget) {
 export async function leaveRowSpace(
   target: MembershipTarget,
   directory: PersonalDirectory,
+  eventId?: string,
 ) {
   checkTarget(directory, target);
   const saved = (await directory.spaces()).find((s) => s.did === target.did);
@@ -133,6 +134,7 @@ export async function leaveRowSpace(
     target.did,
     target.instance,
     saved.membershipId,
+    eventId,
   );
   return resumeRun(directory, target, id);
 }
@@ -143,9 +145,10 @@ export async function joinRowSpace(
   directory: PersonalDirectory,
   invitationId = "",
   secret?: Bytes,
+  eventId?: string,
 ) {
   checkTarget(directory, target);
-  if (invitationId) {
+  if (invitationId || eventId) {
     const pending = (await directory.pending()).find((run) =>
       run.kind === "join" && run.did === target.did &&
       run.instance === target.instance && run.invitationId === invitationId &&
@@ -158,6 +161,7 @@ export async function joinRowSpace(
     target.instance,
     invitationId,
     !!secret,
+    eventId,
   );
   return driveRun(directory, target, id, true, secret);
 }

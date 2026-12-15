@@ -113,3 +113,25 @@ fn t_read_9_person_evidence() {
     }
     assert_eq!(seen, [true, true]);
 }
+
+#[test]
+fn t_client_24_template_review_vector() {
+    let raw = bytes(&corpus()["templateReview"]);
+    let (request, instance, Some(action)) = Review::decode_pattern(&raw).unwrap() else {
+        panic!()
+    };
+    assert_eq!(instance, [2; 32]);
+    assert_eq!(action.owning_row, [3; 32]);
+    assert_eq!(action.template_hash, [4; 32]);
+    assert_eq!(action.action_node, 7);
+    assert_eq!(
+        action.positions,
+        Positions {
+            space: 31,
+            user: Some(42)
+        }
+    );
+    assert_eq!(request.encode_template(instance, action).unwrap(), raw);
+    assert!(Review::decode(&raw).is_none());
+    assert!(Review::decode_pattern(&raw[..raw.len() - 1]).is_none());
+}

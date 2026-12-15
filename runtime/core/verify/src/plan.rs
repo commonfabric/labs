@@ -547,6 +547,7 @@ fn check_sections(
     schema.relations_and_inputs()?;
     schema.declarations()?;
     schema.function_bodies(&regexes)?;
+    schema.viewer_reads()?;
     schema.queries_and_views()?;
     let editors = schema.bindings_and_templates()?;
     schema.policies_and_labels()?;

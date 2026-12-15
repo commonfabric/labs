@@ -518,6 +518,19 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     let evidence::Policy(access) = decode_binary(read)?;
     let bindings = table(read, 8, |r| Ok((PolicyId(r.u32()?), r.u32()?)))?;
     let floors = table(read, 8, |r| Ok((PolicyId(r.u32()?), decode_binary(r)?)))?;
+    let viewer_role = if read.remaining().starts_with(&(u32::MAX - 1).to_le_bytes()) {
+        use commonfabric_core_store::schema::Role;
+        read.u32()?;
+        Some(match read.byte()? {
+            0 => Role::Sender,
+            1 => Role::Reader,
+            2 => Role::Writer,
+            3 => Role::Owner,
+            _ => return Err(Error::Encoding),
+        })
+    } else {
+        None
+    };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
         Some(list(read, |r| {
@@ -538,6 +551,7 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     let inputs = policy_inputs(read)?;
     Ok(BrowserPolicy {
         mounts,
+        viewer_role,
         inputs,
         position,
         time,
@@ -634,8 +648,30 @@ fn handles(read: &mut Reader<'_>) -> Result<PlanTable<Text, commonfabric_core_ex
         .collect())
 }
 
-fn named_values(read: &mut Reader<'_>) -> Result<PlanTable<Text, Literal>> {
-    table(read, 1, |r| Ok((read_text(r)?, literal(r, 0)?)))
+fn named_values(
+    read: &mut Reader<'_>,
+) -> Result<PlanTable<Text, commonfabric_core_exec::client::GesturePayload>> {
+    use commonfabric_core_exec::client::GesturePayload;
+    table(read, 1, |r| {
+        let name = read_text(r)?;
+        let tag = r.byte()?;
+        let value = if name.index_key() == b"files" && tag == 8 {
+            GesturePayload::Files(list(r, |r| {
+                if r.byte()? != 9 || r.u32()? != 2 || r.u32()? != 0 || r.byte()? != 28 {
+                    return Err(Error::Encoding);
+                }
+                let file = read_file(r)?;
+                let receipt = blob(r)?.to_vec();
+                if r.u32()? != 1 || r.byte()? != 4 {
+                    return Err(Error::Encoding);
+                }
+                Ok((file, receipt, read_text(r)?))
+            })?)
+        } else {
+            GesturePayload::Literal(literal_tag(r, 0, tag)?)
+        };
+        Ok((name, value))
+    })
 }
 
 fn literal(read: &mut Reader<'_>, depth: usize) -> Result<Literal> {
@@ -813,6 +849,7 @@ fn encode_value(
         // distinct types checked by the receiving plan, even inside records.
         Principal(_) if typed => 23,
         Opaque(_) if typed => 24,
+        Blob(_) | Upload(_) => 28,
         Set(_) if typed => 25,
         Text(_) | Principal(_) => 4,
         Bytes(_) | Opaque(_) => 5,
@@ -860,6 +897,15 @@ fn encode_value(
         Int(value) => write.bytes(&value.to_le_bytes()),
         Number(value) => write.u64(value.bits()),
         Text(value) | Principal(value) => write.text(&value.to_utf16()),
+        Blob(file) => {
+            write_file(write, file)?;
+            blob_out(write, &[])
+        }
+        Upload(input) if typed => {
+            write_file(write, &input.0)?;
+            blob_out(write, &input.1)
+        }
+        Upload(_) => Err(Error::Arguments),
         Bytes(value) | Opaque(value) => blob_out(write, &value.0),
         Enum(value) => write.u32(*value),
         Array(values) | Set(values) => {
@@ -953,7 +999,7 @@ pub fn event_arguments(
 type Allocations = BTreeMap<(Vec<u8>, SiteId, u64), [u8; 32]>;
 type SessionValues = BTreeMap<(commonfabric_core_exec::RowKey, FieldId), Datum>;
 
-struct Inputs<'a>(&'a Allocations);
+struct Inputs<'a>(&'a Allocations, bool);
 
 impl Inputs<'_> {
     fn row(&self, read: &mut Reader, tag: u8) -> Result<commonfabric_core_exec::RowKey> {
@@ -1015,6 +1061,7 @@ impl Inputs<'_> {
             24 => Value::Opaque(Bytes(blob(read)?.to_vec())),
             25 => Value::Set(list(read, child)?),
             26 => Value::Some(child(read)?),
+            28 if self.1 => Value::Upload(Box::new((read_file(read)?, blob(read)?.to_vec()))),
             12 => Value::Union {
                 tag: read.u32()?,
                 payload: child(read)?,
@@ -1071,8 +1118,27 @@ impl Core {
         label: &commonfabric_core_kernel::TimedLabel,
         allocations: &Allocations,
     ) -> Option<Datum> {
+        Self::decode_arguments(bytes, label, allocations, false)
+    }
+
+    /// Preserves untrusted receipts for a host that provides upload admission.
+    pub fn pending_arguments(
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+    ) -> Option<Datum> {
+        Self::decode_arguments(bytes, label, &BTreeMap::new(), true)
+    }
+
+    fn decode_arguments(
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+        allocations: &Allocations,
+        uploads: bool,
+    ) -> Option<Datum> {
         let mut read = Reader::payload(bytes);
-        let value = Inputs(allocations).fields_value(&mut read, 0, label).ok()?;
+        let value = Inputs(allocations, uploads)
+            .fields_value(&mut read, 0, label)
+            .ok()?;
         read.finish().ok()?;
         Some(Datum::new(value, label.clone()))
     }
@@ -1088,7 +1154,7 @@ impl Core {
             return Some(fields);
         }
         let mut read = Reader::payload(bytes);
-        let inputs = Inputs(allocations);
+        let inputs = Inputs(allocations, false);
         for _ in 0..read.count(MAX_ITEMS, 42).ok()? {
             let tag = read.byte().ok()?;
             let row = inputs.row(&mut read, tag).ok()?;

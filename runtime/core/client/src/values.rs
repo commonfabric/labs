@@ -71,6 +71,9 @@ pub(crate) fn output(value: &Value, base: &Address) -> Result<Json> {
             json!({"tag":tag,"value":value.as_ref().map(|v|output(v,base)).transpose()?})
         }
         Value::Vector(v) => json!(v),
+        Value::Blob(v) => {
+            json!({"hash":hex::encode(v.hash),"mediaType":v.media_type,"size":v.size})
+        }
     })
 }
 
@@ -167,6 +170,19 @@ fn input(t: &Type, v: &Json, base: &Address) -> Result<Input> {
             "int" => Input::Int(v.as_i64().ok_or_else(invalid)?),
             "text" | "string" => Input::Text(text(v)?.into()),
             "bytes" => Input::Bytes(Bytes(hex::decode(text(v)?).map_err(|_| invalid())?)),
+            "blob" => Input::Blob(
+                Box::new(commonfabric_core_protocol::argument::BlobRef {
+                    space: space(base)?,
+                    upload: None,
+                    hash: hex::decode(text(&v["hash"])?)
+                        .map_err(|_| invalid())?
+                        .try_into()
+                        .map_err(|_| invalid())?,
+                    media_type: text(&v["mediaType"])?.to_owned(),
+                    size: v["size"].as_u64().ok_or_else(invalid)?,
+                }),
+                hex::decode(text(&v["receipt"])?).map_err(|_| invalid())?,
+            ),
             "opaque" => Input::Opaque(Bytes(hex::decode(text(v)?).map_err(|_| invalid())?)),
             d if d.starts_with("decimal(") => {
                 let scale = d

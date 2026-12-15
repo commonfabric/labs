@@ -141,6 +141,30 @@ pub fn read_number(read: &mut Reader<'_>) -> Result<Number> {
     Ok(number)
 }
 
+pub fn read_file(read: &mut Reader<'_>) -> Result<schema::BlobRef> {
+    let space = read.fixed()?;
+    let hash = read.fixed()?;
+    let size = read.u64()?;
+    let media = blob(read)?;
+    if media.is_empty() || media.len() > 255 || !media.is_ascii() {
+        return Err(Error::Encoding);
+    }
+    Ok(schema::BlobRef {
+        space,
+        hash,
+        size,
+        upload: None,
+        media_type: String::from_utf8(media.to_vec()).map_err(|_| Error::Encoding)?,
+    })
+}
+
+pub fn write_file(write: &mut Writer, file: &schema::BlobRef) -> Result<()> {
+    write.bytes(&file.space)?;
+    write.bytes(&file.hash)?;
+    write.u64(file.size)?;
+    blob_out(write, file.media_type.as_bytes())
+}
+
 pub fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
     if depth >= 32 {
         return Err(Error::Limit);
@@ -177,6 +201,7 @@ pub fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
         ),
         12 => S::Vector(entries(read, 4, |read| read.u32())?),
         13 => S::Opaque(blob(read)?.to_vec()),
+        14 => S::Blob(Box::new(read_file(read)?)),
         _ => return Err(Error::Encoding),
     })
 }

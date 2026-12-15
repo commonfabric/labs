@@ -1,8 +1,17 @@
+import { didFromDigest } from "@commonfabric/identity/peer";
 import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { element, fixture, key, mount, template } from "../../test/fixtures.ts";
+import { componentBindings, type RenderEvent } from "../mod.ts";
+import {
+  binding,
+  element,
+  fixture,
+  key,
+  mount,
+  template,
+} from "../../test/fixtures.ts";
 
 describe("template properties", () => {
   for (
@@ -64,4 +73,34 @@ describe("template properties", () => {
       );
     });
   }
+});
+
+describe("T-CLIENT-25", () => {
+  it("passes only canonical principal input to the event binding", () => {
+    const events: RenderEvent[] = [];
+    const { root, renderer } = fixture({
+      components: componentBindings,
+      onEvent: (e) => events.push(e),
+    });
+    renderer.registerTemplate(
+      key(1),
+      template({
+        kind: "Component",
+        component: "cf-principal-input",
+        children: [],
+        properties: new Map(),
+        events: new Map([["cf-change", {
+          ...binding(),
+          arguments: new Map([[0, { kind: "Payload", name: "value" }]]),
+        }]]),
+      }),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [input] = root.elements("cf-principal-input");
+    const did = didFromDigest(new Uint8Array(32));
+    for (const value of ["", "not a DID", did + " ", did]) {
+      input.dispatch(new CustomEvent("cf-change", { detail: { value } }));
+    }
+    expect(events.map((e) => e.payload)).toEqual([{ value: did }]);
+  });
 });

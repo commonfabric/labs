@@ -20,6 +20,7 @@ pub enum Capability {
     Policy(PolicyId),
     Labels,
     Handler(HandlerId),
+    Owner(HandlerId),
 }
 
 impl Capability {
@@ -36,6 +37,7 @@ impl Capability {
             Self::Policy(id) => (8, id.0),
             Self::Labels => (9, 0),
             Self::Handler(id) => (10, id.0),
+            Self::Owner(id) => (11, id.0),
         }
     }
 }
@@ -190,6 +192,11 @@ pub fn reach(plan: &ExecutablePlan) -> Result<Reach, CodecError> {
         entry.interface.verbs.insert(id, verb.clone());
         add(Capability::Verb(id), entry)?;
     }
+    for &id in &plan.interface.owner_handlers {
+        let mut entry = projection();
+        entry.interface.owner_handlers.insert(id);
+        add(Capability::Owner(id), entry)?;
+    }
     for &id in &plan.interface.sender_handlers {
         let mut entry = projection();
         entry.interface.sender_handlers.insert(id);
@@ -274,6 +281,7 @@ fn read_item(bytes: &mut &[u8]) -> Option<(Capability, Vec<u8>)> {
         8 => Capability::Policy(PolicyId(id)),
         9 if id == 0 => Capability::Labels,
         10 => Capability::Handler(HandlerId(id)),
+        11 => Capability::Owner(HandlerId(id)),
         _ => return None,
     };
     let value = read_blob(bytes)?;

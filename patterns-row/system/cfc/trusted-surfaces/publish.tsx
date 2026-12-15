@@ -10,7 +10,7 @@ import {
   type PatternState,
   type RequiresIntegrity,
   type TrustedActionUiContract,
-  type TrustedActionWrite,
+  type TrustedActionWriteWithIntegrity,
   UI,
 } from "@commonfabric/pattern-language";
 
@@ -40,11 +40,12 @@ export type TrustedPublishedTitleUiContract = TrustedActionUiContract<
 >;
 
 /** Writer and gesture for hosts that bind the title to this handler. */
-export type TrustedPublishedTitleWrite = TrustedActionWrite<
+export type TrustedPublishedTitleWrite = TrustedActionWriteWithIntegrity<
   string,
   typeof publishTrustedSnapshot,
   typeof PUBLISH_SNAPSHOT_ACTION,
-  typeof TRUSTED_PUBLISH_SURFACE
+  typeof TRUSTED_PUBLISH_SURFACE,
+  [typeof TRUSTED_PUBLISH_SURFACE]
 >;
 
 /** Gesture required to commit the body. */
@@ -55,11 +56,12 @@ export type TrustedPublishedBodyUiContract = TrustedActionUiContract<
 >;
 
 /** Writer and gesture for hosts that bind the body to this handler. */
-export type TrustedPublishedBodyWrite = TrustedActionWrite<
+export type TrustedPublishedBodyWrite = TrustedActionWriteWithIntegrity<
   string,
   typeof publishTrustedSnapshot,
   typeof PUBLISH_SNAPSHOT_ACTION,
-  typeof TRUSTED_PUBLISH_SURFACE
+  typeof TRUSTED_PUBLISH_SURFACE,
+  [typeof TRUSTED_PUBLISH_SURFACE]
 >;
 
 /** Inputs and stored results for Trusted Publish Surface. */

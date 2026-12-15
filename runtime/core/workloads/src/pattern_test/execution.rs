@@ -283,6 +283,7 @@ impl Runner<'_> {
             principal_bindings(&plan, &browser.principal, &mut self.labels, &mut classes)?;
         let space = commonfabric_core_identity::derive_child_seed(&self.seed, "space");
         let mut policy = client::BrowserPolicy {
+            viewer_role: self.role(actor),
             policy_space: Some(space),
             bindings,
             instance: instance.id,
@@ -671,20 +672,24 @@ impl Runner<'_> {
         let Some(role) = self.role(actor) else {
             return Ok(refused(ReasonClass::NotFound));
         };
+        let plan = self.instances[index].plan.verified();
+        let declared = if plan.interface.owner_handlers.contains(&handler) {
+            Some(space::Role::Owner)
+        } else {
+            plan.interface
+                .sender_handlers
+                .contains(&handler)
+                .then_some(space::Role::Sender)
+        };
+        if !space::admit_sender_verb(role, declared, true) {
+            return Ok(refused(ReasonClass::Policy));
+        }
         let mut snap = self.snapshot(actor, index)?;
         if let Some(result) = self.dialog_command(actor, index, handler, &arg, &mut snap)? {
             return Ok(result);
         }
         let instance = &mut self.instances[index];
         let plan = instance.plan.verified();
-        let declared = plan
-            .interface
-            .sender_handlers
-            .contains(&handler)
-            .then_some(space::Role::Sender);
-        if !space::admit_sender_verb(role, declared, true) {
-            return Ok(refused(ReasonClass::Policy));
-        }
         for id in plan.effects.keys() {
             snap.world.destinations.insert(
                 Destination::Effect(*id),
@@ -760,7 +765,9 @@ impl Runner<'_> {
             value: payload.to_vec(),
             label: self.public,
         }];
-        commonfabric_core_abi::event_arguments(payload, &self.labels.public())
+        // Check the wire shape before admission. The native runner supplies
+        // the mock files themselves from the test's typed expressions.
+        commonfabric_core_abi::Core::pending_arguments(payload, &self.labels.public())
             .ok_or("invalid event payload")?;
         let evidence = if let (Some(surface), Some(nonce), Some(positions)) =
             (review, nonce, positions)

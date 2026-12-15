@@ -14,11 +14,28 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
+use commonfabric_core_ir::plan::TemplateNode;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
 use tokio::sync::mpsc;
+
+// A space action needs the result verb's receipt on the same directory
+// connection that will subsequently deliver a leave or a deletion.
+fn proposes_space_act(node: &TemplateNode) -> bool {
+    match node {
+        TemplateNode::Component { component, .. }
+            if component.index_key().eq_ignore_ascii_case(b"cf-space-act") =>
+        {
+            true
+        }
+        TemplateNode::Element { children, .. }
+        | TemplateNode::Fragment { children }
+        | TemplateNode::Component { children, .. } => children.iter().any(proposes_space_act),
+        _ => false,
+    }
+}
 
 struct Client {
     peer: Weak<Peer>,
@@ -90,9 +107,18 @@ pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool
     } && id != &live.instance
         && let Ok(instance) = id.as_slice().try_into()
         && let Some(plan) = live.instance_plan(peer, instance, None)
-        && install::configured(live.core.store(), plan.plan.header.lineage)
+        // File admission and release share the directory's authenticated
+        // turn and subscription image, including on a configured root.
+        && (plan.plan.types.iter().any(|ty| matches!(ty, commonfabric_core_ir::plan::TypeDef::Blob))
+        || plan.plan.reads_viewer_role()
+        || plan.plan.templates.values().any(|t| proposes_space_act(&t.root))
+        || install::configured(live.core.store(), plan.plan.header.lineage)
             .is_ok_and(|configured| configured.is_none_or(|c| c.id.as_bytes() != &instance))
-        && live
+        // A followed root may have a release lock without source or a
+        // configured installation. The directory owns those input bindings.
+        && (commonfabric_core_exec::space_instance::following::release_bytes(
+                live.core.store(), plan.hash).is_ok_and(|bytes| bytes.is_some())
+            || live
             .reader
             .borrow_mut()
             .read(|s| {
@@ -114,7 +140,7 @@ pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool
                         )
                     }))
             })
-            .unwrap_or(false)
+            .unwrap_or(false)))
     {
         return false;
     }

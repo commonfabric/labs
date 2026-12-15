@@ -1114,6 +1114,7 @@ fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool
                 | (TypeDef::Int | TypeDef::Time | TypeDef::Date, Value::Int(_))
                 | (TypeDef::String | TypeDef::Principal, Value::Text(_))
                 | (TypeDef::Opaque | TypeDef::Principal, Value::Opaque(_))
+                | (TypeDef::Blob, Value::Blob(_))
                 | (TypeDef::Bytes, Value::Bytes(_))
                 | (TypeDef::Record { .. }, Value::Record(_))
                 | (TypeDef::Array { .. }, Value::Array(_))
