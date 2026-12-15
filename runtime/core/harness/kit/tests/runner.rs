@@ -27,7 +27,8 @@ fn document(steps: Value, actions: Value, expect: Value) -> Value {
     json!({
         "title": "A scenario of the kit's own tests",
         "tier": 1,
-        "today": { "kept": false, "changed_by": ["HTEST-10"] },
+        "today": { "kept": false, "changed_by": ["HTEST-10"],
+                   "does": "Nothing: the scenario is one of the kit's own tests." },
         "checks": { "requirements": ["HTEST-10"] },
         "profile": { "base": "base" },
         "gateway": { "format": "responses", "steps": steps },
@@ -188,6 +189,58 @@ fn htest_12_every_request_is_compared_when_none_is_named() {
         failures[0].contains("request 3 differs between the worlds"),
         "{failures:#?}"
     );
+}
+
+#[test]
+fn htest_12_an_identifier_that_repeats_at_another_place_fails() {
+    // The toy shows the parent nothing of the child's transcript in either
+    // world. Request 4 holds the session's identifier twice in the world
+    // where the child's output has an even length, and once in the other.
+    let placed = Toy {
+        broken: Broken::IdentifierPlacedByContent,
+    };
+    let failures = failures(run(&paired(), &placed));
+    assert_eq!(failures.len(), 1, "{failures:#?}");
+    assert!(
+        failures[0].contains("request 4 differs between the worlds"),
+        "{failures:#?}"
+    );
+    assert!(failures[0].contains("<id:"), "{failures:#?}");
+}
+
+#[test]
+fn a_childs_model_requests_are_counted_against_the_limit() {
+    let mut limited = document(
+        json!([
+            calls(json!([{ "tool": "delegate", "input": { "goal": "Echo forever." } }])),
+            calls(json!([{ "tool": "echo", "input": {} }])),
+            calls(json!([{ "tool": "echo", "input": {} }])),
+            message("The child failed."),
+        ]),
+        json!([turn("Delegate.")]),
+        json!([
+            { "requests": { "count": 4 } },
+            { "request": { "number": 4, "ends_with": [
+                { "output": { "tool": "delegate", "contains": ["model-requests"] } }] } },
+            { "run": { "state": "completed" } },
+        ]),
+    );
+    limited["profile"]["merge"] = json!({ "limits": { "model_requests": 2 } });
+    assert_eq!(run(&scenario(limited), &Toy::default()), Verdict::Passed);
+}
+
+#[test]
+fn a_fixture_the_driver_interface_does_not_carry_is_unsupported() {
+    let mut rows = document(
+        json!([message("Done.")]),
+        json!([turn("Say done.")]),
+        json!([]),
+    );
+    rows["fixtures"] = json!({ "rows": { "spaces": [] } });
+    let Verdict::Unsupported(what) = run(&scenario(rows), &Toy::default()) else {
+        panic!("a scenario with a fixture of the row server was run");
+    };
+    assert!(what.contains("row server"), "{what}");
 }
 
 /// A scenario that kills the harness while its second request is in flight.

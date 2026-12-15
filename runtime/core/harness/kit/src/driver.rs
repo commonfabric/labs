@@ -54,10 +54,11 @@ pub struct Setup<'a> {
     pub format: WireFormat,
     /// A directory that holds the files of the scenario's sandbox fixture,
     /// which the driver gives the harness as the source of the profile's
-    /// first mount.
+    /// first mount. It is the same path in both worlds of a scenario.
     pub workspace: &'a Path,
     /// A private directory for the harness's store and configuration. It
-    /// outlives a restart, and the kit removes it after the run.
+    /// outlives a restart, is the same path in both worlds of a scenario,
+    /// and holds nothing when a run starts.
     pub state: &'a Path,
 }
 
@@ -83,10 +84,9 @@ pub trait Driver {
     /// The table of HTEST-16 for this harness.
     fn names(&self) -> NameTable;
 
-    /// The request headers whose values the harness mints for each run, in
-    /// lowercase. The kit leaves them out when it compares the requests of
-    /// two worlds (HTEST-12), as it leaves out the identifiers a session
-    /// reports.
+    /// The request headers whose values the harness mints for each run and
+    /// does not report, named without regard to case. The kit leaves them
+    /// out when it compares the requests of two worlds (HTEST-12).
     fn minted_headers(&self) -> &'static [&'static str] {
         &[]
     }
@@ -130,9 +130,10 @@ pub trait Session {
     /// killed.
     fn start_again(&mut self) -> Result<(), DriverError>;
 
-    /// Each identifier the harness minted for this session, which differs
-    /// from run to run. The kit replaces each with a fixed word before it
-    /// compares the requests of two worlds (HTEST-12).
+    /// Each identifier the harness minted for this session, in every
+    /// process of it, the killed ones included. An identifier differs from
+    /// run to run, and the kit replaces each by its order of first
+    /// appearance before it compares the requests of two worlds (HTEST-12).
     fn identifiers(&mut self) -> Vec<String>;
 
     /// Stops the harness and returns what it wrote to its standard error,

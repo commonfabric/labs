@@ -283,11 +283,22 @@ struct Process {
     shared: Arc<Shared>,
 }
 
+/// How long the adapter waits, after the harness's process has ended, for
+/// the last of its output to be read.
+const DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
 impl Process {
+    /// Kills the process and waits until everything it wrote to its
+    /// standard output has been read, so that what the adapter reads next
+    /// holds every line the process sent.
     fn kill(&mut self) {
         // The child is this process's own, started in `spawn`.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = self
+            .shared
+            .changed
+            .wait_timeout_while(self.shared.lock(), DRAIN_LIMIT, |lines| !lines.ended);
     }
 }
 
@@ -309,11 +320,11 @@ struct TodaySession {
     process: Process,
     /// The events of processes that were killed, already translated.
     earlier: Vec<Value>,
+    /// The identifiers that processes that were killed minted.
+    minted_earlier: Vec<String>,
     requests: u64,
     turns: u64,
     turn: Option<String>,
-    /// The identity today's harness derives for its home directory.
-    home: Option<String>,
 }
 
 impl Driver for Today {
@@ -364,10 +375,10 @@ impl Driver for Today {
                 profile.limits.model_requests,
             )?,
             earlier: Vec::new(),
+            minted_earlier: Vec::new(),
             requests: 0,
             turns: 0,
             turn: None,
-            home: None,
         };
         session.open()?;
         Ok(Box::new(session))
@@ -559,15 +570,23 @@ impl TodaySession {
             "policy": self.policy,
         });
         match self.request("start_session", params)? {
-            Ok(result) => {
-                // The harness names its home by a digest of where the home
-                // is, which is the run's state directory.
-                self.home = text_of(&result, "/loomLocalHostBinding/harnessHomeIdentity")
-                    .map(str::to_owned);
-                Ok(())
-            }
+            Ok(_) => Ok(()),
             Err(error) => Err(failed(format!("`start_session` was refused: {error}"))),
         }
+    }
+
+    /// Each identifier the current process minted that its output shows.
+    fn minted(&self) -> Vec<String> {
+        let lines = self.process.shared.lock();
+        let mut identifiers = Vec::new();
+        for line in &lines.received {
+            for minted in minted_identifiers(&line.to_string()) {
+                if !identifiers.contains(&minted) {
+                    identifiers.push(minted);
+                }
+            }
+        }
+        identifiers
     }
 
     fn current(&self) -> Vec<Value> {
@@ -752,6 +771,8 @@ impl Session for TodaySession {
         self.process.kill();
         let current = self.current();
         self.earlier.extend(current);
+        let minted = self.minted();
+        self.minted_earlier.extend(minted);
         Ok(())
     }
 
@@ -767,20 +788,13 @@ impl Session for TodaySession {
     }
 
     fn identifiers(&mut self) -> Vec<String> {
-        // The session and turn identifiers are fixed. The two directories
-        // are named for the run, and each run of the loop has an identifier
-        // the harness mints, which the events show.
-        let mut identifiers: Vec<String> = [&self.workspace, &self.state]
-            .iter()
-            .map(|path| path.display().to_string())
-            .chain(self.home.clone())
-            .collect();
-        let lines = self.process.shared.lock();
-        for line in &lines.received {
-            for minted in minted_identifiers(&line.to_string()) {
-                if !identifiers.contains(&minted) {
-                    identifiers.push(minted);
-                }
+        // The session and turn identifiers are fixed, and the two
+        // directories are the same in both worlds. Each run of the loop has
+        // an identifier the harness mints, which its output shows.
+        let mut identifiers = self.minted_earlier.clone();
+        for minted in self.minted() {
+            if !identifiers.contains(&minted) {
+                identifiers.push(minted);
             }
         }
         identifiers

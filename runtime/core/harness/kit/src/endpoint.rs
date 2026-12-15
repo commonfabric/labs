@@ -101,7 +101,6 @@ impl Received {
 }
 
 struct Call {
-    tool: ToolName,
     outcome: ToolOutcome,
     then: Option<ToolOutcome>,
     canceled: bool,
@@ -215,7 +214,6 @@ impl Shared {
         state.calls.insert(
             id.clone(),
             Call {
-                tool: call.tool,
                 outcome: entry.outcome.clone(),
                 then: entry.then.clone(),
                 canceled: false,

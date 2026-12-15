@@ -1,7 +1,7 @@
 //! Runs a scenario against a harness under test, and checks what it
 //! produced: the gateway's script, the scenario's expectations, and, for a
 //! scenario of two worlds, that the requests a model was sent are the same
-//! bytes in both (HTEST-12).
+//! bytes in both (HTEST-12, [`crate::worlds`]).
 
 use std::{
     collections::BTreeMap,
@@ -19,6 +19,7 @@ use crate::{
     http::{Address, Bind},
     scenario::{Action, CallRef, Loaded, Prompt, RequestCount, Scenario, StepRef},
     temp::TempDir,
+    worlds::{self, Sent},
 };
 
 /// How long the kit waits for one thing a scenario waits on: the end of a
@@ -48,12 +49,37 @@ pub struct Ran {
     pub observed: Observed,
     /// Each thing that did not hold.
     pub failures: Vec<String>,
-    /// Each identifier the harness minted for the run.
+    /// Each identifier the harness minted for the run, in every process of
+    /// the session.
     pub identifiers: Vec<String>,
     /// The request headers whose values the harness mints for each run.
     pub minted_headers: &'static [&'static str],
     /// What the harness wrote to its standard error.
     pub errors: String,
+}
+
+/// The two directories a run of a scenario uses. Both worlds of a scenario
+/// run in the same two, emptied between the runs, so that no path differs
+/// between the worlds.
+#[derive(Debug)]
+pub struct Places {
+    workspace: TempDir,
+    state: TempDir,
+}
+
+impl Places {
+    /// Creates the two directories.
+    pub fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            workspace: TempDir::new("workspace")?,
+            state: TempDir::new("state")?,
+        })
+    }
+
+    fn empty(&self) -> std::io::Result<()> {
+        self.workspace.empty()?;
+        self.state.empty()
+    }
 }
 
 fn place_files(scenario: &Scenario, workspace: &TempDir) -> std::io::Result<()> {
@@ -204,13 +230,31 @@ fn act(
     Ok(())
 }
 
-/// Runs `scenario` once against the harness of `driver`.
-pub fn run_world(scenario: &Scenario, driver: &dyn Driver) -> Result<Ran, DriverError> {
+/// Runs `scenario` once against the harness of `driver`, in the directories
+/// of `places`, which are emptied first. `world` names the world in the
+/// files of a dump.
+pub fn run_world(
+    scenario: &Scenario,
+    driver: &dyn Driver,
+    places: &Places,
+    world: Option<&str>,
+) -> Result<Ran, DriverError> {
     let failed =
         |what: &str, error: std::io::Error| DriverError::Failed(format!("{what}: {error}"));
-    let workspace = TempDir::new("workspace").map_err(|error| failed("the workspace", error))?;
-    let state = TempDir::new("state").map_err(|error| failed("the state directory", error))?;
-    place_files(scenario, &workspace).map_err(|error| failed("the sandbox fixture", error))?;
+    if scenario.fixtures.rows.is_some() {
+        // HTEST-8 names the rows a row server holds among what the kit
+        // reads. The driver interface carries neither a row server's
+        // fixture to a harness nor its rows back, so a scenario that states
+        // one has not been run.
+        return Err(DriverError::Unsupported(
+            "a fixture of the row server: the kit's driver interface does not carry one".into(),
+        ));
+    }
+    places
+        .empty()
+        .map_err(|error| failed("the run's directories", error))?;
+    let (workspace, state) = (&places.workspace, &places.state);
+    place_files(scenario, workspace).map_err(|error| failed("the sandbox fixture", error))?;
     let gateway = Gateway::start(scenario.gateway.clone(), driver.names())
         .map_err(|error| failed("the gateway", error))?;
 
@@ -307,7 +351,7 @@ pub fn run_world(scenario: &Scenario, driver: &dyn Driver) -> Result<Ran, Driver
     };
     failures.extend(check(&scenario.expect, &observed));
     if let Some(directory) = std::env::var_os("HARNESS_KIT_DUMP") {
-        dump(scenario, &observed, std::path::Path::new(&directory));
+        dump(scenario, world, &observed, std::path::Path::new(&directory));
     }
     Ok(Ran {
         observed,
@@ -320,161 +364,41 @@ pub fn run_world(scenario: &Scenario, driver: &dyn Driver) -> Result<Ran, Driver
 
 /// Writes what a run produced under `directory`, for the author of a
 /// scenario: each request's body as `NAME-request-N.json`, and the events as
-/// `NAME-events.jsonl`. A file that cannot be written is left out.
-fn dump(scenario: &Scenario, observed: &Observed, directory: &std::path::Path) {
+/// `NAME-events.jsonl`. A run in a world has the world's name after the
+/// scenario's, as `NAME-a-request-N.json`, so that neither world's files
+/// replace the other's. A file that cannot be written is left out.
+fn dump(
+    scenario: &Scenario,
+    world: Option<&str>,
+    observed: &Observed,
+    directory: &std::path::Path,
+) {
     let _ = fs::create_dir_all(directory);
+    let name = match world {
+        Some(world) => format!("{}-{world}", scenario.name),
+        None => scenario.name.clone(),
+    };
     for (index, request) in observed.requests.iter().enumerate() {
-        let name = format!("{}-request-{}.json", scenario.name, index + 1);
-        let _ = fs::write(directory.join(name), &request.body);
+        let file = format!("{name}-request-{}.json", index + 1);
+        let _ = fs::write(directory.join(file), &request.body);
     }
     let events: String = observed
         .events
         .iter()
         .map(|event| format!("{event}\n"))
         .collect();
-    let _ = fs::write(
-        directory.join(format!("{}-events.jsonl", scenario.name)),
-        events,
-    );
-}
-
-fn replace(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    if from.is_empty() {
-        return bytes.to_vec();
-    }
-    let mut result = Vec::with_capacity(bytes.len());
-    let mut rest = bytes;
-    while let Some(at) = rest.windows(from.len()).position(|window| window == from) {
-        result.extend_from_slice(&rest[..at]);
-        result.extend_from_slice(to);
-        rest = &rest[at + from.len()..];
-    }
-    result.extend_from_slice(rest);
-    result
-}
-
-/// One request as the bytes a model service receives, with each identifier
-/// of the run replaced by its position among them. The `host` header names
-/// the gateway's port, which is the run's and not the harness's choice, and
-/// is left out.
-fn bytes_sent(request: &Recorded, ran: &Ran) -> Vec<u8> {
-    let identifiers = &ran.identifiers;
-    let mut bytes = format!("{} {}\n", request.method, request.target).into_bytes();
-    for (name, value) in &request.headers {
-        let name = name.to_ascii_lowercase();
-        // The body's length follows from the body, which is compared with
-        // its identifiers replaced.
-        if name != "host"
-            && name != "content-length"
-            && !ran.minted_headers.contains(&name.as_str())
-        {
-            bytes.extend_from_slice(format!("{name}: {value}\n").as_bytes());
-        }
-    }
-    bytes.push(b'\n');
-    bytes.extend_from_slice(&request.body);
-    for (index, identifier) in identifiers.iter().enumerate() {
-        bytes = replace(
-            &bytes,
-            identifier.as_bytes(),
-            format!("<id:{index}>").as_bytes(),
-        );
-    }
-    without_times(&bytes)
-}
-
-/// Replaces each time of day written as RFC 3339 in UTC, such as
-/// `2026-01-02T03:04:05.678Z`, with `<time>`. Two runs happen at different
-/// times, and a time is no part of what a hidden value could change
-/// (HTEST-16 leaves times out of what a scenario states).
-fn without_times(bytes: &[u8]) -> Vec<u8> {
-    // The digits and separators of `YYYY-MM-DDTHH:MM:SS`.
-    const FORM: &[u8] = b"dddd-dd-ddTdd:dd:dd";
-    let is_time = |at: usize| {
-        bytes.len() >= at + FORM.len()
-            && FORM
-                .iter()
-                .zip(&bytes[at..])
-                .all(|(form, byte)| match form {
-                    b'd' => byte.is_ascii_digit(),
-                    other => other == byte,
-                })
-    };
-    let mut result = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        if !is_time(at) {
-            result.push(bytes[at]);
-            at += 1;
-            continue;
-        }
-        let mut end = at + FORM.len();
-        if bytes.get(end) == Some(&b'.') {
-            end += 1;
-            while bytes.get(end).is_some_and(u8::is_ascii_digit) {
-                end += 1;
-            }
-        }
-        if bytes.get(end) == Some(&b'Z') {
-            result.extend_from_slice(b"<time>");
-            at = end + 1;
-        } else {
-            result.push(bytes[at]);
-            at += 1;
-        }
-    }
-    result
-}
-
-/// Compares the requests of two worlds byte for byte (HTEST-12), and returns
-/// each difference as a sentence.
-pub fn compare_worlds(first: &Ran, second: &Ran, same: Option<&[usize]>) -> Vec<String> {
-    let (a, b) = (&first.observed.requests, &second.observed.requests);
-    let numbers: Vec<usize> = match same {
-        Some(numbers) => numbers.to_vec(),
-        None if a.len() != b.len() => {
-            return vec![format!(
-                "the gateway received {} requests in one world and {} in the other",
-                a.len(),
-                b.len()
-            )];
-        }
-        None => (1..=a.len()).collect(),
-    };
-    let mut differences = Vec::new();
-    for number in numbers {
-        let (Some(one), Some(other)) = (a.get(number - 1), b.get(number - 1)) else {
-            differences.push(format!("request {number} did not arrive in both worlds"));
-            continue;
-        };
-        let one = bytes_sent(one, first);
-        let other = bytes_sent(other, second);
-        if one != other {
-            let at = one
-                .iter()
-                .zip(&other)
-                .position(|(x, y)| x != y)
-                .unwrap_or(one.len().min(other.len()));
-            let around = |bytes: &[u8]| {
-                let from = at.saturating_sub(60);
-                let to = (at + 60).min(bytes.len());
-                String::from_utf8_lossy(&bytes[from..to]).into_owned()
-            };
-            differences.push(format!(
-                "request {number} differs between the worlds at byte {at}: one world sent \
-                 `{}` and the other `{}`",
-                around(&one),
-                around(&other)
-            ));
-        }
-    }
-    differences
+    let _ = fs::write(directory.join(format!("{name}-events.jsonl")), events);
 }
 
 /// Runs a scenario, in each of its worlds, against the harness of `driver`.
 pub fn run(loaded: &Loaded, driver: &dyn Driver) -> Verdict {
-    let world = |scenario: &Scenario, name: &str| -> Result<Ran, Verdict> {
-        match run_world(scenario, driver) {
+    let places = match Places::new() {
+        Ok(places) => places,
+        Err(error) => return Verdict::Failed(vec![format!("the run's directories: {error}")]),
+    };
+    let world = |scenario: &Scenario, world: Option<&str>| -> Result<Ran, Verdict> {
+        let name = world.map_or(String::new(), |world| format!("in world {world}: "));
+        match run_world(scenario, driver, &places, world) {
             Ok(ran) if ran.failures.is_empty() => Ok(ran),
             Ok(ran) => {
                 let mut failures: Vec<String> = ran
@@ -492,20 +416,34 @@ pub fn run(loaded: &Loaded, driver: &dyn Driver) -> Verdict {
         }
     };
     let Some(paired) = &loaded.paired else {
-        return match world(&loaded.scenario, "") {
+        return match world(&loaded.scenario, None) {
             Ok(_) => Verdict::Passed,
             Err(verdict) => verdict,
         };
     };
-    let first = match world(&loaded.scenario, "in world a: ") {
+    let first = match world(&loaded.scenario, Some("a")) {
         Ok(ran) => ran,
         Err(verdict) => return verdict,
     };
-    let second = match world(&paired.scenario, "in world b: ") {
+    let second = match world(&paired.scenario, Some("b")) {
         Ok(ran) => ran,
         Err(verdict) => return verdict,
     };
-    let differences = compare_worlds(&first, &second, paired.same_requests.as_deref());
+    fn sent(ran: &Ran) -> Sent<'_> {
+        Sent {
+            requests: &ran.observed.requests,
+            identifiers: &ran.identifiers,
+            minted_headers: ran.minted_headers,
+        }
+    }
+    let [a, b] = &paired.hidden;
+    let mut differences =
+        worlds::hidden_by_replacement([a, b], [&first.identifiers, &second.identifiers]);
+    differences.extend(worlds::compare(
+        sent(&first),
+        sent(&second),
+        paired.same_requests.as_deref(),
+    ));
     if differences.is_empty() {
         Verdict::Passed
     } else {

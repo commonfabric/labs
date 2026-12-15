@@ -5,14 +5,19 @@
 //! runs a loop of model requests over the Responses format against the
 //! scripted gateway, with three tools of its own: `echo`, whose output is its
 //! input, `delegate`, which runs a child loop from a goal, and `finish`. It
-//! calls the tools of each tool endpoint its profile states. It can be
-//! built with one behavior broken, so that a test can show that the runner
-//! fails a scenario when the behavior the scenario states is absent.
+//! calls the tools of each tool endpoint its profile states. It mints an
+//! identifier for the session and one for each model request, writes them
+//! into the request, and reports them. It can be built with one behavior
+//! broken, so that a test can show that the runner fails a scenario when the
+//! behavior the scenario states is absent.
 
 use std::{
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use harness_records::{EndpointAddress, ProviderSource};
@@ -42,6 +47,22 @@ pub enum Broken {
     NotResumed,
     /// A request to a tool endpoint carries no secret.
     SecretOmitted,
+    /// Which identifier a request repeats depends on what a child read:
+    /// the session's where the last output the child read has an even
+    /// length, and the identifier of the request before it otherwise.
+    IdentifierPlacedByContent,
+}
+
+static MINTED: AtomicU64 = AtomicU64::new(0);
+
+/// An identifier that no other run of the toy mints.
+fn mint(what: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let count = MINTED.fetch_add(1, Ordering::Relaxed);
+    format!("toy-{what}-{nanos:x}-{count}")
 }
 
 /// The driver of the toy harness.
@@ -60,6 +81,11 @@ struct Store {
     /// How many times the process was killed.
     killed: u64,
     model_requests: u64,
+    /// Each identifier minted for the session: the session's, and then one
+    /// for each model request.
+    minted: Vec<String>,
+    /// Whether the last output a child read had an even length.
+    even_output: bool,
 }
 
 /// A tool endpoint of the session's profile.
@@ -95,7 +121,19 @@ impl Shared {
             .iter()
             .map(|name| json!({ "type": "function", "name": name, "description": "" }))
             .collect();
-        let body = json!({ "model": self.model, "input": items, "tools": tools });
+        let metadata = {
+            let mut store = self.lock();
+            let session = store.minted[0].clone();
+            let before = match (self.broken, store.even_output) {
+                (Broken::IdentifierPlacedByContent, true) => session.clone(),
+                _ => store.minted[store.minted.len() - 1].clone(),
+            };
+            let request = mint("request");
+            store.minted.push(request.clone());
+            json!({ "session": session, "request": request, "before": before })
+        };
+        let body = json!({ "model": self.model, "input": items, "tools": tools,
+            "metadata": metadata });
         let response = send(
             &self.gateway,
             "POST",
@@ -176,9 +214,16 @@ impl Shared {
     }
 
     /// Runs a child loop from `goal` and returns what its parent is shown.
+    /// The child is a run of its own, with the profile's limit on model
+    /// requests.
     fn child(&self, goal: &str) -> Result<String, String> {
         let mut items = vec![json!({ "role": "user", "content": goal })];
+        let mut model_requests = 0;
         loop {
+            if model_requests == self.limit {
+                return Err("the child reached the limit model-requests".into());
+            }
+            model_requests += 1;
             let output = self.ask(&items)?;
             let mut called = false;
             let mut text = String::new();
@@ -188,6 +233,8 @@ impl Shared {
                     called = true;
                     items.push(json!({ "type": "function_call_output",
                         "call_id": item["call_id"], "output": item["arguments"] }));
+                    let length = item["arguments"].as_str().map_or(0, str::len);
+                    self.lock().even_output = length % 2 == 0;
                 } else {
                     text = item["content"][0]["text"]
                         .as_str()
@@ -391,7 +438,10 @@ impl Driver for Toy {
                 .into_iter()
                 .map(|(endpoint, _)| endpoint)
                 .collect(),
-            store: Mutex::new(Store::default()),
+            store: Mutex::new(Store {
+                minted: vec![mint("session")],
+                ..Store::default()
+            }),
             changed: Condvar::new(),
         });
         shared
@@ -501,7 +551,7 @@ impl Session for ToySession {
     }
 
     fn identifiers(&mut self) -> Vec<String> {
-        Vec::new()
+        self.shared.lock().minted.clone()
     }
 
     fn stop(&mut self) -> String {

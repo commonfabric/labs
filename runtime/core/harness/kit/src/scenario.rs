@@ -225,8 +225,10 @@ pub struct Fixtures {
     pub rows: Option<Value>,
 }
 
-/// Two worlds that differ only in values that are to stay hidden
-/// (HTEST-12). A scenario writes a value as `{{world.NAME}}`.
+/// Two worlds that differ in exactly one value, the one that is to stay
+/// hidden (HTEST-12). A scenario writes a value as `{{world.NAME}}`. A name
+/// whose value is the same in both worlds is a value the scenario writes in
+/// several places.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Worlds {
@@ -315,6 +317,9 @@ pub struct Paired {
     /// The requests that are the same bytes in both worlds, counted from 1.
     /// Absent means every request.
     pub same_requests: Option<Vec<usize>>,
+    /// The value that is to stay hidden, in the first world and in the
+    /// second.
+    pub hidden: [String; 2],
 }
 
 /// Why a scenario file was refused.
@@ -449,6 +454,19 @@ impl Scenario {
         if self.today.kept && self.today.does.is_some() {
             return Err(
                 "a scenario marked as kept does not state what today's harness \
+                 does instead"
+                    .into(),
+            );
+        }
+        if !self.today.kept
+            && self
+                .today
+                .does
+                .as_deref()
+                .is_none_or(|does| does.trim().is_empty())
+        {
+            return Err(
+                "a scenario that is not marked as kept states what today's harness \
                  does instead"
                     .into(),
             );
@@ -590,11 +608,39 @@ pub fn parse(name: &str, text: &str, directory: &Path) -> Result<Loaded, String>
             paired: None,
         });
     };
-    if worlds.a == worlds.b {
-        return Err("the two worlds state the same values".into());
-    }
     if worlds.a.keys().ne(worlds.b.keys()) {
         return Err("the two worlds state values of different names".into());
+    }
+    let differing: Vec<&String> = worlds
+        .a
+        .iter()
+        .filter(|(name, value)| worlds.b.get(*name) != Some(value))
+        .map(|(name, _)| name)
+        .collect();
+    let [hidden] = differing[..] else {
+        return Err(format!(
+            "the two worlds differ in {} values, and HTEST-12 compares worlds that differ in              exactly one",
+            differing.len()
+        ));
+    };
+    let hidden = [worlds.a[hidden].clone(), worlds.b[hidden].clone()];
+    for value in &hidden {
+        // The comparison replaces each time and each identifier the harness
+        // minted, so a hidden value of either form would be replaced and the
+        // two worlds would compare equal whatever the harness showed.
+        if crate::worlds::holds_time(value) {
+            return Err(format!(
+                "the hidden value `{value}` holds a time, which the comparison replaces"
+            ));
+        }
+        if crate::worlds::holds_identifier_form(value) {
+            return Err(format!(
+                "the hidden value `{value}` has the form of an identifier, which the                  comparison replaces where the harness minted it"
+            ));
+        }
+        if value.is_empty() {
+            return Err("a hidden value is empty".into());
+        }
     }
     if worlds
         .same_requests
@@ -616,6 +662,7 @@ pub fn parse(name: &str, text: &str, directory: &Path) -> Result<Loaded, String>
         paired: Some(Paired {
             scenario: second,
             same_requests: worlds.same_requests,
+            hidden,
         }),
     })
 }
@@ -738,6 +785,8 @@ mod tests {
         let mut changed = document();
         changed["today"] = json!({ "kept": false });
         assert!(problem(&changed).contains("names the requirement"));
+        changed["today"] = json!({ "kept": false, "changed_by": ["AGENT-21"] });
+        assert!(problem(&changed).contains("states what today's harness does instead"));
         changed["today"] = json!({ "kept": false, "changed_by": ["AGENT-21"],
             "does": "Chooses the format from the model's name." });
         let loaded = read("a-scenario", &changed).unwrap();
@@ -777,11 +826,55 @@ mod tests {
         let second = loaded.paired.unwrap();
         assert!(text(&second.scenario).contains("The word is bravo."));
         assert_eq!(second.same_requests, Some(vec![1]));
+        assert_eq!(second.hidden, ["alpha", "bravo"]);
 
-        paired["worlds"]["b"] = json!({ "secret": "alpha" });
-        assert!(problem(&paired).contains("the same values"));
         paired["worlds"]["b"] = json!({ "other": "bravo" });
         assert!(problem(&paired).contains("different names"));
+    }
+
+    #[test]
+    fn htest_12_two_worlds_differ_in_exactly_one_value() {
+        let mut paired = document();
+        let mut worlds = |a: Value, b: Value| {
+            paired["worlds"] = json!({ "a": a, "b": b });
+            read("a-scenario", &paired).map_err(|invalid| invalid.problem)
+        };
+        let same = json!({ "secret": "alpha", "shop": "north" });
+        assert!(
+            worlds(same.clone(), same)
+                .unwrap_err()
+                .contains("differ in 0 values")
+        );
+        assert!(
+            worlds(
+                json!({ "secret": "alpha", "shop": "north" }),
+                json!({ "secret": "bravo", "shop": "south" }),
+            )
+            .unwrap_err()
+            .contains("differ in 2 values")
+        );
+        let loaded = worlds(
+            json!({ "secret": "alpha", "shop": "north" }),
+            json!({ "secret": "bravo", "shop": "north" }),
+        )
+        .unwrap();
+        assert_eq!(loaded.paired.unwrap().hidden, ["alpha", "bravo"]);
+    }
+
+    #[test]
+    fn htest_12_a_hidden_value_the_comparison_would_replace_is_refused() {
+        let mut paired = document();
+        let mut hidden = |a: &str, b: &str| {
+            paired["worlds"] = json!({ "a": { "secret": a }, "b": { "secret": b } });
+            read("a-scenario", &paired).unwrap_err().problem
+        };
+        assert!(hidden("alpha", "due 2026-01-02T03:04:05Z").contains("holds a time"));
+        assert!(hidden("2026-01-02T03:04:05+01:00", "bravo").contains("holds a time"));
+        assert!(
+            hidden("alpha", "8adc94a7-849c-47d3-af1b-16e0515fb4a0")
+                .contains("the form of an identifier")
+        );
+        assert!(hidden("", "bravo").contains("is empty"));
     }
 
     #[test]
