@@ -70,13 +70,17 @@ impl Evidence {
         // Chat completions holds the citation in a member of its own.
         let citation = annotation.get("url_citation").unwrap_or(annotation);
         let text = |name: &str| citation.get(name).and_then(Value::as_str);
-        let Some(url) = text("url").filter(|url| url.len() <= URL_BOUND) else {
+        let Some(url) = text("url") else {
             return;
         };
         let Some(host) = host(url) else {
             return;
         };
         if !self.seen.insert(url.to_owned()) {
+            return;
+        }
+        if url.len() > URL_BOUND {
+            self.sources_omitted += 1;
             return;
         }
         let title: String = text("title")
@@ -153,7 +157,6 @@ mod tests {
     #[test]
     fn an_annotation_that_cites_no_public_web_address_is_left_out() {
         let mut evidence = Evidence::default();
-        let long = format!("https://example.test/{}", "a".repeat(URL_BOUND));
         for url in [
             "javascript:alert(1)",
             "file:///etc/hosts",
@@ -162,7 +165,6 @@ mod tests {
             "https://example.test/\nb",
             "https:///path",
             "example.test",
-            long.as_str(),
         ] {
             evidence.annotation(&cited(url, Some("A title")));
         }
@@ -184,6 +186,17 @@ mod tests {
         assert_eq!(
             evidence["omitted"],
             json!({ "search_calls": 1, "sources": 3 })
+        );
+
+        // An address over its bound is left out and counted, once.
+        let mut evidence = Evidence::default();
+        let long = format!("https://example.test/{}", "a".repeat(URL_BOUND));
+        evidence.annotation(&cited(&long, None));
+        evidence.annotation(&cited(&long, None));
+        assert_eq!(
+            evidence.finish(),
+            Some(json!({ "search_calls": [], "sources": [],
+                "omitted": { "search_calls": 0, "sources": 1 } }))
         );
 
         let mut evidence = Evidence::default();

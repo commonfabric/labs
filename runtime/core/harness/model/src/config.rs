@@ -376,6 +376,14 @@ impl GatewayEntry {
             (Adapter::OpenaiCompatible, _) => {}
         }
         if let CredentialSource::ApiKey {
+            owner: Some(owner), ..
+        }
+        | CredentialSource::SignIn { owner: Some(owner) } = &self.credential
+            && owner.is_empty()
+        {
+            return Err("the credential names an owner with no name".into());
+        }
+        if let CredentialSource::ApiKey {
             variable: Some(variable),
             ..
         } = &self.credential
@@ -502,6 +510,24 @@ mod tests {
                 assert_eq!(serde_json::to_value(format).unwrap(), format.name());
             }
         }
+    }
+
+    #[test]
+    fn an_owner_with_no_name_is_refused() {
+        for credential in [
+            json!({ "kind": "api-key", "variable": "MODEL_KEY", "owner": "" }),
+            json!({ "kind": "api-key", "owner": "" }),
+        ] {
+            let problem = entry(json!({ "credential": credential })).unwrap_err();
+            assert!(problem.contains("owner"), "{problem}");
+        }
+        let problem = entry(json!({
+            "adapter": "codex", "format": "codex-responses",
+            "credential": { "kind": "sign-in", "owner": "" },
+            "sign_in": { "address": "https://sign-in.example", "client_id": "app_made_up" },
+        }))
+        .unwrap_err();
+        assert!(problem.contains("owner"), "{problem}");
     }
 
     #[test]

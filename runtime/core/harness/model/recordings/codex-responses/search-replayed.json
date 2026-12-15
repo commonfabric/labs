@@ -1,7 +1,7 @@
 {
   "about": "The step after a search: the request sends the reasoning, the search, and the cited message back in their order.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/codex-native-search.test.ts, \"retains search evidence and replays provider items in order\"",
+  "source": "runtime/cf-harness/test/codex-native-search.test.ts, \"retains search evidence and replays provider items in order\" for the replayed items; the prompts and the second response are written by hand",
   "format": "codex-responses",
   "entry": {
     "models": {

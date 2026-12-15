@@ -61,10 +61,17 @@ fn sse(events: &[Value]) -> Respond {
     })
 }
 
-/// Checks what every failure of a gateway has: the class `gateway`, and
+/// Checks what every failure of a gateway has: its class, and
 /// nothing of the credential in any of its text.
 fn checked(failure: GatewayFailure) -> GatewayFailure {
-    assert_eq!(failure.class, Class::gateway(), "{failure:?}");
+    // A refused credential has a class of its own, and it alone.
+    let refused = failure.message == "The model gateway refused the credential.";
+    let class = if refused {
+        Class::new(harness_model::CREDENTIAL_REFUSED).unwrap()
+    } else {
+        Class::gateway()
+    };
+    assert_eq!(failure.class, class, "{failure:?}");
     assert!(!failure_text(&failure).contains(KEY), "{failure:?}");
     failure
 }
@@ -700,6 +707,7 @@ async fn a_refused_credential_fails_the_run_and_no_other_gateway_is_asked() {
     let gateway = harness_loop::Gateways::gateway(&gateways, &model(), None).unwrap();
     let failure = checked(Ask::default().send(&*gateway).await.unwrap_err());
     assert_eq!(failure.message, "The model gateway refused the credential.");
+    assert_eq!(failure.class.as_str(), "credential-refused");
     assert_eq!(failure.retry_after_ms, None);
     assert_eq!(refusing.recorded().len(), 1);
     assert!(other.recorded().is_empty());

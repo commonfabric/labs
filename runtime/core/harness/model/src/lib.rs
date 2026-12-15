@@ -47,7 +47,7 @@ pub use config::{
     ModelEntry, NativeToolEntry, PriceTable, Prices, SignInEntry,
 };
 pub use credentials::CredentialFile;
-pub use failure::OUTPUT_LIMIT;
+pub use failure::{CREDENTIAL_REFUSED, OUTPUT_LIMIT};
 pub use gateway::{Environment, ProcessEnvironment};
 pub use gateways::{CredentialState, ModelGateways};
 pub use harness_records::WireFormat;

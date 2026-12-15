@@ -758,7 +758,7 @@ async fn a_sign_in_token_the_gateway_refuses_is_renewed_and_the_request_is_sent_
     // The first attempt is refused. The sign-in is renewed, and the
     // failure says the request may be sent again at once (AGENT-17).
     let failure = attempt(1).send(&*gateway).await.unwrap_err();
-    assert_eq!(failure.class, Class::gateway());
+    assert_eq!(failure.class.as_str(), "credential-refused");
     assert_eq!(failure.retry_after_ms, Some(0), "{failure:?}");
     assert_eq!(
         failure.message,
@@ -819,7 +819,7 @@ async fn a_renewed_token_the_gateway_refuses_in_its_turn_fails_the_run() {
     // do. What the first learned holds for it.
     let again = signed.gateways.gateway(&model(), None).unwrap();
     let failure = attempt(2).send(&*again).await.unwrap_err();
-    assert_eq!(failure.class, Class::gateway());
+    assert_eq!(failure.class.as_str(), "credential-refused");
     assert_eq!(failure.retry_after_ms, None, "{failure:?}");
     assert_eq!(failure.message, "The model gateway refused the credential.");
     assert!(
@@ -929,7 +929,7 @@ async fn a_refused_token_is_renewed_for_the_same_account_or_not_at_all() {
     let gateway = signed.gateways.gateway(&model(), None).unwrap();
     let before = file_text(signed.home.path());
     let failure = attempt(1).send(&*gateway).await.unwrap_err();
-    assert_eq!(failure.class, Class::gateway());
+    assert_eq!(failure.class.as_str(), "credential-refused");
     assert_eq!(failure.retry_after_ms, None, "{failure:?}");
     assert!(failure.message.contains("another account"), "{failure:?}");
     // The other account's tokens are not kept and were sent nowhere.
@@ -975,7 +975,7 @@ async fn a_status_of_403_renews_nothing_and_fails_the_run() {
     let before = file_text(signed.home.path());
     for number in 1..=2 {
         let failure = attempt(number).send(&*gateway).await.unwrap_err();
-        assert_eq!(failure.class, Class::gateway());
+        assert_eq!(failure.class.as_str(), "credential-refused");
         assert_eq!(failure.retry_after_ms, None, "{failure:?}");
         assert_eq!(failure.message, "The model gateway refused the credential.");
     }

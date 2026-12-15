@@ -51,13 +51,31 @@ impl Target {
         if uri.query().is_some() {
             return Err("holds a query");
         }
+        // A port that cannot be read is refused and is not taken for the
+        // scheme's own, which is another origin.
+        let stated = authority.as_str().strip_prefix(authority.host());
+        let port = match stated.ok_or("names no host")? {
+            "" => {
+                if tls {
+                    443
+                } else {
+                    80
+                }
+            }
+            port => port
+                .strip_prefix(':')
+                .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|port| port.parse::<u16>().ok())
+                .filter(|port| *port != 0)
+                .ok_or("states a port that is not a number from 1 to 65535")?,
+        };
         let host = authority.host().trim_matches(['[', ']']).to_owned();
         if host.is_empty() {
             return Err("names no host");
         }
         Ok(Self {
             tls,
-            port: authority.port_u16().unwrap_or(if tls { 443 } else { 80 }),
+            port,
             host,
             prefix: uri.path().trim_end_matches('/').to_owned(),
         })
@@ -370,6 +388,17 @@ mod tests {
         assert!(plain.loopback());
         assert_eq!(plain.origin(), "http://[::1]:9000");
         assert_eq!(plain.path("/v1/responses"), "/v1/responses");
+    }
+
+    #[test]
+    fn a_port_that_cannot_be_used_is_refused() {
+        for port in ["99999", "65536", "0", "", "80a", "-1", "+80"] {
+            let address = format!("https://gateway.example:{port}/v1");
+            assert!(Target::parse(&address).is_err(), "{address}");
+            assert!(Target::parse(&format!("http://[::1]:{port}")).is_err());
+        }
+        let highest = Target::parse("https://gateway.example:65535").unwrap();
+        assert_eq!(highest.origin(), "https://gateway.example:65535");
     }
 
     #[test]

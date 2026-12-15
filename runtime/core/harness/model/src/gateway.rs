@@ -284,6 +284,7 @@ impl Held {
                     )
                     .into(),
                 ),
+                class: refusal.class,
                 usage: refusal.usage,
                 ..renewal
             },
@@ -528,7 +529,7 @@ fn refusal(status: u16, reply: &crate::http::Reply, body: &[u8], wait: u64) -> F
     }
     let detail = Some(detail);
     let failure = match status {
-        401 | 403 => failure::fails("The model gateway refused the credential.", detail),
+        401 | 403 => failure::credential_refused(detail),
         _ if failure::status_is_retried(status) => failure::retried(
             format!("The model gateway returned the status {status}."),
             detail,

@@ -25,7 +25,9 @@ fn counter(value: Option<&Value>) -> Option<u64> {
     let value = value?;
     value.as_u64().or_else(|| {
         let number = value.as_f64()?;
-        (number >= 0.0 && number.fract() == 0.0 && number <= u64::MAX as f64)
+        // The greatest count as a float is one more than itself, so a
+        // number has to be below it.
+        (number >= 0.0 && number.fract() == 0.0 && number < u64::MAX as f64)
             .then_some(number as u64)
     })
 }
@@ -138,12 +140,12 @@ pub(crate) fn read(
     // The service's own total is the size of the context where it reports
     // one. Otherwise the size is the input and the output, which both
     // formats define the total as.
+    // Where cached tokens are counted beside the input, a size without
+    // them would be too small, so it is absent when one is not reported.
     let context_tokens = counter(usage.get("total_tokens")).or_else(|| {
         let beside = match pricing.cache_counters {
             CacheCounters::WithinInput => 0,
-            CacheCounters::BesideInput => {
-                tokens.cache_read.unwrap_or(0) + tokens.cache_write.unwrap_or(0)
-            }
+            CacheCounters::BesideInput => tokens.cache_read?.checked_add(tokens.cache_write?)?,
         };
         tokens
             .input?
@@ -306,6 +308,44 @@ mod tests {
                 reasoning: Some(3),
                 ..TokenCounts::default()
             }
+        );
+    }
+
+    #[test]
+    fn a_count_that_no_counter_can_hold_is_absent() {
+        // 2 to the power of 64, as a service could write it.
+        let usage: Value =
+            serde_json::from_str("{\"input_tokens\":18446744073709551616,\"output_tokens\":4.0}")
+                .unwrap();
+        let tokens = read(WireFormat::Responses, Some(&usage), "m", None, NONE)
+            .unwrap()
+            .usage
+            .tokens;
+        assert_eq!((tokens.input, tokens.output), (None, Some(4)));
+    }
+
+    #[test]
+    fn a_size_beside_the_input_is_absent_without_each_count_it_needs() {
+        let size = |details: Value| {
+            let pricing = Pricing {
+                table: None,
+                cache_counters: CacheCounters::BesideInput,
+            };
+            let usage = json!({ "input_tokens": 30, "output_tokens": 20,
+                "input_tokens_details": details });
+            read(WireFormat::Responses, Some(&usage), "m", None, pricing)
+                .unwrap()
+                .context_tokens
+        };
+        assert_eq!(
+            size(json!({ "cached_tokens": 5, "cache_write_tokens": 1 })),
+            Some(56)
+        );
+        assert_eq!(size(json!({ "cached_tokens": 5 })), None);
+        assert_eq!(size(json!({ "cache_write_tokens": 1 })), None);
+        assert_eq!(
+            size(json!({ "cached_tokens": u64::MAX, "cache_write_tokens": 1 })),
+            None
         );
     }
 

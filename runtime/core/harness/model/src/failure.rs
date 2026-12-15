@@ -214,6 +214,20 @@ pub(crate) fn stated(stated: &Stated, wait: u64) -> GatewayFailure {
 /// limit of output.
 pub const OUTPUT_LIMIT: &str = "output-limit";
 
+/// The class of a failure whose credential the gateway refused.
+pub const CREDENTIAL_REFUSED: &str = "credential-refused";
+
+/// The failure of an attempt whose credential the gateway refused, with a
+/// class of its own, so that a reader of the record tells it from a
+/// failure that waiting clears (AGENT-17).
+pub(crate) fn credential_refused(detail: Option<String>) -> GatewayFailure {
+    GatewayFailure {
+        // The name has the form of a class, so the fallback is never used.
+        class: Class::new(CREDENTIAL_REFUSED).unwrap_or_else(|_| Class::gateway()),
+        ..fails("The model gateway refused the credential.", detail)
+    }
+}
+
 /// The failure of an attempt whose response stopped at the service's limit
 /// of output. The response is not complete, so it is not a message, and
 /// the same request would stop at the same place, so it is not sent again
