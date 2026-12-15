@@ -11,10 +11,28 @@
 //! driver make a key for each run, write a configuration that names the kit
 //! as a surface with that key, and bind with the key each prompt part for
 //! which a scenario states the evidence `kit`. A part that states the role
-//! of a direct command and has no evidence is sent unbound. The form of the evidence and of its signature is the records
-//! crate's, and the kit defines none. The driver reports each identifier
-//! the binary minted, which the control protocol returns, through
-//! [`Session::identifiers`], for the comparison of two worlds (HTEST-12).
+//! of a direct command and has no evidence is sent unbound. The form of the
+//! evidence and of its signature is the records crate's, and the kit defines
+//! none.
+//!
+//! Evidence names the surface's capture of the command by an identifier, and
+//! a capture authorizes one turn (AGENT-50). The driver takes the identifier
+//! of each bound part from one [`crate::driver::Captures`] for the session:
+//! a new one for each part, and the same one for the parts whose evidence
+//! states the same `capture` name.
+//!
+//! The driver writes each profile of [`Setup::profiles`] into the binary's
+//! configuration under its name, returns [`DriverError::Refused`] when the
+//! binary refuses `session.open`, and reads events from a position for
+//! [`Session::events_from`]. It reports each identifier the binary minted,
+//! which the control protocol returns, through [`Session::identifiers`], for
+//! the comparison of two worlds (HTEST-12).
+//!
+//! For the interruption sweep (HTEST-15) the driver passes
+//! [`Setup::halt_after_events`] to the first process it starts, as the
+//! option of the binary that sets the store's `halt_after_events`. It
+//! returns true from [`Driver::halts_after_events`], and reports from
+//! [`Session::halted`] whether that process has exited.
 
 use std::path::PathBuf;
 

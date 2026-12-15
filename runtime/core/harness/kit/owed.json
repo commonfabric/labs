@@ -71,7 +71,8 @@
     "package": "H.5",
     "tests": [
       "T-RUN-15"
-    ]
+    ],
+    "rest": "A receipt in the record of the call that supplied it. An outcome of the records crate has no member for a receipt, so an endpoint of the kit cannot supply one."
   },
   {
     "id": "AGENT-16",
@@ -103,7 +104,8 @@
     "tests": [
       "T-AGENT-18",
       "T-AGENT-19"
-    ]
+    ],
+    "rest": "Every part of it. The scripted gateway has no reply for the request by which an adapter reports a model's context size, and no module states the wire form of a model service's own compaction. Today's harness drops the prompt parts before a compaction item of the Responses format, which AGENT-19 changes."
   },
   {
     "id": "AGENT-20",
@@ -259,7 +261,8 @@
       "T-AGENT-10",
       "T-RUN-14",
       "T-RUN-15"
-    ]
+    ],
+    "rest": "A child's mounts and enforcement mode being no wider than its parent's. Mounts need a sandbox, so their scenario is of the second tier. A child's mode is in its snapshot alone, which the driver interface does not carry."
   },
   {
     "id": "AGENT-40",
@@ -281,7 +284,8 @@
     "package": "H.5",
     "tests": [
       "T-AGENT-10"
-    ]
+    ],
+    "rest": "A child's return that fails its schema. The profile of the records crate has no member for a return schema, and the input of `delegate` is not a record, so a scenario cannot state where the schema is."
   },
   {
     "id": "AGENT-43",
@@ -320,7 +324,8 @@
     "tests": [
       "T-AGENT-12",
       "T-RUN-5"
-    ]
+    ],
+    "rest": "A tool call in flight at a kill, a read among them. The kit's endpoint cannot hold the response of a call, and a restart is keyed on a held step of the gateway."
   },
   {
     "id": "AGENT-48",
@@ -328,7 +333,8 @@
     "tests": [
       "T-HTEST-5",
       "T-TOOL-8"
-    ]
+    ],
+    "rest": "An image in a prompt part. A prompt part of the records crate holds text and no attachment, so a scenario cannot state one. Today's chat service takes `imageAttachments` beside a turn's text."
   },
   {
     "id": "AGENT-49",
@@ -1063,7 +1069,8 @@
       "T-AGENT-3",
       "T-RUN-14",
       "T-AGENT-10"
-    ]
+    ],
+    "rest": "A configuration that names no sandbox runtime. A profile's entry for the sandbox states no runtime, and a driver is given no other configuration of the sandbox. Today's harness refuses every request when no runtime is named."
   },
   {
     "id": "RUN-15",

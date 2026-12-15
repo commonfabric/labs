@@ -27,6 +27,9 @@ a `rows` fixture is reported as `unsupported` for every driver, never as passed.
 | Table of tool names (HTEST-16)     | `src/names.rs`                   |
 | Runner                             | `src/run.rs`                     |
 | Comparison of two worlds           | `src/worlds.rs`                  |
+| Interruption sweep (HTEST-15)      | `src/sweep.rs`                   |
+| Harness time (HTEST-1)             | `src/clock.rs`                   |
+| Toy harness for the kit's tests    | `src/toy.rs`                     |
 | Coverage script (HTEST-11)         | `src/coverage.rs`                |
 | Scenarios                          | `scenarios/*.json`               |
 | Profiles scenarios start from      | `scenarios/profiles/*.json`      |
@@ -47,6 +50,12 @@ cargo run -p harness-kit -- run --today NAME...    # the scenarios named
 
 # Every scenario of the first tier against a harness binary.
 cargo run -p harness-kit -- run --binary PATH
+
+# The interruption sweep of the same scenarios, or of those named.
+cargo run -p harness-kit -- sweep --binary PATH [NAME...]
+
+# Run a command and record when it started and exited, as the `runsc` wrapper.
+cargo run -p harness-kit -- wrap-runsc RECORD COMMAND [ARGUMENT...]
 
 # The coverage script, with its counts.
 cargo run -p harness-kit -- coverage
@@ -147,12 +156,20 @@ turn an expectation off.
   lists it, and the requirement keeps its entry in the owed list.
 - **`profile`** names a profile of `scenarios/profiles/` and a JSON merge patch
   (RFC 7396) over it. The result is a `Profile` of the records crate.
+- **`open`** is `{ "refused": true }` for a scenario that expects the harness to
+  refuse the session when it is opened. Such a scenario states no action and no
+  step of the gateway. It passes when the harness refuses with a class and the
+  gateway received nothing.
 - **`fixtures`** holds `endpoints`, the tool endpoints the kit serves, each with
-  its descriptors and the outcome of each call; `sandbox`, the files of the
-  workspace; and `rows`, the fixture of the row server, which no driver can be
-  given yet. For each endpoint the kit writes the address and the secret into
-  the provider entry of the same name. The secret reaches the endpoint in an
-  `Authorization` header of the `Bearer` scheme (TOOL-41).
+  its descriptors and the outcome of each call; `profiles`, the named profiles
+  of the configuration, each written as `profile` is; `sandbox`, the files of
+  the workspace; and `rows`, the fixture of the row server, which no driver can
+  be given yet. Each child profile the session's profile names has to be among
+  `profiles`. An outcome with `"repeats_input": true` has the call's input, as
+  JSON, added to the end of its text. For each endpoint the kit writes the
+  address and the secret into the provider entry of the same name. The secret
+  reaches the endpoint in an `Authorization` header of the `Bearer` scheme
+  (TOOL-41).
 - **`gateway`** is the script: the wire format the session's configuration
   states, and one step for each request, in turn. A step responds with a
   `message` (text, tool calls, and usage, written in the request's format), a
@@ -174,9 +191,12 @@ turn an expectation off.
   expects that request a second time, and starts the harness again over the same
   store. A prompt part has a `role`, a `text`, an optional `label`, and optional
   `evidence`. `{ "kit": { "subject": "..." } }` asks the kit to bind the part as
-  the surface the session's configuration names. A part that states the role of
-  a direct command and has no evidence is sent as it is (HTEST-10).
-  `"refused": true` on a prompt expects the harness to refuse it, with a class.
+  the surface the session's configuration names. Each bound part is a capture of
+  its own (AGENT-50). Two parts that state the same `capture` name in their
+  evidence present one capture, which is how a scenario states a capture that is
+  presented a second time. A part that states the role of a direct command and
+  has no evidence is sent as it is (HTEST-10). `"refused": true` on a prompt
+  expects the harness to refuse it, with a class.
 - **`expect`** is the list of expectations, described below.
 
 Every wait ends on the event it waits for: a request arriving at the gateway, a
@@ -204,6 +224,7 @@ the script's calls and to the requests it reads.
 | `run`           | How a run ended: `state`, `message`, `limit`, `class`                                                                                                                                  |
 | `endpoint`      | What an endpoint received: `effects` for each tool, `calls`, `all_authorized`, `lacks_text`                                                                                            |
 | `export`        | Files of the export, and texts it holds or lacks                                                                                                                                       |
+| `cursor`        | That a read of the events `after` the first N returns each later event once, in order                                                                                                  |
 
 A `body` condition is a JSON Pointer into the request's body. It holds for one
 format only, so use it for what the view leaves out.
@@ -257,13 +278,21 @@ is of the second tier.
 A profile member today's harness cannot be given makes the run `unsupported`,
 which fails T-HTEST-7 for a scenario marked as kept. The adapter maps the model,
 the limit on model requests, the enforcement mode, the loop tools, the tools of
-built-in providers, and the child profiles. A turn has one prompt part. The
-other limits, the mounts, and the working directory cannot be given to today's
-harness, so the adapter takes those of `scenarios/profiles/base.json` as given
-and reports a profile that changes one of them as `unsupported`.
+built-in providers, and the child profiles. Today's harness holds its child
+profiles itself, so the adapter takes one child profile, `default`, and only as
+`scenarios/profiles/child.json` states it with the parent's enforcement mode. A
+`start_session` the chat service refuses is a session refused at open, with the
+service's error code as the class. Events are read from a position with
+`list_events`. A turn has one prompt part. The other limits, the mounts, and the
+working directory cannot be given to today's harness, so the adapter takes those
+of `scenarios/profiles/base.json` as given and reports a profile that changes
+one of them as `unsupported`.
 
 Today's chat service sends no event for an attempt of a model request and no
-role for a prompt part, so no scenario marked as kept states either.
+role for a prompt part, so no scenario marked as kept states either. Its
+`turn_usage` event is a running total for the turn, and the end of a turn holds
+the total with children and no figure without them, which the adapter writes as
+the report's `usage/with_children`.
 
 ## Running against a harness binary
 
@@ -276,18 +305,97 @@ profile, send prompt parts, return the events in the control protocol's JSON,
 return the export, kill the process, and start it again over the same store.
 
 The kit is a surface of RUN-26 (HTEST-10). H.5, which builds the control
-protocol, has three things to add to this driver. It makes a key for each run.
-It writes the binary's configuration so that it names the kit as a surface with
-that key. It binds each prompt part whose `evidence` is `kit` with the key, in
-the form of evidence the records crate defines, and sends a part with the role
-of a direct command and no evidence unbound. The kit defines no form of
-signature of its own. The driver also reports, through `identifiers`, each
-identifier the binary minted, which the control protocol returns, for the
-comparison of two worlds.
+protocol, has these things to add to this driver:
+
+- It makes a key for each run, and writes the binary's configuration so that it
+  names the kit as a surface with that key.
+- It binds each prompt part whose `evidence` is `kit` with the key, in the form
+  of evidence the records crate defines, and sends a part with the role of a
+  direct command and no evidence unbound. The kit defines no form of signature
+  of its own.
+- It gives each bound part a capture identifier (AGENT-50) from
+  `driver::Captures`, which mints a new one for each part and gives the parts of
+  a session that state one `capture` name the same one.
+- It writes each profile of `Setup::profiles` into the configuration under its
+  name, so that the session's profile can name its child profiles.
+- It returns `DriverError::Refused` with the class when the binary refuses
+  `session.open`.
+- It implements `Session::events_from` with a read of the events from a
+  position.
+- It reports, through `identifiers`, each identifier the binary minted, which
+  the control protocol returns, for the comparison of two worlds.
+- For the interruption sweep it passes `Setup::halt_after_events` to the first
+  process it starts as the store's `halt_after_events`, returns true from
+  `Driver::halts_after_events`, and reports from `Session::halted` whether that
+  process has exited. `Session::start_again` starts a process without the
+  option.
 
 `src/toy.rs` is a small harness inside the tests' process. The kit's tests of
 its runner use it, with one behavior broken at a time, to show that a scenario
 fails when the behavior it states is absent.
+
+## The interruption sweep
+
+`sweep` runs a scenario with no interruption, and then once for each event the
+session's store held at the end of that run (HTEST-15). In the run for event N
+the harness ends its own process when its store holds N events, the kit starts
+it again over the same store, and the run goes on. Nothing outside a harness
+sees the moment it stores an event, which is why the harness ends itself: a
+driver says through `halts_after_events` whether its harness can, and a sweep of
+a harness that cannot is `unsupported`. Today's harness cannot.
+
+During such a run the runner starts the harness again whenever its process has
+ended. A request held at the gateway when the process ended is expected a second
+time. Prompt parts the harness ended in are sent again unless the store holds
+their event.
+
+After each interrupted run the sweep compares, with the run that was not
+interrupted:
+
+- the events, with identifiers and times replaced by the order of their first
+  appearance;
+- how many times each tool of each endpoint took effect, where a call sent again
+  under the same identifier is one effect;
+- each file of the export, line by line.
+
+A `tool-call-outcome` that failed with the class `interrupted` (AGENT-47) may
+stand where the other run has the outcome of the same tool's call. The rows of
+the engine's server are compared once a driver can be given a row server.
+
+The kit's tests sweep the toy harness, which stores each event together with the
+state it stands for. Two defects of its resume fail the sweep: one that sends a
+finished call again, and one that loses the last stored event.
+
+## Harness time
+
+`clock::harness_time` gives the harness time of a span (HTEST-1): the span's
+length less the time in which the harness waited on something else. Waits that
+overlap are subtracted once, and a wait counts for the part of it inside the
+span. A wait is an arrival and a departure on one clock:
+
+- the scripted gateway and each tool endpoint record when a request arrived and
+  when its response was written (`Gateway::waits`, `Endpoint::waits`);
+- `wrap-runsc RECORD COMMAND [ARGUMENT...]` runs a command with its own standard
+  input, output, and error, returns the command's exit code, and appends one
+  line of JSON to `RECORD` when the command has exited:
+
+  ```json
+  {
+    "started": "1765800000000000000",
+    "exited": "1765800000250000000",
+    "status": 0,
+    "arguments": ["run", "--bundle", "b"]
+  }
+  ```
+
+  `started` and `exited` are nanoseconds since the Unix epoch, written as
+  decimal text. `status` is absent for a command a signal ended. A harness under
+  measurement is given the wrapper as its `runsc` command.
+
+`clock::read_runsc_records` reads such a file, and `RunscRecord::wait` places a
+record on the clock of the kit's own process. Each run reports its time in
+`Ran::time`. No scenario of the first tier measures a target of module 29: the
+measurements are the work of the packages that own them.
 
 ## The owed list
 
@@ -304,7 +412,9 @@ three states:
 
 An owed entry may stand beside scenarios that list the same clause or
 requirement: those scenarios check a part of it, and the entry says a package
-still owes the rest (HTEST-11). The package that lands the scenarios for the
+still owes the rest (HTEST-11). An entry's `rest` names a part the kit cannot
+state yet and what the kit or the records crate lacks for it, and the script
+lists the entries that have one. The package that lands the scenarios for the
 rest removes the entry, and the gate for the cutover requires the list to be
 empty. An entry of `other-checks.json` may not stand beside a scenario, since it
 is for what no scenario can check.

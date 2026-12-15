@@ -56,6 +56,34 @@ impl fmt::Display for DriverError {
 
 impl std::error::Error for DriverError {}
 
+/// The capture identifiers of one session's bound prompt parts (AGENT-50).
+/// A surface gives each capture of a command an identifier, and a capture
+/// authorizes one turn, so a driver that binds parts as the kit's surface
+/// gives each bound part an identifier from here.
+#[derive(Clone, Debug, Default)]
+pub struct Captures {
+    named: BTreeMap<String, String>,
+    minted: usize,
+}
+
+impl Captures {
+    /// The identifier of the capture a part presents. `name` is the capture
+    /// name the part's evidence states, if it states one: a part with none
+    /// is a capture of its own, and the parts of a session that state one
+    /// name present the same capture.
+    pub fn identifier(&mut self, name: Option<&str>) -> String {
+        if let Some(identifier) = name.and_then(|name| self.named.get(name)) {
+            return identifier.clone();
+        }
+        self.minted += 1;
+        let identifier = format!("kit-capture-{}", self.minted);
+        if let Some(name) = name {
+            self.named.insert(name.to_owned(), identifier.clone());
+        }
+        identifier
+    }
+}
+
 /// What a harness under test is started with.
 #[derive(Clone, Debug)]
 pub struct Setup<'a> {
@@ -194,4 +222,22 @@ pub trait Session {
     /// Stops the harness and returns what it wrote to its standard error,
     /// for the message of a scenario that failed.
     fn stop(&mut self) -> String;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_bound_part_is_a_capture_of_its_own_unless_two_state_one_name() {
+        let mut captures = Captures::default();
+        let first = captures.identifier(None);
+        let named = captures.identifier(Some("first"));
+        let second = captures.identifier(None);
+        assert_ne!(first, second);
+        assert_ne!(first, named);
+        assert_ne!(second, named);
+        assert_eq!(captures.identifier(Some("first")), named);
+        assert_ne!(captures.identifier(Some("other")), named);
+    }
 }
