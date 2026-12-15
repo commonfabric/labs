@@ -215,15 +215,11 @@ jobs:
           git ls-files -z 'patterns-row/*.test.ts' 'patterns-row/*.test.tsx' |
             xargs -0 runtime/core/target/debug/cf-row test --seed "$(deno task -q test-seed)"
 
-      - name: Run native client, transition, inspector and control tests
+      - name: Run native client browser and unit tests
         if: *browser
         run: |
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
-            runtime/row-client/ runtime/transition/test/ runtime/state-inspector/row/ \
-            runtime/fuse/row-mount/ runtime/runner/bench/server-controls/ \
-            patterns/integration/controls/ runtime/core/kernel/test-vectors/ \
-            runtime/core/workloads/tests/ base/pattern-compiler/test/flow.test.ts \
-            base/pattern-compiler/test/topics.test.ts
+            runtime/row-client/
 
       - name: 🧪 Run the shell against the native server and packaged assets
         if: *browser
@@ -236,6 +232,56 @@ jobs:
       - name: 🧪 Run the harness row adapter
         if: *browser
         run: deno test -A --frozen runtime/cf-harness/src/row-adapter/ --shuffle=$(deno task -q test-seed)
+
+  transition-and-scale:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *core-changes
+
+      - name: 🔧 Set up Deno
+        if: *browser
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - name: 🔧 Install the workspace toolchain and browser build tools
+        if: *browser
+        working-directory: runtime/core
+        run: |
+          rustup show
+          npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"
+          echo "$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: 🔧 Verify Playwright and its stable Chrome channel
+        if: *browser
+        working-directory: runtime/row-client
+        run: |
+          deno run -A --frozen playwright-core --version
+          if ! test -x /opt/google/chrome/chrome; then
+            deno run -A --frozen playwright-core install --with-deps chrome
+          fi
+          test -x /opt/google/chrome/chrome
+
+      - name: 🏗️ Build the signed server, CLI and compiler
+        if: *browser
+        working-directory: runtime/core
+        run: cargo build --locked --bin commonfabric-row-server --bin cf-row --bin commonfabric-compiler
+
+      - name: 🏗️ Build the browser assets
+        if: *browser
+        run: deno task row-assets
+
+      - name: Run transition, scale, inspector, mount, vector and compiler tests
+        if: *browser
+        run: |
+          deno test -A --frozen --shuffle=$(deno task -q test-seed) \
+            runtime/transition/test/ runtime/state-inspector/row/ \
+            runtime/fuse/row-mount/ runtime/runner/bench/server-controls/ \
+            patterns/integration/controls/ runtime/core/kernel/test-vectors/ \
+            runtime/core/workloads/tests/ base/pattern-compiler/test/flow.test.ts \
+            base/pattern-compiler/test/topics.test.ts
 
   wasm-budget:
     timeout-minutes: 60
