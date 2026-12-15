@@ -228,9 +228,16 @@ Conditions:
   every committing path syncs, and every row of the store is written by the
   workload's own verbs (TGT-14).
 - Every figure is taken at 1,000, 10,000, 100,000, 215,000, and 1,000,000
-  messages with their bodies, and the largest of the five is at most twice
-  the smallest (TGT-42). The rows read and the pages read are printed beside
-  each figure and are equal at the five sizes.
+  messages with their bodies. For every figure but the text search, the
+  largest of the five is at most twice the smallest (TGT-42), and the rows
+  read and the pages read are printed beside the figure and are equal at
+  the five sizes.
+- The text search scores every row that matches
+  ([SEARCH-20](15-search.md)), so its work grows with the rows that hold
+  the query's words, and those grow with the store. Its figure is held at
+  each size to twice its floor at that size. The rows that match and the
+  entries of the index read are printed beside it, and the entries read
+  are those of the query's words in the parts the viewer reads.
 - A read figure is also taken by a row client in another process on the same
   machine. That figure has an endpoint of its own (TGT-2), and it is at most
   twice its floor plus 1 ms.
@@ -703,10 +710,13 @@ separately.
 - **T-TGT-14. Sizes.** The benchmark of each target that is stated at
   several sizes writes a store of each size through the workload's verbs,
   reads back the number of rows and the bytes of text it holds, and fails
-  when either is below what the row states. It fails when the ratio of
-  TGT-42 passes the target's bound, and when the rows read or the pages
-  read differ between two sizes. A variant whose window is answered by a
-  pass over the relation makes it fail.
+  when either is below what the row states. For a target held to a ratio,
+  it fails when the ratio of TGT-42 passes the target's bound, and when
+  the rows read or the pages read differ between two sizes. A variant
+  whose window is answered by a pass over the relation makes it fail. For
+  the text search, it fails at any size where the figure passes twice its
+  floor, or where the search reads an entry of the index that is not an
+  entry of one of the query's words.
 
 ## Open questions
 
