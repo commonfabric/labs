@@ -13,7 +13,7 @@
 //! Two drivers exist. [`crate::today::Today`] starts today's harness and
 //! translates between its chat service and this interface. It is deleted
 //! with today's harness. [`crate::binary::Binary`] is the driver of the
-//! harness's own binary.
+//! harness's own binary, and speaks the control protocol to it.
 
 use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
 
@@ -265,6 +265,14 @@ pub trait Session {
     /// Stops the harness and returns what it wrote to its standard error,
     /// for the message of a scenario that failed.
     fn stop(&mut self) -> String;
+
+    /// How many processes that the harness started are there once it has
+    /// been stopped (AGENT-18).
+    fn left_running(&mut self) -> Result<usize, DriverError> {
+        Err(DriverError::Unsupported(
+            "finding the processes the harness left".into(),
+        ))
+    }
 }
 
 #[cfg(test)]

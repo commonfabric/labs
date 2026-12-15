@@ -200,6 +200,16 @@ struct State {
     abandoned: BTreeSet<usize>,
     /// How many responses have been decided and are still being written.
     writing: usize,
+    /// Whether the harness's process has ended and the kit has not said yet
+    /// what its store holds. A request waits for that.
+    undecided: bool,
+    /// The last request of a process that ended, by its place in
+    /// `recorded`, where the harness's store holds no attempt for it, so
+    /// that the harness may send it again.
+    unstored: Option<usize>,
+    /// The requests, by their place in `recorded`, that the harness sent
+    /// again after its process ended.
+    repeated: BTreeSet<usize>,
 }
 
 struct Shared {
@@ -415,6 +425,22 @@ impl Handler for Shared {
             }
         };
 
+        while state.undecided {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        // The first request of a process that was started again is the last
+        // one of the process before, where the response to that was lost
+        // with the process.
+        if let Some(earlier) = state.unstored.take()
+            && state.recorded[earlier].body == state.recorded[index].body
+            && let Some(step) = state.recorded[earlier].step
+        {
+            state.next = step;
+            state.repeated.insert(earlier);
+        }
         let step = state.next;
         let Some(expected) = self.script.steps.get(step) else {
             let steps = self.script.steps.len();
@@ -586,7 +612,9 @@ impl Gateway {
         let (_state, waited) = self
             .shared
             .changed
-            .wait_timeout_while(state, limit, |state| state.recorded.len() < count)
+            .wait_timeout_while(state, limit, |state| {
+                state.recorded.len() - state.repeated.len() < count
+            })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         !waited.timed_out()
     }
@@ -625,22 +653,48 @@ impl Gateway {
         self.shared.changed.notify_all();
     }
 
-    /// Abandons each request that waits at a held step, as [`Self::abandon`]
-    /// does for one step: for a harness whose process ended while its
-    /// requests were in flight.
-    pub fn abandon_held(&self) {
+    /// Takes the end of the harness's process into account: closes the
+    /// connection of each request that is held, with no response. A request
+    /// that arrives afterwards waits until [`Self::resumed`] says what the
+    /// harness's store holds.
+    pub fn interrupted(&self) {
         let mut state = self.shared.lock();
-        let steps: BTreeSet<usize> = state
-            .waiting
-            .iter()
-            .filter_map(|request| state.recorded[*request].step)
-            .collect();
-        // The latest step first, so that the script goes on from the
-        // earliest of them.
-        for step in steps.into_iter().rev() {
-            state.abandon(step);
-        }
+        let held = state.waiting.clone();
+        state.abandoned.extend(held);
+        state.undecided = true;
         self.shared.changed.notify_all();
+    }
+
+    /// Says that the store of the process that ended holds `attempts`
+    /// attempts of model requests. A harness stores an attempt after its
+    /// response has arrived, so one that ended between the two sends the
+    /// request again, and the script serves it by the same step (AGENT-47).
+    pub fn resumed(&self, attempts: usize) {
+        let mut state = self.shared.lock();
+        state.undecided = false;
+        let sent: Vec<usize> = (0..state.recorded.len())
+            .filter(|index| {
+                state.recorded[*index].step.is_some() && !state.repeated.contains(index)
+            })
+            .collect();
+        state.unstored = (attempts < sent.len())
+            .then(|| sent.last().copied())
+            .flatten();
+        self.shared.changed.notify_all();
+    }
+
+    /// The requests received so far, without each that the harness sent
+    /// again after [`Self::interrupted`]: those a harness that was not
+    /// interrupted would have sent.
+    pub fn recorded_once(&self) -> Vec<Recorded> {
+        let recorded = self.recorded();
+        let state = self.shared.lock();
+        recorded
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !state.repeated.contains(index))
+            .map(|(_, request)| request)
+            .collect()
     }
 
     /// Each request so far as a wait of the harness on the gateway

@@ -743,6 +743,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-binary"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "commonfabric-core-kernel",
+ "getrandom 0.4.4",
+ "harness-external-tools",
+ "harness-kit",
+ "harness-loop",
+ "harness-model",
+ "harness-records",
+ "harness-store",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "harness-external-tools"
 version = "0.0.0"
 dependencies = [

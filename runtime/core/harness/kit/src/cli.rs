@@ -22,8 +22,9 @@ usage:
       behavior.
   harness-kit run --today [NAME...]
       Runs the scenarios marked as kept against today's harness.
-  harness-kit run --binary PATH [NAME...]
-      Runs the scenarios against the harness binary at PATH.
+  harness-kit run --binary PATH [--fault FAULT] [NAME...]
+      Runs the scenarios against the harness binary at PATH. `--fault` names
+      a defect of a binary built with the feature `faults`.
   harness-kit sweep --binary PATH [NAME...]
       Runs each scenario with no interruption, and then once for each event
       its store held, with the harness ended after that event and started
@@ -110,12 +111,14 @@ struct RunOptions {
     harness: Harness,
     tier: u8,
     names: Vec<String>,
+    faults: Vec<String>,
 }
 
 fn run_options(arguments: &[String]) -> Result<RunOptions, String> {
     let mut harness: Option<Harness> = None;
     let mut tier = 1;
     let mut names = Vec::new();
+    let mut faults = Vec::new();
     let mut rest = arguments.iter();
     while let Some(argument) = rest.next() {
         let named = match argument.as_str() {
@@ -123,6 +126,10 @@ fn run_options(arguments: &[String]) -> Result<RunOptions, String> {
             "--binary" => {
                 let path = rest.next().ok_or("`--binary` takes a path")?;
                 Harness::Binary(PathBuf::from(path))
+            }
+            "--fault" => {
+                faults.push(rest.next().ok_or("`--fault` takes a name")?.to_owned());
+                continue;
             }
             "--tier" => {
                 tier = rest
@@ -146,6 +153,7 @@ fn run_options(arguments: &[String]) -> Result<RunOptions, String> {
         harness: harness.ok_or("`run` takes `--today` or `--binary PATH`")?,
         tier,
         names,
+        faults,
     })
 }
 
@@ -154,6 +162,7 @@ fn run_command(arguments: &[String], sweeps: bool) -> Result<bool, String> {
         harness,
         tier,
         names,
+        faults,
     } = run_options(arguments)?;
     if sweeps && harness == Harness::Today {
         // Nothing outside today's harness sees the moment it stores an
@@ -165,7 +174,7 @@ fn run_command(arguments: &[String], sweeps: bool) -> Result<bool, String> {
     let kept_only = harness == Harness::Today;
     let driver: Box<dyn Driver> = match harness {
         Harness::Today => Box::new(Today::in_this_checkout()),
-        Harness::Binary(path) => Box::new(Binary { path }),
+        Harness::Binary(path) => Box::new(Binary { path, faults }),
     };
     let all = load_all(&scenarios_directory()).map_err(|error| error.to_string())?;
     for name in &names {
@@ -277,6 +286,7 @@ mod tests {
                 harness: Harness::Binary("bin/harness".into()),
                 tier: 2,
                 names: vec!["a-scenario".into()],
+                faults: Vec::new(),
             })
         );
         assert_eq!(options(&["--today"]).unwrap().tier, 1);

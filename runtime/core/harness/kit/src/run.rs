@@ -7,10 +7,10 @@ use std::{
     collections::BTreeMap,
     fs,
     path::PathBuf,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use harness_records::{EndpointAddress, ProviderSource, SecretValue};
+use harness_records::{CallId, EndpointAddress, ProviderSource, SecretValue};
 use serde_json::Value;
 
 use crate::{
@@ -55,6 +55,9 @@ pub struct Ran {
     /// Each identifier the harness minted for the run, in every process of
     /// the session.
     pub identifiers: Vec<String>,
+    /// The address the kit served each endpoint at, which differs from run to
+    /// run.
+    pub addresses: Vec<String>,
     /// The request headers whose values the harness mints for each run.
     pub minted_headers: &'static [&'static str],
     /// What the harness wrote to its standard error.
@@ -68,6 +71,10 @@ pub struct Ran {
     /// How many times the kit started the harness again after its process
     /// had ended itself.
     pub restarts: usize,
+    /// How many events of the session the store held when the kit first
+    /// started the harness again. An append of several events that would
+    /// pass the count a process ends at is not written, so it can be fewer.
+    pub stored: Option<usize>,
 }
 
 /// The two directories a run of a scenario uses. Both worlds of a scenario
@@ -131,6 +138,60 @@ pub struct Options {
     pub runsc_record: Option<PathBuf>,
 }
 
+/// What the store of a process that ended held, read from an export of the
+/// process that was started again: the events from before that start.
+#[derive(Debug, Default)]
+struct Stored {
+    /// How many events of the session it held.
+    events: usize,
+    /// How many attempts of model requests it held, of the session and its
+    /// children.
+    attempts: usize,
+    /// The tool calls of the responses it held.
+    calls: Vec<CallId>,
+    /// Whether the harness's events are the control protocol's, which name
+    /// the calls of a response.
+    names_calls: bool,
+}
+
+impl Stored {
+    fn before(export: &Export, ended: u64) -> Self {
+        let mut stored = Self::default();
+        let events = export
+            .iter()
+            .filter(|(path, _)| path.ends_with("events.jsonl"))
+            .flat_map(|(path, bytes)| {
+                let own = path == "events.jsonl";
+                bytes
+                    .split(|byte| *byte == b'\n')
+                    .map(move |line| (own, line))
+            })
+            .filter_map(|(own, line)| Some((own, serde_json::from_slice::<Value>(line).ok()?)));
+        for (own, event) in events {
+            let Some(time) = event["time"].as_u64() else {
+                continue;
+            };
+            stored.names_calls = true;
+            if time > ended {
+                continue;
+            }
+            stored.events += usize::from(own);
+            match event["kind"].as_str() {
+                Some("model-attempt") => stored.attempts += 1,
+                Some("model-message") => stored.calls.extend(
+                    event["body"]["calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|call| call["call"].as_str().map(CallId::from)),
+                ),
+                _ => {}
+            }
+        }
+        stored
+    }
+}
+
 /// The session of a run, as the runner acts on it. For a run whose harness
 /// ends its own process at a stored event's boundary, each request first
 /// starts the harness again when it has ended, and a request the harness
@@ -141,6 +202,10 @@ struct Acting<'a> {
     endpoints: &'a [Endpoint],
     resumes: bool,
     restarts: usize,
+    /// As [`Ran::stored`].
+    stored: Option<usize>,
+    /// What the kit saw go wrong where it started the harness again.
+    failures: Vec<String>,
 }
 
 impl Acting<'_> {
@@ -152,9 +217,36 @@ impl Acting<'_> {
         if !self.resumes || !self.session.halted()? {
             return Ok(false);
         }
-        self.gateway.abandon_held();
+        self.gateway.interrupted();
         self.abandon_calls();
-        self.session.start_again()?;
+        let called: Vec<CallId> = self.endpoints.iter().flat_map(Endpoint::calls).collect();
+        let ended = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        let stored = self
+            .session
+            .start_again()
+            .and_then(|()| self.session.export())
+            .map(|export| Stored::before(&export, ended));
+        self.gateway
+            .resumed(stored.as_ref().map_or(0, |stored| stored.attempts));
+        let stored = stored?;
+        // A harness that has stored no response yet, or that writes no
+        // call into its export, is one the kit cannot tell this of.
+        if stored.names_calls {
+            self.failures.extend(
+                called
+                    .iter()
+                    .filter(|call| !stored.calls.contains(call))
+                    .map(|call| {
+                        format!(
+                            "the harness sent the call {call} before the response that made it \
+                             was durable (AGENT-46)"
+                        )
+                    }),
+            );
+        }
+        self.stored.get_or_insert(stored.events);
         self.restarts += 1;
         Ok(true)
     }
@@ -310,7 +402,7 @@ fn await_step(session: &mut Acting<'_>, step: usize) -> Result<bool, DriverError
     // kit waits on arrivals, one at a time, until that request is there.
     let gateway = session.gateway;
     let arrived = |recorded: &[Recorded]| recorded.iter().any(|request| request.step == Some(step));
-    let mut count = gateway.recorded().len();
+    let mut count = gateway.recorded_once().len();
     while !arrived(&gateway.recorded()) {
         count += 1;
         if !session.until(|limit| gateway.wait_for_requests(count, limit))? {
@@ -411,6 +503,11 @@ fn act(
             Action::AwaitCall(CallRef { endpoint, call }) => {
                 let endpoint = endpoint_named(endpoint);
                 if !await_call(session, endpoint, *call)? {
+                    if session.restarts > 0 {
+                        // The call was interrupted, and the harness tells
+                        // its model so and does not send it (AGENT-47).
+                        continue;
+                    }
                     failures.push(format!(
                         "call {call} of the endpoint `{}` did not arrive",
                         endpoint.name()
@@ -423,6 +520,9 @@ fn act(
                 // The call's request has to have arrived before it can be
                 // resolved.
                 if !await_call(session, endpoint, *call)? {
+                    if session.restarts > 0 {
+                        continue;
+                    }
                     failures.push(format!(
                         "call {call} of the endpoint `{}` did not arrive",
                         endpoint.name()
@@ -518,6 +618,14 @@ pub fn run_world_with(
         endpoints.push(endpoint);
     }
 
+    let addresses: Vec<String> = endpoints
+        .iter()
+        .filter_map(|endpoint| match endpoint.address() {
+            Address::Loopback(address) => Some(address.to_string()),
+            Address::Unix(_) => None,
+        })
+        .collect();
+
     // What the run produced, from what the harness returned and what the
     // kit's servers recorded.
     let observe = |events: Vec<Value>,
@@ -526,7 +634,7 @@ pub fn run_world_with(
                    failures: &mut Vec<String>| {
         failures.extend(gateway.problems());
         Observed {
-            requests: gateway.recorded(),
+            requests: gateway.recorded_once(),
             names: driver.names(),
             events,
             endpoints: endpoints
@@ -569,11 +677,13 @@ pub fn run_world_with(
             observed,
             failures,
             identifiers: Vec::new(),
+            addresses: addresses.clone(),
             minted_headers: driver.minted_headers(),
             errors,
             time: clock::harness_time(span, &waits),
             span,
             restarts: 0,
+            stored: None,
         }
     };
 
@@ -625,6 +735,8 @@ pub fn run_world_with(
         endpoints: &endpoints,
         resumes: options.halt_after_events.is_some(),
         restarts: 0,
+        stored: None,
+        failures: Vec::new(),
     };
     let acted = act(scenario, &mut session, &mut failures);
     let acted_until = clock::now();
@@ -650,7 +762,8 @@ pub fn run_world_with(
         }
     }
     let identifiers = session.session.identifiers();
-    let restarts = session.restarts;
+    let (restarts, stored) = (session.restarts, session.stored);
+    failures.append(&mut session.failures);
     let errors = session.session.stop();
     acted?;
     if let Some(error) = unread {
@@ -681,6 +794,7 @@ pub fn run_world_with(
         identifiers,
         errors,
         restarts,
+        stored,
         ..ran(observed, failures, String::new(), acted_until)
     })
 }

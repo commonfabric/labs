@@ -1,0 +1,336 @@
+//! `cf-harness run`: a client of the control protocol that runs one turn
+//! (RUN-1).
+//!
+//! Where a harness serves the home's socket, the command is a connection of
+//! that harness. Otherwise it opens the store itself and speaks the same
+//! protocol over a pipe inside its own process, to the code `serve` runs.
+
+use std::path::PathBuf;
+
+use harness_records::{
+    Call, ConnectParams, ConnectionSecret, EventFrame, EventsFollowParams, EventsFollowResult,
+    Message, ProfileChoice, PromptPart, PromptRole, ProtocolError, Request, RequestId, RunId,
+    SentEvent, SentEventBody, SentReport, SentRunOutcome, SessionId, SessionOpenParams,
+    SessionParams, SessionResult, SessionState, TurnResult, TurnStartParams,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+
+use crate::{
+    configuration::{CommandLine, Configuration},
+    connection::{self, Access, Admission},
+    home::Home,
+    service::{Grant, Injected, Service},
+    socket, surfaces,
+};
+
+/// What the command line of `run` states.
+#[derive(Debug, Default)]
+pub(crate) struct Options {
+    pub(crate) profile: Option<ProfileChoice>,
+    pub(crate) session: Option<SessionId>,
+    pub(crate) prompt: Option<String>,
+    pub(crate) keep_open: bool,
+    pub(crate) json: bool,
+    pub(crate) injected: Injected,
+}
+
+/// How `run` ends without a terminal report.
+#[derive(Debug)]
+pub(crate) enum Stopped {
+    /// The harness refused a request, so no run was started, or none that
+    /// the command may see.
+    Refused(ProtocolError),
+    /// The command could not go on.
+    Failed(String),
+}
+
+impl From<String> for Stopped {
+    fn from(problem: String) -> Self {
+        Self::Failed(problem)
+    }
+}
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+/// A client of the control protocol.
+struct Client {
+    lines: Lines<BufReader<tokio::io::ReadHalf<Box<dyn Stream>>>>,
+    writer: tokio::io::WriteHalf<Box<dyn Stream>>,
+    requests: u64,
+    /// The events that arrived while the client waited for a response.
+    events: std::collections::VecDeque<EventFrame>,
+}
+
+impl Client {
+    fn new(stream: Box<dyn Stream>) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            lines: BufReader::new(reader).lines(),
+            writer,
+            requests: 0,
+            events: std::collections::VecDeque::new(),
+        }
+    }
+
+    async fn send(&mut self, call: &Call) -> Result<RequestId, String> {
+        self.requests += 1;
+        let id = RequestId(format!("run-{}", self.requests));
+        let request = Request::new(id.clone(), call).map_err(|error| error.to_string())?;
+        let mut line = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+        line.push(b'\n');
+        self.writer
+            .write_all(&line)
+            .await
+            .map_err(|error| format!("The harness cannot be reached: {error}."))?;
+        Ok(id)
+    }
+
+    async fn read(&mut self) -> Result<Message, String> {
+        let line = self
+            .lines
+            .next_line()
+            .await
+            .map_err(|error| format!("The harness cannot be read: {error}."))?
+            .ok_or("The harness closed the connection.")?;
+        serde_json::from_str(&line)
+            .map_err(|error| format!("The harness sent a message that cannot be read: {error}."))
+    }
+
+    async fn request<T: DeserializeOwned>(&mut self, call: &Call) -> Result<T, Stopped> {
+        let id = self.send(call).await?;
+        loop {
+            match self.read().await? {
+                Message::Response(response) if response.id == id => {
+                    return response
+                        .result
+                        .map_err(Stopped::Refused)?
+                        .decode()
+                        .map_err(|error| Stopped::Failed(error.to_string()));
+                }
+                Message::Event(frame) => self.events.push_back(*frame),
+                _ => {}
+            }
+        }
+    }
+
+    /// The terminal report of `run`, from the follow of its session. An
+    /// interrupt of the terminal cancels the run and goes on waiting for its
+    /// terminal state (AGENT-18).
+    async fn report(&mut self, session: &SessionId, run: &RunId) -> Result<SentReport, Stopped> {
+        let mut canceled = false;
+        loop {
+            while let Some(frame) = self.events.pop_front() {
+                if let Some(report) = ended(&frame, run) {
+                    return Ok(report);
+                }
+            }
+            let message = tokio::select! {
+                message = self.read() => message?,
+                _ = tokio::signal::ctrl_c(), if !canceled => {
+                    canceled = true;
+                    let cancel = Call::TurnCancel(SessionParams { session: session.clone() });
+                    self.send(&cancel).await?;
+                    continue;
+                }
+            };
+            if let Message::Event(frame) = message {
+                self.events.push_back(*frame);
+            }
+        }
+    }
+}
+
+/// The report the event in `frame` holds, where it is the terminal event of
+/// `run`.
+fn ended(frame: &EventFrame, run: &RunId) -> Option<SentReport> {
+    let SentEvent::Shown(event) = &frame.event else {
+        return None;
+    };
+    match &event.body {
+        SentEventBody::RunCompleted(ended)
+        | SentEventBody::RunFailed(ended)
+        | SentEventBody::RunCancelled(ended) => {
+            (ended.report.run == *run).then(|| ended.report.clone())
+        }
+        _ => None,
+    }
+}
+
+/// How many events before the end of a session's log a follow of a run in
+/// flight starts, so that the run's terminal event is not missed where it is
+/// stored while the session's state is read.
+const BEFORE: u64 = 64;
+
+/// Runs one turn and returns its terminal report.
+pub(crate) async fn run(
+    home: &Home,
+    configuration: &Configuration,
+    options: Options,
+) -> Result<SentReport, Stopped> {
+    let line = configuration.command_line.as_ref();
+    let (mut client, service) = match socket::connect(&home.socket(), configuration, line).await? {
+        Some((stream, secret)) => {
+            let mut client = Client::new(Box::new(stream));
+            let connect = Call::Connect(ConnectParams {
+                secret: Some(ConnectionSecret(secret)),
+                keys: Vec::new(),
+            });
+            let _: harness_records::ConnectResult = client.request(&connect).await?;
+            (client, None)
+        }
+        None => {
+            let service = Service::open(home, configuration, &options.injected)?;
+            if let Some(session) = &options.session {
+                service.resume(Some(session)).await?;
+            }
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let (reader, writer) = tokio::io::split(far);
+            let access = Access {
+                admission: Admission::Trusted(Grant::operator(configuration)),
+                #[cfg(feature = "faults")]
+                faults: options.injected,
+            };
+            tokio::spawn(connection::serve(service.clone(), reader, writer, access));
+            (Client::new(Box::new(near)), Some(service))
+        }
+    };
+
+    let turn = one_turn(&mut client, &options, line).await;
+    if let Some(service) = service {
+        service.stop().await;
+    }
+    turn
+}
+
+async fn one_turn(
+    client: &mut Client,
+    options: &Options,
+    line: Option<&CommandLine>,
+) -> Result<SentReport, Stopped> {
+    let state = match &options.session {
+        Some(session) => {
+            let get = Call::SessionGet(SessionParams {
+                session: session.clone(),
+            });
+            client.request::<SessionResult>(&get).await?.session
+        }
+        None => {
+            let profile = options
+                .profile
+                .clone()
+                .ok_or_else(|| "A session needs a profile.".to_owned())?;
+            let open = Call::SessionOpen(SessionOpenParams {
+                profile,
+                child_profiles: Default::default(),
+                idempotency_key: None,
+                credential_owner: None,
+                attribution: None,
+                caller: None,
+            });
+            client.request::<SessionResult>(&open).await?.session
+        }
+    };
+    let session = state.session.clone();
+    let follow = Call::EventsFollow(EventsFollowParams {
+        session: session.clone(),
+        from: state.next_position.saturating_sub(BEFORE),
+        ceiling: None,
+    });
+    client.request::<EventsFollowResult>(&follow).await?;
+
+    let run = match (in_flight(&state), &options.prompt) {
+        // The session's run was in flight when its process ended, and the
+        // service has resumed it (RUN-25).
+        (Some(run), None) => run,
+        (_, Some(prompt)) => {
+            let part = match line {
+                Some(stated) => surfaces::command(stated, prompt)?,
+                // The configuration names nobody whose command the prompt
+                // is, so it authorizes nothing (RUN-26).
+                None => PromptPart {
+                    role: PromptRole::Context,
+                    content: prompt.as_str().into(),
+                    label: None,
+                    evidence: None,
+                    data: None,
+                },
+            };
+            let start = Call::TurnStart(TurnStartParams {
+                session: session.clone(),
+                parts: vec![part],
+                idempotency_key: None,
+            });
+            client.request::<TurnResult>(&start).await?.run
+        }
+        (None, None) => {
+            return Err(Stopped::Failed(
+                "The session has no run in flight, and the command states no prompt.".into(),
+            ));
+        }
+    };
+    let report = client.report(&session, &run).await?;
+    if options.session.is_none() && !options.keep_open {
+        let close = Call::SessionClose(SessionParams { session });
+        client.request::<SessionResult>(&close).await?;
+    }
+    Ok(report)
+}
+
+fn in_flight(state: &SessionState) -> Option<RunId> {
+    use harness_records::RunStatus;
+    state
+        .run
+        .as_ref()
+        .filter(|run| {
+            matches!(
+                run.status,
+                RunStatus::Created | RunStatus::Running | RunStatus::Awaiting { .. }
+            )
+        })
+        .map(|run| run.run.clone())
+}
+
+/// The status `run` exits with (RUN-23).
+pub(crate) fn status(outcome: &SentRunOutcome) -> u8 {
+    match outcome {
+        SentRunOutcome::Completed { .. } => 0,
+        SentRunOutcome::Failed { .. } => 1,
+        SentRunOutcome::Cancelled => 3,
+    }
+}
+
+fn line<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_else(|error| format!("{:?}", error.to_string()))
+}
+
+/// Prints how the run ended: its result or its last message on standard
+/// output, or the whole report where `json` asks for it, and a failure as one
+/// JSON object on standard error (RUN-23).
+pub(crate) fn print(report: &SentReport, json: bool) {
+    if json {
+        println!("{}", line(report));
+    }
+    match &report.outcome {
+        SentRunOutcome::Completed {
+            result, message, ..
+        } if !json => match (result, message) {
+            (Some(result), _) => println!("{result}"),
+            (None, Some(message)) => println!("{message}"),
+            (None, None) => {}
+        },
+        SentRunOutcome::Failed { failure } => eprintln!("{}", line(failure)),
+        _ => {}
+    }
+}
+
+/// The path a `--profile-file` names, read as a profile.
+pub(crate) fn profile_file(path: &PathBuf) -> Result<ProfileChoice, String> {
+    let bytes = crate::private::read(path, crate::private::Exposure::Read)?
+        .ok_or_else(|| format!("There is no file {}.", path.display()))?;
+    Ok(ProfileChoice::Inline(Box::new(crate::home::parse(
+        path, &bytes,
+    )?)))
+}

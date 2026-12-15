@@ -24,8 +24,8 @@
               {
                 "tool": "finish",
                 "input": {
-                  "outcome": "completed",
-                  "message": "The task is done."
+                  "message": "The task is done.",
+                  "how": "completed"
                 }
               }
             ]

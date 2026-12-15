@@ -62,7 +62,11 @@
             },
             "effect": "read",
             "concurrent": false,
-            "runs_in": "service"
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
           },
           {
             "name": "show_order",
@@ -79,7 +83,11 @@
                 "pointer": "/order",
                 "kind": "order"
               }
-            ]
+            ],
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
           }
         ],
         "calls": [
@@ -170,7 +178,7 @@
         "capture": [
           {
             "name": "order",
-            "output_of": 1,
+            "output_of": 0,
             "after": "order ",
             "until": " found"
           }

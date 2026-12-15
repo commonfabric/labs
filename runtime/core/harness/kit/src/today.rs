@@ -38,8 +38,8 @@ use std::{
 };
 
 use harness_records::{
-    ContextReplacement, Digest, EnforcementMode, LoopTool, NetworkPosture, Profile, ProfileOwed,
-    PromptRole, ProviderSource,
+    AttachmentBounds, ContextReplacement, Digest, EnforcementMode, LoopTool, NetworkPosture,
+    Profile, ProfileOwed, PromptRole, ProviderSource,
 };
 use serde_json::{Value, json};
 
@@ -205,12 +205,16 @@ fn policy_of(
     if !profile.skills.is_empty()
         || !profile.owes.is_empty()
         || profile.owed_reminders.is_some()
-        || profile.attachments.is_some()
+        || profile
+            .attachments
+            .as_ref()
+            .is_some_and(|bounds| *bounds != today_attachment_bounds())
         || profile.idle_ms.is_some()
         || profile.pending_ms.is_some()
     {
         return unsupported(
-            "a profile's skills, owed items, attachment bounds, and idle and pending times",
+            "a profile's skills, owed items, attachment bounds other than today's, and idle and \
+             pending times",
         );
     }
     let mut tools: Vec<&str> = profile
@@ -243,6 +247,17 @@ fn policy_of(
             profile.child_profiles.iter().map(|name| name.as_str()).collect::<Vec<_>>(),
         "cfcEnforcementMode": enforcement(profile.enforcement),
     }))
+}
+
+/// The bounds today's harness tests an image against, which it takes from no
+/// caller.
+fn today_attachment_bounds() -> AttachmentBounds {
+    AttachmentBounds {
+        media_types: ["image/png", "image/jpeg", "image/gif", "image/webp"]
+            .map(str::to_owned)
+            .into(),
+        max_bytes: 20 * 1024 * 1024,
+    }
 }
 
 /// The schema of the one result a profile says its run owes, where it owes
@@ -434,6 +449,16 @@ impl Driver for Today {
     }
 
     fn adapt_call(&self, tool: &str, input: &mut Value, profiles: &BTreeMap<String, Profile>) {
+        // `finish_task` names the way a turn ended `outcome`, and `finish`
+        // names it `how` (AGENT-16).
+        if tool == "finish" {
+            if let Some(input) = input.as_object_mut()
+                && let Some(how) = input.remove("how")
+            {
+                input.insert("outcome".into(), how);
+            }
+            return;
+        }
         // Today's harness checks a child's return against the schema its
         // parent's `delegate_task` call states. This design takes the schema
         // from the result the child's profile owes (AGENT-42).
