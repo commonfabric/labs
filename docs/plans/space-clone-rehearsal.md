@@ -88,10 +88,9 @@ elides a `space` that matches the base's (the `base` elision in
 argument name their space outright, so a re-key would have to rewrite each of
 them.
 
-Stored history would survive as well, because none of it is signed. The engine
-writes a commit row with no signature, and writes to the `invocation` and
-`authorization` tables at most one placeholder row each, which names no space
-(`runtime/memory/v2/engine.ts`).
+Most stored history would survive, because commit rows carry no signature. The engine writes to the `invocation` and `authorization` tables at most one placeholder row each, which names no space
+(`runtime/memory/v2/engine.ts`). Owner-release records are the exception: each stores an Ed25519 signature over bytes that name the space
+(`runtime/memory/v2/cfc-owner-release-by-intent.ts`).
 
 **What would break.**
 
