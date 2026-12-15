@@ -56,7 +56,8 @@ pub use source_event::SourceInstall;
 
 const WAL_HEADER: u64 = 32;
 const WAL_FRAME_HEADER: u64 = 24;
-const WAL_BATCH_FRAMES: i32 = 512;
+/// The WAL frames one write transaction may add before it is rolled back.
+pub const WAL_BATCH_FRAMES: i32 = 512;
 // Plans can name a source bundle and a debug section.
 const FORMAT: &[u8] = b"6";
 

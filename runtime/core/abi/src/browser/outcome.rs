@@ -155,6 +155,10 @@ fn write_reason(w: &mut Writer, reason: &Reason) -> Result<()> {
                 d.u32(site.destination)?;
             }
             Detail::Row(id) => d.bytes(id)?,
+            Detail::Limit { limit, value } => {
+                d.byte(*limit as u8)?;
+                d.u64(*value)?;
+            }
         }
     }
     blob_out(w, &d.finish())
@@ -198,7 +202,17 @@ fn read_reason(r: &mut Reader) -> Result<Reason> {
         }),
         Guard => Detail::Row(d.fixed()?),
         Evidence => Detail::Field(d.u32()?),
-        NotFound | Budget | Unavailable => return Err(Error::Encoding),
+        Budget => {
+            let code = d.byte()?;
+            let value = d.u64()?;
+            d.finish()?;
+            // A later limit has no name in this client.
+            return Ok(match Limit::ALL.get(code as usize) {
+                Some(&limit) => Reason::detailed(Detail::Limit { limit, value }),
+                None => Reason::new(Budget),
+            });
+        }
+        NotFound | Unavailable => return Err(Error::Encoding),
     };
     d.finish()?;
     Ok(Reason::detailed(detail))

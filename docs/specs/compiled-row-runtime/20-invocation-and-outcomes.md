@@ -182,11 +182,28 @@ enum Shown<T> { Value(T), Withheld }
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22) | The row | Refused |
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66) | Which covered field | Refused |
-  | `budget` | The handler used its fuel, or the event passed the hop bound (SERVER-27) | None | Refused |
+  | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message is larger than one event may be | The bound and its value (CALL-28) | Refused, and `rejected` for a message that is too large |
   | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34) | None | Refused |
 
   A detail is an observation and is delivered as CALL-15 says. A client
   shows a class it does not know as a refusal with no detail.
+- **CALL-28.** A bound of the server that an event reaches refuses that
+  event and nothing else. The detail of a `budget` reason names the bound
+  from a closed list and states its value, so that a caller can send a
+  smaller event. A client shows a bound it does not know as `budget` with
+  no detail. No row the event wrote remains, and the space answers the
+  next request. Which bound a run reached depends on what the run read, so
+  the detail is delivered as CALL-15 says, and a caller who may not learn
+  whether the event committed is shown `Undisclosed`.
+
+  | Bound | Reached when |
+  | --- | --- |
+  | `event-bytes` | The arguments and evidence of one event are larger than the log holds for an event. The event is `rejected`, because it cannot be recorded whole |
+  | `fuel` | A handler or a read used its fuel |
+  | `commit-pages` | The commit of one event would change more pages of the store than one commit may. The commit is undone whole and the event is recorded as refused |
+  | `elements` | An array value would hold more elements than a value may |
+  | `value-bytes` | The values of one run would hold more bytes than a run may |
+  | `rows` | A read or a handler would load more rows of a relation than may be loaded without an index |
 
 ### What the sender is shown
 
@@ -424,6 +441,12 @@ identifier and the step, and it keeps no journal.
   rejected as `not-found`, leave no record, and a query for each finds none. In
   two worlds, one in which a named row does not exist and one in which it exists
   and the caller may not read it, the `rejected` response has the same bytes.
+  An event larger than one event may be is rejected as `budget` with the
+  bound `event-bytes` and its value, and leaves no record. An event whose
+  commit would change more pages than one commit may is refused as `budget`
+  with the bound `commit-pages` and its value, writes no row, and is
+  recorded. After each, the space commits a smaller event and answers a
+  read.
 - **T-CALL-9. A plan that changes.** An event is sent while an upgrade is
   queued ahead of it. Where the verb's argument contract still accepts
   the event, it runs under the new plan and commits. Where it does not,

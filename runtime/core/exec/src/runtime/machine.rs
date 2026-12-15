@@ -10,7 +10,7 @@ use commonfabric_core_oplib::{
     collections::{MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES},
 };
 
-use super::{Datum, FaultObservation, PolicyError, Run, RunFault, Value};
+use super::{Datum, FaultObservation, Limit, PolicyError, Run, RunFault, Value};
 
 use super::value::{LocalCollection, ScanRows};
 mod collaborative;
@@ -32,6 +32,8 @@ struct Failure(Box<FailureKind>);
 
 enum FailureKind {
     Run(RunFault),
+    /// A resource fault that names its bound.
+    Bound(Limit, u64),
     Policy,
 }
 
@@ -83,6 +85,22 @@ impl Failure {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn limit() -> Self {
         RunFault::ResourceLimit.into()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn elements() -> Self {
+        Self(Box::new(FailureKind::Bound(
+            Limit::Elements,
+            MAX_ELEMENTS as u64,
+        )))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn value_bytes() -> Self {
+        Self(Box::new(FailureKind::Bound(
+            Limit::ValueBytes,
+            MAX_VALUE_BYTES as u64,
+        )))
     }
 }
 
@@ -314,16 +332,22 @@ pub(crate) fn execute(
         vm.commit()?;
         vm.with_branch(snapshot)
     })();
+    let mut reached = None;
     let result = match result {
         Ok(value) => Ok(value),
         Err(Failure(cause)) => {
-            let fault = match *cause {
+            let (fault, bound) = match *cause {
                 FailureKind::Policy => return Err(crate::Refusal::Refused),
-                FailureKind::Run(fault) => fault,
+                FailureKind::Run(RunFault::FuelExhausted) => {
+                    (RunFault::FuelExhausted, Some((Limit::Fuel, budget)))
+                }
+                FailureKind::Run(fault) => (fault, None),
+                FailureKind::Bound(limit, value) => (RunFault::ResourceLimit, Some((limit, value))),
             };
             vm.overlay.staged.clear();
             let label = vm.operation_label().map_err(|_| crate::Refusal::Refused)?;
             vm.observe(&label).map_err(|_| crate::Refusal::Refused)?;
+            reached = bound;
             Err(FaultObservation { fault, label })
         }
     };
@@ -349,6 +373,7 @@ pub(crate) fn execute(
         observations: vm.overlay.reads,
         fuel_used: budget - vm.fuel.remaining(),
         fuel_label,
+        bound: reached,
     };
     Ok((run, shared))
 }
@@ -433,7 +458,8 @@ impl<'p> Machine<'p, '_, '_> {
             let local = cell.borrow();
             if local.rows.is_some() {
                 self.observe_scan(slot, &local)?;
-                return Err(Failure::limit());
+                // A scan stands for more rows than an array value may hold.
+                return Err(Failure::elements());
             }
             let current = &local.datum;
             datum.replace_data(current);
@@ -503,7 +529,7 @@ impl<'p> Machine<'p, '_, '_> {
             .checked_add(bytes)
             .ok_or_else(Failure::limit)?;
         if self.allocated > MAX_VALUE_BYTES {
-            return Err(Failure::limit());
+            return Err(Failure::value_bytes());
         }
         Ok(())
     }

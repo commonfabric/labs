@@ -135,6 +135,15 @@ fn vectors() -> Vec<RowMessage> {
             request_id: 12,
             reason: Refusal::Busy { retry_after_ms: 0 },
         })),
+        RowMessage::Server(Denial(RefusalMessage {
+            seq: 6,
+            sub_id: 1,
+            request_id: 12,
+            reason: Refusal::Limit {
+                limit: call::Limit::Elements,
+                value: 4096,
+            },
+        })),
         RowMessage::Server(Stream(StreamMessage {
             seq: 5,
             sub_id: 1,

@@ -410,7 +410,15 @@ pub struct RefusalMessage {
 pub enum Refusal {
     Refused,
     NotFound,
-    Busy { retry_after_ms: u32 },
+    Busy {
+        retry_after_ms: u32,
+    },
+    /// The read reached a bound, and the session may be told which.
+    #[cfg(not(target_arch = "wasm32"))]
+    Limit {
+        limit: call::Limit,
+        value: u64,
+    },
 }
 
 /// A display-only text update to an opaque hole reference.
@@ -720,6 +728,12 @@ impl ServerMessage {
                     }
                     Refusal::NotFound if m.sub_id == 0 => w.u8(2)?,
                     Refusal::NotFound => w.u8(3)?,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Refusal::Limit { limit, value } => {
+                        w.u8(4)?;
+                        w.u8(limit as u8)?;
+                        w.u64(value)?;
+                    }
                 }
             }
             Self::Stream(m) => {
@@ -906,6 +920,21 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
                 },
                 2 if sub_id == 0 => Refusal::NotFound,
                 3 if sub_id != 0 => Refusal::NotFound,
+                4 => {
+                    let code = r.u8()?;
+                    let value = r.u64()?;
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = (code, value);
+                    #[cfg(target_arch = "wasm32")]
+                    let reason = Refusal::Refused;
+                    // A later bound has no name in this client.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let reason = match call::Limit::ALL.get(code as usize) {
+                        Some(&limit) => Refusal::Limit { limit, value },
+                        None => Refusal::Refused,
+                    };
+                    reason
+                }
                 _ => return Err(CodecError("Invalid refusal reason")),
             };
             ServerMessage::Refusal(RefusalMessage {

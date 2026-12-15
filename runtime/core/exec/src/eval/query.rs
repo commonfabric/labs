@@ -5,7 +5,7 @@ use crate::try_map;
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, rc::Rc};
 
-use crate::runtime::{ExecutionOrigin, QueryCursor, QueryInputs, QueryOrder};
+use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, mint},
     plan::*,
@@ -113,6 +113,7 @@ pub(super) fn evaluate(
         labels,
         counts,
         fuel: Fuel::new(budget),
+        budget,
         queries: Vec::new(),
         #[cfg(not(target_arch = "wasm32"))]
         grouped_counts,
@@ -156,6 +157,7 @@ struct Read<'a, 'b> {
     counts: &'b mut EvalCounters,
     observation: TimedLabel,
     fuel: Fuel,
+    budget: u64,
     queries: Vec<QueryId>,
     #[cfg(not(target_arch = "wasm32"))]
     grouped_counts: Option<BTreeMap<Id, i64>>,
@@ -172,7 +174,20 @@ struct Unavailable {
 
 impl Read<'_, '_> {
     fn charge(&mut self, amount: usize) -> Result<(), Refusal> {
-        self.fuel.charge(amount as u64).map_err(|_| Refusal::Limit)
+        self.fuel
+            .charge(amount as u64)
+            .map_err(|_| self.out_of_fuel())
+    }
+
+    /// Records which bound refused the evaluation. The first one stands.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn bound(&mut self, limit: Limit, value: u64) -> Refusal {
+        self.counts.limit.get_or_insert((limit, value));
+        Refusal::Limit
+    }
+
+    fn out_of_fuel(&mut self) -> Refusal {
+        self.bound(Limit::Fuel, self.budget)
     }
 
     // Window inputs may exceed the array length limit. Bound intermediate
@@ -193,7 +208,7 @@ impl Read<'_, '_> {
                 .saturating_mul(count),
         );
         if self.row_bytes > MAX_VALUE_BYTES {
-            return Err(Refusal::Limit);
+            return Err(self.bound(Limit::ValueBytes, MAX_VALUE_BYTES as u64));
         }
         Ok(())
     }
@@ -410,7 +425,7 @@ impl Read<'_, '_> {
                 }
             );
             if !usage.windowed && rows.len() > MAX_ELEMENTS && (i == end || !references) {
-                return Err(Refusal::Limit);
+                return Err(self.bound(Limit::Elements, MAX_ELEMENTS as u64));
             }
             self.charge(rows.len())?;
             results.push(rows);
@@ -876,7 +891,7 @@ impl Read<'_, '_> {
             self.charge(rows.len())?;
             bytes = bytes.saturating_add(rows.len().saturating_mul(128));
             if bytes > MAX_VALUE_BYTES {
-                return Err(Refusal::Limit);
+                return Err(self.bound(Limit::ValueBytes, MAX_VALUE_BYTES as u64));
             }
             let items = if rows.len() > MAX_ELEMENTS {
                 let plan = self.evaluator.plan();
@@ -1407,10 +1422,13 @@ impl Read<'_, '_> {
             trace.extend_reads(run.observations);
         }
         self.counts.function_steps += run.fuel_used;
-        self.fuel
-            .charge(run.fuel_used)
-            .map_err(|_| Refusal::Limit)?;
+        if self.fuel.charge(run.fuel_used).is_err() {
+            return Err(self.out_of_fuel());
+        }
         self.observe(&run.fuel_label)?;
+        if let Some((limit, value)) = run.bound {
+            self.bound(limit, value);
+        }
         let value = run.result.map_err(|fault| cfc::query_fault(fault.fault))?;
         Ok((value, shared))
     }
@@ -2124,6 +2142,7 @@ impl Evaluator<'_> {
             labels,
             counts: counters,
             fuel: Fuel::new(fuel),
+            budget: fuel,
             queries: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             grouped_counts: None,

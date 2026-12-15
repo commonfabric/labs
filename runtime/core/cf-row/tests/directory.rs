@@ -1752,6 +1752,94 @@ fn t_follow_4_scoped_standing_follow_backfills_registered_reference_only() {
     s.ok(&["unfollow", &local(space), "--standing"]);
 }
 
+const BOUNDED: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {items:Default<{title:string,rank:number}[],[]>};
+const fill = handler<{titles:string[]},State>(({titles},s)=>{
+  for (const title of titles) s.items.push({title,rank:titles.length});
+});
+export const List = pattern((s:PatternState<State>)=>({
+  fill:fill(s),
+  count:s.items.length,
+  ranked:s.items.toSorted((a,b)=>a.rank-b.rank),
+}));
+"#;
+
+/// `count` titles of `length` characters, as the argument record of `fill`.
+fn titles(count: usize, length: usize) -> Value {
+    json!({"0": vec!["t".repeat(length); count]})
+}
+
+/// Calls a verb through the client library, which takes arguments of any
+/// size. Returns the reply, which for a refusal is what the client reports.
+fn call(s: &Server, address: &str, arguments: Value) -> Value {
+    use commonfabric_core_client::{Client, Credentials, Failure, Journal, random};
+    let credentials = std::sync::Arc::new(Credentials {
+        signer: SigningKey::from_seed(&[1; 32]),
+        chain: vec![],
+        scope: None,
+        deployment: Some(s.deployment.parse().unwrap()),
+    });
+    let journal = Journal(s.dir.path().join("journal"));
+    let address = parse_lenient(address, None).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut client = Client::connect(&s.origin, credentials, journal, None)
+            .await
+            .unwrap();
+        client
+            .call(&address, arguments, random().unwrap(), &mut |_| Ok(false))
+            .await
+            .unwrap_or_else(|error| error.downcast::<Failure>().unwrap().0)
+    })
+}
+
+#[test]
+fn t_call_8_t_read_4_a_reached_bound_is_stated_and_the_space_stays_usable() {
+    let s = Server::start();
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    fs::write(s.dir.path().join("main.tsx"), BOUNDED).unwrap();
+    let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fill = format!("{app}/fill");
+    let count = || {
+        scalar(&s.ok(&["read", &format!("{app}/count")]))
+            .as_f64()
+            .unwrap()
+    };
+    let bound = |limit: &str, value: u64| json!({"Limit": {"limit": limit, "value": value}});
+
+    // Text crosses the interface as UTF-16, so this event is over 1 MiB.
+    let rejected = call(&s, &fill, titles(600, 1_000));
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["class"], "budget");
+    assert_eq!(rejected["detail"], bound("event-bytes", 1 << 20));
+    assert_eq!(count(), 0.0);
+
+    // This event is within the bound. Its rows and its log record together
+    // change more pages than one commit may.
+    let refused = call(&s, &fill, titles(4_000, 120));
+    assert_eq!(refused["status"], "refused");
+    assert_eq!(refused["detail"], bound("commit-pages", 512));
+    assert_eq!(count(), 0.0);
+    let recorded = s.run(
+        1,
+        &["outcome", refused["client_event_id"].as_str().unwrap()],
+        28,
+    );
+    assert_eq!(recorded["detail"], refused["detail"]);
+
+    for _ in 0..9 {
+        assert_eq!(call(&s, &fill, titles(500, 8))["status"], "committed");
+    }
+    assert_eq!(count(), 4_500.0);
+    let read = s.run(1, &["read", &format!("{app}/ranked")], 28);
+    assert_eq!(read["detail"], bound("elements", 4_096));
+    assert_eq!(count(), 4_500.0);
+}
+
 #[test]
 fn unified_server_installs_a_live_root_and_bounds_each_creator() {
     let dir = tempfile::tempdir().unwrap();

@@ -5223,7 +5223,7 @@ fn t_call_8_missing_removed_and_unreadable_references_have_one_reason() {
 fn t_call_17_hides_only_the_confidential_return_and_classifies_exhaustion() {
     use commonfabric_core_store::schema::{
         Value as Stored,
-        outcome::{Disposition, Reason, ReasonClass, Shown},
+        outcome::{Detail, Disposition, Limit, Reason, Shown},
     };
     let mut plan = fixture();
     let mut function = plan.functions[0].clone();
@@ -5280,7 +5280,10 @@ fn t_call_17_hides_only_the_confidential_return_and_classifies_exhaustion() {
     assert_eq!(
         exhausted,
         Disposition::Refused {
-            reason: Reason::new(ReasonClass::Budget)
+            reason: Reason::detailed(Detail::Limit {
+                limit: Limit::Fuel,
+                value: 0,
+            })
         }
     );
 }

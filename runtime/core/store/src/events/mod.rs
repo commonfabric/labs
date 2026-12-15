@@ -86,6 +86,17 @@ impl AdmittedEvent {
         self.target
     }
 
+    /// The size this event would count against the batch bound once queued
+    /// with these inputs.
+    pub fn queued_len(&self, arguments: &[LoggedArgument], evidence: Option<&[u8]>) -> usize {
+        crate::sequencer::queued_len(
+            self.target.encode().len(),
+            self.retry_key.as_deref(),
+            evidence,
+            arguments,
+        )
+    }
+
     /// Adds the handler inputs to this event's admitted identity.
     pub fn queue(
         self,

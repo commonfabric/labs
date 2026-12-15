@@ -5,7 +5,9 @@ use crate::{
     auth::did,
     describe::Delivery,
     directory::views::{Demand, InstancePlan},
-    protocol::{Dictionaries, Positions, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow},
+    protocol::{
+        Dictionaries, Positions, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow, call,
+    },
 };
 use commonfabric_core_exec::{
     client::{
@@ -18,6 +20,9 @@ use commonfabric_core_exec::{
 use commonfabric_core_ir::{identity::Id, plan::ViewId};
 use std::collections::BTreeMap;
 
+/// The fuel of one read of a view.
+const FUEL: u64 = 16_777_216;
+
 pub(crate) struct Read {
     initial: Option<Box<InstancePlan>>,
     delivery: Option<Delivery>,
@@ -28,6 +33,9 @@ pub(crate) struct Read {
     recipient: Recipient,
     pub positions: Positions,
     pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
+    /// The bound the last refused release reached, where this session may
+    /// be told it.
+    pub(in crate::directory) limit: Option<(call::Limit, u64)>,
 }
 
 impl Read {
@@ -88,6 +96,7 @@ impl Read {
             }),
             positions: Positions::default(),
             dependencies: Default::default(),
+            limit: None,
         })
     }
 
@@ -210,16 +219,28 @@ impl Read {
             .map(|v| constant_datum(v, &labels.public()))
             .collect::<Vec<_>>();
         let view = self.slot;
-        let mut output = eval
-            .read_view(
-                view,
-                &args,
-                None,
-                &mut labels,
-                16_777_216,
-                &mut Default::default(),
-            )
-            .ok()?;
+        let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
+        self.limit = None;
+        let mut output = match eval.read_view(view, &args, None, &mut labels, FUEL, &mut counters) {
+            Ok(output) => output,
+            Err(refusal) => {
+                // Which bound an evaluation reached depends on everything it
+                // read (LABEL-34). The session learns it only where it may be
+                // shown every row the evaluation was given.
+                if refusal == commonfabric_core_exec::Refusal::Limit
+                    && world.rows.iter().all(|(_, row)| {
+                        row.fields
+                            .values()
+                            .map(|field| &field.label)
+                            .chain([&row.existence])
+                            .all(|label| labels.can_access_id(&display, label) == Ok(true))
+                    })
+                {
+                    self.limit = counters.limit;
+                }
+                return None;
+            }
+        };
         let ViewWindow { cursor, count } = &demand.window;
         if *count > 65536 {
             return None;

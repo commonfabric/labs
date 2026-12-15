@@ -339,7 +339,12 @@ impl Routing {
                 }
                 directory
                     .dispatch(turn, admission, &peer, request, extensions, &compiler)
-                    .map_err(|_| Closing::Restart)
+                    .map_err(|error| {
+                        // The session learns only that it ended. The cause
+                        // goes to the operator's log.
+                        eprintln!("Request failed: {error}");
+                        Closing::Restart
+                    })
             })
             .await
             .map_err(|_| Closing::Restart)??;

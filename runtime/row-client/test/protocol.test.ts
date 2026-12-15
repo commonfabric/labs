@@ -97,6 +97,15 @@ describe("protocol", () => {
       reason: "busy",
       retryAfterMs: 0,
     },
+    {
+      kind: "refusal",
+      seq: 6n,
+      subId: 1,
+      requestId: 12,
+      reason: "refused",
+      code: "budget",
+      bound: { limit: "elements", value: 4096n },
+    },
     { kind: "stream", seq: 5n, subId: 1, hole: bytes, text },
     {
       kind: "designateRoot",
@@ -143,7 +152,9 @@ describe("protocol", () => {
   });
 
   for (const message of messages) {
-    const detail = message.kind === "refusal" ? ` (${message.reason})` : "";
+    const detail = message.kind === "refusal"
+      ? ` (${("code" in message && message.code) || message.reason})`
+      : "";
     it(`round-trips \`${message.kind}\`${detail}`, () => {
       const encoded = encodeMessage(message);
       const decoded = "seq" in message

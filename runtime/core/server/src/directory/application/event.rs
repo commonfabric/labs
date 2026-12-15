@@ -257,6 +257,18 @@ impl Live {
                         label,
                     });
                 }
+                // The log holds an event's inputs whole, so an event over the
+                // batch bound cannot settle. It is rejected before it runs,
+                // and its identifier stays unused.
+                let limits = BatchLimits::default();
+                if entry.queued_len(&arguments, message.evidence.as_deref()) > limits.max_bytes {
+                    self.application.admission.release(&entry);
+                    let reason = call::Reason::detailed(call::Detail::Limit {
+                        limit: call::Limit::EventBytes,
+                        value: limits.max_bytes as u64,
+                    });
+                    return Ok((self, Outcome::Rejected { reason }, false));
+                }
                 let queued = entry.queue(
                     installed.hash.0,
                     arguments,
@@ -264,25 +276,23 @@ impl Live {
                     time,
                     seed,
                 );
-                let limits = BatchLimits::default();
                 let surface = settings
                     .reviewed_actions
                     .iter()
                     .find(|a| a.matches(installed.hash, message.handler));
-                let prepared = if queued.byte_len() > limits.max_bytes {
-                    Err(ReasonClass::Budget)
-                } else if branch.is_some() && (surface.is_some() || message.evidence.is_some()) {
-                    Err(ReasonClass::Evidence)
-                } else {
-                    self.execution().run(
-                        Input::Verb(peer, message, required, surface),
-                        &installed,
-                        instance,
-                        handler,
-                        &queued,
-                        registry,
-                    )
-                };
+                let prepared =
+                    if branch.is_some() && (surface.is_some() || message.evidence.is_some()) {
+                        Err(ReasonClass::Evidence)
+                    } else {
+                        self.execution().run(
+                            Input::Verb(peer, message, required, surface),
+                            &installed,
+                            instance,
+                            handler,
+                            &queued,
+                            registry,
+                        )
+                    };
                 let mut prepared = match prepared {
                     Err(class @ (ReasonClass::Invalid | ReasonClass::NotFound)) => Err(class),
                     Err(class) => Ok((
@@ -352,14 +362,54 @@ impl Live {
                     }
                     (Ok(overlay), None) => {
                         let mut store = self.core.into_store()?;
-                        let report = commit(
+                        let caller = Some((peer, message, self.generation));
+                        let plan = Some(&installed.plan);
+                        // How much a handler wrote depends on what it read
+                        // (LABEL-34). A caller who may not learn whether the
+                        // event committed does not learn why it did not.
+                        let undisclosed = matches!(
+                            &overlay.0.commit_decision,
+                            EventOutcome::Invocation { receipt, .. }
+                                if matches!(receipt.disposition, Disposition::Undisclosed)
+                        );
+                        let report = match commit(
                             &mut store,
                             registry,
-                            Some(&installed.plan),
-                            queued,
+                            plan,
+                            queued.clone(),
                             overlay,
-                            Some((peer, message, self.generation)),
-                        )?;
+                            caller,
+                        ) {
+                            // The store rolled the whole commit back. The
+                            // event settles as a refusal that names the bound.
+                            Err(binding::Error::WalBudgetExceeded) => {
+                                let disposition = if undisclosed {
+                                    Disposition::Undisclosed
+                                } else {
+                                    Disposition::Refused {
+                                        reason: call::Reason::detailed(call::Detail::Limit {
+                                            limit: call::Limit::CommitPages,
+                                            value: binding::WAL_BATCH_FRAMES as u64,
+                                        }),
+                                    }
+                                };
+                                let refused = EventOverlay::new(invocation(
+                                    self.generation,
+                                    message,
+                                    disposition,
+                                    false,
+                                ));
+                                commit(
+                                    &mut store,
+                                    registry,
+                                    plan,
+                                    queued,
+                                    (refused, vec![], Effects::default()),
+                                    caller,
+                                )?
+                            }
+                            report => report?,
+                        };
                         let Some((_, EventOutcome::Invocation { receipt, .. })) =
                             report.outcomes.into_iter().next()
                         else {

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::runtime::{ExecutionOrigin, Run, SnapshotReader, Staged, execute};
+use crate::runtime::{ExecutionOrigin, Limit, Run, SnapshotReader, Staged, execute};
 use crate::{
     Datum, Refusal, RowKey, Value, VerifiedPlan, World,
     cfc::{self, Session},
@@ -53,6 +53,9 @@ pub struct EvalCounters {
     pub function_steps: u64,
     pub query_evaluations: u64,
     pub fuel_used: u64,
+    /// The bound a refused evaluation reached, where the evaluator knows it.
+    /// It depends on everything the evaluation read.
+    pub limit: Option<(Limit, u64)>,
     pub(crate) observations: Option<crate::runtime::Observations>,
     pub(crate) unavailable: Option<crate::availability::Unavailable>,
     pub(crate) query_fault_label: Option<TimedLabel>,

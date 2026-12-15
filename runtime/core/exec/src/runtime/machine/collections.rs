@@ -62,12 +62,13 @@ impl Machine<'_, '_, '_> {
                 self.charge(rows.len() as u64)?;
                 let range = self.array_limits(frame, rows.len(), start, end)?;
                 if range.len() > MAX_ELEMENTS {
-                    return Err(Failure::limit());
+                    return Err(Failure::elements());
                 }
                 self.allocate(range.len() * 128)?;
                 self.array_result(rows[range].iter().map(item).collect())
             }
-            _ => Err(Failure::limit()),
+            // A scan stands for more rows than an array value may hold.
+            _ => Err(Failure::elements()),
         }
     }
 
@@ -95,7 +96,7 @@ impl Machine<'_, '_, '_> {
             _ => return Err(Failure::invalid_value()),
         };
         if len > MAX_ELEMENTS {
-            return Err(Failure::limit());
+            return Err(Failure::elements());
         }
         self.charge(if scan { len as u64 } else { 1 })?;
         Ok((slot, datum))
@@ -103,7 +104,7 @@ impl Machine<'_, '_, '_> {
 
     fn elements(&mut self, len: usize) -> Step<()> {
         if len > MAX_ELEMENTS {
-            return Err(Failure::limit());
+            return Err(Failure::elements());
         }
         self.charge(len as u64)
     }
@@ -594,7 +595,11 @@ impl Machine<'_, '_, '_> {
         let datum = &mut local.datum;
         if len > MAX_ELEMENTS || !child.fits_child() {
             self.branch_on()?;
-            return Err(Failure::limit());
+            return Err(if len > MAX_ELEMENTS {
+                Failure::elements()
+            } else {
+                Failure::limit()
+            });
         }
         let shared = Rc::strong_count(&datum.value) > 1;
         let (old, width) = match &*datum.value {
@@ -716,7 +721,7 @@ fn array_length(value: &Value) -> Step<usize> {
     match value {
         Value::Bytes(bytes) => Ok(bytes.0.len()),
         Value::Array(items) if items.len() <= MAX_ELEMENTS => Ok(items.len()),
-        Value::Array(_) => Err(Failure::limit()),
+        Value::Array(_) => Err(Failure::elements()),
         _ => Err(Failure::invalid_value()),
     }
 }

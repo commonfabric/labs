@@ -66,6 +66,22 @@ const classes = [
 /** Static identifier for a rejection or refusal. */
 export type ReasonClass = typeof classes[number];
 
+/** The bounds a `budget` reason can name, in wire order. */
+export const limits = [
+  "event-bytes",
+  "fuel",
+  "commit-pages",
+  "elements",
+  "value-bytes",
+  "rows",
+] as const;
+
+/** A bound that was reached and its value. */
+export interface Bound {
+  readonly limit: typeof limits[number];
+  readonly value: bigint;
+}
+
 /** Only the handler's own throw can carry text. */
 export type Reason =
   | { readonly class: "invalid" | "evidence"; readonly detail?: number }
@@ -83,8 +99,9 @@ export type Reason =
       readonly destination: number;
     };
   }
+  | { readonly class: "budget"; readonly detail?: Bound }
   | {
-    readonly class: "not-found" | "budget" | "unavailable";
+    readonly class: "not-found" | "unavailable";
     readonly detail?: never;
   };
 
@@ -275,6 +292,15 @@ function readReason(r: FrameReader): Reason {
         },
       };
       break;
+    case "budget": {
+      // A later bound has no name in this client.
+      const limit = limits[d.u8()];
+      const value = d.u64();
+      reason = limit === undefined
+        ? { class: code }
+        : { class: code, detail: { limit, value } };
+      break;
+    }
     default:
       throw new TypeError("Unexpected refusal detail");
   }
@@ -309,6 +335,10 @@ function writeReason(w: FrameWriter, reason: Reason): void {
         d.u32(reason.detail.instruction);
         d.u32(reason.detail.source);
         d.u32(reason.detail.destination);
+        break;
+      case "budget":
+        d.u8(limits.indexOf(reason.detail.limit));
+        d.u64(reason.detail.value);
         break;
       default:
         throw new TypeError("Unexpected refusal detail");

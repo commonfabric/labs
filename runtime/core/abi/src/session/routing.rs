@@ -179,8 +179,15 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
         }
         6 => {
             r.take(16)?;
-            if r.byte()? == 1 {
-                r.u32()?;
+            match r.byte()? {
+                1 => {
+                    r.u32()?;
+                }
+                // A bound and its value.
+                4 => {
+                    r.take(9)?;
+                }
+                _ => {}
             }
         }
         7 => {

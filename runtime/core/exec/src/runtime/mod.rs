@@ -30,6 +30,7 @@ pub use world::*;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::TimedLabel;
+pub use commonfabric_core_store::schema::outcome::Limit;
 
 /// Read observations used to rebase optimistic events.
 #[derive(Default, Clone, Debug, Eq, PartialEq)]
@@ -94,6 +95,9 @@ pub struct Run {
     pub observations: Observations,
     pub fuel_used: u64,
     pub fuel_label: TimedLabel,
+    /// The bound a fuel or resource fault reached, where the run knows it.
+    /// It is delivered under the fault's label.
+    pub bound: Option<(Limit, u64)>,
 }
 
 /// A fault and the label governing its delivery.

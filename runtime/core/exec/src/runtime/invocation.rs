@@ -102,7 +102,12 @@ impl Evaluator<'_> {
                     },
                     RunFault::MissingRow | RunFault::ReadRefused => refuse(ReasonClass::NotFound),
                     RunFault::FuelExhausted | RunFault::CallDepth | RunFault::ResourceLimit => {
-                        refuse(ReasonClass::Budget)
+                        match run.bound {
+                            Some((limit, value)) => Disposition::Refused {
+                                reason: Reason::detailed(Detail::Limit { limit, value }),
+                            },
+                            None => refuse(ReasonClass::Budget),
+                        }
                     }
                     RunFault::PolicyUnavailable | RunFault::WriteRefused(_) => {
                         refuse(ReasonClass::Policy)
