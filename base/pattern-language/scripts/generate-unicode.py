@@ -42,6 +42,7 @@ def characters(code_points):
 
 def main():
     """Compile the categories, canonical decompositions, and folding map."""
+    combining = []
     decompositions = {}
     categories = {"L": [], "N": [], "M": []}
     for row in lines("UnicodeData.txt"):
@@ -51,6 +52,11 @@ def main():
         # Normalization can skip canonical ordering after removing every mark.
         if ccc != "0" and category_group != "M":
             raise ValueError(f"Canonical ordering includes a non-mark at {code}")
+        if ccc != "0":
+            if combining and combining[-1][1] + 1 == point and combining[-1][2] == int(ccc):
+                combining[-1][1] = point
+            else:
+                combining.append([point, point, int(ccc)])
         if category_group in categories:
             if name.endswith(", First>"):
                 range_start = point
@@ -65,12 +71,30 @@ def main():
         for code, status, mapping, *_ in lines("CaseFolding.txt")
         if status in {"C", "F"}
     }
+    scripts = list(lines("Scripts.txt"))
     separated = [
         character_range(value)
-        for value, script in lines("Scripts.txt")
+        for value, script in scripts
         if script in SINGLE_CHARACTER
     ]
+    removable = [
+        character_range(value)
+        for value, script in scripts
+        if script in {"Latin", "Greek", "Cyrillic"}
+    ]
+
+    def intersection(category, ranges):
+        return flatten_ranges(
+            (max(a, c), min(b, d))
+            for a, b in categories[category]
+            for c, d in ranges
+            if a <= d and b >= c
+        )
+
     data = {
+        "combiningClasses": combining,
+        "lettersWithRemovableMarks": intersection("L", removable),
+        "numbersInSingleCharacterScripts": intersection("N", separated),
         "version": VERSION,
         "lettersAndNumbers": flatten_ranges(categories["L"] + categories["N"]),
         "marks": flatten_ranges(categories["M"]),

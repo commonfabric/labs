@@ -330,6 +330,7 @@ export async function main(
       "api-url",
       "space",
       "identity",
+      "row-deployment",
       "read-bound",
       "row-delegation",
       "row-journal",
@@ -384,7 +385,7 @@ export async function main(
   const mountpoint = args._[0] as string;
   if (!mountpoint) {
     console.error(
-      "Usage: mod.ts <mountpoint> [--api-url URL] [--space NAME ...] [--identity PATH] [--read-bound public|DID,...] [--row-delegation FILE] [--row-journal DIR]",
+      "Usage: mod.ts <mountpoint> [--api-url URL] [--space NAME ...] [--identity PATH] [--row-deployment DID] [--read-bound public|DID,...] [--row-delegation FILE] [--row-journal DIR]",
     );
     host.exit(1);
   }
@@ -547,6 +548,7 @@ export async function main(
       apiUrl,
       args.identity,
       args.space as string[],
+      args["row-deployment"],
       args["read-bound"],
       args["row-delegation"],
       args["row-journal"],
@@ -555,7 +557,8 @@ export async function main(
     : undefined;
   if (
     !row &&
-    (args["read-bound"] !== undefined || args["row-delegation"] !== undefined ||
+    (args["row-deployment"] !== undefined || args["read-bound"] !== undefined ||
+      args["row-delegation"] !== undefined ||
       args["row-journal"] !== undefined)
   ) {
     return await failStartup("Row options require a row server");

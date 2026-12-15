@@ -71,6 +71,7 @@ import {
 import { isLaneMeasurement } from "./lane-measurement.ts";
 import { repositoryFiles } from "./repository-files.ts";
 import { dayOf } from "./test-selection/build.ts";
+import { compiledRowTest } from "./test-topology/compiled-row.ts";
 import { DENO_TEST_FILE } from "./test-topology/deno-task.ts";
 import { claimsFor, loadTopology } from "./test-topology.ts";
 import { type Suite, unavailableUnits } from "./test-topology/suite.ts";
@@ -109,6 +110,14 @@ export async function candidateSurfaces(root: string): Promise<string[]> {
  * that stops applying fails, so the list cannot go stale unnoticed.
  */
 const NOT_A_TEST_SURFACE: ReadonlyArray<{ path: string; reason: string }> = [
+  {
+    path: "runtime/core/cf-row/tests/fixtures/",
+    reason: "pattern test modules run by the native CLI tests",
+  },
+  {
+    path: "runtime/core/compiler/tests/fixtures/",
+    reason: "authored modules compiled by the native compiler tests",
+  },
   {
     path: "runtime/deno-web-test/test/broken-config-project/pass.test.ts",
     reason: "a project the harness runs to prove it reports a bad config",
@@ -275,6 +284,7 @@ export function checkTree(
   suites: readonly Suite[],
   candidates: readonly string[],
   declared: {
+    external?: (path: string) => boolean;
     fixtures?: ReadonlyArray<{ path: string; reason: string }>;
   } = {},
 ): Finding[] {
@@ -291,11 +301,13 @@ export function checkTree(
     );
   const held = new Set<string>();
   for (const candidate of candidates) {
+    const external = declared.external?.(candidate);
     const exact = claims.filter((claim) => claim.exact.has(candidate));
     // A default suite and a non-default suite may claim one source
     // file: they are distinct execution surfaces with separate
     // histories. Two suites sharing a variant may not.
     const byVariant = new Map<string, string[]>();
+    if (external) byVariant.set("", ["compiled-row-core"]);
     for (const claim of exact) {
       const variant = claim.suite.variant ?? "";
       byVariant.set(variant, [
@@ -313,7 +325,7 @@ export function checkTree(
       }
     }
     const fixture = fixtureOf(candidate);
-    if (exact.length > 0) {
+    if (external || exact.length > 0) {
       if (fixture !== undefined) {
         findings.push({
           fails: true,
@@ -774,7 +786,7 @@ export async function check(
     ...checkTree(
       suites,
       await candidateSurfaces(options.root),
-      { fixtures: NOT_A_TEST_SURFACE },
+      { fixtures: NOT_A_TEST_SURFACE, external: compiledRowTest },
     ),
     ...checkWorkflows(suites, await workflowRecords(options.root)),
   ];

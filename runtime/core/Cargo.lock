@@ -429,6 +429,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "percent-encoding",
+ "rmp-serde",
  "rusqlite",
  "serde",
  "serde_json",

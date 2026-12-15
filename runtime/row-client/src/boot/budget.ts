@@ -39,9 +39,12 @@ export async function networkSample(): Promise<NetworkSample> {
     );
     return (await new Response(stream).arrayBuffer()).byteLength;
   };
-  const config = JSON.parse(document.getElementById("boot")!.textContent!);
-  const wasm = Uint8Array.fromBase64(config.wasm);
-  const worker = Uint8Array.fromBase64(config.worker);
+  const wasm = Uint8Array.fromBase64(
+    document.getElementById("core")!.textContent!,
+  );
+  const worker = new TextEncoder().encode(
+    document.getElementById("worker")!.textContent!,
+  );
   const js = new TextEncoder().encode(
     document.getElementById("client")!.textContent!,
   );

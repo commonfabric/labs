@@ -1,5 +1,6 @@
 /** Drives the compiled row shell and its Wasm core in a fresh Chrome profile. */
 
+import { readBrowserDevice } from "./row-device.fixture.ts";
 import { expect } from "@std/expect";
 import { existsSync } from "@std/fs/exists";
 
@@ -180,12 +181,12 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               databases: await indexedDB.databases(),
             }));
           const saved = await storage();
-          const device = JSON.parse(saved.local["cf.row.device.v1"]);
+          const device = await page.evaluate(readBrowserDevice);
           expect(new SigningKey(Uint8Array.fromHex(device.deviceSeed)).did)
             .toBe(delegation.delegate);
-          expect(Object.keys(saved.local)).toEqual(["cf.row.device.v1"]);
+          expect(Object.keys(saved.local)).toEqual([]);
           expect(saved.session).toEqual({});
-          expect(saved.databases).toEqual([]);
+          expect(saved.databases.map((d) => d.name)).toContain("cf.row");
           expect(device).toEqual({
             principal,
             deviceSeed: device.deviceSeed,

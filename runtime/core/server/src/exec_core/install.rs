@@ -10,15 +10,23 @@ struct Installation {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     imports: Vec<Vec<u8>>,
     bindings: BTreeSet<[u32; 3]>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "seed_rows")]
     rows: Vec<SeedRow>,
     #[serde(default)]
     members: BTreeMap<u32, MemberInput>,
     relations: BTreeMap<u32, (u8, Option<u32>, Option<u32>)>,
 }
 
+// SeedRow's installer contract reads field IDs as strings. Keep that shape
+// for the authored values while encoding all binary fields independently.
+fn seed_rows<S: serde::Serializer>(rows: &[SeedRow], serializer: S) -> Result<S::Ok, S::Error> {
+    serde_json::to_value(rows)
+        .map_err(serde::ser::Error::custom)?
+        .serialize(serializer)
+}
+
 pub(crate) fn imports(bytes: &[u8]) -> HostResult<Vec<Vec<u8>>> {
-    Ok(serde_json::from_slice::<Installation>(bytes)?.imports)
+    Ok(crate::persistence::decode::<Installation>(bytes)?.imports)
 }
 
 pub(super) struct State {
@@ -37,7 +45,7 @@ pub(crate) fn configured(
     let Some(descriptor) = store.installation(lineage)? else {
         return Ok(None);
     };
-    let state: Installation = serde_json::from_slice(&descriptor)?;
+    let state: Installation = crate::persistence::decode(&descriptor)?;
     Ok(store.read(|s| s.instance(Id::from_bytes(state.owner)))?)
 }
 
@@ -56,7 +64,7 @@ pub(crate) fn bindings(store: &Store, lineage: LineageId) -> HostResult<Bootstra
                 rows,
                 members,
                 ..
-            } = serde_json::from_slice(&bytes)?;
+            } = crate::persistence::decode(&bytes)?;
             seed.inputs.extend(bindings);
             seed.members.extend(members);
             if installed == lineage {
@@ -101,7 +109,7 @@ impl BrowserBindings {
             let descriptor = store.installation(lineage)?;
             let previous = descriptor
                 .as_ref()
-                .map(|bytes| serde_json::from_slice::<Installation>(bytes))
+                .map(|bytes| crate::persistence::decode::<Installation>(bytes))
                 .transpose()?;
             if previous.is_some() || existing.iter().any(|r| r.lineage == lineage) {
                 store.check_layout(plan)?;
@@ -241,7 +249,7 @@ impl BrowserBindings {
                     lineage,
                     State {
                         owner,
-                        descriptor: descriptor.unwrap_or(serde_json::to_vec(&current)?),
+                        descriptor: descriptor.unwrap_or(crate::persistence::encode(&current)?),
                         inputs,
                         rows: current.rows,
                         bound,
@@ -606,7 +614,7 @@ pub(crate) fn initial_state(
         .remove(&instance.lineage)
         .ok_or("Missing root state")?;
     state.owner = *instance.id.as_bytes();
-    let mut descriptor: Installation = serde_json::from_slice(&state.descriptor)?;
+    let mut descriptor: Installation = crate::persistence::decode(&state.descriptor)?;
     descriptor.owner = state.owner;
     for &relation in plan.relations.keys() {
         let key = key(plan, relation);
@@ -616,7 +624,44 @@ pub(crate) fn initial_state(
     let rows = host.initial_rows(plan, &state, &labels)?;
     Ok(commonfabric_core_exec::space_instance::InitialState {
         members: descriptor.members.keys().copied().map(InputId).collect(),
-        descriptor: Some(serde_json::to_vec(&descriptor)?),
+        descriptor: Some(crate::persistence::encode(&descriptor)?),
         rows: rows.into_iter().map(|((key, _), row)| (key, row)).collect(),
     })
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+    use crate::persistence::{decode, encode};
+
+    #[test]
+    fn installation_round_trip() {
+        let plan = vec![255; 3309];
+        let record = Installation {
+            owner: [254; 32],
+            imports: vec![plan.clone(), vec![]],
+            bindings: [[1, 2, 3]].into(),
+            rows: vec![SeedRow {
+                relation: 1,
+                each_principal: true,
+                subject: Some("owner".into()),
+                fields: [(2, serde_json::json!({"context":"principal"}))].into(),
+                attest: [3].into(),
+            }],
+            members: [(
+                5,
+                MemberInput {
+                    collection: [250; 32],
+                    order: 7,
+                },
+            )]
+            .into(),
+            relations: [(1, (4, Some(2), None))].into(),
+        };
+        let bytes = encode(&record).unwrap();
+        assert!(bytes.windows(plan.len()).any(|w| w == plan));
+        assert!(bytes.windows(32).any(|w| w == record.owner));
+        assert!(decode::<Installation>(&bytes).unwrap() == record);
+        assert!(decode::<Installation>(&bytes[..bytes.len() - 1]).is_err());
+    }
 }

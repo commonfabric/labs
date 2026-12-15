@@ -27,12 +27,13 @@ import { Lexer, type Token, type Tokens } from "marked";
 import { safeImageUrl, safeUrl } from "../../core/safe-url.ts";
 import { HeadingIds } from "./heading-id.ts";
 
-import "../cf-copy-button/index.ts";
-
 /** What a rendered document reports back to the component that owns it. */
 export interface MarkdownCallbacks {
   /** Recognizes links handled by the cell renderer. */
   cellLink?: RegExp;
+
+  /** Row displays allow absolute web links and render image labels as text. */
+  webLinksOnly?: boolean;
 
   /**
    * A task-list checkbox was toggled. `index` counts checkboxes across the
@@ -255,6 +256,11 @@ class MarkdownTemplate {
       return html`<cf-cell-link .link=${link} .label=${label}></cf-cell-link>`;
     }
     const content = this.#inline(token.tokens);
+    if (
+      this.#callbacks.webLinksOnly &&
+      (!/^https?:\/\//i.test(link) || /[\\\s]/u.test(link) ||
+        !URL.canParse(link))
+    ) return content;
     const href = safeUrl(link);
     if (href === null) return content;
     const title = token.title ? decodeEntities(token.title) : nothing;
@@ -264,7 +270,7 @@ class MarkdownTemplate {
   #image(token: Tokens.Image): unknown {
     const src = safeImageUrl(token.href);
     const alt = decodeEntities(token.text);
-    if (src === null) return alt;
+    if (this.#callbacks.webLinksOnly || src === null) return alt;
     const title = token.title ? decodeEntities(token.title) : nothing;
     return html`<img src=${src} alt=${alt} title=${title}>`;
   }

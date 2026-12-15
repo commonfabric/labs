@@ -55,6 +55,7 @@ import {
   writeBatchSkipList,
 } from "./suite.ts";
 import type { CapabilityId } from "../ci-capabilities.ts";
+import { compiledRowTest } from "./compiled-row.ts";
 import { EXCLUDED_FROM_COVERAGE_GATE } from "../test-selection/policy.ts";
 import { packageDirOf, withoutPackageParent } from "../package-layout.ts";
 
@@ -211,7 +212,7 @@ async function readMember(
     );
   }
   member.files = (await memberTestFiles(memberDir, tasks.denoTest))
-    .map(relative);
+    .map(relative).filter((path) => !compiledRowTest(path));
   member.run = tasks.denoTest;
   return member;
 }

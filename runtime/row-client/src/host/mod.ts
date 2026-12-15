@@ -1,3 +1,4 @@
+export { binaryRecords, recordBytes } from "./records.ts";
 export type {
   HostCoreCodec,
   RenderBatch,

@@ -29,6 +29,10 @@ const events = new PendingEventsStore(
   config.viewers[config.viewer],
   tab,
 );
+const readable = await events.load().then(() => true, (error) => {
+  console.error("Cannot read unconfirmed actions", error);
+  return false;
+});
 const codec = editorCodec(
   browserCoreCodec,
   first.sub.instance,
@@ -98,7 +102,7 @@ let retry: ReturnType<typeof setTimeout> | undefined;
 /** Retries stored events only when their busy deadline permits it. */
 function replay() {
   clearTimeout(retry);
-  if (socket?.readyState !== WebSocket.OPEN) return;
+  if (!readable || socket?.readyState !== WebSocket.OPEN) return;
   const deadline = events.replay((bytes) => {
     socket!.send(bytes);
     return true;
@@ -110,14 +114,14 @@ function replay() {
 
 const started = performance.now();
 const workerUrl = config.workerUrl ?? URL.createObjectURL(
-  new Blob([Uint8Array.fromBase64(config.worker)], {
+  new Blob([document.getElementById("worker")!.textContent!], {
     type: "text/javascript",
   }),
 );
 const worker = openWorkerCore(
   config.wasmUrl
     ? new URL(config.wasmUrl, location.href)
-    : Uint8Array.fromBase64(config.wasm),
+    : Uint8Array.fromBase64(document.getElementById("core")!.textContent!),
   new URL(workerUrl, location.href),
   () => {
     performance.measure("row-worker", { start: started });
@@ -130,12 +134,11 @@ const counts = { deliver: 0, tick: 0, submit: 0, unsubscribe: 0 };
 const mounted = new MutationObserver(() => {
   if (!root.isConnected) closeSession();
 });
-const textEvents = new Set<string>();
+let saving: Promise<void> | undefined;
 
 /** Keeps unconfirmed text invocations retryable across a tab reload. */
-const closeSession = () => {
-  if (textEvents.size) events.persist();
-  return host.close();
+const closeSession = async () => {
+  await Promise.all([host.close(), saving]);
 };
 
 /** The host that owns the adopted subscription and its live transport. */
@@ -169,12 +172,18 @@ export const host = new BrowserHost({
     },
   },
   onTextEdit(event) {
-    textEvents.add(event.clientEventId);
     events.track(event, "Edit document");
+    // A pagehide callback may never get another IndexedDB task.
+    saving = events.persist().then((result) => {
+      if (!result.saved) {
+        console.error("Could not save text edits", result.error);
+      }
+    });
   },
   onOutcome(outcome) {
-    if (outcome.kind !== "busy") textEvents.delete(outcome.clientEventId);
-    events.settle(outcome);
+    events.settle(outcome).catch((error) =>
+      console.error("Cannot update saved actions", error)
+    );
     if (outcome.kind === "busy") replay();
     if (drained && !events.actions.length) {
       drained.resolve();
@@ -226,10 +235,8 @@ export const host = new BrowserHost({
     live.binaryType = "arraybuffer";
     live.onopen = () => {
       if (config.history) toolbar = mountHistory(root, live, settled, show);
-      try {
-        replay();
-      } catch (error) {
-        console.error("Cannot read unconfirmed actions", error);
+      if (readable) replay();
+      else {
         const warning = document.createElement("p");
         warning.setAttribute("role", "alert");
         warning.textContent =
@@ -262,7 +269,7 @@ export const host = new BrowserHost({
         history.replaceState({ ...history.state, cfUpdate: true }, "");
         location.reload();
       };
-      reloadForUpdate(end, events, reload, (actions, proceed) => {
+      await reloadForUpdate(end, events, reload, (actions, proceed) => {
         const notice = document.createElement("section");
         notice.setAttribute("role", "alert");
         notice.textContent =
@@ -291,7 +298,9 @@ export const host = new BrowserHost({
     mounted.disconnect();
     removeEventListener("pagehide", closeSession);
     worker.close();
-    if (!config.workerUrl) URL.revokeObjectURL(workerUrl);
+    for (const url of [workerUrl, config.wasmUrl]) {
+      if (url?.startsWith("blob:")) URL.revokeObjectURL(url);
+    }
   },
   transport: firstTransport(first.request, first.first, {
     listen(target) {

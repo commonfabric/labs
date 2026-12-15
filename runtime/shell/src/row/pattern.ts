@@ -217,7 +217,9 @@ export async function mountPattern(
       },
       hasPendingReplay: () => session.pending.length > 0,
       onOutcome(outcome) {
-        session.settle(outcome);
+        session.settle(outcome).catch((error) =>
+          console.error("Cannot update saved actions", error)
+        );
         if (outcome.kind === "refused" || outcome.kind === "rejected") {
           refused(outcome.reason);
         } else if (outcome.kind === "committed") {

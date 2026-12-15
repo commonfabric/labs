@@ -55,7 +55,7 @@ async function browserCore() {
 /** Keeps a navigation pinned to one inventory across concurrent publications. */
 async function build(out: string) {
   const [{ js, worker }, binary] = await Promise.all([
-    buildShell("../shell/src/row/entry.ts"),
+    buildShell("../shell/src/row/start.ts"),
     browserCore(),
   ]);
   const main = assetPath("main.js", sha256(js).toHex());
@@ -69,16 +69,7 @@ async function build(out: string) {
 <title>Common Fabric</title>
 <link rel="icon" href="data:,">
 </head><body>
-<script>
-(() => {
-  const initial = location.href;
-  if (/^\\/row\\/join(?:\\/|$)/.test(location.pathname)) {
-    history.replaceState(null, "", "/row/join");
-  }
-  import("${main}").then(({ startRowShell }) =>
-    startRowShell(initial, { worker: "${script}", wasm: "${module}" }));
-})();
-</script>
+<script type="module" src="${main}" data-worker="${script}" data-wasm="${module}"></script>
 </body></html>`);
   const files = {
     "index.html": html,

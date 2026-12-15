@@ -1,5 +1,7 @@
 /** Exercises the packaged sign-in screens against a disposable row deployment. */
 
+import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
+import { readBrowserDevice } from "./row-device.fixture.ts";
 import { expect } from "@std/expect";
 import { fromFileUrl, join } from "@std/path";
 
@@ -127,31 +129,13 @@ async function checkDevice(page: Page, did: string, seed: Uint8Array) {
     expect(snapshot.includes(secret)).toBe(false);
   }
   expect(state.session).toEqual({});
-  expect(state.databases).toEqual([]);
+  expect(state.databases.map((d) => d.name)).toContain("cf.row");
   expect(await page.locator("dialog").count()).toBe(0);
-  const device = DeviceIdentity.restore({
-    getItem: (name) => state.local[name],
-    setItem: () => {
-      throw new Error("Unexpected write");
-    },
-  });
-  expect(device?.principal).toBe(did);
-  expect(device?.needsRenewal).toBe(false);
-  const { chain, deviceSeed, principal } = JSON.parse(
-    state.local["cf.row.device.v1"],
-  );
-  expect(principal).toBe(did);
-  expect(deviceSeed === seed.toHex()).toBe(false);
-  expect(chain).toHaveLength(1);
-  for (const [name, value] of Object.entries(state.local)) {
-    if (name === "cf.row.device.v1") {
-      expect(JSON.parse(value)).toEqual({ principal, deviceSeed, chain });
-    } else {
-      // The public statement waits for a directory with a recording verb.
-      expect(name.startsWith("cf.row.delegation.")).toBe(true);
-      expect(value).toBe(chain[0]);
-    }
-  }
+  expect(state.local).toEqual({});
+  const stored = await page.evaluate(readBrowserDevice);
+  expect(stored.principal).toBe(did);
+  expect(stored.deviceSeed).not.toBe(seed.toHex());
+  expect(stored.chain).toHaveLength(1);
 }
 
 function button(page: Page, name: string) {
@@ -166,15 +150,10 @@ function home(page: Page) {
 describe("row-auth-browser", () => {
   it("keeps the current device on cancel and renews it with the same owner", async () => {
     await withOwner(async (page, route, seed, did) => {
-      const storage: Record<string, string> = {};
+      const disk = { getItem: () => null, removeItem: () => {} };
       const start = BigInt(Date.now()) - 60_000n;
       await DeviceIdentity.link(
-        {
-          getItem: (name) => storage[name],
-          setItem: (name, value) => {
-            storage[name] = value;
-          },
-        },
+        disk,
         () => Promise.resolve(new SigningKey(seed)),
         start + 1_800_000n,
         () => Promise.resolve(),
@@ -182,6 +161,14 @@ describe("row-auth-browser", () => {
       );
       await page.goto(route.href);
       await page.getByLabel("Identity key file").waitFor();
+      const saved = await savedDevice(disk);
+      const storage = {
+        "cf.row.device.v1": JSON.stringify({
+          ...saved,
+          deviceSeed: saved.deviceSeed.toHex(),
+          chain: [saved.chain[0].toBase64()],
+        }),
+      };
       await page.evaluate((data) => {
         for (const [name, value] of Object.entries(data)) {
           localStorage.setItem(name, value);
@@ -194,7 +181,10 @@ describe("row-auth-browser", () => {
       expect(
         await page.evaluate(() => localStorage.getItem("cf.row.device.v1")),
       )
-        .toBe(storage["cf.row.device.v1"]);
+        .toBeNull();
+      expect((await page.evaluate(readBrowserDevice)).deviceSeed).toBe(
+        saved.deviceSeed.toHex(),
+      );
       await page.reload();
       await page.getByText("Renew access on this device").waitFor();
       await button(page, "Use Passphrase").click();
@@ -334,9 +324,7 @@ describe("row-auth-browser", () => {
       expect(sockets).toBe(0);
       await button(page, "Sign in").click();
       await home(page);
-      expect(await page.evaluate(() => Object.keys(localStorage))).toEqual([
-        "cf.row.device.v1",
-      ]);
+      expect(await page.evaluate(() => Object.keys(localStorage))).toEqual([]);
       expect(page.url()).toBe(route.href);
       await checkDevice(page, did, seed);
     });

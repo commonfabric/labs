@@ -12,14 +12,8 @@ describe("DeviceIdentity", () => {
     const start = BigInt(Date.now());
     const expires = start + 86_400_000n;
     const time = expires - 60_000n;
-    let stored = "";
     const device = await DeviceIdentity.link(
-      {
-        getItem: () => stored,
-        setItem: (_, value) => {
-          stored = value;
-        },
-      },
+      { getItem: () => null, removeItem: () => {} },
       () => Promise.resolve(root),
       expires,
       () => Promise.resolve(),

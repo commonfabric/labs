@@ -116,17 +116,12 @@ for is capped at 10em (`maxSize`), and its macro expansions at 1000
 (`maxExpand`).
 
 `katex-render.ts` holds KaTeX and its layout rules and imports nothing of the
-editor's. The editor imports it as `cf-katex-render`, the first time an editor
-draws math. In Deno and the browser tests, `runtime/ui`'s import map resolves
-that name to the module. The shell instead leaves the name external to its
-bundles, builds the module as `/scripts/katex-render.js`, and maps the name to
-that script in its page's import map, so a page loads KaTeX only when an editor
-draws math, and the script carries no second copy of CodeMirror;
-`runtime/shell/integration/katex-script.test.ts` holds the three together. Until
-KaTeX arrives, formulas show as their TeX, and the editor's `updateComplete`
-waits for it. A load that fails is reported as `cf-error`; a page that maps no
-script to the name, one embedding the shell's components outside the shell's own
-page, is one where that happens.
+editor's. The editor imports `/scripts/katex-render.js` on its first math
+render. The shell serves this module separately and Deno resolves it through the
+UI import map. The bundle test in
+`runtime/shell/integration/katex-script.test.ts` checks both entry points. Until
+KaTeX arrives, formulas show as TeX and the editor's `updateComplete` waits for
+it. A failed load emits `cf-error`.
 
 KaTeX's layout rules, `features/katex-styles.ts`, are added to the editor's
 shadow root once loaded. Its fonts cannot be declared there, since a shadow root

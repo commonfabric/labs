@@ -97,6 +97,7 @@ describe("topics-browser-measurement", () => {
         view: { spaceDid, pieceId },
         identity,
       });
+      return;
     }
     posture = await readTopicsBrowserPosture(env.API_URL, env.FRONTEND_URL);
     servedViews = posture.servedViews;

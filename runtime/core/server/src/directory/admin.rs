@@ -348,7 +348,7 @@ impl Live {
                 let id = self.core.fork(
                     session,
                     n()?,
-                    serde_json::to_vec(&image).map_err(|_| invalid())?,
+                    crate::persistence::encode(&image).map_err(|_| invalid())?,
                     time,
                 )?;
                 return Ok(Value::Bytes(id.to_le_bytes().to_vec()));

@@ -1,3 +1,4 @@
+import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
 import { expect } from "@std/expect";
 
 import {
@@ -151,7 +152,7 @@ function browser(href = "https://shell.invalid/") {
 async function linked(now = () => BigInt(Date.now())) {
   const root = new SigningKey(new Uint8Array(32).fill(67));
   let prompts = 0;
-  let text = "";
+  const storage = { getItem: () => null, removeItem: () => {} };
   const records: Bytes[] = [];
   const prompt = () => {
     prompts++;
@@ -163,12 +164,7 @@ async function linked(now = () => BigInt(Date.now())) {
   };
   const expires = now() + 60_000n;
   const device = await DeviceIdentity.link(
-    {
-      getItem: () => text,
-      setItem: (_key, value) => {
-        text = value;
-      },
-    },
+    storage,
     prompt,
     expires,
     record,
@@ -183,7 +179,7 @@ async function linked(now = () => BigInt(Date.now())) {
     get prompts() {
       return prompts;
     },
-    seed: JSON.parse(text).deviceSeed,
+    seed: (await savedDevice(storage)).deviceSeed.toHex(),
   };
 }
 

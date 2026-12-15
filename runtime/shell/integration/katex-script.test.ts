@@ -4,19 +4,8 @@ import { build } from "@commonfabric/felt";
 import { describe, it } from "@commonfabric/test-support/test";
 import shellConfig from "../felt.config.ts";
 
-/**
- * Holds together the three parts that keep KaTeX out of the shell's bundles:
- * cf-code-editor imports it as `cf-katex-render`, felt.config.ts leaves that
- * name external and builds a script of its own for it, and
- * `public/index.html` maps the name to that script. A page that loads works
- * whether or not KaTeX was inlined, so nothing else notices it folding back.
- * Each build bundles an entry's whole graph and drives no browser; the file
- * sits in the integration suite for the warm npm cache and the permissions a
- * real bundle needs.
- */
-
-/** The name cf-code-editor imports KaTeX by. */
-const SPECIFIER = "cf-katex-render";
+/** The editor requests the separate shell entry on its first math render. */
+const SPECIFIER = "/scripts/katex-render.js";
 
 /** KaTeX as it appears in esbuild's input paths, under the npm cache. */
 const NPM_KATEX = /\/katex\/\d+\.\d+\.\d+\//;
@@ -85,18 +74,7 @@ describe("katex-script", () => {
     });
   });
 
-  describe("public/index.html", () => {
-    it("maps the name to the KaTeX script", async () => {
-      const page = await Deno.readTextFile(
-        new URL("../public/index.html", import.meta.url),
-      );
-      const importMap = page.match(
-        /<script type="importmap">([\s\S]*?)<\/script>/,
-      )?.[1];
-      expect(importMap).toBeDefined();
-      expect(JSON.parse(importMap!).imports[SPECIFIER]).toBe(
-        `/${entryFor("scripts/katex-render").out}.js`,
-      );
-    });
+  it("publishes the editor's module at the URL it imports", () => {
+    expect(SPECIFIER).toBe(`/${entryFor("scripts/katex-render").out}.js`);
   });
 });

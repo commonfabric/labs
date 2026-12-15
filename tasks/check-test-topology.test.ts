@@ -1,3 +1,4 @@
+import { compiledRowTest } from "./test-topology/compiled-row.ts";
 import { expect } from "@std/expect";
 import { dirname, fromFileUrl, join } from "@std/path";
 import {
@@ -1516,5 +1517,21 @@ describe("running the check and saying what it found", () => {
     const { findings, suites } = await check({ root: REPOSITORY });
     expect(findings.filter((finding) => finding.fails)).toEqual([]);
     expect(suites).toBeGreaterThan(0);
+  });
+});
+
+describe("compiled row workflow", () => {
+  it("claims only pattern tests run by cf-row and diagnoses duplicate ownership", () => {
+    const path = "patterns-row/apps/example.test.tsx";
+    const external = compiledRowTest;
+    expect(checkTree([], [path], { external })).toEqual([]);
+    expect(checkTree([], ["patterns-row/apps/example_test.ts"], { external }))
+      .toHaveLength(1);
+    expect(
+      checkTree([], [path], {
+        external,
+        fixtures: [{ path, reason: "fixture" }],
+      })[0].message,
+    ).toContain("claimed by a suite");
   });
 });
