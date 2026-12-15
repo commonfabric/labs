@@ -197,6 +197,7 @@ export async function displayPanels(
   if (!state.embed && did === principal) {
     await proposalsPanel(sidebar, device, connection);
   }
+  let recordVisit: (() => Promise<void>) | undefined;
   try {
     const personal = await directory();
     if (!state.embed && self === top) {
@@ -207,7 +208,8 @@ export async function displayPanels(
         });
       }
     }
-    for (const run of await personal.pending()) {
+    const pending = await personal.pending();
+    for (const run of pending) {
       try {
         const status = await resumeRun(
           personal,
@@ -227,7 +229,8 @@ export async function displayPanels(
         sidebar.append(element("p", run.kind + " pending · " + String(error)));
       }
     }
-    for (const space of await personal.spaces()) {
+    const spaces = await personal.spaces();
+    const showSpace = (space: typeof spaces[number]) => {
       const line = element("p");
       line.append(
         link(space.name || space.did, url(root(space.did))),
@@ -240,6 +243,23 @@ export async function displayPanels(
         location.assign(url(root(principal)));
       });
       sidebar.append(line);
+    };
+    spaces.forEach(showSpace);
+    if (
+      !state.embed && self === top && !state.panel && did !== principal &&
+      !pending.some((run) => run.did === did) &&
+      !spaces.some((space) => space.did === did)
+    ) {
+      // Wait for the link to resolve. Access through everyone alone has
+      // no membership identifier for Home to record (SHARE-21).
+      recordVisit = async () => {
+        const visited = await target(did, await driver.spaceInstance());
+        const entry = await visited.me();
+        if (!entry || entry.role === "sender") return;
+        await joinRowSpace(visited, personal);
+        const saved = (await personal.spaces()).find((s) => s.did === did);
+        if (saved) showSpace(saved);
+      };
     }
     for (const offer of await personal.offers()) {
       const line = element("p", offer.note + " · " + offer.did + " ");
@@ -282,6 +302,15 @@ export async function displayPanels(
   }
   const instance = result.entity;
   const description = await driver.describe(instance);
+  if (recordVisit) {
+    try {
+      await recordVisit();
+    } catch (error) {
+      sidebar.append(
+        element("p", "Could not list this space · " + String(error)),
+      );
+    }
+  }
   if (state.panel === "inspector") {
     inspect(app, driver, description);
     return;
