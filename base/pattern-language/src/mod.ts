@@ -1,6 +1,11 @@
 /** The authoring imports for the compiled row language. */
 
+import type { WriteAuthorizedBy } from "@commonfabric/api/cfc-authoring";
+
 export type * from "@commonfabric/api/cfc-authoring";
+
+/** Requires a reviewed event binding of the named handler. */
+export type TrustedActionWrite<T, Handler> = WriteAuthorizedBy<T, Handler>;
 export {
   cfcAtom,
   cfcPattern,
@@ -16,6 +21,9 @@ export {
  * The handler receives `T` with its fields and labels unchanged.
  */
 export type AdmitsSender<T> = T;
+
+/** Requires the acting principal to own the space when sending this event. */
+export type RequiresOwner<T> = T;
 
 export * from "./authoring.ts";
 export type { JSX } from "./jsx-runtime.ts";

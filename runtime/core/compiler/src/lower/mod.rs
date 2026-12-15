@@ -107,6 +107,17 @@ fn export(name: &str) -> ExportName {
         former: Default::default(),
     }
 }
+
+// Leave room for both lists and the flag syntax within a diagnostic frame.
+fn edit_names(names: &[String]) -> String {
+    let mut text = format!("{names:?}");
+    if text.len() > 16_000 {
+        text.truncate(text.floor_char_boundary(16_000));
+        text.push('…');
+    }
+    text
+}
+
 fn work(scans: PlanKeys<RelationId>) -> WorkCounts {
     WorkCounts {
         rows_returned: false,
@@ -223,7 +234,7 @@ fn build(
     }
     let (lock, _) = req
         .lock_mode
-        .reconcile(req.lock.as_ref(), &lineage, &decl, Map::new())
+        .reconcile(req.lock.as_ref(), &lineage, &decl, &req.edits)
         .map_err(|e| {
             let message = match e {
                 lock::LockError::Changes(diff) => format!(
@@ -231,9 +242,10 @@ fn build(
                     diff.added.len(),
                     diff.retired.len()
                 ),
-                lock::LockError::Ambiguous(scope) => {
-                    format!("confirm renames or retirements in {scope}")
-                }
+                lock::LockError::Ambiguous { section, missing, added } => format!(
+                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
+                    edit_names(&missing), edit_names(&added)
+                ),
                 lock::LockError::Invalid(reason) => reason,
             };
             error("PLAN-11", message)
@@ -357,6 +369,9 @@ fn build(
                     );
                     break;
                 }
+            }
+            if l.graph.facts.owner_handlers.contains(&key) {
+                l.plan.interface.owner_handlers.insert(id);
             }
             if l.graph.facts.sender_handlers.contains(&key) {
                 l.plan.interface.sender_handlers.insert(id);

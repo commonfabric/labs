@@ -14,6 +14,7 @@ mod read;
 mod reads;
 mod ui;
 mod windows;
+pub(super) use windows::Action as TemplateAction;
 
 pub(super) use ui::Ui;
 
@@ -163,6 +164,7 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 /// During merge the sequencer owns the main writer. Only branch reads
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
+    request: Option<crate::connectors::RequestWrite>,
     live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
     reader: &'a std::cell::RefCell<commonfabric_core_store::binding::Reader>,
@@ -234,6 +236,7 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            request: None,
             live: Some(self),
             core: Some(&self.core),
             reader: &self.reader,
@@ -519,6 +522,16 @@ impl Execution<'_> {
                                 collection = Some(edge.instance);
                             }
                         }
+                        // The bundled queue verbs select exactly one request by ID.
+                        if let Some(request) = &self.request {
+                            if request.row.relation == relation
+                                && collection.is_none()
+                                && let Some(row) = snapshot.get(key, request.row.id.as_bytes())?
+                            {
+                                collect(key, row);
+                            }
+                            continue;
+                        }
                         // A collection bound from another instance is
                         // loaded for every request.
                         if collection.is_none()
@@ -573,6 +586,7 @@ impl Execution<'_> {
             }
         }
         let mut policy = BrowserPolicy {
+            viewer_role: self.core.and_then(|c| c.role(actor)),
             instance,
             partition,
             time: now() / 1000,
@@ -681,10 +695,11 @@ impl Execution<'_> {
             inputs::bind_roles(plan, &bindings, &mut policy, &store, actor)?;
         } else if let Some(ui) = &installed.ui {
             ui.bind(plan, &mut policy, &store, actor)?;
-        } else if plan
-            .policies
-            .values()
-            .any(|p| p.authorized_writers.is_some())
+        } else if inputs::uses_principal(plan)
+            || plan
+                .policies
+                .values()
+                .any(|p| p.authorized_writers.is_some())
         {
             Ui {
                 inputs: None,

@@ -476,6 +476,10 @@ fn skip_value(r: &mut Reader, depth: u8) -> Result<()> {
         5 | 13 => {
             blob(r)?;
         }
+        14 => {
+            r.take(72)?;
+            blob(r)?;
+        }
         6 => {
             r.take(32)?;
         }

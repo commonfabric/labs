@@ -6082,3 +6082,173 @@ fn overwrite_checks_only_the_declared_integrity_floor() {
     ));
     assert_eq!(replace(&data, &mut labels), Err(Refusal::Refused));
 }
+
+#[test]
+fn t_view_25_reply_windows_match_reference_and_browser_order() {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let query = QueryId(1);
+    let mut bound = |value| {
+        let id = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty: INT,
+            value: Literal::Int { value },
+        });
+        QueryArgument::Constant { id }
+    };
+    let first = bound(2);
+    let latest = bound(-100);
+    let end = bound(1000);
+    let edge = |i| QueryEdge {
+        node: NodeId(i),
+        row_type: ROW,
+    };
+    let q = plan.queries.get_mut(&query).unwrap();
+    for (offset, count) in [(None, first), (Some(latest), end)] {
+        q.nodes.push(QueryNode {
+            row_type: ROW,
+            operator: Operator::Window {
+                from: edge(0),
+                spec: Window {
+                    order: [OrderColumn::InputOrder, OrderColumn::RowIdentity]
+                        .into_iter()
+                        .map(|column| OrderKey {
+                            column,
+                            direction: Direction::Ascending,
+                        })
+                        .collect(),
+                    anchor: WindowAnchor::Slice,
+                    direction: Direction::Ascending,
+                    offset,
+                    count,
+                },
+            },
+        });
+    }
+    q.nodes.push(QueryNode {
+        row_type: ROW,
+        operator: Operator::Union {
+            sources: vec![edge(1), edge(2)],
+        },
+    });
+    q.output = edge(3);
+    q.identity = ElementIdentity::Input { from: NodeId(3) };
+    let reader = query_reader(&mut plan, query);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let restricted = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let mut world = world(&labels);
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let mut keys = vec![];
+    let mut previous = views::Image::new();
+    for i in (1..=101).chain([103, 0, 104]) {
+        let key = insert_ordered(
+            &mut world,
+            REL,
+            &identity,
+            &labels,
+            i,
+            [(KEY, Value::Int(i as i64))],
+        );
+        if i == 2 {
+            let row = world.rows.get_mut(&key).unwrap();
+            row.fields.get_mut(&KEY).unwrap().label = restricted.clone();
+        }
+        if i == 0 {
+            keys.insert(0, key.id);
+        } else {
+            keys.push(key.id);
+        }
+        if keys.len() < 101 {
+            continue;
+        }
+        let eval = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let rows = assert_query_matches(&eval, query, reader, &[], &mut labels);
+        let expected = keys[..2]
+            .iter()
+            .chain(&keys[keys.len() - 100..])
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), expected.len());
+        for (index, row) in rows.iter().enumerate() {
+            if i == 101 && matches!(index, 1 | 2) {
+                assert_eq!(row.field(KEY).unwrap().label, restricted);
+            }
+            if index == 2 && i == 101 {
+                assert_ne!(row.id, expected[index]);
+            } else {
+                assert_eq!(row.id, expected[index]);
+            }
+        }
+        let output = eval
+            .query(query, &[], &mut labels, 1_000_000, &mut Default::default())
+            .unwrap();
+        let packed = views::pack(&eval, viewer.clearance(), VIEW, &output, &mut labels).unwrap();
+        assert_eq!(
+            packed.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            rows.iter().map(|r| r.id).collect::<Vec<_>>()
+        );
+        let next = views::Image::from([((VIEW, 0), packed)]);
+        if i == 0 {
+            let edits = views::diff(&previous, &next);
+            assert!(
+                !edits
+                    .values()
+                    .flatten()
+                    .any(|edit| matches!(edit,views::Edit::Place{id,..} if keys[3..].contains(id)))
+            );
+        }
+        previous = next;
+    }
+}
+
+#[test]
+fn t_lang_3_bigint_literal_comparisons_match_reference() {
+    let mut plan = fixture();
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let ten = plan_constant(&mut plan, INT, Literal::Int { value: 10 });
+    let functions = [Comparison::Less, Comparison::Equal].map(|op| {
+        let mut body = PureBody::new(vec![INT]);
+        let right = body.constant(INT, ten);
+        let result = body.add(
+            boolean,
+            Operation::IntCompare {
+                op,
+                left: ValueId(0),
+                right,
+            },
+        );
+        body.finish(&mut plan, boolean, result)
+    });
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let world = world(&labels);
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let eval = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+    for n in [i64::MIN, 9, 10, 11, i64::MAX] {
+        for (function, expected) in functions.into_iter().zip([n < 10, n == 10]) {
+            let args = vec![Datum::new(Value::Int(n), labels.public())];
+            let reference = oracle_run(&eval, function, &args, &mut labels)
+                .result
+                .unwrap();
+            let actual = eval
+                .function(function, args, &mut labels, 100)
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(*actual.value, Value::Bool(expected));
+            assert_eq!(oracle_value(&actual), reference);
+        }
+    }
+}

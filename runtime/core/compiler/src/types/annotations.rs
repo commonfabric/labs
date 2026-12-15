@@ -23,6 +23,7 @@ fn wrapper(name: &str) -> Option<Wrapper> {
         | "RequiresIntegrity"
         | "RequiresMemberIntegrity"
         | "MaxConfidentiality"
+        | "WritePolicyAnyOf"
         | "WriteAuthorizedBy"
         | "Cfc"
         | "uiContract"
@@ -85,6 +86,15 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn data_type(&self, ty: Ty, span: Span) -> Result<Ty> {
+        if matches!(ty, T::RequiresOwner(_)) {
+            return Err(Diagnostic::at(
+                &self.file,
+                self.source().program.source_text,
+                span.start as usize,
+                "SHARE-23",
+                "Use `RequiresOwner<T>` only as the outermost event type of a handler",
+            ));
+        }
         if matches!(ty, T::AdmitsSender(_)) {
             return Err(Diagnostic::at(
                 &self.file,
@@ -220,6 +230,35 @@ impl<'a> Checker<'a, '_> {
                         // attributes never decorate the field's value.
                         let start = c.attributes.len();
                         let value = if args.len() == 1
+                            && matches!(&origin, Some(Origin::Author(n)) if n == "WritePolicyAnyOf")
+                        {
+                            let TSTupleType(items) = arg else {
+                                return Err(c.error(s, "expected a tuple of write policies"));
+                            };
+                            let mut writers = vec![];
+                            for item in &items.element_types {
+                                let ty = c.type_argument(
+                                    item.as_ts_type()
+                                        .ok_or_else(|| c.bad(s, "expected a write policy"))?,
+                                )?;
+                                let [(name, Some(writer @ (T::Writer(_) | T::ReviewedWriter(_))))] =
+                                    &c.attributes[start..]
+                                else {
+                                    return Err(
+                                        c.error(s, "expected a single writer policy over unknown")
+                                    );
+                                };
+                                if ty != T::Opaque || name != "WriteAuthorizedBy" {
+                                    return Err(c.error(s, "expected a writer policy over unknown"));
+                                }
+                                writers.push(writer.clone());
+                                c.attributes.truncate(start);
+                            }
+                            if writers.is_empty() {
+                                return Err(c.error(s, "expected at least one write policy"));
+                            }
+                            T::Tuple(writers.into())
+                        } else if args.len() == 1
                             && matches!(&origin, Some(Origin::Author(n)) if n == "Cfc")
                             && let TSTypeLiteral(meta) = arg
                         {
@@ -686,6 +725,7 @@ impl<'a> Checker<'a, '_> {
             Origin::Author(n) => Ok(match (n.as_str(), args) {
                 ("JSX.Element", []) => T::View,
                 ("AdmitsSender", [event]) => T::AdmitsSender(event.clone().into()),
+                ("RequiresOwner", [event]) => T::RequiresOwner(event.clone().into()),
                 ("UserRole", [T::Literal(input)]) => T::record([
                     (
                         "type",
@@ -697,6 +737,7 @@ impl<'a> Checker<'a, '_> {
                 ("CurrentPrincipal", []) => T::CurrentPrincipal,
 
                 ("Principal", []) => T::Principal,
+                ("BlobRef", []) => T::Blob,
                 ("Statement", []) => {
                     let mut f = Field::new(T::Principal);
                     f.readonly = true;
@@ -705,6 +746,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 ("HandlerContext", []) => T::record([
                     ("issuer", T::Principal),
+                    ("sessionKey", T::Principal),
                     ("time", T::Number),
                     ("utcDay", T::Number),
                     (
@@ -751,8 +793,19 @@ impl<'a> Checker<'a, '_> {
                     self.policy_metadata(&T::record([("addIntegrity", claims.clone())]), s)?;
                     t.clone()
                 }
-                ("TrustedActionWrite", [t, writer, action, surface])
-                | ("TrustedActionWriteWithIntegrity", [t, writer, action, surface, _]) => {
+                ("TrustedActionWrite", [t, T::Writer(key)]) => {
+                    self.attributes.push((
+                        "WriteAuthorizedBy".into(),
+                        Some(T::ReviewedWriter(key.clone())),
+                    ));
+                    t.clone()
+                }
+                ("WritePolicyAnyOf", [t, writers @ T::Tuple(_)]) => {
+                    self.attributes
+                        .push(("WriteAuthorizedBy".into(), Some(writers.clone())));
+                    t.clone()
+                }
+                ("TrustedActionWriteWithIntegrity", [t, writer, action, surface, _]) => {
                     self.attributes
                         .push(("WriteAuthorizedBy".into(), Some(writer.clone())));
                     let evidence = args

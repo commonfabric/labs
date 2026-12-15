@@ -20,6 +20,8 @@ cf-row test --seed 42 --json --store-dir ./stores main.test.ts
 ```
 
 Pass one or more files, for example `cf-row test add.test.ts vote.test.tsx`.
+A directory selects its immediate `.test.ts` and `.test.tsx` files in
+filename order. A directory with no test files fails compilation.
 The command compiles every file before it starts any test. A misspelled
 verb or an event of the wrong type stops the run with a file, line, and
 column. After compilation, a failure stops that test at its first failing

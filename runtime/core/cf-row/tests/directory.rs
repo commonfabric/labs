@@ -374,6 +374,69 @@ fn invalid_source(s: &Server, space: &str) {
 }
 
 #[test]
+fn confirmed_field_edits_upgrade_the_same_lineage() {
+    const V1: &str = r#"import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+type Person = {name:string; profile:Default<string,"">};
+type State = {people:Default<Person[],[]>};
+export const Poll = pattern((s:PatternState<State>)=>({count:s.people.length}));
+"#;
+    let s = Server::start();
+    let entry = s.dir.path().join("poll.ts");
+    for flag in ["--retire", "--rename"] {
+        let created = s.ok(&["create"]);
+        let space = created["address"].as_str().unwrap();
+        let file = format!("{}.lock", flag.trim_start_matches('-'));
+        let path = s.dir.path().join(&file);
+        fs::write(&entry, V1).unwrap();
+        let first = s.ok(&["save", space, "poll.ts", "--lock", &file]);
+        assert_eq!(first["revision"], 1);
+        let original = fs::read_to_string(&path).unwrap();
+        let lock: Value = serde_json::from_str(&original).unwrap();
+        let relation = lock["relations"]["active"]["entry#Poll.people"]
+            .as_u64()
+            .unwrap()
+            .to_string();
+        let old = &lock["fields"][&relation]["active"]["profile"];
+        assert!(old.is_number());
+        fs::write(&entry, V1.replace("profile", "principal")).unwrap();
+        let section = format!("fields/{relation}");
+        let edit = if flag == "--rename" {
+            format!("{section}:profile=principal")
+        } else {
+            format!("{section}:profile")
+        };
+        for command in ["check", "save"] {
+            let args = [command, space, "poll.ts", "--lock", &file, "--update-lock"];
+            let rejected = s.run(1, &args, 4);
+            let diagnostic = &rejected["diagnostics"][0];
+            assert_eq!(diagnostic["rule"], "PLAN-11", "{rejected}");
+            for name in [&section, "profile", "principal"] {
+                assert!(diagnostic["message"].as_str().unwrap().contains(name));
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            let result = s.ok(&[args.as_slice(), &[flag, &edit]].concat());
+            if command == "check" {
+                assert_eq!(result["status"], "checked");
+                assert_eq!(fs::read_to_string(&path).unwrap(), original);
+                continue;
+            }
+            assert_eq!(result["lineage"], first["lineage"]);
+            assert_eq!(result["revision"], 2);
+            let updated: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let fields = &updated["fields"][&relation];
+            let new = &fields["active"]["principal"];
+            assert!(new.is_number());
+            if flag == "--rename" {
+                assert_eq!(new, old);
+            } else {
+                assert_ne!(new, old);
+                assert_eq!(fields["retired"], json!([old]));
+            }
+        }
+    }
+}
+
+#[test]
 fn signed_directory_lifecycle() {
     let s = Server::start();
     let dir = s.dir.path();
@@ -2195,21 +2258,25 @@ fn watched_imports_advance_the_revision_and_preserve_the_last_committed_lock() {
         let line = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         serde_json::from_str::<Value>(&line).unwrap()
     };
+    let write_atomic = |target: &Path, content: &str| {
+        let staging = target.with_extension("tmp");
+        fs::write(&staging, content).unwrap();
+        fs::rename(&staging, target).unwrap();
+    };
     let lock = || fs::read_to_string(dir.join("pattern.lock")).unwrap();
     let first = next();
     assert_eq!(first["revision"], 1);
     assert_eq!(first["lock"], lock());
-    fs::write(api, format!("{language}\n// edited import\n")).unwrap();
+    write_atomic(&api, &format!("{language}\n// edited import\n"));
     let second = next();
     assert_eq!(second["revision"], 2);
-    fs::write(&entry, MAIN.replace("count:s.", "size:s.")).unwrap();
+    write_atomic(&entry, &MAIN.replace("count:s.", "size:s."));
     assert_eq!(next()["status"], "rejected");
     assert_eq!(second["lock"], lock());
-    fs::write(
-        entry,
-        MAIN.replace("count:s.", "extra:s.items.length,count:s."),
-    )
-    .unwrap();
+    write_atomic(
+        &entry,
+        &MAIN.replace("count:s.", "extra:s.items.length,count:s."),
+    );
     let third = next();
     assert_eq!(third["revision"], 3);
     assert_ne!(second["lock"], lock());

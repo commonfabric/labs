@@ -119,6 +119,7 @@ async fn largest_handler_id_still_invokes_a_void_handler() {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source)].into(),
         lock: Some(lock),
+        edits: Default::default(),
         lock_mode: LockMode::Check,
         limits: Default::default(),
     })
@@ -696,6 +697,31 @@ export default pattern((s: PatternState<Reader>) => {
 });
 "#;
 
+#[tokio::test]
+async fn t_share_13_forwarded_verbs_require_the_actors_ownership() {
+    let source = MEMBERS
+        .replace(
+            "type InstanceRef, type Verb",
+            "type RequiresOwner, type InstanceRef, type Verb",
+        )
+        .replace("handler<void, Pin>", "handler<RequiresOwner<void>, Pin>");
+    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    let result = app.fire(1, click("Note")).await;
+    assert_eq!(
+        result.outcome,
+        Some(Outcome::Refused {
+            reason: Reason::new(ReasonClass::Policy)
+        })
+    );
+    assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");
+    assert!(matches!(
+        app.fire(0, click("Note")).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(app.view(1).one("nav").text, "PinnedNotePollPoll");
+    app.shutdown().await;
+}
+
 async fn mounted_members() -> Harness {
     let app = Harness::members(compile(MEMBERS), &[1, 2], None).await;
     assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");
@@ -780,6 +806,20 @@ async fn direct_provider_edit_reaches_only_the_authorized_member_viewer() {
 
 #[tokio::test]
 async fn reviewed_owner_write_consumes_one_durable_claim() {
+    reviewed_commit(false, false).await;
+}
+
+#[tokio::test]
+async fn t_label_38_t_client_24_template_review_commits_once_over_the_socket() {
+    reviewed_commit(true, false).await;
+}
+
+#[tokio::test]
+async fn t_client_24_disclosed_title_changed_before_commit() {
+    reviewed_commit(true, true).await;
+}
+
+async fn reviewed_commit(reviewed: bool, rename: bool) {
     fn now() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -805,27 +845,57 @@ async fn reviewed_owner_write_consumes_one_durable_claim() {
         socket.send(Message::Binary(bytes.into())).await.unwrap();
         socket.next().await.unwrap().unwrap().into_data().to_vec()
     }
-    let source = r#"import {pattern,handler,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWrite} from "@commonfabric/pattern-language";
-    type State={saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","SaveSurface">,{ownerPrincipal:CurrentPrincipal}>};
+    let source = r#"import {pattern,handler,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWriteWithIntegrity} from "@commonfabric/pattern-language";
+    type State={saved:Cfc<TrustedActionWriteWithIntegrity<Default<string,"">,typeof save,"Save","SaveSurface",["SaveSurface"]>,{ownerPrincipal:CurrentPrincipal}>};
     const save=handler<{},State>((_,s)=>{s.saved="saved";});
     export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved}));"#;
+    let source = if reviewed {
+        r#"import {pattern,handler,UI,type PatternState,type Default,type Cfc,type CurrentPrincipal,type TrustedActionWrite} from "@commonfabric/pattern-language";
+        type State={title:Default<string,"Room">; notes:TrustedActionWrite<{text:string}[],typeof save>;saved:Cfc<TrustedActionWrite<Default<string,"">,typeof save>,{ownerPrincipal:CurrentPrincipal}>};
+        const save=handler<{},State>((_,s)=>{s.saved="saved";s.notes.push({text:"one"});});
+        export default pattern((s:PatternState<State>)=>({save:save(s),saved:s.saved,[UI]:<div>{s.title}<button discloses={[s.title]} onClick={save(s)}>Save</button></div>}));"#
+    } else {
+        source
+    };
+    let renamed;
+    let source = if rename {
+        renamed = source.replace("s.notes.push", r#"s.title="Renamed";s.notes.push"#);
+        renamed.as_str()
+    } else {
+        source
+    };
     let compiled = compile(source);
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let (&verb, export) = plan.interface.verbs.iter().next().unwrap();
-    let (&relation, contract) = plan
-        .relations
-        .iter()
-        .find_map(|(id, r)| {
-            let policy = r.fields.values().next()?.write_ceiling?;
-            Some((
-                id,
-                plan.policies[&policy]
-                    .condition(atom_kind::UI_ACTION)?
-                    .ui_contract()?,
-            ))
-        })
-        .unwrap();
-    let template = ReviewTarget::template_hash(export.handler, &contract);
+    let (relation, template) = if reviewed {
+        (
+            *plan.relations.keys().next().unwrap(),
+            hex(&commonfabric_core_ir::plan::template_hash(
+                plan.templates.values().next().unwrap(),
+            )
+            .unwrap()),
+        )
+    } else {
+        let (&relation, contract) = plan
+            .relations
+            .iter()
+            .find_map(|(id, r)| {
+                let policy = r.fields.values().next()?.write_ceiling?;
+                Some((
+                    id,
+                    plan.policies[&policy]
+                        .condition(atom_kind::UI_ACTION)?
+                        .ui_contract()?,
+                ))
+            })
+            .unwrap();
+        (
+            relation,
+            ReviewTarget::template_hash(export.handler, &contract),
+        )
+    };
+    let action = if reviewed { "0" } else { "Save" };
+    let binding = if reviewed { export.handler.0 } else { verb.0 };
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir(root.join("public")).unwrap();
@@ -867,11 +937,12 @@ async fn reviewed_owner_write_consumes_one_durable_claim() {
     let mut accepted = None;
     let mut denied = None;
     for restart in [false, true] {
-        let settings = serde_json::from_value(json!({"reviewed_actions": [{
-            "plan": hash, "verb": verb.0, "template": template,
-            "action": "Save", "purpose": "save", "inputs": {}
-        }]}))
-        .unwrap();
+        let settings =
+            serde_json::from_value(json!({"max_unspent_reviews":2,"reviewed_actions": [{
+                "plan": hash, "verb": binding, "template": template,
+                "action": action, "purpose": "save", "inputs": {}
+            }]}))
+            .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, done) = tokio::sync::oneshot::channel();
@@ -888,17 +959,39 @@ async fn reviewed_owner_write_consumes_one_durable_claim() {
         ));
         for signer in if restart { vec![1] } else { vec![2, 1] } {
             let mut ws = socket::authenticate(addr, 7, signer).await;
+            if reviewed {
+                use commonfabric_core_server::protocol::{SubscribeMessage, ViewWindow};
+                let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+                    sub_id: 1,
+                    request_id: 1,
+                    space: space.to_vec(),
+                    instance: instance.to_vec(),
+                    view: plan.templates.values().next().unwrap().view.0,
+                    parameters: vec![],
+                    window: ViewWindow {
+                        cursor: vec![],
+                        count: 1,
+                    },
+                    held_plan_hashes: vec![],
+                    positions: None,
+                    include_changes: true,
+                });
+                let reply = exchange(&mut ws, subscribe.encode().unwrap()).await;
+                let first = ServerMessage::decode(&reply).unwrap();
+                assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+            }
             let invoke = async |ws: &mut socket::Socket, n: u8, evidence: Option<Vec<u8>>| {
+                let mounted = reviewed && n != 12;
                 let m = EventMessage {
                     space: space.to_vec(),
                     instance: instance.to_vec(),
-                    handler: verb.0,
+                    handler: if mounted { binding } else { verb.0 },
                     client_event_id: vec![n; 32],
-                    plan: None,
+                    plan: mounted.then_some(compiled.plan_hash),
                     created_at_ms: now() as f64,
                     arguments: vec![0; 4],
                     evidence,
-                    session_values: vec![],
+                    session_values: if mounted { vec![0; 4] } else { vec![] },
                     owning_row: None,
                     dependencies: vec![],
                 };
@@ -914,27 +1007,59 @@ async fn reviewed_owner_write_consumes_one_durable_claim() {
                 );
                 continue;
             }
-            let mut request = Review {
+            let request = Review {
                 request_id: 5,
                 space_id: space,
-                verb_id: 1,
+                verb_id: binding,
+            };
+            let request = if reviewed {
+                request.encode_template(
+                    instance,
+                    commonfabric_core_abi::space::TemplateReview {
+                        owning_row: instance,
+                        template_hash: commonfabric_core_ir::plan::template_hash(
+                            plan.templates.values().next().unwrap(),
+                        )
+                        .unwrap(),
+                        action_node: 0,
+                        positions: commonfabric_core_server::protocol::Positions {
+                            space: position,
+                            user: None,
+                        },
+                    },
+                )
+            } else {
+                request.encode_pattern(instance)
             }
-            .encode()
             .unwrap();
-            // The fourth field selects a pattern instance for review.
-            request[6..10].copy_from_slice(&96u32.to_le_bytes());
-            request[10..14].copy_from_slice(&4u32.to_le_bytes());
-            request[65..69].copy_from_slice(&verb.0.to_le_bytes());
-            request.extend([4, 32, 0, 0, 0]);
-            request.extend(instance);
-            let nonce = Nonce::decode(&exchange(&mut ws, request).await)
+            let owner = if reviewed {
+                hex(&instance)
+            } else {
+                hex(row.id.as_bytes())
+            };
+            let digest = if reviewed {
+                hex(&content_hash(br#"[["0","Room"]]"#))
+            } else {
+                hex(&content_hash(b"[]"))
+            };
+            let nonce = Nonce::decode(&exchange(&mut ws, request.clone()).await)
                 .unwrap()
                 .nonce;
-            let sign = |action: &str, surface: &str| {
+            let spare = Nonce::decode(&exchange(&mut ws, request.clone()).await)
+                .unwrap()
+                .nonce;
+            assert_ne!(spare, nonce);
+            if reviewed {
+                let busy = exchange(&mut ws, request.clone()).await;
+                assert!(
+                    matches!(ServerMessage::decode(&busy).unwrap(),ServerMessage::Refusal(r) if matches!(r.reason,commonfabric_core_server::protocol::Refusal::Busy{..}))
+                );
+            }
+            let sign_for = |action: &str, surface: &str, nonce: [u8; 32], instance: [u8; 32]| {
                 let payload = json!({
                     "plan_hash": hash, "template_hash": surface, "action_node": action,
-                    "instance": hex(&instance), "owning_row": hex(row.id.as_bytes()),
-                    "positions": {"space": position}, "disclosed_digest": hex(&content_hash(b"[]")),
+                    "instance": hex(&instance), "owning_row": owner,
+                    "positions": {"space": position}, "disclosed_digest": digest,
                     "user_inputs": {}, "nonce": hex(&nonce), "gesture_time": now()
                 })
                 .to_string();
@@ -944,7 +1069,8 @@ async fn reviewed_owner_write_consumes_one_durable_claim() {
                     .to_vec();
                 serde_json::to_vec(&json!({"signature":signature,"payload":payload})).unwrap()
             };
-            let proof = sign("Save", &template);
+            let sign = |a: &str, t: &str| sign_for(a, t, nonce, instance);
+            let proof = sign(action, &template);
             if signer == 2 {
                 denied = Some(nonce);
                 let outcome = invoke(&mut ws, 3, Some(proof)).await;
@@ -954,10 +1080,15 @@ async fn reviewed_owner_write_consumes_one_durable_claim() {
                 );
                 continue;
             }
+            if reviewed {
+                let tool = invoke(&mut ws, 12, Some(proof.clone())).await;
+                assert!(matches!(tool, Outcome::Refused { .. }), "{tool:?}");
+            }
             for (n, input) in [
                 (4, None),
+                (10, Some(sign_for(action, &template, nonce, [77; 32]))),
                 (5, Some(sign("Other", &template))),
-                (6, Some(sign("Save", &hex(&[8; 32])))),
+                (6, Some(sign(action, &hex(&[8; 32])))),
                 (7, Some(proof.clone())),
                 (8, Some(proof.clone())),
             ] {
@@ -972,7 +1103,29 @@ async fn reviewed_owner_write_consumes_one_durable_claim() {
                 }
             }
             accepted = Some(nonce);
-            replay = Some(proof);
+            if reviewed {
+                let other = invoke(
+                    &mut ws,
+                    11,
+                    Some(sign_for(action, &template, spare, instance)),
+                )
+                .await;
+                if rename {
+                    assert!(
+                        matches!(&other,Outcome::Refused{reason} if reason.class()==ReasonClass::Evidence),
+                        "{other:?}"
+                    );
+                } else {
+                    assert!(matches!(other, Outcome::Committed { .. }), "{other:?}");
+                }
+                // Leave a valid, unspent challenge in this session at shutdown.
+                let pending = Nonce::decode(&exchange(&mut ws, request).await)
+                    .unwrap()
+                    .nonce;
+                replay = Some(sign_for(action, &template, pending, instance));
+            } else {
+                replay = Some(proof);
+            }
         }
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
@@ -1234,4 +1387,18 @@ async fn signed_socket(addr: std::net::SocketAddr, signer: u8) -> socket::Socket
         Control::Welcome { .. }
     ));
     socket
+}
+
+#[tokio::test]
+async fn t_lang_26_owner_and_writer_receive_different_controls() {
+    let source = COUNTER
+        .replace("handler, pattern", "myRole, handler, pattern")
+        .replace(
+            "<span>{s.count}</span>",
+            "<span>{myRole() === 'owner' ? 'Owner controls' : 'Writer'}</span>",
+        );
+    let app = Harness::install(compile(&source), &[1, 2]).await;
+    assert_eq!(app.view(0).one("span").text, "Owner controls");
+    assert_eq!(app.view(1).one("span").text, "Writer");
+    app.shutdown().await;
 }

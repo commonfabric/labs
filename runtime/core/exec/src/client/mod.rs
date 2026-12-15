@@ -35,6 +35,8 @@ pub use image::{
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
 pub struct BrowserPolicy {
+    /// Authenticated effective role for this viewer and space.
+    pub viewer_role: Option<commonfabric_core_store::schema::Role>,
     /// Owning space authenticated by the host when resolving module policies.
     pub policy_space: Option<[u8; 32]>,
     /// Checked views for each visible directory application or member slot.
@@ -154,13 +156,19 @@ pub struct Frame {
     pub settlements: Vec<Settlement>,
 }
 
+/// Host-provided file receipts are only meaningful on the way to the server.
+pub enum GesturePayload {
+    Literal(Literal),
+    Files(Vec<(commonfabric_core_store::schema::BlobRef, Vec<u8>, Text)>),
+}
+
 /// The gesture shape supplied by the browser renderer.
 pub struct Gesture {
     pub instance: InstanceRef,
     pub binding: u32,
     pub event_type: Text,
     pub handles: PlanTable<Text, crate::Reference>,
-    pub payload: PlanTable<Text, Literal>,
+    pub payload: PlanTable<Text, GesturePayload>,
 }
 
 /// A durable event to be sent by the host under the authenticated session.
@@ -1001,7 +1009,13 @@ impl BrowserCore {
         // As with unbound wishes, only the server can resolve that state.
         let remote = match binding.target {
             EventBindingTarget::Handler { handler }
+            | EventBindingTarget::Reviewed { handler, .. }
                 if projected
+                    || gesture
+                        .payload
+                        .values()
+                        .any(|v| matches!(v, GesturePayload::Files(_)))
+                    || matches!(binding.target, EventBindingTarget::Reviewed { .. })
                     || verified.handlers[&handler].state.values().any(|id| {
                         !world.inputs.contains_key(id)
                             && (verified.inputs[id].wish.is_some()
@@ -1025,6 +1039,20 @@ impl BrowserCore {
                 &mut self.labels,
                 &mut observed,
             )?
+        };
+        // Only the server knows the signing key behind the issuer. A verb
+        // reference still needs its captures to route the call.
+        let remote = match &target {
+            Target::Handler(id, _)
+                if remote.is_none()
+                    && verified
+                        .handlers
+                        .get(id)
+                        .is_some_and(|h| h.effects.context.contains(&ContextValue::SessionKey)) =>
+            {
+                Some(*id)
+            }
+            _ => remote,
         };
         let mut args = vec![Datum::new(
             Value::Record(fields.clone()),
@@ -1199,7 +1227,8 @@ impl BrowserCore {
                 &target,
             );
             let (destination, routed) = match binding.target {
-                EventBindingTarget::Handler { handler } => (handler, None),
+                EventBindingTarget::Handler { handler }
+                | EventBindingTarget::Reviewed { handler, .. } => (handler, None),
                 _ => (
                     match &target {
                         Target::Handler(id, _) => *id,
@@ -1908,7 +1937,8 @@ impl BrowserPolicy {
                 self.partition.to_le_bytes().to_vec(),
                 browser.id.clone(),
                 now.try_into().map_err(|_| Refusal::InvalidInput)?,
-            ),
+            )
+            .with_role(self.viewer_role),
             display,
         ))
     }

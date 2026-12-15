@@ -6,8 +6,7 @@
 use std::collections::BTreeMap;
 
 use commonfabric_core_compiler::{
-    CompileRequest, CompileResponse, Limits, LockMode, PlanLock, compile_in_process,
-    lock::{Declarations, Edits, LockError},
+    CompileRequest, CompileResponse, Limits, LockMode, PlanLock, compile_in_process, lock::Edits,
 };
 use commonfabric_core_ir::plan::{ExecutablePlan, FieldId, RelationId, decode_executable};
 use commonfabric_core_verify::{upgrade::*, verify_plan};
@@ -27,6 +26,7 @@ fn compile(source: &str, mode: LockMode, lock: Option<&PlanLock>) -> CompileResp
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: lock.cloned(),
+        edits: Default::default(),
         lock_mode: mode,
         limits: Limits::default(),
     })
@@ -148,55 +148,49 @@ fn t_life_1_explicit_retirement_prevents_reuse_even_when_the_same_name_returns()
 
 #[test]
 fn removing_and_adding_a_compatible_field_requires_a_decision() {
-    let lineage = "12".repeat(32);
-    let declarations = |name: &str| Declarations {
-        relations: vec![(ITEMS.into(), vec![name.into()])],
-        ..Default::default()
-    };
-    let (base, _) = LockMode::Init
-        .reconcile(None, &lineage, &declarations("title"), BTreeMap::new())
-        .unwrap();
+    let base = version(LIST, LockMode::Init, None).lock;
     let id = base.relations.active[ITEMS];
-    let scope = format!("fields/{id}");
-    let update =
-        |edits| LockMode::Update.reconcile(Some(&base), &lineage, &declarations("text"), edits);
-    assert_eq!(
-        update(BTreeMap::new()),
-        Err(LockError::Ambiguous(scope.clone()))
-    );
-    let (retired, _) = update(
-        [(
-            scope.clone(),
-            Edits {
-                retire: vec!["title".into()],
-                ..Default::default()
-            },
-        )]
-        .into(),
-    )
-    .unwrap();
-    let (renamed, _) = update(
-        [(
-            scope,
-            Edits {
-                renames: vec![("title".into(), "text".into())],
-                ..Default::default()
-            },
-        )]
-        .into(),
-    )
-    .unwrap();
-    let original = base.fields[&id].active["title"];
-    assert_eq!(renamed.fields[&id].active["text"], original);
-    assert_ne!(retired.fields[&id].active["text"], original);
+    let section = format!("fields/{id}");
+    let original = base.fields[&id].active["priority"];
+    let mut request = CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), LIST.replace("priority", "rank"))].into(),
+        lock: Some(base.clone()),
+        lock_mode: LockMode::Update,
+        limits: Limits::default(),
+        edits: BTreeMap::new(),
+    };
+    let CompileResponse::Rejected(errors) = compile_in_process(&request) else {
+        panic!("unconfirmed replacement compiled");
+    };
+    assert_eq!(errors[0].rule, "PLAN-11");
+    for name in [&section, "priority", "rank"] {
+        assert!(errors[0].message.contains(name));
+    }
+    let mut update = |edits| {
+        request.edits.insert(section.clone(), edits);
+        let decoded = CompileRequest::decode(&request.encode().unwrap()).unwrap();
+        let CompileResponse::Analyzed {
+            executable: Some(output),
+            ..
+        } = compile_in_process(&decoded)
+        else {
+            panic!("confirmed replacement rejected");
+        };
+        output.updated_lock.check_extends(&base).unwrap();
+        output.updated_lock
+    };
+    let retired = update(Edits {
+        retire: vec!["priority".into()],
+        ..Default::default()
+    });
+    assert_ne!(retired.fields[&id].active["rank"], original);
     assert_eq!(retired.fields[&id].retired, [original]);
-    renamed.check_extends(&base).unwrap();
-    retired.check_extends(&base).unwrap();
-    let compiled = version(LIST, LockMode::Init, None);
-    assert!(
-        matches!(compile(&LIST.replace("priority","rank"),LockMode::Update,Some(&compiled.lock)),
-        CompileResponse::Rejected(errors) if errors.iter().any(|e|e.message.contains("confirm renames")))
-    );
+    let renamed = update(Edits {
+        renames: vec![("priority".into(), "rank".into())],
+        ..Default::default()
+    });
+    assert_eq!(renamed.fields[&id].active["rank"], original);
 }
 
 #[test]
@@ -280,4 +274,35 @@ fn a_recompiled_request_keeps_its_locked_site_and_fixed_response_layout() {
     let report = upgrade(&before, &after);
     assert!(report.changes.is_empty());
     assert!(!report.kept_sites.is_empty());
+}
+
+#[test]
+fn t_label_38_upgrade_cannot_drop_the_reviewed_membership_policy() {
+    let reviewed = r#"import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
+        type Item = {title:string};
+        type State = {items:TrustedActionWrite<Default<Item[],[]>,typeof append>};
+        const append = handler<{text:string},State>(({text},s)=>{s.items.push({title:text});});
+        export const List = pattern((s:PatternState<State>)=>({
+            [UI]:<cf-submit-input onSubmit={append(s)}/>
+        }));"#;
+    let before = version(reviewed, LockMode::Init, None);
+    let after = version(
+        &reviewed.replace(
+            "TrustedActionWrite<Default<Item[],[]>,typeof append>",
+            "Default<Item[],[]>",
+        ),
+        LockMode::Update,
+        Some(&before.lock),
+    );
+    let current = verify_plan(&before.plan).unwrap();
+    let candidate = verify_plan(&after.plan).unwrap();
+    let locks = LockUpgradeInput {
+        current: &before.lock.upgrade_snapshot().unwrap(),
+        candidate: &after.lock.upgrade_snapshot().unwrap(),
+    };
+    let result = verify_upgrade(&UpgradeCheckInput::new(&current, &candidate, locks));
+    assert!(
+        matches!(result, Err(UpgradeRejection::LoosenedIntegrity(_))),
+        "{result:?}"
+    );
 }

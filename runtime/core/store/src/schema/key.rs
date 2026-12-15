@@ -161,7 +161,11 @@ impl Kind {
             (Self::Enum, Value::Enum(tag)) => tag.to_be_bytes().to_vec(),
             (
                 Self::Compound,
-                Value::Record(_) | Value::Union(..) | Value::Array(_) | Value::Vector(_),
+                Value::Record(_)
+                | Value::Union(..)
+                | Value::Array(_)
+                | Value::Vector(_)
+                | Value::Blob(_),
             ) => compound::encode(value).ok_or(InvalidKey)?,
             _ => return Err(InvalidKey),
         };

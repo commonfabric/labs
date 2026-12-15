@@ -24,12 +24,16 @@ import {
 import {
   decodeDelegation,
   decodeRevocation,
+  encodeDelegation,
+  fullScope,
+  issueDelegation,
   SigningKey,
   verifyChain,
   verifyPrincipalSignature,
   verifyRevocation,
 } from "../../row-client/src/identity/mod.ts";
 import {
+  createRoom,
   DeviceIdentity,
   guestChannel,
   type RecoveryPeer,
@@ -373,6 +377,30 @@ describe("Compiled-row shell", () => {
     expect(await DeviceIdentity.restore(storage)).toBeUndefined();
   });
 
+  it("T-CLIENT-27 rejects a signed acts-for link before opening a device surface", async () => {
+    const storage = disk();
+    const owner = new SigningKey();
+    const deviceSeed = crypto.getRandomValues(new Uint8Array(32));
+    const agent = new SigningKey(deviceSeed);
+    const link = issueDelegation(owner, {
+      delegate: agent.did,
+      kind: "acts-for",
+      scope: fullScope,
+      notBefore: 1n,
+      expires: 100n,
+    });
+    expect(verifyChain([link], agent.did, undefined, 2n, () => false).actsFor)
+      .toBe(true);
+    await binaryRecords(storage).write("cf.row.device.v1", {
+      principal: owner.did,
+      deviceSeed,
+      chain: [encodeDelegation(link)],
+    });
+    await expect(DeviceIdentity.restore(storage, () => 2n)).rejects.toThrow(
+      "Invalid device identity",
+    );
+  });
+
   it("projects only declared guest data and sends only unreviewed guest events (T-IDENT-9)", () => {
     const sent: unknown[] = [];
     const target = {
@@ -572,5 +600,92 @@ describe("Compiled-row shell", () => {
         ]);
       },
     );
+  }
+});
+
+describe("T-SHARE-14 room creation", () => {
+  for (
+    const stop of [
+      "intent",
+      "create",
+      "install",
+      "grant/A",
+      "grant/B",
+      "directory",
+      "offer/A",
+      "offer/B",
+      "callback",
+    ]
+  ) {
+    it("resumes on a second device after " + stop, async () => {
+      const receipts = new Set<string>();
+      const events = new Map<string, string>();
+      const granted = new Set<string>();
+      const reviews: string[][] = [];
+      let interrupted = false;
+      const journal = {
+        receipts: () => Promise.resolve(new Set(receipts)),
+        acknowledge(_run: string, step: string) {
+          receipts.add(step);
+          return Promise.resolve();
+        },
+      };
+      function send(step: string, id: string) {
+        expect(events.get(step) ?? id).toBe(id);
+        events.set(step, id);
+        if (!interrupted && step === stop) {
+          interrupted = true;
+          throw new Error("Disconnected");
+        }
+        return Promise.resolve();
+      }
+      function client() {
+        let approved = new Set<string>();
+        return createRoom(journal, "01".repeat(32), ["A", "B"], {
+          create: () => send("create", "signed-genesis"),
+          async install(id) {
+            await send("install", id("install"));
+            return "root";
+          },
+          remaining: () =>
+            Promise.resolve(["A", "B"].filter((s) => !granted.has(s))),
+          review(subjects) {
+            reviews.push([...subjects]);
+            approved = new Set(subjects);
+            return Promise.resolve();
+          },
+          grant(subject, event) {
+            expect(approved.delete(subject)).toBe(true);
+            granted.add(subject);
+            return send("grant/" + subject, event);
+          },
+          record: (event) => send("directory", event),
+          offer: (s, root, event) => {
+            expect(root).toBe("root");
+            return send("offer/" + s, event);
+          },
+          callback: (_, event) => send("callback", event),
+        });
+      }
+      if (stop !== "intent") {
+        await expect(client()).rejects.toThrow("Disconnected");
+      }
+      await client();
+      expect([...events.keys()]).toEqual([
+        "create",
+        "install",
+        "grant/A",
+        "grant/B",
+        "directory",
+        "offer/A",
+        "offer/B",
+        "callback",
+      ]);
+      expect(new Set(events.values()).size).toBe(events.size);
+      expect(reviews).toEqual(
+        stop === "grant/A" ? [["A", "B"], ["B"]] : [["A", "B"]],
+      );
+      expect(receipts.has("complete")).toBe(true);
+    });
   }
 });

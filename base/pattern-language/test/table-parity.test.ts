@@ -174,6 +174,28 @@ function declarations(ts: typeof TS) {
     ts.forEachChild(n, collect);
   }
   collect(jsx);
+  const rowJsx = parse("base/pattern-language/src/jsx-runtime.ts");
+  function rowControls(n: TS.Node) {
+    if (
+      ts.isPropertySignature(n) && ts.isStringLiteral(n.name) &&
+      ["cf-principal", "cf-principal-input", "cf-space-act"].includes(
+        n.name.text,
+      ) &&
+      n.type && ts.isTypeLiteralNode(n.type)
+    ) {
+      const fields: Record<string, string> = {};
+      for (const field of n.type.members) {
+        if (ts.isPropertySignature(field) && field.type) {
+          fields[field.name.getText().replaceAll('"', "")] =
+            (field.questionToken ? "?" : "") + compact(field.type);
+        }
+      }
+      attrs.set(n.name.text, fields);
+      names.set(n.name.text, n.name.text);
+    }
+    ts.forEachChild(n, rowControls);
+  }
+  rowControls(rowJsx);
   const components = Object.fromEntries([...tags].map(([tag, element]) => {
     const attributes = attrs.get(names.get(tag)!);
     if (!attributes) throw new Error(tag);
@@ -224,6 +246,18 @@ describe("T-LANG-20", () => {
       expect(printed.exports[name].type_only).toBe(false);
     }
     expect(printed.members).toEqual(expected.members);
+    for (
+      const [index, name] of ["isFinite", "isInteger", "isNaN", "isSafeInteger"]
+        .entries()
+    ) {
+      expect(printed.standard.NumberConstructor[name]).toEqual({
+        signature: "N:boolean",
+        writes: false,
+        library: 44 + index,
+      });
+    }
+    expect(printed.standard.Array.concat.signature).toBe("c*:array");
+    expect(printed.standard.RegExp.test.library).toBe(3);
     // Pin the narrower row component declarations separately from the
     // host's cell-aware JSX attributes. All other entries must agree exactly.
     const rowComponents = {
@@ -292,6 +326,14 @@ describe("T-LANG-20", () => {
           "$output": "CfcBinding",
           "$policy": "CfcBinding",
           "$terms": "CfcBinding",
+        },
+      },
+      "cf-file": {
+        "element": "CFFile",
+        "attributes": {
+          "name": "?string",
+          "oncf-files": "?event",
+          "src": "?BlobRef",
         },
       },
       "cf-image-input": {
@@ -373,6 +415,7 @@ describe("T-LANG-20", () => {
       "cf-cfc-label": "CFCFCLabel",
       "cf-code-editor": "CFCodeEditor",
       "cf-custody-answer": "CFCustodyAnswer",
+      "cf-file": "CFFile",
       "cf-image-input": "CFImageInput",
       "cf-profile-badge": "CFProfileBadge",
       "cf-screen": "CFScreen",
@@ -394,5 +437,53 @@ describe("T-LANG-20", () => {
       "Text.applyChanges",
       "Writable.set",
     ]);
+  });
+});
+
+describe("T-LANG-3", () => {
+  it("checks the JavaScript results for emoji and Unicode set operations", () => {
+    const emoji = /^\p{RGI_Emoji}$/v;
+    expect(["1️⃣", "🇨🇭", "👨‍👩‍👧‍👦", "👍🏾", "😀😀", "🇨", "a"].map(
+      (text) => emoji.test(text),
+    )).toEqual([true, true, true, true, false, false, false]);
+    expect("abcdef".match(/[[a-z]--[aeiou]]/gv)).toEqual(["b", "c", "d", "f"]);
+    expect("abcdef".match(/[[a-z]&&[def]]/gv)).toEqual(["d", "e", "f"]);
+    expect(/[\q{a|ab}]/v.exec("abc")?.[0]).toBe("ab");
+  });
+
+  it("checks JavaScript numeric predicates and signed integer comparisons", () => {
+    const values = [1, 1.5, NaN, Infinity, -Infinity, undefined];
+    expect(
+      values.map((
+        n,
+      ) => [
+        Number.isFinite(n),
+        Number.isInteger(n),
+        Number.isNaN(n),
+        Number.isSafeInteger(n),
+      ]),
+    ).toEqual([
+      [true, true, false, true],
+      [true, false, false, false],
+      [false, false, true, false],
+      [false, false, false, false],
+      [false, false, false, false],
+      [false, false, false, false],
+    ]);
+    expect([9n, 10n, 11n].map((count) => [count < 10n, count === 10n])).toEqual(
+      [[true, false], [false, true], [false, false]],
+    );
+  });
+});
+
+describe("T-VIEW-25", () => {
+  it("retains both occurrences where reply windows overlap", () => {
+    const replies = Array.from({ length: 101 }, (_, id) => ({ id }));
+    const older = replies.slice(0, 2);
+    const latest = replies.slice(-100);
+    const rows = older.concat(latest);
+    expect(rows).toEqual([...older, ...latest]);
+    expect(rows[1]).toBe(rows[2]);
+    expect(rows.length).toBe(102);
   });
 });

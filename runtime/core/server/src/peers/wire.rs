@@ -326,7 +326,6 @@ pub fn response(result: Outcome<Vec<u8>>) -> Outcome<Vec<u8>> {
         Err(Refusal) => 1,
         Err(Unavailable(reason)) => match reason {
             Binding => 2,
-            Space => 3,
             Lease => 4,
             Unreachable => 5,
             Generation => 6,
@@ -348,7 +347,6 @@ pub fn unpack_response(body: &[u8]) -> Outcome<Vec<u8>> {
     }
     Err(Unavailable(match status {
         [2] => Binding,
-        [3] => Space,
         [4] => Lease,
         [5] => Unreachable,
         [6] => Generation,

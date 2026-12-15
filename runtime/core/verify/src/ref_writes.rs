@@ -89,7 +89,7 @@ fn declares_writer(writers: &Confidentiality, writer: Writer) -> bool {
         clause
             .alternatives
             .iter()
-            .any(|a| a.kind == atom_kind::HANDLER)
+            .any(|a| matches!(a.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER))
     }) && writers.clauses.iter().all(|clause| {
         clause.alternatives.iter().any(|atom| {
             if matches!(
@@ -104,7 +104,7 @@ fn declares_writer(writers: &Confidentiality, writer: Writer) -> bool {
             let Ok(symbol) = u32::try_from(*value) else {
                 return false;
             };
-            atom.kind == atom_kind::HANDLER
+            matches!(atom.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER)
                 && authorize_write(&writer, &[Writer { symbol, ..writer }])
         })
     })

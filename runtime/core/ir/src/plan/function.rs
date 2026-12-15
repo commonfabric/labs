@@ -46,6 +46,50 @@ record! {
     }
 }
 
+/// The language encodes string literal unions in lexical order.
+pub fn viewer_role_type() -> TypeDef {
+    TypeDef::Enum {
+        cases: ["owner", "reader", "sender", "writer"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, name)| (id as u32, Text::from(name)))
+            .collect(),
+    }
+}
+
+impl Block {
+    /// Whether a viewer's membership is read anywhere in this structured body.
+    pub fn reads_viewer_role(&self) -> bool {
+        let mut pending = vec![self];
+        while let Some(block) = pending.pop() {
+            for instruction in &block.instructions {
+                match &instruction.operation {
+                    Operation::MyRole { .. } => return true,
+                    Operation::Block { arm } => pending.push(&arm.body),
+                    Operation::If { yes, no, .. } => pending.extend([&yes.body, &no.body]),
+                    Operation::Loop { body, .. } => pending.push(body),
+                    Operation::Switch { arms, default, .. } => {
+                        pending.extend(
+                            arms.values()
+                                .chain(default.iter().map(Box::as_ref))
+                                .map(|a| &a.body),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+}
+
+impl ExecutablePlan {
+    /// Membership changes can invalidate a view without touching an application row.
+    pub fn reads_viewer_role(&self) -> bool {
+        self.functions.iter().any(|f| f.body.reads_viewer_role())
+    }
+}
+
 record! {
     Instruction {
         result: Option<TypeId>,
@@ -194,6 +238,12 @@ tagged! {
         100 => RowMoveAfter { [row: ValueId, previous: ValueId] },
         // Snapshot response to a derived embedding request, in error, pending, result order.
         101 => Embedding { sink: String, text: ValueId },
+        102 => BlobType { [value: ValueId] },
+        103 => BlobSize { [value: ValueId] },
+        104 => BlobEq { [left: ValueId, right: ValueId] },
+        105 => PrincipalOf { [kind: u32] values: Vec<ValueId> },
+        106 => RowProbe { [relation: RelationId, row: ValueId, field: FieldId] reason: Option<UnavailableReason> },
+        107 => MyRole { [viewer: ValueId] reference: Option<ValueId> },
     } operands([0u32; 4])
 }
 
@@ -323,6 +373,7 @@ tagged! {
         1 => Time,
         2 => Random,
         3 => Owner,
+        4 => SessionKey,
     }
 }
 

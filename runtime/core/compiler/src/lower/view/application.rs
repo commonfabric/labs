@@ -115,6 +115,42 @@ impl<'a> Lower<'a, '_> {
             };
             args.push((id.name.to_string(), value));
         }
+        let position = (f.file.clone(), open.span.start);
+        if let Some(path) = self.sites.get(&position).cloned()
+            && let Some((key, member)) = self.graph.facts.slots.get(&position).cloned()
+        {
+            let binding = f
+                .env
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| f.fail("expected a pattern reference path"))?;
+            let value = match (binding, member) {
+                (Binding::State, Some(name)) | (Binding::Field(name), None) => {
+                    self.read(f, &name, open.span)?
+                }
+                (Binding::Local(v), Some(name)) if p.item => self.member(f, v, &name, open.span)?,
+                (Binding::Local(v), None) => v,
+                (Binding::Row(rel, row), Some(name)) | (Binding::Column(rel, row, name), None)
+                    if p.item =>
+                {
+                    let field = FieldId(
+                        *self.lock.fields[&rel.0]
+                            .active
+                            .get(&name)
+                            .ok_or_else(|| f.fail("missing pattern field"))?,
+                    );
+                    let def = self.plan.relations[&rel].fields[&field].clone();
+                    let ty = self.read_type(&def.ty);
+                    f.push(
+                        ty,
+                        Operation::RowGet { row, field },
+                        [self.influence(f, &name, open.span, def.floor, true)].into(),
+                    )
+                }
+                _ => return Err(f.fail("expected a pattern reference path")),
+            };
+            return self.reference_site(f, p, &path, value, args);
+        }
         self.application(f, p, open.span, args)
     }
 
@@ -348,6 +384,157 @@ impl<'a> Lower<'a, '_> {
         Ok((handle, outputs))
     }
 
+    pub(super) fn slot_output(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        m: &'a StaticMemberExpression<'a>,
+    ) -> Result<Option<TemplateNode>> {
+        let object = m.object.get_inner_expression();
+        let init = match object {
+            Expression::Identifier(id) => self
+                .graph
+                .symbol(&f.file, id)
+                .and_then(|key| self.graph.initializer(&key)),
+            other => Some(other),
+        };
+        let Some(Expression::CallExpression(c)) = init else {
+            return Ok(None);
+        };
+        let Some(path) = self.sites.get(&(f.file.clone(), c.span.start)).cloned() else {
+            return Ok(None);
+        };
+        if !matches!(self.graph.operation(&f.file, c)?, Ty::Pattern(..)) {
+            return Ok(None);
+        }
+        let value = self.expr(f, &c.callee)?;
+        let [Argument::ObjectExpression(record)] = c.arguments.as_slice() else {
+            return Err(f.fail("name the slot inputs"));
+        };
+        let mut args = vec![];
+        for prop in &record.properties {
+            let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+                return Err(f.fail("name the slot input"));
+            };
+            let key = prop
+                .key
+                .static_name()
+                .ok_or_else(|| f.fail("expected a slot input"))?;
+            args.push((key.into_owned(), ArgumentValue::Expression(&prop.value)));
+        }
+        let node = self.reference_site(f, p, &path, value, args)?;
+        let TemplateNode::Application { sub_plan, .. } = node else {
+            unreachable!()
+        };
+        let SubPlanTarget::Reference { interface } = self.plan.sub_plans[&sub_plan].target else {
+            unreachable!()
+        };
+        let (&id, _) = self.plan.interface.requires[&interface]
+            .outputs
+            .iter()
+            .find(|(_, field)| field.name.current.index_key() == m.property.name.as_bytes())
+            .ok_or_else(|| f.fail("unknown slot output"))?;
+        self.plan.interface.ref_outputs.insert(sub_plan, id);
+        Ok(Some(node))
+    }
+
+    fn reference_site(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        path: &str,
+        value: Value,
+        args: Vec<(String, ArgumentValue<'a>)>,
+    ) -> Result<TemplateNode> {
+        let ty = match self.plan.types[value.ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => value.ty,
+        };
+        let TypeDef::Reference {
+            kind: RefKind::PatternRef { interface },
+        } = self.plan.types[ty.0 as usize]
+        else {
+            return Err(f.fail("expected a pattern reference"));
+        };
+        let sub_plan = SubPlanUseId(self.lock.derived_sites.active[path]);
+        let site = self
+            .lock
+            .site_id(path)
+            .map_err(|_| f.fail("missing slot site"))?;
+        let mut bindings = Map::new();
+        for (name, arg) in args {
+            let input = interface::contract_input(&name);
+            let ty = self.plan.interface.requires[&interface]
+                .inputs
+                .get(&input)
+                .ok_or_else(|| f.fail("unknown slot input"))?
+                .ty
+                .ty;
+            let capture = match arg {
+                ArgumentValue::Expression(e)
+                    if matches!(
+                        self.plan.types[ty.0 as usize],
+                        TypeDef::Reference {
+                            kind: RefKind::Writable { .. }
+                        }
+                    ) =>
+                {
+                    let Some(Binding::Field(name)) = self.binding(f, e) else {
+                        return Err(f.fail("pass a writable field"));
+                    };
+                    Capture::Input {
+                        input: self.state[&name]
+                            .writable
+                            .ok_or_else(|| f.fail("expected a writable field"))?,
+                    }
+                }
+                _ => {
+                    let v = match arg {
+                        ArgumentValue::Expression(e) => self.expected(f, e, ty)?,
+                        ArgumentValue::String(s) => self.literal(
+                            f,
+                            TypeDef::String,
+                            Literal::String {
+                                value: crate::frontend::jsx_attribute(s),
+                            },
+                        ),
+                        ArgumentValue::True => {
+                            self.literal(f, TypeDef::Bool, Literal::Bool { value: true })
+                        }
+                    };
+                    Capture::Column { field: p.column(v) }
+                }
+            };
+            if bindings.insert(InputId(input.0), capture).is_some() {
+                return Err(f.fail("duplicate slot input"));
+            }
+        }
+        let mode = if p.item {
+            SubPlanMode::PerRow {
+                query: QueryId(p.view.0),
+            }
+        } else {
+            SubPlanMode::Once
+        };
+        self.plan.interface.ref_sites.insert(
+            sub_plan,
+            Capture::Column {
+                field: p.column(value),
+            },
+        );
+        self.plan.sub_plans.insert(
+            sub_plan,
+            SubPlanUse {
+                site,
+                mode,
+                target: SubPlanTarget::Reference { interface },
+                bindings: Map::new(),
+            },
+        );
+        p.nodes += 1;
+        Ok(TemplateNode::Application { sub_plan, bindings })
+    }
+
     fn application(
         &mut self,
         f: &mut Frame,
@@ -359,12 +546,8 @@ impl<'a> Lower<'a, '_> {
             .applications
             .remove(&(f.file.clone(), span.start))
             .ok_or_else(|| {
-                self.graph.error(
-                    &f.file,
-                    span,
-                    "PLAN-4",
-                    "use a statically resolved child pattern once per site",
-                )
+                self.graph
+                    .error(&f.file, span, "PLAN-4", "missing child application site")
             })?;
         if !app.has_view {
             return Err(f.fail("a mounted child must export a view"));

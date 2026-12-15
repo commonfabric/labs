@@ -331,7 +331,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       await unavailable();
       await openProfile();
       await owner.page.getByText("No profiles yet.", exact).waitFor();
-      await owner.input("Profile name").fill(name);
+      await owner.commit(() => owner.input("Profile name").fill(name));
       await owner.click("Create profile");
       const profile = async () => {
         const summary = owner.page.locator("#home-profile-summary");

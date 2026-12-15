@@ -1,4 +1,4 @@
-/** Encodes signed genesis and template-free review on a deployment socket. */
+/** Encodes signed genesis and review on a deployment socket. */
 
 import { sha256 } from "@commonfabric/content-hash";
 
@@ -39,6 +39,7 @@ export type SpaceRequest =
       readonly requestId: number;
       readonly space: string;
       readonly verbId: ReviewedVerb;
+      readonly genesis?: Genesis;
     }
     | {
       readonly kind: "review";
@@ -46,6 +47,12 @@ export type SpaceRequest =
       readonly space: string;
       readonly instance: string;
       readonly verbId: number;
+      readonly action?: {
+        readonly owningRow: string;
+        readonly templateHash: string;
+        readonly actionNode: number;
+        readonly positions: { readonly space: bigint; readonly user?: bigint };
+      };
     }
   );
 
@@ -192,11 +199,36 @@ export function encodeSpaceMessage(m: SpaceRequest | SpaceReply): Bytes {
       })]);
     }
     case "review":
+      if ("genesis" in m && m.genesis) {
+        if (m.verbId !== 1 || m.genesis.space !== m.space) {
+          throw new TypeError("Invalid creation review");
+        }
+        return queryFields(w, m, [
+          hash(m.space),
+          field((v) => v.u32(m.verbId)),
+          encodeSpaceMessage({
+            kind: "create",
+            requestId: m.requestId,
+            genesis: m.genesis,
+          }),
+        ]);
+      }
       if ("instance" in m) {
         return queryFields(w, m, [
           hash(m.space),
           field((v) => v.u32(m.verbId)),
-          hash(m.instance),
+          field((v) => {
+            writeHash(v, m.instance);
+            if (m.action) {
+              writeHash(v, m.action.owningRow);
+              writeHash(v, m.action.templateHash);
+              v.u32(m.action.actionNode);
+              v.u64(m.action.positions.space);
+              if (m.action.positions.user !== undefined) {
+                v.u64(m.action.positions.user);
+              }
+            }
+          }),
         ]);
       }
       return queryFields(w, m, [
@@ -246,13 +278,50 @@ export function decodeSpaceMessage(bytes: Bytes): SpaceRequest | SpaceReply {
   }
   if (kind === kinds.review) {
     if (fields.has(4)) {
+      const target = fields.get(4)!;
+      if (
+        target.length > proofLength &&
+        readEnvelope(target).kind === kinds.create
+      ) {
+        const nested = decodeSpaceMessage(target);
+        if (
+          nested.kind !== "create" || nested.requestId !== requestId ||
+          nested.genesis.space !== fixed(2).toHex() ||
+          new FrameReader(fixed(3, 4), "payload").u32() !== 1
+        ) {
+          throw new TypeError("Invalid creation review");
+        }
+        return {
+          ...route,
+          kind: "review",
+          requestId,
+          space: nested.genesis.space,
+          verbId: 1,
+          genesis: nested.genesis,
+        };
+      }
+      if (![32, 108, 116].includes(target.length)) {
+        throw new TypeError("Invalid review target");
+      }
+      const action = target.length === 32 ? undefined : {
+        owningRow: target.subarray(32, 64).toHex(),
+        templateHash: target.subarray(64, 96).toHex(),
+        actionNode: new FrameReader(target.subarray(96), "payload").u32(),
+        positions: {
+          space: new FrameReader(target.subarray(100), "payload").u64(),
+          ...(target.length === 116
+            ? { user: new FrameReader(target.subarray(108), "payload").u64() }
+            : {}),
+        },
+      };
       return {
         ...route,
         kind: "review",
         requestId,
         space: fixed(2).toHex(),
         verbId: new FrameReader(fixed(3, 4), "payload").u32(),
-        instance: fixed(4).toHex(),
+        instance: target.subarray(0, 32).toHex(),
+        ...(action ? { action } : {}),
       };
     }
     return {

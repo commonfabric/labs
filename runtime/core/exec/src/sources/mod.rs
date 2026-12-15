@@ -64,7 +64,13 @@ impl Access<'_> {
             .ok_or(Refusal::InvalidInput)?
             .ty;
         let mut observation = cfc::membership(self.world, row.relation, self.labels)?;
-        let data = self.world.rows.get(row);
+        let data = match self.world.references.get(row) {
+            Some(read) => Some(read.get(self.session).map_err(|reason| match reason {
+                commonfabric_core_ir::plan::UnavailableReason::Syncing => Refusal::Missing,
+                _ => Refusal::Refused,
+            })?),
+            None => self.world.rows.get(row),
+        };
         if let Some((source, column)) = self.world.positions.get(&(row.clone(), *field)) {
             let text = self
                 .world
@@ -254,6 +260,23 @@ pub struct Window<'a, 'w> {
 }
 
 impl Window<'_, '_> {
+    /// A guarded listing keeps one outcome per occurrence. Strict consumers
+    /// combine the same outcomes before running a filter, order or aggregate.
+    pub fn reference_results(&mut self, field: FieldId, rows: &[Id]) -> Vec<Outcome<Datum>> {
+        rows.iter()
+            .map(|&id| {
+                let link = self
+                    .field(id, field)
+                    .map_err(|fault| self.access.unavailable(fault))?;
+                self.follow(&link).map_err(|fault| {
+                    let mut result = self.access.unavailable(fault);
+                    result.label = link.label;
+                    result
+                })
+            })
+            .collect()
+    }
+
     fn project(
         &mut self,
         rows: &[Id],
@@ -316,9 +339,12 @@ impl Columns for Window<'_, '_> {
     }
 
     fn references(&mut self, field: FieldId, rows: &[Id]) -> Outcome<Vec<Datum>> {
-        self.project(rows, |reader, id| {
-            let link = reader.field(id, field)?;
-            reader.follow(&link)
-        })
+        let results = self.reference_results(field, rows);
+        if let Some(reason) =
+            Unavailable::first(results.iter().filter_map(|r| r.as_ref().err().cloned()))
+        {
+            return Err(reason);
+        }
+        results.into_iter().collect()
     }
 }

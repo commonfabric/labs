@@ -1,0 +1,113 @@
+{
+  "call": "run_c1:resp_c1:0",
+  "session": "ses_91c2",
+  "run": "run_c1",
+  "ceiling": {
+    "confidentiality": [],
+    "integrity": []
+  },
+  "conversation": {
+    "confidentiality": [],
+    "integrity": []
+  },
+  "evidence": [
+    {
+      "source": "prompt",
+      "influence": {
+        "role": "direct-command",
+        "kernel_name": "harness",
+        "surface": "console",
+        "subject": "did:key:z6MkAda",
+        "event_id": null,
+        "slot_digest": [
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17,
+          17
+        ],
+        "value_digest": [
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34,
+          34
+        ],
+        "snapshot_digest": null,
+        "target_path": null
+      },
+      "label": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": [
+          {
+            "authored_by": {
+              "sender": "did:key:z6MkAda"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "delegate": "run_1:resp_3:0",
+  "deadline": 1797238827000
+}

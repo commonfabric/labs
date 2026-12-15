@@ -6,16 +6,17 @@
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 as hkdfHash } from "@noble/hashes/sha2.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
-import { base58btc } from "multiformats/bases/base58";
 
 import { sha256 } from "@commonfabric/content-hash";
+
+import { didFromDigest, parseDid } from "@commonfabric/identity/peer";
+export { didFromDigest, parseDid };
 
 const utf8 = new TextEncoder();
 const domain = "commonfabric/identity/";
 const reserved = utf8.encode(domain);
 const keyLength = 1952;
 const peer2 = "did:peer:2";
-const peer3 = "did:peer:3";
 
 /** Byte length of a public key followed by a pure ML-DSA-65 signature. */
 export const PRINCIPAL_SIGNATURE_LENGTH = keyLength + 3309;
@@ -79,26 +80,6 @@ export function didPeer2(publicKey: Uint8Array) {
   }
   const tagged = BigInt("0x9124" + publicKey.toHex());
   return peer2 + ".Vz" + digits(tagged, powers.length - 1).replace(/^1+/, "");
-}
-
-/** Formats the compact principal digest as a canonical peer method 3 DID. */
-export function didFromDigest(digest: Uint8Array) {
-  if (digest.length !== 32) {
-    throw new RangeError("Invalid principal digest length");
-  }
-  return peer3 + base58btc.encode(Uint8Array.of(0x12, 0x20, ...digest));
-}
-
-/** Returns the digest only for a canonical ML-DSA-65 principal or space. */
-export function parseDid(did: string) {
-  if (
-    typeof did !== "string" || did.length !== 57 ||
-    !/^did:peer:3zQm[1-9A-HJ-NP-Za-km-z]{44}$/.test(did)
-  ) return;
-  const hash = base58btc.decode(did.slice(peer3.length));
-  if (hash.length !== 34 || hash[0] !== 0x12 || hash[1] !== 0x20) return;
-  const digest = hash.slice(2);
-  if (didFromDigest(digest) === did) return digest;
 }
 
 /** Computes the identifier from the peer method 2 suffix beginning with .V. */

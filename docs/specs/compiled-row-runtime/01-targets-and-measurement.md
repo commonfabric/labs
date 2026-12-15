@@ -185,6 +185,82 @@ Taken on the "A shared note" workload: a text of 100,000 characters with
   at 1,000, 100,000, and 1,000,000 characters and at 0, 200, and 5,000
   comments (STORE-80, DATA-86).
 
+## Large-store targets
+
+A space that mirrors a store kept elsewhere holds far more rows and far more
+text than the other workloads. A large personal mail store is 215,000
+messages with 1.6 GB of body text, and the design size is 1,000,000 messages
+with 10 GB of text in one space. These targets state that the server targets
+hold at that size, and add what only a store of that size is held to: a bulk
+write, the memory the server holds, and the size on disk. They are taken on
+the "A mirrored store" workload and measured like the server targets.
+Today's runtime holds no such store, so they have floors and no control
+(TGT-16).
+
+Each row holds at 215,000 messages and at 1,000,000 messages.
+
+| Operation | Median | p95 |
+| --- | --- | --- |
+| Read a 50-row window of a collection in a stored order: the 50 newest messages | 0.1 ms | 0.4 ms |
+| Read a 50-row window of the rows that hold one value of a field, in a stored order: the newest messages of one sender | 0.1 ms | 0.4 ms |
+| One event that creates a row, or that changes a row it finds by the value of a field, through the durable commit | 1.5 ms | 4.0 ms |
+| Wake the space from parked on disk, and return the first of these windows | 15 ms | 40 ms |
+| A 50-row window of a text search for three words, at 100,000 messages | 8 ms | 20 ms |
+| The same search at 215,000 and at 1,000,000 messages | Twice its floor | Twice its floor |
+
+The rows of the next table are bounds. The 95th percentile of the samples
+holds each bound that is a time.
+
+| What is bounded | Bound |
+| --- | --- |
+| Read the newest row for each value of a field, as a 50-row window in the order of those rows: the newest message of each of the 50 most recent conversations | 5 ms |
+| A new row, from the admission of the event that creates it until the frame that holds it is handed to a subscriber's socket | 10 ms |
+| A bulk write of rows with their text | At least 400 messages and 3 MB of text a second, which writes 215,000 messages in 10 minutes. The rate over the last tenth of the rows is at least half the rate over the first tenth. |
+| What one event of a bulk write carries | At least 1,000 rows or 8 MB |
+| The memory the server holds for the space while one session subscribes to the list of conversations and to one conversation | 200 MB |
+| The size of the space's files, as a multiple of the bytes of text the space holds | 3. A design may take up to 5 where the record states the time the larger size buys. |
+| One text value | At least 1 MiB |
+| A bound of the server that a request reaches | The request is refused with the bound's name and its value, and the space answers the next request ([Invocation and outcomes](20-invocation-and-outcomes.md#what-an-outcome-holds)) |
+
+Conditions:
+
+- The conditions of the server targets hold. CFC is enforced on every path,
+  every committing path syncs, and every row of the store is written by the
+  workload's own verbs (TGT-14).
+- Every figure is taken at 1,000, 10,000, 100,000, 215,000, and 1,000,000
+  messages with their bodies. For every figure but the text search, the
+  largest of the five is at most twice the smallest (TGT-42), and the rows
+  read and the pages read are printed beside the figure and are equal at
+  the five sizes.
+- The text search gives its best rows up to the bound of
+  [SEARCH-44](15-search.md), with the rows and the scores that scoring the
+  rows SEARCH-46 names gives: every match, or a bounded number of the matches
+  where more match than its bound. Where the query holds a word that few rows
+  hold, the engine may leave the lists of the other words unread past the rows
+  that word names (SEARCH-45). Where every word is in most rows, it scores no
+  more rows than the bound of SEARCH-46, and it reads each word's list once to
+  count the rows that hold the word, so that part of its work grows with the
+  store. Its figure is held at each size to twice its floor at that size. The
+  rows that match and the entries of the index read are printed beside it, and
+  the entries read are those of the query's words in the parts the viewer
+  reads.
+- A read figure is also taken by a row client in another process on the same
+  machine. That figure has an endpoint of its own (TGT-2), and it is at most
+  twice its floor plus 1 ms.
+- The memory is the resident memory of a server process that holds this one
+  space, less that of the same process holding an empty space, taken from
+  outside the engine (TGT-33).
+- The bulk write is timed by one client that sends each event when the
+  outcome of the one before it arrives, from the first event sent to the
+  last outcome received.
+
+The other workloads stop at 10,000 rows, and a search at 100,000. A store of
+a million rows is the case in which an evaluation that loads a relation, or
+that passes over it, misses every figure above while meeting the figures at
+10,000 rows. These targets are what makes an index the only acceptable
+answer to a window, a lookup by a value, and a search, and what bounds the
+server's memory by what is read and not by what is stored.
+
 ## What the end-to-end budgets leave
 
 At 50 ms per round trip, most of each budget is network time, so the number of
@@ -272,6 +348,7 @@ name.
 | A shared note | One Markdown text of 100,000 characters in space scope, edited by five people at once through the code editor, with 200 comments that each hold a range and a thread of replies, a list of the comments beside the text, and a verb that appends a line while people type | The shared-text targets |
 | Chat extensions | [Module 16](16-chat-extensions-workload.md): a chat whose source names no message kind and no reaction kind, with ten message kinds, an eleventh compiled while it is open, reaction kinds passed as pattern references between two chats, and a note edited by several people at once, at 1,000 and 10,000 messages | None of its own. It passes or fails on counts and observations. |
 | A search | The Topics board's topics at 10,000 and 100,000, with bodies of about 200 words, searched by words over titles and bodies and by meaning | The search targets |
+| A mirrored store | A mail connector's store mirrored into one space: one row for each message, with its conversation, its sender, its subject, a snippet, its time, and its body, at 1,000, 10,000, 100,000, 215,000, and 1,000,000 messages. The bodies average 7.3 KB to 215,000 messages, which is 1.6 GB of text there, and 10 KB at 1,000,000, which is 10 GB. A connector appends messages in batches and sends changed messages again by their key. A reader subscribes to the 50 newest messages, to one conversation, and to the newest message of each of the 50 most recent conversations, and searches the subjects, bodies, and senders. About one message in eight joins one of the 5,000 most recent conversations and the others start one, and a sender is drawn from 3,000 so that the most frequent holds about one message in nine. The data is generated from a seed and no real store is read. | The large-store targets |
 
 ## How a figure is taken
 
@@ -384,6 +461,13 @@ benchmark, a pull request, or a document.
 - **TGT-39. Seeded values agree with each other.** Where seed data holds two
   encodings of one value, such as a time as text and as a count, both are
   computed from one source value.
+- **TGT-42. A figure stated at several sizes is reported at each.** The
+  results table has one row for each size, with the figure, its counts of
+  work, and its floor at that size, and it prints the ratio of the largest
+  figure to the smallest. A figure taken only at the smallest size, or only
+  at the largest, is not a figure for the target. Each size is a store
+  written to that size by the workload's own verbs, and not a larger store
+  read in part.
 
 ## Controls
 
@@ -416,8 +500,12 @@ transaction with one sync.
   95th percentile in the native build and, for what a browser does, in the
   WebAssembly build. A target that combines operations, such as a cold open
   or a read across servers, has as its floor a stated sum of the floors of
-  its parts and of its injected round trips. The implementation plan holds
-  the table that maps every target to its floors.
+  its parts and of its injected round trips. A floor for a rate, for
+  memory, or for a size on disk is one figure at each size it is stated at.
+  A target that bounds a size or a count the engine accepts, such as what
+  one event carries, has no floor: a test asserts it. The implementation
+  plan holds the table that maps every target to its floors, and it names
+  each target that has none.
 - **TGT-19.** Every engine figure is printed beside its floor.
 - **TGT-20.** An engine figure more than five times its floor is investigated
   before anything is built on it. A target missed while its counts of work
@@ -522,8 +610,10 @@ plan says which milestone each condition closes.
   under the stated conditions. The targets across servers need a second
   server host, which is built later than the rest. They are decided at the
   gate of the milestone that builds it, and nothing that depends on a
-  second server is built before that gate holds. Every other target is
-  decided at the plan's Gate A.
+  second server is built before that gate holds. The large-store targets
+  are decided at the gate of
+  [the large-store lane](../../plans/compiled-row-runtime/large-store-lane.md).
+  Every other target is decided at the plan's Gate A.
 - Each target holds as unrelated history grows by a factor of ten and of one
   hundred with the visible window fixed.
 - Every count of work holds under TGT-21.
@@ -589,7 +679,8 @@ separately.
 
 - **T-TGT-1.** The results script runs every benchmark at one commit and
   writes one table. It fails if a row lacks a floor or its stated sum of
-  floors, a control where one exists, or its counts.
+  floors, a control where one exists, or its counts. A row for a target
+  that TGT-18 gives no floor names the test that asserts it.
 - **T-TGT-2.** For each read benchmark, the harness asserts that the sample
   set contains first reads, reads after a write, and reads by another viewer,
   and reports them separately.
@@ -627,6 +718,21 @@ separately.
   the two runs differ in their events, their endpoint, their authorization
   checks, or their sync calls. Each figure is printed with the hardware it
   was taken on and whether its sync reached stable media.
+- **T-TGT-14. Sizes.** The benchmark of each target that is stated at
+  several sizes writes a store of each size through the workload's verbs,
+  reads back the number of rows and the bytes of text it holds, and fails
+  when either is below what the row states. For a target held to a ratio,
+  it fails when the ratio of TGT-42 passes the target's bound, and when
+  the rows read or the pages read differ between two sizes. A variant
+  whose window is answered by a pass over the relation makes it fail. For
+  the text search, it fails at any size where the figure passes twice its
+  floor, or where the search reads an entry of the index that is not an
+  entry of one of the query's words. For the rows that bound a size or a
+  count, it sends one event of 1,000 rows and one of 8 MB, and stores and
+  reads back one text value of 1 MiB, and fails when any of them is
+  refused. It sends a request past a bound, and fails when the refusal
+  lacks the bound's name or its value, or when the next request is not
+  answered.
 
 ## Open questions
 

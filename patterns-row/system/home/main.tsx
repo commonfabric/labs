@@ -8,6 +8,7 @@ import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
 import { InboxNotice, NoteCard, SpaceDetails, TaskCard } from "./cards.tsx";
 import {
   acceptOffer,
+  acknowledgeSpaceAct,
   addFavorite,
   addJournalEntry,
   addSpace,
@@ -45,6 +46,7 @@ import {
   selectTab,
   setRetired,
   setUrl,
+  startSpaceAct,
   toggleTask,
 } from "./model.ts";
 
@@ -83,9 +85,17 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const activeOffers = state.offers.filter((row) =>
     viewer === state.owner && !state.choices.some((c) => c.delivery === row)
   );
+  const first = viewer !== state.owner || state.defaultProfile !== ""
+    ? undefined
+    : state.profiles.find((row) => !row.retired);
+  const profileName = state.defaultProfile !== ""
+    ? state.defaultProfile
+    : first === undefined
+    ? ""
+    : first.name;
   return {
-    profile: viewer === state.owner && state.defaultProfile !== ""
-      ? { principal: viewer, name: state.defaultProfile }
+    profile: viewer === state.owner && profileName !== ""
+      ? { principal: viewer, name: profileName }
       : undefined,
     spaces: state.spaces.filter((row) =>
       viewer === state.owner && row.membershipId !== ""
@@ -95,6 +105,13 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
       name: row.name,
       role: row.role,
     })),
+    startSpaceAct: startSpaceAct(state),
+    acknowledgeSpaceAct: acknowledgeSpaceAct(state),
+    pendingSpaceActs: state.spaceActs.filter((row) =>
+      viewer === state.owner && !row.complete
+    ).map((row) => ({ runId: row.runId, proposal: row.proposal })),
+    spaceActReceipts: state.receipts.filter(() => viewer === state.owner)
+      .map((row) => ({ runId: row.runId, step: row.step })),
     pendingRuns: state.protocolRuns.filter((row) =>
       viewer === state.owner && !row.complete
     ).map((row) => ({
@@ -390,7 +407,6 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                 {state.tab === "favorites" && (
                   <section style="padding:20px 24px">
                     <h2 style="font-size:19px;margin:0 0 12px">Favorites</h2>
-                    {state.favorites.length === 0 && <p>No favorites yet.</p>}
                     <cf-input
                       aria-label="Tag"
                       placeholder="Tag"

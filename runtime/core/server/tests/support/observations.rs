@@ -940,3 +940,94 @@ async fn t_client_20_and_23_host_keyed_label_redaction() {
         server.stop().await;
     }
 }
+
+#[tokio::test]
+async fn t_client_20_and_89_redaction_follows_the_person_across_sessions_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    commit(
+        &mut owner,
+        target,
+        20,
+        SpaceVerb::Grant(person(3), Role::Owner),
+    )
+    .await;
+    let (lock, _) = install(&mut owner, target).await;
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let mut request = instantiate(target, &lock, Default::default());
+    let alice = created(&invoke(&mut owner, request.clone()).await);
+    request.client_event_id = vec![3; 32];
+    let bob = created(&invoke(&mut owner, request).await);
+    server.stop().await;
+
+    // Each viewer sees their own atom and exactly one hidden atom.
+    let hidden = Atom::User(did(&id(4)));
+    {
+        let mut store = Store::open(
+            sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite"),
+        )
+        .unwrap();
+        let mut labels = LabelStore::open(&store).unwrap();
+        for (instance, viewer) in [(alice, 1), (bob, 3)] {
+            let label = Label {
+                confidentiality: vec![vec![Atom::User(did(&id(viewer))), hidden.clone()]],
+                ..Default::default()
+            };
+            let class = labels
+                .write(&mut store, |tx| tx.intern_class(label))
+                .unwrap();
+            store
+                .write(|w| {
+                    w.label_instance(
+                        commonfabric_core_ir::identity::Id::from_bytes(instance),
+                        class,
+                    )
+                })
+                .unwrap();
+        }
+    }
+    let mut previous = None;
+    for _ in 0..2 {
+        let server = Server::start(dir.path(), 99).await;
+        let mut root = server.connect(1).await;
+        let mut delegated = agent(&server, false).await;
+        let mut other = server.connect(3).await;
+        let mut commitments = Vec::new();
+        for (socket, instance, viewer) in [
+            (&mut root, alice, 1),
+            (&mut delegated, alice, 1),
+            (&mut other, bob, 3),
+        ] {
+            let describe = Describe {
+                request_id: 1,
+                space: target.0,
+                instance,
+            };
+            let bytes = exchange(socket, describe.encode().unwrap()).await;
+            let label = Described::decode(&bytes).unwrap().existence.unwrap().label;
+            let [clause] = label.confidentiality.as_slice() else {
+                panic!("{label:?}")
+            };
+            assert_eq!(clause.len(), 2);
+            assert!(clause.contains(&Atom::User(did(&id(viewer)))));
+            commitments.push(
+                clause
+                    .iter()
+                    .find_map(|atom| match atom {
+                        Atom::Redacted { digest } => Some(*digest),
+                        _ => None,
+                    })
+                    .unwrap(),
+            );
+        }
+        assert_eq!(commitments[0], commitments[1]);
+        assert_ne!(commitments[0], commitments[2]);
+        if let Some(prior) = previous {
+            assert_eq!(commitments, prior);
+        }
+        previous = Some(commitments);
+        server.stop().await;
+    }
+}

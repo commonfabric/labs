@@ -281,20 +281,16 @@ impl Resolver<'_> {
                     }
                 }
                 if let Some(row) = row
-                    && let Some(hash) = s.instance_plan(key.lineage)?
+                    && let Some((hash, plan)) = crate::exec_core::plan_for_row(s, key, &row)?
                 {
-                    return Ok(Some((key, row, hash)));
+                    return Ok(Some((key, row, hash, plan)));
                 }
             }
             Ok(None)
         })?;
-        let Some((key, row, hash)) = row else {
+        let Some((key, row, hash, plan)) = row else {
             return Ok(None);
         };
-        let Some(bytes) = reader.read(|s| s.plan_bytes(hash))? else {
-            return Ok(None);
-        };
-        let plan = decode_executable(&bytes)?;
         let Some(relation) = plan.relations.get(&key.relation) else {
             return Ok(None);
         };

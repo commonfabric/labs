@@ -99,6 +99,10 @@ named features.
   that the two sides compare to decide compatibility. The fixed header of a
   frame and the name of the transport's subprotocol identify the encoding of
   CONN-2. They are the same for every feature and are not such a number.
+  The optional `lock-edits` feature allows a client to confirm declaration
+  renames and retirements on a source save or preview in lock update mode.
+  The client checks the offers in `welcome` before sending those decisions,
+  including on replay.
 - **CONN-6.** Every message is preceded by its kind and its length, and
   ends with a list of fields that each carry a tag and a length. A
   decoder skips a kind and a field it does not know. A sender does not
@@ -150,6 +154,8 @@ after `open`, and the server reads them only after it has sent `welcome`.
   expiry, a nonce for renewal, the retry window
   ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again)), the
   limits the server applies to the session (the largest message, the
+  largest event and the largest value of
+  [CALL-30](20-invocation-and-outcomes.md#what-an-outcome-holds), the
   largest window, and the rates of
   [SERVER-24](11-server-host.md#the-sequencers-queue)), a keyed token for
   requests outside the socket (CONN-13), and a signature by the

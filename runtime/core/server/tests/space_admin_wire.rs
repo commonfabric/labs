@@ -645,11 +645,12 @@ async fn installed_verbs_use_their_declared_roles() {
     const DECLARED: &str = r#"
 import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State = {items:Default<{title:string}[],[]>};
-import type {AdmitsSender} from '@commonfabric/pattern-language';
+import type {AdmitsSender,RequiresOwner} from '@commonfabric/pattern-language';
+const manage = handler<RequiresOwner<{}>,State>((_,s)=>{s.items.push({title:"managed"});});
 const add = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"sent"});});
 const edit = handler<{},State>((_,s)=>{s.items.push({title:"edited"});});
 export const List = pattern((s:PatternState<State>)=>({
-  edit:edit(s),add:add(s),count:s.items.length
+  manage:manage(s),edit:edit(s),add:add(s),count:s.items.length
 }));
 "#;
     let dir = tempfile::tempdir().unwrap();
@@ -721,6 +722,34 @@ export const List = pattern((s:PatternState<State>)=>({
         m.handler = export(name).id;
         m
     };
+    // T-SHARE-13. Description and admission use the same installed requirement.
+    assert_eq!(export("manage").requirements, ["owner"]);
+    commit(
+        &mut owner,
+        target,
+        7,
+        SpaceVerb::Grant(person(3), Role::Writer),
+    )
+    .await;
+    let mut writer = server.connect(3).await;
+    let description = Described::decode(&exchange(&mut writer, describe.clone()).await).unwrap();
+    let verb = description
+        .exports
+        .iter()
+        .find(|v| v.name == "manage")
+        .unwrap();
+    assert_eq!(
+        verb.callable,
+        Some(commonfabric_core_abi::describe::Callable::DoesNotMeet)
+    );
+    assert!(
+        matches!(&invoke(&mut writer, call(8,"manage")).await.outcomes[0].kind,
+        Outcome::Refused{reason} if reason.class() == ReasonClass::Policy)
+    );
+    assert!(matches!(
+        invoke(&mut owner, call(9, "manage")).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
     let scope = Scope {
         role: Ceiling::Reader,
         reads: Some(vec![]),
@@ -1960,6 +1989,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: commonfabric_core_compiler::LockMode::Init,
         limits: Default::default(),
     });
@@ -3036,3 +3066,46 @@ async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_one
 
 #[path = "support/harness.rs"]
 mod harness;
+
+#[tokio::test]
+async fn t_xspace_15_revoked_unknown_and_deleted_spaces_refuse_in_equal_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let mut reader = server.connect(2).await;
+    commit(
+        &mut owner,
+        target,
+        1,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    subscribe(&mut reader, target, 2).await;
+    commit(&mut owner, target, 2, SpaceVerb::Revoke(person(2))).await;
+    let _ended = receive(&mut reader).await;
+    // Compare the same session sequence number for each first request.
+    let mut reader = server.connect(2).await;
+    let revoked = exchange(&mut reader, subscription(target.0, target.1, 2)).await;
+    assert!(matches!(
+        ServerMessage::decode(&revoked),
+        Ok(ServerMessage::Refusal(_))
+    ));
+    assert_eq!(
+        revoked,
+        exchange(
+            &mut server.connect(2).await,
+            subscription(id(11), target.1, 2)
+        )
+        .await
+    );
+    commit(&mut owner, target, 3, SpaceVerb::Delete(target.0)).await;
+    assert_eq!(
+        revoked,
+        exchange(
+            &mut server.connect(2).await,
+            subscription(target.0, target.1, 2)
+        )
+        .await
+    );
+    server.stop().await;
+}

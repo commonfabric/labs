@@ -37,6 +37,9 @@ impl Machine<'_, '_, '_> {
     }
 
     pub(super) fn row(&self, key: &RowKey) -> Option<&Row> {
+        if let Some(target) = self.environment.world.references.get(key) {
+            return target.get(self.environment.session).ok();
+        }
         match self.overlay.rows.get(key) {
             Some(row) => row.as_ref(),
             None if self.environment.in_scope(key) => self.environment.world.rows.get(key),
@@ -79,6 +82,11 @@ impl Machine<'_, '_, '_> {
     fn observe_existence(&mut self, key: &RowKey, link: &Datum) -> Step<()> {
         let label = self.link_label(key, link)?;
         self.use_read_label(&label)?;
+        if let Some(target) = self.environment.world.references.get(key) {
+            target
+                .get(self.environment.session)
+                .map_err(|_| Failure::read_refused())?;
+        }
         let last_existence = self
             .row(key)
             .map(|row| &row.existence)
@@ -728,7 +736,13 @@ impl Machine<'_, '_, '_> {
             if !creating
                 && column
                     .write_ceiling
-                    .and_then(|id| self.plan.policies[&id].condition(atom_kind::HANDLER))
+                    .and_then(|id| {
+                        self.plan.policies[&id]
+                            .condition(atom_kind::HANDLER)
+                            .or_else(|| {
+                                self.plan.policies[&id].condition(atom_kind::REVIEWED_HANDLER)
+                            })
+                    })
                     .is_none()
             {
                 // A vacuously satisfied conjunction names no writer.
@@ -737,6 +751,17 @@ impl Machine<'_, '_, '_> {
             }
             evidence.push(claim);
         }
+        // Only an intact reference carries the upload witness. Derived
+        // strings and numbers pass through the ordinary integrity join.
+        fn collect_files(value: &Value, evidence: &mut Vec<IntegrityAtom>) {
+            if let Value::Blob(file) = value {
+                evidence.extend(crate::runtime::file_evidence(file));
+            }
+            for child in value.children() {
+                collect_files(&child.value, evidence);
+            }
+        }
+        collect_files(&datum.value, &mut evidence);
         if evidence.is_empty() {
             return Ok(());
         }
@@ -782,8 +807,20 @@ impl Machine<'_, '_, '_> {
                 let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
                     return false;
                 };
-                atom.kind == atom_kind::HANDLER
+                matches!(atom.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER)
                     && self.handler.is_some_and(|id| {
+                        if atom.kind == atom_kind::REVIEWED_HANDLER {
+                            #[cfg(target_arch = "wasm32")]
+                            return false;
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if !self.environment.session.permits_template(
+                                self.environment.plan().hash(),
+                                id,
+                                self.ingress,
+                            ) {
+                                return false;
+                            }
+                        }
                         let artifact = self.environment.plan().hash().0;
                         u32::try_from(*value).is_ok_and(|symbol| {
                             authorize_write(
@@ -1016,6 +1053,9 @@ impl Machine<'_, '_, '_> {
             | Change::MoveAfter(key, _) = &entry.change
             {
                 let relation = &self.plan.relations[&key.relation];
+                if world.references.contains_key(key) {
+                    return Err(Failure::read_refused());
+                }
                 self.conditions(key, relation.policies.authorized_writers)?;
                 if relation
                     .policies
@@ -1027,10 +1067,12 @@ impl Machine<'_, '_, '_> {
                 }
                 if matches!(entry.change, Change::Remove(_)) {
                     for (&field, column) in &relation.fields {
-                        if column
-                            .write_ceiling
-                            .is_some_and(|id| self.plan.policies[&id].has_write_conditions())
-                        {
+                        if column.write_ceiling.is_some_and(|id| {
+                            self.plan.policies[&id].has_write_conditions()
+                                || self.plan.policies[&id]
+                                    .condition(atom_kind::REVIEWED_HANDLER)
+                                    .is_some()
+                        }) {
                             self.conditions(key, column.write_ceiling)?;
                             if !self.writer_allowed(&Destination::Field(key.relation, field)) {
                                 return Err(Failure::write_refused(&entry.site));

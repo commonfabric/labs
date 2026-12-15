@@ -1,0 +1,5 @@
+{
+  "class": "gateway",
+  "boundary": "gateway",
+  "message": "The gateway refused the credential."
+}

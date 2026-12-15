@@ -311,14 +311,10 @@ pub(super) fn inventory(
     }
     // A reference shares the relation of its collection even when the
     // referring field comes first. A standalone row owns a separate scope.
-    let mut known = Set::new();
-    for row in rows.values() {
-        if let Some(key) = &row.key
-            && !known.insert(key.clone())
-        {
-            return Err("ambiguous collection for a row type".into());
-        }
-    }
+    let mut known = rows
+        .values()
+        .filter_map(|row| row.key.clone())
+        .collect::<Set<_>>();
     // A named record used only inside another row (for example an audit
     // payload) is inline. Collections and standalone bindings establish
     // identity. References to them share a single durable type.
@@ -664,8 +660,10 @@ impl Lower<'_, '_> {
         };
         let mut alternatives = Set::new();
         for writer in writers {
-            let Ty::Writer(key) = writer else {
-                return Err(fail());
+            let (key, kind) = match writer {
+                Ty::Writer(key) => (key, atom_kind::HANDLER),
+                Ty::ReviewedWriter(key) => (key, atom_kind::REVIEWED_HANDLER),
+                _ => return Err(fail()),
             };
             let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
                 return Err(fail());
@@ -674,8 +672,11 @@ impl Lower<'_, '_> {
                 .handlers
                 .get(&(key.0.clone(), call.span.start))
                 .ok_or_else(fail)?;
+            if kind == atom_kind::REVIEWED_HANDLER {
+                self.plan.interface.reviewed_writers.insert(*handler);
+            }
             alternatives.insert(PolicyAtom {
-                kind: atom_kind::HANDLER,
+                kind,
                 parameters: vec![AtomParameter::Int {
                     value: i64::from(handler.0),
                 }],
@@ -1017,6 +1018,7 @@ impl Lower<'_, '_> {
             Ty::Bytes => TypeDef::Bytes,
             Ty::Int => TypeDef::Int,
             Ty::Principal => TypeDef::Principal,
+            Ty::Blob => TypeDef::Blob,
             _ => {
                 return Err(Error::error(
                     &self.graph.request.entry,
@@ -1042,6 +1044,11 @@ impl Lower<'_, '_> {
                 }
             }
         }
+        // A row reference names one storage relation. If two collections
+        // share a declaration, only a value from a particular collection
+        // identifies the relation. A bare use of the type is a record.
+        let mut reserved = Map::new();
+        let mut ambiguous = Set::new();
         // Reserve row indices first so recursive edges terminate at a reference.
         for row in &rows {
             if let Some(key) = &row.key {
@@ -1050,8 +1057,18 @@ impl Lower<'_, '_> {
                 self.plan.types.push(TypeDef::FunctionLocal {
                     ty: commonfabric_core_ir::plan::FunctionType::Null,
                 });
-                self.row_types.insert(key.clone(), (id, row.fields.clone()));
+                reserved.insert(row.path.clone(), id);
+                if self
+                    .row_types
+                    .insert(key.clone(), (id, row.fields.clone()))
+                    .is_some()
+                {
+                    ambiguous.insert(key.clone());
+                }
             }
+        }
+        for key in ambiguous {
+            self.row_types.remove(&key);
         }
         // Install referenced schemas before any input that uses them.
         let mut rows = rows;
@@ -1169,8 +1186,7 @@ impl Lower<'_, '_> {
             let definition = TypeDef::Row {
                 fields: fields.iter().map(|(&id, d)| (id, d.ty.clone())).collect(),
             };
-            let row_type = if let Some(key) = &row.key {
-                let id = self.row_types[key].0;
+            let row_type = if let Some(&id) = reserved.get(&row.path) {
                 self.plan.types[id.0 as usize] = definition;
                 id
             } else {

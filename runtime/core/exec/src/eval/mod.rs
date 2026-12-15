@@ -309,7 +309,9 @@ impl<'a> Evaluator<'a> {
                 .cloned()
                 .ok_or(Refusal::Refused),
             LabelExpr::Context { value } => match value {
-                ContextValue::Principal => Ok(self.session.principal_label()),
+                ContextValue::Principal | ContextValue::SessionKey => {
+                    Ok(self.session.principal_label())
+                }
                 ContextValue::Time => Ok(labels.public()),
                 _ => self
                     .world
@@ -700,7 +702,9 @@ impl<'a> Evaluator<'a> {
             && !matches!(
                 self.plan.types[def.ty.0 as usize],
                 TypeDef::Reference {
-                    kind: RefKind::Instance { .. } | RefKind::Verb { .. }
+                    kind: RefKind::Instance { .. }
+                        | RefKind::Verb { .. }
+                        | RefKind::PatternRef { .. }
                 }
             )
         {

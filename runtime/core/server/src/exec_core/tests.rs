@@ -2,6 +2,7 @@
 
 use super::{fixture, fixture::*, *};
 use crate::protocol::ViewWindow as WireWindow;
+use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::Window;
 
 fn write(dir: &std::path::Path, plan: &ExecutablePlan) -> PlanHash {
@@ -9,6 +10,53 @@ fn write(dir: &std::path::Path, plan: &ExecutablePlan) -> PlanHash {
     let path = dir.join(format!("{}.plan", crate::auth::hex(&hash.0)));
     std::fs::write(path, encode_executable(plan).unwrap()).unwrap();
     hash
+}
+
+#[test]
+fn standalone_projection_requires_the_deployment_key_and_matches_a_verified_session() {
+    use commonfabric_core_abi::session::{ClientKind, Open};
+    let host = SigningKey::from_seed(&[99; 32]);
+    let viewer = SigningKey::from_seed(&[1; 32]);
+    let actor = ActingSession {
+        id: SessionId(1),
+        principal: PrincipalId(viewer.did().digest()),
+    };
+    let mut core = ExecSpaceCore::new(
+        Default::default(),
+        vec![actor.principal],
+        Default::default(),
+    );
+    let project = |core: &ExecSpaceCore| -> HostResult<Label> {
+        let expose = core
+            .bindings
+            .roots
+            .projection(actor, viewer.did().as_str())?;
+        Ok(expose(&private(&did(&[2; 32]))))
+    };
+    assert!(project(&core).is_err());
+    core.bind_deployment(&host);
+    let standalone = project(&core).unwrap();
+    assert!(matches!(
+        standalone.confidentiality[0][0],
+        Atom::Redacted { .. }
+    ));
+    core.route_roots([7; 32], Default::default(), Default::default());
+    assert!(project(&core).is_err());
+    let open = Open {
+        kind: ClientKind::Row,
+        understands: vec![],
+        requires: vec![],
+        client_nonce: [1; 16],
+        signing_key: viewer.did().to_string(),
+        signature: viewer.try_sign(b"challenge").unwrap().to_vec(),
+        chain: vec![],
+        scope: None,
+        client: None,
+    };
+    let verified =
+        crate::lifecycle::chain::verify_open(&host, &open, b"challenge", None, 1).unwrap();
+    core.authorities().insert(actor.id, verified);
+    assert_eq!(project(&core).unwrap(), standalone);
 }
 
 #[test]
@@ -66,6 +114,7 @@ fn opens_metadata_and_keeps_indexed_windows_out_of_the_relation_image() {
     };
     let seed = serde_json::from_value(serde_json::json!({"rows":[{"relation":0,"fields":{"0":42}},{"relation":57,"fields":{"0":12}}]})).unwrap();
     let mut core = ExecSpaceCore::new(plans, vec![actor.principal], seed);
+    core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
     let mut store = Store::open(dir.path().join("db")).unwrap();
     store
         .set_member(
@@ -106,7 +155,7 @@ fn opens_metadata_and_keeps_indexed_windows_out_of_the_relation_image() {
 }
 
 #[test]
-fn catalog_follows_hashes_and_mounted_interface_children_without_extra_roots() {
+fn catalog_follows_mounted_hashes_and_child_interfaces_without_extra_roots() {
     let dir = tempfile::tempdir().unwrap();
     let interface = InterfaceId(13);
     let contract = MinimumInterface {
@@ -116,27 +165,31 @@ fn catalog_follows_hashes_and_mounted_interface_children_without_extra_roots() {
         verbs: Default::default(),
         allow_skip: false,
     };
-    let grandchild = write(dir.path(), &fixture());
+    let mut provider = fixture();
+    provider
+        .interface
+        .provides
+        .insert(interface, contract.clone());
+    let grandchild = write(dir.path(), &provider);
     let mut child = fixture();
-    child.interface.provides.insert(interface, contract.clone());
+    child.interface.requires.insert(interface, contract);
     let site = SubPlanUseId(4);
     child.sub_plans.insert(
         site,
         SubPlanUse {
             site: SiteId([13; 32]),
-            target: SubPlanTarget::Plan { hash: grandchild },
+            target: SubPlanTarget::Reference { interface },
             mode: SubPlanMode::Once,
             bindings: Default::default(),
         },
     );
     let library = write(dir.path(), &child);
     let mut root = fixture();
-    root.interface.requires.insert(interface, contract);
     root.sub_plans.insert(
         site,
         SubPlanUse {
             site: SiteId([17; 32]),
-            target: SubPlanTarget::Reference { interface },
+            target: SubPlanTarget::Plan { hash: library },
             mode: SubPlanMode::Once,
             bindings: Default::default(),
         },
@@ -152,7 +205,7 @@ fn catalog_follows_hashes_and_mounted_interface_children_without_extra_roots() {
         ],
     };
     let hash = write(dir.path(), &root);
-    let assets = PlanAssets::catalog(dir.path(), hash, &[library]).unwrap();
+    let assets = PlanAssets::catalog(dir.path(), hash, &[grandchild]).unwrap();
     assert_eq!(
         assets.roots().map(|(&id, _)| id).collect::<Vec<_>>(),
         vec![hash]
@@ -177,7 +230,7 @@ fn catalog_follows_hashes_and_mounted_interface_children_without_extra_roots() {
         .path()
         .join(format!("{}.plan", crate::auth::hex(&grandchild.0)));
     std::fs::write(path, encode_executable(&root).unwrap()).unwrap();
-    assert!(PlanAssets::catalog(dir.path(), hash, &[library]).is_err());
+    assert!(PlanAssets::catalog(dir.path(), hash, &[grandchild]).is_err());
 }
 
 #[test]
@@ -312,6 +365,7 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
         serde_json::from_value(serde_json::json!({"rows":[{"relation":0,"fields":{"0":42}}]}))
             .unwrap();
     let mut core = ExecSpaceCore::new(plans, vec![actor.principal], seed);
+    core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
     let mut store = Store::open(dir.path().join("db")).unwrap();
     store
         .set_member(

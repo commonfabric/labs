@@ -13,6 +13,7 @@ impl<'a> Checker<'a, '_> {
         }
         match id.name.as_str() {
             "undefined" => Ok(T::Undefined),
+            "NaN" | "Infinity" => Ok(T::Number),
             "Math" | "JSON" | "Object" | "Array" | "Number" | "String" | "Boolean" | "BigInt" => {
                 Ok(T::Builtin(id.name.to_string()))
             }

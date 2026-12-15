@@ -55,10 +55,39 @@ pub(super) fn arguments(
             }
             EventArgument::Payload { name } => {
                 let value = gesture.payload.get(name).ok_or(Refusal::Refused)?;
-                let datum = crate::eval::constant_datum(value, &labels.public());
+                let wrap = |v| Datum::new(v, labels.public());
+                let datum = match value {
+                    GesturePayload::Literal(v) => crate::eval::constant_datum(v, &labels.public()),
+                    GesturePayload::Files(files) => wrap(Value::Array(
+                        files
+                            .iter()
+                            .map(|(file, code, name)| {
+                                wrap(Value::Record(PlanTable::from([
+                                    (
+                                        0,
+                                        wrap(Value::Upload(Box::new((file.clone(), code.clone())))),
+                                    ),
+                                    (1, wrap(Value::Text(name.clone()))),
+                                ])))
+                            })
+                            .collect(),
+                    )),
+                };
                 // A single-field record carries the scalar from a component event.
                 let plan = evaluator.plan().executable();
                 if let TypeDef::Row { fields } = &plan.types[binding.argument_row_type.0 as usize]
+                    && let Some(input) = fields.get(&field)
+                    && matches!(plan.types[input.ty.0 as usize], TypeDef::Principal)
+                {
+                    let Value::Text(did) = &*datum.value else {
+                        return Err(Refusal::Refused);
+                    };
+                    let text = String::from_utf16(&did.to_utf16()).map_err(|_| Refusal::Refused)?;
+                    commonfabric_core_identity::parse_mldsa65_did(&text)
+                        .map_err(|_| Refusal::Refused)?;
+                    Datum::new(Value::Principal(did.clone()), labels.public())
+                } else if let TypeDef::Row { fields } =
+                    &plan.types[binding.argument_row_type.0 as usize]
                     && let Some(input) = fields.get(&field)
                     && let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize]
                     && fields.len() == 1
@@ -150,7 +179,7 @@ pub(super) fn resolve(
 ) -> Result<Target, Refusal> {
     let mut read = |binding: &Binding| captured(binding, row, evaluator, labels, observed);
     match target {
-        EventBindingTarget::Handler { handler } => {
+        EventBindingTarget::Handler { handler } | EventBindingTarget::Reviewed { handler, .. } => {
             let mut values = Vec::new();
             for input in evaluator.plan().handlers[handler].state.values() {
                 values.push(read(&Binding::Input { input: *input })?);

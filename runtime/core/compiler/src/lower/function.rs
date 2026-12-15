@@ -45,6 +45,7 @@ pub(super) struct Frame {
     pub pure: bool,
     pub returns: Option<TypeId>,
     pub inline_callback: bool,
+    pub in_loop: bool,
     pub assigned: Set<LocalId>,
     pub ready: Set<InputId>,
 }
@@ -64,6 +65,7 @@ impl Frame {
             pure,
             returns: None,
             inline_callback: false,
+            in_loop: false,
             ready: Set::new(),
             assigned: Set::new(),
             env: Map::new(),
@@ -596,6 +598,28 @@ impl<'a> Lower<'a, '_> {
                     .slots
                     .get(name)
                     .ok_or_else(|| f.fail("missing collection binding"))?;
+                // A projection source runs before its guard. Keep private membership
+                // reads in the selected arm so other viewers never scan the rows.
+                // Loops share the projection snapshot across all iterations.
+                if !f.path.is_empty()
+                    && !f.in_loop
+                    && rel.policies.existence.is_some()
+                    && matches!(rel.source, RelationSource::Stored)
+                    && self.plan.inputs[&slot.input].wish.is_none()
+                    && let TypeDef::Array { element } = self.plan.types[v.ty.0 as usize]
+                {
+                    let ty = v.ty;
+                    let query = self.private_scan(slot.relation, element);
+                    return Ok(f.push(
+                        ty,
+                        Operation::Query {
+                            query,
+                            arguments: vec![],
+                            cardinality: Cardinality::Many,
+                        },
+                        trace,
+                    ));
+                }
                 return Ok(Value { trace, ..v.clone() });
             }
             f.branch.extend(trace.iter().cloned());
@@ -700,6 +724,7 @@ impl<'a> Lower<'a, '_> {
             LabelExpr::Dynamic,
         );
         self.sinks.push(Sink {
+            write: true,
             destination: Trace::new(),
             site: site.clone(),
             at: self.graph.error(&f.file, span, "D18", "unknown policy"),
@@ -823,12 +848,16 @@ impl<'a> Lower<'a, '_> {
                 }
                 Binding::ContextField(name) => {
                     let trace = Trace::from([self.influence(f, &name, s, None, true)]);
-                    if name == "issuer" {
+                    if matches!(name.as_str(), "issuer" | "sessionKey") {
                         let ty = self.ty(TypeDef::Principal);
                         return Ok(f.push(
                             ty,
                             Operation::Context {
-                                value: ContextValue::Principal,
+                                value: if name == "sessionKey" {
+                                    ContextValue::SessionKey
+                                } else {
+                                    ContextValue::Principal
+                                },
                             },
                             trace,
                         ));
@@ -909,6 +938,22 @@ impl<'a> Lower<'a, '_> {
                 _ => Err(f.fail("unsupported optional call")),
             },
             Expression::NewExpression(n) => self.construct(f, n),
+            Expression::Identifier(id)
+                if matches!(id.name.as_str(), "Infinity" | "NaN")
+                    && self.graph.symbol(&f.file, id).is_none() =>
+            {
+                Ok(self.literal(
+                    f,
+                    TypeDef::Number,
+                    Literal::Number {
+                        value: Number::new(if id.name == "NaN" {
+                            f64::NAN
+                        } else {
+                            f64::INFINITY
+                        }),
+                    },
+                ))
+            }
             Expression::NumericLiteral(n) => Ok(self.literal(
                 f,
                 TypeDef::Number,
@@ -952,6 +997,14 @@ impl<'a> Lower<'a, '_> {
                 },
             )),
             Expression::UnaryExpression(u) => {
+                if u.operator.as_str() == "-"
+                    && let Expression::BigIntLiteral(n) = u.argument.get_inner_expression()
+                {
+                    let value = format!("-{}", n.value)
+                        .parse()
+                        .map_err(|_| f.fail("expected a signed 64-bit integer"))?;
+                    return Ok(self.literal(f, TypeDef::Int, Literal::Int { value }));
+                }
                 let v = self.expr(f, &u.argument)?;
                 let operation = match u.operator.as_str() {
                     "!" => {
@@ -1245,6 +1298,7 @@ impl<'a> Lower<'a, '_> {
                     && matches!(
                         init,
                         Expression::NumericLiteral(_)
+                            | Expression::BigIntLiteral(_)
                             | Expression::BooleanLiteral(_)
                             | Expression::StringLiteral(_)
                     )
@@ -1313,6 +1367,7 @@ impl<'a> Lower<'a, '_> {
             pure: f.pure,
             returns: f.returns,
             inline_callback: f.inline_callback,
+            in_loop: f.in_loop,
             ready: f.ready.clone(),
             assigned: Set::new(),
         };
@@ -1611,6 +1666,7 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Bool
             | TypeDef::Enum { .. }
             | TypeDef::Principal
+            | TypeDef::Blob
             | TypeDef::Reference { .. }
                 if matches!(op, Comparison::Equal | Comparison::NotEqual) =>
             {
@@ -1618,6 +1674,8 @@ impl<'a> Lower<'a, '_> {
                     Operation::BoolEq { left, right }
                 } else if matches!(self.plan.types[a.ty.0 as usize], TypeDef::Reference { .. }) {
                     Operation::RefEq { left, right }
+                } else if self.plan.types[a.ty.0 as usize] == TypeDef::Blob {
+                    Operation::BlobEq { left, right }
                 } else if self.plan.types[a.ty.0 as usize] == TypeDef::Principal {
                     let set = f.push(
                         self.ty(TypeDef::Set { element: a.ty }),
@@ -1638,6 +1696,7 @@ impl<'a> Lower<'a, '_> {
                     Ok(eq)
                 }
             }
+            TypeDef::Int => Ok(f.push(ty, Operation::IntCompare { op, left, right }, trace)),
             TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
             _ => Err(f.fail("use a numeric or boolean comparison")),
         }
@@ -1993,12 +2052,13 @@ impl<'a> Lower<'a, '_> {
                         && v.kind == VariableDeclarationKind::Const
                         && let Expression::CallExpression(c) = e
                         && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
-                        && output
-                            .fields()
-                            .is_some_and(|fields| fields.contains_key("[UI]"))
-                        && self
-                            .applications
-                            .contains_key(&(f.file.clone(), c.span.start))
+                        && (self.sites.contains_key(&(f.file.clone(), c.span.start))
+                            || output
+                                .fields()
+                                .is_some_and(|fields| fields.contains_key("[UI]"))
+                                && self
+                                    .applications
+                                    .contains_key(&(f.file.clone(), c.span.start)))
                     {
                         continue;
                     }

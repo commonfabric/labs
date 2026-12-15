@@ -2,6 +2,8 @@
 
 use super::{Fault, Result};
 
+mod sets;
+
 #[derive(Default)]
 pub(super) struct Flags {
     pub(super) global: bool,
@@ -9,6 +11,7 @@ pub(super) struct Flags {
     pub(super) multiline: bool,
     pub(super) dot_all: bool,
     pub(super) unicode: bool,
+    sets: bool,
 }
 
 impl Flags {
@@ -21,12 +24,17 @@ impl Flags {
                 109 => &mut flags.multiline,
                 115 => &mut flags.dot_all,
                 117 => &mut flags.unicode,
+                118 => &mut flags.sets,
                 _ => return Err(Fault::Syntax.into()),
             };
             if std::mem::replace(flag, true) {
                 return Err(Fault::Syntax.into());
             }
         }
+        if flags.sets && flags.unicode {
+            return Err(Fault::Syntax.into());
+        }
+        flags.unicode |= flags.sets;
         Ok(flags)
     }
 }
@@ -45,6 +53,17 @@ pub(super) enum Atom {
 pub(super) enum ClassPart {
     Range(u32, u32),
     Kind(Kind, bool),
+    Emoji(u8),
+    String(Vec<u32>),
+    Set(SetOp, Vec<ClassPart>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SetOp {
+    Union,
+    Intersection,
+    Difference,
+    Complement,
 }
 
 #[derive(Clone, Copy)]
@@ -181,6 +200,7 @@ impl<'a> Parser<'a> {
     fn element(&mut self, depth: usize) -> Result<Node> {
         let node = match self.take().ok_or(Fault::Syntax)? {
             40 => self.group(depth)?,
+            91 if self.flags.sets => self.set_class(depth)?.node(),
             91 => Node::Atom(self.class()?),
             46 => Node::Atom(Atom::Dot),
             94 => Node::Assert(Assertion::Start),
@@ -366,6 +386,9 @@ impl<'a> Parser<'a> {
                 high
             }
             45 if in_class || !self.flags.unicode => 45,
+            33 | 35 | 37 | 38 | 44 | 58..=62 | 64 | 96 | 126 if in_class && self.flags.sets => {
+                lead.into()
+            }
             unit @ (36 | 40..=43 | 46 | 47 | 63 | 91..=94 | 123..=125) => unit.into(),
             _ => return Err(Fault::Syntax.into()),
         };
@@ -401,11 +424,23 @@ impl<'a> Parser<'a> {
                     Kind::Any
                 } else if is("White_Space") || is("space") {
                     Kind::WhiteSpace
+                } else if self.flags.sets && !inverted {
+                    let mask = match String::from_utf16_lossy(name).as_str() {
+                        "Basic_Emoji" => 1,
+                        "Emoji_Keycap_Sequence" => 2,
+                        "RGI_Emoji_Modifier_Sequence" => 4,
+                        "RGI_Emoji_Flag_Sequence" => 8,
+                        "RGI_Emoji_Tag_Sequence" => 16,
+                        "RGI_Emoji_ZWJ_Sequence" => 32,
+                        "RGI_Emoji" => 63,
+                        _ => return Err(Fault::Syntax.into()),
+                    };
+                    return Ok(ClassPart::Emoji(mask));
                 } else {
                     return Err(Fault::Syntax.into());
                 };
                 // Under /iu a negated Unicode property uses the folded complement.
-                if inverted && self.flags.insensitive {
+                if inverted && self.flags.insensitive && !self.flags.sets {
                     return Err(Fault::Syntax.into());
                 }
                 return Ok(ClassPart::Kind(kind, inverted));

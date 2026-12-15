@@ -261,6 +261,18 @@ impl ReleaseMigration {
             {
                 return Err(STALE);
             }
+            // A staged generation starts holding files only at publication.
+            for (layout, adding) in [(catalog.schemas.get(&key), false), (Some(schema), true)] {
+                if let Some(layout) = layout.filter(|s| s.can_hold_files()) {
+                    let table = layout.table(key);
+                    let select =
+                        format!("SELECT {} FROM {table}", layout.value_columns().join(", "));
+                    for raw in rows::select_rows(db, &select, [], layout)? {
+                        let row = raw.decode(db, catalog, &table, layout)?;
+                        files::change(db, (!adding).then_some(&row), adding.then_some(&row))?;
+                    }
+                }
+            }
             if let Some(old) = catalog.schemas.insert(key, schema.clone()) {
                 spare(db, key, &old)?;
             }

@@ -405,7 +405,13 @@ impl Writer<'_> {
     ) -> Result<()> {
         self.write_op(|db| {
             let mut values = state(db, key, &[owner])?;
-            let next = handler(owner, values.remove(&owner).as_ref().unwrap_or(default))?;
+            let previous = values.remove(&owner);
+            let next = handler(owner, previous.as_ref().unwrap_or(default))?;
+            crate::binding::files::change_values(
+                db,
+                previous.as_ref().map(|p| &p.value),
+                [&next.value],
+            )?;
             db.execute(
                 "INSERT INTO owner_state(owner,site,lineage,partition,payload)
                 VALUES(?,?,?,?,?) ON CONFLICT(owner,site,lineage,partition)
@@ -427,6 +433,14 @@ impl Writer<'_> {
         self.write_op(|db| {
             let mut pending = vec![owner];
             while let Some(id) = pending.pop() {
+                for payload in db.query(
+                    "SELECT payload FROM owner_state WHERE owner=?",
+                    [id.as_bytes()],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )? {
+                    let prior: Labeled = decode(&payload)?;
+                    crate::binding::files::change_values(db, [&prior.value], [])?;
+                }
                 db.execute("DELETE FROM owner_state WHERE owner=?", [id.as_bytes()])?;
                 for child in db.query(
                     "SELECT id FROM instances WHERE owner=?",

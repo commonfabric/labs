@@ -620,15 +620,38 @@ impl Read<'_, '_> {
             Operator::Window { from, spec } => self.window(rows(from), spec, params, None),
             Operator::Union { sources } => {
                 let mut output = Vec::new();
-                for (index, from) in sources.iter().enumerate() {
+                let listing = self
+                    .evaluator
+                    .plan
+                    .interface
+                    .listing_reads
+                    .get(&id)
+                    .copied();
+                let mut seen = std::collections::BTreeSet::new();
+                let mut branch = 0;
+                for input in union_inputs(&query.nodes, sources, listing) {
+                    self.charge(1)?;
+                    let Some(from) = input else { continue };
+                    let index = branch;
+                    branch += 1;
                     let position = ordinal(index);
                     self.charge(rows(from).len())?;
                     for row in rows(from) {
                         self.push_row(
                             &mut output,
                             OutputRow {
+                                id: if seen.insert(row.id) {
+                                    row.id
+                                } else {
+                                    commonfabric_core_ir::identity::union_duplicate(
+                                        self.evaluator.identity,
+                                        graph.len(),
+                                        row.id,
+                                        index,
+                                    )
+                                },
                                 order: ascending(position.clone(), row.order.clone()),
-                                ..row.clone()
+                                record: row.record.clone(),
                             },
                         )?;
                     }

@@ -1,3 +1,4 @@
+import type { UploadedFile } from "../protocol/blob.ts";
 import type { Reason } from "../protocol/outcome.ts";
 import type { HoleId, TemplateKey } from "./ir.ts";
 
@@ -40,6 +41,12 @@ export type Change =
     readonly instance: InstanceId;
     readonly templateKey: TemplateKey;
     readonly parent: MountParent;
+  }
+  | {
+    readonly kind: "SlotError";
+    readonly instance: InstanceRef;
+    readonly slot: number;
+    readonly reason: "error";
   }
   | {
     readonly kind: "Minimum";
@@ -97,7 +104,10 @@ export interface RenderEvent {
   readonly eventType: string;
   readonly handles: Readonly<Record<string, unknown>>;
   readonly payload?: Readonly<
-    Record<string, string | boolean | number | bigint | Uint8Array>
+    Record<
+      string,
+      string | boolean | number | bigint | Uint8Array | readonly UploadedFile[]
+    >
   >;
 }
 

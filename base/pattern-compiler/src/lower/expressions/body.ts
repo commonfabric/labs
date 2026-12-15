@@ -2103,6 +2103,8 @@ class Builder implements BodyScope {
     }
     const variant = name === "issuer"
       ? "Principal"
+      : name === "sessionKey"
+      ? "SessionKey"
       : name === "time" || name === "utcDay"
       ? "Time"
       : name === "random"
@@ -2119,7 +2121,9 @@ class Builder implements BodyScope {
     this.#contextUses.set(variant, value);
     const ambient = this.emit(
       { variant: "Context", value },
-      variant === "Random" ? this.#number() : this.#type({ variant }),
+      variant === "Random" ? this.#number() : this.#type({
+        variant: variant === "SessionKey" ? "Principal" : variant,
+      }),
     );
     if (variant !== "Time") return ambient;
     const seconds = this.emit({
@@ -2797,6 +2801,11 @@ class Builder implements BodyScope {
 
   #matches(id: TypeId, shape: Shape): boolean {
     const def = this.#def(id);
+    if (shape === "OptionalNumber") {
+      return def.variant === "Number" ||
+        (def.variant === "Optional" &&
+          this.#def(def.value).variant === "Number");
+    }
     if (shape === "Scalar") {
       return ["Bool", "Number", "Int", "String", "Unit"].includes(def.variant);
     }
@@ -2864,21 +2873,24 @@ class Builder implements BodyScope {
     const text = expression.text;
     const slash = text.lastIndexOf("/");
     const flags = text.slice(slash + 1);
-    if (/[^gimsu]/u.test(flags)) {
+    if (
+      /[^gimsuv]/u.test(flags) || (flags.includes("u") && flags.includes("v"))
+    ) {
       refuse(
         expression,
         "The regex uses a flag outside the bootstrap profile.",
       );
     }
-    const constant: Constant = {
-      variant: "Regex",
+    const common = {
       source: text.slice(1, slash),
       global: flags.includes("g"),
       ignoreCase: flags.includes("i"),
       multiline: flags.includes("m"),
       dotAll: flags.includes("s"),
-      unicode: flags.includes("u"),
     };
+    const constant: Constant = flags.includes("v")
+      ? { variant: "RegexSets", ...common }
+      : { variant: "Regex", ...common, unicode: flags.includes("u") };
     return this.#context.internConstant(constant);
   }
 

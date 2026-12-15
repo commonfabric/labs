@@ -8,7 +8,7 @@ import {
   handler,
   pattern,
   type PatternState,
-  type TrustedActionWrite,
+  type TrustedActionWriteWithIntegrity,
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
@@ -28,11 +28,12 @@ export type TrustedSongIdRecordingSurfaceInput = {
   songHint: Default<string, "">;
 
   /** Snapshot committed by `recordSongId`. */
-  identifiedSongId: TrustedActionWrite<
+  identifiedSongId: TrustedActionWriteWithIntegrity<
     Default<string, "">,
     typeof recordTrustedSongId,
     typeof RECORD_SONG_ID_ACTION,
-    typeof TRUSTED_SONG_ID_RECORDING_SURFACE
+    typeof TRUSTED_SONG_ID_RECORDING_SURFACE,
+    [typeof TRUSTED_SONG_ID_RECORDING_SURFACE]
   >;
 };
 

@@ -11,7 +11,7 @@
 | Open heterogeneous collections | Pass with fixture | A seeded `Members<Attachment>` supplies three providers. Navigation keeps all three bindings when the picker unmounts or filters to zero rows.          |
 | Dynamic verb dispatch, LANG-85 | Pass              | Chat calls `item.toggle()`. Both chats see the change. The peer reloads and unpins.                                                                     |
 | Room manager and placement     | Partial           | The open catalog verifies. Chrome exercises fixed group, direct and shared rooms and offer intent.                                                      |
-| UI slots and wrapper patterns  | Partial           | Linked children render. A pattern-valued Editor slot fails.                                                                                             |
+| UI slots and wrapper patterns  | Partial           | Linked children render. The pattern-valued Editor slot verifies in Rust.                                                                                |
 | CFC across kinds               | Partial           | D18 rejects a private count. Certified titles and writer policies verify. The public catalog does not establish general cross-provider confidentiality. |
 
 ## Compiler and verifier results
@@ -19,9 +19,9 @@
 V means every emitted executable verifies. The native runner uses
 `commonfabric-compiler --compile`, checks the manifest hashes with
 `verify_plan_with_imports`, installs all plans and then resolves concrete
-providers independently of manifest order. Eight of eleven native probes verify,
-one is an expected flow refusal and two require unsupported language features.
-Refused sources emit no plan to verify.
+providers independently of manifest order. Nine of eleven native probes verify,
+one is an expected flow refusal and one requires an unsupported language
+feature. Refused sources emit no plan to verify.
 
 | Source            | Native Rust                                                                  | TypeScript with D18                        |
 | ----------------- | ---------------------------------------------------------------------------- | ------------------------------------------ |
@@ -34,7 +34,7 @@ Refused sources emit no plan to verify.
 | list              | V, one MemberView                                                            | V, one MemberView                          |
 | members           | V                                                                            | V                                          |
 | mount             | V, one MemberView                                                            | V, one MemberView                          |
-| slot              | 20:18 PLAN-4 use a statically resolved child pattern once per site           | LANG-55 unbound Editor                     |
+| slot              | V                                                                            | LANG-55 unbound Editor                     |
 | style             | V                                                                            | V                                          |
 | open.tsx          | V, five plans                                                                | PLAN-31 title                              |
 | catalog.tsx       | V, one plan with one MemberView and one SendMember                           | V                                          |

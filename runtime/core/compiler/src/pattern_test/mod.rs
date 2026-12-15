@@ -165,6 +165,7 @@ pub fn compile_test_file(path: impl AsRef<Path>) -> std::result::Result<TestPlan
         modules,
         limits: Default::default(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
     })
     .map_err(|errors| {
@@ -251,6 +252,7 @@ fn shape(t: &Ty) -> Shape {
         Ty::Int => Shape::Int,
         Ty::Undefined | Ty::Void => Shape::Undefined,
         Ty::Principal => Shape::Principal,
+        Ty::Blob => Shape::Blob,
         Ty::Verb(e) => Shape::Verb(boxed(e)),
         Ty::Optional(t) => Shape::Optional(boxed(t)),
         Ty::Array(e, _) => Shape::Array(boxed(e)),
@@ -318,6 +320,7 @@ impl Module<'_> {
                 modules,
                 limits: request.limits,
                 lock: None,
+                edits: Default::default(),
                 lock_mode: LockMode::InitWithLineage(commonfabric_core_ir::bundle::content_hash(
                     path.as_bytes(),
                 )),
@@ -428,7 +431,14 @@ impl Module<'_> {
             } else if spec == MODULE
                 && matches!(
                     export.as_str(),
-                    "test" | "button" | "field" | CONTROL_FUNCTION | "wait" | "mock" | "including"
+                    "test"
+                        | "button"
+                        | "field"
+                        | CONTROL_FUNCTION
+                        | "wait"
+                        | "mock"
+                        | "mockFile"
+                        | "including"
                 )
             {
                 self.functions.insert(local, export);

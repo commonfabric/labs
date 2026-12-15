@@ -36,6 +36,7 @@ use crate::{
 pub(crate) type DeliveryQueue = mpsc::Receiver<(Vec<u8>, OwnedSemaphorePermit)>;
 
 pub(crate) struct Peer {
+    creation_reviews: Mutex<Vec<commonfabric_core_store::space::ReviewNonce>>,
     pub(super) id: SpaceId,
     pub engine: bool,
     pub(super) authority: commonfabric_core_address::Authority,
@@ -93,6 +94,7 @@ impl Peer {
                 limits,
                 columns: Mutex::default(),
                 reviews: Mutex::default(),
+                creation_reviews: Mutex::default(),
                 resolved: Mutex::default(),
                 retries: Mutex::default(),
                 ids: Mutex::default(),
@@ -333,7 +335,11 @@ impl Shared {
         }
         drop(turn);
         Ok(Some(Work::Save(super::source::compile(
-            compiler, peer, bundle, *lock_mode,
+            compiler,
+            peer,
+            bundle,
+            *lock_mode,
+            &options.edits,
         ))))
     }
 
@@ -347,14 +353,68 @@ impl Shared {
         compiled: super::source::Compilations,
     ) -> HostResult<()> {
         let actor = peer.session.principal;
+        if let Request::CreationReview(m) = &request {
+            let g = &m.genesis;
+            let now = crate::lifecycle::now() as i64;
+            let mut pending = peer.creation_reviews.lock().unwrap();
+            pending.retain(|n| n.expires_at_ms > now);
+            if peer.session.acts_for
+                || !peer.verified.unrestricted()
+                || !peer.permits(SpaceVerbId::Grant)
+                || g.first_owner != actor.0
+                || pending.len() >= self.policy.max_unspent_reviews.unwrap_or(128)
+                || commonfabric_core_identity::verify_principal_signature(
+                    &crate::auth::did(&g.space_id),
+                    &g.signing_bytes(),
+                    &g.signature,
+                )
+                .is_err()
+            {
+                peer.refuse(&request);
+                return Ok(());
+            }
+            let mut nonce = [0; 32];
+            nonce[..8].copy_from_slice(&now.to_le_bytes());
+            getrandom::fill(&mut nonce[8..]).map_err(|_| "Review nonce unavailable")?;
+            let expires_at_ms = now + 60_000;
+            pending.push(commonfabric_core_store::space::ReviewNonce {
+                nonce,
+                space: g.space_id,
+                principal: actor,
+                verb: SpaceVerbId::Grant as u32,
+                expires_at_ms,
+            });
+            peer.send(
+                commonfabric_core_abi::space::Nonce {
+                    seq: 1,
+                    request_id: m.request_id,
+                    nonce,
+                    expires_at_ms: expires_at_ms as u64,
+                }
+                .encode()
+                .ok_or("Invalid creation nonce")?,
+            );
+            return Ok(());
+        }
         if let Request::Create(m) = &request {
             let result = if !peer.verified.unrestricted() {
                 CreateResult::Refused
             } else {
-                self.create(actor, &m.genesis, turn.ok_or("Missing reservation")?)
-                    .unwrap_or(CreateResult::Busy {
-                        retry_after_ms: 1000,
-                    })
+                let reviews = peer
+                    .creation_reviews
+                    .lock()
+                    .unwrap()
+                    .extract_if(.., |n| n.space == m.genesis.space_id)
+                    .collect();
+                self.create_reviewed(
+                    actor,
+                    &m.genesis,
+                    turn.ok_or("Missing reservation")?,
+                    reviews,
+                )
+                .unwrap_or(CreateResult::Busy {
+                    retry_after_ms: 1000,
+                })
             };
             if let CreateResult::Created {
                 space_id,
@@ -813,8 +873,8 @@ impl Shared {
         }
         let live = slot.live.as_mut().expect("live directory entry");
         let response = match &request {
-            Request::PatternReview(m, instance) if branch.is_none() => {
-                live.review_pattern(peer, m, *instance, &self.policy.reviewed_actions)
+            Request::PatternReview(m, instance, action) if branch.is_none() => {
+                live.review_pattern(peer, m, *instance, *action, &self.policy)
             }
             Request::Review(m)
                 if access.is_owner()
@@ -1520,6 +1580,10 @@ impl Live {
                                 return true;
                             }
                         }
+                        (Some(read), Publication::Space)
+                            if read
+                                .current(self, &peer, demand.branch)
+                                .is_some_and(|p| p.plan.reads_viewer_role()) => {}
                         (Some(_), Publication::Merge) => {}
                         (Some(read), _) => {
                             if read.current(self, &peer, demand.branch).is_some() {

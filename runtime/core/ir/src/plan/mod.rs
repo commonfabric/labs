@@ -9,7 +9,7 @@ pub use codec::{
     Bytes, CodecError, Component, DecodeError, FlowCheckLimits, Number, decode_executable,
     decode_executable_located, decode_flow_check, decode_flow_check_with_limits,
     decode_hashed_executable, decode_plan, encode_executable, encode_flow_check, encode_plan,
-    executable_hash, plan_hash, transformation_binding,
+    executable_hash, plan_hash, template_hash, transformation_binding,
 };
 
 // A field can specify a reader that applies a tighter limit to its wire type.
@@ -242,6 +242,7 @@ tagged! {
         23 => Vector { source: VectorSource },
         // Tag 24 is reserved.
         25 => FunctionLocal { ty: FunctionType },
+        26 => Blob,
     }
 }
 
@@ -504,6 +505,53 @@ tagged! {
         0 => Value { ty: TypeId, value: Literal },
         1 => Regex { source: Text, global: bool, ignore_case: bool, multiline: bool,
                       dot_all: bool, unicode: bool },
+        2 => RegexSets { source: Text, global: bool, ignore_case: bool, multiline: bool,
+                          dot_all: bool },
+    }
+}
+
+impl Constant {
+    /// Returns the literal and its canonical ECMAScript flags. The two wire
+    /// tags make Unicode and Unicode sets mutually exclusive.
+    pub fn regexp(&self) -> Option<(&Text, Vec<u16>)> {
+        let (source, global, ignore_case, multiline, dot_all, unicode, sets) = match self {
+            Self::Regex {
+                source,
+                global,
+                ignore_case,
+                multiline,
+                dot_all,
+                unicode,
+            } => (
+                source,
+                global,
+                ignore_case,
+                multiline,
+                dot_all,
+                *unicode,
+                false,
+            ),
+            Self::RegexSets {
+                source,
+                global,
+                ignore_case,
+                multiline,
+                dot_all,
+            } => (source, global, ignore_case, multiline, dot_all, false, true),
+            Self::Value { .. } => return None,
+        };
+        let flags = [
+            (b'g', *global),
+            (b'i', *ignore_case),
+            (b'm', *multiline),
+            (b's', *dot_all),
+            (b'u', unicode),
+            (b'v', sets),
+        ]
+        .into_iter()
+        .filter_map(|(flag, on)| on.then_some(u16::from(flag)))
+        .collect();
+        Some((source, flags))
     }
 }
 
@@ -626,7 +674,9 @@ pub struct InterfaceDef {
     pub outputs: PlanTable<ViewId, ExportOutput>,
     pub queries: PlanMap<ExportQueryId, ExportQuery>,
     pub verbs: PlanTable<VerbId, ExportVerb>,
-    /// Handlers that admit the `sender` role. All others require `writer` (SHARE-14).
+    /// Handlers that require ownership at admission and commit (SHARE-23).
+    pub owner_handlers: PlanKeys<HandlerId>,
+    /// Handlers that admit the `sender` role (SHARE-14).
     pub sender_handlers: PlanKeys<HandlerId>,
     /// A stored field behind a scalar output. Writable exports bind the
     /// checked writable input, read-only exports bind the read reference.
@@ -637,6 +687,14 @@ pub struct InterfaceDef {
     pub member_requirements: PlanMap<HandlerId, PlanMap<FieldId, MemberRequirement>>,
     /// Trusted gestures required for the exact event at handler admission.
     pub trusted_actions: PlanMap<HandlerId, PolicyId>,
+    /// Handlers named by a trusted-action writer clause, including exported verbs.
+    pub reviewed_writers: PlanKeys<HandlerId>,
+    /// Direct reads at a pattern application site.
+    pub ref_sites: PlanMap<SubPlanUseId, Binding>,
+    /// A call can select a named text export instead of mounting the UI.
+    pub ref_outputs: PlanMap<SubPlanUseId, ExportFieldId>,
+    /// Local value inputs for a provider's public pattern input names.
+    pub ref_inputs: PlanMap<ExportFieldId, InputId>,
     /// Write-through dispatch is distinct from a provider's named verbs.
     pub member_setters: PlanMap<InterfaceId, PlanMap<VerbId, MemberSetter>>,
     /// Local rows with listing-only omission permission.
@@ -722,6 +780,20 @@ impl Wire for InterfaceDef {
         } else if !self.transformations.is_empty() {
             return Err(CodecError::InvalidInteger);
         }
+        if !self.reviewed_writers.is_empty()
+            || !self.ref_sites.is_empty()
+            || !self.ref_inputs.is_empty()
+        {
+            writer.tag(0xf9)?;
+            self.reviewed_writers.write(writer)?;
+            self.ref_sites.write(writer)?;
+            self.ref_outputs.write(writer)?;
+            self.ref_inputs.write(writer)?;
+        }
+        if !self.owner_handlers.is_empty() {
+            writer.tag(0xf8)?;
+            self.owner_handlers.write(writer)?;
+        }
         Ok(())
     }
 
@@ -799,6 +871,26 @@ impl Wire for InterfaceDef {
             interface.module_policies = Wire::read(reader)?;
             interface.transformations = Wire::read(reader)?;
             if interface.module_policies.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf9) {
+            reader.tag()?;
+            interface.reviewed_writers = Wire::read(reader)?;
+            interface.ref_sites = Wire::read(reader)?;
+            interface.ref_outputs = Wire::read(reader)?;
+            interface.ref_inputs = Wire::read(reader)?;
+            if interface.reviewed_writers.is_empty()
+                && interface.ref_sites.is_empty()
+                && interface.ref_inputs.is_empty()
+            {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf8) {
+            reader.tag()?;
+            interface.owner_handlers = Wire::read(reader)?;
+            if interface.owner_handlers.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }

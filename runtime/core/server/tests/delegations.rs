@@ -122,12 +122,12 @@ fn t_ident_2_checks_link_caps_keys_time_and_open_proofs() {
     let mut request = open(2, std::slice::from_ref(&valid), None, b"nonce");
     let refused = |m: &Open, time| {
         assert!(matches!(
-            verify_open(m, b"nonce", Some(&policy), time),
+            verify_open(&key(99), m, b"nonce", Some(&policy), time),
             Err(Refused::Authentication)
         ))
     };
-    assert!(verify_open(&request, b"nonce", None, 10).is_err());
-    assert!(verify_open(&request, b"nonce", Some(&policy), 10).is_ok());
+    assert!(verify_open(&key(99), &request, b"nonce", None, 10).is_err());
+    assert!(verify_open(&key(99), &request, b"nonce", Some(&policy), 10).is_ok());
     refused(&request, 9);
     refused(&request, 120010);
     for link in [
@@ -152,7 +152,14 @@ fn t_ident_2_checks_link_caps_keys_time_and_open_proofs() {
 #[test]
 fn t_ident_3_and_13_gesture_is_bound_to_the_authenticated_device() {
     let link = issue(1, 2, Kind::Represents, Scope::ALL, 0, Some(500));
-    let session = verify_open(&open(2, &[link], None, b"c"), b"c", Some(&policy()), 1).unwrap();
+    let session = verify_open(
+        &key(99),
+        &open(2, &[link], None, b"c"),
+        b"c",
+        Some(&policy()),
+        1,
+    )
+    .unwrap();
     let review = |proof: &[u8]| {
         session.event(
             1,
@@ -189,7 +196,14 @@ fn t_ident_4_agent_uses_only_issuer_membership_partition_and_read_ceiling() {
     };
     let link = issue(1, 2, Kind::ActsFor, scope, 0, Some(500));
     let delegation = link.id;
-    let session = verify_open(&open(2, &[link], None, b"c"), b"c", Some(&policy()), 1).unwrap();
+    let session = verify_open(
+        &key(99),
+        &open(2, &[link], None, b"c"),
+        b"c",
+        Some(&policy()),
+        1,
+    )
+    .unwrap();
     assert_eq!(session.principal(), &did(2));
     assert_ne!(session.principal(), &did(1));
     assert_eq!(session.access_principal(), id(1));
@@ -250,7 +264,14 @@ fn t_ident_4_agent_uses_only_issuer_membership_partition_and_read_ceiling() {
 #[test]
 fn t_ident_5_no_reviewed_action_even_for_an_owner() {
     let link = issue(1, 2, Kind::ActsFor, Scope::ALL, 0, Some(500));
-    let session = verify_open(&open(2, &[link], None, b"c"), b"c", Some(&policy()), 1).unwrap();
+    let session = verify_open(
+        &key(99),
+        &open(2, &[link], None, b"c"),
+        b"c",
+        Some(&policy()),
+        1,
+    )
+    .unwrap();
     let members = home(id(1));
     let copied = key(1).try_sign(b"review").unwrap();
     let action = |e| session.event(1, &did(8), &members, &e);
@@ -289,7 +310,7 @@ fn t_ident_7_and_8_profile_isolation_and_stated_scope() {
     let control = issue(3, 1, Kind::Represents, Scope::ALL, 0, None);
     let device = issue(1, 2, Kind::Represents, Scope::ALL, 0, Some(500));
     let request = open(2, &[control, device], None, b"c");
-    let profile = verify_open(&request, b"c", Some(&policy()), 1).unwrap();
+    let profile = verify_open(&key(99), &request, b"c", Some(&policy()), 1).unwrap();
     assert_eq!(profile.principal(), &did(3));
     assert_eq!(profile.access_principal(), id(3));
     let visible = |session: &Verified, n| {
@@ -304,7 +325,7 @@ fn t_ident_7_and_8_profile_isolation_and_stated_scope() {
         reads: Some(vec![]),
         ..Scope::ALL
     };
-    let person = verify_open(&open(1, &[], Some(scope), b"c"), b"c", None, 1).unwrap();
+    let person = verify_open(&key(99), &open(1, &[], Some(scope), b"c"), b"c", None, 1).unwrap();
     assert!(visible(&person, 1));
     assert!(!visible(&person, 3));
     let home = home(id(1));
@@ -331,7 +352,7 @@ fn t_ident_6_and_12_event_time_and_commit_order() {
         let link = issue(1, 2, Kind::Represents, Scope::ALL, 10, Some(100));
         let target = Target::Id(link.id);
         let m = open(2, &[link], None, b"c");
-        let session = verify_open(&m, b"c", Some(&policy), 10).unwrap();
+        let session = verify_open(&key(99), &m, b"c", Some(&policy), 10).unwrap();
         let check = |time| session.event(time, &did(8), &members, &event());
         assert_eq!(check(10), Ok(None));
         assert_eq!(check(100), Err(ReasonClass::Policy));
@@ -397,7 +418,7 @@ fn t_ident_6_and_12_event_time_and_commit_order() {
         };
         assert_eq!(outcome, expected);
         assert_eq!(check(11), Err(ReasonClass::Policy));
-        assert!(verify_open(&m, b"c", Some(&policy), 11).is_err());
+        assert!(verify_open(&key(99), &m, b"c", Some(&policy), 11).is_err());
     }
 }
 

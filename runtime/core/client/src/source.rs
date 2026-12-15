@@ -17,6 +17,7 @@ pub struct Save {
     pub condition: Condition,
     pub check: bool,
     pub update_lock: bool,
+    pub edits: Vec<crate::LockEdit>,
     pub event_id: Id,
 }
 
@@ -58,7 +59,11 @@ impl Client {
             }
             Condition::Revision(n) => WireCondition::ExpectedRevision(n),
         };
+        if !save.edits.is_empty() && !self.lock_edits {
+            return Err(usage("Server does not offer lock-edits").into());
+        }
         let options = Options {
+            edits: save.edits,
             condition: Some(condition),
             client_event_id: Some(id.to_vec()),
             check: save.check,

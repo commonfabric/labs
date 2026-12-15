@@ -10,8 +10,10 @@ impl<'a> Checker<'a, '_> {
                 }
                 JSXChild::Fragment(f) => self.step(|c| c.children(&f.children))?,
                 JSXChild::ExpressionContainer(e) => {
-                    if let Some(x) = e.expression.as_expression() {
-                        self.expr(x, None)?;
+                    if let Some(x) = e.expression.as_expression()
+                        && matches!(self.expr(x, None)?.present(), T::Principal)
+                    {
+                        return Err(self.error(x.span(), "use cf-principal to display a principal"));
                     }
                 }
                 JSXChild::Spread(x) => {
@@ -70,17 +72,17 @@ impl<'a> Checker<'a, '_> {
     }
     // An event choice selects a binding, so its leaves need not take
     // the same payload. Each leaf is checked in its own narrowed scope.
-    fn event_choices(&mut self, expr: &'a Expression<'a>, selection: bool) -> Result<usize> {
+    fn event_choices(&mut self, expr: &'a Expression<'a>, attribute: &str) -> Result<usize> {
         self.step(|c| {
             let expr = expr.get_inner_expression();
             if let Expression::ConditionalExpression(branch) = expr {
                 c.expr(&branch.test, None)?;
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
-                let yes = c.event_choices(&branch.consequent, selection)?;
+                let yes = c.event_choices(&branch.consequent, attribute)?;
                 let facts = std::mem::replace(&mut c.flow.facts, saved);
                 c.narrow(&branch.test, false)?;
-                let no = c.event_choices(&branch.alternate, selection)?;
+                let no = c.event_choices(&branch.alternate, attribute)?;
                 c.flow.facts.retain(|k, v| facts.get(k) == Some(v));
                 return Ok(yes + no);
             }
@@ -89,7 +91,16 @@ impl<'a> Checker<'a, '_> {
             } else {
                 c.expr(expr, None)?
             };
-            if selection && !matches!(ty.present(), T::Undefined) {
+            if attribute == "oncf-files" && !matches!(ty.present(), T::Undefined) {
+                let file = T::record([("file", T::Blob), ("name", T::String)]);
+                let expected = T::record([("files", file.array())]);
+                let T::Verb(event) = ty.present() else {
+                    return Err(c.error(expr.span(), "bind a file handler"));
+                };
+                c.require(&expected, &event, expr.span())?;
+                c.require(&event, &expected, expr.span())?;
+            }
+            if attribute == "oncf-selection-change" && !matches!(ty.present(), T::Undefined) {
                 let detail = T::record([
                     ("from", T::Number),
                     ("to", T::Number),
@@ -133,6 +144,25 @@ impl<'a> Checker<'a, '_> {
                 return Err(c.bad(open.span, "unsupported element name"));
             }
         };
+        let path = match &open.name {
+            JSXElementName::IdentifierReference(id) => c.symbol(id).map(|k| (k, None)),
+            JSXElementName::MemberExpression(m) => match &m.object {
+                JSXMemberExpressionObject::IdentifierReference(id) => {
+                    c.symbol(id).map(|k| (k, Some(m.property.name.to_string())))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let narrowed = path
+            .as_ref()
+            .and_then(|(key, field)| {
+                c.flow
+                    .facts
+                    .get(&(key.clone(), field.iter().cloned().collect()))
+            })
+            .cloned();
+        let target = narrowed.or(target);
         let mut props = Fields::new();
         let mut special = Map::new();
         if let Some(t) = target {
@@ -151,6 +181,14 @@ impl<'a> Checker<'a, '_> {
                         }
                     }
                     _ => {}
+                }
+                if !x.children.is_empty() {
+                    return Err(c.error(open.span, "pass child inputs as attributes"));
+                }
+                if let Some(path) = path {
+                    c.facts
+                        .slots
+                        .insert((c.file.clone(), open.span.start), path);
                 }
                 if let T::Record(fields) = c.creation(&input, open.span)? {
                     props = (*fields).clone()
@@ -226,9 +264,15 @@ impl<'a> Checker<'a, '_> {
                 props.insert("rows".into(), Field::new(T::Number.optional()));
             }
             if tag == "img" {
-                for n in ["alt", "src"] {
-                    props.insert(n.into(), Field::new(T::String));
-                }
+                props.insert("alt".into(), Field::new(T::String));
+                props.insert(
+                    "src".into(),
+                    Field::new(T::Union(vec![T::String, T::Blob].into())),
+                );
+            }
+            if matches!(tag, "audio" | "video") {
+                props.insert("src".into(), Field::new(T::Blob));
+                props.insert("controls".into(), Field::new(T::Bool.optional()));
             }
             special.insert("style", "style");
             let strings: &[&str] = match tag {
@@ -304,6 +348,28 @@ impl<'a> Checker<'a, '_> {
                     {
                         return Err(c.error(a.span, "use literal trusted surface metadata"));
                     }
+                    if k == "discloses" && !tag.is_empty() {
+                        let Some(JSXAttributeValue::ExpressionContainer(container)) = &a.value
+                        else {
+                            return Err(c.error(a.span, "expected an array of disclosed values"));
+                        };
+                        let Some(Expression::ArrayExpression(array)) =
+                            container.expression.as_expression()
+                        else {
+                            return Err(c.error(a.span, "expected an array of disclosed values"));
+                        };
+                        if !supplied.insert(k.into()) {
+                            return Err(c.error(a.span, "duplicate disclosure set"));
+                        }
+                        for item in &array.elements {
+                            c.expr(
+                                item.as_expression()
+                                    .ok_or_else(|| c.error(a.span, "expected a disclosed value"))?,
+                                None,
+                            )?;
+                        }
+                        continue;
+                    }
                     if tag == "cf-cfc-render-boundary" && k == "maxConfidentiality" {
                         if !matches!(&a.value, Some(JSXAttributeValue::ExpressionContainer(e))
                             if matches!(e.expression.as_expression(),Some(Expression::ArrayExpression(list)) if list.elements.is_empty()))
@@ -323,7 +389,17 @@ impl<'a> Checker<'a, '_> {
                                 .as_expression()
                                 .ok_or_else(|| c.bad(a.span, "expected a value"))?;
                             if special.contains_key(k) && k.starts_with("on") {
-                                let leaves = c.event_choices(expr, k == "oncf-selection-change")?;
+                                if tag == "cf-principal-input" {
+                                    let T::Verb(event) = c.expr(expr, None)? else {
+                                        return Err(c.error(a.span, "bind a principal handler"));
+                                    };
+                                    let expected = T::record([("value", T::Principal)]);
+                                    c.require(&event, &expected, a.span)?;
+                                    c.require(&expected, &event, a.span)?;
+                                    supplied.insert(k.into());
+                                    continue;
+                                }
+                                let leaves = c.event_choices(expr, k)?;
                                 choices = choices.saturating_mul(leaves);
                                 if !supplied.insert(k.into()) {
                                     return Err(c.error(a.span, "duplicate event"));
@@ -376,6 +452,12 @@ impl<'a> Checker<'a, '_> {
                     if let Some(w) = want {
                         c.require(&actual, w, a.span)?
                     } else if !match special.get(k) {
+                        Some(&"readonly { id: number; value: string | number | boolean }[]") => {
+                            matches!(&actual,T::Array(item,_) if item.fields().is_some_and(|fields|
+                                fields.get("id").is_some_and(|f| f.ty.wide() == T::Number)
+                                && fields.get("value").is_some_and(|f| matches!(f.ty.wide(),T::String | T::Number | T::Bool))
+                            ))
+                        }
                         Some(&"CfcBinding") => matches!(&a.value, Some(JSXAttributeValue::ExpressionContainer(_)))
                             && matches!(actual.wide(), T::String | T::Principal | T::Number | T::Bool | T::Record(_) | T::Row(..)),
                         Some(&"AuthorshipClaim") => actual.policy_fields().is_some_and(|fields| {
@@ -417,6 +499,12 @@ impl<'a> Checker<'a, '_> {
                 }
             }
         }
+        if tag == "cf-space-act" && !x.children.is_empty() {
+            return Err(c.error(open.span, "space controls have no children"));
+        }
+        if matches!(tag, "cf-principal" | "cf-principal-input") && !x.children.is_empty() {
+            return Err(c.error(open.span, "principal controls have no children"));
+        }
         if tag == "cf-cfc-authorship" && supplied.contains("author") == supplied.contains("$author")
         {
             return Err(c.error(open.span, "supply one author claim"));
@@ -448,10 +536,15 @@ impl<'a> Checker<'a, '_> {
 
 fn attribute_type(text: &str) -> Option<Ty> {
     match text {
+        "readonly { role: string; subject: Principal }[]" => {
+            Some(T::record([("role", T::String), ("subject", T::Principal)]).array())
+        }
+        "Principal" => Some(T::Principal),
         "string[]" => Some(T::Array(T::String.into(), Mode::Readonly)),
         "boolean" | "boolean | CellLike<boolean>" => Some(T::Bool),
         "string" | "string | CellLike<string>" => Some(T::String),
         "number" => Some(T::Number),
+        "BlobRef" => Some(T::Blob),
         s if s.starts_with(['"', '|']) => {
             let variants = s
                 .split('|')

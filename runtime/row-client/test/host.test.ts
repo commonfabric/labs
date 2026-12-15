@@ -35,6 +35,11 @@ import {
 } from "../src/mod.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
 import { editorCodec } from "../src/boot/editors.ts";
+import {
+  decodeSpaceMessage,
+  encodeSpaceMessage,
+  type SpaceRequest,
+} from "../src/protocol/space.ts";
 import { testDom } from "./dom.ts";
 import {
   binding,
@@ -83,6 +88,7 @@ class MemoryTransport implements RowTransport {
   connected = true;
   closed = false;
   sent: KnownClientMessage[] = [];
+  reviews: SpaceRequest[] = [];
 
   listen(listener: RowTransportListener): () => void {
     this.listener = listener;
@@ -94,6 +100,10 @@ class MemoryTransport implements RowTransport {
     if (!this.connected) return false;
     const message = decodeClientMessage(bytes);
     if (message.kind !== "unknown") this.sent.push(message);
+    else if (message.tag === 28) {
+      const request = decodeSpaceMessage(bytes);
+      if (request.kind === "review") this.reviews.push(request);
+    }
     return true;
   }
 
@@ -237,6 +247,7 @@ function fixture(
       | "releaseCore"
       | "onLoadingChange"
       | "onTick"
+      | "confirmReview"
     >
     & { callerOwnedCore?: boolean; paired?: boolean },
 ) {
@@ -258,6 +269,22 @@ function fixture(
   let nextBatch = 0;
   let changes: Change[] = [];
   let templates = [...initialTemplates];
+  if (options?.confirmReview) {
+    const definition = structuredClone(rootTemplate);
+    if (definition.root.kind !== "Fragment") throw new Error();
+    const button = definition.root.children[0]!;
+    if (button.kind !== "Element") throw new Error();
+    Object.assign(button.events.get("click")!, {
+      target: {
+        kind: "Reviewed",
+        handler: 1,
+        node: 3,
+        templateHash: newHash,
+        discloses: [0],
+      },
+    });
+    templates[0] = { ...templates[0]!, definition };
+  }
   let heldPlanHashes = [oldHash];
   let releases = 0;
   let onDeliver = (_message: KnownServerMessage): CoreReply => success();
@@ -363,8 +390,8 @@ function fixture(
   function open(subId = 1, space = "space"): void {
     host.subscribe({
       subId,
-      space: id(space),
-      instance: id("instance"),
+      space: options?.confirmReview ? oldHash : id(space),
+      instance: options?.confirmReview ? newHash : id("instance"),
       view: 1,
       window: { cursor: empty, count: 50 },
       parameters: empty,
@@ -2402,7 +2429,8 @@ describe("host", () => {
       expect([args.u32(), args.u8(), args.u32(), args.bytes(32).toHex()])
         .toEqual([1, 10, 0, row]);
       args.end();
-      scheduler.advance(999);
+      // Expiry is inclusive through second 2. The clock starts at 1000 ms.
+      scheduler.advance(1_999);
       expect(inputs().map((input) => input.textContent)).toEqual(["7", "7"]);
       scheduler.advance(1);
       send(1, 43n);
@@ -2697,4 +2725,66 @@ describe("host", () => {
       expect(releases).toEqual([65_536, 131_072, 196_608, 262_144]);
     });
   });
+});
+
+it("T-CLIENT-24 asks on focus and sends one confirmed event with the displayed title", async () => {
+  const signed = { payload: "approval", signature: [1, 2] };
+  const confirmReview = spy(() => Promise.resolve(signed));
+  const f = fixture(undefined, { confirmReview });
+  f.show();
+  const button = f.root.elements("button")[0]!;
+  button.dispatch(new Event("focusin"));
+  button.dispatch(new Event("focusin"));
+  expect(f.transport.reviews).toEqual([{
+    kind: "review",
+    space: oldHash,
+    instance: newHash,
+    verbId: 1,
+    requestId: 2,
+    action: {
+      templateHash: newHash,
+      actionNode: 3,
+      owningRow: newHash,
+      positions: { space: 10n, user: 1n },
+    },
+  }]);
+  expect(f.transport.events()).toHaveLength(0);
+  f.transport.listener!.receive(
+    encodeSpaceMessage({
+      kind: "nonce",
+      requestId: 2,
+      seq: 2n,
+      nonce: oldHash,
+      expiresAtMs: 60000n,
+    }),
+  );
+  f.submit({ event: event("approved"), changes: [] });
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  expect(f.errors).toEqual([]);
+  expect(confirmReview.calls.map((call) => call.args)).toEqual([[
+    expect.objectContaining({
+      nonce: oldHash,
+      disclosed_bindings: { "0": "confirmed" },
+      template_hash: newHash,
+    }),
+  ]]);
+  expect(f.transport.events()).toEqual([{
+    ...event("approved"),
+    evidence: new TextEncoder().encode(JSON.stringify(signed)),
+  }]);
+  f.transport.receive(
+    frame(3n, [{
+      kind: "refused",
+      generation: 1n,
+      clientEventId: id("approved"),
+      reason: { class: "evidence" },
+    }]),
+  );
+  f.scheduler.paint();
+  expect(f.transport.subscriptions()).toHaveLength(2);
+  f.stage([setHole(1, 0, "new title")]);
+  f.transport.receive(first(f.transport.subscriptions()[1]!, 4n));
+  f.scheduler.paint();
+  expect(f.text()).toBe("new title");
+  await f.host.close();
 });

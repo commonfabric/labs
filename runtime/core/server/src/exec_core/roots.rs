@@ -312,6 +312,7 @@ pub(super) struct Roots {
     pub roles: SpaceRoles,
     pub homes: Homes,
     pub sessions: BTreeMap<SessionId, Verified>,
+    pub standalone_redaction: Option<[u8; 32]>,
     pub(super) local: BTreeMap<[u8; 32], Arc<Snapshot>>,
 }
 
@@ -362,6 +363,28 @@ impl wish::Root for Snapshot {
 }
 
 impl Roots {
+    /// RULING-PENDING(CLIENT-89) A routed delivery requires its verified session.
+    pub(super) fn projection<'a>(
+        &'a self,
+        actor: ActingSession,
+        viewer: &'a str,
+    ) -> HostResult<impl Fn(&Label) -> Label + 'a> {
+        let authority = self.sessions.get(&actor.id);
+        let secret = self.standalone_redaction.as_ref();
+        if authority.is_none() && secret.is_none() {
+            return Err("Missing delivery authority".into());
+        }
+        Ok(move |label: &Label| match authority {
+            Some(auth) => auth.redact(label.clone()),
+            None => crate::lifecycle::chain::redact_for_viewer(
+                label.clone(),
+                viewer,
+                None,
+                secret.expect("standalone deployment"),
+            ),
+        })
+    }
+
     fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
         let person = self.sessions.get(&actor.id)?.reader(&self.space)?;
         role(person, &self.roles)?.can_read().then_some(person)

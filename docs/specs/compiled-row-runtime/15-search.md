@@ -285,15 +285,15 @@ CREATE TABLE search_stats (
   count of each token per field and the number of tokens in each field,
   which FTS5 keeps per row, and the core computes every score. SQL chooses
   rows and computes no score (STORE-5).
-- **SEARCH-20.** The core scores every matching row of the parts it reads
-  and keeps the window by a heap. The work is proportional to the entries
-  of the query's tokens in those parts, and does not grow with rows of
-  other parts or with rows that hold none of the tokens. A method that
-  stops before scoring every match is admitted only with a test against
-  this one. The index holds each token's position among its field's tokens
-  and not its place in the text, so the core finds the spans of the
-  window's rows by tokenizing their fields again (SEARCH-8), and those of
-  no other row.
+- **SEARCH-20.** The core scores every matching row of the parts it reads,
+  up to the bound of SEARCH-46, and keeps the window by a heap. The work is
+  proportional to the entries of the query's tokens in those parts, and
+  does not grow with rows of other parts or with rows that hold none of the
+  tokens. A method that scores fewer rows than SEARCH-46 states is admitted
+  only with a test against this one. The index holds each token's position
+  among its field's tokens and not its place in the text, so the core
+  finds the spans of the window's rows by tokenizing their fields again
+  (SEARCH-8), and those of no other row.
 - **SEARCH-21.** A maintained text search is computed again when a commit
   changes the index in a part the view reads, because a change to the
   statistics changes every score. There is no incremental form (D11). A
@@ -489,6 +489,67 @@ export default pattern((state: PatternState<Input>) => {
   inputs' statistics before any row is scored, as SEARCH-37 does for the
   collections of several spaces, and a nearest search merges the inputs'
   exact results.
+- **SEARCH-43.** A text search reads the text index, `search_rows`,
+  `search_stats`, and the rows of its window. It loads no relation
+  (STORE-84) and reads the text of no row outside its window, so the
+  memory it uses is its heap of scores and the window's rows, at any size
+  of the collection and of its text. Its time is what SEARCH-20 states:
+  proportional to the entries of the query's tokens. A query for words
+  that few rows hold costs the same in a collection of a million rows as
+  in one of a thousand. A query of which every word is in most rows scores
+  no more rows than the bound of SEARCH-46, and reads each word's list once
+  to count the rows that hold it (SEARCH-19). The plan's interface names
+  that cost (SEARCH-22).
+- **SEARCH-44.** A text search gives the rows its order puts first, up to
+  a bound of the language that is proposed at 1,000 (D46). Its result
+  holds no more rows than the bound, so the length of a result is not the
+  number of rows that match, and a window ends at the bound. A pattern
+  that needs a row past it narrows the query. The reference
+  implementation (SEARCH-5) applies the same bound.
+- **SEARCH-45.** The engine may leave a row unscored where the statistics
+  show that it is not among the rows SEARCH-44 gives. The most a word `t`
+  can add to a row's score is `idf(t)` times the sum over the fields of
+  `w(f) * (k1 + 1)`. With `match: "any"`, a row that holds none of the
+  query's rarer words scores at most the sum of that amount over the
+  other words. Once as many rows as the bound that hold a rarer word
+  score above that sum, no other row is among the best, and the lists of
+  the other words are read only at the rows the rarer words name. With
+  `match: "all"`, every result holds every word, and the lists are read by
+  seeking from the entries of the rarest word. The rows and the scores are
+  those that scoring every row of SEARCH-46 gives, bit for bit. Neither
+  form bounds a query of which every word is in most rows. SEARCH-46 does.
+- **SEARCH-46.** A text search scores a bounded number of the rows that
+  match (D47). The bound is a constant of the language, proposed at
+  10,000 rows. Where no more rows than the bound match in the parts the
+  viewer reads, every match is scored, and the result is the best of the
+  matches. Where more match, the rows scored are these, and the result is
+  the best of the rows scored, which need not be the best of the matches:
+
+  - With `match: "all"`, the matches that entered the text index last, up
+    to the bound. The order is that of the rows' numbers in `search_rows`,
+    and in a collection whose rows are only added it is the order in which
+    they were added.
+  - With `match: "any"`, every row that holds a word of the query that no
+    more rows than the bound hold, and of the other matches those that
+    entered the text index last, up to the bound. A row that holds a rare
+    word of the query is therefore scored whatever its age, and the rows
+    scored are at most the bound for each word of the query and the bound
+    once more.
+
+  A row's score is the one SEARCH-20 gives it: the statistics are those of
+  the whole of the parts read (SEARCH-19), so a score does not depend on
+  which rows are scored. The store finds the rows to score by reading the
+  lists from their ends and reads the text of none of them. A row keeps
+  its number while it is in the collection. A rebuild of an index
+  (SEARCH-36) keeps `search_rows`, and the build of a new one (SEARCH-17)
+  numbers the rows it finds in the order of their identifiers, so replay
+  of the log gives every row the number it had. Where a search reads
+  several indexes, those of a union (SEARCH-42) or of several spaces
+  (SEARCH-37), the rule applies to each, and the result is the best of
+  the rows scored in all of them. The reference implementation (SEARCH-5)
+  applies the same rule, and the plain-evaluation harness gives it each
+  row's number in `search_rows`, as it gives a strict read its withheld
+  contributors ([LANG-2](02-pattern-language.md)).
 
 ### The build
 
@@ -537,6 +598,8 @@ design is known to risk, and the evidence column is empty.
 | An extension is loaded from a file at run time | SEARCH-34 | T-SEARCH-12 | None recorded |
 | A search over a mapped or filtered collection scans every row at each search, though the collection's index could answer it | SEARCH-38, SEARCH-39 | T-SEARCH-15, T-SEARCH-17 | None recorded |
 | An author keeps a computed collection by writing a copy in a handler, and the copy drifts from the rows it came from | LANG-51, LANG-83, SEARCH-41 | T-SEARCH-16 | None recorded |
+| A search loads the relation it searches, or reads the text of rows outside its window, so its memory grows with the collection | SEARCH-43, STORE-84 | T-SEARCH-18 | None recorded |
+| A search scores every row that holds a frequent word where a rarer word decides the best rows, or returns a row past the bound | SEARCH-44, SEARCH-45 | T-SEARCH-19 | None recorded |
 
 ## Tests
 
@@ -619,6 +682,32 @@ design is known to risk, and the evidence column is empty.
   report says that `Kept` would be accepted. A search over a map or over a
   filter by equality is not reported.
 
+- **T-SEARCH-18. Search without loading.** A text search over a collection
+  of 1,000,000 rows with 10 GB of text loads no relation, reads the text
+  of its window's rows and of no other, and stays within the space's
+  memory budget. A search for a token one row holds reads the same number
+  of index pages at 1,000 rows and at 1,000,000.
+- **T-SEARCH-19. The best rows.** A search whose query matches more rows
+  than the bound of SEARCH-44 gives the bound's count of rows, a window
+  past them is empty, and the reference gives the same rows. For
+  generated queries with `match: "any"` and with `match: "all"`, over a
+  collection in which some words are in most rows and some in few, the
+  engine's rows and scores equal the reference's bit for bit, and the
+  engine scores the rows that hold one of the rarer words and no other
+  row. A variant that takes a word's most possible contribution to be
+  lower than SEARCH-45 states makes it fail.
+- **T-SEARCH-20. A bounded number of rows scored.** In a collection where
+  three words are each in most of 100,000 rows, a search for the three with
+  `match: "all"` scores the bound's count of rows and no more, by count,
+  and its rows and scores equal the reference's bit for bit. So do those of
+  a search with `match: "any"` for one of those words and a word that ten
+  rows hold, of which five entered the index first, and its result holds
+  those five. A search whose matches number one fewer than the bound
+  scores every match. After a row that matches is added, the next search
+  scores it and leaves out the row that entered the index earliest among
+  those scored before. A variant that takes the first rows of the index in
+  place of the last makes it fail.
+
 ## Interfaces to other modules
 
 - [Pattern language](02-pattern-language.md) lists the added names, the
@@ -673,6 +762,21 @@ which the owner has ruled.
   over a range of values. Counts kept per value in an ordered table would
   let a range's statistics be summed, at the cost of a read per value in
   the range.
+- **Counting the rows that hold a word.** A score needs `n(t)`, the number
+  of rows in the parts read that hold the word, and SEARCH-19 counts it by
+  reading the word's list. SEARCH-46 bounds the rows scored and not that
+  count, so a search for words that most rows hold still reads lists whose
+  length grows with the collection, and its floor in hand-written SQLite
+  grows with them. Keeping the count for each word and part would make
+  that search independent of the collection's size, at the cost of one
+  counter written for each distinct word of each row an event changes.
+  Whether the store keeps it is not decided.
+- **Which matches are scored.** SEARCH-46 scores the matches that entered
+  the text index last, because the index lists a word's rows in that order
+  and gives no other without reading the whole list. In a collection that a
+  connector fills from the newest record back to the oldest, those are the
+  oldest records. Whether a call site may name another order, which would
+  cost an index of its own, is not decided.
 - **The cost of a maintained text search.** SEARCH-21 computes a text
   search again at each commit that changes a readable class. Whether
   statistics may be taken at a coarser position, such as once per time

@@ -164,6 +164,7 @@ impl Lower<'_, '_> {
         let mut receive = self.frame(file, false);
         let settled = receive.param(response);
         self.sinks.push(Sink {
+            write: false,
             site: receive.site(),
             name: format!("response from {sink}"),
             at: self.graph.error(file, span, "D18", "response"),

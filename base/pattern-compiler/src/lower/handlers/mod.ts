@@ -328,7 +328,8 @@ function lowerWithState(
         if (path?.length !== 1) return;
         const name = path[0];
         if (
-          name === "issuer" || name === "time" || name === "utcDay" ||
+          name === "issuer" || name === "sessionKey" || name === "time" ||
+          name === "utcDay" ||
           name === "random"
         ) return name;
       },
@@ -441,6 +442,9 @@ export function handlerRoute(
     declarations.inputs.get(input)?.wish
   );
   const reason = () => {
+    if ([...effects.context].some(({ variant }) => variant === "SessionKey")) {
+      return "the handler uses the authenticated signing key";
+    }
     if (wishes) return "the handler reads a named root export";
     if (external) {
       return "the handler sends an event, schedules an effect, or creates an instance";

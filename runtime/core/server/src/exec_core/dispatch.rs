@@ -478,6 +478,11 @@ impl Transaction<'_, '_> {
             let (handler, argument) = checked(
                 Member { instance, plan }.resolve_send(&reader, &provider, &entry, source),
             )?;
+            if definition.interface.owner_handlers.contains(&handler)
+                && role(actor.principal, &host.roots.roles) != Some(Role::Owner)
+            {
+                return Err("Member verb requires an owner".into());
+            }
             let mut target = participants.remove(&plan).unwrap();
             let projection = &mut target.projection;
             let dictionary = &mut projection.dictionary;
@@ -490,8 +495,11 @@ impl Transaction<'_, '_> {
                     dictionary,
                 ))?
             };
-            let (session, _) =
+            let (mut session, _) =
                 checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+            if let Some(auth) = host.roots.sessions.get(&actor.id) {
+                session.bind_session_key(auth.signer().as_str().into());
+            }
             let world = &mut projection.world;
             let bindings = Default::default();
             let authority = Default::default();
@@ -574,6 +582,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source.into())].into(),
             lock: None,
+            edits: Default::default(),
             lock_mode: LockMode::Init,
             limits: Default::default(),
         });

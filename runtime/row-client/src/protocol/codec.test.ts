@@ -132,6 +132,12 @@ describe("codec", () => {
     expect(frames[4]).toMatchObject({
       report: { refusal: "guard", changes: ["field π"] },
     });
+    expect(frames[5]).toMatchObject({
+      edits: [
+        { section: "fields/42", name: "profile", renameTo: "principal" },
+        { section: "exports", name: "output:π" },
+      ],
+    });
     for (const hex of v.invalid) {
       expect(() => decodeMessage(Uint8Array.fromHex(hex))).toThrow();
     }
@@ -158,6 +164,16 @@ describe("codec", () => {
     expect(signed.subarray(offset, offset + 32).toHex()).toBe(v.inviteDigest);
   });
   describe("space messages", () => {
+    it("round-trips a template review and both positions (T-CLIENT-24)", () => {
+      const { hex, value } = corpus.templateReview;
+      const request = {
+        ...value,
+        kind: "review",
+        action: { ...value.action, positions: { space: 31n, user: 42n } },
+      } as const;
+      expect(encodeSpaceMessage(request).toHex()).toEqual(hex);
+      expect(decodeSpaceMessage(Uint8Array.fromHex(hex))).toEqual(request);
+    });
     it("binds a pattern review to the instance and full verb ID", () => {
       const request = {
         kind: "review",

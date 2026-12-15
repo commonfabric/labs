@@ -3,8 +3,13 @@
 import type { JSXElement } from "@commonfabric/api";
 import type { Integrity } from "@commonfabric/api/cfc-authoring";
 
-import { checkPlainEvalIntegrity } from "./plain-eval.ts";
+import {
+  checkPlainEvalIntegrity,
+  readPlainPrincipal,
+  readPlainRole,
+} from "./plain-eval.ts";
 
+declare const blob: unique symbol;
 declare const principal: unique symbol;
 declare const wish: unique symbol;
 declare const scope: unique symbol;
@@ -13,6 +18,13 @@ declare const statement: unique symbol;
 declare const field: unique symbol;
 declare const verb: unique symbol;
 declare const instance: unique symbol;
+
+/** A file in this space. Only its media type and byte length are readable. */
+export type BlobRef = {
+  readonly [blob]: true;
+  readonly type: string;
+  readonly size: number;
+};
 
 /** An opaque identity obtained from context or a row. */
 export type Principal = { readonly [principal]: true };
@@ -152,6 +164,10 @@ export interface PatternContext {
 /** The replayable context supplied to a handler by the runtime. */
 export interface HandlerContext {
   readonly issuer: Principal;
+
+  /** The authenticated signing key, including when it acts for the issuer. */
+  readonly sessionKey: Principal;
+
   readonly time: number;
   readonly utcDay: number;
   /** Draws the next admitted random value in [0, 1). */
@@ -163,6 +179,19 @@ export interface HandlerContext {
 export type Verb<Event> = IsStoredType<Event> extends true
   ? ((event: Event) => void) & { readonly [verb]: true }
   : InvalidVerb;
+
+/** RULING-PENDING(LANG-125) Reads only the viewer's own role in a view. */
+export function myRole(ref?: object): "sender" | "reader" | "writer" | "owner" {
+  return readPlainRole(ref);
+}
+
+/** Reads the one subject attested by the projected label. */
+export function principalOf(
+  value: unknown,
+  kind: "authored-by" | "represents-principal",
+): Principal | undefined {
+  return readPlainPrincipal(value, kind);
+}
 
 type IntegrityEvidence<Requirement extends readonly unknown[]> = {
   readonly __ct_cfc__?: Pick<

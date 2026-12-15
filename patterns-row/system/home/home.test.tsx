@@ -188,8 +188,9 @@ export const profile =
       owner.lacks(button("Retire", home)),
       owner.presses(control("tab", "Profile", home)),
       visitor.lacks(button("Retire", home)),
-      owner.sees(home.profile, undefined),
+      owner.sees(home.profile, { name: "Ada" }),
       owner.presses(button("Retire", home)),
+      owner.sees(home.profile, undefined),
       second.lacks(button("Restore", home)),
       second.presses(control("tab", "Profile", home)),
       second.presses(button("Restore", home)),
@@ -213,8 +214,10 @@ export const selection =
       owner.fills(field("Profile name", home), "Ada"),
       owner.presses(button("Create profile", home)),
       owner.sees(home.profile, { name: "Ada" }),
+      owner.lacks(button("Rename Ada", home)),
       owner.fills(field("Profile name", home), "Bea"),
       owner.presses(button("Create profile", home)),
+      owner.lacks(button("Rename Bea", home)),
       owner.sees(home.profile, { name: "Ada" }),
       owner.presses(button("Set default", home)),
       owner.sees(home.profile, { name: "Bea" }),
@@ -222,5 +225,43 @@ export const selection =
       owner.presses(button("Rename Bea", home)),
       owner.sees(home.profile, { name: "Bess" }),
       visitor.sees(home.profile, undefined),
+    ];
+  });
+
+/** Only the creator's devices can see or advance a pending room run. */
+export const roomCreation =
+  test("T-SHARE-14 resumes one room run across Home sessions", (t) => {
+    const owner = t.owner("Owner");
+    const visitor = t.writer("Visitor");
+    const home = Home({ owner });
+    const second = owner.session("Other device");
+    return [
+      visitor.sends(home.startSpaceAct, {
+        runId: "one",
+        proposal: "signed genesis",
+      }).refused("policy"),
+      owner.sees(home.pendingSpaceActs, []),
+      owner.sends(home.startSpaceAct, {
+        runId: "one",
+        proposal: "signed genesis",
+      }),
+      owner.sends(home.startSpaceAct, {
+        runId: "one",
+        proposal: "signed genesis",
+      }),
+      second.sees(home.pendingSpaceActs, [{
+        runId: "one",
+        proposal: "signed genesis",
+      }]),
+      visitor.sends(home.acknowledgeSpaceAct, { runId: "one", step: "grant/A" })
+        .refused("policy"),
+      second.sends(home.acknowledgeSpaceAct, { runId: "one", step: "grant/A" }),
+      second.sends(home.acknowledgeSpaceAct, { runId: "one", step: "grant/A" }),
+      owner.sees(home.spaceActReceipts, [{ runId: "one", step: "grant/A" }]),
+      second.sends(home.acknowledgeSpaceAct, {
+        runId: "one",
+        step: "complete",
+      }),
+      owner.sees(home.pendingSpaceActs, []),
     ];
   });

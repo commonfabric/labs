@@ -182,6 +182,14 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | F29 | Inserting two anchors into a table of 400 with an index on text and offset, in a transaction of its own without a sync |
   | F27 | Applying one remote change to a CodeMirror document of 100,000 characters in a browser, with 200 highlighted ranges, to the next frame |
   | F28 | Relaying one message of 100 bytes from one socket to four others in one server process, and drawing one caret in a CodeMirror document in the receiving browser |
+  | F30 | A 50-row window of the rows of the "A mirrored store" workload, of about 200 bytes each without their bodies, newest first, by an index on their time, in SQLite. It is taken at each of the workload's five sizes, as F31 to F37 are, and each of them reads or writes the store that the workload's generator writes at that size. |
+  | F31 | A 50-row window, newest first, of the rows of the most frequent sender, who holds about one row in nine, by one index on the sender and the time |
+  | F32 | The newest row of each of the 50 most recent conversations, where about seven rows in eight start a conversation: a walk of the index on the time, newest first, that keeps a row when a probe of the index on conversation and time finds no later row of its conversation |
+  | F33 | A 50-row window, ranked, of a search for three words in an FTS5 table that holds no copy of the text, over the store's subjects, bodies, and senders, where the rows ranked are the rows SEARCH-46 scores for the query's `match`: every match, or a bounded number of them where more match than its bound. And the same with the first 50 matches unranked |
+  | F34 | One transaction that writes one row of F30's table, its body in a table of large values, and that text's entries in F33's table, with one sync. And one transaction that changes one field of a row it finds by a unique index, with one sync |
+  | F35 | Transactions of 100 and of 1,000 of F34's rows, one after another, each with one sync, and each sent as one request on a local socket by a client process that waits for the response before it sends the next. It is reported as rows and bytes of text a second over the whole store, over its first tenth, and over its last tenth. |
+  | F36 | Opening the file of F30 in a process that has not read it, and reading F30's window |
+  | F37 | The resident memory of a process that holds F30's window, F31's window, and F32's window open and reads each again after each of 1,000 writes of F34, with a page cache of 64 MiB, less the resident memory of the same process on an empty file. And the size of the file as a multiple of the bytes of text it holds. Each is one figure at each size, read from outside the process, and not a series of samples. |
 
 - **The floor of each target.** Every row of the target tables has a floor
   or a sum of floors (TGT-18). The results script prints the sum beside
@@ -233,6 +241,16 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | A comment added on a selection, shown to both with its highlight | F16 + F5 + F6 + F29 + F27. The comment writes one row and two anchors and changes no text. |
   | Cold open of the note to an editor that accepts typing | F16 + F9 + F1 in SQLite + F17 |
   | A caret shown in another person's editor | F16 + F28. Nothing is stored, so no commit is in the floor. |
+  | Read a 50-row window of a collection in a stored order, at each size of the large store | F30 at that size |
+  | Read a 50-row window of the rows that hold one value of a field | F31 at that size |
+  | One event that creates a row, or that changes a row it finds by the value of a field, in the large store | F5 + F34 |
+  | Wake the large store from parked on disk, and return its first window | F36 |
+  | A 50-row window of a text search for three words, at each size of the large store | F33 at that size |
+  | Read the newest row for each value of a field, as a 50-row window | F32 at that size |
+  | A new row, until the frame that holds it is handed to a subscriber's socket | F5 + F34 + F30 |
+  | A bulk write of rows with their text | F35 |
+  | The memory the server holds for the large store, and the size of its files | F37 |
+  | What one event of a bulk write carries, one text value, and a bound that a request reaches | None. Each is a bound on a size or a count, TGT-18 gives such a target no floor, and T-TGT-14 asserts each. |
 
 - **Search floors at many classes.** F18 is also taken with its readable
   rows in 1,000 classes of 100 rows each, and F19, F20, and F23 with their
@@ -245,9 +263,10 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   ([Search](../../specs/compiled-row-runtime/15-search.md#open-questions)).
 
 - **Tests.** Each floor asserts its own result against a naive computation.
-- **Done when.** Each floor reports a median and a 95th percentile from at
-  least 300 samples, and every target row has its floor in the table
-  above.
+- **Done when.** Each floor that is a time reports a median and a 95th
+  percentile from at least 300 samples, F35 reports its rates, F37 reports
+  its two figures, and every target row has its floor, or the reason it
+  has none, in the table above.
 
 ### M0.8 The results script, and the M0 record
 

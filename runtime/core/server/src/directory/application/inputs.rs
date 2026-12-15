@@ -16,6 +16,7 @@ type Result<T> = std::result::Result<T, AdminError>;
 pub(in crate::directory) fn has_reference(v: &Value) -> bool {
     match v {
         Value::Ref(_) => true,
+        Value::Blob(file) => file.upload.is_none(),
         Value::Record(fields) => fields.values().any(has_reference),
         Value::Array(values) => values.iter().flatten().any(has_reference),
         Value::Union(_, Some(value)) => has_reference(value),
@@ -395,6 +396,17 @@ fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
         .flat_map(|d| &d.confidentiality.clauses)
         .flat_map(|c| &c.alternatives)
         .flat_map(|a| &a.parameters)
+}
+
+pub(super) fn uses_principal(plan: &ExecutablePlan) -> bool {
+    parameters(plan).any(|p| {
+        matches!(
+            p,
+            AtomParameter::Context {
+                value: ContextValue::Principal
+            }
+        )
+    })
 }
 
 pub(in crate::directory) fn uses_roles(plan: &ExecutablePlan) -> bool {

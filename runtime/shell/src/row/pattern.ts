@@ -15,6 +15,7 @@ import {
   encodeControl,
   encodeMessage,
   type EndSession,
+  fileSession,
   firstTransport,
   FrameReader,
   openWorkerCore,
@@ -44,7 +45,7 @@ async function engine(
 ) {
   const socket = await sessionSocket(server.base.href, server.identity);
   socket.binaryType = "arraybuffer";
-  const ready = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<string>();
   let proof: ReturnType<DeviceIdentity["open"]> | undefined;
   let active = false;
   let started = 0;
@@ -95,14 +96,13 @@ async function engine(
           socket.send(encodeControl(device.renew(control.renewalNonce)));
         }
       }, remaining / 2);
-      ready.resolve();
+      if (control.kind === "welcome") ready.resolve(control.token.toHex());
     } catch (error) {
       ready.reject(error);
       socket.close();
     }
   });
-  await ready.promise;
-  return socket;
+  return { socket, token: await ready.promise };
 }
 
 /** Waits for the session identifier before creating the worker and renderer. */
@@ -143,8 +143,12 @@ export async function mountPattern(
   session: RowSession,
   end: (message: EndSession) => Promise<void>,
   report: (error: unknown) => void,
+  onSpaceAct?: (
+    input: Readonly<Record<string, unknown>>,
+    planHash: string,
+  ) => Promise<void>,
 ) {
-  const socket = await engine(server, device, end);
+  const { socket, token } = await engine(server, device, end);
   const live = new WebSocketRowTransport();
   try {
     const { first, bytes, request } = await baseline(socket, sub);
@@ -185,8 +189,14 @@ export async function mountPattern(
       core: worker.core,
       releaseCore: worker.close,
       codec: browserCoreCodec,
+      confirmReview: (review) =>
+        device.reviewPattern(() => Promise.resolve(review)),
       renderer: {
+        onSpaceAct,
         components: componentBindings,
+        files: sub.instance && sub.branch === undefined
+          ? fileSession(server.base, token, sub.space, sub.instance)
+          : undefined,
         // Reconciled events carry only a rollback marker in the render
         // stream. Their caller-visible reason arrives in the receipt.
         onRefused: ({ event, reason }) => {

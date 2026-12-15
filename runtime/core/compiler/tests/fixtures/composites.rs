@@ -12,6 +12,7 @@ fn bundle(main: &str, children: &str) -> CompileRequest {
         ]
         .into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     }

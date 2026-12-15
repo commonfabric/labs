@@ -67,10 +67,12 @@ pub fn language() -> Table {
     for (name, kind, arities) in [
         ("AddIntegrity", "type", &[2][..]),
         ("AdmitsSender", "type", &[1][..]),
+        ("RequiresOwner", "type", &[1][..]),
         ("AllowListingSkip", "type", &[1][..]),
         ("UserRole", "type", &[1][..]),
         ("AnyOf", "type", &[1][..]),
         ("AuthoredByCurrentUser", "type", &[1][..]),
+        ("BlobRef", "type", &[0][..]),
         ("Available", "type", &[1][..]),
         ("CFC_ATOM_TYPE", "const", &[0][..]),
         ("CFC_CANONICAL_ALIAS_NAMES", "const", &[0][..]),
@@ -167,7 +169,7 @@ pub fn language() -> Table {
         ("TextSearchOptions", "interface", &[1][..]),
         ("TextSearchResult", "interface", &[1][..]),
         ("TrustedActionUiContract", "type", &[4][..]),
-        ("TrustedActionWrite", "type", &[4][..]),
+        ("TrustedActionWrite", "type", &[2][..]),
         ("TrustedActionWriteWithIntegrity", "type", &[5][..]),
         ("UI", "const", &[0][..]),
         ("Unavailable", "type", &[1][..]),
@@ -197,6 +199,8 @@ pub fn language() -> Table {
         ("exchangeRules", "function", &[1][..]),
         ("handler", "function", &[2][..]),
         ("hasError", "function", &[0][..]),
+        ("principalOf", "function", &[0][..]),
+        ("myRole", "function", &[0][..]),
         ("hasIntegrity", "function", &[1][..]),
         ("isObsolete", "function", &[0][..]),
         ("isPending", "function", &[0][..]),
@@ -456,6 +460,45 @@ pub fn language() -> Table {
                 ("script", "?string"),
                 ("src", "string"),
             ]),
+        },
+    );
+    components.insert(
+        "cf-space-act",
+        Component {
+            element: "CFSpaceAct",
+            attributes: Names::from([
+                (
+                    "act",
+                    r#""create" | "grant" | "revoke" | "leave" | "delete""#,
+                ),
+                ("verb", "string"),
+                ("space", "?string"),
+                ("subject", "?Principal"),
+                ("role", "?string"),
+                ("root", "?string"),
+                (
+                    "bindings",
+                    "?readonly { id: number; value: string | number | boolean }[]",
+                ),
+                (
+                    "subjects",
+                    "?readonly { role: string; subject: Principal }[]",
+                ),
+            ]),
+        },
+    );
+    components.insert(
+        "cf-principal",
+        Component {
+            element: "CFPrincipal",
+            attributes: Names::from([("value", "Principal")]),
+        },
+    );
+    components.insert(
+        "cf-principal-input",
+        Component {
+            element: "CFPrincipalInput",
+            attributes: Names::from([("oncf-change", "?(event: { value: Principal }) => void")]),
         },
     );
     components.insert(
@@ -881,6 +924,15 @@ pub fn language() -> Table {
             ],
         ),
         (
+            "cf-file",
+            "CFFile",
+            vec![
+                ("name", "?string"),
+                ("oncf-files", "?event"),
+                ("src", "?BlobRef"),
+            ],
+        ),
+        (
             "cf-image-input",
             "CFImageInput",
             vec![
@@ -929,7 +981,7 @@ pub fn language() -> Table {
     let mut standard: Names<Names<Operation>> = Names::new();
     // Positional signatures use n (number), i (bigint), s (string),
     // r (string or regex), k (key), t (element), c (concat input),
-    // f (callback), v (inferred value). A suffix ? or * controls arity.
+    // f (callback), N (number or undefined), v (inferred value). A suffix ? or * controls arity.
     // A missing library ID denotes a compiler intrinsic.
     for (owner, name, signature, writes, op) in [
         ("String", "length", ":number", false, Some(Op::StringLength)),
@@ -1123,28 +1175,28 @@ pub fn language() -> Table {
         (
             "NumberConstructor",
             "isFinite",
-            "v:boolean",
+            "N:boolean",
             false,
             Some(Op::NumberIsFinite),
         ),
         (
             "NumberConstructor",
             "isInteger",
-            "v:boolean",
+            "N:boolean",
             false,
             Some(Op::NumberIsInteger),
         ),
         (
             "NumberConstructor",
             "isNaN",
-            "v:boolean",
+            "N:boolean",
             false,
             Some(Op::NumberIsNaN),
         ),
         (
             "NumberConstructor",
             "isSafeInteger",
-            "v:boolean",
+            "N:boolean",
             false,
             Some(Op::NumberIsSafeInteger),
         ),
@@ -1325,7 +1377,7 @@ pub fn language() -> Table {
         exports,
         members,
         components,
-        native: "article aside blockquote div h1 h2 h3 h4 h5 h6 li nav ol p section span ul button form textarea img input label a main header footer strong em b i code pre small br hr table thead tbody tr td th select option details summary time progress svg path circle rect line g".split_whitespace().collect(),
+        native: "article aside blockquote div h1 h2 h3 h4 h5 h6 li nav ol p section span ul button form textarea img audio video input label a main header footer strong em b i code pre small br hr table thead tbody tr td th select option details summary time progress svg path circle rect line g".split_whitespace().collect(),
         standard,
         writes,
     }

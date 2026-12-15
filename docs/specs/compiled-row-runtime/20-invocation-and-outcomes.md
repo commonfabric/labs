@@ -205,6 +205,21 @@ enum Shown<T> { Value(T), Withheld }
   | `value-bytes` | The values of one run would hold more bytes than a run may |
   | `rows` | A read or a handler would load more rows of a relation than may be loaded without an index |
   | `hops` | The hop count of an event produced by a rule or by another space exceeds the hop bound (SERVER-27) |
+  | `call-depth` | A run's calls would nest deeper than a run's calls may ([CORE-73](04-core-execution.md#fuel)) |
+  | `value-depth` | A value's records and arrays would nest deeper than a value's may (CORE-72) |
+- **CALL-30.** Each bound of CALL-29 is a constant of the deployment, and
+  `welcome` states the two a client sizes an event by, the largest event
+  and the largest value
+  ([CONN-9](17-connection-and-compatibility.md#opening-a-session)), so a
+  client does not learn them by being refused. The bounds are set
+  together. An event that `event-bytes` admits, and whose handler stores
+  what it was sent, is not refused for `fuel`, for `value-bytes`, or for
+  `commit-pages` on account of the size of its arguments
+  ([CORE-111](04-core-execution.md#fuel),
+  [STORE-83](06-store-and-commit.md#the-sequencer)). The values hold the
+  large-store targets
+  ([Targets and measurement](01-targets-and-measurement.md)): one event
+  carries at least 8 MiB, and one value at least 1 MiB.
 
 ### What the sender is shown
 
@@ -458,6 +473,9 @@ identifier and the step, and it keeps no journal.
   with the bound `commit-pages` and its value, writes no row, and is
   recorded. After each, the space commits a smaller event and answers a
   read.
+  An event of the size `welcome` states, whose handler stores each of
+  1,000 records it carries, commits, and so does an event that carries
+  one text value of the size `welcome` states.
 - **T-CALL-9. A plan that changes.** An event is sent while an upgrade is
   queued ahead of it. Where the verb's argument contract still accepts
   the event, it runs under the new plan and commits. Where it does not,
@@ -526,6 +544,13 @@ specification has to confirm, and each is a row of
 
 ## Open questions
 
+- **How long one event may hold a space's writer.** A space has one
+  writer, so an event of 8 MiB is committed while every other event of
+  that space waits, for the time its rows, its text index entries, and
+  its sync take. `event-bytes` is what bounds that wait. A smaller bound
+  shortens it and makes a bulk write send more events, each with a sync
+  of its own. The value is the owner's to set from the measured time of
+  such a commit.
 - **The length of the retry window** is configuration with no default
   (STORE-65). It bounds how long an uncertain event can be resolved, so
   the command line and the harness need it to be hours and not seconds.

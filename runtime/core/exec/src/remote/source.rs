@@ -115,7 +115,7 @@ impl<'a> Stage<'a> {
             .ok_or(Failure::Unavailable(Missing::Binding))?;
         let source = source
             .filter(|s| s.id() == stage.space)
-            .ok_or(Failure::Unavailable(Missing::Space))?;
+            .ok_or(Failure::Refusal)?;
         let pos = source.durable();
         if request.generation != pos.generation {
             return Err(Failure::Unavailable(Missing::Generation));

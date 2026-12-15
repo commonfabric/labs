@@ -391,6 +391,15 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(Slot::alias(datum, collection))
     }
 
+    /// A direct projection observes the container and retains the field's own evidence.
+    fn select_field(&mut self, value: &Datum) -> Step<Option<Slot>> {
+        let mut slot = Slot::selected(value.clone());
+        let field = self.datum(&slot)?;
+        let observation = self.operation_label()?;
+        slot.datum.label = self.labels.observe(&field.label, &observation)?;
+        Ok(Some(slot))
+    }
+
     fn select(&mut self, value: Datum) -> Step<Option<Slot>> {
         let mut slot = Slot::selected(value);
         self.datum(&slot)?;

@@ -13,6 +13,7 @@ use commonfabric_core_kernel::Clearance;
 
 #[derive(Default)]
 pub(super) struct Windows {
+    pub origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
     pub mounts: Vec<views::Mount>,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
@@ -105,15 +106,118 @@ impl Windows {
                     }
                     TemplateNode::Application { sub_plan, bindings } => {
                         let site = &host.sub_plans[sub_plan];
-                        let SubPlanTarget::Plan { hash } = site.target else {
-                            return None;
-                        };
-                        let assets = self.assets(live, host.hash())?;
-                        let child = assets.entries.get(&hash)?.installed.verified();
                         let mut captures = site.bindings.clone();
                         captures.extend(bindings.clone());
-                        let world = application(eval, &child, &row, &captures, labels)?;
-                        let view = root_view(&child)?;
+                        let mut configured = BTreeMap::new();
+                        let hash = match site.target {
+                            SubPlanTarget::Plan { hash } => hash,
+                            SubPlanTarget::Reference { interface } => {
+                                let commonfabric_core_ir::plan::Binding::Column { field } =
+                                    host.interface.ref_sites[sub_plan]
+                                else {
+                                    return None;
+                                };
+                                let value = row.field(field).ok()?;
+                                let value = match &*value.value {
+                                    Value::Some(v) => v,
+                                    _ => value,
+                                };
+                                let Value::Reference(Reference::Pattern { use_id, .. }) =
+                                    &*value.value
+                                else {
+                                    continue;
+                                };
+                                let origin = self
+                                    .origins
+                                    .get(use_id)
+                                    .map(|o| *o.id.as_bytes())
+                                    .unwrap_or(request.instance.as_slice().try_into().ok()?);
+                                let Some(source) = live.instance_plan(peer, origin, None) else {
+                                    continue;
+                                };
+                                let Some(program) =
+                                    compose::Program::load(live.core.store(), &source)
+                                else {
+                                    continue;
+                                };
+                                let d = program.declaration();
+                                let Some(SubPlanTarget::Plan { hash }) =
+                                    d.plan.sub_plans.get(use_id).map(|s| &s.target)
+                                else {
+                                    continue;
+                                };
+                                let assets = self.assets(live, source.hash)?;
+                                let Some(asset) = assets.entries.get(hash) else {
+                                    continue;
+                                };
+                                let provider = asset.installed.verified();
+                                if !host.accepts_slot(interface, &provider) {
+                                    continue;
+                                }
+                                let mut mapped = BTreeMap::new();
+                                for (id, binding) in &captures {
+                                    let input = &host.interface.requires[&interface].inputs
+                                        [&ExportFieldId(id.0)];
+                                    let name =
+                                        String::from_utf16(&input.name.current.to_utf16()).ok()?;
+                                    let mut ids =
+                                        d.lock.exports.active.iter().filter_map(|(path, n)| {
+                                            let id = InputId(*n);
+                                            (path.starts_with("input:")
+                                                && path.ends_with(&format!(".{name}"))
+                                                && provider.inputs.contains_key(&id))
+                                            .then_some(id)
+                                        });
+                                    let Some(input) = ids.next() else {
+                                        break;
+                                    };
+                                    if ids.next().is_some() {
+                                        break;
+                                    }
+                                    mapped.insert(input, binding.clone());
+                                }
+                                if mapped.len() != captures.len() {
+                                    continue;
+                                }
+                                captures = mapped;
+                                if let Some(v) = eval.world.configured.get(&(interface, *use_id))
+                                    && let Value::Reference(Reference::Pattern { bindings, .. }) =
+                                        &*v.value
+                                {
+                                    configured = bindings.clone();
+                                }
+                                self.dependencies.insert(origin);
+                                *hash
+                            }
+                        };
+                        let assets = self.assets(
+                            live,
+                            if matches!(site.target, SubPlanTarget::Plan { .. }) {
+                                host.hash()
+                            } else {
+                                hash
+                            },
+                        )?;
+                        let child = assets.entries.get(&hash)?.installed.verified();
+                        let Some(world) =
+                            application(eval, &child, &row, &captures, &configured, labels)
+                        else {
+                            if matches!(site.target, SubPlanTarget::Reference { .. }) {
+                                continue;
+                            }
+                            return None;
+                        };
+                        let view = if host.interface.ref_outputs.contains_key(sub_plan) {
+                            let Some((view, _)) = host.slot_output(*sub_plan, &child) else {
+                                continue;
+                            };
+                            view
+                        } else {
+                            let Some(view) = root_view(&child) else {
+                                continue;
+                            };
+                            view
+                        };
                         (
                             hash,
                             Id::from_bytes(request.instance.as_slice().try_into().ok()?),
@@ -145,6 +249,7 @@ impl Windows {
                     window: Default::default(),
                 };
                 let member = matches!(node, TemplateNode::MemberView { .. });
+                let dynamic = matches!(node,TemplateNode::Application{sub_plan,..} if host.interface.ref_sites.contains_key(sub_plan));
                 let arrays;
                 if member {
                     arrays = crate::exec_core::Provider::arrays(&child, &assets, instance, labels)
@@ -154,11 +259,13 @@ impl Windows {
                 let image = match window(&child, &sub, display, labels) {
                     Ok(image) => image,
                     Err(commonfabric_core_exec::Refusal::Refused) if member => continue,
+                    Err(_) if dynamic => continue,
                     Err(_) => return None,
                 };
-                if member {
-                    let id = instance;
-                    self.providers.insert(*id.as_bytes(), hash);
+                if member || dynamic {
+                    if member {
+                        self.providers.insert(*instance.as_bytes(), hash);
+                    }
                     for h in assets.delivery_hashes([hash]).ok()? {
                         let asset = &assets.entries[&h];
                         if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -183,6 +290,9 @@ impl Windows {
                     view,
                     changes: views::diff(&Default::default(), &image),
                 });
+                if verified.views[&view].template.is_none() {
+                    continue;
+                }
                 self.collect(
                     live,
                     peer,
@@ -246,6 +356,7 @@ fn application(
     child: &VerifiedPlan,
     row: &OutputRow,
     captures: &BTreeMap<InputId, commonfabric_core_ir::plan::Binding>,
+    configured: &BTreeMap<InputId, Datum>,
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_ir::plan::Binding as Capture;
@@ -253,10 +364,25 @@ fn application(
     world.inputs.clear();
     world.query_parameters.clear();
     let mut relations = std::collections::BTreeSet::new();
+    let mut values = configured.clone();
     for (&id, binding) in captures {
         let value = match *binding {
             Capture::Column { field } => row.field(field).ok()?.clone(),
-            Capture::Input { input } => eval.input(input, labels).ok()?,
+            Capture::Input { input } => {
+                let value = eval.input(input, labels).ok()?;
+                if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
+                    && !matches!(
+                        child.types[child.inputs.get(&id)?.ty.0 as usize],
+                        TypeDef::Reference { .. }
+                    )
+                {
+                    let mut datum = eval.world.rows.get(row)?.fields.get(field)?.clone();
+                    datum.label = labels.join_ids(&datum.label, &value.label).ok()?;
+                    datum
+                } else {
+                    value
+                }
+            }
             Capture::Constant { constant } => eval.constant(constant, labels).ok()?,
             Capture::Collection { relation } => {
                 relations.insert(relation);
@@ -273,6 +399,11 @@ fn application(
             }
             _ => return None,
         };
+        if values.insert(id, value).is_some() {
+            return None;
+        }
+    }
+    for (id, value) in values {
         if let Value::Reference(Reference::Row(key)) = &*value.value {
             relations.insert(key.relation);
         }
@@ -288,4 +419,127 @@ fn application(
         relations.contains(&key.relation) && child.relations.contains_key(&key.relation)
     });
     Some(world)
+}
+
+/// Rebuilds only bindings of a currently mounted control under the viewer's display ceiling.
+pub(in crate::directory) struct Action {
+    pub disclosed: BTreeMap<String, String>,
+    pub inputs: BTreeMap<u32, String>,
+    pub captures: BTreeMap<u32, Datum>,
+    pub positions: Positions,
+}
+
+impl Live {
+    pub(in crate::directory) fn template_action(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        handler: HandlerId,
+        action: &commonfabric_core_abi::space::TemplateReview,
+        dictionary: &mut LabelDictionary,
+    ) -> Option<Action> {
+        let mut installed = self.instance_plan(peer, instance, None)?;
+        let plan = &installed.plan;
+        let (&id, template) = plan
+            .templates
+            .iter()
+            .find(|(_, t)| template_hash(t).ok() == Some(action.template_hash))?;
+        let event = template.reviewed(action.action_node)?;
+        let EventBindingTarget::Reviewed {
+            handler: writer,
+            discloses,
+            ..
+        } = &event.target
+        else {
+            return None;
+        };
+        if *writer != handler {
+            return None;
+        }
+        installed.ui = Some(Ui::load(self.core.store(), plan, instance)?);
+        let mut projection = self.composed(
+            peer,
+            instance,
+            &installed,
+            true,
+            std::mem::take(dictionary),
+            0,
+        )?;
+        let assets = PlanAssets::from_store(self.core.store(), installed.hash).ok()?;
+        let verified = assets.root(installed.hash)?.installed.verified();
+        let request = BrowserSubscription {
+            id: 1,
+            space: self.core.space_id().to_vec(),
+            instance: instance.to_vec(),
+            plan: installed.hash,
+            view: root_view(plan)?,
+            params: vec![],
+            window: Default::default(),
+        };
+        let labels = &mut projection.labels;
+        let (caller, display) = projection
+            .policy
+            .session(&projection.session, 0, labels)
+            .ok()?;
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &verified,
+            &projection.world,
+            &caller,
+            &self.application.identity,
+            &bindings,
+            &authority,
+        );
+        let image = ui::view_image(plan, &request, &eval, &display, labels, false).ok()?;
+        let owners = projected::owners(&eval, &request, display, &image, labels).ok()?;
+        let mut selected = owners.iter().filter(|(tid, row)| {
+            *tid == id
+                && (if template.view == request.view {
+                    &instance
+                } else {
+                    row.id.as_bytes()
+                }) == &action.owning_row
+        });
+        let (_, row) = selected.next()?;
+        if selected.next().is_some() {
+            return None;
+        }
+        let mut disclosed = BTreeMap::new();
+        for hole in discloses {
+            let value = row.field(template.holes[hole].field).ok()?;
+            let shown = match &*value.value {
+                Value::Text(text) | Value::Principal(text) => {
+                    String::from_utf16(&text.to_utf16()).ok()?
+                }
+                Value::Bool(v) => v.to_string(),
+                Value::Int(v) => v.to_string(),
+                _ => return None,
+            };
+            disclosed.insert(hole.0.to_string(), shown);
+        }
+        let mut inputs = BTreeMap::new();
+        let mut captures = BTreeMap::new();
+        for (field, argument) in &event.arguments {
+            match argument {
+                EventArgument::Payload { name } => {
+                    inputs.insert(field.0, String::from_utf16(&name.to_utf16()).ok()?);
+                }
+                EventArgument::Column { field: column } => {
+                    captures.insert(field.0, row.field(*column).ok()?.clone());
+                }
+                EventArgument::Constant { value } => {
+                    captures.insert(field.0, eval.constant(*value, labels).ok()?);
+                }
+                _ => return None,
+            }
+        }
+        *dictionary = projection.labels;
+        Some(Action {
+            disclosed,
+            inputs,
+            captures,
+            positions: projection.positions,
+        })
+    }
 }

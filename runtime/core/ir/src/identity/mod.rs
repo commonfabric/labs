@@ -148,11 +148,37 @@ impl SpaceIdentity {
         self.mac(cause).verify_slice(id.as_bytes()).is_ok()
     }
 
+    /// Domain-separated authentication for the host's canonical upload record.
+    pub fn upload_code(&self, record: &[u8]) -> Hmac<Sha256> {
+        let mut code = self.0.clone();
+        code.update(b"cf-upload/v1\0");
+        code.update(record);
+        code
+    }
+
     fn mac(&self, cause: &Cause<'_>) -> Hmac<Sha256> {
         let mut hash = self.0.clone();
         encode(cause, |bytes| hash.update(bytes));
         hash
     }
+}
+
+/// Distinguishes a repeated input of a flattened union (VIEW-87).
+/// The first occurrence keeps its incoming identity.
+pub fn union_duplicate(space: &SpaceIdentity, node: usize, input: Id, branch: usize) -> Id {
+    // A window over a union can pass a duplicate into another union.
+    let mut site = *b"commonfabric/union/occurrence/v1";
+    site[24..].copy_from_slice(&(node as u64).to_be_bytes());
+    mint(
+        space,
+        &Cause::Derived {
+            site: SiteId(site),
+            from: Derivation::SubKey {
+                input,
+                key: IdentityKey::Integer(branch as i64),
+            },
+        },
+    )
 }
 
 /// Mints a stable identifier for a cause in one space.

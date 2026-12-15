@@ -66,7 +66,7 @@ impl Machine<'_, '_, '_> {
                 {
                     Err(Failure::read_refused())
                 }
-                Some(item) => self.select(item.clone()),
+                Some(item) => self.select_field(item),
             },
             Value::Reference(Reference::Row(key)) => self
                 .read_field(key, field, &source)
@@ -231,6 +231,16 @@ impl Machine<'_, '_, '_> {
             LabelMeets { requirement, .. } => {
                 Value::Bool(self.meets_requirement(*requirement, &value.label)?)
             }
+            BlobType { .. } | BlobSize { .. } => {
+                let Value::Blob(file) = &*value.value else {
+                    return Err(Failure::invalid_value());
+                };
+                if matches!(op, BlobSize { .. }) {
+                    numeric::number(file.size as f64)
+                } else {
+                    Value::Text(Text::from(file.media_type.as_str()))
+                }
+            }
             ContextNumber { .. } => match *value.value {
                 Value::Time(ticks) | Value::Date(ticks) => numeric::number(ticks as f64),
                 _ => return Err(Failure::invalid_value()),
@@ -280,6 +290,17 @@ impl Machine<'_, '_, '_> {
     ) -> Step<Value> {
         use Operation::*;
         let (left, right) = self.pair(frame, left, right)?;
+        if matches!(op, BlobEq { .. }) {
+            let (Value::Blob(a), Value::Blob(b)) = (&*left.value, &*right.value) else {
+                return Err(Failure::invalid_value());
+            };
+            return Ok(Value::Bool(
+                a.space == b.space
+                    && a.hash == b.hash
+                    && a.media_type == b.media_type
+                    && a.size == b.size,
+            ));
+        }
         if matches!(op, BoolEq { .. } | EnumEq { .. }) {
             return Ok(Value::Bool(left.value == right.value));
         }
@@ -363,11 +384,14 @@ impl Machine<'_, '_, '_> {
             | UnionGet { union: value, .. }
             | LabelMeets { value, .. }
             | ContextNumber { value }
+            | BlobType { value }
+            | BlobSize { value }
             | ReasonIs { value, .. }
             | ToVector { numbers: value }
             | RowExists { row: value } => return self.unary(frame, &instruction.operation, *value),
             BoolEq { left, right }
             | EnumEq { left, right }
+            | BlobEq { left, right }
             | RefEq { left, right }
             | Distance { left, right, .. }
             | NumberArithmetic { left, right, .. }
@@ -429,7 +453,7 @@ impl Machine<'_, '_, '_> {
                             (kind != LibraryOpId::MEMBER_VIEW).then_some(field),
                         ))
                         .cloned()
-                        .ok_or_else(Failure::invalid_value)?;
+                        .ok_or_else(Failure::read_refused)?;
                     self.use_read_label(&value.label)?;
                     if kind != LibraryOpId::MEMBER_VIEW {
                         let output = &self
@@ -489,6 +513,101 @@ impl Machine<'_, '_, '_> {
                 return self.project(frame, *record, FieldId(*field));
             }
             RowScan { relation } => return self.scan_references(*relation).map(Some),
+            RowProbe {
+                relation,
+                row,
+                field,
+                reason,
+            } => {
+                let link = self.arg(frame, *row)?;
+                let key = Self::row_key(&link)?;
+                if key.relation != *relation {
+                    return Err(RunFault::InvalidValue.into());
+                }
+                self.use_read_label(&link.label)?;
+                let unavailable = self
+                    .environment
+                    .world
+                    .references
+                    .get(key)
+                    .and_then(|read| read.get(self.environment.session).err());
+                if unavailable.is_some() && self.handler.is_some() {
+                    return Err(Failure::read_refused());
+                }
+                if unavailable.is_none() {
+                    self.read_field(key, *field, &link)?;
+                }
+                Value::Bool(unavailable.is_some_and(|r| reason.is_none_or(|wanted| wanted == r)))
+            }
+            MyRole { viewer, reference } => {
+                use commonfabric_core_store::schema::Role;
+                if self.handler.is_some() {
+                    return Err(Failure::invalid_plan());
+                }
+                let _ = self.arg(frame, *viewer)?;
+                let session = self.environment.session;
+                let label = session.viewer_label(self.labels)?;
+                self.operand(&label)?;
+                let role = if let Some(id) = reference {
+                    let datum = self.arg(frame, *id)?;
+                    let world = self.environment.world;
+                    match &*datum.value {
+                        Value::Reference(Reference::Row(key)) => match world.references.get(key) {
+                            Some(read) => read.viewer_role(session).ok(),
+                            None => session.viewer_role,
+                        },
+                        Value::Reference(Reference::Handle(id)) => world
+                            .instance_roles
+                            .get(id)
+                            .and_then(|(reader, role)| session.is_reader(reader).then_some(*role))
+                            .or_else(|| {
+                                world
+                                    .member_values
+                                    .keys()
+                                    .any(|(member, _, _)| member == id)
+                                    .then_some(session.viewer_role)
+                                    .flatten()
+                            }),
+                        Value::Record(_) => session.viewer_role,
+                        _ => None,
+                    }
+                } else {
+                    session.viewer_role
+                };
+                match role {
+                    Some(role) => Value::Enum(match role {
+                        Role::Owner => 0,
+                        Role::Reader => 1,
+                        Role::Sender => 2,
+                        Role::Writer => 3,
+                    }),
+                    None => Value::Reason(UnavailableReason::Refused),
+                }
+            }
+            PrincipalOf { values, kind } => {
+                let fields = self.args(frame, values)?;
+                let observed = self.operation_label()?;
+                let (subject, label) = self.labels.principal_of(
+                    self.environment.session.clearance(),
+                    fields.iter().map(|v| &v.label),
+                    &observed,
+                    *kind == atom_kind::REPRESENTS_PRINCIPAL,
+                )?;
+                let result = if let Some(reason) = fields.iter().find_map(|v| match *v.value {
+                    Value::Reason(r) => Some(r),
+                    _ => None,
+                }) {
+                    Value::Reason(reason)
+                } else if let Some(name) = subject {
+                    let principal = Value::Principal(Text::from(name.as_str()));
+                    self.allocate_value(&principal)?;
+                    Value::Some(Datum::new(principal, label.clone()))
+                } else {
+                    Value::Undefined
+                };
+                self.allocate_value(&result)?;
+                return Ok(Some(Slot::immutable(Datum::new(result, label))));
+            }
             RowResolve { relation, row } => {
                 let link = self.arg(frame, *row)?;
                 let key = Self::row_key(&link)?;

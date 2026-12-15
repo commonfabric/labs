@@ -4,6 +4,7 @@ pub mod aggregate;
 mod backfill;
 mod checkpoint;
 mod connection;
+pub(crate) mod files;
 mod probe;
 mod read_gate;
 mod release;
@@ -1033,6 +1034,7 @@ fn current_metadata(db: &Database) -> Result<bool> {
     let ready = db.query(
         "SELECT v FROM meta WHERE k='format'
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
+         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
               ('publications','release_statements','follows','standing_follows','upgrade_records','follow_log'))=6",
@@ -1410,6 +1412,7 @@ fn migrate(
     for raw in rows::select_rows(db, &select, [], previous)? {
         let hashes = raw.blob_hashes(catalog, table, previous)?;
         let mut row = raw.decode(db, catalog, table, previous)?;
+        files::change(db, Some(&row), None)?;
         row.fields
             .retain(|field, _| schema.fields.contains_key(field));
         row.field_labels
@@ -1432,6 +1435,7 @@ fn migrate(
                 .indexes
                 .contains_key(&crate::schema::index_name(*index))
         });
+        files::change(db, None, Some(&row))?;
         rows::upsert(db, catalog, table, &staged, schema, &row)?;
         for hash in hashes {
             release_blob(db, &hash)?;

@@ -4,11 +4,24 @@
 
 use crate::{
     describe::DESCRIBE,
+    payload::{
+        count, list, optional,
+        source::{string, write_string},
+    },
     resolve::RESOLVE,
     wire::{Reader, Writer},
 };
 
 pub const BRANCH: u8 = 6;
+const LOCK_EDITS: u8 = 14;
+
+/// A missing destination retires the name and reserves its ID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LockEdit {
+    pub section: String,
+    pub name: String,
+    pub rename_to: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Condition {
@@ -21,6 +34,7 @@ pub enum Condition {
 pub struct Options {
     pub branch: Option<u64>,
     pub condition: Option<Condition>,
+    pub edits: Vec<LockEdit>,
     pub check: bool,
     pub client_event_id: Option<Vec<u8>>,
     pub revision: Option<u64>,
@@ -84,6 +98,19 @@ impl Options {
             }
             fields.push((12, v.finish()));
         }
+        if !self.edits.is_empty() {
+            let mut v = Writer::payload();
+            count(&mut v, self.edits.len()).ok()?;
+            for edit in &self.edits {
+                write_string(&mut v, &edit.section).ok()?;
+                write_string(&mut v, &edit.name).ok()?;
+                v.byte(edit.rename_to.is_some().into()).ok()?;
+                if let Some(to) = &edit.rename_to {
+                    write_string(&mut v, to).ok()?;
+                }
+            }
+            fields.push((LOCK_EDITS, v.finish()));
+        }
         w.len(fields.len()).ok()?;
         for (tag, bytes) in fields {
             if !valid(kind, tag)
@@ -136,6 +163,21 @@ impl Options {
                 }
                 10 => out.revision = Some(u64::from_le_bytes(b.try_into().ok()?)),
                 11 => out.bundle_id = Some(b.try_into().ok()?),
+                LOCK_EDITS => {
+                    let mut v = Reader::payload(b);
+                    out.edits = list(&mut v, |r| {
+                        Ok(LockEdit {
+                            section: string(r)?,
+                            name: string(r)?,
+                            rename_to: optional(r, string)?,
+                        })
+                    })
+                    .ok()?;
+                    if out.edits.is_empty() {
+                        return None;
+                    }
+                    v.finish().ok()?;
+                }
                 12 => {
                     let mut v = Reader::payload(b);
                     let plan_hash = match v.byte().ok()? {
@@ -169,7 +211,7 @@ impl Options {
 fn valid(kind: u8, tag: u8) -> bool {
     matches!(
         (kind, tag),
-        (DESCRIBE | RESOLVE, BRANCH) | (8, 6..=9) | (10, 8..=12) | (11, 10)
+        (DESCRIBE | RESOLVE, BRANCH) | (8, 6..=9 | LOCK_EDITS) | (10, 8..=12) | (11, 10)
     )
 }
 
@@ -231,6 +273,21 @@ mod tests {
         assert_eq!(options[2].condition, Some(Condition::ExpectedPlan([8; 32])));
         assert_eq!(options[3].revision, Some(10));
         assert_eq!(options[4].report.as_ref().unwrap().changes, ["field π"]);
+        assert_eq!(
+            options[5].edits,
+            [
+                LockEdit {
+                    section: "fields/42".into(),
+                    name: "profile".into(),
+                    rename_to: Some("principal".into())
+                },
+                LockEdit {
+                    section: "exports".into(),
+                    name: "output:π".into(),
+                    rename_to: None
+                },
+            ]
+        );
         for vector in v["invalid"].as_array().unwrap() {
             assert!(SourceMessage::decode_with(&bytes(vector)).is_none());
         }

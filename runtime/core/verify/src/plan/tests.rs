@@ -225,6 +225,37 @@ fn mutation(
     assert_rejection(verify_plan(&changed).unwrap_err(), expected);
 }
 
+#[test]
+fn t_share_13_rejects_ambiguous_or_missing_role_targets() {
+    let mut plan = fixture();
+    plan.interface.owner_handlers.insert(HANDLE);
+    mutation(&plan, FunctionSignature, |plan| {
+        plan.interface.sender_handlers.insert(HANDLE);
+    });
+    let absent = HandlerId(u32::MAX);
+    mutation(&plan, UnknownHandler(absent), |plan| {
+        plan.interface.owner_handlers.insert(absent);
+    });
+}
+
+#[test]
+fn t_lang_26_rejects_a_role_instruction_in_a_handler() {
+    mutation(&fixture(), InvalidBinding, |plan| {
+        let handler = plan
+            .functions
+            .iter_mut()
+            .find(|f| f.kind == FunctionKind::Handler)
+            .unwrap();
+        handler.body.instructions.push(instruction(
+            Some(STRING),
+            Operation::MyRole {
+                viewer: ValueId(0),
+                reference: None,
+            },
+        ));
+    });
+}
+
 fn add_read(plan: &mut ExecutablePlan) {
     let signature = TypeId(plan.types.len() as u32);
     plan.types.push(TypeDef::Signature {
@@ -5171,4 +5202,50 @@ fn static_component_properties_check_preview_urls_and_guest_capabilities() {
         };
         assert_eq!(verify_plan(&plan).is_ok(), valid, "{tag} {name} {text}");
     }
+}
+
+#[test]
+fn t_lang_3_verifies_unicode_sets_and_only_numeric_predicates() {
+    use BootstrapLibraryOp::*;
+    let mut plan = fixture();
+    plan.constants[1] = Constant::RegexSets {
+        source: r"^\p{RGI_Emoji}$".into(),
+        global: false,
+        ignore_case: false,
+        multiline: false,
+        dot_all: false,
+    };
+    let optional = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value: NUMBER });
+    let body = &mut plan.functions[2].body;
+    body.instructions
+        .push(instruction(Some(optional), Operation::OptionalNone));
+    for op in [
+        NumberIsFinite,
+        NumberIsInteger,
+        NumberIsNaN,
+        NumberIsSafeInteger,
+    ] {
+        body.instructions.push(instruction(
+            Some(BOOL),
+            Operation::Library {
+                op: LibraryOpId(op as u32),
+                arguments: vec![ValueId(0)],
+                regex: None,
+            },
+        ));
+    }
+    verify_plan(&plan).unwrap();
+    mutation(&plan, OperandType, |p| {
+        p.types[optional.0 as usize] = TypeDef::Optional { value: INT }
+    });
+    mutation(
+        &plan,
+        InvalidRegExp(ConstantId(1), commonfabric_core_oplib::Fault::Syntax),
+        |p| {
+            if let Constant::RegexSets { source, .. } = &mut p.constants[1] {
+                *source = r"\P{RGI_Emoji}".into()
+            }
+        },
+    );
 }

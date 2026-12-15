@@ -15,6 +15,7 @@ fn compile(source: &str) -> CompileResponse {
         entry: "main.ts".into(),
         modules: [("main.ts".into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Limits::default(),
     })

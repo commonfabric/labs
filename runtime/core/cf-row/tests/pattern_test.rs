@@ -40,6 +40,21 @@ fn prints_the_default_seed_without_a_writable_temp_directory() {
 }
 
 #[test]
+fn a_directory_runs_both_test_extensions_in_name_order() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("another.test.tsx"),
+        TEST.replace("a vote is counted once", "another vote"),
+    )
+    .unwrap();
+    let output = run(dir.path(), &["."], 0);
+    assert_eq!(
+        output,
+        "seed 0\nPASS another vote\nPASS a vote is counted once\n"
+    );
+}
+
+#[test]
 fn reports_the_failed_step_and_continues_with_the_next_file() {
     let dir = fixture();
     fs::write(
@@ -705,8 +720,8 @@ fn imports_shared_trusted_surfaces_but_keeps_the_test_bundle_closed() {
 
 #[test]
 fn a_review_signs_only_the_selected_enabled_button_for_the_acting_principal() {
-    let app = r#"import {pattern,handler,type PatternState,type Cfc,type CurrentPrincipal,type TrustedActionWrite,type Default,UI} from "@commonfabric/pattern-language";
-    type State={title:Cfc<TrustedActionWrite<Default<string,"">,typeof save,"Save","Review">,{ownerPrincipal:CurrentPrincipal}>};
+    let app = r#"import {pattern,handler,type PatternState,type Cfc,type CurrentPrincipal,type TrustedActionWriteWithIntegrity,type Default,UI} from "@commonfabric/pattern-language";
+    type State={title:Cfc<TrustedActionWriteWithIntegrity<Default<string,"">,typeof save,"Save","Review",["Review"]>,{ownerPrincipal:CurrentPrincipal}>};
     const save=handler<{},State>((_,s)=>{s.title="saved";});
     export default pattern((s:PatternState<State>)=>({title:s.title,[UI]:<div>
         <cf-button onClick={save(s)}>Plain</cf-button>
@@ -983,5 +998,142 @@ fn a_public_input_does_not_bypass_an_exported_module_policy() {
     assert_eq!(
         report["tests"][0]["failure"]["detail"],
         "query refused: Refused"
+    );
+}
+
+#[test]
+fn t_lang_3_reaction_handler_and_optional_view() {
+    let dir = scenario(
+        r#"
+        import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+        type S={ value:Default<number,0>; emoji:Default<boolean,false>; valid:Default<boolean,false> };
+        const react=handler<{text:string; n:number},S>(({text,n},s)=>{
+            s.emoji=/^\p{RGI_Emoji}$/v.test(text);
+            const next=n/2;
+            s.valid=Number.isFinite(next) && Number.isSafeInteger(next) && Number.isInteger(next) && !Number.isNaN(next);
+            s.value=n;
+        });
+        export default pattern((s:PatternState<S>)=>({
+            react:react(s),emoji:s.emoji,valid:s.valid,
+            finite:Number.isFinite([s.value].at(1)), nan:Number.isNaN([s.value].at(1))
+        }));
+    "#,
+        r#"
+        import {test} from "@commonfabric/pattern-language/test";
+        import App from "./main.tsx";
+        export const reactions=test("one emoji",(t)=>{
+            const ada=t.owner("ada");
+            const app=App({});
+            return [
+                ada.sends(app.react,{text:"👨‍👩‍👧‍👦",n:2}),
+                ada.sees(app.emoji,true),ada.sees(app.valid,true),
+                ada.sees(app.finite,false),ada.sees(app.nan,false),
+                ada.sends(app.react,{text:"😀😀",n:3}),
+                ada.sees(app.emoji,false),ada.sees(app.valid,false)
+            ];
+        });
+    "#,
+    );
+    assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS one emoji"));
+}
+
+#[test]
+fn fabrifile_keeps_reference_identity_across_batches_and_removals() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns-row/system/fabrifile");
+    let report: Value = serde_json::from_str(&run(&dir, &["--json", "main.test.ts"], 0)).unwrap();
+    let tests = report["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 3);
+    assert!(tests.iter().all(|test| test["passed"] == true));
+}
+
+#[test]
+fn file_handlers_observe_byte_length_media_type_and_reference_equality() {
+    let dir = scenario(
+        r#"import { pattern, handler, type PatternState, type BlobRef, type Default } from "@commonfabric/pattern-language";
+type State = {
+    equal: Default<boolean, false>;
+    type: Default<string, "">;
+    size: Default<number, 0>;
+    files: Default<BlobRef[], []>;
+};
+const store = handler<{ first: BlobRef, second: BlobRef }, State>(({ first, second }, s) => {
+    s.equal = first === second;
+    s.type = first.type;
+    s.size = first.size;
+    s.files = [first, second];
+});
+export default pattern((s: PatternState<State>) => ({
+    files: s.files, store: store(s), equal: s.equal, media: s.type, size: s.size,
+}));"#,
+        r#"import { test, mockFile } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const refs = test("file metadata and equality", t => {
+    const owner = t.owner("Ada");
+    const entry = App({});
+    return [
+        owner.sends(entry.store, { first: mockFile("text/plain", "café"), second: mockFile("text/plain", "café") }),
+        owner.sees(entry.equal, true),
+        owner.sees(entry.media, "text/plain"),
+        owner.sees(entry.size, 5),
+        owner.sees(entry.files, [mockFile("text/plain", "café"), mockFile("text/plain", "café")]),
+        owner.sends(entry.store, { first: mockFile("text/plain", "A"), second: mockFile("text/plain", "B") }),
+        owner.sees(entry.equal, false),
+    ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn t_lang_25_read_the_author_after_a_label_only_change() {
+    let dir = scenario(
+        r#"import {handler, pattern, principalOf, type AuthoredByCurrentUser, type WriteAuthorizedBy, type PatternState} from "@commonfabric/pattern-language";
+type State = { message: WriteAuthorizedBy<AuthoredByCurrentUser<string>,typeof write> };
+const write = handler<{body:string},State>(({body},s)=>{ s.message = body; });
+export default pattern((s:PatternState<State>, {viewer})=>({
+  write: write(s), mine: principalOf(s.message,"authored-by") === viewer,
+}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import Room from "./main.tsx";
+export const authors = test("message author", t=>{
+  const a = t.owner("Ada");
+  const b = t.writer("Ben");
+  const room = Room({message:""});
+  return [a.sends(room.write,{body:"same"}), a.sees(room.mine,true), b.sees(room.mine,false),
+    b.sends(room.write,{body:"same"}), a.sees(room.mine,false), b.sees(room.mine,true)];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS message author\n"
+    );
+}
+
+#[test]
+fn t_lang_26_and_t_share_13_personalize_the_view_and_enforce_the_verb() {
+    let dir = scenario(
+        r#"import { type Default, handler, myRole, pattern, type PatternState, type RequiresOwner } from "@commonfabric/pattern-language";
+type Room = { title: Default<string, "Old"> };
+const rename = handler<RequiresOwner<{ title: string }>, Room>(({ title }, s) => { s.title = title; });
+export default pattern((s: PatternState<Room>) => ({ role: myRole(), rename: rename(s), title: s.title }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Room from "./main.tsx";
+export const membership = test("room roles", t => {
+  const owner = t.owner("Ada");
+  const writer = t.writer("Ben");
+  const room = Room({});
+  return [
+    owner.sees(room.role, "owner"),
+    writer.sees(room.role, "writer"),
+    writer.sends(room.rename, { title: "Wrong" }).refused("policy"),
+    owner.sees(room.title, "Old"),
+    owner.sends(room.rename, { title: "New" }),
+    writer.sees(room.title, "New"),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS room roles\n"
     );
 }

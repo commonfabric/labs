@@ -1,10 +1,12 @@
 /** Encodes CALL-11 through CALL-17 using the ABI's stored value tags. */
 
 import { type Bytes, FrameReader, FrameWriter } from "./binary.ts";
+import { type BlobRef, readBlobRef, writeBlobRef } from "./blob.ts";
 import type { Positions } from "./messages.ts";
 
 /** Typed return values. Numeric field IDs retain the plan's record layout. */
 export type ResultValue =
+  | BlobRef
   | { readonly kind: "unit" }
   | { readonly kind: "bool"; readonly value: boolean }
   | { readonly kind: "int"; readonly value: bigint }
@@ -154,6 +156,9 @@ function checkLabel(bytes: Bytes) {
           default:
             return invalid();
         }
+      case 6:
+        r.bytes(32);
+        return;
       default:
         return invalid();
     }
@@ -170,11 +175,13 @@ function checkLabel(bytes: Bytes) {
         return optional();
       case 2: {
         const source = r.u8();
-        if (source > 1 || (source === 1 && r.u8() !== 0)) invalid();
+        if (source > 3 || (source === 1 && r.u8() !== 0)) invalid();
         text();
         text();
         text();
-        return text();
+        text();
+        if (source === 3) text();
+        return;
       }
       case 3:
       case 4:
@@ -294,6 +301,8 @@ export function readValue(r: FrameReader, depth = 0): ResultValue {
       return { kind: "vector", bits: r.list(() => r.u32()) };
     case 13:
       return { kind: "opaque", value: r.blob() };
+    case 14:
+      return readBlobRef(r);
     default:
       throw new TypeError("Invalid result value");
   }
@@ -361,6 +370,9 @@ export function writeValue(w: FrameWriter, v: ResultValue, depth = 0): void {
     case "opaque":
       w.u8(13);
       return w.blob(v.value);
+    case "blob":
+      w.u8(14);
+      return writeBlobRef(w, v);
     default:
       throw new TypeError("Invalid result value");
   }

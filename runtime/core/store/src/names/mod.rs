@@ -194,4 +194,15 @@ impl Snapshot<'_> {
             )?
             .pop())
     }
+
+    pub fn instance_plans(
+        &self,
+        lineage: commonfabric_core_ir::plan::LineageId,
+    ) -> Result<Vec<commonfabric_core_ir::plan::PlanHash>> {
+        self.db().query(
+            "SELECT DISTINCT plan FROM instances WHERE lineage=? ORDER BY plan",
+            [lineage.0],
+            |r| Ok(commonfabric_core_ir::plan::PlanHash(r.get(0)?)),
+        )
+    }
 }

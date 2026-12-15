@@ -53,6 +53,22 @@ can join existing spaces but cannot create one.
 The optional booleans `sender_role` and `invitation_by_secret` default to false.
 Set `invitation_lifetime_ms` to a positive bound for invitations.
 
+To enable file uploads, set positive values for `max_file_bytes`,
+`max_pending_file_bytes` (per principal per space), and `upload_lifetime_ms` in
+`creation.json`. Each defaults to zero. The optional `file_retention_ms`
+defaults to zero. The directory sweeps eligible files on its parking interval.
+The retention period begins when the last field releases a file, or when an
+unused receipt expires. The connector keeps `files.sqlite` beside each space
+database. A space backup alone cannot restore collected bytes.
+
+A writer sends a raw body to `POST /api/upload` with the session token in
+`Authorization: Bearer …`, the hexadecimal space ID in `X-CF-Space`, and the
+media type in `Content-Type`. Supply the returned receipt with the file in the
+event. For `POST /api/fetch`, use the same authorization header and a JSON body
+with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
+`path`. A single byte range is optional. The session must still have that
+subscription and permission to read the value.
+
 `cf-row serve [DIR]` reads `DIR/server.json` in the selected directory (default
 `.`). Use `--config FILE` to select another file. Relative file settings resolve
 beside the configuration. Command-line and environment paths resolve from the
@@ -166,12 +182,23 @@ grant. Workers also need write access to the instance.
 
 A handler enqueues text. A direct read of a text field of the person's event
 preserves authorship. The server writes the request locally and releases the
-writer. Workers sign as themselves and follow `requests`. Both `claim` and
-`renew` take `requestId` and an optional positive `leaseMs` (default 30,000).
-Only the authenticated claimant can renew a live lease. Once it expires, another
-worker can claim the row. Only the current claimant can call `recordResult` with
-`requestId` and the text `result`. See `tests/support/harness_delivery.rs` for
-the complete server and worker setup.
+writer. Workers sign with their configured keys in sessions for the row's
+`requester` and follow `requests`. Each claim appends the signing key and
+timestamp to `claimants`. Both `claim` and `renew` take `requestId` and a
+positive `leaseMs` (default 30,000). The connector refuses durations above
+`max_lease_ms`, which `Harness::new` sets to 300,000. Supply an explicit
+duration if the configured maximum is below 30,000. Only the current signing key
+can renew a live lease. Once it expires, another worker can claim the row. A
+session's write floor must fit the request's response label. Only the current
+claimant can call `recordResult` with `requestId` and the text `result`. See
+`tests/support/harness_delivery.rs` for the complete server and worker setup.
+
+## Standalone delivery
+
+For a standalone `ExecSpaceCore`, call `bind_deployment` with the deployment's
+persistent signing key before opening subscriptions. The core retains the
+derived redaction key. Directory routing requires the authenticated session for
+first delivery, updates and resume.
 
 ## Open a session
 

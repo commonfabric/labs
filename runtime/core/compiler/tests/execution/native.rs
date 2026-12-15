@@ -36,6 +36,7 @@ fn counter_writes_render_and_confidential_events_cannot_write_public_state() {
         entry: "counter.tsx".into(),
         modules: [("counter.tsx".into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     };
@@ -229,6 +230,7 @@ use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
 /// Owns only authenticated inputs and the admitted snapshot. All mutations and
 /// projections run through the executable decoded from the compiler response.
 struct Survey {
+    children: PlanTable<Id, World>,
     library: Vec<(InstalledPlan, ViewId)>,
     plan: ExecutablePlan,
     lock: PlanLock,
@@ -263,6 +265,7 @@ impl Survey {
             entry: entry.into(),
             modules,
             lock: None,
+            edits: Default::default(),
             lock_mode: LockMode::Init,
             limits: Default::default(),
         };
@@ -441,6 +444,7 @@ impl Survey {
             }
         }
         Self {
+            children: Default::default(),
             library,
             plan,
             lock,
@@ -914,6 +918,7 @@ fn topics_dispatches_tagged_actions_and_projects_activity() {
 }
 
 struct Snapshot<'a> {
+    children: &'a PlanTable<Id, World>,
     plan: &'a ExecutablePlan,
     library: &'a [(InstalledPlan, ViewId)],
     world: &'a World,
@@ -986,7 +991,12 @@ impl render::Snapshot for Snapshot<'_> {
         Ok(render::ChildSnapshot {
             installed,
             view: *view,
-            world: self.world,
+            world: match key {
+                render::ChildKey::Application {
+                    owner: Some(owner), ..
+                } => self.children.get(owner).unwrap_or(self.world),
+                _ => self.world,
+            },
             instance,
             provider: None,
         })
@@ -1049,6 +1059,7 @@ impl Survey {
             &authority,
         );
         let snapshot = Snapshot {
+            children: &self.children,
             plan: &self.plan,
             library: &self.library,
             world: &self.world,
@@ -1465,6 +1476,7 @@ impl Survey {
             entry: "entry.tsx".into(),
             modules: [("entry.tsx".into(), source.into())].into(),
             lock: None,
+            edits: Default::default(),
             lock_mode: LockMode::Init,
             limits: Default::default(),
         })
@@ -3095,6 +3107,7 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     });
@@ -3150,6 +3163,7 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     });
@@ -3591,5 +3605,713 @@ fn fixed_precision_uses_binary64_values_and_checks_the_truncated_precision() {
             app.invoke("format", app.record(vec![]), app.labels.public()),
             Err(RunFault::Range)
         );
+    }
+}
+
+#[test]
+fn t_lang_3_stored_comparisons_and_computed_number_tests() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState} from '@commonfabric/pattern-language';
+        export const App=pattern((s:PatternState<{count:bigint; n:number; maybe?:number; text:string}>)=>({
+            less:s.count<10n, equal:s.count===10n, minimum:s.count>=-9223372036854775808n,
+            emoji:/^\p{RGI_Emoji}$/v.test(s.text),
+            stored:[Number.isFinite(s.n), Number.isInteger(s.n), Number.isNaN(s.n), Number.isSafeInteger(s.n)],
+            computed:[Number.isFinite(s.n+0), Number.isInteger(s.n+0), Number.isNaN(s.n+0), Number.isSafeInteger(s.n+0)],
+            optional:[Number.isFinite(s.maybe), Number.isInteger(s.maybe), Number.isNaN(s.maybe), Number.isSafeInteger(s.maybe)]
+        }));
+    "#,
+    );
+    for count in [i64::MIN, 9, 10, i64::MAX] {
+        app.set_input("count", Value::Int(count));
+        assert_eq!(app.output("less"), Value::Bool(count < 10));
+        assert_eq!(app.output("equal"), Value::Bool(count == 10));
+        assert_eq!(app.output("minimum"), Value::Bool(true));
+    }
+    for (s, yes) in [
+        ("1️⃣", true),
+        ("🇨🇭", true),
+        ("👨‍👩‍👧‍👦", true),
+        ("👍🏾", true),
+        ("😀😀", false),
+        ("🇨", false),
+        ("x", false),
+    ] {
+        app.set_input("text", text(s));
+        assert_eq!(app.output("emoji"), Value::Bool(yes));
+    }
+    let results = |value: Value| {
+        let Value::Array(values) = value else {
+            panic!()
+        };
+        values
+            .iter()
+            .map(|v| *v.value == Value::Bool(true))
+            .collect::<Vec<_>>()
+    };
+    app.set_input("maybe", Value::Undefined);
+    assert_eq!(results(app.output("optional")), [false; 4]);
+    for (n, expected) in [
+        (1., [true, true, false, true]),
+        (1.5, [true, false, false, false]),
+        (f64::NAN, [false, false, true, false]),
+        (f64::INFINITY, [false; 4]),
+        (f64::NEG_INFINITY, [false; 4]),
+        (9007199254740992., [true, true, false, false]),
+    ] {
+        app.set_input("n", number(n));
+        app.set_input("maybe", number(n));
+        for name in ["stored", "computed", "optional"] {
+            assert_eq!(results(app.output(name)), expected, "{name} {n}");
+        }
+    }
+}
+
+#[test]
+fn t_view_25_thread_windows_keep_keyed_mounts() {
+    for expression in ["older.concat(latest)", "[...older,...latest]"] {
+        let mut app = Survey::source(&format!(
+            r#"
+            import {{pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
+            interface Reply {{ n:number }}
+            export const List=pattern((s:PatternState<{{items:Reply[]; count:number}}>)=>{{
+                const older=s.items.slice(0,s.count);
+                const latest=s.items.slice(-100);
+                return {{replies:{expression},numbers:{expression}.map(r=>r.n),[UI]:<ul>{{{expression}.map(r=><li>{{r.n}}</li>)}}</ul>}};
+            }});
+        "#
+        ));
+        let mut tree = render::Composition::default();
+        let paint = |app: &mut Survey, tree: &mut render::Composition| {
+            app.paint(tree)
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    render::Command::Render(change) => Some(change),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        app.set_input("count", number(2.));
+        let mut rows = vec![];
+        for i in 1..=101 {
+            rows.push(
+                app.supply("items", i, &[("n", app.value(number(i.into())))])
+                    .id,
+            );
+        }
+        let items = inserted_items(paint(&mut app, &mut tree));
+        assert_eq!(items.len(), 102);
+        assert_eq!(app.outputs("replies").len(), 102);
+        assert_eq!(
+            app.outputs("numbers"),
+            (1..=2)
+                .chain(2..=101)
+                .map(|n| number(n as f64))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(items[1].0, rows[1]);
+        assert_ne!(items[2].0, rows[1]);
+        assert_ne!(items[1].1, items[2].1);
+        assert_eq!(
+            items[3..].iter().map(|item| item.0).collect::<Vec<_>>(),
+            rows[2..]
+        );
+        rows.push(
+            app.supply("items", 102, &[("n", app.value(number(102.)))])
+                .id,
+        );
+        let changes = paint(&mut app, &mut tree);
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c,render::Change::ListRemove{key,..} if *key==items[2].0))
+        );
+        rows.push(
+            app.supply("items", 103, &[("n", app.value(number(103.)))])
+                .id,
+        );
+        app.set_input("count", number(3.));
+        let changes = paint(&mut app, &mut tree);
+        assert!(!changes.iter().any(|c| matches!(
+            c,
+            render::Change::ListRemove { .. } | render::Change::ListMove { .. }
+        )));
+        app.set_input("count", number(4.));
+        let changes = paint(&mut app, &mut tree);
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, render::Change::ListMove { .. }))
+        );
+    }
+}
+
+#[test]
+fn t_view_25_per_session_flag_follows_the_owner() {
+    let mut request = composites::home();
+    request.modules.insert(
+        "main.tsx".into(),
+        r#"
+        import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+        import {type Reply, Card} from './index';
+        export const List=pattern((s:PatternState<{items:Reply[]; count:number}>)=>{
+            const older=s.items.slice(0,s.count);
+            const latest=s.items.slice(-100);
+            return {[UI]:<ul>{older.concat(latest).map(r=><li>{r.n}<Card/></li>)}</ul>};
+        });
+    "#
+        .into(),
+    );
+    request.modules.insert("library.tsx".into(),r#"
+        import {pattern, handler,type PatternState,type Default,type PerSession,UI} from '@commonfabric/pattern-language';
+        export interface Reply {n:number}
+        interface S {flag:PerSession<Default<boolean,false>>}
+        const select=handler<void,S>((_,s)=>{s.flag=true;});
+        export const Card=pattern((s:PatternState<S>)=>({
+            select:select(s), [UI]:<button onClick={select(s)}>{s.flag ? "set" : "clear"}</button>
+        }));
+    "#.into());
+    let mut app = Survey::compile(request);
+    app.set_input("count", number(1.));
+    let mut tree = render::Composition::default();
+    for i in 1..=101 {
+        app.supply("items", i, &[("n", app.value(number(i.into())))]);
+    }
+    let owner = Id::from_bytes([2; 32]);
+    let owners = |commands: &[render::Command]| {
+        commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                render::Command::MountSlot {
+                    key:
+                        render::ChildKey::Application {
+                            owner: Some(key), ..
+                        },
+                    instance,
+                    ..
+                } => Some((*key, *instance)),
+                _ => None,
+            })
+            .collect::<PlanTable<_, _>>()
+    };
+    let mounts = owners(&app.paint(&mut tree));
+    let instance = mounts[&owner];
+    let child = app.library[0].0.verified();
+    let handler = *child.executable().handlers.keys().next().unwrap();
+    let hash = child.hash();
+    let original = app.world.clone();
+    app.dispatch(Some(hash), handler, app.record(vec![]), app.labels.public())
+        .unwrap();
+    app.children
+        .insert(owner, std::mem::replace(&mut app.world, original));
+    rendered(&app.paint(&mut tree), text("set"));
+    app.set_input("count", number(2.));
+    let overlap = app.paint(&mut tree);
+    let extra = owners(&overlap);
+    assert_eq!(extra.len(), 1);
+    assert!(!extra.contains_key(&owner));
+    rendered(&overlap, text("clear"));
+    app.supply("items", 102, &[("n", app.value(number(102.)))]);
+    let after = app.paint(&mut tree);
+    assert!(!owners(&after).contains_key(&owner));
+    assert!(!after.iter().any(|cmd|matches!(cmd,render::Command::Render(render::Change::Unmount{instance:render::InstanceRef::Explicit(id)}) if *id==instance)));
+    let refreshed = app.paint(&mut render::Composition::default());
+    rendered(&refreshed, text("set"));
+}
+
+#[test]
+fn t_view_25_distinct_collections_and_nested_windows() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+        interface Reply {n:number}
+        export const List=pattern((s:PatternState<{left:Reply[];right:Reply[]}>)=>({
+            numbers:s.left.concat(s.right).map(r=>r.n),
+            [UI]:<ul>{s.left.concat(s.left).slice(0,2).concat(s.left).map(r=><li>{r.n}</li>)}</ul>
+        }));
+    "#,
+    );
+    app.supply("left", 7, &[("n", app.value(number(7.)))]);
+    app.supply("right", 2, &[("n", app.value(number(2.)))]);
+    assert_eq!(app.outputs("numbers"), vec![number(7.), number(2.)]);
+    let commands = app.paint(&mut render::Composition::default());
+    let keys = commands
+        .iter()
+        .filter_map(|c| match c {
+            render::Command::Render(render::Change::ListInsert { key, .. }) => Some(*key),
+            _ => None,
+        })
+        .collect::<PlanKeys<_>>();
+    assert_eq!(keys.len(), 3);
+}
+
+#[test]
+fn t_lang_25_and_t_label_39_profile_projection_and_guarded_admission() {
+    let mut app = Survey::source(
+        r#"
+        import {handler,pattern,principalOf,type PatternState,type Principal} from '@commonfabric/pattern-language';
+        interface Profile { principal:Principal; name:string }
+        interface Message { body:string }
+        type State={profile:Profile;member:Principal;messages:Message[]};
+        const admit=handler<{profile:Profile;value:Principal},State>(({profile,value},s)=>{
+            if(principalOf(profile,"represents-principal")!==value) throw new Error("wrong profile");
+            s.member=value;
+        });
+        export default pattern((s:PatternState<State>)=>({
+            who:principalOf(s.profile,"represents-principal"),
+            authors:s.messages.map(m=>({author:principalOf(m,"authored-by")})),
+            admit:admit(s)
+        }));
+    "#,
+    );
+    app.bind_profile("name", true);
+    let (owner, column) = app.input("profile");
+    let Value::Reference(commonfabric_core_exec::Reference::Row(key)) =
+        &*app.world.rows[&owner].fields[&column].value
+    else {
+        panic!()
+    };
+    let key = key.clone();
+    let message = app.supply("messages", 7, &[("body", app.value(text("same message")))]);
+    let body = app.field(message.relation, "body");
+    for writer in ["alice", "bob"] {
+        let field = app
+            .world
+            .rows
+            .get_mut(&message)
+            .unwrap()
+            .fields
+            .get_mut(&body)
+            .unwrap();
+        field.label = app
+            .labels
+            .intern(Label {
+                confidentiality: vec![],
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: writer.into(),
+                    message_id: None,
+                }],
+            })
+            .unwrap();
+        let Value::Record(fields) = app.output("authors") else {
+            panic!("expected the projected message")
+        };
+        assert_eq!(
+            unwrap_present((*fields[&0].value).clone()),
+            Value::Principal(writer.into())
+        );
+    }
+    let original = app.world.rows.remove(&key).unwrap();
+    let (view, _) = app
+        .plan
+        .interface
+        .outputs
+        .iter()
+        .find(|(_, v)| v.name.current == Text::from("who"))
+        .unwrap();
+    let query = app.plan.views[view].query;
+    let admit = |app: &mut Survey, who: &str| {
+        app.invoke(
+            "admit",
+            app.record(vec![reference(&key), Value::Principal(who.into())]),
+            app.labels.public(),
+        )
+    };
+    for remote in [false, true] {
+        let set = |app: &mut Survey, subjects: &[&str], reader: Option<&str>| {
+            let mut profile = original.clone();
+            for (name, subject) in ["name", "principal"].into_iter().zip(subjects) {
+                let id = app.field(key.relation, name);
+                profile.fields.get_mut(&id).unwrap().label = app
+                    .labels
+                    .intern(Label {
+                        confidentiality: reader
+                            .map(|u| vec![vec![Atom::User(u.into())]])
+                            .unwrap_or_default(),
+                        integrity: vec![IntegrityAtom::RepresentsPrincipal {
+                            subject: (*subject).into(),
+                        }],
+                    })
+                    .unwrap();
+            }
+            if remote {
+                app.world.references.insert(
+                    key.clone(),
+                    commonfabric_core_exec::runtime::ReferenceRead::new(
+                        "alice".into(),
+                        Ok(profile),
+                    ),
+                );
+            } else {
+                app.world.rows.insert(key.clone(), profile);
+            }
+        };
+        set(&mut app, &[], None);
+        assert_eq!(app.output("who"), Value::Undefined);
+        assert!(admit(&mut app, "alice").is_err());
+        set(&mut app, &["alice"], None);
+        assert_eq!(
+            unwrap_present(app.output("who")),
+            Value::Principal("alice".into())
+        );
+        assert!(admit(&mut app, "bob").is_err());
+        admit(&mut app, "alice").unwrap();
+        set(&mut app, &["alice", "bob"], None);
+        assert_eq!(app.output("who"), Value::Undefined);
+        assert!(admit(&mut app, "alice").is_err());
+        set(&mut app, &["alice"], Some("alice"));
+        assert!(admit(&mut app, "alice").is_err());
+        for subject in ["alice", "bob"] {
+            set(&mut app, &[subject], Some("bob"));
+            assert_eq!(
+                app.query_with_budget(query, &mut EvalCounters::default(), 1_000_000)
+                    .err(),
+                Some(Refusal::Refused)
+            );
+            assert!(admit(&mut app, "alice").is_err());
+        }
+        app.world.rows.remove(&key);
+    }
+    use commonfabric_core_exec::availability::{Reason, Unavailable};
+    let fault = Unavailable {
+        reason: Reason::Syncing,
+        label: app.labels.public(),
+    };
+    app.world.references.insert(
+        key.clone(),
+        commonfabric_core_exec::runtime::ReferenceRead::new("alice".into(), Err(fault)),
+    );
+    assert!(admit(&mut app, "alice").is_err());
+}
+
+#[test]
+fn t_client_25_principal_display_obeys_clearance() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern,type PatternState,type Principal,UI} from '@commonfabric/pattern-language';
+        export default pattern((s:PatternState<{member:Principal}>)=>({[UI]:<cf-principal value={s.member}/>}));
+    "#,
+    );
+    app.set_input("member", Value::Principal("bob".into()));
+    app.paint(&mut render::Composition::default());
+    let (key, id) = app.input("member");
+    app.world
+        .rows
+        .get_mut(&key)
+        .unwrap()
+        .fields
+        .get_mut(&id)
+        .unwrap()
+        .label = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("bob".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        app.try_paint(&mut render::Composition::default()).err(),
+        Some(Refusal::Refused)
+    );
+}
+
+#[test]
+fn t_xspace_15_per_reference_guards_strict_count_and_storing_a_link() {
+    use commonfabric_core_exec::{
+        availability::{Reason, Unavailable},
+        runtime::ReferenceRead,
+    };
+    let mut app = Survey::source(
+        r#"
+        import {pattern,handler,isRefused,isSyncing,type PatternState} from '@commonfabric/pattern-language';
+        interface Room {title:string}
+        interface Entry {room:Room}
+        type State={entries:Entry[];rooms:Room[];selected:Room;saved:Entry[];title:string};
+        const open=handler<void,State>((_,s)=>{s.title=s.selected.title;});
+        const save=handler<void,State>((_,s)=>{s.saved.push({room:s.selected});});
+        export default pattern((s:PatternState<State>)=>({
+            titles:s.entries.map(e=>isRefused(e.room.title)?"refused":isSyncing(e.room.title)?"syncing":e.room.title),
+            count:s.entries.filter(e=>e.room.title!=="").length,
+            open:open(s),save:save(s)
+        }));
+    "#,
+    );
+    let relation = app.relation("rooms");
+    let title = app.field(relation, "title");
+    let key = |n| RowKey {
+        relation,
+        id: Id::from_bytes([n; 32]),
+    };
+    app.set_input("selected", reference(&key(1)));
+    app.set_input("title", text("original"));
+    let titles: Vec<_> = (1..=10).map(|n| text(&format!("Room {n}"))).collect();
+    for (n, name) in (1..=10).zip(&titles) {
+        let row = Row {
+            existence: app.labels.public(),
+            fields: [(title, app.value(name.clone()))].into(),
+        };
+        app.world
+            .references
+            .insert(key(n), ReferenceRead::new("alice".into(), Ok(row)));
+        app.supply("entries", n, &[("room", app.value(reference(&key(n))))]);
+    }
+    assert_eq!(app.outputs("titles"), titles);
+    assert_eq!(app.output("count"), number(10.));
+    for n in 1..=4 {
+        let fault = Unavailable {
+            reason: if n == 4 {
+                Reason::Syncing
+            } else {
+                Reason::Refused
+            },
+            label: app.labels.public(),
+        };
+        app.world
+            .references
+            .insert(key(n), ReferenceRead::new("alice".into(), Err(fault)));
+    }
+    let mut expected = titles;
+    expected[..3].fill(text("refused"));
+    expected[3] = text("syncing");
+    assert_eq!(app.outputs("titles"), expected);
+    let (id, _) = app
+        .plan
+        .interface
+        .outputs
+        .iter()
+        .find(|(_, v)| v.name.current == Text::from("count"))
+        .unwrap();
+    assert_eq!(
+        app.query_with_budget(
+            app.plan.views[id].query,
+            &mut EvalCounters::default(),
+            1_000_000
+        )
+        .err(),
+        Some(Refusal::Refused)
+    );
+    assert!(
+        app.invoke("open", app.record(vec![]), app.labels.public())
+            .is_err()
+    );
+    app.send("save", vec![]);
+    let saved = app.relation("saved");
+    let field = app.field(saved, "room");
+    assert!(
+        app.world
+            .rows
+            .iter()
+            .any(|(k, r)| k.relation == saved && *r.fields[&field].value == reference(&key(1)))
+    );
+}
+
+#[test]
+fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() {
+    use commonfabric_core_exec::{
+        Reference,
+        client::{BrowserCore, BrowserPolicy, Gesture},
+        render::{Command, InstanceRef},
+    };
+    let mut host = Survey::source(
+        r#"import {pattern,UI,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
+        type Input={editor:PatternRef<{},{title:string}>};
+        export const Composer=pattern((s:PatternState<Input>)=>{
+            const current=s.editor({});
+            return {[UI]:<div>before{current.title}<s.editor/><s.editor/>after</div>};
+        });"#,
+    );
+    let mut plans = vec![];
+    let mut policy = BrowserPolicy::default();
+    for n in 1..=3 {
+        let child=Survey::source(&r#"import {pattern,UI,handler,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
+            type State={flag:PerSession<Default<boolean,false>>};
+            const toggle=handler<void,State>((_,s)=>{s.flag=!s.flag;});
+            export const Editor=pattern((s:PatternState<State>)=>({title:"Editor",[UI]:<button onClick={toggle(s)}>{s.flag?"on":"off"}</button>}));"#
+            .replace("Editor",&format!("Editor{n}")).replace("title:",if n==3 {"other:"}else{"title:"}));
+        let hash = executable_hash(&child.plan).unwrap();
+        plans.push(PlanBytes {
+            hash,
+            bytes: encode_executable(&child.plan).unwrap(),
+        });
+        let mut inputs = PlanTable::new();
+        for (id, (key, field)) in &child.world.inputs {
+            inputs.insert(
+                *id,
+                FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                },
+            );
+        }
+        policy.children.insert(hash, inputs);
+        host.plan.sub_plans.insert(
+            SubPlanUseId(100 + n),
+            SubPlanUse {
+                mode: SubPlanMode::Once,
+                site: SiteId([n as u8; 32]),
+                target: SubPlanTarget::Plan { hash },
+                bindings: Default::default(),
+            },
+        );
+    }
+    let installed = plans
+        .iter()
+        .map(|p| InstalledPlan::install_with_imports(&p.bytes, p.hash, &[]).unwrap())
+        .collect::<Vec<_>>();
+    let imports = installed.iter().collect::<Vec<_>>();
+    let hash = executable_hash(&host.plan).unwrap();
+    let view = ViewId(host.lock.views.active[&format!("{}.[UI]", host.root)]);
+    plans.push(PlanBytes {
+        hash,
+        bytes: encode_executable(&host.plan).unwrap(),
+    });
+    let mut core = BrowserCore::default();
+    for (index, n) in [1, 2, 3, 1].into_iter().enumerate() {
+        host.set_input(
+            "editor",
+            Value::Reference(Reference::Pattern {
+                use_id: SubPlanUseId(100 + n),
+                bindings: Default::default(),
+            }),
+        );
+        let verified = verify_plan_with_imports(&host.plan, &imports).unwrap();
+        assert_eq!(verified.hash(), hash);
+        let session = host.session();
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &verified,
+            &host.world,
+            &session,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        let output = eval
+            .query(
+                host.plan.views[&view].query,
+                &[],
+                &mut host.labels,
+                100000,
+                &mut EvalCounters::default(),
+            )
+            .unwrap();
+        let image = [(
+            (view, 0),
+            views::pack(&eval, session.clearance(), view, &output, &mut host.labels).unwrap(),
+        )]
+        .into();
+        let changes = views::diff(&Default::default(), &image);
+        core.first_with_views(
+            First {
+                request_id: index as u32 + 1,
+                sequence: index as u64 + 1,
+                policy: policy.clone(),
+                session: BrowserSession {
+                    id: vec![1],
+                    principal: "alice".into(),
+                },
+                subscription: BrowserSubscription {
+                    id: 1,
+                    space: vec![1],
+                    instance: vec![2; 32],
+                    plan: hash,
+                    view,
+                    params: vec![],
+                    window: Default::default(),
+                },
+                space_position: index as u64 + 1,
+                user_position: None,
+                rows: vec![],
+                plans: plans.clone(),
+            },
+            vec![],
+            vec![],
+            changes,
+        )
+        .unwrap();
+        let batch = core.tick_composed(index as f64).unwrap();
+        let mounts = batch
+            .children
+            .iter()
+            .filter_map(|c| {
+                if let Command::MountSlot { instance, plan, .. } = c {
+                    Some((*instance, *plan))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        if n == 3 {
+            assert!(mounts.is_empty());
+            assert_eq!(
+                batch
+                    .children
+                    .iter()
+                    .filter(|c| matches!(c, Command::SlotError { .. }))
+                    .count(),
+                3
+            );
+            continue;
+        }
+        assert_eq!(mounts.len(), 2);
+        let expected = text(&format!("Editor{n}"));
+        assert!(batch.children.iter().any(
+            |c| matches!(c, Command::Minimum { text:Some(title), .. } if *title.value==expected)
+        ));
+        assert!(mounts.iter().all(|m| m.1 == plans[n as usize - 1].hash));
+        let texts = batch
+            .children
+            .iter()
+            .filter_map(|c| {
+                if let Command::Render(render::Change::SetHole { value, .. }) = c {
+                    Some((*value.value).clone())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            [text(if index == 3 { "on" } else { "off" }), text("off")]
+        );
+        if index == 0 {
+            let result = core
+                .submit(
+                    Gesture {
+                        instance: InstanceRef::Explicit(mounts[0].0),
+                        binding: 0,
+                        event_type: "click".into(),
+                        handles: Default::default(),
+                        payload: Default::default(),
+                    },
+                    0.,
+                )
+                .unwrap();
+            assert!(result.event.is_none());
+        }
+    }
+}
+
+#[test]
+fn t_label_38_neither_writer_can_commit_without_a_reviewed_event() {
+    let mut room = Survey::source(
+        r#"import {pattern,handler,UI,type PatternState,type TrustedActionWrite,type WritePolicyAnyOf} from "@commonfabric/pattern-language";
+        type Note={text:string};
+        type State={notes:WritePolicyAnyOf<Note[],[TrustedActionWrite<unknown,typeof addNote>,TrustedActionWrite<unknown,typeof other>]>};
+        const addNote=handler<void,State>((_,s)=>{s.notes.push({text:"one"});});
+        const other=handler<void,State>((_,s)=>{s.notes.push({text:"two"});});
+        export const Room=pattern((s:PatternState<State>)=>({[UI]:<div>
+            <button onClick={addNote(s)}>One</button><button onClick={other(s)}>Two</button>
+        </div>}));"#,
+    );
+    let count = room.world.rows.len();
+    for name in ["addNote", "other"] {
+        assert!(matches!(
+            room.invoke(name, room.record(vec![]), room.labels.public()),
+            Err(RunFault::WriteRefused(_))
+        ));
+        assert_eq!(room.world.rows.len(), count);
     }
 }

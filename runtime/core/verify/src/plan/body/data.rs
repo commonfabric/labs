@@ -40,6 +40,21 @@ impl InstructionCheck<'_, '_, '_> {
                 })?;
                 0
             }
+            Operation::BlobType { value } | Operation::BlobSize { value } => {
+                self.operand(*value, &TypeDef::Blob)?;
+                self.result(if matches!(operation, Operation::BlobSize { .. }) {
+                    &TypeDef::Number
+                } else {
+                    &TypeDef::String
+                })?;
+                0
+            }
+            Operation::BlobEq { left, right } => {
+                self.operand(*left, &TypeDef::Blob)?;
+                self.operand(*right, &TypeDef::Blob)?;
+                self.result(&TypeDef::Bool)?;
+                0
+            }
             Operation::Not { value } => self.fixed(*value, None, &[BOOL, BOOL])?,
             Operation::NumberNegate { value } => self.fixed(*value, None, &[NUMBER, NUMBER])?,
             Operation::IntNegate { value } => self.fixed(*value, None, &[INT, INT])?,

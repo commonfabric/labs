@@ -10,7 +10,7 @@ import {
   type PatternState,
   type RequiresIntegrity,
   type TrustedActionUiContract,
-  type TrustedActionWrite,
+  type TrustedActionWriteWithIntegrity,
   UI,
 } from "@commonfabric/pattern-language";
 
@@ -40,11 +40,12 @@ export type TrustedReviewedTitleUiContract = TrustedActionUiContract<
 >;
 
 /** Writer and gesture for hosts that bind the title to this handler. */
-export type TrustedReviewedTitleWrite = TrustedActionWrite<
+export type TrustedReviewedTitleWrite = TrustedActionWriteWithIntegrity<
   string,
   typeof reviewTrustedSnapshot,
   typeof REVIEW_SNAPSHOT_ACTION,
-  typeof TRUSTED_REVIEW_SURFACE
+  typeof TRUSTED_REVIEW_SURFACE,
+  [typeof TRUSTED_REVIEW_SURFACE]
 >;
 
 /** Gesture required to commit the body. */
@@ -55,11 +56,12 @@ export type TrustedReviewedBodyUiContract = TrustedActionUiContract<
 >;
 
 /** Writer and gesture for hosts that bind the body to this handler. */
-export type TrustedReviewedBodyWrite = TrustedActionWrite<
+export type TrustedReviewedBodyWrite = TrustedActionWriteWithIntegrity<
   string,
   typeof reviewTrustedSnapshot,
   typeof REVIEW_SNAPSHOT_ACTION,
-  typeof TRUSTED_REVIEW_SURFACE
+  typeof TRUSTED_REVIEW_SURFACE,
+  [typeof TRUSTED_REVIEW_SURFACE]
 >;
 
 /** Inputs and stored results for Trusted Review Surface. */

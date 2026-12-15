@@ -622,7 +622,7 @@ impl Authority {
             .unwrap()
             .get(&space)
             .cloned()
-            .ok_or(Unavailable(Missing::Space))?;
+            .ok_or(Refusal)?;
         source.lock().unwrap().handle(peer, req)
     }
 }
@@ -1063,6 +1063,31 @@ fn client_node(root: &Path, key: Arc<SigningKey>) {
                 listen(incoming);
                 report("connected");
             }
+            ["reference", mode] => {
+                use commonfabric_core_exec::cfc::Session;
+                use commonfabric_core_kernel::{
+                    Clearance, LabelDictionary, MemoPosition, make_principal,
+                };
+                let space = if *mode == "missing" { [88; 32] } else { SOURCE };
+                let q = client.query(mode, space);
+                let mut labels = LabelDictionary::new();
+                let session = Session::authenticated(
+                    q.viewer().as_str().into(),
+                    labels.public(),
+                    Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+                    vec![],
+                    vec![],
+                    0,
+                );
+                let read = peer.read_reference(
+                    &q,
+                    commonfabric_core_ir::identity::Id::from_bytes(id(22)),
+                    &plan(),
+                    RelationId(1),
+                    &mut labels,
+                );
+                report(format!("{:?}", read.get(&session).map(|r| r.fields.len())));
+            }
             ["read", mode] => {
                 let space = if *mode == "missing" { [88; 32] } else { SOURCE };
                 let q = client.query(mode, space);
@@ -1150,7 +1175,7 @@ fn client_node(root: &Path, key: Arc<SigningKey>) {
                     open.chain.push(delegation.encode().unwrap());
                 }
                 if let Ok(verified) =
-                    chain::verify_open(&open, &challenge, Some(&policy), client.now())
+                    chain::verify_open(&key, &open, &challenge, Some(&policy), client.now())
                 {
                     assert_eq!(
                         verified.principal(),
@@ -1579,6 +1604,20 @@ fn t_ident_10_home_outage_past_expiry_only_stops_delegated_sessions() {
 }
 
 #[test]
+fn t_xspace_15_stopped_peer_and_uniform_refusal() {
+    let Pair {
+        mut source,
+        mut reader,
+        ..
+    } = Pair::subscribed();
+    reader.expect("reference ok", "Ok(2)");
+    reader.expect("reference foreign", "Err(Refused)");
+    reader.expect("reference missing", "Err(Refused)");
+    source.stop();
+    reader.expect("reference ok", "Err(Syncing)");
+}
+
+#[test]
 fn t_xspace_1_preserves_denial_empty_and_distinct_unavailable_results() {
     let Pair {
         mut source,
@@ -1588,7 +1627,7 @@ fn t_xspace_1_preserves_denial_empty_and_distinct_unavailable_results() {
     reader.expect("read empty", "Ok(0)");
     reader.expect("read foreign", "Err(Refusal)");
     reader.expect("read binding", "Err(Unavailable(Binding))");
-    reader.expect("read missing", "Err(Unavailable(Space))");
+    reader.expect("read missing", "Err(Refusal)");
     reader.expect("read generation", "Err(Unavailable(Generation))");
     source.stop();
     reader.expect("read ok", "Err(Unavailable(Unreachable))");

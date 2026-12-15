@@ -1,0 +1,52 @@
+{
+  "events": [
+    {
+      "id": "evt_0017",
+      "session": "ses_7f3a",
+      "position": 17,
+      "time": 1797238817000,
+      "turn": "turn_1",
+      "run": "run_1",
+      "kind": "status-changed",
+      "body": {
+        "status": {
+          "status": "awaiting",
+          "awaited": [
+            {
+              "call": "run_1:resp_2:0",
+              "on": "person"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "evt_0018",
+      "session": "ses_7f3a",
+      "position": 18,
+      "time": 1797238818000,
+      "turn": "turn_1",
+      "run": "run_1",
+      "kind": "decision",
+      "body": {
+        "check": "ceiling",
+        "subject": {
+          "call": "run_1:resp_2:1"
+        },
+        "verdict": "withheld",
+        "class": "above-ceiling"
+      }
+    },
+    {
+      "id": "evt_0019",
+      "session": "ses_7f3a",
+      "position": 19,
+      "time": 1797238819000,
+      "turn": "turn_1",
+      "run": "run_1",
+      "kind": "tool-call-outcome",
+      "withheld": true
+    }
+  ],
+  "next": 20
+}

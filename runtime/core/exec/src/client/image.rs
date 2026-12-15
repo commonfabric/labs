@@ -86,6 +86,7 @@ fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Sto
         }
         (TypeDef::Bytes, Value::Bytes(v)) => Stored::Bytes(v.0.clone()),
         (TypeDef::Opaque, Value::Opaque(v)) => Stored::Opaque(v.0.clone()),
+        (TypeDef::Blob, Value::Blob(v)) => Stored::Blob(v.clone()),
         (TypeDef::Union { cases }, Value::Union { tag, payload }) => {
             Stored::Union(*tag, child(cases[tag], payload)?.map(Box::new))
         }
@@ -537,6 +538,7 @@ pub(super) fn decode(
         }
         (TypeDef::Bytes, S::Bytes(value)) => Value::Bytes(Bytes(value)),
         (TypeDef::Opaque, S::Opaque(value)) => Value::Opaque(Bytes(value)),
+        (TypeDef::Blob, S::Blob(value)) => Value::Blob(value),
         (TypeDef::Enum { cases }, S::Enum(value)) if cases.contains_key(&value) => {
             Value::Enum(value)
         }

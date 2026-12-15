@@ -63,6 +63,17 @@ impl Live {
         else {
             return Ok((self, rejected(ReasonClass::NotFound), false));
         };
+        if peer.access(&self).is_none_or(|r| r < required)
+            || !self.core.admits_verb(actor, Some(required))
+        {
+            let class =
+                if required == Role::Owner && peer.access(&self).is_some_and(Role::can_write) {
+                    ReasonClass::Policy
+                } else {
+                    ReasonClass::NotFound
+                };
+            return Ok((self, rejected(class), false));
+        }
         use crate::directory::system::{PROPOSALS, REQUESTS};
         let proposals = installed.hash == PROPOSALS.hash();
         let queue = registry.harness_target(instance);
@@ -75,10 +86,8 @@ impl Live {
             || queue.is_some_and(|q| {
                 branch.is_some()
                     || installed.hash != REQUESTS.hash()
-                    // RUN-15. A signing key cannot claim as a different
-                    // issuer or inherit a second worker's lease.
-                    || actor.0 != peer.session.session_signing_key
-                    || !q.workers.contains(&actor.0)
+                    // RULING-PENDING(IDENT-4) The worker signs for the requester.
+                    || !q.workers.contains(&peer.session.session_signing_key)
             })
         {
             return Ok((self, rejected(ReasonClass::Policy), false));
@@ -222,11 +231,11 @@ impl Live {
             }
             if direct_prompt || !certificates.is_empty() || bound.is_some() {
                 LabelStore::open(&store)?.write(&mut store, |tx| {
-                    if let Some(floor) = bound {
+                    if let Some(floor) = &bound {
                         argument_class = tx.intern_class(floor.clone())?;
                         if ui.is_some() {
                             let mut capture = authored(actor);
-                            capture.confidentiality = floor.confidentiality;
+                            capture.confidentiality = floor.confidentiality.clone();
                             capture_class = Some(tx.intern_class(capture)?);
                         }
                     }
@@ -306,16 +315,20 @@ impl Live {
                     self.application.reserved()?.release(&entry);
                     return Ok((self, rejected(ReasonClass::Policy), false));
                 }
-                if queue.is_some()
-                    && !registry.open_request(
+                let mut execution = self.execution();
+                if queue.is_some() {
+                    execution.request = registry.open_request(
                         self.core.store(),
+                        actor,
+                        bound.as_ref(),
                         instance,
                         message.handler,
                         &message.arguments,
-                    )?
-                {
-                    self.application.reserved()?.release(&entry);
-                    return Ok((self, rejected(ReasonClass::Policy), false));
+                    )?;
+                    if execution.request.is_none() {
+                        self.application.reserved()?.release(&entry);
+                        return Ok((self, rejected(ReasonClass::Policy), false));
+                    }
                 }
                 let mut arguments = vec![LoggedArgument {
                     value: message.arguments.clone(),
@@ -352,15 +365,19 @@ impl Live {
                     time,
                     seed,
                 );
-                let surface = settings
-                    .reviewed_actions
-                    .iter()
-                    .find(|a| a.matches(installed.hash, message.handler));
+                let challenge = crate::directory::gesture::challenge(peer, message);
+                let surface = settings.reviewed_actions.iter().find(|a| {
+                    a.matches(installed.hash, message.handler)
+                        && challenge.is_none_or(|c| {
+                            crate::auth::decode_hex::<32>(&a.template) == Some(c.template_hash)
+                                && a.action == c.action_node.to_string()
+                        })
+                });
                 let prepared =
                     if branch.is_some() && (surface.is_some() || message.evidence.is_some()) {
                         Err(ReasonClass::Evidence)
                     } else {
-                        self.execution().run(
+                        execution.run(
                             Input::Verb(peer, message, required, surface),
                             &installed,
                             instance,
@@ -638,6 +655,7 @@ impl Live {
         let (handler, required) = if peer.engine
             && (branch.is_some()
                 || crate::exec_core::is_refresh(m)
+                || m.plan.is_some() && installed.plan.interface.reviewed_writers.contains(&bound)
                 || !installed
                     .plan
                     .interface
@@ -672,13 +690,6 @@ impl Live {
         } else {
             verb_access(peer, m.handler, &installed.plan, Some(&self.core))?
         };
-        if peer.access(self)? < required
-            || !self
-                .core
-                .admits_verb(peer.session.principal, Some(required))
-        {
-            return None;
-        }
         Some((instance, installed, handler, required))
     }
 }
@@ -748,7 +759,7 @@ impl Execution<'_> {
             Input::Response(_) | Input::Demand(..) => (
                 None,
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
-                Role::Writer,
+                verb_role(plan, handler).max(Role::Writer),
             ),
         };
         let Projection {
@@ -765,16 +776,23 @@ impl Execution<'_> {
             mut contextual,
             ..
         } = match (self.live, peer) {
-            (Some(live), Some(peer)) if installed.branch.is_none() => live.projection_of(
-                peer,
-                instance,
-                installed,
-                false,
-                super::reads::handler(plan, handler),
-            ),
+            (Some(live), Some(peer)) if installed.branch.is_none() && self.request.is_none() => {
+                live.projection_of(
+                    peer,
+                    instance,
+                    installed,
+                    false,
+                    super::reads::handler(plan, handler),
+                )
+            }
             _ => self.project_for(actor, peer, instance, installed, false),
         }
         .ok_or(ReasonClass::NotFound)?;
+        if let Some(request) = &self.request {
+            request
+                .bind(&mut world, &mut labels)
+                .ok_or(ReasonClass::Policy)?;
+        }
         let binding = |id: EffectId| {
             registry
                 .binding(installed.hash, id, &plan.effects[&id].sink)
@@ -806,8 +824,25 @@ impl Execution<'_> {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
         let mut claim = None;
+        let mut template = None;
         if let Input::Verb(peer, message, _, surface) = input {
+            if plan.interface.reviewed_writers.contains(&handler) {
+                // An exported verb invocation does not carry a mounted binding.
+                if installed.ui.is_none() {
+                    return Err(ReasonClass::Evidence);
+                }
+                let action = crate::directory::gesture::challenge(peer, message)
+                    .ok_or(ReasonClass::Evidence)?;
+                template = Some(
+                    self.live
+                        .and_then(|live| {
+                            live.template_action(peer, instance, handler, &action, &mut labels)
+                        })
+                        .ok_or(ReasonClass::Evidence)?,
+                );
+            }
             use commonfabric_core_exec::cfc::ReviewTarget;
+            caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
             let target = if plan
                 .policies
                 .values()
@@ -841,6 +876,9 @@ impl Execution<'_> {
                     surface,
                     &mut caller,
                     target,
+                    template
+                        .as_ref()
+                        .map(|t| (t, installed.hash, handler, event.ingress)),
                 )
                 .map_err(|_| ReasonClass::Evidence)?
                 .ok_or(ReasonClass::Evidence)?;
@@ -879,9 +917,10 @@ impl Execution<'_> {
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
         {
-            if m.owning_row
-                .as_deref()
-                .is_some_and(|id| !evaluator.may_name_owner(id, &mut labels))
+            if template.is_none()
+                && m.owning_row
+                    .as_deref()
+                    .is_some_and(|id| !evaluator.may_name_owner(id, &mut labels))
             {
                 return Err(ReasonClass::NotFound);
             }
@@ -927,13 +966,26 @@ impl Execution<'_> {
                 activation.argument(self, viewer, &mut labels, &mut fuel)?
             }
             Input::Verb(_, m, ..) => {
-                let argument = commonfabric_core_abi::event_arguments(
+                let mut argument = commonfabric_core_abi::Core::pending_arguments(
                     &m.arguments,
                     &labels
                         .intern(logged_label(0)?)
                         .map_err(|_| ReasonClass::Policy)?,
                 )
                 .ok_or(ReasonClass::Invalid)?;
+                crate::directory::files::admit(
+                    &mut argument,
+                    actor,
+                    self.core.map(|c| c.store()),
+                    &mut labels,
+                )
+                .ok_or(ReasonClass::Invalid)?;
+                if let Some(template) = template {
+                    let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
+                        return Err(ReasonClass::Invalid);
+                    };
+                    fields.extend(template.captures);
+                }
                 client::event_relations(plan, definition.argument_row_type, &argument)
                     .ok_or(ReasonClass::Invalid)?;
                 argument
@@ -995,6 +1047,14 @@ impl Execution<'_> {
                 return Ok(prepared);
             }
         };
+        if let Some(request) = &self.request
+            && run
+                .changes
+                .iter()
+                .any(|entry| !matches!(&entry.change, Change::Set(key, ..) if key == &request.row))
+        {
+            return Err(ReasonClass::Policy);
+        }
         if let Some(ui) = &installed.ui {
             if run.observations.fields.keys().any(|key| {
                 plan.relations[&key.0.relation].scope == Scope::PerSession
@@ -1071,6 +1131,9 @@ impl Execution<'_> {
                 .composed(peer, id, forwarded, false, labels, 0)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
+            frame
+                .session
+                .bind_session_key(peer.verified.signer().as_str().into());
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
@@ -1104,7 +1167,7 @@ impl Execution<'_> {
                 )
                 .map_err(|_| ReasonClass::Policy)?;
             world = frame.world;
-            (id, &*forwarded, role, recipient.policy)
+            (id, &*forwarded, required.max(role), recipient.policy)
         } else {
             (instance, installed, required, policy)
         };
@@ -1134,10 +1197,28 @@ impl Execution<'_> {
                 .is_ok_and(|(_, display)| display.allows(label))
             })?;
         }
+        let file_labels = std::cell::RefCell::new(Vec::new());
         let class = |label: &commonfabric_core_kernel::TimedLabel| {
-            classes
-                .find_class(labels.resolve(label).map_err(|_| ReasonClass::Policy)?)
-                .ok_or(ReasonClass::Policy)
+            let shape = labels.resolve(label).map_err(|_| ReasonClass::Policy)?;
+            if let Some(id) = classes.find_class(shape) {
+                return Ok(id);
+            }
+            if installed.branch.is_some()
+                || !shape.integrity().iter().any(|atom| {
+                    matches!(
+                        atom,
+                        commonfabric_core_kernel::IntegrityAtom::ExternalIngest(_)
+                    )
+                })
+            {
+                return Err(ReasonClass::Policy);
+            }
+            let mut staged = file_labels.borrow_mut();
+            let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
+                staged.push(shape.clone());
+                staged.len() - 1
+            });
+            classes.next_class(index).map_err(|_| ReasonClass::Policy)
         };
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
         let mut requests = Vec::new();
@@ -1364,6 +1445,13 @@ impl Execution<'_> {
             }
             let Some(row) = world.rows.get(&k) else {
                 if previous.is_some() {
+                    if def.scope == Scope::PerSpace
+                        && plan.interface.field_scopes.iter().any(|(column, scope)| {
+                            column.relation == k.relation && *scope == Scope::PerUser
+                        })
+                    {
+                        effects.removed_owners.push(k.id);
+                    }
                     overlay.deletes.push((relation, id))
                 }
                 continue;
@@ -1574,6 +1662,7 @@ impl Execution<'_> {
         if let Some(plan) = forwarded {
             effects.destination = Some((instance, plan));
         }
+        effects.file_labels = file_labels.into_inner();
         Ok((overlay, requests, effects))
     }
 }
@@ -1880,6 +1969,23 @@ fn commit(
             stored.visibility.insert(index, label);
         }
     }
+    if !effects.file_labels.is_empty() {
+        let invalid = |_| binding::Error::Format("Cannot record file label");
+        let mut classes = LabelStore::open(store).map_err(invalid)?;
+        let first = classes.next_class(0).map_err(invalid)?;
+        classes
+            .write(store, |tx| {
+                for (i, shape) in effects.file_labels.iter().enumerate() {
+                    if tx.intern_class_shape(shape)? != first + i as u32 {
+                        return Err(commonfabric_core_store::labels::Error::Write(
+                            "File label number changed",
+                        ));
+                    }
+                }
+                Ok(())
+            })
+            .map_err(invalid)?;
+    }
     let claims = match overlay.plane_records.as_slice() {
         [] => None,
         [PlaneRecord::ConsumedClaim { claim }] => Some((
@@ -2111,6 +2217,7 @@ impl super::Worker {
             event.random_seed,
         );
         let execution = Execution {
+            request: None,
             live: None,
             core: None,
             reader: &reader,

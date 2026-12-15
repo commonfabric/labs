@@ -111,6 +111,17 @@ interface NativeRun {
 }
 
 describe("lowerHandlers", () => {
+  it("distinguishes the authenticated signing key from the issuer", async () => {
+    const result = compile(
+      source.replace("{ issuer, time", "{ sessionKey, time")
+        .replace("author: issuer", "author: sessionKey"),
+    );
+    const { definition } = handlerFor(result, "add");
+    expect([...definition.effects.context].map(({ variant }) => variant).sort())
+      .toEqual(["SessionKey", "Time"]);
+    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+  });
+
   it("lowers row find and includes to membership probes in queries and handlers", async () => {
     const result = compile(
       imports + `

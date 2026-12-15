@@ -3,8 +3,69 @@
 
 use super::{
     Fault, Fuel, Result,
-    parser::{Assertion, Atom, ClassPart, Flags, Kind, Node, code_point},
+    parser::{Assertion, Atom, ClassPart, Flags, Kind, Node, SetOp, code_point},
 };
+
+// Each prefix at a position is identified by its UTF-16 length. A quoted
+// string fits within the 256-unit source, including its delimiters. Empty
+// strings are epsilon branches in the program.
+#[derive(Clone, Copy, Default)]
+struct Lengths([u64; 4]);
+
+impl Lengths {
+    fn one(width: usize) -> Self {
+        let mut lengths = Self::default();
+        if width != 0 {
+            lengths.0[width / 64] |= 1 << (width % 64);
+        }
+        lengths
+    }
+
+    fn combine(&mut self, other: Self, op: SetOp) {
+        for (a, b) in self.0.iter_mut().zip(other.0) {
+            match op {
+                SetOp::Union => *a |= b,
+                SetOp::Intersection => *a &= b,
+                SetOp::Difference => *a &= !b,
+                SetOp::Complement => unreachable!(),
+            }
+        }
+    }
+
+    fn complement(self, mut one: Self) -> Self {
+        one.combine(self, SetOp::Difference);
+        one
+    }
+
+    fn longest(&mut self) -> Option<usize> {
+        let index = self.0.iter().rposition(|word| *word != 0)?;
+        let word = &mut self.0[index];
+        let bit = 63 - word.leading_zeros() as usize;
+        *word ^= 1 << bit;
+        Some(index * 64 + bit)
+    }
+}
+
+// Nodes contain a UTF-16 unit, the first child index and a property mask.
+// The next node's first child is the exclusive end of this node's children.
+fn emoji(input: &[u16], mask: u8) -> Lengths {
+    let (nodes, _) = include_bytes!("../../../emoji.bin").as_chunks::<5>();
+    let start = |i: usize| usize::from(u16::from_le_bytes([nodes[i][2], nodes[i][3]]));
+    let mut lengths = Lengths::default();
+    let mut node = 0;
+    for (i, unit) in input.iter().enumerate() {
+        let children = &nodes[start(node)..start(node + 1)];
+        let Ok(child) = children.binary_search_by_key(unit, |n| u16::from_le_bytes([n[0], n[1]]))
+        else {
+            break;
+        };
+        node = start(node) + child;
+        if nodes[node][4] & mask != 0 {
+            lengths.combine(Lengths::one(i + 1), SetOp::Union);
+        }
+    }
+    lengths
+}
 
 enum Inst {
     Match,
@@ -93,11 +154,12 @@ enum Decision {
     Refused,
     First,
     Second,
+    Consume(u8),
 }
 
 impl Decision {
     fn accepts(self) -> bool {
-        matches!(self, Self::First | Self::Second)
+        matches!(self, Self::First | Self::Second | Self::Consume(_))
     }
 }
 
@@ -135,11 +197,11 @@ impl<'a> Machine<'a> {
             .0
             .iter()
             .map(|inst| match inst {
-                Inst::Atom(Atom::Class { parts, .. }, _) => parts.len(),
+                Inst::Atom(Atom::Class { parts, .. }, _) => parts.iter().map(ClassPart::cost).sum(),
                 _ => 0,
             })
             .sum();
-        fuel.charge(((4 * width + class_checks) * (input.len() + 1)) as u64)?;
+        fuel.charge((4 * width + class_checks) as u64 * (input.len() + 1) as u64)?;
         let mut machine = Self {
             flags,
             input,
@@ -169,14 +231,17 @@ impl<'a> Machine<'a> {
         let yes = match &self.program.0[pc] {
             Inst::Match => Decision::First,
             Inst::Atom(atom, next) => {
-                if let Some((character, width)) = self.point(index)
-                    && self.atom(atom, character)
-                    && self.decisions[self.offset(*next, index + width)].accepts()
-                {
-                    Decision::First
-                } else {
-                    Decision::Refused
+                let mut choice = Decision::Refused;
+                if let Some((character, width)) = self.point(index) {
+                    let mut lengths = self.atom(atom, index, character, width);
+                    while let Some(length) = lengths.longest() {
+                        if self.decisions[self.offset(*next, index + length)].accepts() {
+                            choice = Decision::Consume(length as u8);
+                            break;
+                        }
+                    }
                 }
+                choice
             }
             Inst::Assert(assert, next) => {
                 if self.assert(assert, index) {
@@ -215,54 +280,93 @@ impl<'a> Machine<'a> {
         })
     }
 
-    fn atom(&self, atom: &Atom, character: u32) -> bool {
+    fn atom(&self, atom: &Atom, index: usize, character: u32, width: usize) -> Lengths {
+        let one = Lengths::one(width);
         match atom {
-            Atom::Dot => self.flags.dot_all || !line(character),
-            Atom::Character(expected) => {
-                character == *expected
-                    || (self.flags.insensitive
-                        && self.ascii_lower(character) == self.ascii_lower(*expected))
-            }
+            Atom::Dot if self.flags.dot_all || !line(character) => one,
+            Atom::Character(expected) if self.same(*expected, character) => one,
             Atom::Class { inverted, parts } => {
-                let folded = self.ascii_lower(character);
+                let mut lengths = Lengths::default();
+                for part in parts {
+                    lengths.combine(self.part(part, index, character, one), SetOp::Union);
+                }
+                if *inverted {
+                    lengths.complement(one)
+                } else {
+                    lengths
+                }
+            }
+            _ => Lengths::default(),
+        }
+    }
+
+    fn same(&self, expected: u32, character: u32) -> bool {
+        expected == character
+            || (self.flags.insensitive && self.ascii_lower(character) == self.ascii_lower(expected))
+    }
+
+    fn part(&self, part: &ClassPart, index: usize, character: u32, one: Lengths) -> Lengths {
+        let folded = self.ascii_lower(character);
+        let matches = match part {
+            ClassPart::Set(op, parts) => {
+                let mut values = parts
+                    .iter()
+                    .map(|part| self.part(part, index, character, one));
+                let mut lengths = values.next().unwrap_or_default();
+                if matches!(op, SetOp::Complement) {
+                    return lengths.complement(one);
+                }
+                for value in values {
+                    lengths.combine(value, *op);
+                }
+                return lengths;
+            }
+            ClassPart::Emoji(mask) => return emoji(&self.input[index..], *mask),
+            ClassPart::String(points) => {
+                let mut end = index;
+                for &expected in points {
+                    let Some((point, width)) = self.point(end) else {
+                        return Lengths::default();
+                    };
+                    if !self.same(expected, point) {
+                        return Lengths::default();
+                    }
+                    end += width;
+                }
+                return Lengths::one(end - index);
+            }
+            ClassPart::Range(first, last) => {
+                let range = *first..=*last;
                 let upper = if (97..=122).contains(&folded) {
                     folded - 32
                 } else {
                     folded
                 };
-                let matches = parts.iter().any(|part| match part {
-                    ClassPart::Range(first, last) => {
-                        let range = *first..=*last;
-                        range.contains(&character)
-                            || (self.flags.insensitive
-                                && (range.contains(&folded) || range.contains(&upper)))
-                    }
-                    ClassPart::Kind(kind, inverted) => {
-                        let matched = match kind {
-                            Kind::Digit => matches!(character, 48..=57),
-                            Kind::Word => word_character(if self.flags.insensitive {
-                                folded
-                            } else {
-                                character
-                            }),
-                            Kind::Space => crate::text::is_whitespace(character),
-                            Kind::Ascii => {
-                                character <= 127 || (self.flags.insensitive && folded <= 127)
-                            }
-                            Kind::AsciiHex => matches!(character, 48..=57 | 65..=70 | 97..=102),
-                            Kind::Any => true,
-                            Kind::WhiteSpace => {
-                                character == 0x85
-                                    || (character != 0xfeff
-                                        && crate::text::is_whitespace(character))
-                            }
-                        };
-                        matched != *inverted
-                    }
-                });
-                matches != *inverted
+                range.contains(&character)
+                    || (self.flags.insensitive
+                        && (range.contains(&folded) || range.contains(&upper)))
             }
-        }
+            ClassPart::Kind(kind, inverted) => {
+                let matched = match kind {
+                    Kind::Digit => matches!(character, 48..=57),
+                    Kind::Word => word_character(if self.flags.insensitive {
+                        folded
+                    } else {
+                        character
+                    }),
+                    Kind::Space => crate::text::is_whitespace(character),
+                    Kind::Ascii => character <= 127 || (self.flags.insensitive && folded <= 127),
+                    Kind::AsciiHex => matches!(character, 48..=57 | 65..=70 | 97..=102),
+                    Kind::Any => true,
+                    Kind::WhiteSpace => {
+                        character == 0x85
+                            || (character != 0xfeff && crate::text::is_whitespace(character))
+                    }
+                };
+                matched != *inverted
+            }
+        };
+        if matches { one } else { Lengths::default() }
     }
 
     fn ascii_lower(&self, character: u32) -> u32 {
@@ -323,7 +427,10 @@ impl<'a> Machine<'a> {
             pc = match &self.program.0[pc] {
                 Inst::Match => break,
                 Inst::Atom(_, next) => {
-                    index = self.advance(index);
+                    let Decision::Consume(width) = self.decisions[self.offset(pc, index)] else {
+                        unreachable!()
+                    };
+                    index += usize::from(width);
                     *next
                 }
                 Inst::Assert(_, next) => *next,

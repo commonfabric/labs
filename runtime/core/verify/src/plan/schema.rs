@@ -53,6 +53,8 @@ pub(super) fn contract(plan: &ExecutablePlan, id: InterfaceId) -> Check<&Minimum
 pub(super) struct Schema<'a> {
     pub budget: &'a Budget,
     pub callers: Vec<Vec<FunctionId>>,
+    pub role_reads: Vec<bool>,
+    pub role_query: Cell<bool>,
     pub runtime_reads: Vec<Cell<bool>>,
     pub parameter_reads: Vec<Cell<u64>>,
     pub imports: PlanMap<PlanHash, &'a ExecutablePlan>,
@@ -89,6 +91,8 @@ impl<'a> Schema<'a> {
         let mut schema = Self {
             budget,
             callers: vec![Vec::new(); plan.functions.len()],
+            role_reads: vec![false; plan.functions.len()],
+            role_query: Cell::new(false),
             runtime_reads: vec![Cell::new(false); plan.functions.len()],
             parameter_reads: vec![Cell::new(0); plan.functions.len()],
             imports: PlanMap::from_entries(imported),
@@ -426,7 +430,7 @@ impl<'a> Schema<'a> {
     pub fn value_constant(&self, id: ConstantId) -> Check<TypeId> {
         match self.constant(id)? {
             Constant::Value { ty, .. } => Ok(*ty),
-            Constant::Regex { .. } => Err(InvalidConstant),
+            Constant::Regex { .. } | Constant::RegexSets { .. } => Err(InvalidConstant),
         }
     }
 
@@ -481,24 +485,8 @@ impl<'a> Schema<'a> {
                     self.storable(*ty)?;
                     self.literal(*ty, value)?;
                 }
-                Constant::Regex {
-                    source,
-                    global,
-                    ignore_case,
-                    multiline,
-                    dot_all,
-                    unicode,
-                } => {
-                    let flags = [
-                        ('g', global),
-                        ('i', ignore_case),
-                        ('m', multiline),
-                        ('s', dot_all),
-                        ('u', unicode),
-                    ]
-                    .into_iter()
-                    .filter_map(|(flag, enabled)| enabled.then_some(flag as u16))
-                    .collect::<Vec<_>>();
+                _ => {
+                    let (source, flags) = constant.regexp().ok_or(InvalidConstant)?;
                     let id = ConstantId(index as u32);
                     let (search, groups) = source
                         .compile_regexp_with_groups(&flags)

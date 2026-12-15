@@ -49,6 +49,7 @@ pub(crate) fn location(d: &Error) -> String {
 
 #[derive(Clone)]
 pub(crate) struct Sink {
+    pub write: bool,
     pub site: InstructionSite,
     pub name: String,
     pub at: Error,
@@ -67,6 +68,10 @@ fn label(policy: &PolicyDef) -> Option<kernel::Label> {
     {
         return None;
     }
+    confidentiality(policy)
+}
+
+fn confidentiality(policy: &PolicyDef) -> Option<kernel::Label> {
     let mut confidentiality = vec![];
     for clause in &policy.confidentiality.clauses {
         let mut alternatives = vec![];
@@ -213,7 +218,24 @@ fn verdict(
     };
     let answer = kernel::check_flows(&policies, &[(&source, &kernel::LabelExpr::Join(dst))])
         .map_err(|_| at.clone())?;
+    // Integrity and runtime-dependent inputs cannot relax a known lower
+    // bound on confidentiality. Only a fully known ceiling decides this.
+    let known_refusal = sink.write
+        && answer[0] == kernel::FlowVerdict::NotStatic
+        && labels[src.len()..].iter().all(Option::is_some)
+        && inputs
+            .clone()
+            .filter_map(|read| read.policy)
+            .filter_map(|id| confidentiality(&definitions[&PolicyId(id)]))
+            .any(|lower| {
+                let ceiling = labels[src.len()..]
+                    .iter()
+                    .flatten()
+                    .fold(kernel::Label::default(), |a, b| kernel::join_labels(&a, b));
+                !kernel::can_write(&lower, &ceiling)
+            });
     let decision = match answer[0] {
+        _ if known_refusal => Decision::Refused,
         kernel::FlowVerdict::Allowed => Decision::Allowed,
         kernel::FlowVerdict::NotStatic => Decision::DecidedAtRunTime,
         kernel::FlowVerdict::Refused => Decision::Refused,
@@ -242,7 +264,7 @@ fn verdict(
                     },
                     readers(
                         i.policy
-                            .and_then(|p| label(&definitions[&PolicyId(p)]))
+                            .and_then(|p| confidentiality(&definitions[&PolicyId(p)]))
                             .iter()
                     )
                 ));
@@ -327,7 +349,9 @@ pub(crate) fn derive(
                         .or_default()
                         .insert(field);
                 }
-                Operation::RowGet { row, field } | Operation::RowSet { row, field, .. } => {
+                Operation::RowProbe { row, field, .. }
+                | Operation::RowGet { row, field }
+                | Operation::RowSet { row, field, .. } => {
                     let ty = types[row.0 as usize];
                     let row_type = match plan.types[ty.0 as usize] {
                         TypeDef::Reference {
