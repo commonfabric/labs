@@ -442,7 +442,7 @@ describe("test-records-mint", () => {
       it("spares keys made after the one that asks for all to go", async () => {
         const keys = [key("before"), key("after", "2026-12-15T00:00:01Z")];
         expect(await registered(keys, "all"))
-          .toEqual({ revoked: ["before"], uploads: 1, first: [] });
+          .toEqual({ revoked: ["before"], uploads: 1, first: ["before"] });
       });
 
       it("revokes nothing for a machine with no key", async () => {
@@ -451,19 +451,25 @@ describe("test-records-mint", () => {
       });
 
       it("revokes every key when asked to", async () => {
+        // After a leak every key goes before the new one is added.
         expect(await registered([key("other"), key(ID)], "all"))
-          .toEqual({ revoked: ["other", ID], uploads: 1, first: [] });
+          .toEqual({
+            revoked: ["other", ID],
+            uploads: 1,
+            first: ["other", ID],
+          });
       });
 
-      it("revokes again, without adding it twice, for a key the account holds", async () => {
-        // A key made since the first time is not to go with the rest.
+      it("does not add a key the account holds a second time", async () => {
         const keys = [
           key(KEY_ID),
           key("before"),
           key("since", "2026-12-15T00:00:01Z"),
         ];
+        // After a leak, a key held shows the rest went before it was
+        // added, and a key made since is not to go.
         expect(await registered(keys, "all"))
-          .toEqual({ revoked: ["before"], uploads: 0, first: [] });
+          .toEqual({ revoked: [], uploads: 0, first: [] });
         expect(await registered(keys, "none"))
           .toEqual({ revoked: [], uploads: 0, first: [] });
         expect(await registered(keys, "since"))
@@ -477,7 +483,7 @@ describe("test-records-mint", () => {
             key(`k${index}`, `2026-12-${String(20 - index).padStart(2, "0")}`),
         );
         // The oldest is the last listed; the one being replaced goes
-        // instead, which is room enough.
+        // instead of it, which is room enough.
         expect(await registered(full, "none")).toEqual({
           revoked: [`k${KEYS_PER_ACCOUNT - 1}`],
           uploads: 1,
@@ -488,7 +494,7 @@ describe("test-records-mint", () => {
       });
     });
 
-    it("fails, keeping the old key, when the new one cannot be added", async () => {
+    it("fails, keeping the key replaced, when the new one cannot be added", async () => {
       const log: { method: string; url: string; body?: string }[] = [];
       await expect(registerKey(
         {
@@ -509,7 +515,7 @@ describe("test-records-mint", () => {
         },
         "sa@x",
         CERTIFICATE,
-        "all",
+        "old",
       )).rejects.toThrow("uploading a key");
       expect(log.some((entry) => entry.method === "DELETE")).toBe(false);
     });
@@ -542,7 +548,7 @@ describe("test-records-mint", () => {
           },
           "sa@x",
           CERTIFICATE,
-          "all",
+          "old",
         )).rejects.toThrow(message);
         expect(log.map(({ method }) => method)).toEqual([
           "GET",
@@ -550,6 +556,32 @@ describe("test-records-mint", () => {
           "DELETE",
         ]);
       }
+    });
+
+    it("adds nothing after a leak when a key cannot be revoked", async () => {
+      const log: { method: string; url: string; body?: string }[] = [];
+      await expect(registerKey(
+        {
+          token: "t",
+          awaitVisibility: noWait,
+          fetchImpl: sequenceFetch([
+            {
+              status: 200,
+              json: {
+                keys: [{
+                  name: named("old"),
+                  validAfterTime: "2026-12-01T00:00:00Z",
+                }],
+              },
+            },
+            { status: 500 },
+          ], log),
+        },
+        "sa@x",
+        CERTIFICATE,
+        "all",
+      )).rejects.toThrow("revoking");
+      expect(log.map(({ method }) => method)).toEqual(["GET", "DELETE"]);
     });
 
     it("waits for the account to reach key upload", async () => {

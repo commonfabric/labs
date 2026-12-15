@@ -229,17 +229,18 @@ export const KEYS_PER_ACCOUNT = 10;
 
 /**
  * Gives the account at `email` the key `certificate` certifies, and returns
- * the key's id. Each machine holds a key of its own, so once the new key is
- * added this revokes what `revoke` names: the key this machine is
- * replacing, every key made before it (the response to a leak), or none (a
- * machine with no key yet).
+ * the key's id. Each machine holds a key of its own, so this also revokes
+ * what `revoke` names: the key this machine is replacing, every key made
+ * before it (the response to a leak), or none (a machine with no key yet).
  *
- * The new key comes first, so a request that fails before it is added
- * costs the machine nothing. A run that succeeds has done both, and the key
- * tool waits for that before it installs the key. Asking again for a key
- * the account holds revokes what it names again, sparing keys made since.
- * An account holds at most `KEYS_PER_ACCOUNT` keys, so a full one first
- * loses keys that are going anyway, and then its oldest.
+ * A key the machine is replacing goes once the new one is added, so a
+ * request that fails before that costs the machine nothing; the machine
+ * still holds the old key, and installs the new one once Google refuses
+ * the old. After a leak every key goes first, so that Google accepting the
+ * new key shows they are gone, and asking again for a key the account
+ * already holds does nothing, sparing keys made since. An account holds at
+ * most `KEYS_PER_ACCOUNT` keys, so a full one first loses keys that are
+ * going anyway, and then its oldest.
  */
 export async function registerKey(
   client: GcpClient,
@@ -255,33 +256,39 @@ export async function registerKey(
   ) as { keys?: { name: string; validAfterTime: string }[] };
   const isKey = (id: string) => ({ name }: { name: string }) =>
     name.endsWith(`/keys/${id}`);
+  const held = keys.some(isKey(keyId));
+  const everywhere = revoke === "all";
+  if (held && everywhere) {
+    console.log(`${email} already holds key ${keyId}`);
+    return keyId;
+  }
   const others = keys.filter((key) => !isKey(keyId)(key));
   // A request left waiting is not to take a key made since with it.
   const made = new Date(new X509Certificate(certificate).validFrom);
   const named = others.filter(
-    revoke === "all"
+    everywhere
       ? ({ validAfterTime }) => new Date(validAfterTime) <= made
       : isKey(revoke),
   );
   const kept = others.filter((key) => !named.includes(key)).sort((a, b) =>
     a.validAfterTime.localeCompare(b.validAfterTime)
   );
-  const room = others.length < keys.length
-    ? 0
-    : Math.max(keys.length - (KEYS_PER_ACCOUNT - 1), 0);
-  const making = [...named, ...kept].slice(0, room);
-  for (const { name } of making) await revokeKey(client, name);
+  const room = held ? 0 : Math.max(keys.length - (KEYS_PER_ACCOUNT - 1), 0);
+  const first = everywhere
+    ? [...named, ...kept.slice(0, Math.max(room - named.length, 0))]
+    : [...named, ...kept].slice(0, room);
+  for (const { name } of first) await revokeKey(client, name);
 
-  if (others.length < keys.length) {
+  if (held) {
     console.log(`${email} already holds key ${keyId}`);
   } else {
     await uploadKey(client, email, certificate, keyId, made);
   }
-  for (const { name } of named.filter((key) => !making.includes(key))) {
+  for (const { name } of named.filter((key) => !first.includes(key))) {
     await revokeKey(client, name);
   }
   for (const { name, validAfterTime } of kept) {
-    if (!making.some((key) => key.name === name)) {
+    if (!first.some((key) => key.name === name)) {
       console.log(`kept: ${name}, made ${validAfterTime}`);
     }
   }

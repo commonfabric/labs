@@ -785,6 +785,28 @@ describe("test-records-key", () => {
         expect(world.dispatched).toEqual([]);
       });
 
+      it("installs a replacement only once the key it replaces is refused", async () => {
+        const { world, id } = await installed();
+        world.onPause = () => {
+          throw new Error("stopped");
+        };
+        await expect(setupCommand(deps, { rotate: true })).rejects.toThrow(
+          "stopped",
+        );
+        // The new key is added, and the old one not revoked yet.
+        const replacement = (await read(pendingFile())).private_key_id!;
+        world.keys.add(replacement);
+
+        await expect(collectCommand(deps)).rejects.toThrow(
+          `still accepts the one it replaces, ${id}`,
+        );
+        expect((await read(keyFile())).private_key_id).toBe(id);
+
+        world.keys.delete(id);
+        await collectCommand(deps);
+        expect((await read(keyFile())).private_key_id).toBe(replacement);
+      });
+
       it("revokes only this machine's key on a rotation", async () => {
         const { world, id } = await installed();
         await setupCommand(deps, { rotate: true });
@@ -910,20 +932,6 @@ describe("test-records-key", () => {
         await setupCommand(deps);
         expect((await read(keyFile())).private_key_id).toBe(id);
         expect(world.dispatched).toHaveLength(1);
-      });
-
-      it("does not install it while its run has not succeeded", async () => {
-        const world = withWorld({ runs: ["in_progress"] });
-        const id = await stopped(world);
-        // Google accepts the key before the run has revoked what it
-        // replaces, which is the run's to finish.
-        world.keys.add(id);
-        world.onPause = () => {
-          throw new Error("stopped");
-        };
-
-        await expect(setupCommand(deps)).rejects.toThrow("stopped");
-        await gone(keyFile());
       });
 
       it("makes another to revoke everywhere, leaving the first revoked", async () => {
@@ -1129,15 +1137,14 @@ describe("test-records-key", () => {
       );
     });
 
-    it("installs the key once its run has succeeded, and not before", async () => {
+    it("installs the key once Google accepts it, and not before", async () => {
       const world = withWorld();
       await requestCommand(deps);
       const id = (await read(pendingFile())).private_key_id!;
 
       await expect(collectCommand(deps)).rejects.toThrow(
-        "Minting run queued: " +
-          "https://github.com/commonfabric/bakery/actions/runs/1\nRun this " +
-          "command again once the minting run has finished",
+        "Google does not accept the key yet.\nRun this command again once " +
+          "the minting run has finished",
       );
       await gone(keyFile());
 
@@ -1145,17 +1152,6 @@ describe("test-records-key", () => {
       await collectCommand(deps);
       expect((await read(keyFile())).private_key_id).toBe(id);
       await gone(pendingFile());
-    });
-
-    it("does not install a key Google accepts before its run succeeds", async () => {
-      const world = withWorld({ runs: ["in_progress"] });
-      await requestCommand(deps);
-      world.keys.add((await read(pendingFile())).private_key_id!);
-
-      await expect(collectCommand(deps)).rejects.toThrow(
-        "Minting run in progress",
-      );
-      await gone(keyFile());
     });
 
     it("leaves the key waiting when Google cannot be asked", async () => {

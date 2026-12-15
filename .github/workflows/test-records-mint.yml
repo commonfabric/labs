@@ -6,9 +6,9 @@
 # a team member register on someone's behalf when that is ever wanted (the
 # dispatch log records who registered for whom, and the certificate names
 # the login it was made for). The revoke input says which of the login's
-# keys go once the new one is added: the key tool sends the id of the key
-# the requesting machine is replacing, so the keys of the person's other
-# machines keep working. The broker identity this workflow assumes is pinned to exactly
+# keys go: the key tool sends the id of the key the requesting machine is
+# replacing, which goes once the new one is added, so the keys of the
+# person's other machines keep working; or all, which go first. The broker identity this workflow assumes is pinned to exactly
 # this file on main (infra: tofu/test-records).
 
 name: Test Records Mint

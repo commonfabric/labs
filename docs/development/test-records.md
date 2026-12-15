@@ -211,7 +211,7 @@ command runs in and names another file, the command says so, since test
 runs use what the variable names. Rerun the command, with `--rotate` or
 without, and it takes up the key it already made rather than making a
 second one, which is what makes an interrupted setup resume. Asking
-again for a key that is already registered changes nothing.
+again for a key that is already registered does not add it twice.
 
 The command signs in to GitHub with the first token that works of
 those in `GH_TOKEN`, in `GITHUB_TOKEN`, and stored by the `gh` command
@@ -269,8 +269,8 @@ names the login too, which catches a value copied wrongly, but whoever
 made the certificate chose the name. A revoke value of `all` revokes
 every key that login had when the certificate was made, so the team
 member also checks that the person meant it. The person's waiting
-command installs the key once Google accepts it. The dispatch log
-records who started the workflow for whom.
+command installs the key once it is registered. The dispatch log records
+who started the workflow for whom.
 
 `request` and `collect` are the same path in two invocations, for
 somewhere a watching command is unwanted — a shell without a terminal to
@@ -304,40 +304,42 @@ key registered before a repository joined cannot write there; `deno task
 test-records-key setup --rotate` makes one that can.
 
 Each machine holds a key of its own, so a second machine runs setup the
-same way the first did. Once the workflow has registered a new key it
-revokes the one it replaces: the key installed on the machine that asked
-for it, which `deno task test-records-key setup --rotate` replaces, and
-none on a machine with no key yet. The keys of the person's other
-machines go on working. After a leak, `deno task test-records-key setup
+same way the first did. The workflow revokes the key a new one replaces:
+the key installed on the machine that asked for it, which `deno task
+test-records-key setup --rotate` replaces, and none on a machine with no
+key yet. It adds the new key first and then revokes the old one, and the
+machine, which holds the old key, installs the new one once Google
+accepts it and refuses the old. The keys of the person's other machines
+go on working. After a leak, `deno task test-records-key setup
 --everywhere`, run on the machine the key leaked from, makes that
-machine a new key and revokes every key of that login made before it. To
-run it on another machine instead, first run `deno task test-records-key
-uninstall` on the one the key leaked from, which also drops a key still
-waiting there. Each other machine then runs setup again to get a new
-key. A request left unfinished spares the keys made after it when it is
-taken up again. A key waiting to be accepted is kept with what was to be
-revoked for it, so any of the commands takes up the same request, except
-a rotation everywhere, which always makes a new key. The workflow runs
-one login's registrations one at a time, so a revocation of every key
-never runs while another registration is going. They start in the order
-they began to wait, though GitHub does not guarantee that order. A
-leaked key that nobody knows about lives until its machine rotates, a
-rotation everywhere, or the ten-key limit; a team member can register a
-key for someone without revoking theirs, which only the dispatch log
-records. A key file copied from another machine is that machine's key,
-so a rotation on either one revokes it on both, and setup on the other
-then makes it a key of its own. An account holds at most ten keys, so
-registering one with a full account first revokes the keys that are to
-go anyway and then the oldest, by when it was made: usually a machine no
-longer in use, and otherwise one whose next setup notices and makes
-another. A key file that does not say which key it is cannot be told
-apart from the others, so replacing it revokes them all. A file in the
-key's place that holds no key at all is left alone, and setup says how
-to replace it. A registration that fails before the new key is added
-leaves the machine with the key it had. One that fails after, when a key
-cannot be revoked, ends without the new key being installed, since the
-run succeeding is what shows the old one gone; running setup again asks
-for the same one, and the workflow then only revokes.
+machine a new key and revokes every key of that login made before it.
+Then the keys go first, so that Google accepting the new key shows they
+have gone. To run it on another machine instead, first run `deno task
+test-records-key uninstall` on the one the key leaked from, which also
+drops a key still waiting there. Each other machine then runs setup
+again to get a new key. A request left unfinished spares the keys made
+after it when it is taken up again. A key waiting to be accepted is kept
+with what was to be revoked for it, so any of the commands takes up the
+same request, except a rotation everywhere, which always makes a new
+key. The workflow runs one login's registrations one at a time, so a
+revocation of every key never runs while another registration is going.
+They start in the order they began to wait, though GitHub does not
+guarantee that order. A leaked key that nobody knows about lives until
+its machine rotates, a rotation everywhere, or the ten-key limit; a team
+member can register a key for someone without revoking theirs, which
+only the dispatch log records. A key file copied from another machine is
+that machine's key, so a rotation on either one revokes it on both, and
+setup on the other then makes it a key of its own. An account holds at
+most ten keys, so registering one with a full account first revokes the
+keys that are to go anyway and then the oldest, by when it was made:
+usually a machine no longer in use, and otherwise one whose next setup
+notices and makes another. A key file that does not say which key it is
+cannot be told apart from the others, so replacing it revokes them all.
+A file in the key's place that holds no key at all is left alone, and
+setup says how to replace it. A registration that fails leaves the
+machine with the key it had, except after a leak or in a full account,
+where keys go first; running setup again asks for the same key, and a
+workflow that finds it added already does not add it again.
 
 A key file on disk is not the same thing as a key that works, so setup
 asks whether the one installed here is still accepted before it stands

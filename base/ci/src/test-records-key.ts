@@ -830,23 +830,17 @@ async function install(deps: KeyToolDeps, pending: PendingKey): Promise<void> {
 /**
  * Whether the keys here leave nothing to ask for: one waiting that is
  * registered by now, which this installs, or, with none waiting, one
- * installed that is to stay. A key waiting takes a GitHub sign-in to ask
- * after, through `signedIn`; a key installed does not.
+ * installed that is to stay.
  *
  * A key not installed yet is this person's own earlier attempt: a watch they
  * stopped, or a dispatch from a browser. Taking it up is what running a
  * command again is for, and the key installed here settles nothing while it
  * is being replaced.
  */
-async function settled(
-  deps: KeyToolDeps,
-  signedIn: () => Promise<SignIn>,
-  rotate = false,
-): Promise<boolean> {
+async function settled(deps: KeyToolDeps, rotate = false): Promise<boolean> {
   const pending = await pendingKey(deps);
   if (pending !== undefined) {
-    const { tokens } = await signedIn();
-    if (!await registered(deps, tokens, pending)) return false;
+    if ((await registered(deps, pending)).works !== true) return false;
     await install(deps, pending);
     return true;
   }
@@ -855,17 +849,10 @@ async function settled(
   return existing !== undefined && await keepsKey(deps, existing);
 }
 
-/** Signs in once, however often it is asked to. */
-function signInOnce(deps: KeyToolDeps): () => Promise<SignIn> {
-  let signing: Promise<SignIn> | undefined;
-  return () => signing ??= signIn(deps);
-}
-
 export async function requestCommand(deps: KeyToolDeps): Promise<void> {
   await migrateLegacyInstall(deps);
-  const signedIn = signInOnce(deps);
-  if (await settled(deps, signedIn)) return;
-  const { login, tokens } = await signedIn();
+  if (await settled(deps)) return;
+  const { login, tokens } = await signIn(deps);
   await dispatchMint(deps, tokens, await keyToRegister(deps, login));
   console.log(`
 Once the run finishes:
@@ -936,21 +923,44 @@ async function runState(
 }
 
 /**
- * Whether the key waiting here is registered: Google accepts it, and the
- * run that added it, which also revoked what it replaces, succeeded.
+ * Whether `key` is registered: Google accepts it, and refuses the key it
+ * replaces. A key replacing every other, after a leak, is added only once
+ * they are revoked, and a key replacing none has nothing to wait for. A key
+ * replacing this machine's own is added first, so the machine, which holds
+ * the old one, asks after both.
  */
 async function registered(
   deps: KeyToolDeps,
-  tokens: readonly [string, ...string[]],
   key: PendingKey,
-): Promise<boolean> {
-  return (await keyStanding(deps, key)).works === true &&
-    (await runState(deps, tokens, key, undefined)).outcome === "succeeded";
+): Promise<Standing> {
+  const { works, reason } = await keyStanding(deps, key);
+  // Until a key is registered, and for a while after, Google refuses it as
+  // it would any key it does not know, which says nothing new.
+  if (works !== true) {
+    return {
+      works,
+      reason: works === false
+        ? NOT_YET
+        : `Google could not be asked: ${reason}`,
+    };
+  }
+  if (["all", "none"].includes(key.revoke)) return { works, reason };
+  const replaced = await installedKey(deps);
+  if (replaced?.private_key_id !== key.revoke) return { works, reason };
+  const old = await keyStanding(deps, replaced);
+  return old.works === false ? { works, reason } : {
+    works: false,
+    reason: "Google accepts the key, and still accepts the one it replaces, " +
+      `${key.revoke}, which the minting run revokes next.`,
+  };
 }
 
+/** What `registered` says of a key Google refuses. */
+const NOT_YET = "Google does not accept the key yet.";
+
 /**
- * Watches until the run registering `key` succeeds and Google accepts the
- * key, printing what is happening as that changes. There is no bound on the
+ * Watches until `key` is registered, printing what is happening as that
+ * changes. There is no bound on the
  * wait: a run takes as long as it takes, Google can take a minute or more
  * to start accepting a key, and Ctrl-C is how a person stops watching.
  *
@@ -973,9 +983,9 @@ async function awaitAcceptance(
   // A run this command started is not read again once it has succeeded.
   let succeeded: RunState | undefined;
   for (;;) {
-    const { works, reason } = await keyStanding(deps, key);
+    const { works, reason } = await registered(deps, key);
+    if (works === true) return;
     const state = succeeded ?? await runState(deps, tokens, key, started);
-    if (state.outcome === "succeeded" && works === true) return;
     const waiting = await pendingKey(deps);
     if (waiting?.private_key_id !== key.private_key_id) {
       throw new KeyToolError(
@@ -989,15 +999,7 @@ async function awaitAcceptance(
     if (state.outcome === "failed" && started !== undefined) {
       throw new KeyToolError(state.line);
     }
-    // Until a key is registered, and for a while after, Google refuses it
-    // as it would any key it does not know, which says nothing new. The
-    // clock is checked on its own, so only an answer Google could not give
-    // is worth passing on.
-    say(
-      works === undefined
-        ? `${state.line}\nGoogle could not be asked: ${reason}`
-        : state.line,
-    );
+    say(reason === NOT_YET ? state.line : `${state.line}\n${reason}`);
     await deps.pause();
   }
 }
@@ -1037,10 +1039,9 @@ export async function setupCommand(
 
   // A rotation everywhere is the response to a leak, so it always makes a
   // key of its own and revokes every other, whatever is stored here.
-  const signedIn = signInOnce(deps);
-  if (!everywhere && await settled(deps, signedIn, rotate)) return;
+  if (!everywhere && await settled(deps, rotate)) return;
 
-  const { login, tokens } = await signedIn();
+  const { login, tokens } = await signIn(deps);
   const wanted = await keyToRegister(deps, login, everywhere);
   const run = await dispatchMint(deps, tokens, wanted);
   if (run === undefined) {
@@ -1105,16 +1106,13 @@ export async function collectCommand(deps: KeyToolDeps): Promise<void> {
         "makes one if not",
     );
   }
-  const { tokens } = await signIn(deps);
-  const state = await runState(deps, tokens, pending, undefined);
-  const { works, reason } = await keyStanding(deps, pending);
-  if (state.outcome !== "succeeded" || works !== true) {
+  const { works, reason } = await registered(deps, pending);
+  if (works !== true) {
     throw new KeyToolError(
-      (works === undefined
-        ? `${state.line}\nGoogle could not be asked: ${reason}`
-        : state.line) +
-        "\nRun this command again once the minting run has finished and " +
-        "Google accepts the key.",
+      reason +
+        "\nRun this command again once the minting run has finished. If the " +
+        "run failed, or another machine has revoked the key since, " +
+        `\`${deps.broker.command} setup\` asks for it again and waits for it.`,
     );
   }
   await install(deps, pending);
