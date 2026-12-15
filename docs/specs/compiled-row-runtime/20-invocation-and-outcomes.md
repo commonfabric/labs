@@ -205,6 +205,8 @@ enum Shown<T> { Value(T), Withheld }
   | `value-bytes` | The values of one run would hold more bytes than a run may |
   | `rows` | A read or a handler would load more rows of a relation than may be loaded without an index |
   | `hops` | The hop count of an event produced by a rule or by another space exceeds the hop bound (SERVER-27) |
+  | `call-depth` | A run's calls would nest deeper than a run's calls may ([CORE-73](04-core-execution.md#fuel)) |
+  | `value-depth` | A value's records and arrays would nest deeper than a value's may (CORE-72) |
 - **CALL-30.** Each bound of CALL-29 is a constant of the deployment, and
   `welcome` states the two a client sizes an event by, the largest event
   and the largest value

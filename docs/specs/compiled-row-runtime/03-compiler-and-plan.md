@@ -742,6 +742,14 @@ know about a plan without reading its body.
   verb with its event type, its result type, its declared effects, and the
   requirements a caller has to meet, and each minimum interface the plan
   provides.
+- **PLAN-102.** An exported output whose value is a collection of rows is
+  a view of those rows whether or not its expression ends in a `map`. An
+  export of `rows.toSorted(compare).slice(a, b)`, or of a filter of a
+  collection, has the collection's row type, and a client reads it by a
+  window and subscribes to it as it does to any view
+  ([READ-14](19-interface-and-reads.md)). It is never exported as one
+  array value, so its length is not bounded by the elements a value may
+  hold.
 - **PLAN-52.** For each exported query and each verb, the interface states
   counts of work: whether its work grows with the rows returned, with the
   changes since the last read, or with the size of a relation; the number of

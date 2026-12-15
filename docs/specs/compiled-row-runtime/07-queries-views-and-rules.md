@@ -897,7 +897,9 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   classes of which the viewer reads two, and for two groups whose first
   rows compare equal in the order, where the group whose value occurs
   first in the relation holds the later of the two rows. After a commit
-  that gives a group a new first row, the next read holds it.
+  that gives a group a new first row, the next read holds it. The window
+  by a key is exported with no `map`, and a row client reads it by a
+  window as rows of the collection's type (PLAN-102).
 
 ## Interfaces to other modules
 
@@ -933,11 +935,6 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   from declaring a grouped or per-row derived relation, to save its storage
   at the cost of computing the view at each read. Whether one may, and how
   that is written, is not decided.
-- **A direct form for groups.** LANG-127 and LANG-128 write the newest row
-  of each group with a `Set` and a `map`, which are forms the language
-  already has. Whether a collection also gets a method that groups by a
-  field is not decided. A method would be shorter and would be a name the
-  language adds.
 - **Windows ordered by an aggregate over mixed classes.** VIEW-30 is exact
   and costs the number of groups per viewer class. Whether any workload has
   many groups with mixed classes is not known.

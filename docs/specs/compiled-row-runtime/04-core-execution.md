@@ -544,10 +544,14 @@ run's inputs and of nothing else.
   an expression in a text does not examine any part of the text twice for
   one state.
 - **CORE-72.** A run has a memory limit. Every value a run allocates is
-  counted against it, and a single value has its own size limit.
+  counted against it, and a single value has its own size limit and its
+  own limit on how deep its records and arrays nest. A value past the
+  nesting limit refuses the run with the bound `value-depth`
+  ([CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds)).
 - **CORE-73.** A run has a call depth limit. Calls use a stack the
   interpreter allocates, so a function's recursion cannot exhaust the
-  thread's stack.
+  thread's stack. A call past the limit refuses the run with the bound
+  `call-depth` (CALL-29).
 - **CORE-74.** The limits are constants of the execution profile. They are
   set so that a run at the fuel limit takes at most a stated time on the
   reference hardware and at most the memory limit. A test runs adversarial

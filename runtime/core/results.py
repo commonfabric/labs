@@ -18,6 +18,20 @@ SECTIONS = {
     "End-to-end targets", "Server targets", "Search targets", "Mixed-kind targets",
     "Shared-text targets",
 }
+LARGE_STORE_SECTION = "Large-store targets"
+LARGE_STORE_FLOORS = {f"F{n}" for n in range(30, 38)}
+LARGE_STORE_MAPPINGS = {
+    "Read a 50-row window of a collection in a stored order, at each size of the large store",
+    "Read a 50-row window of the rows that hold one value of a field",
+    "One event that creates a row, or that changes a row it finds by the value of a field, in the large store",
+    "Wake the large store from parked on disk, and return its first window",
+    "A 50-row window of a text search for three words, at each size of the large store",
+    "Read the newest row for each value of a field, as a 50-row window",
+    "A new row, until the frame that holds it is handed to a subscriber's socket",
+    "A bulk write of rows with their text",
+    "The memory the server holds for the large store, and the size of its files",
+    "What one event of a bulk write carries, one text value, and a bound that a request reaches",
+}
 
 PLAN = ROOT / "docs/plans/compiled-row-runtime/m0-controls-and-floors.md"
 STORE = {"pagesRead", "storeBytesRead", "syncs"}
@@ -208,8 +222,12 @@ def live_targets(spec=SPEC, plan=PLAN):
     """Join the target budgets and the floor and control decisions from the live plan."""
     markdown = plan.read_text(encoding="utf-8")
     mappings = {}
+    large_store_mappings = {}
     for short, expression in plan_rows(markdown, "| Target | Its floor |").items():
         label = PLAN_LABELS.get(short, short)
+        if label in LARGE_STORE_MAPPINGS:
+            large_store_mappings[label] = expression
+            continue
         if label in mappings:
             raise ValueError(f"Duplicate floor mapping: {label}")
         mappings[label] = expression
@@ -218,11 +236,20 @@ def live_targets(spec=SPEC, plan=PLAN):
     absences = plan_rows(markdown, header) if header in markdown else {}
     section = None
     found = {}
+    large_store_rows = 0
     for line in spec.read_text(encoding="utf-8").splitlines():
         if line.startswith("## "):
             section = line[3:]
-            if section.endswith(" targets") and section not in SECTIONS:
+            if (
+                section.endswith(" targets")
+                and section not in SECTIONS
+                and section != LARGE_STORE_SECTION
+            ):
                 raise ValueError(f"Unknown target section: {section}")
+        if section == LARGE_STORE_SECTION:
+            if line.strip().startswith("|"):
+                large_store_rows += 1
+            continue
         if section not in SECTIONS or not line.strip().startswith("|"):
             continue
         fields = [field.strip() for field in line.strip().split("|")[1:-1]]
@@ -261,6 +288,13 @@ def live_targets(spec=SPEC, plan=PLAN):
     definitions = plan_rows(markdown, "| Floor | The operation, written by hand |")
     # F15c is the concurrent variant of F15 defined in the convergence row.
     used = {key.split("-")[0] for key in required_floors(joined)} - {"F15c"}
+    if large_store_rows > 0:
+        if set(large_store_mappings) != LARGE_STORE_MAPPINGS:
+            raise ValueError(
+                f"Large-store floor mappings mismatch: missing "
+                f"{sorted(LARGE_STORE_MAPPINGS - set(large_store_mappings))}"
+            )
+        used |= LARGE_STORE_FLOORS
     if definitions.keys() != used:
         raise ValueError(
             f"Missing floor definitions: {sorted(used - definitions.keys())}; "

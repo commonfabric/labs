@@ -127,13 +127,13 @@ changes the text index after LS.6 has.
 
 - [ ] **Goal.** A compiled `searchText` reads the text index its call site
       declares, at every size.
-- **Read first.** SEARCH-14 to SEARCH-22.
+- **Read first.** SEARCH-14 to SEARCH-22, SEARCH-43 to SEARCH-46.
 - **Files owned.** `runtime/core/store/src/search/`,
   `runtime/core/exec/src/eval/` for text search, and the compiler's
   declaration of the index. LS.4 and LS.5 have finished with the last
   two.
 - **Tests.** The search rows of T-TGT-14, T-SEARCH-18 but for its memory
-  budget, and T-SEARCH-19.
+  budget, T-SEARCH-19, and T-SEARCH-20.
 
 ### LS.7 Bulk writes
 
