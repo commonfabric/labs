@@ -1,6 +1,9 @@
 //! The kit's command line. `README.md` describes each command.
 
-use std::path::{Path, PathBuf};
+use std::{
+    os::unix::process::ExitStatusExt,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     binary::Binary,
@@ -191,16 +194,19 @@ fn run_command(arguments: &[String], sweeps: bool) -> Result<bool, String> {
     Ok(summary.failed.is_empty() && summary.unsupported.is_empty())
 }
 
-/// Runs a command as the `runsc` wrapper, and returns its exit code.
+/// Runs a command as the `runsc` wrapper, and returns its exit code. A
+/// command a signal ended has no exit code, and the wrapper returns 128 and
+/// the signal's number, as a shell does.
 fn wrap_runsc(arguments: &[String]) -> Result<i32, String> {
     let [record, command, arguments @ ..] = arguments else {
         return Err("`wrap-runsc` takes a record file and a command".into());
     };
-    clock::wrap(Path::new(command), arguments, Path::new(record))
-        // A command a signal ended has no exit code, and the wrapper
-        // reports it as a shell does.
-        .map(|status| status.unwrap_or(128))
-        .map_err(|error| format!("`{command}` could not be run and recorded: {error}"))
+    let status = clock::wrap(Path::new(command), arguments, Path::new(record))
+        .map_err(|error| format!("`{command}` could not be run and recorded: {error}"))?;
+    Ok(status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .expect("a command that has exited has an exit code or a signal"))
 }
 
 fn list() -> Result<bool, String> {
@@ -324,5 +330,18 @@ mod tests {
         assert_eq!(records[0].status, Some(7));
         assert_eq!(records[0].arguments, ["-c", "exit 7"]);
         assert!(wrap_runsc(&arguments(&[record_text])).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_wrapper_returns_128_and_the_signal_for_a_command_a_signal_ended() {
+        let directory = crate::temp::TempDir::new("wrap").unwrap();
+        let record = directory.path().join("runsc.jsonl");
+        let record_text = record.to_str().unwrap();
+        let code = wrap_runsc(&arguments(&[record_text, "/bin/sh", "-c", "kill -9 $$"])).unwrap();
+        assert_eq!(code, 128 + 9);
+        let records =
+            clock::read_runsc_records(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        assert_eq!(records[0].status, None);
     }
 }

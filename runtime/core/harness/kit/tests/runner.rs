@@ -4,12 +4,21 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
 use harness_kit::{
     binary::Binary,
-    driver::DriverError,
-    run::{Places, Verdict, run, run_world},
-    scenario::{Loaded, parse, scenarios_directory},
+    clock,
+    driver::{Accepted, Driver, DriverError, Session, Setup},
+    expect::Export,
+    names::NameTable,
+    run::{Options, Places, Verdict, run, run_world, run_world_with},
+    scenario::{Loaded, Part, parse, scenarios_directory},
     sweep::sweep,
+    temp::TempDir,
     toy::{Broken, Toy},
 };
 use serde_json::{Value, json};
@@ -643,6 +652,177 @@ fn htest_1_the_time_of_a_run_is_divided_between_the_harness_and_its_waits() {
     assert!(
         !time.waited.is_zero() && !time.harness.is_zero(),
         "{time:?}"
+    );
+}
+
+/// What the runner asked of a session, each with the time on the kit's
+/// clock at which it asked.
+type Noted = Arc<Mutex<Vec<(&'static str, Duration)>>>;
+
+/// The toy, with each read of a session's events and the session's stop
+/// noted.
+struct Noting {
+    noted: Noted,
+}
+
+struct NotingSession {
+    session: Box<dyn Session>,
+    noted: Noted,
+}
+
+impl NotingSession {
+    fn note(&self, what: &'static str) {
+        self.noted.lock().unwrap().push((what, clock::now()));
+    }
+}
+
+impl Driver for Noting {
+    fn name(&self) -> &'static str {
+        "the toy, with what the runner asks of it noted"
+    }
+
+    fn names(&self) -> NameTable {
+        Toy::default().names()
+    }
+
+    fn start(&self, setup: &Setup<'_>) -> Result<Box<dyn Session>, DriverError> {
+        Ok(Box::new(NotingSession {
+            session: Toy::default().start(setup)?,
+            noted: self.noted.clone(),
+        }))
+    }
+}
+
+impl Session for NotingSession {
+    fn start_turn(&mut self, parts: &[Part]) -> Result<Accepted, DriverError> {
+        self.session.start_turn(parts)
+    }
+
+    fn message(&mut self, parts: &[Part]) -> Result<Accepted, DriverError> {
+        self.session.message(parts)
+    }
+
+    fn cancel(&mut self) -> Result<(), DriverError> {
+        self.session.cancel()
+    }
+
+    fn close(&mut self) -> Result<(), DriverError> {
+        self.session.close()
+    }
+
+    fn await_run_end(&mut self, limit: Duration) -> Result<bool, DriverError> {
+        self.session.await_run_end(limit)
+    }
+
+    fn events(&mut self) -> Result<Vec<Value>, DriverError> {
+        self.note("events");
+        self.session.events()
+    }
+
+    fn export(&mut self) -> Result<Export, DriverError> {
+        self.note("export");
+        self.session.export()
+    }
+
+    fn kill(&mut self) -> Result<(), DriverError> {
+        self.session.kill()
+    }
+
+    fn start_again(&mut self) -> Result<(), DriverError> {
+        self.session.start_again()
+    }
+
+    fn identifiers(&mut self) -> Vec<String> {
+        self.session.identifiers()
+    }
+
+    fn stop(&mut self) -> String {
+        self.note("stop");
+        self.session.stop()
+    }
+}
+
+#[test]
+fn htest_1_the_span_of_a_run_ends_when_its_last_action_has() {
+    let noted = Noted::default();
+    let driver = Noting {
+        noted: noted.clone(),
+    };
+    let places = Places::new().unwrap();
+    let ran = run_world(&in_order().scenario, &driver, &places, None).unwrap();
+    assert_eq!(ran.failures, Vec::<String>::new());
+    assert_eq!(ran.time.elapsed, ran.span.to - ran.span.from);
+    // The last action is a turn, which ends after its last response left
+    // the gateway. What the runner reads after it is not in the span.
+    let last = ran.observed.requests.last().unwrap();
+    assert!(last.left.unwrap() <= ran.span.to);
+    let noted = noted.lock().unwrap();
+    let names: Vec<&str> = noted.iter().map(|(what, _)| *what).collect();
+    assert_eq!(names, ["events", "export", "stop"]);
+    assert!(noted.iter().all(|(_, at)| ran.span.to <= *at), "{noted:?}");
+}
+
+#[test]
+fn htest_1_each_command_of_the_runsc_wrappers_record_is_a_wait() {
+    let places = Places::new().unwrap();
+    let directory = TempDir::new("runsc").unwrap();
+    let record = directory.path().join("runsc.jsonl");
+    let options = Options {
+        runsc_record: Some(record.clone()),
+        ..Options::default()
+    };
+    // A record file that does not exist is a wrapper that ran nothing.
+    let ran = run_world_with(
+        &in_order().scenario,
+        &Toy::default(),
+        &places,
+        None,
+        options.clone(),
+    )
+    .unwrap();
+    assert_eq!(ran.failures, Vec::<String>::new());
+    assert!(!ran.time.harness.is_zero());
+    // A command that ran from before the run until after it covers the
+    // whole span, and leaves the harness no time of its own.
+    let hour_from_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        + 3_600_000_000_000;
+    std::fs::write(
+        &record,
+        format!(
+            "{}\n",
+            json!({ "started": "1", "exited": hour_from_now.to_string(), "status": 0,
+                    "arguments": ["run"] })
+        ),
+    )
+    .unwrap();
+    let ran = run_world_with(
+        &in_order().scenario,
+        &Toy::default(),
+        &places,
+        None,
+        options.clone(),
+    )
+    .unwrap();
+    assert_eq!(ran.failures, Vec::<String>::new());
+    assert_eq!(ran.time.harness, Duration::ZERO);
+    assert_eq!(ran.time.waited, ran.time.elapsed);
+    // A record that cannot be read fails the run.
+    std::fs::write(&record, "not a record\n").unwrap();
+    let ran = run_world_with(
+        &in_order().scenario,
+        &Toy::default(),
+        &places,
+        None,
+        options,
+    )
+    .unwrap();
+    assert!(
+        ran.failures[0].starts_with("the `runsc` wrapper's record"),
+        "{:?}",
+        ran.failures
     );
 }
 

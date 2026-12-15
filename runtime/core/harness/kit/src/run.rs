@@ -6,6 +6,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -13,7 +14,7 @@ use harness_records::{EndpointAddress, ProviderSource, SecretValue};
 use serde_json::Value;
 
 use crate::{
-    clock::{self, HarnessTime, Span},
+    clock::{self, HarnessTime, Span, Wait},
     driver::{Accepted, Driver, DriverError, Session, Setup},
     endpoint::Endpoint,
     expect::{EndpointObserved, Expectation, Export, Observed, check},
@@ -62,6 +63,8 @@ pub struct Ran {
     /// scenario's last action ended, divided between the harness and what
     /// it waited on (HTEST-1).
     pub time: HarnessTime,
+    /// The span [`Self::time`] is of, on the kit's clock.
+    pub span: Span,
     /// How many times the kit started the harness again after its process
     /// had ended itself.
     pub restarts: usize,
@@ -114,7 +117,7 @@ fn place_files(scenario: &Scenario, workspace: &TempDir) -> std::io::Result<()> 
 }
 
 /// How one run of a scenario is made.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     /// The harness's first process ends itself once its store holds this
     /// many events, and the kit starts it again and lets the run go on
@@ -122,6 +125,10 @@ pub struct Options {
     pub halt_after_events: Option<usize>,
     /// Whether the export is read when no expectation reads it.
     pub export: bool,
+    /// The file the `runsc` wrapper writes, for a harness whose `runsc`
+    /// command is the wrapper ([`clock::wrap`]). Each command it records is
+    /// a wait of the run (HTEST-1).
+    pub runsc_record: Option<PathBuf>,
 }
 
 /// The session of a run, as the runner acts on it. For a run whose harness
@@ -493,26 +500,30 @@ pub fn run_world_with(
             cursors,
         }
     };
+    // The span of the run's time starts before the harness is started and
+    // ends when the scenario's last action has. Its waits are read when the
+    // run is over, and count for the part of them inside the span.
     let from = clock::now();
-    let time = || {
-        let mut waits = gateway.waits();
+    let ran = |observed: Observed, mut failures: Vec<String>, errors: String, to: Duration| {
+        let mut waits: Vec<Wait> = gateway.waits();
         waits.extend(endpoints.iter().flat_map(Endpoint::waits));
-        clock::harness_time(
-            Span {
-                from,
-                to: clock::now(),
-            },
-            &waits,
-        )
-    };
-    let ran = |observed: Observed, failures: Vec<String>, errors: String| Ran {
-        observed,
-        failures,
-        identifiers: Vec::new(),
-        minted_headers: driver.minted_headers(),
-        errors,
-        time: time(),
-        restarts: 0,
+        if let Some(record) = &options.runsc_record {
+            match clock::runsc_waits(record) {
+                Ok(commands) => waits.extend(commands),
+                Err(error) => failures.push(format!("the `runsc` wrapper's record: {error}")),
+            }
+        }
+        let span = Span { from, to };
+        Ran {
+            observed,
+            failures,
+            identifiers: Vec::new(),
+            minted_headers: driver.minted_headers(),
+            errors,
+            time: clock::harness_time(span, &waits),
+            span,
+            restarts: 0,
+        }
     };
 
     let url = gateway.url();
@@ -525,6 +536,7 @@ pub fn run_world_with(
         state: state.path(),
         halt_after_events: options.halt_after_events,
     });
+    let opened = clock::now();
     let mut failures = Vec::new();
     let session = match (started, scenario.open.refused) {
         (Ok(session), false) => session,
@@ -532,7 +544,7 @@ pub fn run_world_with(
             let errors = session.stop();
             failures.push("the harness opened a session the scenario expects it to refuse".into());
             let observed = observe(Vec::new(), None, BTreeMap::new(), &mut failures);
-            return Ok(ran(observed, failures, errors));
+            return Ok(ran(observed, failures, errors, opened));
         }
         (Err(DriverError::Refused { class, message }), refused) => {
             if !refused {
@@ -552,7 +564,7 @@ pub fn run_world_with(
                 ));
             }
             failures.extend(check(&scenario.expect, &observed));
-            return Ok(ran(observed, failures, String::new()));
+            return Ok(ran(observed, failures, String::new(), opened));
         }
         (Err(error), _) => return Err(error),
     };
@@ -563,6 +575,7 @@ pub fn run_world_with(
         restarts: 0,
     };
     let acted = act(scenario, &mut session, &endpoints, &mut failures);
+    let acted_until = clock::now();
     let events = session.request(|session| session.events());
     let export = if options.export
         || scenario
@@ -616,7 +629,7 @@ pub fn run_world_with(
         identifiers,
         errors,
         restarts,
-        ..ran(observed, failures, String::new())
+        ..ran(observed, failures, String::new(), acted_until)
     })
 }
 

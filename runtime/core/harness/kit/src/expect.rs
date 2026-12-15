@@ -936,6 +936,7 @@ mod tests {
             arrived: Duration::ZERO,
             left: Some(Duration::ZERO),
             closed: None,
+            dropped: None,
         }
     }
 

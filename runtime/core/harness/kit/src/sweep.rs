@@ -212,6 +212,7 @@ pub fn sweep(scenario: &Scenario, driver: &dyn Driver) -> Result<Swept, DriverEr
         let options = Options {
             halt_after_events,
             export: true,
+            ..Options::default()
         };
         run_world_with(scenario, driver, &places, None, options)
     };

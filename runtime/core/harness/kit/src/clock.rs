@@ -2,25 +2,27 @@
 //! the time the harness spent waiting on something outside it.
 //!
 //! The kit takes each wait outside the harness. The scripted gateway and
-//! the kit's tool endpoint record when a request arrived and when its
-//! response left ([`crate::gateway::Gateway::waits`],
+//! the kit's tool endpoint record when a request arrived and when it ended:
+//! when its response left, or, for a request that got no response, when
+//! its connection closed ([`crate::gateway::Gateway::waits`],
 //! [`crate::endpoint::Endpoint::waits`]). A wrapper that the kit installs as
 //! the configured `runsc` command records when it started and when it
-//! exited ([`wrap`], [`RunscRecord`]). The row server records its requests
-//! the same way once a driver can be given one. [`harness_time`] subtracts
-//! the waits from a span, and a time during which the harness waited on two
-//! things at once is subtracted once.
+//! exited ([`wrap`], [`RunscRecord`]), and [`runsc_waits`] reads its file.
+//! The row server records its requests the same way once a driver can be
+//! given one. [`harness_time`] subtracts the waits from a span, and a time
+//! during which the harness waited on two things at once is subtracted once.
 //!
 //! Every time is a duration on the kit's clock, which starts when the kit's
-//! process first reads it ([`now`]). The wrapper is another process, so it
+//! process first reads it ([`now`]). The gateway and the endpoint read it
+//! when a request arrives and ends. The wrapper is another process, so it
 //! writes the time of day, and [`RunscRecord::wait`] places that on the
 //! kit's clock.
 
 use std::{
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
     io::{self, Write},
     path::Path,
-    process::Command,
+    process::{Command, ExitStatus},
     sync::OnceLock,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -36,13 +38,7 @@ fn origin() -> (Instant, SystemTime) {
 
 /// The time on the kit's clock.
 pub fn now() -> Duration {
-    at(Instant::now())
-}
-
-/// A reading of the monotonic clock as a time on the kit's clock. A reading
-/// from before the clock started is its start.
-pub fn at(instant: Instant) -> Duration {
-    instant.saturating_duration_since(origin().0)
+    Instant::now().saturating_duration_since(origin().0)
 }
 
 /// A time of day, in nanoseconds since the Unix epoch, as a time on the
@@ -79,10 +75,25 @@ pub struct Wait {
     pub on: WaitedOn,
     /// When the wait began: a request arrived, or a command started.
     pub from: Duration,
-    /// When the wait ended: the response left, or the command exited.
-    /// Absent for a wait that had not ended when it was read, which lasts
-    /// to the end of any span.
+    /// When the wait ended: the response left, the request's connection
+    /// closed with no response, or the command exited. Absent for a wait
+    /// that had not ended when it was read, which lasts to the end of any
+    /// span.
     pub to: Option<Duration>,
+}
+
+impl Wait {
+    /// The wait of a request that arrived at `arrived` and ended at the
+    /// earliest of `ends`: the departure of its response, and each close of
+    /// its connection that the server saw. A request none of them has ended
+    /// is a wait with no end.
+    pub fn of_request(on: WaitedOn, arrived: Duration, ends: &[Option<Duration>]) -> Self {
+        Self {
+            on,
+            from: arrived,
+            to: ends.iter().flatten().min().copied(),
+        }
+    }
 }
 
 /// A span of the kit's clock.
@@ -151,7 +162,8 @@ pub struct RunscRecord {
     pub started: String,
     /// When the command the wrapper ran exited.
     pub exited: String,
-    /// The command's exit status, or nothing for a command a signal ended.
+    /// The command's exit status. Absent for a command a signal ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<i32>,
     /// The arguments the wrapper was given, which it passed on.
     pub arguments: Vec<String>,
@@ -183,6 +195,32 @@ pub fn read_runsc_records(text: &str) -> Result<Vec<RunscRecord>, String> {
         .collect()
 }
 
+/// The waits of the file at `path` that a wrapper writes: one for each
+/// command it ran. A file that does not exist is a wrapper that ran no
+/// command. A record that is not read, or whose times are not numbers, is
+/// an error.
+pub fn runsc_waits(path: &Path) -> Result<Vec<Wait>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("`{}`: {error}", path.display())),
+    };
+    read_runsc_records(&text)
+        .map_err(|error| format!("`{}`: {error}", path.display()))?
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            record.wait().ok_or_else(|| {
+                format!(
+                    "`{}`: the times of record {} are not numbers",
+                    path.display(),
+                    index + 1
+                )
+            })
+        })
+        .collect()
+}
+
 fn time_of_day() -> String {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -192,15 +230,15 @@ fn time_of_day() -> String {
 
 /// Runs `command` with `arguments` as the `runsc` wrapper does: with the
 /// wrapper's own standard input, output, and error, and one line appended to
-/// the file at `record` when the command has exited. Returns the command's
-/// exit status, or nothing for a command a signal ended.
-pub fn wrap(command: &Path, arguments: &[String], record: &Path) -> io::Result<Option<i32>> {
+/// the file at `record` when the command has exited. Returns how the command
+/// exited.
+pub fn wrap(command: &Path, arguments: &[String], record: &Path) -> io::Result<ExitStatus> {
     let started = time_of_day();
-    let status = Command::new(command).args(arguments).status()?.code();
+    let status = Command::new(command).args(arguments).status()?;
     let line = RunscRecord {
         started,
         exited: time_of_day(),
-        status,
+        status: status.code(),
         arguments: arguments.to_vec(),
     };
     let mut text = serde_json::to_string(&line).map_err(io::Error::other)?;
@@ -351,8 +389,11 @@ mod tests {
         let record = directory.path().join("runsc.jsonl");
         let before = now();
         let shell = Path::new("/bin/sh");
-        let ran =
-            |script: &str| wrap(shell, &["-c".to_owned(), script.to_owned()], &record).unwrap();
+        let ran = |script: &str| {
+            wrap(shell, &["-c".to_owned(), script.to_owned()], &record)
+                .unwrap()
+                .code()
+        };
         assert_eq!(ran("exit 0"), Some(0));
         assert_eq!(ran("exit 3"), Some(3));
         let after = now();
@@ -361,7 +402,7 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[1].status, Some(3));
         assert_eq!(records[1].arguments, ["-c", "exit 3"]);
-        let waits: Vec<Wait> = records.iter().filter_map(RunscRecord::wait).collect();
+        let waits = runsc_waits(&record).unwrap();
         assert_eq!(waits.len(), 2);
         for wait in &waits {
             assert_eq!(wait.on, WaitedOn::Runsc);
@@ -373,6 +414,52 @@ mod tests {
         assert!(waits[0].from + margin >= before);
         assert!(waits[1].to.unwrap() <= after + margin);
         assert!(waits[0].to.unwrap() <= waits[1].from + margin);
+    }
+
+    #[test]
+    fn a_command_a_signal_ended_is_recorded_with_no_status() {
+        let directory = TempDir::new("clock").unwrap();
+        let record = directory.path().join("runsc.jsonl");
+        let arguments = ["-c".to_owned(), "kill -9 $$".to_owned()];
+        let status = wrap(Path::new("/bin/sh"), &arguments, &record).unwrap();
+        assert_eq!(status.code(), None);
+        let text = std::fs::read_to_string(&record).unwrap();
+        let line: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert!(line.get("status").is_none(), "{text}");
+        assert_eq!(read_runsc_records(&text).unwrap()[0].status, None);
+    }
+
+    #[test]
+    fn htest_1_a_request_ends_at_the_first_of_its_response_and_its_close() {
+        let ended =
+            |ends: &[Option<Duration>]| Wait::of_request(WaitedOn::Gateway, ms(10), ends).to;
+        assert_eq!(ended(&[Some(ms(30)), None, None]), Some(ms(30)));
+        // A request whose connection closed with no response ends there.
+        assert_eq!(ended(&[None, Some(ms(25)), None]), Some(ms(25)));
+        assert_eq!(ended(&[None, None, Some(ms(40))]), Some(ms(40)));
+        assert_eq!(ended(&[None, Some(ms(45)), Some(ms(40))]), Some(ms(40)));
+        assert_eq!(ended(&[None, None, None]), None);
+        // A request the harness closed at 20 and that the harness then
+        // worked from 20 to 50 after: the work after the close is the
+        // harness's.
+        let closed = Wait::of_request(WaitedOn::Gateway, ms(10), &[None, Some(ms(20))]);
+        assert_eq!(time((0, 50), &[closed]), (10, 40));
+    }
+
+    #[test]
+    fn htest_1_the_waits_of_a_wrappers_file_are_read_from_it() {
+        let directory = TempDir::new("clock").unwrap();
+        let record = directory.path().join("runsc.jsonl");
+        assert_eq!(runsc_waits(&record).unwrap(), []);
+        std::fs::write(
+            &record,
+            "{\"started\":\"soon\",\"exited\":\"2\",\"arguments\":[]}\n",
+        )
+        .unwrap();
+        let error = runsc_waits(&record).unwrap_err();
+        assert!(error.contains("record 1 are not numbers"), "{error}");
+        std::fs::write(&record, "not a record\n").unwrap();
+        assert!(runsc_waits(&record).unwrap_err().contains("line 1"));
     }
 
     #[test]

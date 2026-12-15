@@ -33,6 +33,10 @@ pub const SECRET_SCHEME: &str = "Bearer ";
 /// the pending outcome again.
 const PENDING_WAIT: Duration = Duration::from_secs(20);
 
+/// How often the handler of a request that waits looks at whether the
+/// harness has closed the request's connection.
+const CLOSED_INTERVAL: Duration = Duration::from_millis(20);
+
 /// The outcome a scenario states for one call of a tool.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,13 +95,29 @@ pub struct Received {
     pub body: Vec<u8>,
     /// Whether the request carried the endpoint's secret.
     pub authorized: bool,
-    /// When the request arrived, from the start of the endpoint.
+    /// When the request arrived, on the kit's clock ([`clock::now`]).
     pub arrived: Duration,
     /// When its response left.
     pub left: Option<Duration>,
+    /// When the endpoint saw, while the request waited, that the harness
+    /// had closed the request's connection.
+    pub closed: Option<Duration>,
+    /// When the endpoint's write of the response failed.
+    pub dropped: Option<Duration>,
 }
 
 impl Received {
+    /// The request as a wait of the harness on the endpoint (HTEST-1): from
+    /// its arrival to the departure of its response or the first close of
+    /// its connection.
+    pub fn wait(&self) -> Wait {
+        Wait::of_request(
+            WaitedOn::Endpoint,
+            self.arrived,
+            &[self.left, self.closed, self.dropped],
+        )
+    }
+
     /// The body as a call request, for a `POST /calls`.
     pub fn call(&self) -> Option<CallRequest> {
         (self.method == "POST" && self.target == "/calls")
@@ -136,7 +156,6 @@ const WRITE_LIMIT: Duration = Duration::from_secs(10);
 
 struct Shared {
     script: EndpointScript,
-    started: Instant,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -241,7 +260,7 @@ impl Shared {
 }
 
 impl Handler for Shared {
-    fn handle(&self, request: Request, _peer: &Peer<'_>) -> Reply {
+    fn handle(&self, request: Request, peer: &Peer<'_>) -> Reply {
         let authorized = self.authorized(&request);
         let mut state = self.lock();
         let index = state.received.len();
@@ -251,8 +270,10 @@ impl Handler for Shared {
             headers: request.headers.clone(),
             body: request.body.clone(),
             authorized,
-            arrived: self.started.elapsed(),
+            arrived: clock::now(),
             left: None,
+            closed: None,
+            dropped: None,
         });
         self.changed.notify_all();
         let call_id = request
@@ -281,16 +302,31 @@ impl Handler for Shared {
                 })),
                 ("POST", "/calls", _) => self.start_call(&mut state, &request),
                 ("GET", _, Some(id)) => {
-                    state = self
-                        .changed
-                        .wait_timeout_while(state, PENDING_WAIT, |state| {
-                            state
-                                .calls
-                                .get(&id)
-                                .is_some_and(|call| is_pending(&call.outcome) && !call.canceled)
-                        })
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .0;
+                    // The request waits while the call is pending, for at
+                    // most `PENDING_WAIT`. Between two looks at the call,
+                    // the handler looks at whether the harness is still
+                    // there.
+                    let deadline = Instant::now() + PENDING_WAIT;
+                    while state
+                        .calls
+                        .get(&id)
+                        .is_some_and(|call| is_pending(&call.outcome) && !call.canceled)
+                    {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        state = self
+                            .changed
+                            .wait_timeout(state, left.min(CLOSED_INTERVAL))
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .0;
+                        if peer.closed() {
+                            state.received[index].closed = Some(clock::now());
+                            self.changed.notify_all();
+                            return Reply::Drop;
+                        }
+                    }
                     match state.calls.get(&id) {
                         Some(call) => body(&call.outcome),
                         None => refusal(404, "not-found", "The endpoint holds no such call."),
@@ -324,8 +360,11 @@ impl Handler for Shared {
     fn written(&self, request: usize, sent: bool) {
         let mut state = self.lock();
         state.writing -= 1;
+        let now = Some(clock::now());
         if sent {
-            state.received[request].left = Some(self.started.elapsed());
+            state.received[request].left = now;
+        } else {
+            state.received[request].dropped = now;
         }
         self.changed.notify_all();
     }
@@ -342,7 +381,6 @@ impl Endpoint {
     pub fn start(script: EndpointScript, bind: Bind) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             script,
-            started: Instant::now(),
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
         });
@@ -373,18 +411,10 @@ impl Endpoint {
     }
 
     /// Each request so far as a wait of the harness on the endpoint
-    /// (HTEST-1): from the request's arrival to the departure of its
-    /// response. A request with no response yet is a wait with no end.
+    /// (HTEST-1), as [`Received::wait`] states it. A request that has not
+    /// ended is a wait with no end.
     pub fn waits(&self) -> Vec<Wait> {
-        let started = clock::at(self.shared.started);
-        self.received()
-            .iter()
-            .map(|request| Wait {
-                on: WaitedOn::Endpoint,
-                from: started + request.arrived,
-                to: request.left.map(|left| started + left),
-            })
-            .collect()
+        self.received().iter().map(Received::wait).collect()
     }
 
     /// Each request the scenario did not expect, as a sentence. A scenario
@@ -676,6 +706,41 @@ mod tests {
         let outcome: ToolOutcome = read(&waiting.join().unwrap());
         assert_eq!(outcome, ok("confirmed"));
         assert!(!endpoint.resolve(&CallId("c1".into())));
+    }
+
+    #[test]
+    fn a_wait_on_a_pending_call_whose_sender_closes_the_connection_ends_there() {
+        use std::{io::Write, net::TcpStream};
+
+        let endpoint = start();
+        let before = clock::now();
+        ask(&endpoint, "POST", "/calls", &call("c1", "confirm_order"));
+        let Address::Loopback(address) = endpoint.address() else {
+            unreachable!("the endpoint listens on a loopback address");
+        };
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "GET /calls/c1 HTTP/1.1\r\n{SECRET_HEADER}: Bearer kit-secret\r\n\r\n"
+        )
+        .unwrap();
+        assert!(endpoint.wait_for_requests(2, LIMIT));
+        drop(stream);
+        let closed = {
+            let state = endpoint.shared.lock();
+            let (state, _waited) = endpoint
+                .shared
+                .changed
+                .wait_timeout_while(state, LIMIT, |state| state.received[1].closed.is_none())
+                .unwrap();
+            state.received[1].clone()
+        };
+        assert!(closed.closed.is_some());
+        assert_eq!(closed.wait().to, closed.closed);
+        // Both requests are waits on the kit's clock.
+        let waits = endpoint.waits();
+        assert!(waits[0].from >= before && waits[0].to.unwrap() <= closed.arrived);
+        assert!(endpoint.resolve(&CallId("c1".into())));
     }
 
     #[test]

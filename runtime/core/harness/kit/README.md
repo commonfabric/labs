@@ -392,13 +392,16 @@ finished call again, and one that loses the last stored event.
 `clock::harness_time` gives the harness time of a span (HTEST-1): the span's
 length less the time in which the harness waited on something else. Waits that
 overlap are subtracted once, and a wait counts for the part of it inside the
-span. A wait is an arrival and a departure on one clock:
+span. A wait is a start and an end on the kit's clock, which every wait shares:
 
 - the scripted gateway and each tool endpoint record when a request arrived and
-  when its response was written (`Gateway::waits`, `Endpoint::waits`);
+  when it ended: when its response was written, or, for a request that got no
+  response, when the harness closed its connection or the server closed it
+  (`Gateway::waits`, `Endpoint::waits`);
 - `wrap-runsc RECORD COMMAND [ARGUMENT...]` runs a command with its own standard
-  input, output, and error, returns the command's exit code, and appends one
-  line of JSON to `RECORD` when the command has exited:
+  input, output, and error, returns the command's exit code, or 128 and the
+  signal's number for a command a signal ended, and appends one line of JSON to
+  `RECORD` when the command has exited:
 
   ```json
   {
@@ -413,10 +416,13 @@ span. A wait is an arrival and a departure on one clock:
   decimal text. `status` is absent for a command a signal ended. A harness under
   measurement is given the wrapper as its `runsc` command.
 
-`clock::read_runsc_records` reads such a file, and `RunscRecord::wait` places a
-record on the clock of the kit's own process. Each run reports its time in
-`Ran::time`. No scenario of the first tier measures a target of module 29: the
-measurements are the work of the packages that own them.
+`clock::runsc_waits` reads such a file, and places each record on the clock of
+the kit's own process. Each run reports its time in `Ran::time`, over the span
+from before the harness is started until the scenario's last action has ended.
+The waits of a run are the gateway's, each endpoint's, and, where
+`Options::runsc_record` names the wrapper's file, each command the wrapper ran.
+No scenario of the first tier measures a target of module 29: the measurements
+are the work of the packages that own them.
 
 ## The owed list
 

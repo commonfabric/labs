@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     sync::{Arc, Condvar, Mutex, MutexGuard},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -127,7 +127,7 @@ pub struct Recorded {
     /// The step of the script that served the request, from 0. Absent for a
     /// request the script did not expect.
     pub step: Option<usize>,
-    /// When the request arrived, from the start of the gateway.
+    /// When the request arrived, on the kit's clock ([`clock::now`]).
     pub arrived: Duration,
     /// When its response left. Absent while the response is held, and for a
     /// request that got none.
@@ -135,9 +135,24 @@ pub struct Recorded {
     /// When the gateway saw, while it held the response, that the harness
     /// had closed the request's connection.
     pub closed: Option<Duration>,
+    /// When the gateway closed the request's connection with no response:
+    /// at a step that drops the connection, for a request a scenario
+    /// abandoned, and for a response whose write failed.
+    pub dropped: Option<Duration>,
 }
 
 impl Recorded {
+    /// The request as a wait of the harness on the gateway (HTEST-1): from
+    /// its arrival to the departure of its response or the first close of
+    /// its connection.
+    pub fn wait(&self) -> Wait {
+        Wait::of_request(
+            WaitedOn::Gateway,
+            self.arrived,
+            &[self.left, self.closed, self.dropped],
+        )
+    }
+
     /// What the request shows a model, with each tool named as this design
     /// names it.
     pub fn view(&self, names: NameTable) -> Result<RequestView, String> {
@@ -183,7 +198,6 @@ struct State {
 struct Shared {
     script: Script,
     names: NameTable,
-    started: Instant,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -353,9 +367,10 @@ impl Handler for Shared {
             body: request.body,
             format,
             step: None,
-            arrived: self.started.elapsed(),
+            arrived: clock::now(),
             left: None,
             closed: None,
+            dropped: None,
         });
         // Requests are numbered from 1 where a problem names one.
         let number = index + 1;
@@ -421,19 +436,24 @@ impl Handler for Shared {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .0;
                 if state.recorded[index].closed.is_none() && peer.closed() {
-                    state.recorded[index].closed = Some(self.started.elapsed());
+                    state.recorded[index].closed = Some(clock::now());
                     self.changed.notify_all();
                 }
             }
             state.waiting.remove(&index);
             if state.abandoned.remove(&index) {
+                state.recorded[index].dropped = Some(clock::now());
                 self.changed.notify_all();
                 return Reply::Drop;
             }
         }
         let response = match self.respond(step, wanted, &view, &state.captures) {
             Ok(Some(response)) => response,
-            Ok(None) => return Reply::Drop,
+            Ok(None) => {
+                state.recorded[index].dropped = Some(clock::now());
+                self.changed.notify_all();
+                return Reply::Drop;
+            }
             Err(problem) => return refuse(state, format!("step {}: {problem}", step + 1)),
         };
         state.writing += 1;
@@ -447,8 +467,11 @@ impl Handler for Shared {
     fn written(&self, request: usize, sent: bool) {
         let mut state = self.lock();
         state.writing -= 1;
+        let now = Some(clock::now());
         if sent {
-            state.recorded[request].left = Some(self.started.elapsed());
+            state.recorded[request].left = now;
+        } else {
+            state.recorded[request].dropped = now;
         }
         self.changed.notify_all();
     }
@@ -476,7 +499,6 @@ impl Gateway {
         let shared = Arc::new(Shared {
             script,
             names,
-            started: Instant::now(),
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
         });
@@ -591,18 +613,10 @@ impl Gateway {
     }
 
     /// Each request so far as a wait of the harness on the gateway
-    /// (HTEST-1): from the request's arrival to the departure of its
-    /// response. A request with no response yet is a wait with no end.
+    /// (HTEST-1), as [`Recorded::wait`] states it. A request that has not
+    /// ended is a wait with no end.
     pub fn waits(&self) -> Vec<Wait> {
-        let started = clock::at(self.shared.started);
-        self.recorded()
-            .iter()
-            .map(|request| Wait {
-                on: WaitedOn::Gateway,
-                from: started + request.arrived,
-                to: request.left.map(|left| started + left),
-            })
-            .collect()
+        self.recorded().iter().map(Recorded::wait).collect()
     }
 }
 
@@ -860,6 +874,9 @@ mod tests {
         let recorded = gateway.recorded();
         assert_eq!(recorded.len(), 3);
         assert_eq!(recorded[1].left, None);
+        // The dropped request is a wait that ended when it was dropped.
+        assert!(recorded[1].dropped.is_some());
+        assert_eq!(recorded[1].wait().to, recorded[1].dropped);
         assert_eq!(gateway.problems(), Vec::<String>::new());
     }
 
@@ -892,18 +909,23 @@ mod tests {
     #[test]
     fn a_request_has_left_once_its_response_has_been_read() {
         let gateway = gateway(WireFormat::Responses, vec![message("one")]);
+        let before = clock::now();
         post(
             &gateway,
             "/v1/responses",
             &json!({ "model": "m", "input": "go" }),
         );
         let recorded = gateway.recorded();
+        let after = clock::now();
         assert!(
             recorded[0]
                 .left
                 .is_some_and(|left| left >= recorded[0].arrived)
         );
         assert_eq!(gateway.shared.lock().writing, 0);
+        // The times are on the kit's clock, which every wait shares.
+        let wait = recorded[0].wait();
+        assert!(before <= wait.from && wait.to.unwrap() <= after);
     }
 
     #[test]
@@ -958,7 +980,11 @@ mod tests {
         drop(stream);
         assert!(gateway.wait_for_close(0, LIMIT));
         gateway.release(0);
-        assert!(gateway.recorded()[0].closed.is_some());
+        let recorded = gateway.recorded();
+        assert!(recorded[0].closed.is_some());
+        // The wait ends at the close, whatever became of the response the
+        // release wrote after it.
+        assert_eq!(recorded[0].wait().to, recorded[0].closed);
     }
 
     #[test]
@@ -985,6 +1011,9 @@ mod tests {
         gateway.abandon(0);
         assert!(first.join().unwrap().is_err());
         assert_eq!(gateway.steps_left(), 1);
+        let abandoned = &gateway.recorded()[0];
+        assert!(abandoned.dropped.is_some());
+        assert_eq!(abandoned.wait().to, abandoned.dropped);
 
         let second = std::thread::spawn({
             let gateway = gateway.clone();
