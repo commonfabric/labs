@@ -132,6 +132,9 @@ interface World {
    */
   start: (inputs: Inputs, outcome?: string[]) => void;
 
+  /** Brings every run to its end, as time passing would. */
+  complete: () => void;
+
   /** Called at each pause of the tool, before anything else moves on. */
   onPause: () => void | Promise<void>;
 }
@@ -193,6 +196,13 @@ describe("test-records-key", () => {
       onPause: () => {},
       start: (inputs, outcome) => {
         run(inputs, outcome);
+      },
+      complete: () => {
+        for (const run of runs) {
+          if (run.step >= run.said.length - 1) continue;
+          run.step = run.said.length - 1;
+          if (run.said[run.step] === "success") world.mint(run.inputs);
+        }
       },
     };
     const json = (
@@ -878,12 +888,31 @@ describe("test-records-key", () => {
         expect((await read(keyFile())).private_key_id).toBe(id);
       });
 
-      it("installs it without GitHub when it is accepted by now", async () => {
-        const id = await stopped(withWorld());
-        withWorld({ keys: [id], loginStatus: 500 });
+      it("installs it at once when its run has succeeded by now", async () => {
+        const world = withWorld();
+        const id = await stopped(world);
+        world.complete();
+        world.onPause = () => {
+          throw new Error("no wait expected");
+        };
 
         await setupCommand(deps);
         expect((await read(keyFile())).private_key_id).toBe(id);
+        expect(world.dispatched).toHaveLength(1);
+      });
+
+      it("does not install it while its run has not succeeded", async () => {
+        const world = withWorld({ runs: ["in_progress"] });
+        const id = await stopped(world);
+        // Google accepts the key before the run has revoked what it
+        // replaces, which is the run's to finish.
+        world.keys.add(id);
+        world.onPause = () => {
+          throw new Error("stopped");
+        };
+
+        await expect(setupCommand(deps)).rejects.toThrow("stopped");
+        await gone(keyFile());
       });
 
       it("makes another to revoke everywhere, leaving the first revoked", async () => {
@@ -1089,23 +1118,33 @@ describe("test-records-key", () => {
       );
     });
 
-    it("installs the key once Google accepts it, and not before", async () => {
+    it("installs the key once its run has succeeded, and not before", async () => {
       const world = withWorld();
       await requestCommand(deps);
       const id = (await read(pendingFile())).private_key_id!;
 
       await expect(collectCommand(deps)).rejects.toThrow(
-        "Google does not accept the key yet.\n",
+        "Minting run queued: " +
+          "https://github.com/commonfabric/bakery/actions/runs/1\nRun this " +
+          "command again once the minting run has finished",
       );
       await gone(keyFile());
 
-      world.mint(world.dispatched[0]!);
-      urls = [];
+      world.complete();
       await collectCommand(deps);
       expect((await read(keyFile())).private_key_id).toBe(id);
       await gone(pendingFile());
-      // Nothing about it takes a GitHub sign-in.
-      expect(urls.some((line) => line.includes("github"))).toBe(false);
+    });
+
+    it("does not install a key Google accepts before its run succeeds", async () => {
+      const world = withWorld({ runs: ["in_progress"] });
+      await requestCommand(deps);
+      world.keys.add((await read(pendingFile())).private_key_id!);
+
+      await expect(collectCommand(deps)).rejects.toThrow(
+        "Minting run in progress",
+      );
+      await gone(keyFile());
     });
 
     it("leaves the key waiting when Google cannot be asked", async () => {
@@ -1135,7 +1174,7 @@ describe("test-records-key", () => {
       await Deno.writeTextFile(settings, '{"theme":"auto"}');
 
       await requestCommand(deps);
-      world.mint(world.dispatched[0]!);
+      world.complete();
       await collectCommand(deps);
 
       expect(await Deno.readTextFile(bashrc)).toBe("alias l=ls\n");
@@ -1148,7 +1187,7 @@ describe("test-records-key", () => {
       async function collected(named: string | undefined): Promise<string> {
         const world = withWorld();
         await requestCommand(deps);
-        world.mint(world.dispatched[0]!);
+        world.complete();
         const inner = deps.env;
         deps.env = (name) =>
           name === "CF_TEST_RECORDS_KEY_FILE" ? named : inner(name);
@@ -2256,7 +2295,7 @@ describe("test-records-key", () => {
       const world = withWorld();
       expect(await main(["request"], deps)).toBe(0);
       expect(await main(["collect"], deps)).toBe(1);
-      world.mint(world.dispatched[0]!);
+      world.complete();
       expect(await main(["collect"], deps)).toBe(0);
       expect([...world.keys]).toEqual([(await read(keyFile())).private_key_id]);
     });

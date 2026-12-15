@@ -630,8 +630,8 @@ to that exact workflow ref. **People** hold per-person service accounts
 with create on their own `submissions/local/<username>/` folders. Each of
 a person's machines makes a key pair of its own and keeps the private
 half. A dispatch-gated workflow gives the account the public half, as a
-certificate the machine sends it, and handles no private key. Before it
-adds a key it revokes the key the requesting machine is replacing, or
+certificate the machine sends it, and handles no private key. Once it
+has added a key it revokes the key the requesting machine is replacing, or
 every key made before the new one when asked to, which is how a lost or
 compromised key is rotated; an account at IAM's limit of ten keys also
 loses its oldest. A daily

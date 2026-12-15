@@ -397,7 +397,7 @@ describe("test-records-mint", () => {
       async function registered(
         keys: { name: string; validAfterTime?: string }[],
         revocation: string,
-      ): Promise<{ revoked: string[]; uploads: number }> {
+      ): Promise<{ revoked: string[]; uploads: number; first: string[] }> {
         const log: { method: string; url: string }[] = [];
         await registerKey(
           {
@@ -418,16 +418,14 @@ describe("test-records-mint", () => {
           revocation,
         );
         const methods = log.map(({ method }) => method);
-        // Whatever goes, goes before the new key is added, so the account
-        // has room for it.
-        expect(methods.indexOf("POST")).toBe(
-          methods.includes("POST") ? methods.length - 1 : -1,
-        );
+        const idOf = ({ url }: { url: string }) => url.split("/keys/")[1]!;
+        const upload = methods.indexOf("POST");
         return {
-          revoked: log.filter(({ method }) => method === "DELETE").map((
-            { url },
-          ) => url.split("/keys/")[1]!),
+          revoked: log.filter(({ method }) => method === "DELETE").map(idOf),
           uploads: methods.filter((method) => method === "POST").length,
+          // What went before the new key was added, to make room for it.
+          first: upload === -1 ? [] : log.slice(0, upload)
+            .filter(({ method }) => method === "DELETE").map(idOf),
         };
       }
 
@@ -438,32 +436,38 @@ describe("test-records-mint", () => {
 
       it("revokes only the key the machine is replacing", async () => {
         expect(await registered([key("other"), key(ID)], ID))
-          .toEqual({ revoked: [ID], uploads: 1 });
+          .toEqual({ revoked: [ID], uploads: 1, first: [] });
       });
 
       it("spares keys made after the one that asks for all to go", async () => {
         const keys = [key("before"), key("after", "2026-12-15T00:00:01Z")];
         expect(await registered(keys, "all"))
-          .toEqual({ revoked: ["before"], uploads: 1 });
+          .toEqual({ revoked: ["before"], uploads: 1, first: [] });
       });
 
       it("revokes nothing for a machine with no key", async () => {
         expect(await registered([key("other"), key("another")], "none"))
-          .toEqual({ revoked: [], uploads: 1 });
+          .toEqual({ revoked: [], uploads: 1, first: [] });
       });
 
       it("revokes every key when asked to", async () => {
         expect(await registered([key("other"), key(ID)], "all"))
-          .toEqual({ revoked: ["other", ID], uploads: 1 });
+          .toEqual({ revoked: ["other", ID], uploads: 1, first: [] });
       });
 
-      it("changes nothing for a key the account holds already", async () => {
+      it("revokes again, without adding it twice, for a key the account holds", async () => {
         // A key made since the first time is not to go with the rest.
-        const keys = [key(KEY_ID), key("since")];
-        for (const revocation of ["all", "none", "since"] as const) {
-          expect(await registered(keys, revocation))
-            .toEqual({ revoked: [], uploads: 0 });
-        }
+        const keys = [
+          key(KEY_ID),
+          key("before"),
+          key("since", "2026-12-15T00:00:01Z"),
+        ];
+        expect(await registered(keys, "all"))
+          .toEqual({ revoked: ["before"], uploads: 0, first: [] });
+        expect(await registered(keys, "none"))
+          .toEqual({ revoked: [], uploads: 0, first: [] });
+        expect(await registered(keys, "since"))
+          .toEqual({ revoked: ["since"], uploads: 0, first: [] });
       });
 
       it("makes room in a full account by revoking its oldest keys", async () => {
@@ -472,17 +476,45 @@ describe("test-records-mint", () => {
           (_, index) =>
             key(`k${index}`, `2026-12-${String(20 - index).padStart(2, "0")}`),
         );
-        // The oldest is the last listed; the one being replaced goes too,
-        // which is room enough.
-        expect((await registered(full, "none")).revoked).toEqual([
-          `k${KEYS_PER_ACCOUNT - 1}`,
-        ]);
-        expect((await registered(full, "k3")).revoked)
-          .toEqual(["k3"]);
+        // The oldest is the last listed; the one being replaced goes
+        // instead, which is room enough.
+        expect(await registered(full, "none")).toEqual({
+          revoked: [`k${KEYS_PER_ACCOUNT - 1}`],
+          uploads: 1,
+          first: [`k${KEYS_PER_ACCOUNT - 1}`],
+        });
+        expect(await registered(full, "k3"))
+          .toEqual({ revoked: ["k3"], uploads: 1, first: ["k3"] });
       });
     });
 
-    it("throws before uploading when a key cannot be revoked", async () => {
+    it("fails, keeping the old key, when the new one cannot be added", async () => {
+      const log: { method: string; url: string; body?: string }[] = [];
+      await expect(registerKey(
+        {
+          token: "t",
+          awaitVisibility: noWait,
+          fetchImpl: sequenceFetch([
+            {
+              status: 200,
+              json: {
+                keys: [{
+                  name: named("old"),
+                  validAfterTime: "2026-12-01T00:00:00Z",
+                }],
+              },
+            },
+            { status: 500 },
+          ], log),
+        },
+        "sa@x",
+        CERTIFICATE,
+        "all",
+      )).rejects.toThrow("uploading a key");
+      expect(log.some((entry) => entry.method === "DELETE")).toBe(false);
+    });
+
+    it("fails once the new key is added when an old one cannot be revoked", async () => {
       for (
         const [status, message] of [
           [500, "revoking"],
@@ -504,6 +536,7 @@ describe("test-records-mint", () => {
                   }],
                 },
               },
+              uploaded,
               { status },
             ], log),
           },
@@ -511,7 +544,11 @@ describe("test-records-mint", () => {
           CERTIFICATE,
           "all",
         )).rejects.toThrow(message);
-        expect(log.some((entry) => entry.method === "POST")).toBe(false);
+        expect(log.map(({ method }) => method)).toEqual([
+          "GET",
+          "POST",
+          "DELETE",
+        ]);
       }
     });
 

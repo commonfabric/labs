@@ -303,7 +303,7 @@ key registered before a repository joined cannot write there; `deno task
 test-records-key setup --rotate` makes one that can.
 
 Each machine holds a key of its own, so a second machine runs setup the
-same way the first did. Before the workflow registers a new key it
+same way the first did. Once the workflow has registered a new key it
 revokes the one it replaces: the key installed on the machine that asked
 for it, which `deno task test-records-key setup --rotate` replaces, and
 none on a machine with no key yet. The keys of the person's other
@@ -326,25 +326,27 @@ key for someone without revoking theirs, which only the dispatch log
 records. A key file copied from another machine is that machine's key,
 so a rotation on either one revokes it on both, and setup on the other
 then makes it a key of its own. An account holds at most ten keys, so
-registering one with a full account also revokes the oldest, by when it
-was made: usually a machine no longer in use, and otherwise one whose
-next setup notices and makes another. A key file that does not say which
-key it is cannot be told apart from the others, so replacing it revokes
-them all. A file in the key's place that holds no key at all is left
-alone, and setup says how to replace it. A registration that fails after
-the revocation leaves the machine with no working key; running setup
-again asks for the same one.
+registering one with a full account first revokes the keys that are to
+go anyway and then the oldest, by when it was made: usually a machine no
+longer in use, and otherwise one whose next setup notices and makes
+another. A key file that does not say which key it is cannot be told
+apart from the others, so replacing it revokes them all. A file in the
+key's place that holds no key at all is left alone, and setup says how
+to replace it. A registration that fails before the new key is added
+leaves the machine with the key it had. One that fails after, when a key
+cannot be revoked, ends without the new key being installed, since the
+run succeeding is what shows the old one gone; running setup again asks
+for the same one, and the workflow then only revokes.
 
 A key file on disk is not the same thing as a key that works, so setup
 asks whether the one installed here is still accepted before it stands
-down. A key that has been revoked — by a rotation everywhere, by the
-ten-key limit, or by a registration that failed after revoking the key it
-was replacing — is replaced rather than mistaken for a working one, and no
-flag is needed to recover. Where the question cannot be put at all, setup
-says so and leaves the key alone. Google refuses a good key when the
-machine's clock is wrong, so the key tool compares the clock with the time
-in each answer it gets, and stops when they are more than five minutes
-apart.
+down. A key that has been revoked — by a rotation everywhere, or by the
+ten-key limit — is replaced rather than mistaken for a working one, and
+no flag is needed to recover. Where the question cannot be put at all,
+setup says so and leaves the key alone. Google refuses a good key when
+the machine's clock is wrong, so the key tool compares the clock with
+the time in each answer it gets, and stops when they are more than five
+minutes apart.
 
 ## Taking it off a workstation
 
