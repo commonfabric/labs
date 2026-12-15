@@ -25,6 +25,7 @@ import {
   reconcilePieceSource,
 } from "../src/ops/piece-origin.ts";
 import {
+  isPieceSourceCompatibilityRefusal,
   PieceController,
   PieceSourceChangedError,
 } from "../src/ops/piece-controller.ts";
@@ -2898,6 +2899,38 @@ describe("piece source lifecycle", () => {
       }),
     ).toEqual({ status: "applied" });
     expect(await piece.result.get(["value"])).toBe(4);
+  });
+
+  it("refuses a `setPattern` whose candidate does not fit a retained link with the compatibility refusal the check reports, writing nothing", async () => {
+    // `setsrc` codes its failure from `isPieceSourceCompatibilityRefusal`:
+    // a refusal without the retained-input prefix would end it as
+    // `outcome-unknown`, not `incompatible`.
+
+    const source = await pieces.create(unionValueProgram(), { input: {} });
+    const piece = await pieces.create(optionalModeProgram(1), {
+      input: { value: 4 },
+    });
+    await seedLegacyModeLink(
+      piece,
+      (await source.result.getCell()).key("value"),
+    );
+    const before = getPieceSourceSnapshot(piece.getCell());
+    const revisionsBefore = getPieceSourceRevisions(piece.getCell());
+    const report = await piece.checkPattern(optionalModeProgram(2));
+
+    const failure = await piece.setPattern(optionalModeProgram(2)).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(isPieceSourceCompatibilityRefusal(failure)).toBe(true);
+    expect(failure).toBeInstanceOf(Error);
+    expect(report.issues.retainedLinks).toBeDefined();
+    expect(failure instanceof Error ? failure.message : undefined).toBe(
+      report.issues.retainedLinks,
+    );
+    expect(getPieceSourceSnapshot(piece.getCell())).toEqual(before);
+    expect(getPieceSourceRevisions(piece.getCell())).toEqual(revisionsBefore);
   });
 
   it("records evidence for a retained link without a durable contract", async () => {

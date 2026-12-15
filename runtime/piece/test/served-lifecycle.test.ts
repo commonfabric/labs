@@ -123,6 +123,25 @@ const NUMERIC_SEED_PROGRAM = programOf([
   "",
 ].join("\n"));
 
+/** A piece publishing a `value` of either type. */
+const UNION_VALUE_PROGRAM = programOf([
+  "import { pattern } from 'commonfabric';",
+  "export default pattern<{}, { value: number | string }>(() => ({",
+  "  value: 1,",
+  "}));",
+  "",
+].join("\n"));
+
+/** A piece whose argument's fields are `input`, passing `value` on. */
+function modedProgram(input: string): RuntimeProgram {
+  return programOf([
+    "import { pattern } from 'commonfabric';",
+    `interface Input { ${input} }`,
+    "export default pattern<Input>(({ value }) => ({ value }));",
+    "",
+  ].join("\n"));
+}
+
 /**
  * A handler whose write is authorized by its own module, over a field it
  * binds — the shape a source update must carry writer authority across.
@@ -1592,6 +1611,44 @@ export default pattern(() => {
       expect(
         getPatternIdentityRef((await pieces.get(created.pieceId)).getCell()),
       ).toEqual(receipt.pattern);
+    });
+
+    it("refuses as `incompatible` a source that does not fit a link the stored argument holds", async () => {
+      // `value` publishes `number | string`; the candidate's new `mode`
+      // takes a number alone. The schemas are compatible, so only the
+      // retained link's check refuses.
+      const linked = await instantiate({ program: UNION_VALUE_PROGRAM });
+      const created = await instantiate(
+        { program: modedProgram("value: number;") },
+        { value: 4 },
+      );
+      // Written as a client that bypasses the piece's projection writes
+      // it: a link carrying its schema.
+      await served("seed", async (pieces) => {
+        const piece = await pieces.get(created.pieceId);
+        const value = (await (await pieces.get(linked.pieceId)).result
+          .getCell()).key("value");
+        const input = await piece.input.getCell();
+        const write = await pieces.runtime.editWithRetry((tx) => {
+          input.withTx(tx).key("mode").setRawUntyped(value.getAsLink({
+            base: input,
+            includeSchema: true,
+          }));
+        });
+        expect(write.error).toBeUndefined();
+      });
+
+      const refusal = await refusalOf(
+        setSource(created.pieceId, {
+          program: modedProgram("value: number; mode?: number;"),
+        }),
+      );
+
+      expect(refusal.code).toBe("incompatible");
+      expect(refusal.message).toMatch(
+        /^piece source is incompatible with retained input: /,
+      );
+      expect(await spacePattern(created.pieceId)).toEqual(created.pattern);
     });
 
     it("refuses a piece the space does not hold, and an address that names none", async () => {

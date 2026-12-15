@@ -483,6 +483,55 @@ describe("piece-command-actions", () => {
       expect(head(card)).toBe(before);
     });
 
+    it("ends with exit status 1 and `incompatible` a write whose candidate does not fit a link the stored argument holds, writing nothing", async () => {
+      // `value` publishes `number | string`; the candidate's new `mode`
+      // takes a number alone. The schemas are compatible, so only the
+      // retained link's check refuses.
+      const source = await create(
+        program(`
+import { pattern } from "commonfabric";
+export default pattern<{}, { value: number | string }>(() => ({ value: 1 }));
+`),
+        {},
+      );
+      const moded = (input: string) =>
+        program(`
+import { pattern } from "commonfabric";
+interface Input { ${input} }
+export default pattern<Input>(({ value }) => ({ value }));
+`);
+      const card = await create(moded("value: number;"), { value: 4 });
+      // Written as a client that bypasses the piece's projection writes
+      // it: a link carrying its schema.
+      const input = await card.input.getCell();
+      const linked = (await source.result.getCell()).key("value");
+      const write = await runtime.editWithRetry((tx) => {
+        input.withTx(tx).key("mode").setRawUntyped(linked.getAsLink({
+          base: input,
+          includeSchema: true,
+        }));
+      });
+      expect(write.error).toBeUndefined();
+      await pieces.synced();
+      const before = head(card);
+
+      const refused = await setsrc(
+        card.id,
+        moded("value: number; mode?: number;"),
+        {},
+      );
+
+      expect(refused.codes).toEqual([1]);
+      expect(refused.out.map((line) => JSON.parse(line))).toEqual([{
+        code: "incompatible",
+        message: expect.stringMatching(
+          /^piece source is incompatible with retained input: /,
+        ),
+      }]);
+      expect(refused.errors).toHaveLength(1);
+      expect(head(card)).toBe(before);
+    });
+
     it("throws a `ValidationError` for a revision id out of form, before updating", async () => {
       const card = await create(CARD, { title: "Malformed" });
       const before = head(card);
