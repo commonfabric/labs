@@ -1187,25 +1187,25 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   reads, and the labels of those rows do not join the request's label. Data
   written into the prompt does join it, so an author passes what the run
   should look at through `inputs` and says what to do with it in the prompt. A
-  run reads nothing above its _ceiling_. The ceiling is the
-  `MaxConfidentiality` that the call declares on `Result`, and where it
-  declares none, the label of the space the call is in, as for any data
-  written with no label (D38). It only narrows what the requester may read and
-  never widens it. The result therefore carries no more than the ceiling,
-  whatever else the requester could have read, and can be kept and shown
-  wherever data under that ceiling can. While it is pending and afterwards,
-  the call's value has `progress` where the request asked for it: the latest
-  milestone the run reported, with `message`, a `sequence` number, and the
-  time (EFFECT-63). Starting a run is not repeatable, so a call in a derived
-  position is issued as `once` issues an event (LANG-136): once for each
-  instance, call site, row, user, and key, when the request first has a value,
-  as the principal whose write caused it. The request is evaluated then, and a
-  later change of it under the same key starts no second run. What a run may
-  change follows the integrity of the prompt. A part that is a value a person
-  authored, passed on unchanged, is that person's command to the run. A part
-  the pattern composed is context, whatever it says, so an author who wants a
-  person's words to be a command keeps them a part of their own. The spelling
-  is a placeholder.
+  run belongs to one person, as that person's harness does, and by default it
+  reads whatever its requester may read. Its result carries the label of what
+  the run read, and a reader who may not read that is shown none of it. A call
+  narrows this with a _ceiling_: `MaxConfidentiality` on `Result`. A ceiling
+  that names the space the call is in keeps the run to what every reader of
+  that space may read, so its result can be shown to all of them. A ceiling
+  only narrows what the requester may read and never widens it. While it is
+  pending and afterwards, the call's value has `progress` where the request
+  asked for it: the latest milestone the run reported, with `message`, a
+  `sequence` number, and the time (EFFECT-63). Starting a run is not
+  repeatable, so a call in a derived position is issued as `once` issues an
+  event (LANG-136): once for each instance, call site, row, user, and key,
+  when the request first has a value, as the principal whose write caused it.
+  The request is evaluated then, and a later change of it under the same key
+  starts no second run. What a run may change follows the integrity of the
+  prompt. A part that is a value a person authored, passed on unchanged, is
+  that person's command to the run. A part the pattern composed is context,
+  whatever it says, so an author who wants a person's words to be a command
+  keeps them a part of their own. The spelling is a placeholder.
 
   An invented example:
 

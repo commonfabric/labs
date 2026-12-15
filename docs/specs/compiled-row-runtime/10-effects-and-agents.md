@@ -283,25 +283,28 @@ leaves from a handler's commit.
   delegation is how a person names the harness that runs their agents, and
   with it the tools those runs have. The harness follows the notices in the
   home space of each person it serves (EFFECT-64). The run reads and calls as
-  the requester, within that delegation (IDENT-14). The run's ceiling is the
-  one the call states ([LANG-137](02-pattern-language.md)), and it is the
-  response confidentiality of the request's row (EFFECT-55). The harness opens
-  the run's engine sessions with it as their bound on reads (IDENT-17), takes
-  the narrower of it and its profile's ceiling as the session's
-  ([AGENT-26](26-agent-harness.md)), and refuses a run whose prompt holds a
-  part above it. Everything the run writes to the request carries at least
-  that confidentiality and no more than the ceiling admits (IDENT-26), so a
-  run cannot read what would make its result unusable where the call keeps it.
-  An input reaches the run as a handle ([AGENT-37](26-agent-harness.md)), and
-  the run reads through it as the requester does. A tool the request names
-  that the harness does not offer fails the run before its first model
-  request. A part of the prompt is the requester's direct command only where
-  its value carries the requester's authorship unchanged (LABEL-108); every
-  other part is context, and a run with no direct command changes nothing
-  ([AGENT-8](26-agent-harness.md)). The result the run supplies is checked
-  against the result's type and becomes the response row, and a run that fails
-  or is canceled gives an error. While no harness holds the requester's chain,
-  the request waits and the call reads as pending.
+  the requester, within that delegation (IDENT-14). A run reads what its
+  requester may read, within the delegation and the ceiling of the harness's
+  profile ([AGENT-26](26-agent-harness.md)). Where the call states a ceiling
+  ([LANG-137](02-pattern-language.md)), that ceiling is the response
+  confidentiality of the request's row (EFFECT-55). The harness opens the
+  run's engine sessions with it as their bound on reads (IDENT-17), takes the
+  narrower of it and its profile's ceiling as the session's, and refuses a run
+  whose prompt holds a part above it. Everything the run writes to the request
+  then carries no more than the ceiling admits (IDENT-26), so a run under a
+  ceiling cannot read what would make its result unreadable where the ceiling
+  says it must be readable. With no ceiling stated, the result and the
+  progress carry the label of what the run read. An input reaches the run as a
+  handle ([AGENT-37](26-agent-harness.md)), and the run reads through it as
+  the requester does. A tool the request names that the harness does not offer
+  fails the run before its first model request. A part of the prompt is the
+  requester's direct command only where its value carries the requester's
+  authorship unchanged (LABEL-108); every other part is context, and a run
+  with no direct command changes nothing ([AGENT-8](26-agent-harness.md)). The
+  result the run supplies is checked against the result's type and becomes the
+  response row, and a run that fails or is canceled gives an error. While no
+  harness holds the requester's chain, the request waits and the call reads as
+  pending.
 - **EFFECT-63.** Where a request asks for progress, the run is offered
   `report_progress` ([AGENT-16](26-agent-harness.md)), and the harness writes
   each message it reports to the request's row by the verb `recordProgress`,
@@ -664,12 +667,13 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   the third after the result, and a reader who may not read the result is
   shown none. A harness that has lost its claim cannot record progress. A call
   with no declared ceiling, made by a person who also holds a private note,
-  gives a run that is refused the note and a result every reader of the space
-  may read. The same call with `MaxConfidentiality` that admits the note gives
-  a run that reads it and a result only that person may read. A prompt part
-  above the ceiling fails the run with no model request. A request made in a
-  space that nothing named to the harness is claimed, through the notice in
-  the requester's home. That home holds the request's identifier and a
+  gives a run that reads the note and a result only that person may read, and
+  a run that read nothing private gives a result every reader of the space may
+  read. The same call with a ceiling that names the space gives a run that is
+  refused the note and a result every reader of the space may read. A prompt
+  part above the ceiling fails the run with no model request. A request made
+  in a space that nothing named to the harness is claimed, through the notice
+  in the requester's home. That home holds the request's identifier and a
   reference to its row, and no prompt, input, or result, and the notice is
   gone once the result is recorded. A requester with no home space has a
   request that waits.
