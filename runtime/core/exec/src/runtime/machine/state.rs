@@ -737,6 +737,17 @@ impl Machine<'_, '_, '_> {
             }
             evidence.push(claim);
         }
+        // Only an intact reference carries the upload witness. Derived
+        // strings and numbers pass through the ordinary integrity join.
+        fn collect_files(value: &Value, evidence: &mut Vec<IntegrityAtom>) {
+            if let Value::Blob(file) = value {
+                evidence.extend(crate::runtime::file_evidence(file));
+            }
+            for child in value.children() {
+                collect_files(&child.value, evidence);
+            }
+        }
+        collect_files(&datum.value, &mut evidence);
         if evidence.is_empty() {
             return Ok(());
         }

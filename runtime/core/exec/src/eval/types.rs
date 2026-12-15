@@ -63,6 +63,7 @@ fn matches(
         | (TypeDef::String, Value::Text(_))
         | (TypeDef::Bytes, Value::Bytes(_))
         | (TypeDef::Opaque, Value::Opaque(_))
+        | (TypeDef::Blob, Value::Blob(_) | Value::Upload(_))
         | (TypeDef::Principal, Value::Principal(_))
         | (TypeDef::Time, Value::Time(_))
         | (TypeDef::Date, Value::Date(_))

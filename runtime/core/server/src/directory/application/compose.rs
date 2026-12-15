@@ -297,6 +297,8 @@ use commonfabric_core_store::{
 
 #[derive(Default)]
 pub(super) struct Effects {
+    pub removed_owners: Vec<Id>,
+    pub file_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
     pub child: Option<Child>,
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
@@ -320,12 +322,19 @@ impl Effects {
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
-        if self.flags.is_empty() && self.child.is_none() && self.patterns.is_empty() {
+        if self.flags.is_empty()
+            && self.removed_owners.is_empty()
+            && self.child.is_none()
+            && self.patterns.is_empty()
+        {
             return Ok(());
         }
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
             return Ok(());
         };
+        for &owner in &self.removed_owners {
+            writer.remove_owned(owner)?;
+        }
         for (lineage, pattern) in &self.patterns {
             pattern.save(writer, *lineage)?;
         }

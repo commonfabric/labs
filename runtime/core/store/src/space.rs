@@ -2,7 +2,7 @@
 
 mod delegation;
 pub mod follow;
-mod genesis;
+pub(crate) mod genesis;
 
 pub use genesis::Genesis;
 

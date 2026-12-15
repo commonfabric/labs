@@ -981,6 +981,8 @@ pub async fn serve(
             axum::routing::post(wake_followers),
         )
         .route("/ws", get(websocket))
+        .route("/api/upload", axum::routing::post(upload))
+        .route("/api/fetch", axum::routing::post(fetch_file))
         .route("/spaces/{space}/api/bootstrap", get(bootstrap))
         .route("/health", get(socket::alive))
         .route("/.well-known/cf-server", get(description))
@@ -1315,6 +1317,158 @@ async fn websocket(
     socket::upgrade(state, headers, upgrade)
 }
 
+fn session_peer(state: &HttpState, headers: &HeaderMap) -> Option<Arc<crate::directory::Peer>> {
+    let token = crate::auth::decode_hex(
+        headers
+            .get(header::AUTHORIZATION)?
+            .to_str()
+            .ok()?
+            .strip_prefix("Bearer ")?,
+    )?;
+    state.peers.lock().ok()?.get(&token)?.upgrade()
+}
+
+async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Response {
+    let headers = request.headers();
+    let Some(peer) = session_peer(&state, headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(space) = headers
+        .get("x-cf-space")
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::auth::decode_hex)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(media) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| valid_media(v))
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let media = media.to_owned();
+    let directory = state.directory.shared.clone();
+    let limit = directory.policy.max_file_bytes;
+    if limit == 0 {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(bytes) = axum::body::to_bytes(request.into_body(), limit).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let turn = directory.turn(space).await;
+    match state
+        .lookup(move || directory.upload(turn, &peer, media, &bytes))
+        .await
+    {
+        Ok(Some(Ok(result))) => {
+            ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
+        }
+        Ok(Some(Err(()))) => StatusCode::TOO_MANY_REQUESTS.into_response(),
+        _ => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+fn valid_media(value: &str) -> bool {
+    let token = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+    };
+    value.len() <= 255
+        && value
+            .split_once('/')
+            .is_some_and(|(kind, sub)| token(kind) && token(sub))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRequest {
+    space: String,
+    instance: String,
+    view: u32,
+    row: String,
+    column: u32,
+    #[serde(default)]
+    path: Vec<u32>,
+}
+
+async fn fetch_file(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    file_response(&state, &headers, &body)
+        .await
+        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+}
+
+async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> Option<Response> {
+    let peer = session_peer(state, headers)?;
+    let request: FileRequest = serde_json::from_slice(body).ok()?;
+    let decode = crate::auth::decode_hex::<32>;
+    let at = crate::directory::files::Location {
+        instance: decode(&request.instance)?,
+        row: decode(&request.row)?,
+        view: request.view,
+        column: request.column,
+        path: request.path,
+    };
+    let directory = state.directory.shared.clone();
+    let turn = directory.turn(decode(&request.space)?).await;
+    let (media, bytes) = state
+        .lookup(move || directory.fetch(turn, &peer, at))
+        .await
+        .ok()??;
+    let size = bytes.len();
+    let mut reply = if let Some(header) = headers.get(header::RANGE) {
+        let Some((start, end)) = byte_range(header.to_str().ok()?, size) else {
+            return Some(
+                (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_RANGE, format!("bytes */{size}"))],
+                )
+                    .into_response(),
+            );
+        };
+        (
+            StatusCode::PARTIAL_CONTENT,
+            [(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"))],
+            Bytes::from(bytes).slice(start..=end),
+        )
+            .into_response()
+    } else {
+        bytes.into_response()
+    };
+    let h = reply.headers_mut();
+    h.insert(header::CONTENT_TYPE, media.parse().ok()?);
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().ok()?);
+    h.insert(header::ACCEPT_RANGES, "bytes".parse().ok()?);
+    h.insert(header::CACHE_CONTROL, "private, no-store".parse().ok()?);
+    h.insert(header::CONTENT_DISPOSITION, "attachment".parse().ok()?);
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        "sandbox; default-src 'none'".parse().ok()?,
+    );
+    Some(reply)
+}
+
+fn byte_range(header: &str, size: usize) -> Option<(usize, usize)> {
+    let (left, right) = header.strip_prefix("bytes=")?.split_once('-')?;
+    let last = size.checked_sub(1)?;
+    let start = if left.is_empty() {
+        size.saturating_sub(right.parse().ok()?)
+    } else {
+        left.parse().ok()?
+    };
+    let end = if left.is_empty() || right.is_empty() {
+        last
+    } else {
+        last.min(right.parse().ok()?)
+    };
+    (start <= end).then_some((start, end))
+}
+
 /// A root lookup requires both a live socket and a space ID. Reuse the
 /// socket's access, scope and instance label checks under the writer turn.
 async fn bootstrap(
@@ -1322,21 +1476,7 @@ async fn bootstrap(
     Path(space): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(token) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .and_then(crate::auth::decode_hex)
-    else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let Some(peer) = state
-        .peers
-        .lock()
-        .expect("sessions")
-        .get(&token)
-        .and_then(std::sync::Weak::upgrade)
-    else {
+    let Some(peer) = session_peer(&state, &headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let Some(id) = crate::auth::decode_hex(&space) else {

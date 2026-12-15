@@ -1017,6 +1017,7 @@ impl Lower<'_, '_> {
             Ty::Bytes => TypeDef::Bytes,
             Ty::Int => TypeDef::Int,
             Ty::Principal => TypeDef::Principal,
+            Ty::Blob => TypeDef::Blob,
             _ => {
                 return Err(Error::error(
                     &self.graph.request.entry,

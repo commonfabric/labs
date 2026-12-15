@@ -70,17 +70,17 @@ impl<'a> Checker<'a, '_> {
     }
     // An event choice selects a binding, so its leaves need not take
     // the same payload. Each leaf is checked in its own narrowed scope.
-    fn event_choices(&mut self, expr: &'a Expression<'a>, selection: bool) -> Result<usize> {
+    fn event_choices(&mut self, expr: &'a Expression<'a>, attribute: &str) -> Result<usize> {
         self.step(|c| {
             let expr = expr.get_inner_expression();
             if let Expression::ConditionalExpression(branch) = expr {
                 c.expr(&branch.test, None)?;
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
-                let yes = c.event_choices(&branch.consequent, selection)?;
+                let yes = c.event_choices(&branch.consequent, attribute)?;
                 let facts = std::mem::replace(&mut c.flow.facts, saved);
                 c.narrow(&branch.test, false)?;
-                let no = c.event_choices(&branch.alternate, selection)?;
+                let no = c.event_choices(&branch.alternate, attribute)?;
                 c.flow.facts.retain(|k, v| facts.get(k) == Some(v));
                 return Ok(yes + no);
             }
@@ -89,7 +89,16 @@ impl<'a> Checker<'a, '_> {
             } else {
                 c.expr(expr, None)?
             };
-            if selection && !matches!(ty.present(), T::Undefined) {
+            if attribute == "oncf-files" && !matches!(ty.present(), T::Undefined) {
+                let file = T::record([("file", T::Blob), ("name", T::String)]);
+                let expected = T::record([("files", file.array())]);
+                let T::Verb(event) = ty.present() else {
+                    return Err(c.error(expr.span(), "bind a file handler"));
+                };
+                c.require(&expected, &event, expr.span())?;
+                c.require(&event, &expected, expr.span())?;
+            }
+            if attribute == "oncf-selection-change" && !matches!(ty.present(), T::Undefined) {
                 let detail = T::record([
                     ("from", T::Number),
                     ("to", T::Number),
@@ -226,9 +235,15 @@ impl<'a> Checker<'a, '_> {
                 props.insert("rows".into(), Field::new(T::Number.optional()));
             }
             if tag == "img" {
-                for n in ["alt", "src"] {
-                    props.insert(n.into(), Field::new(T::String));
-                }
+                props.insert("alt".into(), Field::new(T::String));
+                props.insert(
+                    "src".into(),
+                    Field::new(T::Union(vec![T::String, T::Blob].into())),
+                );
+            }
+            if matches!(tag, "audio" | "video") {
+                props.insert("src".into(), Field::new(T::Blob));
+                props.insert("controls".into(), Field::new(T::Bool.optional()));
             }
             special.insert("style", "style");
             let strings: &[&str] = match tag {
@@ -323,7 +338,7 @@ impl<'a> Checker<'a, '_> {
                                 .as_expression()
                                 .ok_or_else(|| c.bad(a.span, "expected a value"))?;
                             if special.contains_key(k) && k.starts_with("on") {
-                                let leaves = c.event_choices(expr, k == "oncf-selection-change")?;
+                                let leaves = c.event_choices(expr, k)?;
                                 choices = choices.saturating_mul(leaves);
                                 if !supplied.insert(k.into()) {
                                     return Err(c.error(a.span, "duplicate event"));
@@ -452,6 +467,7 @@ fn attribute_type(text: &str) -> Option<Ty> {
         "boolean" | "boolean | CellLike<boolean>" => Some(T::Bool),
         "string" | "string | CellLike<string>" => Some(T::String),
         "number" => Some(T::Number),
+        "BlobRef" => Some(T::Blob),
         s if s.starts_with(['"', '|']) => {
             let variants = s
                 .split('|')

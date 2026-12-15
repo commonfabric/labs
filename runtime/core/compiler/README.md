@@ -93,6 +93,23 @@ supplies integrity evidence. `cf-cfc-render-boundary` takes a static
 `cf-custody-answer` accepts `$terms`, `$policy` and `$output`. These bindings
 confer no authority to release a value or publish an answer.
 
+## Files in a compiled view
+
+Bind `<cf-file oncf-files={add}/>` to a handler whose event type is
+`{ files: { file: BlobRef; name: string }[] }`. The host sends one event for the
+successful uploads in a selection. It supplies the receipts separately from what
+the handler reads. Store a reference in a field, copy it, compare it with `===`,
+or read its media type (`.type`) and byte length (`.size`).
+
+Use the reference as `src` on `img`, `audio`, `video`, or a download control
+such as `<cf-file src={entry.file} name={entry.name}/>`. The host resolves each
+source through the field in the viewer’s current projection.
+
+For `cf-row test`, import `mockFile` from `@commonfabric/pattern-language/test`.
+The call `mockFile("text/plain", "glaze")` supplies a reference in the test
+space with the digest and byte length of the given UTF-8 text. It exercises the
+pattern’s handlers and outputs without contacting an upload endpoint.
+
 ## Testing rendered controls
 
 A test in `patterns-row` can also import and re-export files in

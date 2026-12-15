@@ -369,6 +369,19 @@ declared handle values. When the binding declares scalar payload fields,
 from the event's own detail data and falls back to scalar event or element
 fields when the detail field is absent.
 
+For file controls, pass `fileSession(base, token, space, instance)` as the
+renderer's `files` option. The base URL and hex token come from the
+authenticated deployment and its welcome. A `cf-file` picker uploads the
+selection in order. One `cf-files` gesture carries the admitted entries and
+their receipts. The control shows progress and each refusal locally. A fully
+refused selection produces no gesture.
+
+A `BlobSource` hole targets `src` on `img`, `audio`, `video`, or a `cf-file`
+download button. The host asks for the current field by instance, view, list row
+and column. The session token travels in the authorization header. The renderer
+revokes the element's object URL when the value changes or the element is
+removed.
+
 For a `cf-submit` from `cf-input` (Enter) or `cf-textarea` (Ctrl/Cmd+Enter), the
 standard component bindings read `detail.value` from the live editor. This
 includes an empty string when the user clears the editor. A submit handler works
@@ -429,5 +442,6 @@ Run these commands from the repository root.
 ```sh
 deno task --cwd runtime/row-client test
 deno test -A runtime/row-client/integration/serve.test.ts
+deno test -A runtime/row-client/integration/files.browser.test.ts
 deno check runtime/row-client/src/mod.ts runtime/row-client/test/*.test.ts
 ```

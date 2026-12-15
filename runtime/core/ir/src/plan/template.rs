@@ -104,6 +104,7 @@ tagged! {
         3 => Style,
         4 => Trusted { policy: PolicyId },
         5 => ComponentProperty { property: Text },
+        6 => BlobSource,
     }
 }
 

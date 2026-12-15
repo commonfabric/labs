@@ -8,6 +8,8 @@ use crate::{
 use commonfabric_core_ir::plan::{Bytes, Number, Text};
 use std::collections::BTreeMap;
 
+pub use commonfabric_core_store::schema::BlobRef;
+
 pub enum Argument {
     Undefined,
     Null,
@@ -18,6 +20,7 @@ pub enum Argument {
     Principal(Text),
     Bytes(Bytes),
     Opaque(Bytes),
+    Blob(Box<commonfabric_core_store::schema::BlobRef>, Vec<u8>),
     Enum(u32),
     Array(Vec<Self>),
     Record(BTreeMap<u32, Self>),
@@ -73,6 +76,11 @@ impl Argument {
             Bytes(v) | Opaque(v) => {
                 w.byte(if matches!(self, Bytes(_)) { 5 } else { 24 })?;
                 blob_out(w, &v.0)
+            }
+            Blob(file, receipt) => {
+                w.byte(28)?;
+                crate::payload::write_file(w, file)?;
+                blob_out(w, receipt)
             }
             Enum(v) => {
                 w.byte(7)?;

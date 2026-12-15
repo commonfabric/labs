@@ -53,6 +53,7 @@ export * from "./components/cf-hover-card/index.ts";
 export * from "./components/cf-hover-reveal/index.ts";
 export * from "./components/cf-fab/index.ts";
 export * from "./components/cf-field/index.ts";
+export * from "./components/cf-file/index.ts";
 export * from "./components/cf-file-download/index.ts";
 export * from "./components/cf-file-input/index.ts";
 export * from "./components/form/index.ts";

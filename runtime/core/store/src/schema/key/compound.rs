@@ -83,6 +83,29 @@ fn write_value(out: &mut ByteBuf, value: &Value, depth: usize) -> Option<()> {
             variant(out, "Opaque")?;
             write_binary(out, bytes)?;
         }
+        Value::Blob(file) => {
+            variant(out, "Blob")?;
+            write_array_len(out, 5).ok()?;
+            for id in [&file.space, &file.hash] {
+                write_array_len(out, 32).ok()?;
+                for &byte in id {
+                    write_uint(out, u64::from(byte)).ok()?;
+                }
+            }
+            u8::try_from(file.media_type.len()).ok()?;
+            write_str(out, &file.media_type).ok()?;
+            write_uint(out, file.size).ok()?;
+            if let Some(upload) = &file.upload {
+                write_array_len(out, 2).ok()?;
+                write_array_len(out, 32).ok()?;
+                for &byte in &upload.id {
+                    write_uint(out, u64::from(byte)).ok()?;
+                }
+                write_uint(out, upload.received_at).ok()?;
+            } else {
+                rmp::encode::write_nil(out).ok()?;
+            }
+        }
         Value::Ref(id) => {
             // The fixed array uses integer elements, including for bytes above 127.
             variant(out, "Ref")?;
@@ -237,6 +260,40 @@ fn read_value(input: &mut &[u8], depth: usize) -> Option<Value> {
         b"Text" => Value::Text(binary(input)?),
         b"Bytes" => Value::Bytes(binary(input)?),
         b"Opaque" => Value::Opaque(binary(input)?),
+        b"Blob" if array_len(input)? == 5 => {
+            fn id(input: &mut &[u8]) -> Option<[u8; 32]> {
+                (array_len(input)? == 32).then_some(())?;
+                let mut bytes = [0; 32];
+                for byte in &mut bytes {
+                    *byte = integer(input)?.try_into().ok()?;
+                }
+                Some(bytes)
+            }
+            let space = id(input)?;
+            let hash = id(input)?;
+            let len = match marker(input)? {
+                Marker::FixStr(n) => usize::from(n),
+                Marker::Str8 => usize::from(*input.split_off_first()?),
+                _ => return None,
+            };
+            let media_type = std::str::from_utf8(input.split_off(..len)?)
+                .ok()?
+                .to_owned();
+            Value::Blob(Box::new(crate::schema::BlobRef {
+                space,
+                hash,
+                media_type,
+                size: integer(input)?.try_into().ok()?,
+                upload: match marker(input)? {
+                    Marker::Null => None,
+                    Marker::FixArray(2) => Some(Box::new(crate::schema::Upload {
+                        id: id(input)?,
+                        received_at: integer(input)?.try_into().ok()?,
+                    })),
+                    _ => return None,
+                },
+            }))
+        }
         b"Ref" if array_len(input)? == 32 => {
             let mut id = [0; 32];
             for byte in &mut id {

@@ -242,6 +242,7 @@ tagged! {
         23 => Vector { source: VectorSource },
         // Tag 24 is reserved.
         25 => FunctionLocal { ty: FunctionType },
+        26 => Blob,
     }
 }
 

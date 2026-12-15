@@ -400,7 +400,12 @@ impl<'a> Lower<'a, '_> {
         })?;
         self.plan.handlers.get_mut(&handler).unwrap().bound = true;
         let h = &self.plan.handlers[&handler];
-        let prediction = self.event_prediction(handler, h);
+        // Only the server can admit an upload receipt into the event.
+        let prediction = if event.index_key() == b"cf-files" {
+            Prediction::ConfirmedOnly
+        } else {
+            self.event_prediction(handler, h)
+        };
         let argument_row_type = h.argument_row_type;
         let mut session_reads = Set::new();
         for (param, fields) in &h.effects.reads.through_parameters {
@@ -682,7 +687,7 @@ impl<'a> Lower<'a, '_> {
 
     fn projection_field(&self, ty: TypeId) -> FieldType {
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
-            && self.is_instance(value)
+            && (self.is_instance(value) || self.plan.types[value.0 as usize] == TypeDef::Blob)
         {
             FieldType {
                 optional: true,
@@ -774,7 +779,10 @@ impl<'a> Lower<'a, '_> {
             for (field, v) in &mut computed {
                 if matches!(
                     self.plan.types[v.ty.0 as usize],
-                    TypeDef::Reference { .. } | TypeDef::Record { .. } | TypeDef::Union { .. }
+                    TypeDef::Blob
+                        | TypeDef::Reference { .. }
+                        | TypeDef::Record { .. }
+                        | TypeDef::Union { .. }
                 ) {
                     p.deferred.insert(*field, v.ty);
                     let ty = self.optional(v.ty);
@@ -1045,7 +1053,12 @@ impl<'a> Lower<'a, '_> {
                     if key == "style" {
                         self.style(f, p, e)?
                     } else {
-                        let sink = if matches!(key, "href" | "src") {
+                        let mut value = self.expr(f, e)?;
+                        let sink = if key == "src"
+                            && self.plan.types[value.ty.0 as usize] == TypeDef::Blob
+                        {
+                            SinkClass::BlobSource
+                        } else if matches!(key, "href" | "src") {
                             SinkClass::Url
                         } else if component || matches!(key, "disabled" | "value" | "checked") {
                             SinkClass::ComponentProperty {
@@ -1054,7 +1067,6 @@ impl<'a> Lower<'a, '_> {
                         } else {
                             SinkClass::Attribute
                         };
-                        let mut value = self.expr(f, e)?;
                         if matches!(key, "cell" | "profile")
                             && self.member_records.contains(&value.ty)
                         {
@@ -2191,6 +2203,7 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         | IntArithmetic { left, right, .. }
         | EnumEq { left, right }
         | BoolEq { left, right }
+        | BlobEq { left, right }
         | RefEq { left, right }
         | ArrayPush {
             array: left,
@@ -2230,6 +2243,8 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         | OptionalSome { value }
         | OptionalGet { value }
         | Not { value }
+        | BlobType { value }
+        | BlobSize { value }
         | NumberNegate { value }
         | ArrayLen { array: value }
         | Convert { value, .. }

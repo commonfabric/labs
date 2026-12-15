@@ -299,6 +299,7 @@ pub(super) fn btree_allocation_bytes(entries: usize) -> usize {
 /// Portable function values. An optional carries its shape separately from its payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Value {
+    Blob(Box<([u8; 32], [u8; 32], Text, u64)>),
     Undefined,
     Null,
     Some(Datum),

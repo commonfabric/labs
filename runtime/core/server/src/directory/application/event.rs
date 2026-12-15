@@ -868,11 +868,18 @@ impl Execution<'_> {
                 activation.argument(self, viewer, &mut labels, &mut fuel)?
             }
             Input::Verb(_, m, ..) => {
-                let argument = commonfabric_core_abi::event_arguments(
+                let mut argument = commonfabric_core_abi::Core::pending_arguments(
                     &m.arguments,
                     &labels
                         .intern(logged_label(0)?)
                         .map_err(|_| ReasonClass::Policy)?,
+                )
+                .ok_or(ReasonClass::Invalid)?;
+                crate::directory::files::admit(
+                    &mut argument,
+                    actor,
+                    self.core.map(|c| c.store()),
+                    &mut labels,
                 )
                 .ok_or(ReasonClass::Invalid)?;
                 client::event_relations(plan, definition.argument_row_type, &argument)
@@ -1075,10 +1082,28 @@ impl Execution<'_> {
                 .is_ok_and(|(_, display)| display.allows(label))
             })?;
         }
+        let file_labels = std::cell::RefCell::new(Vec::new());
         let class = |label: &commonfabric_core_kernel::TimedLabel| {
-            classes
-                .find_class(labels.resolve(label).map_err(|_| ReasonClass::Policy)?)
-                .ok_or(ReasonClass::Policy)
+            let shape = labels.resolve(label).map_err(|_| ReasonClass::Policy)?;
+            if let Some(id) = classes.find_class(shape) {
+                return Ok(id);
+            }
+            if installed.branch.is_some()
+                || !shape.integrity().iter().any(|atom| {
+                    matches!(
+                        atom,
+                        commonfabric_core_kernel::IntegrityAtom::ExternalIngest(_)
+                    )
+                })
+            {
+                return Err(ReasonClass::Policy);
+            }
+            let mut staged = file_labels.borrow_mut();
+            let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
+                staged.push(shape.clone());
+                staged.len() - 1
+            });
+            classes.next_class(index).map_err(|_| ReasonClass::Policy)
         };
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
         let mut requests = Vec::new();
@@ -1305,6 +1330,13 @@ impl Execution<'_> {
             }
             let Some(row) = world.rows.get(&k) else {
                 if previous.is_some() {
+                    if def.scope == Scope::PerSpace
+                        && plan.interface.field_scopes.iter().any(|(column, scope)| {
+                            column.relation == k.relation && *scope == Scope::PerUser
+                        })
+                    {
+                        effects.removed_owners.push(k.id);
+                    }
                     overlay.deletes.push((relation, id))
                 }
                 continue;
@@ -1515,6 +1547,7 @@ impl Execution<'_> {
         if let Some(plan) = forwarded {
             effects.destination = Some((instance, plan));
         }
+        effects.file_labels = file_labels.into_inner();
         Ok((overlay, requests, effects))
     }
 }
@@ -1818,6 +1851,23 @@ fn commit(
             };
             stored.visibility.insert(index, label);
         }
+    }
+    if !effects.file_labels.is_empty() {
+        let invalid = |_| binding::Error::Format("Cannot record file label");
+        let mut classes = LabelStore::open(store).map_err(invalid)?;
+        let first = classes.next_class(0).map_err(invalid)?;
+        classes
+            .write(store, |tx| {
+                for (i, shape) in effects.file_labels.iter().enumerate() {
+                    if tx.intern_class_shape(shape)? != first + i as u32 {
+                        return Err(commonfabric_core_store::labels::Error::Write(
+                            "File label number changed",
+                        ));
+                    }
+                }
+                Ok(())
+            })
+            .map_err(invalid)?;
     }
     let claims = match overlay.plane_records.as_slice() {
         [] => None,

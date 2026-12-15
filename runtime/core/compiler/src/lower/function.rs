@@ -1611,6 +1611,7 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Bool
             | TypeDef::Enum { .. }
             | TypeDef::Principal
+            | TypeDef::Blob
             | TypeDef::Reference { .. }
                 if matches!(op, Comparison::Equal | Comparison::NotEqual) =>
             {
@@ -1618,6 +1619,8 @@ impl<'a> Lower<'a, '_> {
                     Operation::BoolEq { left, right }
                 } else if matches!(self.plan.types[a.ty.0 as usize], TypeDef::Reference { .. }) {
                     Operation::RefEq { left, right }
+                } else if self.plan.types[a.ty.0 as usize] == TypeDef::Blob {
+                    Operation::BlobEq { left, right }
                 } else if self.plan.types[a.ty.0 as usize] == TypeDef::Principal {
                     let set = f.push(
                         self.ty(TypeDef::Set { element: a.ty }),

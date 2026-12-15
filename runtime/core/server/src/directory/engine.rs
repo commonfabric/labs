@@ -90,7 +90,10 @@ pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool
     } && id != &live.instance
         && let Ok(instance) = id.as_slice().try_into()
         && let Some(plan) = live.instance_plan(peer, instance, None)
-        && install::configured(live.core.store(), plan.plan.header.lineage)
+        // File admission and release share the directory's authenticated
+        // turn and subscription image, including on a configured root.
+        && (plan.plan.types.iter().any(|ty| matches!(ty, commonfabric_core_ir::plan::TypeDef::Blob))
+        || install::configured(live.core.store(), plan.plan.header.lineage)
             .is_ok_and(|configured| configured.is_none_or(|c| c.id.as_bytes() != &instance))
         && live
             .reader
@@ -114,7 +117,7 @@ pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool
                         )
                     }))
             })
-            .unwrap_or(false)
+            .unwrap_or(false))
     {
         return false;
     }

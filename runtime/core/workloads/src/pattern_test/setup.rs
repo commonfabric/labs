@@ -146,8 +146,9 @@ pub(super) fn open<'a>(
         .position(|a| a.role == Role::Owner)
         .ok_or("missing owner")?;
     let founder = &actors[owner];
+    let space_id = derive_child_seed(&seed, "space");
     let genesis = Genesis {
-        space_id: derive_child_seed(&seed, "space"),
+        space_id,
         first_owner: founder.session.principal,
         root_lineage: None,
         created_at_ms: START,
@@ -198,6 +199,7 @@ pub(super) fn open<'a>(
         }
         let values = value::evaluate(
             inputs,
+            &space_id,
             &mut |_, _| Err("inputs cannot read exports".into()),
             &mut identities,
         )?;
@@ -316,6 +318,7 @@ pub(super) fn open<'a>(
     };
     let (store, effects) = effects::open(store, &instances, founder.session.principal)?;
     Ok(Runner {
+        space_id,
         effects,
         actors,
         session_principals: sessions,
@@ -496,7 +499,13 @@ fn creation_slots_bind_opaque_principals_in_nested_records() {
             Expr::Record(Map::from([("editor".into(), Expr::Slot(2))])),
         ),
     ]));
-    let values = value::evaluate(&input, &mut |_, _| unreachable!(), &mut identities).unwrap();
+    let values = value::evaluate(
+        &input,
+        &[0; 32],
+        &mut |_, _| unreachable!(),
+        &mut identities,
+    )
+    .unwrap();
     let mut builder = crate::PlanBuilder::new(LineageId([1; 32]));
     let principal = builder.ty(TypeDef::Principal);
     let plan = builder.finish();

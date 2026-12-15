@@ -15,6 +15,7 @@ import type {
   DomNode,
   DomSelection,
 } from "./dom.ts";
+import { bindPicker, type FileSession, fileWriter } from "./files.ts";
 import type { HoleId, TemplateDef, TemplateKey } from "./ir.ts";
 import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
@@ -153,6 +154,9 @@ export interface RendererOptions {
   readonly onDeferredIssue?: (issue: SinkIssue) => void;
 
   readonly components?: ComponentBindingRegistry;
+
+  /** Uploads selections and reads files for the mounted session. */
+  readonly files?: FileSession;
 
   /** Binds a code editor to the coordinates of its value hole. */
   readonly bindEditor?: (
@@ -389,7 +393,7 @@ export class Renderer {
     try {
       return this.#bindTemplate(
         blueprint,
-        entry.definition.view,
+        entry.definition,
         instance,
         templateKey,
         cleanups,
@@ -408,12 +412,13 @@ export class Renderer {
   /** Binds the clone and records each resource as soon as it is acquired. */
   #bindTemplate(
     blueprint: Blueprint,
-    view: number,
+    definition: TemplateDef,
     instance: InstanceRef,
     templateKey: TemplateKey,
     cleanups: (() => void)[],
     report: Report,
   ): Prepared {
+    const { view } = definition;
     const fragment = this.#document.importNode?.(blueprint.tree, true) ??
       blueprint.tree.cloneNode(true);
     const holes = new Map<HoleId, readonly HoleWriter[]>();
@@ -439,13 +444,20 @@ export class Renderer {
         hole,
         targets.map(({ path, name, sink, component }) => {
           const node = atPath(fragment, path);
-          const { write, dispose } = makeWriter(
-            node,
-            name,
-            sink,
-            components,
-            component,
-          );
+          const { write, dispose } = sink.kind === "BlobSource"
+            ? fileWriter(node, name, this.#options.files, () => {
+              let owner = this.#instance(instance);
+              while (owner && !owner.item) owner = owner.owner;
+              const row = owner ? String(owner.item!.key) : "0".repeat(64);
+              return { view, row, column: definition.holes.get(hole)!.field };
+            })
+            : makeWriter(
+              node,
+              name,
+              sink,
+              components,
+              component,
+            );
           if (dispose) cleanups.push(dispose);
           return {
             node,
@@ -479,6 +491,22 @@ export class Renderer {
         .entries()
     ) {
       const element = atPath(fragment, path) as DomElement;
+      if (
+        element.localName === "cf-file" && eventType === "cf-files" &&
+        payload.includes("files")
+      ) {
+        cleanups.push(bindPicker(element, this.#options.files, (files) => {
+          if (this.#disposed || !this.#root.contains(element)) return;
+          this.#options.onEvent?.({
+            instance,
+            bindingIndex,
+            eventType,
+            handles: {},
+            payload: { files },
+          });
+        }));
+        continue;
+      }
       const editor = this.#bindEditor(element, eventType, cleanups);
       const listener: EventListener = (event) => {
         this.#dispatch(

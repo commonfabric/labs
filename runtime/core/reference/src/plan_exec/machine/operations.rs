@@ -75,7 +75,7 @@ impl Machine<'_, '_, '_> {
                 };
                 Value::Bool(!value)
             }
-            BoolEq { left, right } | EnumEq { left, right } => {
+            BoolEq { left, right } | EnumEq { left, right } | BlobEq { left, right } => {
                 Value::Bool(self.arg(frame, *left)?.value == self.arg(frame, *right)?.value)
             }
             RefEq { left, right } => {
@@ -552,6 +552,17 @@ impl Machine<'_, '_, '_> {
             LabelMeets { value, requirement } => {
                 let value = self.arg(frame, *value)?;
                 Value::Bool(self.meets_requirement(*requirement, &value.label)?)
+            }
+            BlobType { value } | BlobSize { value } => {
+                let input = self.arg(frame, *value)?;
+                let Value::Blob(file) = &*input.value else {
+                    return Err(RunFault::InvalidValue.into());
+                };
+                if matches!(instruction.operation, BlobType { .. }) {
+                    Value::Text(file.2.clone())
+                } else {
+                    Value::Number(Number::new(file.3 as f64))
+                }
             }
             ContextNumber { value } => {
                 let value = self.arg(frame, *value)?;

@@ -38,6 +38,26 @@ pub enum Index {
     Owner,
 }
 
+/// Server evidence retained with the reference through copies and recovery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(any(feature = "server", test), derive(Serialize, Deserialize))]
+pub struct Upload {
+    pub id: [u8; 32],
+    pub received_at: u64,
+}
+
+/// A file's opaque content identity, scoped to its originating store.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(any(feature = "server", test), derive(Serialize, Deserialize))]
+pub struct BlobRef {
+    pub space: [u8; 32],
+    pub hash: [u8; 32],
+    pub media_type: String,
+    pub size: u64,
+    /// Omitted from client projections and from language equality.
+    pub upload: Option<Box<Upload>>,
+}
+
 /// A present row value. Missing fields are omitted from records and rows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(any(feature = "server", test), derive(Serialize, Deserialize))]
@@ -65,6 +85,7 @@ pub enum Value {
         Vec<Option<Value>>,
     ),
     Vector(Vec<u32>),
+    Blob(Box<BlobRef>),
     /// A reference or scalar whose canonical bytes are supplied by its type.
     Opaque(#[cfg_attr(any(feature = "server", test), serde(with = "serde_bytes"))] Vec<u8>),
 }

@@ -53,6 +53,22 @@ can join existing spaces but cannot create one.
 The optional booleans `sender_role` and `invitation_by_secret` default to false.
 Set `invitation_lifetime_ms` to a positive bound for invitations.
 
+To enable file uploads, set positive values for `max_file_bytes`,
+`max_pending_file_bytes` (per principal per space), and `upload_lifetime_ms` in
+`creation.json`. Each defaults to zero. The optional `file_retention_ms`
+defaults to zero. The directory sweeps eligible files on its parking interval.
+The retention period begins when the last field releases a file, or when an
+unused receipt expires. The connector keeps `files.sqlite` beside each space
+database. A space backup alone cannot restore collected bytes.
+
+A writer sends a raw body to `POST /api/upload` with the session token in
+`Authorization: Bearer …`, the hexadecimal space ID in `X-CF-Space`, and the
+media type in `Content-Type`. Supply the returned receipt with the file in the
+event. For `POST /api/fetch`, use the same authorization header and a JSON body
+with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
+`path`. A single byte range is optional. The session must still have that
+subscription and permission to read the value.
+
 `cf-row serve [DIR]` reads `DIR/server.json` in the selected directory (default
 `.`). Use `--config FILE` to select another file. Relative file settings resolve
 beside the configuration. Command-line and environment paths resolve from the

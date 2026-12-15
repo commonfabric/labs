@@ -19,6 +19,10 @@ pub(crate) struct Delivery {
 }
 
 impl Delivery {
+    pub(crate) fn includes(&self, view: u32, field: u32) -> bool {
+        (self.slot == view || self.export == view) && self.fields.contains(&field)
+    }
+
     pub fn new(
         hash: PlanHash,
         plan: &ExecutablePlan,

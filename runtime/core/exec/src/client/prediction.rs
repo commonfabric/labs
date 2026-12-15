@@ -55,7 +55,24 @@ pub(super) fn arguments(
             }
             EventArgument::Payload { name } => {
                 let value = gesture.payload.get(name).ok_or(Refusal::Refused)?;
-                let datum = crate::eval::constant_datum(value, &labels.public());
+                let wrap = |v| Datum::new(v, labels.public());
+                let datum = match value {
+                    GesturePayload::Literal(v) => crate::eval::constant_datum(v, &labels.public()),
+                    GesturePayload::Files(files) => wrap(Value::Array(
+                        files
+                            .iter()
+                            .map(|(file, code, name)| {
+                                wrap(Value::Record(PlanTable::from([
+                                    (
+                                        0,
+                                        wrap(Value::Upload(Box::new((file.clone(), code.clone())))),
+                                    ),
+                                    (1, wrap(Value::Text(name.clone()))),
+                                ])))
+                            })
+                            .collect(),
+                    )),
+                };
                 // A single-field record carries the scalar from a component event.
                 let plan = evaluator.plan().executable();
                 if let TypeDef::Row { fields } = &plan.types[binding.argument_row_type.0 as usize]

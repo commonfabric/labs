@@ -760,7 +760,9 @@ impl Runner<'_> {
             value: payload.to_vec(),
             label: self.public,
         }];
-        commonfabric_core_abi::event_arguments(payload, &self.labels.public())
+        // Check the wire shape before admission. The native runner supplies
+        // the mock files themselves from the test's typed expressions.
+        commonfabric_core_abi::Core::pending_arguments(payload, &self.labels.public())
             .ok_or("invalid event payload")?;
         let evidence = if let (Some(surface), Some(nonce), Some(positions)) =
             (review, nonce, positions)
