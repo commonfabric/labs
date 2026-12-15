@@ -2,6 +2,8 @@
 //! adapter and its renewal, and what binds a session to one of them
 //! (AGENT-22, RUN-21, AH-INV-5).
 
+#![cfg(not(target_arch = "wasm32"))]
+
 mod support;
 
 use std::{

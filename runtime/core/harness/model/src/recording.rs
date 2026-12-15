@@ -9,7 +9,12 @@
 
 use std::collections::BTreeMap;
 
-use harness_records::{Attribution, ModelChoice, PromptRole, ShownOutcome, TokenCounts};
+use harness_loop::{
+    ContextCall, ContextItem, GatewayFailure, ModelResponse, OfferedTool, RequestedCall,
+};
+use harness_records::{
+    Attribution, CallId, ModelChoice, PromptRole, ShownOutcome, TokenCounts, ToolName,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -46,7 +51,7 @@ pub(crate) const SHOWN_RESPONSE_HEADERS: [&str; 3] =
     ["content-type", "retry-after", "retry-after-ms"];
 
 /// Where a recording comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Origin {
     /// The response was received from a model service.
@@ -187,6 +192,9 @@ pub struct Expected {
     /// The cost the response reported, in US dollars.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_cost: Option<f64>,
+    /// The cost estimated from the price table of the recording's entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost: Option<f64>,
     /// The tokens the context held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
@@ -206,7 +214,8 @@ pub struct ExpectedFailure {
     pub class: String,
     /// Whether the request may be sent again.
     pub retried: bool,
-    /// The wait before it is sent again, where the service stated one.
+    /// The wait before it is sent again, in milliseconds: the wait the
+    /// service stated, or the entry's own delay for the attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
 }
@@ -239,6 +248,116 @@ pub struct Recording {
     pub response: RecordedResponse,
     /// What the adapter read.
     pub expect: Expected,
+}
+
+impl RecordedRequest {
+    /// The tools the request offers, as the loop passes them.
+    pub fn tools(&self) -> Result<Vec<OfferedTool>, String> {
+        self.tools
+            .iter()
+            .map(|tool| {
+                Ok(OfferedTool {
+                    name: ToolName::new(tool.name.clone())
+                        .map_err(|_| format!("`{}` is not the name of a tool", tool.name))?,
+                    description: tool.description.clone(),
+                    input_schema: tool.input_schema.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// The context of the request, as the loop passes it. A call with no
+    /// identifier gets one from its place in the context.
+    pub fn context(&self) -> Vec<ContextItem> {
+        let mut made = 0;
+        self.context
+            .iter()
+            .map(|item| match item {
+                RecordedItem::Prompt { role, text } => ContextItem::Prompt {
+                    role: *role,
+                    text: text.clone(),
+                },
+                RecordedItem::Model {
+                    text,
+                    calls,
+                    continuation,
+                } => ContextItem::Model {
+                    text: text.clone(),
+                    calls: calls
+                        .iter()
+                        .map(|call| {
+                            made += 1;
+                            let id = call.call.clone().unwrap_or_else(|| format!("call-{made}"));
+                            ContextCall {
+                                call: CallId::from(id),
+                                tool: call.tool.clone(),
+                                input: call.input.clone(),
+                            }
+                        })
+                        .collect(),
+                    continuation: continuation.clone(),
+                },
+                RecordedItem::Outcome {
+                    call,
+                    tool,
+                    outcome,
+                } => ContextItem::Outcome {
+                    call: CallId::from(call.as_str()),
+                    tool: tool.clone(),
+                    outcome: outcome.clone(),
+                },
+                RecordedItem::Summary { text } => ContextItem::Summary { text: text.clone() },
+            })
+            .collect()
+    }
+}
+
+impl Expected {
+    /// What an attempt returned, and the parts its followers received, in
+    /// the form a recording keeps.
+    pub fn of(result: &Result<ModelResponse, GatewayFailure>, parts: &[String]) -> Self {
+        let usage = match result {
+            Ok(response) => response.usage.as_ref(),
+            Err(failure) => failure.usage.as_ref(),
+        };
+        let mut expected = Self {
+            parts: parts.to_vec(),
+            tokens: usage.map(|usage| usage.tokens.clone()),
+            reported_cost: usage
+                .and_then(|usage| usage.reported_cost.as_ref())
+                .map(|cost| cost.amount),
+            estimated_cost: usage
+                .and_then(|usage| usage.estimated_cost.as_ref())
+                .map(|cost| cost.amount),
+            ..Self::default()
+        };
+        match result {
+            Ok(response) => {
+                expected.text.clone_from(&response.text);
+                expected.calls = response.calls.iter().map(RecordedCall::of).collect();
+                expected.context_tokens = response.context_tokens;
+                expected.continuation = response.continuation.is_some();
+            }
+            Err(failure) => {
+                expected.failure = Some(ExpectedFailure {
+                    class: failure.class.as_str().to_owned(),
+                    retried: failure.retry_after_ms.is_some(),
+                    retry_after_ms: failure.retry_after_ms,
+                });
+            }
+        }
+        expected
+    }
+}
+
+impl RecordedCall {
+    fn of(call: &RequestedCall) -> Self {
+        Self {
+            call: None,
+            tool: call.tool.clone(),
+            input: call.input.clone(),
+        }
+    }
 }
 
 /// The members of a body whose values are identifiers or times: they

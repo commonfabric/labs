@@ -474,6 +474,18 @@ mod tests {
     }
 
     #[test]
+    fn the_configuration_the_readme_shows_can_be_used() {
+        let readme = include_str!("../README.md");
+        let sample = readme.split("```json\n").nth(1).unwrap();
+        let sample = sample.split("```").next().unwrap();
+        let configuration: Configuration = serde_json::from_str(sample).unwrap();
+        assert_eq!(configuration.gateways.len(), 2);
+        for (name, entry) in &configuration.gateways {
+            entry.checked(name).unwrap();
+        }
+    }
+
+    #[test]
     fn an_adapter_is_refused_a_format_it_does_not_speak() {
         let problem = entry(json!({ "format": "codex-responses" })).unwrap_err();
         assert!(problem.contains("does not speak"), "{problem}");

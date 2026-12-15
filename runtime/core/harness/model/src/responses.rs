@@ -123,7 +123,15 @@ impl<'a> Input<'a> {
             match item.get("type").and_then(Value::as_str) {
                 Some("message") => {
                     if let Some(text) = text.take() {
-                        self.message(text);
+                        // A message kept whole carries the sources of a
+                        // search. It goes back as it was while its text is
+                        // still the text of the response, and is written
+                        // anew without them where the text was changed.
+                        if message_text(item) == text && item.get("content").is_some() {
+                            self.items.push(item.clone());
+                        } else {
+                            self.message(text);
+                        }
                     }
                 }
                 Some("function_call") => {
@@ -322,6 +330,32 @@ pub(crate) struct Read {
     pub(crate) usage: Option<Value>,
 }
 
+/// The text of a message item: its text parts and its refusals, in order.
+fn message_text(item: &Value) -> String {
+    let parts = item.get("content").and_then(Value::as_array);
+    let mut text = String::new();
+    for part in parts.into_iter().flatten() {
+        let written = match part.get("type").and_then(Value::as_str) {
+            Some("output_text") => part.get("text"),
+            Some("refusal") => part.get("refusal"),
+            _ => None,
+        };
+        text.push_str(written.and_then(Value::as_str).unwrap_or_default());
+    }
+    text
+}
+
+/// Whether a part of a message item has annotations, which is where a
+/// service writes the sources of a search it ran.
+fn cites(item: &Value) -> bool {
+    let parts = item.get("content").and_then(Value::as_array);
+    parts.into_iter().flatten().any(|part| {
+        part.get("annotations")
+            .and_then(Value::as_array)
+            .is_some_and(|annotations| !annotations.is_empty())
+    })
+}
+
 /// Whether an item goes back to the service as it was: reasoning or a
 /// compaction the service encrypted, which it accepts only whole.
 fn replayable(item: &Value) -> bool {
@@ -345,16 +379,16 @@ pub(crate) fn read_output(
     for item in items {
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
-                let parts = item.get("content").and_then(Value::as_array);
-                for part in parts.into_iter().flatten() {
-                    let written = match part.get("type").and_then(Value::as_str) {
-                        Some("output_text") => part.get("text"),
-                        Some("refusal") => part.get("refusal"),
-                        _ => None,
-                    };
-                    text.push_str(written.and_then(Value::as_str).unwrap_or_default());
+                text.push_str(&message_text(item));
+                // A message that cites what a search of the service found
+                // is kept whole, so the sources stay with the text. Any
+                // other message is kept as its place among the items.
+                if cites(item) {
+                    kept.push(item.clone());
+                    carries = true;
+                } else {
+                    kept.push(json!({ "type": "message" }));
                 }
-                kept.push(json!({ "type": "message" }));
             }
             Some("function_call") => {
                 let member = |name: &str| item.get(name).and_then(Value::as_str);

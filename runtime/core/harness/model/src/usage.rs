@@ -56,12 +56,15 @@ fn estimate(pricing: Pricing<'_>, model: &str, tokens: &TokenCounts) -> Option<C
         }
         _ => (1.0, 1.0),
     };
-    let millions = |count: u64| count as f64 / 1_000_000.0;
-    let amount = input_multiplier
-        * (millions(uncached) * prices.input
-            + millions(read) * prices.cache_read
-            + millions(write) * prices.cache_write)
-        + output_multiplier * millions(output) * prices.output;
+    // The prices are for a million tokens. The division comes last, so the
+    // sum is made of whole numbers of tokens times their prices.
+    let priced = |count: u64, price: f64| count as f64 * price;
+    let amount = (input_multiplier
+        * (priced(uncached, prices.input)
+            + priced(read, prices.cache_read)
+            + priced(write, prices.cache_write))
+        + output_multiplier * priced(output, prices.output))
+        / 1_000_000.0;
     amount.is_finite().then(|| CostEstimate {
         amount,
         currency: table.currency.clone(),

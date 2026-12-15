@@ -2,6 +2,8 @@
 //! request the adapter writes, and what it reads from the response
 //! (AGENT-20, AGENT-21, AGENT-23 to AGENT-25, HTEST-9).
 
+#![cfg(not(target_arch = "wasm32"))]
+
 mod support;
 
 use std::{sync::Arc, time::Duration};
@@ -880,7 +882,9 @@ async fn reasoning_and_a_search_the_service_ran_go_back_with_the_next_request() 
           "action": { "type": "search", "query": "weather", "sources": [
               { "type": "url", "url": "https://example.com/weather" }] } },
         { "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
-          "content": [{ "type": "output_text", "text": "Sunny.", "annotations": [] }] },
+          "content": [{ "type": "output_text", "text": "Sunny.", "annotations": [{
+              "type": "url_citation", "start_index": 0, "end_index": 6,
+              "url": "https://example.com/forecast", "title": "Forecast" }] }] },
         { "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file",
           "arguments": "{\"path\":\"a\"}" },
     ]);
@@ -937,10 +941,37 @@ async fn reasoning_and_a_search_the_service_ran_go_back_with_the_next_request() 
         assert_eq!(input[1]["encrypted_content"], "made-up-ciphertext");
         assert_eq!(input[1]["id"], "rs_1");
         assert_eq!(input[1]["summary"], json!([]));
+        // The message goes back with the sources its text cites.
+        assert_eq!(input[3]["id"], "msg_1");
+        assert_eq!(
+            input[3]["content"][0]["annotations"][0]["url"],
+            "https://example.com/forecast"
+        );
         assert_eq!(input[4]["id"], "fc_1");
         assert_eq!(input[4]["call_id"], "call_1");
         assert_eq!(input[5]["call_id"], "call_1");
     }
+}
+
+#[tokio::test]
+async fn a_cited_message_whose_text_was_changed_goes_back_without_its_sources() {
+    let pair = pair(WAYS[1], vec![message("Done.")], json!({})).await;
+    let mut ask = Ask::default();
+    ask.context.push(ContextItem::Model {
+        text: Some("Cloudy.".into()),
+        calls: Vec::new(),
+        continuation: Some(json!({
+            "format": "responses", "model": MODEL,
+            "output": [{ "type": "message", "id": "msg_1", "role": "assistant", "content": [{
+                "type": "output_text", "text": "Sunny.", "annotations": [{
+                    "type": "url_citation", "url": "https://example.com/forecast" }] }] }],
+        })),
+    });
+    ask.send(&*pair.gateway).await.unwrap();
+    let body: Value = serde_json::from_slice(&pair.kit.recorded()[0].body).unwrap();
+    assert_eq!(body["input"][1]["content"][0]["text"], "Cloudy.");
+    assert_eq!(body["input"][1]["content"][0]["annotations"], json!([]));
+    assert!(!body.to_string().contains("example.com/forecast"));
 }
 
 #[tokio::test]

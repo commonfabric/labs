@@ -2,6 +2,8 @@
 //! once, and that none of them holds a credential (AGENT-17, AGENT-18,
 //! AGENT-22, RUN-21).
 
+#![cfg(not(target_arch = "wasm32"))]
+
 mod support;
 
 use std::time::Duration;
