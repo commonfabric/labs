@@ -227,16 +227,17 @@ are the same from any of their checkouts. The dispatch is the
 authorization check, which is why it takes write access to labs. With a
 token that can only read, the command prints the workflow page to open
 in a browser, and the three values to fill in there, then follows the
-newest run of the workflow named "Register reporting key for" and the
-login since the key was made. A run that fails is reported with a link,
-and the command goes on waiting for the person to start it again; a run
-another of their machines asked for at the same time would be followed
-as readily. The wait has no bound, since a run takes as long as it
-takes; Ctrl-C stops watching, and `deno task test-records-key setup`
-picks up where it left off. Run it on a workstation that already holds a
-working key and it says which key test runs use rather than making a
-second one, unless a key it made is still waiting to be accepted, or the
-one installed was made somewhere else and delivered, which it replaces.
+newest run of the workflow since the key was made whose title is
+"Register reporting key for" and the login. A run that fails is reported
+with a link, and the command goes on waiting for the person to start it
+again; a run another of their machines asked for at the same time would
+be followed as readily. The wait has no bound, since a run takes as long
+as it takes; Ctrl-C stops watching, and `deno task test-records-key
+setup` picks up where it left off. Run it on a workstation that already
+holds a working key and it says which key test runs use rather than
+making a second one, unless a key it made is still waiting to be
+accepted, or the one installed was made somewhere else and delivered,
+which it replaces.
 
 The key file lives in `~/.config/commonfabric/` (or
 `$XDG_CONFIG_HOME/commonfabric/` when that variable is set), and a key

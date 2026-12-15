@@ -262,13 +262,24 @@ describe("test-records-key", () => {
             const created = new URL(url).searchParams.get("created")!;
             expect(created).toMatch(/^>=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
             const since = Date.parse(created.slice(2));
-            return json({
-              workflow_runs: runs.map(({ inputs, created }, index) => ({
+            const page = Number(new URL(url).searchParams.get("page"));
+            // Another login's runs fill the first page.
+            const others = Array.from({ length: 100 }, (_, index) => ({
+              id: 1000 + index,
+              display_title: `${MINT_RUN_TITLE}someone-else`,
+              created: new Date().toISOString(),
+            }));
+            const listed = [
+              ...others,
+              ...runs.map(({ inputs, created }, index) => ({
                 id: index + 1,
                 display_title: `${MINT_RUN_TITLE}${inputs.username}`,
                 created,
               })).filter((found) => Date.parse(found.created) >= since)
                 .reverse(),
+            ];
+            return json({
+              workflow_runs: listed.slice((page - 1) * 100, page * 100),
             });
           }
           const found = runs[Number(url.match(/\/runs\/(\d+)$/)?.[1]) - 1];

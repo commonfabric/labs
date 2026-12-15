@@ -596,26 +596,31 @@ async function findRun(
   username: string,
   since: string,
 ): Promise<Found> {
-  const res = await github(
-    deps,
-    tokens,
-    "GET",
-    `/repos/${deps.broker.repository}/actions/workflows/` +
-      `${deps.broker.mintWorkflow}/runs?event=workflow_dispatch&created=` +
-      encodeURIComponent(`>=${since}`),
-  );
-  if (!res.ok) {
-    await res.text();
-    return { problem: `Listing minting runs failed: HTTP ${res.status}` };
-  }
-  const { workflow_runs = [] } = await res.json() as {
-    workflow_runs?: { id: number; display_title: string }[];
-  };
   const title = `${MINT_RUN_TITLE}${username}`.toLowerCase();
-  return {
-    run: workflow_runs.find((run) => run.display_title.toLowerCase() === title)
-      ?.id,
-  };
+  // Newest first, a page at a time, until one is this login's.
+  for (let page = 1;; page += 1) {
+    const res = await github(
+      deps,
+      tokens,
+      "GET",
+      `/repos/${deps.broker.repository}/actions/workflows/` +
+        `${deps.broker.mintWorkflow}/runs?event=workflow_dispatch&created=` +
+        encodeURIComponent(`>=${since}`) + `&per_page=100&page=${page}`,
+    );
+    if (!res.ok) {
+      await res.text();
+      return { problem: `Listing minting runs failed: HTTP ${res.status}` };
+    }
+    const { workflow_runs = [] } = await res.json() as {
+      workflow_runs?: { id: number; display_title: string }[];
+    };
+    const run = workflow_runs.find((found) =>
+      found.display_title.toLowerCase() === title
+    );
+    if (run !== undefined || workflow_runs.length < 100) {
+      return { run: run?.id };
+    }
+  }
 }
 
 /** What GitHub says a minting run is doing. */
