@@ -5,9 +5,17 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
 
+pub mod binary;
+pub mod cli;
+pub mod coverage;
+pub mod driver;
 pub mod endpoint;
+pub mod expect;
 pub mod gateway;
 pub mod http;
 pub mod names;
+pub mod run;
+pub mod scenario;
 pub mod temp;
+pub mod today;
 pub mod wire;
