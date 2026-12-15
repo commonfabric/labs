@@ -7,7 +7,7 @@ import { Identity } from "@commonfabric/identity";
  */
 
 async function main() {
-  const pkcs8Material = await Identity.generatePkcs8();
+  const pkcs8Material = await Identity.generateKeyFile();
   await Deno.stdout.write(pkcs8Material);
 }
 

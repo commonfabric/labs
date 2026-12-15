@@ -18,9 +18,9 @@
 
 import { join, resolve } from "@std/path";
 import {
-  type DIDKey,
   Identity,
-  isCanonicalEd25519DID,
+  isPrincipalDID,
+  type PrincipalDID,
 } from "@commonfabric/identity";
 import {
   fromBase64url,
@@ -37,7 +37,7 @@ export interface IndexMembershipRecord {
   role: PatternIndexRole;
 
   /** The root key's DID: the key the invite was redeemed with. */
-  root: DIDKey;
+  root: PrincipalDID;
 }
 
 /** The record file's shape, which names itself so a reader knows it. */
@@ -142,7 +142,7 @@ export class PatternIndexStore {
   }
 
   /** The index-only root key, or `undefined` when none was made here. */
-  async rootKey(): Promise<Identity<DIDKey> | undefined> {
+  async rootKey(): Promise<Identity<PrincipalDID> | undefined> {
     await this.#checkPrivate();
     let pkcs8: Uint8Array;
     try {
@@ -151,7 +151,7 @@ export class PatternIndexStore {
       if (isNotFound(error)) return undefined;
       throw error;
     }
-    return await Identity.fromPkcs8(pkcs8);
+    return await Identity.fromKeyFile(pkcs8);
   }
 
   /**
@@ -161,14 +161,14 @@ export class PatternIndexStore {
    * @throws Deno.errors.AlreadyExists when one is already kept: a root is
    *   never replaced in place, since losing it loses the membership.
    */
-  async createRootKey(): Promise<Identity<DIDKey>> {
+  async createRootKey(): Promise<Identity<PrincipalDID>> {
     await this.#ensureDir();
-    const pkcs8 = await Identity.generatePkcs8();
+    const pkcs8 = await Identity.generateKeyFile();
     await Deno.writeFile(join(this.#dir, ROOT_KEY), pkcs8, {
       createNew: true,
       mode: 0o600,
     });
-    return await Identity.fromPkcs8(pkcs8);
+    return await Identity.fromKeyFile(pkcs8);
   }
 
   /** The recorded membership, or `undefined` before a join. */
@@ -198,7 +198,7 @@ export class PatternIndexStore {
   }
 
   /** The chain `signer` presents, root first, or `undefined` for none. */
-  async chainFor(signer: DIDKey): Promise<Uint8Array[] | undefined> {
+  async chainFor(signer: PrincipalDID): Promise<Uint8Array[] | undefined> {
     const file = await this.#readMembership();
     const chain = file?.chains[signer];
     return chain?.map((link) => fromBase64url(link));
@@ -210,7 +210,7 @@ export class PatternIndexStore {
    * @throws Error before a membership is recorded: a chain belongs to one.
    */
   async recordChain(
-    signer: DIDKey,
+    signer: PrincipalDID,
     chain: readonly Uint8Array[],
   ): Promise<void> {
     const file = await this.#readMembership();
@@ -420,7 +420,7 @@ export class PatternIndexStore {
       !isObjectNotArray(parsed) || parsed.format !== MEMBERSHIP_FORMAT ||
       typeof parsed.handle !== "string" ||
       !isPatternIndexRole(parsed.role) ||
-      typeof parsed.root !== "string" || !isCanonicalEd25519DID(parsed.root) ||
+      typeof parsed.root !== "string" || !isPrincipalDID(parsed.root) ||
       !isObjectNotArray(parsed.chains)
     ) {
       throw new Error(

@@ -197,6 +197,14 @@ middle of reading it finishes with the value it had; the first release pass to
 find it held by nothing drops it, and a read after that loads it as it now
 stands. One nothing holds is emptied and dropped at once.
 
+The answer to a change in the set of views a runtime asks for
+([View-scoped client replication](view-scoped-client-replication.md)) also has
+`removes`, naming each document the session no longer reaches, such as one that
+only a released view did. The runtime treats them as it treats those in the
+answer to a release pass: one the replica holds keeps its value and is watched
+again on its own, and the others are dropped, so a read after that loads them
+again.
+
 The server attributes each document it tracks to what reached it: a watch's root
 to the watch, a document reached through a link to the record of the document
 holding the link whose walk followed it (one document under one selector), a

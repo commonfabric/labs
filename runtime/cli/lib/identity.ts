@@ -1,4 +1,4 @@
-import { Identity } from "@commonfabric/identity";
+import { Identity, type PrincipalDID } from "@commonfabric/identity";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { decode } from "@commonfabric/text/utf8";
 import { dirname } from "@std/path/dirname";
@@ -11,7 +11,7 @@ export async function pkcs8FromPassphrase(
   const identity = await Identity.fromPassphrase(passphrase, {
     implementation: "noble",
   });
-  return decode(identity.toPkcs8());
+  return decode(identity.toKeyFile());
 }
 
 export async function pkcs8FromMnemonic(
@@ -20,11 +20,11 @@ export async function pkcs8FromMnemonic(
   const identity = await Identity.fromMnemonic(mnemonic.trim(), {
     implementation: "noble",
   });
-  return decode(identity.toPkcs8());
+  return decode(identity.toKeyFile());
 }
 
 export async function pkcs8FromEntropy(): Promise<string> {
-  return decode(await Identity.generatePkcs8());
+  return decode(await Identity.generateKeyFile());
 }
 
 /**
@@ -55,7 +55,7 @@ const POINT_AT = "Point --identity or CF_IDENTITY at";
 
 async function identityFromKeyfile(
   path: string,
-): Promise<Identity<`did:key:${string}`>> {
+): Promise<Identity<PrincipalDID>> {
   let pkcs8: Uint8Array;
   try {
     pkcs8 = await Deno.readFile(path);
@@ -78,11 +78,11 @@ async function identityFromKeyfile(
     );
   }
   try {
-    return await Identity.fromPkcs8(pkcs8);
+    return await Identity.fromKeyFile(pkcs8);
   } catch {
     throw new IdentityKeyfileError(
       path,
-      "does not hold an Ed25519 PKCS#8 key",
+      "does not hold an Ed25519 PKCS#8 key or an ML-DSA-65 seed",
       `${POINT_AT} a keyfile written by \`${cliText("cf id new")}\`, ` +
         `\`${cliText("cf id derive")}\`, or ` +
         `\`${cliText("cf id from-mnemonic")}\`.`,
@@ -92,12 +92,12 @@ async function identityFromKeyfile(
 
 export async function getDidFromFile(
   keypath: string,
-): Promise<`did:key:${string}`> {
+): Promise<PrincipalDID> {
   return (await identityFromKeyfile(keypath)).did();
 }
 
 export function loadIdentity(
   filepath: string,
-): Promise<Identity<`did:key:${string}`>> {
+): Promise<Identity<PrincipalDID>> {
   return identityFromKeyfile(filepath);
 }

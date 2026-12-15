@@ -34,7 +34,7 @@ export async function openGithubFabricRuntime(options: {
   } catch (error) {
     throw new Error("Common Fabric API URL is not valid", { cause: error });
   }
-  const identity = await Identity.fromPkcs8(
+  const identity = await Identity.fromKeyFile(
     await Deno.readFile(options.identityPath),
   );
   const session = createSession({

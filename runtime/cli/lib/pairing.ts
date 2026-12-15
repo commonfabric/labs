@@ -13,8 +13,9 @@
  * readable by this user only.
  */
 
-import { Identity } from "@commonfabric/identity";
+import { Identity, type PrincipalDID } from "@commonfabric/identity";
 import {
+  identityOfRedeemedKey,
   LoomPairingError,
   normalizePairingCode,
   redeemPairingCode,
@@ -38,7 +39,7 @@ export interface PairOptions {
 }
 
 export interface Paired {
-  did: `did:key:${string}`;
+  did: PrincipalDID;
   /** False when the keyfile already held this identity, so nothing was written. */
   wrote: boolean;
 }
@@ -67,31 +68,22 @@ export async function pairWithService(options: PairOptions): Promise<Paired> {
   }
   const held = await existingIdentity(options.keyfile);
   if (held === undefined) await preparePlace(options.keyfile);
-  let pkcs8: Uint8Array;
-  let named: string | null;
+  let identity: Identity;
   try {
-    ({ pkcs8, did: named } = await redeemPairingCode(
-      { code, loomUrl },
+    const request = { code, loomUrl };
+    const key = await redeemPairingCode(
+      request,
       { name: "cf", platform: Deno.build.os },
       options.fetch,
-    ));
+    );
+    identity = await identityOfRedeemedKey(request, key);
   } catch (error) {
     if (error instanceof LoomPairingError) {
       throw new PairingError(error.message);
     }
     throw error;
   }
-  const identity = await Identity.fromPkcs8(pkcs8).catch(() => undefined);
-  if (identity === undefined) {
-    throw new PairingError("The service answered without a key cf can use.");
-  }
   const did = identity.did();
-  if (named !== null && named !== did) {
-    throw new PairingError(
-      `The service named ${named} but handed over the key of ${did}; cf ` +
-        "keeps neither.",
-    );
-  }
   if (held !== undefined) {
     if (held === did) return { did, wrote: false };
     throw new PairingError(
@@ -102,7 +94,8 @@ export async function pairWithService(options: PairOptions): Promise<Paired> {
     );
   }
   try {
-    await Deno.writeFile(options.keyfile, pkcs8, {
+    // The key as `cf` read it, without anything the service sent around it.
+    await Deno.writeFile(options.keyfile, identity.toKeyFile(), {
       createNew: true,
       mode: 0o600,
     });
@@ -137,7 +130,7 @@ async function preparePlace(keyfile: string): Promise<void> {
  */
 async function existingIdentity(
   keyfile: string,
-): Promise<`did:key:${string}` | undefined> {
+): Promise<PrincipalDID | undefined> {
   try {
     await Deno.lstat(keyfile);
   } catch (error) {
@@ -158,10 +151,11 @@ async function existingIdentity(
     );
   }
   try {
-    return (await Identity.fromPkcs8(bytes)).did();
-  } catch {
+    return (await Identity.fromKeyFile(bytes)).did();
+  } catch (error) {
     throw new PairingError(
-      `${keyfile} exists and holds no key; cf will not write over it.`,
+      `${keyfile} exists and holds no key cf can read ` +
+        `(${(error as Error).message}); cf will not write over it.`,
     );
   }
 }

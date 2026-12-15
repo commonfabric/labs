@@ -35,8 +35,10 @@ describe("pairing", () => {
 
     beforeEach(async () => {
       directory = await Deno.makeTempDir({ prefix: "cf-pairing-" });
-      const pkcs8 = await Identity.generatePkcs8();
-      served = { pkcs8, did: (await Identity.fromPkcs8(pkcs8)).did() };
+      const identity = await Identity.fromRaw(
+        crypto.getRandomValues(new Uint8Array(32)),
+      );
+      served = { pkcs8: identity.toKeyFile(), did: identity.did() };
       sent = [];
       answer = () =>
         Response.json({
@@ -79,8 +81,46 @@ describe("pairing", () => {
         const target = `${directory}/identity.key`;
 
         expect(await refusal(pair(target))).toMatch(
-          /without a key cf can use/,
+          /returned a key this device cannot read/,
         );
+        await expect(Deno.lstat(target)).rejects.toThrow(Deno.errors.NotFound);
+      });
+
+      it("keeps nothing when the service hands over an ML-DSA-65 seed, beside an Ed25519 key or alone", async () => {
+        const target = `${directory}/identity.key`;
+        for (const mldsa65Did of [false, true]) {
+          const pkcs8 = Identity.generateKeyFile({ mldsa65Did });
+          served = { pkcs8, did: (await Identity.fromKeyFile(pkcs8)).did() };
+
+          expect(await refusal(pair(target))).toMatch(
+            /returned an ML-DSA-65 seed/,
+          );
+          await expect(Deno.lstat(target)).rejects.toThrow(
+            Deno.errors.NotFound,
+          );
+        }
+      });
+
+      it("keeps the key alone when the service sends other text around it", async () => {
+        const key = served.pkcs8;
+        const seed = new TextDecoder().decode(
+          Identity.generateKeyFile({ mldsa65Did: true }),
+        );
+        served.pkcs8 = new TextEncoder().encode(
+          new TextDecoder().decode(key) + "\n" +
+            seed.replace(/^.*BEGIN.*\n/, ""),
+        );
+        const target = `${directory}/identity.key`;
+
+        expect(await pair(target)).toEqual({ did: served.did, wrote: true });
+        expect(await Deno.readFile(target)).toEqual(key);
+      });
+
+      it("keeps nothing when the key is not the one the service names", async () => {
+        served.did = Identity.generateMldsa65().did();
+        const target = `${directory}/identity.key`;
+
+        expect(await refusal(pair(target))).toMatch(/a different identity/);
         await expect(Deno.lstat(target)).rejects.toThrow(Deno.errors.NotFound);
       });
 
@@ -185,7 +225,7 @@ describe("pairing", () => {
         await Deno.writeTextFile(target, "notes");
 
         expect(await refusal(pair(target))).toMatch(
-          /exists and holds no key/,
+          /exists and holds no key cf can read \(.*no key-file PEM block/,
         );
         expect(sent).toEqual([]);
         expect(await Deno.readTextFile(target)).toBe("notes");

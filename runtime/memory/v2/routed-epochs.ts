@@ -1,6 +1,6 @@
 /** Durable router epochs and router-key revocations. */
 import { dirname } from "@std/path";
-import { isCanonicalEd25519DID } from "@commonfabric/identity";
+import { isPrincipalDID } from "@commonfabric/identity";
 import { parseRoutedJson, ROUTED_DEFAULT_SLOT_LIMIT } from "./routed-parser.ts";
 import { requireRouted, ROUTED_PROOF_HORIZON_SECONDS } from "./routed-wire.ts";
 
@@ -52,7 +52,7 @@ export class RoutedEpochStore {
         if (line === "" || line.startsWith('["claim",')) continue;
         const record = parseRoutedJson(line, ROUTED_DEFAULT_SLOT_LIMIT);
         requireRouted(
-          Array.isArray(record) && isCanonicalEd25519DID(record[1]),
+          Array.isArray(record) && isPrincipalDID(record[1]),
         );
         if (record[0] === "epoch") {
           requireRouted(

@@ -10,7 +10,6 @@ import {
   fromBase64url,
   toUnpaddedBase64url,
 } from "@commonfabric/bytes/base64url";
-import { sha256 } from "@commonfabric/content-hash";
 import type { Identity } from "@commonfabric/identity";
 
 const textEncoder = new TextEncoder();
@@ -58,17 +57,13 @@ interface SealedFields {
 
 /**
  * Derives the key `sealOAuthState()` and `openOAuthState()` use from
- * `identity`. Ed25519 signatures are deterministic, so every server holding
- * the same identity derives the same key.
+ * `identity`'s seed, so every server holding the same identity derives the
+ * same key.
  */
 export async function oauthStateKey(identity: Identity): Promise<CryptoKey> {
-  const { ok: signature, error } = await identity.sign(
-    textEncoder.encode("toolshed oauth2 state key"),
-  );
-  if (error) throw error;
   return await crypto.subtle.importKey(
     "raw",
-    new Uint8Array(sha256(signature)),
+    identity.namedSecret("toolshed oauth2 state key"),
     "AES-GCM",
     false,
     ["encrypt", "decrypt"],

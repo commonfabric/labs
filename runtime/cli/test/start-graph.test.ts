@@ -116,7 +116,7 @@ describe("what starting a command reads", () => {
     it(`reads neither compiler nor server for \`cf ${command}\``, async () => {
       const graph = await startGraph(`runtime/cli/commands/${command}.ts`);
       expect(reachedAmong(graph, COMPILER_AND_SERVER)).toEqual([]);
-      expect(graph.size).toBeLessThan(910);
+      expect(graph.size).toBeLessThan(930);
     });
   }
 

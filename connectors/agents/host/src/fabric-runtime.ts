@@ -49,7 +49,7 @@ export async function openAgentFabricRuntime(options: {
   const apiUrl = parseAgentFabricApiUrl(options.apiUrl);
   const identityBytes = await Deno.readFile(options.identityPath);
   options.signal?.throwIfAborted();
-  const identity = await Identity.fromPkcs8(identityBytes);
+  const identity = await Identity.fromKeyFile(identityBytes);
   assertConfiguredOwner(identity, options.ownerDid);
   options.signal?.throwIfAborted();
   const session = createSession({

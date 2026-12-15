@@ -42,8 +42,10 @@ function makeIdentity(seed: number): Promise<Identity> {
 
 /** A fresh key as the Loom sends it, and the DID it is. */
 async function makeKey(): Promise<{ pkcs8: Uint8Array; did: string }> {
-  const pkcs8 = await Identity.generatePkcs8();
-  return { pkcs8, did: (await Identity.fromPkcs8(pkcs8)).did() };
+  const identity = await Identity.fromRaw(
+    crypto.getRandomValues(new Uint8Array(32)),
+  );
+  return { pkcs8: identity.toKeyFile(), did: identity.did() };
 }
 
 /** Base64 of `bytes`, the encoding the Loom sends a key in. */
@@ -537,6 +539,20 @@ describe("loom-pairing", () => {
         .then(() => null, (e) => e);
       expect(error).toBeInstanceOf(LoomPairingError);
       expect(error.reason).toBe("invalid-response");
+    });
+
+    it("throws `invalid-response` for a key file holding an ML-DSA-65 seed, beside an Ed25519 key or alone", async () => {
+      for (const mldsa65Did of [false, true]) {
+        const pkcs8 = Identity.generateKeyFile({ mldsa65Did });
+        const did = (await Identity.fromKeyFile(pkcs8)).did();
+        const error = await pairWithLoom(
+          REQUEST,
+          () => Promise.resolve({ pkcs8, did }),
+        )
+          .then(() => null, (e) => e);
+        expect(error?.reason).toBe("invalid-response");
+        expect(error.message).toContain("returned an ML-DSA-65 seed");
+      }
     });
 
     it("throws `invalid-response` for bytes that are not PKCS8", async () => {

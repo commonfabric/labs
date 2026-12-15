@@ -186,7 +186,10 @@ The request proof covers:
 - Issue time, valid-until time, proof DID, and proof kind
 
 The `CF-Request-Auth` header includes `issued-at`, `valid-until`, `proof-did`,
-and `proof-kind`. The `proof-did` value is the verified DID key. The
+and `proof-kind`, which is `ed25519` for a bare Ed25519 signature and
+`mldsa65` for a principal signature made with an ML-DSA-65 key
+([`hybrid-identity.md`](hybrid-identity.md)), and must name the kind the proof
+is. The `proof-did` value is the verified principal DID. The
 `CF-User-DID` header must match that key and is covered by the proof.
 `CF-Request-Proof` and `CF-Request-Body-SHA256` use unpadded base64url values.
 

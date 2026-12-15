@@ -40,10 +40,10 @@ describe("cf fetch", () => {
 
   beforeEach(async () => {
     directory = await Deno.makeTempDir({ prefix: "cf-fetch-" });
-    const pkcs8 = await Identity.generatePkcs8();
+    const pkcs8 = await Identity.generateKeyFile();
     keyPath = `${directory}/me.key`;
     await Deno.writeFile(keyPath, pkcs8);
-    did = (await Identity.fromPkcs8(pkcs8)).did();
+    did = (await Identity.fromKeyFile(pkcs8)).did();
     seen = [];
     answer = new Response("");
     printed = "";

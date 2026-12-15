@@ -65,8 +65,8 @@ systems. Used selectively, e.g. for collaborative text editing.
 ## Space
 
 Space is primarily a sharing boundary, designed to enforce access control.
-Spaces are identified by unique [did:key] identifiers. Users control access and
-permissions via [UCAN]s and [ACL]s.
+Spaces are identified by unique principal [DID]s: a [did:key] or a `did:peer:3`.
+Users control access and permissions via [UCAN]s and [ACL]s.
 
 > ℹ️ Currently each space has a corresponding sqlite database to store all of
 > its state.
@@ -121,14 +121,16 @@ a chat among other things declares its own kind
 ## DID (Decentralized Identifier)
 
 An identifier of the form `did:<method>:<id>`, from the W3C DID Core
-specification. Spaces and users are named by [did:key] DIDs, derived from a
-keypair, so whoever holds the private key controls the identity. Some services
-and CFC principals are named by `did:web` DIDs instead.
+specification. Spaces and users are named by principal DIDs, derived from a
+keypair, so whoever holds the private key controls the identity: an Ed25519
+[did:key], or the `did:peer:3` that names an ML-DSA-65 key by its hash
+(`docs/specs/hybrid-identity.md`). Some services and CFC principals are named by
+`did:web` DIDs instead.
 
 ## [did:key]
 
-A decentralized identifier derived from a keypair. Used to uniquely identify and
-control a [Space].
+A decentralized identifier that holds an Ed25519 public key. Used to uniquely
+identify and control a [Space] or a user made before ML-DSA-65 keys.
 
 ## Event Handler
 

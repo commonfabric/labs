@@ -300,7 +300,6 @@
     "SetOperation",
     "ShellIntegration",
     "Signature",
-    "SignedClientCommit",
     "SomePrimitive",
     "Source",
     "SourceLocation",

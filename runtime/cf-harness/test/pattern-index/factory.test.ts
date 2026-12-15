@@ -48,8 +48,8 @@ describe("createHarnessPatternIndexClientFactory()", () => {
   it("constructs clients that sign as the identity read from the configured keyfile", async () => {
     const root = await Deno.makeTempDir();
     try {
-      const key = await Identity.generatePkcs8();
-      const identity = await Identity.fromPkcs8(key);
+      const key = await Identity.generateKeyFile();
+      const identity = await Identity.fromKeyFile(key);
       const keyPath = `${root}/identity.key`;
       await Deno.writeFile(keyPath, key);
       const { fetchFn, requests } = recordingFetch([
@@ -90,7 +90,7 @@ describe("createHarnessPatternIndexClientFactory()", () => {
   it("presents the chain this machine keeps for the key, so it acts for its member", async () => {
     const root = await Deno.makeTempDir();
     try {
-      const key = await Identity.generatePkcs8();
+      const key = await Identity.generateKeyFile();
       const keyPath = `${root}/identity.key`;
       await Deno.writeFile(keyPath, key);
       const store = new PatternIndexStore(`${root}/store`);
@@ -113,7 +113,7 @@ describe("createHarnessPatternIndexClientFactory()", () => {
       const proofs = JSON.parse(requests[0].body).proofs;
       expect(Array.isArray(proofs) && proofs.length > 0).toBe(true);
       // the chain was issued by the member's root to this key, and kept
-      const signer = (await Identity.fromPkcs8(key)).did();
+      const signer = (await Identity.fromKeyFile(key)).did();
       expect(await store.chainFor(signer)).toBeDefined();
     } finally {
       await Deno.remove(root, { recursive: true });
@@ -123,7 +123,7 @@ describe("createHarnessPatternIndexClientFactory()", () => {
   it("presents no chain on a machine that never joined", async () => {
     const root = await Deno.makeTempDir();
     try {
-      const key = await Identity.generatePkcs8();
+      const key = await Identity.generateKeyFile();
       const keyPath = `${root}/identity.key`;
       await Deno.writeFile(keyPath, key);
       const { fetchFn, requests } = recordingFetch([
@@ -145,7 +145,7 @@ describe("createHarnessPatternIndexClientFactory()", () => {
   it("refuses, sending nothing, when the chain cannot be built, rather than signing as a stranger", async () => {
     const root = await Deno.makeTempDir();
     try {
-      const key = await Identity.generatePkcs8();
+      const key = await Identity.generateKeyFile();
       const keyPath = `${root}/identity.key`;
       await Deno.writeFile(keyPath, key);
       const storeDir = `${root}/store`;

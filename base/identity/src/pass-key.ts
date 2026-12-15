@@ -3,6 +3,15 @@ import { bytesOfBufferSource, random } from "./utils.ts";
 
 const RP = "Common Fabric";
 const PRF_SALT = new TextEncoder().encode("PRF_SALT");
+
+/**
+ * The PRF input whose output is the ML-DSA-65 seed of the root key's ML-DSA-65
+ * key (`docs/specs/hybrid-identity.md`, "Where an ML-DSA-65 seed comes from").
+ * The authenticator evaluates it beside `PRF_SALT` in the same assertion.
+ */
+const MLDSA65_SEED_SALT = new TextEncoder().encode(
+  "commonfabric/identity/mldsa65-seed",
+);
 const TIMEOUT = 60_000;
 
 // These are algorithms to use, in order of preference.
@@ -55,31 +64,27 @@ export class PassKey {
   /**
    * Generates a root key from this `PassKey`. A root key identity is
    * deterministically derived from a `PassKey`'s PRF output, a 32-byte hash,
-   * which is used as ed25519 key material. Root keys can only be created from
-   * a `PassKey` obtained via `PassKey.get()`.
+   * which is used as ed25519 key material, and binds the ML-DSA-65 key whose
+   * seed is the PRF output for the ML-DSA-65 input when the authenticator
+   * returned one. Root keys can only be created from a `PassKey` obtained via
+   * `PassKey.get()`.
    */
   async createRootKey(): Promise<Identity> {
-    const seed = this.#prf();
-    if (!seed) {
+    const results = this.#getCredentials().getClientExtensionResults()?.prf
+      ?.results;
+    // PRF results are only available when calling `get()`,
+    // not during key creation.
+    if (!results?.first) {
       throw new Error(
         "common-identity: No PRF found. This PassKey appears to have just been created - root keys can only be generated from PassKeys obtained via PassKey.get()",
       );
     }
 
-    return await Identity.fromRaw(seed);
-  }
-
-  /** Returns the secret 32 bytes derived from the passkey's PRF data. */
-  #prf(): Uint8Array | null {
-    // PRF results are only available when calling `get()`,
-    // not during key creation.
-    const extResults = this.#getCredentials().getClientExtensionResults();
-    const prf = extResults?.prf?.results?.first;
-    if (prf) {
-      return bytesOfBufferSource(prf);
-    } else {
-      return null;
-    }
+    return await Identity.fromRaw(bytesOfBufferSource(results.first), {
+      ...(results.second === undefined
+        ? {}
+        : { mldsa65Seed: bytesOfBufferSource(results.second) }),
+    });
   }
 
   /**
@@ -165,7 +170,9 @@ export class PassKey {
         challenge: random(32) as BufferSource,
         rpId: host.rpId,
         userVerification: userVerification ?? "preferred",
-        extensions: { prf: { eval: { first: PRF_SALT } } },
+        extensions: {
+          prf: { eval: { first: PRF_SALT, second: MLDSA65_SEED_SALT } },
+        },
         timeout: TIMEOUT,
       },
       mediation,

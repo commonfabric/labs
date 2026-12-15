@@ -16,6 +16,7 @@ import {
 } from "@commonfabric/runner/agent-run";
 import { renderCellReference } from "@commonfabric/runner/shared";
 
+import type { PrincipalDID } from "@commonfabric/identity";
 import { loadIdentity } from "./identity.ts";
 import { openAgentStorageHost } from "./agent-connections.ts";
 import { loadPieces, type SpaceConfig } from "./piece.ts";
@@ -29,7 +30,7 @@ export interface AgentInspectionConfig {
 
 /** Connections and clock shared by inspection commands and their tests. */
 export interface AgentInspectionDeps {
-  loadIdentity: (path: string) => Promise<{ did(): `did:key:${string}` }>;
+  loadIdentity: (path: string) => Promise<{ did(): PrincipalDID }>;
   loadPieces: (config: SpaceConfig) => Promise<WishRuntimeHost>;
   openHost: typeof openAgentStorageHost;
   now: () => Date;

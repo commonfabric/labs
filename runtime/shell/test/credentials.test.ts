@@ -73,7 +73,7 @@ test("keyfile credentials persist the imported DID and auth method", () =>
 test("PKCS8 keyfile import primitives round-trip into stored keyfile credential", () =>
   withMockLocalStorage(async () => {
     const identity = await Identity.generate({ implementation: "noble" });
-    const imported = await Identity.fromPkcs8(identity.toPkcs8());
+    const imported = await Identity.fromKeyFile(identity.toKeyFile());
 
     assertEquals(imported.did(), identity.did());
 
