@@ -48,8 +48,8 @@ use crate::{
 };
 
 /// How long the adapter waits for a response of the chat service. The first
-/// start of a checkout compiles the harness's modules.
-const RESPONSE_LIMIT: Duration = Duration::from_secs(180);
+/// start in a checkout fetches and compiles the harness's modules.
+const RESPONSE_LIMIT: Duration = Duration::from_secs(300);
 
 /// The type of a prompt-slot binding in today's harness.
 const PROMPT_SLOT_BOUND: &str = "https://commonfabric.org/cfc/atom/PromptSlotBound";
@@ -410,6 +410,8 @@ fn spawn(
     command
         .arg("run")
         .arg("-A")
+        // The lock file is read and never rewritten by a run of the kit.
+        .arg("--frozen")
         .arg(today.harness.join("src/loom-local-host-main.ts"))
         .arg("interactive")
         .arg("--chat-session-db")
@@ -755,7 +757,13 @@ impl Session for TodaySession {
 
     fn start_again(&mut self) -> Result<(), DriverError> {
         self.process = spawn(&self.today, &self.state, &self.gateway, self.model_requests)?;
-        self.open()
+        // Today's harness restores the sessions of its store when it starts,
+        // so the session is there already.
+        let params = json!({ "sessionId": SESSION });
+        match self.request("status", params)? {
+            Ok(_) => Ok(()),
+            Err(error) => Err(failed(format!("`status` was refused: {error}"))),
+        }
     }
 
     fn identifiers(&mut self) -> Vec<String> {

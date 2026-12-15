@@ -1,0 +1,1096 @@
+[
+  {
+    "id": "AGENT-6",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-3",
+      "T-RUN-14"
+    ]
+  },
+  {
+    "id": "AGENT-7",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-3"
+    ]
+  },
+  {
+    "id": "AGENT-8",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-4",
+      "T-AGENT-19"
+    ]
+  },
+  {
+    "id": "AGENT-9",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-15",
+      "T-RUN-13"
+    ]
+  },
+  {
+    "id": "AGENT-51",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-17"
+    ]
+  },
+  {
+    "id": "AGENT-19",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-18",
+      "T-AGENT-19"
+    ]
+  },
+  {
+    "id": "AGENT-53",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-16"
+    ]
+  },
+  {
+    "id": "AGENT-20",
+    "package": "H.4",
+    "tests": [
+      "T-HTEST-6"
+    ]
+  },
+  {
+    "id": "AGENT-22",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-3"
+    ]
+  },
+  {
+    "id": "AGENT-24",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-14"
+    ]
+  },
+  {
+    "id": "AGENT-25",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-3"
+    ]
+  },
+  {
+    "id": "AGENT-26",
+    "package": "H.8",
+    "tests": [
+      "T-AGENT-5"
+    ]
+  },
+  {
+    "id": "AGENT-27",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-5"
+    ]
+  },
+  {
+    "id": "AGENT-28",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-6",
+      "T-TOOL-16",
+      "T-AGENT-5"
+    ]
+  },
+  {
+    "id": "AGENT-54",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-19"
+    ]
+  },
+  {
+    "id": "AGENT-29",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-6",
+      "T-TOOL-16"
+    ]
+  },
+  {
+    "id": "AGENT-56",
+    "package": "H.9",
+    "tests": [
+      "T-TOOL-8",
+      "T-TOOL-16",
+      "T-AGENT-6"
+    ]
+  },
+  {
+    "id": "AGENT-31",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-5"
+    ]
+  },
+  {
+    "id": "AGENT-32",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-4",
+      "T-AGENT-8",
+      "T-AGENT-5"
+    ]
+  },
+  {
+    "id": "AGENT-33",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-5",
+      "T-RUN-13"
+    ]
+  },
+  {
+    "id": "AGENT-35",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-8"
+    ]
+  },
+  {
+    "id": "AGENT-36",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-8",
+      "T-AGENT-10"
+    ]
+  },
+  {
+    "id": "AGENT-37",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-8",
+      "T-AGENT-10",
+      "T-RUN-6"
+    ]
+  },
+  {
+    "id": "AGENT-38",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-8",
+      "T-AGENT-10"
+    ]
+  },
+  {
+    "id": "AGENT-40",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-10",
+      "T-AGENT-8"
+    ]
+  },
+  {
+    "id": "AGENT-55",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-10",
+      "T-RUN-12",
+      "T-AGENT-7"
+    ]
+  },
+  {
+    "id": "AGENT-41",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  {
+    "id": "AGENT-43",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-11"
+    ]
+  },
+  {
+    "id": "AGENT-44",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-11",
+      "T-TOOL-17",
+      "T-RUN-15"
+    ]
+  },
+  {
+    "id": "AGENT-45",
+    "package": "H.15",
+    "tests": [
+      "T-HTEST-3"
+    ]
+  },
+  {
+    "id": "AGENT-46",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-12",
+      "T-RUN-9"
+    ]
+  },
+  {
+    "id": "AGENT-48",
+    "package": "H.6",
+    "tests": [
+      "T-HTEST-5",
+      "T-TOOL-8"
+    ]
+  },
+  {
+    "id": "AGENT-52",
+    "package": "H.6",
+    "tests": [
+      "T-TOOL-15",
+      "T-RUN-9"
+    ]
+  },
+  {
+    "id": "TOOL-1",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-1"
+    ]
+  },
+  {
+    "id": "TOOL-2",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-9"
+    ]
+  },
+  {
+    "id": "TOOL-3",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-2"
+    ]
+  },
+  {
+    "id": "TOOL-6",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-9"
+    ]
+  },
+  {
+    "id": "TOOL-7",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-8"
+    ]
+  },
+  {
+    "id": "TOOL-8",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-3",
+      "T-TOOL-7",
+      "T-AGENT-5"
+    ]
+  },
+  {
+    "id": "TOOL-9",
+    "package": "H.6",
+    "tests": [
+      "T-TOOL-7"
+    ]
+  },
+  {
+    "id": "TOOL-10",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-14"
+    ]
+  },
+  {
+    "id": "TOOL-11",
+    "package": "H.9",
+    "tests": [
+      "T-TOOL-12",
+      "T-TOOL-10",
+      "T-RUN-15"
+    ]
+  },
+  {
+    "id": "TOOL-13",
+    "package": "H.7",
+    "tests": [
+      "T-TOOL-16"
+    ]
+  },
+  {
+    "id": "TOOL-14",
+    "package": "H.7",
+    "tests": [
+      "T-TOOL-4"
+    ]
+  },
+  {
+    "id": "TOOL-15",
+    "package": "H.7",
+    "tests": [
+      "T-TOOL-4"
+    ]
+  },
+  {
+    "id": "TOOL-16",
+    "package": "H.7",
+    "tests": [
+      "T-AGENT-4"
+    ]
+  },
+  {
+    "id": "TOOL-17",
+    "package": "H.7",
+    "tests": [
+      "T-TOOL-4"
+    ]
+  },
+  {
+    "id": "TOOL-18",
+    "package": "H.7",
+    "tests": [
+      "T-TOOL-5",
+      "T-TOOL-16"
+    ]
+  },
+  {
+    "id": "TOOL-19",
+    "package": "H.7",
+    "tests": [
+      "T-TOOL-14"
+    ]
+  },
+  {
+    "id": "TOOL-20",
+    "package": "H.7",
+    "tests": [
+      "T-TOOL-6"
+    ]
+  },
+  {
+    "id": "TOOL-22",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-3",
+      "T-TOOL-7"
+    ]
+  },
+  {
+    "id": "TOOL-23",
+    "package": "H.6",
+    "tests": [
+      "T-TOOL-7"
+    ]
+  },
+  {
+    "id": "TOOL-24",
+    "package": "H.6",
+    "tests": [
+      "T-TOOL-15"
+    ]
+  },
+  {
+    "id": "TOOL-25",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-15",
+      "T-TOOL-15"
+    ]
+  },
+  {
+    "id": "TOOL-27",
+    "package": "H.9",
+    "tests": [
+      "T-TOOL-8",
+      "T-HTEST-5"
+    ]
+  },
+  {
+    "id": "TOOL-28",
+    "package": "H.9",
+    "tests": [
+      "T-TOOL-8"
+    ]
+  },
+  {
+    "id": "TOOL-29",
+    "package": "H.11",
+    "tests": [
+      "T-TOOL-11"
+    ]
+  },
+  {
+    "id": "TOOL-30",
+    "package": "H.9",
+    "tests": [
+      "T-TOOL-12",
+      "T-TOOL-2"
+    ]
+  },
+  {
+    "id": "TOOL-31",
+    "package": "H.9",
+    "tests": [
+      "T-TOOL-12"
+    ]
+  },
+  {
+    "id": "TOOL-32",
+    "package": "H.9",
+    "tests": [
+      "T-TOOL-12"
+    ]
+  },
+  {
+    "id": "TOOL-33",
+    "package": "H.10",
+    "tests": [
+      "T-TOOL-17"
+    ]
+  },
+  {
+    "id": "TOOL-34",
+    "package": "H.7",
+    "tests": [
+      "T-TOOL-6",
+      "T-TOOL-17"
+    ]
+  },
+  {
+    "id": "TOOL-35",
+    "package": "H.11",
+    "tests": [
+      "T-TOOL-11"
+    ]
+  },
+  {
+    "id": "TOOL-36",
+    "package": "H.11",
+    "tests": [
+      "T-TOOL-11"
+    ]
+  },
+  {
+    "id": "TOOL-37",
+    "package": "H.11",
+    "tests": [
+      "T-TOOL-11"
+    ]
+  },
+  {
+    "id": "TOOL-38",
+    "package": "H.11",
+    "tests": [
+      "T-TOOL-11"
+    ]
+  },
+  {
+    "id": "TOOL-42",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-2"
+    ]
+  },
+  {
+    "id": "TOOL-43",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-13"
+    ]
+  },
+  {
+    "id": "TOOL-44",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-3"
+    ]
+  },
+  {
+    "id": "RUN-1",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-1"
+    ]
+  },
+  {
+    "id": "RUN-2",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-15"
+    ]
+  },
+  {
+    "id": "RUN-4",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-4",
+      "T-RUN-3"
+    ]
+  },
+  {
+    "id": "RUN-5",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-5"
+    ]
+  },
+  {
+    "id": "RUN-6",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-1",
+      "T-RUN-15"
+    ]
+  },
+  {
+    "id": "RUN-8",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-3"
+    ]
+  },
+  {
+    "id": "RUN-9",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-1",
+      "T-RUN-2"
+    ]
+  },
+  {
+    "id": "RUN-10",
+    "package": "H.8",
+    "tests": [
+      "T-RUN-6"
+    ]
+  },
+  {
+    "id": "RUN-11",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-7"
+    ]
+  },
+  {
+    "id": "RUN-12",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-19"
+    ]
+  },
+  {
+    "id": "RUN-14",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-3",
+      "T-RUN-14",
+      "T-AGENT-10"
+    ]
+  },
+  {
+    "id": "RUN-15",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-10",
+      "T-RUN-12"
+    ]
+  },
+  {
+    "id": "RUN-27",
+    "package": "H.13",
+    "tests": [
+      "T-RUN-12"
+    ]
+  },
+  {
+    "id": "RUN-16",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-1",
+      "T-RUN-2"
+    ]
+  },
+  {
+    "id": "RUN-19",
+    "package": "H.8",
+    "tests": [
+      "T-RUN-9"
+    ]
+  },
+  {
+    "id": "RUN-20",
+    "package": "H.8",
+    "tests": [
+      "T-RUN-9"
+    ]
+  },
+  {
+    "id": "RUN-23",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-13"
+    ]
+  },
+  {
+    "id": "RUN-24",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-13",
+      "T-AGENT-5"
+    ]
+  },
+  {
+    "id": "AH-INV-1",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-3"
+    ]
+  },
+  {
+    "id": "AH-INV-2",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-3"
+    ]
+  },
+  {
+    "id": "AH-INV-4",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-3",
+      "T-RUN-14"
+    ]
+  },
+  {
+    "id": "AH-INV-5",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-3"
+    ]
+  },
+  {
+    "id": "AH-CAP-1",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-15"
+    ]
+  },
+  {
+    "id": "AH-CAP-2",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-15"
+    ]
+  },
+  {
+    "id": "AH-CAP-3",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-15"
+    ]
+  },
+  {
+    "id": "AH-CAP-4",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-14"
+    ]
+  },
+  {
+    "id": "AH-LIFE-2",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-12"
+    ]
+  },
+  {
+    "id": "AH-LIFE-6",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-18"
+    ]
+  },
+  {
+    "id": "AH-LIFE-7",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-18"
+    ]
+  },
+  {
+    "id": "AH-TOOL-2",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-2",
+      "T-TOOL-12"
+    ]
+  },
+  {
+    "id": "AH-TOOL-3",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-17"
+    ]
+  },
+  {
+    "id": "AH-TOOL-6",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-17",
+      "T-RUN-13"
+    ]
+  },
+  {
+    "id": "AH-TOOL-7",
+    "package": "H.9",
+    "tests": [
+      "T-TOOL-12",
+      "T-TOOL-10",
+      "T-RUN-15"
+    ]
+  },
+  {
+    "id": "AH-TOOL-8",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-13"
+    ]
+  },
+  {
+    "id": "AH-TOOL-9",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-9"
+    ]
+  },
+  {
+    "id": "AH-TOOL-10",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-8",
+      "T-AGENT-5"
+    ]
+  },
+  {
+    "id": "AH-CONT-1",
+    "package": "H.6",
+    "tests": [
+      "T-TOOL-15"
+    ]
+  },
+  {
+    "id": "AH-CONT-2",
+    "package": "H.6",
+    "tests": [
+      "T-TOOL-15"
+    ]
+  },
+  {
+    "id": "AH-CONT-3",
+    "package": "H.9",
+    "tests": [
+      "T-TOOL-12"
+    ]
+  },
+  {
+    "id": "AH-CONT-4",
+    "package": "H.6",
+    "tests": [
+      "T-TOOL-15"
+    ]
+  },
+  {
+    "id": "AH-CONT-5",
+    "package": "H.6",
+    "tests": [
+      "T-TOOL-15"
+    ]
+  },
+  {
+    "id": "AH-CONT-6",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-10",
+      "T-RUN-14"
+    ]
+  },
+  {
+    "id": "AH-DEL-4",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  {
+    "id": "AH-DEL-5",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-11"
+    ]
+  },
+  {
+    "id": "AH-INT-1",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-3",
+      "T-RUN-4"
+    ]
+  },
+  {
+    "id": "AH-INT-3",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-3"
+    ]
+  },
+  {
+    "id": "AH-REF-1",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-8"
+    ]
+  },
+  {
+    "id": "AH-REF-2",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-8"
+    ]
+  },
+  {
+    "id": "AH-REF-3",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-8",
+      "T-AGENT-10"
+    ]
+  },
+  {
+    "id": "AH-REF-4",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-8"
+    ]
+  },
+  {
+    "id": "AH-OBS-1",
+    "package": "H.6",
+    "tests": [
+      "T-HTEST-5"
+    ]
+  },
+  {
+    "id": "AH-OBS-2",
+    "package": "H.6",
+    "tests": [
+      "T-HTEST-5",
+      "T-TOOL-8"
+    ]
+  },
+  {
+    "id": "AH-ART-1",
+    "package": "H.8",
+    "tests": [
+      "T-RUN-9"
+    ]
+  },
+  {
+    "id": "AH-ART-2",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-12",
+      "T-RUN-9"
+    ]
+  },
+  {
+    "id": "AH-ART-3",
+    "package": "H.8",
+    "tests": [
+      "T-RUN-9"
+    ]
+  },
+  {
+    "id": "AH-ART-5",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-5"
+    ]
+  },
+  {
+    "id": "AH-USAGE-2",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-11"
+    ]
+  },
+  {
+    "id": "AH-USAGE-3",
+    "package": "H.4",
+    "tests": [
+      "T-HTEST-6"
+    ]
+  },
+  {
+    "id": "AH-USAGE-4",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-20"
+    ]
+  },
+  {
+    "id": "AH-USAGE-5",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-20"
+    ]
+  },
+  {
+    "id": "AH-USAGE-6",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-20"
+    ]
+  },
+  {
+    "id": "AH-DIAG-1",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-13"
+    ]
+  },
+  {
+    "id": "AH-DIAG-2",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-13"
+    ]
+  },
+  {
+    "id": "AH-DIAG-4",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-14"
+    ]
+  },
+  {
+    "id": "AH-CFC-2",
+    "package": "H.5",
+    "tests": [
+      "T-TOOL-3",
+      "T-TOOL-7"
+    ]
+  },
+  {
+    "id": "AH-CFC-6",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-5"
+    ]
+  },
+  {
+    "id": "AH-CFC-7",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-5",
+      "T-AGENT-6"
+    ]
+  },
+  {
+    "id": "AH-CFC-8",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-19"
+    ]
+  },
+  {
+    "id": "AH-CFC-9",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-6",
+      "T-TOOL-16"
+    ]
+  },
+  {
+    "id": "AH-CFC-10",
+    "package": "H.6",
+    "tests": [
+      "T-TOOL-7"
+    ]
+  },
+  {
+    "id": "AH-CFC-12",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  {
+    "id": "AH-CFC-12a",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  {
+    "id": "AH-CFC-13",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  {
+    "id": "AH-CFC-14",
+    "package": "H.5",
+    "tests": [
+      "T-RUN-13"
+    ]
+  },
+  {
+    "id": "AH-CFC-15",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-5",
+      "T-RUN-13"
+    ]
+  },
+  {
+    "id": "AH-CFC-16",
+    "package": "H.8",
+    "tests": [
+      "T-RUN-9"
+    ]
+  },
+  {
+    "id": "AH-CFC-17",
+    "package": "H.8",
+    "tests": [
+      "T-RUN-6"
+    ]
+  },
+  {
+    "id": "AH-CFC-18",
+    "package": "H.5",
+    "tests": [
+      "T-AGENT-8",
+      "T-AGENT-10"
+    ]
+  },
+  {
+    "id": "AH-CFC-19",
+    "package": "H.8",
+    "tests": [
+      "T-RUN-6"
+    ]
+  }
+]
