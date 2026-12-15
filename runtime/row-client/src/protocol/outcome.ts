@@ -136,6 +136,9 @@ function checkLabel(bytes: Bytes) {
           default:
             return invalid();
         }
+      case 6:
+        r.bytes(32);
+        return;
       default:
         return invalid();
     }
@@ -152,11 +155,13 @@ function checkLabel(bytes: Bytes) {
         return optional();
       case 2: {
         const source = r.u8();
-        if (source > 1 || (source === 1 && r.u8() !== 0)) invalid();
+        if (source > 3 || (source === 1 && r.u8() !== 0)) invalid();
         text();
         text();
         text();
-        return text();
+        text();
+        if (source === 3) text();
+        return;
       }
       case 3:
       case 4:

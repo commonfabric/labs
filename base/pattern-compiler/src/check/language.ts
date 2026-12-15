@@ -734,10 +734,14 @@ export class LanguageChecks {
       const type = args.length === 1 &&
         this.#checker.getTypeAtLocation(args[0]);
       const parts = type ? (type.isUnion() ? type.types : [type]) : [];
+      const isNumberPart = (part: ts.Type): boolean =>
+        !!(part.flags & ts.TypeFlags.NumberLike) ||
+        (part.isIntersection() &&
+          part.types.some((item) => !!(item.flags & ts.TypeFlags.NumberLike)));
       if (
-        !parts.some((part) => part.flags & ts.TypeFlags.NumberLike) ||
+        !parts.some(isNumberPart) ||
         parts.some((part) =>
-          !(part.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.Undefined))
+          !isNumberPart(part) && !(part.flags & ts.TypeFlags.Undefined)
         )
       ) {
         this.#report(

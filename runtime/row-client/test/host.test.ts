@@ -2402,7 +2402,7 @@ describe("host", () => {
       expect([args.u32(), args.u8(), args.u32(), args.bytes(32).toHex()])
         .toEqual([1, 10, 0, row]);
       args.end();
-      scheduler.advance(999);
+      scheduler.advance(1999);
       expect(inputs().map((input) => input.textContent)).toEqual(["7", "7"]);
       scheduler.advance(1);
       send(1, 43n);

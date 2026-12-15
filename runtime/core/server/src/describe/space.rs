@@ -158,23 +158,19 @@ impl Resolver<'_> {
         }
         let mut labels = LabelStore::open(store).ok()?;
         let mut reader = store.reader().ok()?;
-        let (key, row, hash) = reader
+        let (key, row, hash, plan) = reader
             .read(|snapshot| {
                 for key in snapshot.relations() {
                     if let Some(row) = snapshot.get(key, &reference)?
-                        && let Some(hash) = snapshot.instance_plan(key.lineage)?
+                        && let Some((hash, plan)) =
+                            crate::exec_core::plan_for_row(snapshot, key, &row)?
                     {
-                        return Ok(Some((key, row, hash)));
+                        return Ok(Some((key, row, hash, plan)));
                     }
                 }
                 Ok(None)
             })
             .ok()??;
-        let bytes = reader.read(|s| s.plan_bytes(hash)).ok()??;
-        let plan = decode_executable(&bytes).ok()?;
-        if executable_hash(&plan).ok()? != hash || plan.header.lineage != key.lineage {
-            return None;
-        }
         let def = plan.relations.get(&key.relation)?;
         match def.scope {
             Scope::PerSpace

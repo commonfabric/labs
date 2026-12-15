@@ -779,7 +779,9 @@ async function profile(enabled: boolean) {
               ) expect(result.kind, name).toBe("first");
               if (name === "note") {
                 if (id !== ids.note && peer === cy) {
-                  expect(result.kind).toBe("refusal");
+                  expect(result.kind).toBe("first");
+                  expect(result.dom?.text).toBe("Unavailable");
+                  expect(result.dom?.buttons).toEqual([]);
                 } else {expect(result.dom?.buttons).toEqual([
                     "Comment",
                     "Stamp",

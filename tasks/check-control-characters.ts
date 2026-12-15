@@ -37,6 +37,7 @@ const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
  * unlisted binary fails visibly and earns a reviewed exemption here.
  */
 const BINARY_EXTENSIONS: readonly string[] = [
+  ".bin",
   ".db",
   ".db-shm",
   ".db-wal",
@@ -89,6 +90,8 @@ const EXEMPT_PATHS: readonly string[] = [
   "runtime/cli/test/fixtures/view-language/terraform-template-infra/after.hujson.tftpl",
   "runtime/cli/test/fixtures/view-language/terraform-template-infra/before.hujson.tftpl",
   "runtime/cli/test/fixtures/view-language/terraform-template-infra/incomplete.hujson.tftpl",
+  // Tab-separated compiler agreement fixture; a tab separates its five columns.
+  "runtime/core/compiler/tests/fixtures/unresolved.tsv",
 ];
 
 /**
