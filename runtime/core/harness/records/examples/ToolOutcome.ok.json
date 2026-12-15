@@ -11,7 +11,13 @@
         "referent": 0
       },
       {
-        "text": " and rye."
+        "text": " and rye. Your open order is "
+      },
+      {
+        "referent": 1
+      },
+      {
+        "text": "."
       }
     ],
     "fields": {
@@ -41,14 +47,48 @@
     }
   },
   "label": {
-    "confidentiality": [],
-    "integrity": []
+    "confidentiality": [
+      [
+        {
+          "user": "did:key:z6MkAda"
+        }
+      ]
+    ],
+    "integrity": [
+      {
+        "authored_by": {
+          "sender": "did:key:z6MkAda"
+        }
+      }
+    ]
   },
   "referents": [
     {
       "identity": "flavor:sourdough",
       "kind": "flavor",
       "shape": "A bread."
+    },
+    {
+      "identity": "cf://bakery.example/did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV/cfrow1:ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
+      "kind": "order",
+      "space": "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV",
+      "label": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": [
+          {
+            "authored_by": {
+              "sender": "did:key:z6MkAda"
+            }
+          }
+        ]
+      },
+      "shape": "An order with two lines."
     }
   ],
   "usage": {

@@ -5,9 +5,9 @@
 //! therefore refuses a field it does not know, unlike the records and the
 //! protocol's messages.
 
-use std::{collections::BTreeMap, fmt};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -124,6 +124,72 @@ pub enum LimitName {
     Cost,
 }
 
+/// A share of a whole: a number greater than 0 and at most 1.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct Share(f64);
+
+/// A number that is not a share.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InvalidShare(pub f64);
+
+impl fmt::Display for InvalidShare {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} is not a share, which is greater than 0 and at most 1",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidShare {}
+
+impl Share {
+    /// Returns `value` as a share, or the refusal where it is not greater
+    /// than 0 and at most 1.
+    pub fn new(value: f64) -> Result<Self, InvalidShare> {
+        Self::try_from(value)
+    }
+
+    /// The share as a number.
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for Share {
+    type Error = InvalidShare;
+
+    fn try_from(value: f64) -> Result<Self, InvalidShare> {
+        if value > 0.0 && value <= 1.0 {
+            Ok(Self(value))
+        } else {
+            Err(InvalidShare(value))
+        }
+    }
+}
+
+impl From<Share> for f64 {
+    fn from(share: Share) -> f64 {
+        share.0
+    }
+}
+
+impl JsonSchema for Share {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Share".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "number", "exclusiveMinimum": 0, "maximum": 1 })
+    }
+}
+
 /// When the loop replaces a session's context (AGENT-19).
 ///
 /// A variant of a profile's tagged enum that holds nothing is written
@@ -138,7 +204,7 @@ pub enum ContextReplacement {
     /// When the next request would pass a share of the model's context size.
     AtShare {
         /// The share, greater than 0 and at most 1.
-        share: f64,
+        share: Share,
     },
 }
 
@@ -187,24 +253,100 @@ pub enum Destination {
     },
 }
 
-/// A secret of a profile. A profile a caller sends holds the value, and a
-/// snapshot holds only the digest (AH-INV-2).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Something a run owes before it may end, as a profile declares it
+/// (AGENT-15). It is `Owed` with a profile's refusal of a field it does not
+/// know.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum Secret {
-    /// The secret itself.
-    Value(String),
-    /// The digest of the secret.
-    Digest(Digest),
+pub enum ProfileOwed {
+    /// A result that satisfies a JSON Schema, supplied with `submit_result`.
+    Result {
+        /// The JSON Schema of the result.
+        schema: Value,
+    },
+    /// A receipt that a tool provider names.
+    Receipt {
+        /// The receipt's name.
+        name: String,
+    },
 }
 
-impl fmt::Debug for Secret {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // A secret's value is kept out of logs and of failure messages.
-        match self {
-            Self::Value(_) => formatter.write_str("Secret::Value(..)"),
-            Self::Digest(digest) => write!(formatter, "Secret::Digest({digest})"),
+impl From<ProfileOwed> for Owed {
+    fn from(owed: ProfileOwed) -> Self {
+        match owed {
+            ProfileOwed::Result { schema } => Self::Result { schema },
+            ProfileOwed::Receipt { name } => Self::Receipt { name },
         }
+    }
+}
+
+/// A secret as a profile holds it: the secret itself. It is written
+/// `{"value": "..."}`.
+///
+/// The types of a profile that hold a secret take the secret's type as a
+/// parameter, and the name of a secret's schema is what the names of their
+/// schemas start with: nothing for a profile, and `Snapshot` for the profile
+/// of a snapshot.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretValue {
+    /// The secret.
+    pub value: String,
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The secret is not printed, which keeps it out of logs and of
+        // failure messages.
+        formatter.write_str("SecretValue(..)")
+    }
+}
+
+impl JsonSchema for SecretValue {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "object",
+            "properties": { "value": { "description": "The secret.", "type": "string" } },
+            "required": ["value"],
+            "additionalProperties": false,
+        })
+    }
+}
+
+/// A secret as a snapshot holds it: the digest of the secret, and never the
+/// secret (AH-INV-2). It is written `{"digest": "..."}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretDigest {
+    /// The digest of the secret.
+    pub digest: Digest,
+}
+
+impl JsonSchema for SecretDigest {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Snapshot".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let digest = generator.subschema_for::<Digest>();
+        json_schema!({
+            "type": "object",
+            "properties": { "digest": digest },
+            "required": ["digest"],
+            "additionalProperties": false,
+        })
     }
 }
 
@@ -222,11 +364,12 @@ pub enum EndpointAddress {
 /// (TOOL-39).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ToolEndpoint {
+#[schemars(rename = "{S}ToolEndpoint")]
+pub struct ToolEndpoint<S = SecretValue> {
     /// Where to connect.
     pub connect: EndpointAddress,
     /// The secret every request to the endpoint carries (TOOL-41).
-    pub secret: Secret,
+    pub secret: S,
     /// The spaces whose addresses the endpoint may be sent (TOOL-43).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spaces: Vec<String>,
@@ -239,7 +382,8 @@ pub struct ToolEndpoint {
 /// What supplies a provider's tools.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum ProviderSource {
+#[schemars(rename = "{S}ProviderSource")]
+pub enum ProviderSource<S = SecretValue> {
     /// A provider built into the binary.
     BuiltIn {
         /// The provider's name, as the capability description lists it.
@@ -250,17 +394,18 @@ pub enum ProviderSource {
         settings: Map<String, Value>,
     },
     /// A tool endpoint.
-    ToolEndpoint(ToolEndpoint),
+    ToolEndpoint(ToolEndpoint<S>),
 }
 
 /// A profile's entry for one provider (RUN-13).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ProviderEntry {
+#[schemars(rename = "{S}ProviderEntry")]
+pub struct ProviderEntry<S = SecretValue> {
     /// The name the profile gives the provider.
     pub name: ProviderName,
     /// What supplies the provider's tools.
-    pub source: ProviderSource,
+    pub source: ProviderSource<S>,
     /// The provider's trust kind (TOOL-8).
     pub trust: TrustKind,
     /// Whether the session requires the provider. A session is refused when
@@ -293,9 +438,16 @@ pub struct AttachmentBounds {
 }
 
 /// A profile: the data a session is opened from (RUN-13).
+///
+/// `S` is the form of a secret. A profile holds each secret itself, and the
+/// profile of a snapshot, `SnapshotProfile`, holds its digest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Profile {
+#[serde(
+    deny_unknown_fields,
+    bound(serialize = "S: Serialize", deserialize = "S: Deserialize<'de>")
+)]
+#[schemars(rename = "{S}Profile")]
+pub struct Profile<S = SecretValue> {
     /// The instructions the model is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
@@ -312,7 +464,7 @@ pub struct Profile {
     pub context_replacement: ContextReplacement,
     /// The providers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub providers: Vec<ProviderEntry>,
+    pub providers: Vec<ProviderEntry<S>>,
     /// The loop's tools the session is offered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loop_tools: Vec<LoopTool>,
@@ -331,7 +483,7 @@ pub struct Profile {
     pub skills: Vec<String>,
     /// What a run owes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub owes: Vec<Owed>,
+    pub owes: Vec<ProfileOwed>,
     /// How many times the loop reminds a model that stops while its run owes
     /// something. Absent, the loop reminds it twice (AGENT-15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -347,6 +499,71 @@ pub struct Profile {
     /// with the class `timeout` (TOOL-12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_ms: Option<u64>,
+}
+
+/// A profile as a snapshot holds it: the profile a session was accepted
+/// with, with the digest of each secret in place of the secret (AH-INV-2).
+pub type SnapshotProfile = Profile<SecretDigest>;
+
+impl<S> ToolEndpoint<S> {
+    /// The endpoint with `convert` applied to its secret.
+    pub fn map_secret<T>(self, convert: impl FnOnce(S) -> T) -> ToolEndpoint<T> {
+        ToolEndpoint {
+            connect: self.connect,
+            secret: convert(self.secret),
+            spaces: self.spaces,
+            caller: self.caller,
+        }
+    }
+}
+
+impl<S> Profile<S> {
+    /// The profile with `convert` applied to each secret. A harness makes
+    /// the profile of a snapshot this way, with the function that digests a
+    /// secret.
+    pub fn map_secrets<T>(self, mut convert: impl FnMut(S) -> T) -> Profile<T> {
+        let providers = self
+            .providers
+            .into_iter()
+            .map(|entry| ProviderEntry {
+                name: entry.name,
+                source: match entry.source {
+                    ProviderSource::BuiltIn { provider, settings } => {
+                        ProviderSource::BuiltIn { provider, settings }
+                    }
+                    ProviderSource::ToolEndpoint(endpoint) => {
+                        ProviderSource::ToolEndpoint(endpoint.map_secret(&mut convert))
+                    }
+                },
+                trust: entry.trust,
+                required: entry.required,
+                tools: entry.tools,
+                default_label: entry.default_label,
+                mediator: entry.mediator,
+                destination: entry.destination,
+            })
+            .collect();
+        Profile {
+            instructions: self.instructions,
+            model: self.model,
+            limits: self.limits,
+            ceiling: self.ceiling,
+            enforcement: self.enforcement,
+            context_replacement: self.context_replacement,
+            providers,
+            loop_tools: self.loop_tools,
+            child_profiles: self.child_profiles,
+            mounts: self.mounts,
+            working_directory: self.working_directory,
+            network: self.network,
+            skills: self.skills,
+            owes: self.owes,
+            owed_reminders: self.owed_reminders,
+            attachments: self.attachments,
+            idle_ms: self.idle_ms,
+            pending_ms: self.pending_ms,
+        }
+    }
 }
 
 /// The named profiles `serve` reads from a file (RUN-13).

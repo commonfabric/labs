@@ -30,7 +30,8 @@
           "trust": "labeled-by-origin",
           "required": true,
           "tools": [
-            "fetch"
+            "fetch",
+            "submit_form"
           ],
           "destination": {
             "kind": "open-internet"
@@ -44,7 +45,7 @@
                 "loopback": "127.0.0.1:7801"
               },
               "secret": {
-                "digest": "5555555555555555555555555555555555555555555555555555555555555555"
+                "value": "example-browser-secret-not-a-real-one"
               }
             }
           },
@@ -58,6 +59,9 @@
             "site": "example.com"
           }
         }
+      ],
+      "loop_tools": [
+        "finish"
       ],
       "working_directory": "/",
       "network": {

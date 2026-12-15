@@ -1,5 +1,5 @@
 {
-  "follow": "req_4",
+  "follow": "req_3",
   "event": {
     "id": "evt_0010",
     "session": "ses_7f3a",
@@ -26,7 +26,7 @@
             "state": "ok"
           },
           "view": {
-            "text": "Today's breads: h_k3v9 and rye.",
+            "text": "Today's breads: h_k3v9 and rye. Your open order is h_p2m4.",
             "fields": {
               "count": 2,
               "first": "h_k3v9"
@@ -44,8 +44,8 @@
             }
           }
         },
-        "started": 1797238804000,
-        "ended": 1797238804400
+        "started": 1797238809400,
+        "ended": 1797238809900
       }
     }
   }

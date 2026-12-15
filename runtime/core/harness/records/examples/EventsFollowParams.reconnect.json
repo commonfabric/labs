@@ -1,14 +1,4 @@
 {
   "session": "ses_7f3a",
-  "from": 16,
-  "ceiling": {
-    "confidentiality": [
-      [
-        {
-          "user": "did:key:z6MkAda"
-        }
-      ]
-    ],
-    "integrity": []
-  }
+  "from": 20
 }

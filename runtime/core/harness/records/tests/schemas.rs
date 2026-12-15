@@ -11,11 +11,13 @@ use std::{
     path::PathBuf,
 };
 
+use commonfabric_core_address as address;
 use commonfabric_core_kernel as kernel;
 use harness_records::{
     BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, Event, INDEX_FILE, Label, METHODS, Message,
-    Profile, PromptEvidence, PromptRole, RECORDS, Request, SentEvent, ShownEvent, Snapshot,
-    WithheldEvent, bundle, index, label::KERNEL_FORMS, reencode,
+    Profile, PromptEvidence, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS, Request, RunOutcome,
+    SecretDigest, SentEvent, SentReport, SentRunOutcome, ShownEvent, Snapshot, TerminalReport,
+    WithheldEvent, WorkerResult, bundle, index, label::KERNEL_FORMS, reencode, schema_revisions,
 };
 use serde_json::{Value, json};
 use support::{Marks, Validator};
@@ -141,24 +143,31 @@ fn t_run_8_every_example_validates_decodes_and_encodes_back_equal() {
 fn t_run_8_each_result_of_an_example_connection_is_its_methods_result() {
     let bundle = committed(BUNDLE_FILE);
     let validator = Validator { bundle: &bundle };
+    // A request identifier is one connection's, so the pairs are a file's.
     let mut methods = BTreeMap::new();
-    let mut results = 0;
+    let mut answered = BTreeSet::new();
     for (schema, file, text) in examples() {
         if schema != "Message" {
             continue;
         }
+        let connection = file.split(':').next().unwrap().to_string();
         match serde_json::from_str::<Message>(&text).unwrap() {
             Message::Request(request) => {
-                methods.insert(request.id.clone(), request.method.clone());
+                let known =
+                    methods.insert((connection, request.id.clone()), request.method.clone());
+                assert!(known.is_none(), "{file} repeats a request identifier");
             }
             Message::Response(response) => {
+                let method = methods
+                    .get(&(connection, response.id.clone()))
+                    .unwrap_or_else(|| panic!("{file} is the response to no request before it"));
                 let Ok(result) = &response.result else {
                     continue;
                 };
-                let method = methods
-                    .get(&response.id)
-                    .unwrap_or_else(|| panic!("{file} is the response to no request before it"));
-                let method = METHODS.iter().find(|known| known.name == method).unwrap();
+                let method = METHODS
+                    .iter()
+                    .find(|known| known.name == method)
+                    .unwrap_or_else(|| panic!("{file} is a result of the unlisted `{method}`"));
                 let document: Value = serde_json::from_str(result.text()).unwrap();
                 validator
                     .check(method.result, &document)
@@ -169,14 +178,14 @@ fn t_run_8_each_result_of_an_example_connection_is_its_methods_result() {
                     .unwrap_or_else(|error| panic!("{file} read as `{}`: {error}", method.result));
                 let encoded: Value = serde_json::from_str(&encoded).unwrap();
                 assert_eq!(encoded, document, "{file}");
-                results += 1;
+                answered.insert(method.name);
             }
             _ => {}
         }
     }
+    let listed: BTreeSet<&str> = METHODS.iter().map(|method| method.name).collect();
     assert_eq!(
-        results,
-        METHODS.len(),
+        answered, listed,
         "the examples hold a result of every method"
     );
 }
@@ -534,7 +543,10 @@ fn t_run_14_a_profile_with_a_field_outside_its_schema_is_refused() {
         "/providers/0",
         "/providers/0/source/built_in",
         "/providers/1/source/tool_endpoint",
+        "/providers/1/source/tool_endpoint/secret",
         "/providers/1/destination",
+        "/owes/0/result",
+        "/owes/1/receipt",
         "/attachments",
     ] {
         let mut changed = profile.clone();
@@ -573,9 +585,12 @@ fn decodes(schema: &str, text: &str) -> Result<(), String> {
         },
         _ => None,
     };
-    request.map_or(Ok(()), |request| {
-        request.call().map(drop).map_err(|error| error.to_string())
-    })
+    // A request of a method the protocol does not list decodes: its reader
+    // responds with the class `unsupported` (RUN-6).
+    match request.map(|request| request.call()) {
+        Some(Err(CallError::Params(error))) => Err(error.to_string()),
+        _ => Ok(()),
+    }
 }
 
 /// The JSON Pointer of every object in `value`.
@@ -648,6 +663,34 @@ fn t_run_8_a_request_of_an_unknown_method_decodes_to_its_identifier() {
     assert!(
         matches!(request.call(), Err(CallError::UnknownMethod(method)) if method == "session.fork")
     );
+
+    // The schema admits the request too, as a request and as a message, so
+    // a reader that checks against it can respond with `unsupported`.
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    let unlisted = example("Request.unknown-method.json");
+    assert!(
+        !METHODS
+            .iter()
+            .any(|method| unlisted["method"] == method.name)
+    );
+    for schema in ["Request", "Message"] {
+        validator.check(schema, &unlisted).unwrap();
+        // The parameters of a method the protocol lists are that method's
+        // all the same, and a method is a string.
+        for (method, params) in [
+            (json!("turn.start"), json!({})),
+            (json!("events.stop"), json!({ "session": "ses_7f3a" })),
+            (json!(7), json!({})),
+            (json!("session.fork"), json!("ses_7f3a")),
+        ] {
+            let request = json!({ "id": "r-9", "method": method, "params": params });
+            assert!(
+                validator.check(schema, &request).is_err(),
+                "a `{schema}` admits {request}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -884,6 +927,10 @@ const STORED_ONLY: &[&str] = &[
     "CallResource",
     "Resource",
     "Snapshot",
+    "SnapshotProfile",
+    "SnapshotProviderEntry",
+    "SnapshotProviderSource",
+    "SnapshotToolEndpoint",
     "TranscriptEntry",
     "UsageLedger",
 ];
@@ -927,10 +974,11 @@ fn t_run_6_no_message_of_the_control_protocol_can_hold_what_an_export_alone_hold
     // stored failure, which has the operator's detail (AGENT-14).
     for name in [
         "Profile",
+        "ProviderEntry",
+        "ProviderSource",
         "Mount",
         "ToolEndpoint",
         "EndpointAddress",
-        "Secret",
         "PromptEvidence",
         "Failure",
         "RunOutcome",
@@ -1003,4 +1051,972 @@ fn t_run_6_a_sent_report_cannot_say_how_a_resource_is_found() {
         .map(String::as_str)
         .collect();
     assert_eq!(members, ["kind", "removal", "retention"]);
+}
+
+//
+// Presence, bounds, and the two forms of a secret
+//
+
+/// The documents of the examples of `schema`, each with its file.
+fn documents(schema: &str) -> Vec<(String, Value)> {
+    examples()
+        .into_iter()
+        .filter(|(name, _, _)| name == schema)
+        .map(|(_, file, text)| (file, serde_json::from_str(&text).unwrap()))
+        .collect()
+}
+
+/// The first stored event of the examples that has a member at `pointer`.
+fn event_with(pointer: &str) -> Value {
+    stored_events()
+        .into_iter()
+        .map(|(_, event)| event)
+        .find(|event| event.pointer(pointer).is_some())
+        .unwrap_or_else(|| panic!("no example event has {pointer}"))
+}
+
+/// `document` with the member at `pointer` replaced by `value`.
+fn replaced(document: &Value, pointer: &str, value: Value) -> Value {
+    let mut changed = document.clone();
+    *changed
+        .pointer_mut(pointer)
+        .unwrap_or_else(|| panic!("nothing is at {pointer}")) = value;
+    changed
+}
+
+/// Whether the schema and the decoder of `schema` both admit `document`.
+/// They agree on every document a test hands this.
+fn admitted(validator: &Validator, schema: &str, document: &Value) -> bool {
+    let valid = validator.check(schema, document).is_ok();
+    let decoded = decodes(schema, &document.to_string());
+    assert_eq!(
+        valid,
+        decoded.is_ok(),
+        "the schema and the decoder of `{schema}` disagree on {document}: {decoded:?}"
+    );
+    valid
+}
+
+#[test]
+fn t_run_8_a_result_of_null_is_kept_apart_from_no_result() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    let completed = event_with("/body/report/outcome/result");
+    let event: Event = serde_json::from_value(completed.clone()).unwrap();
+    let sent = serde_json::to_value(ShownEvent::from(&event)).unwrap();
+
+    // Every optional member that holds any JSON value.
+    let members = [
+        (
+            "TerminalReport",
+            example("TerminalReport.completed.json"),
+            "/outcome/result",
+        ),
+        ("Event", completed, "/body/report/outcome/result"),
+        ("SentEvent", sent, "/body/report/outcome/result"),
+        (
+            "WorkerResult",
+            example("WorkerResult.request.json"),
+            "/result",
+        ),
+        (
+            "Event",
+            event_with("/body/raw/continuation"),
+            "/body/raw/continuation",
+        ),
+        (
+            "Event",
+            event_with("/body/record/outcome/view/fields"),
+            "/body/record/outcome/view/fields",
+        ),
+        (
+            "ToolOutcome",
+            example("ToolOutcome.ok.json"),
+            "/view/fields",
+        ),
+        (
+            "CapabilityDescription",
+            example("CapabilityDescription.profile.json"),
+            "/profile/child_profiles/0/return_schema",
+        ),
+    ];
+    for (schema, document, pointer) in members {
+        let null = replaced(&document, pointer, Value::Null);
+        let (holder, member) = pointer.rsplit_once('/').unwrap();
+        let mut absent = document.clone();
+        let object = absent.pointer_mut(holder).unwrap().as_object_mut().unwrap();
+        object.remove(member).unwrap();
+        for changed in [null, absent] {
+            validator
+                .check(schema, &changed)
+                .unwrap_or_else(|refusal| panic!("{schema} {pointer}: {refusal}"));
+            let encoded = reencode(schema, &changed.to_string()).unwrap();
+            let encoded: Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(encoded, changed, "{schema} {pointer}");
+        }
+    }
+
+    let report = replaced(
+        &example("TerminalReport.completed.json"),
+        "/outcome/result",
+        Value::Null,
+    );
+    let report: TerminalReport = serde_json::from_value(report).unwrap();
+    assert!(matches!(
+        report.outcome,
+        RunOutcome::Completed {
+            result: Some(Value::Null),
+            ..
+        }
+    ));
+    assert!(matches!(
+        SentReport::from(&report).outcome,
+        SentRunOutcome::Completed {
+            result: Some(Value::Null),
+            ..
+        }
+    ));
+    let null: WorkerResult =
+        serde_json::from_value(example("WorkerResult.null-result.json")).unwrap();
+    assert_eq!(null.result, Some(Value::Null));
+    let none: WorkerResult =
+        serde_json::from_value(example("WorkerResult.superseded.json")).unwrap();
+    assert_eq!(none.result, None);
+}
+
+/// Calls `visit` with `value` and with every value inside it.
+fn each_value(value: &Value, visit: &mut dyn FnMut(&Value)) {
+    visit(value);
+    match value {
+        Value::Object(object) => object.values().for_each(|member| each_value(member, visit)),
+        Value::Array(items) => items.iter().for_each(|item| each_value(item, visit)),
+        _ => {}
+    }
+}
+
+#[test]
+fn t_run_14_a_snapshot_holds_the_digest_of_a_secret_and_never_the_secret() {
+    const SECRET: &str = "/providers/1/source/tool_endpoint/secret";
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    let snapshot = example("Snapshot.session.json");
+    let profile = example("Profile.assistant.json");
+    let in_snapshot = format!("/profile{SECRET}");
+    let digest = snapshot.pointer(&in_snapshot).unwrap()["digest"].clone();
+    assert!(admitted(&validator, "Snapshot", &snapshot));
+    assert!(admitted(&validator, "Profile", &profile));
+
+    // A snapshot refuses the secret, alone and beside its digest.
+    for secret in [
+        json!({ "value": "example-secret" }),
+        json!({ "digest": digest, "value": "example-secret" }),
+        json!("example-secret"),
+    ] {
+        let changed = replaced(&snapshot, &in_snapshot, secret);
+        assert!(!admitted(&validator, "Snapshot", &changed), "{changed}");
+    }
+    // A profile states the secret, and a digest is not one.
+    assert!(profile.pointer(SECRET).unwrap()["value"].is_string());
+    let changed = replaced(&profile, SECRET, json!({ "digest": digest }));
+    assert!(!admitted(&validator, "Profile", &changed));
+
+    // The profile of the snapshot is the profile with each secret digested.
+    let digest: SecretDigest = serde_json::from_value(json!({ "digest": digest })).unwrap();
+    let opened: Profile = serde_json::from_value(profile).unwrap();
+    let stored = opened.map_secrets(|_| digest.clone());
+    assert_eq!(serde_json::to_value(stored).unwrap(), snapshot["profile"]);
+
+    // Nothing that is stored, exported, or sent by the harness reaches a
+    // definition that holds a secret, and each `secret` member any of them
+    // reaches admits a digest and nothing else.
+    let index = committed(INDEX_FILE);
+    let mut roots = vec![
+        "SessionRemoval",
+        "WorkerClaim",
+        "WorkerResult",
+        "EventFrame",
+        "NoticeFrame",
+        "ProtocolError",
+    ];
+    let files = index["export_files"].as_array().unwrap();
+    roots.extend(files.iter().filter_map(|file| file["schema"].as_str()));
+    let methods = index["methods"].as_array().unwrap();
+    roots.extend(
+        methods
+            .iter()
+            .map(|method| method["result"].as_str().unwrap()),
+    );
+    let reached = reachable(&bundle, &roots);
+    for name in [
+        "Profile",
+        "ProfileSet",
+        "ProviderEntry",
+        "ProviderSource",
+        "ToolEndpoint",
+        "ConnectParams",
+        "ConnectionSecret",
+        "SessionOpenParams",
+    ] {
+        assert!(
+            bundle["$defs"].get(name).is_some(),
+            "{name} is not a definition"
+        );
+        assert!(
+            !reached.contains(name),
+            "a stored or sent record can hold a `{name}`"
+        );
+    }
+    let mut secrets = 0;
+    for name in &reached {
+        each_value(&bundle["$defs"][name], &mut |schema| {
+            let Some(secret) = schema.pointer("/properties/secret") else {
+                return;
+            };
+            assert_eq!(secret["properties"].as_object().unwrap().len(), 1, "{name}");
+            assert!(secret["properties"]["digest"].is_object(), "{name}");
+            assert_eq!(secret["required"], json!(["digest"]), "{name}");
+            assert_eq!(secret["additionalProperties"], json!(false), "{name}");
+            secrets += 1;
+        });
+    }
+    assert_eq!(
+        secrets, 1,
+        "the snapshot's tool endpoint holds the one digest"
+    );
+}
+
+#[test]
+fn t_run_8_a_number_outside_its_documented_bound_is_refused() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+
+    // A share is greater than 0 and at most 1.
+    let profile = example("Profile.assistant.json");
+    let share = "/context_replacement/share";
+    assert!(profile.pointer(share).is_some());
+    for (value, within) in [
+        (json!(0.8), true),
+        (json!(1), true),
+        (json!(1.0), true),
+        (json!(0.000001), true),
+        (json!(0), false),
+        (json!(0.0), false),
+        (json!(-0.5), false),
+        (json!(1.000001), false),
+        (json!(80), false),
+    ] {
+        let changed = replaced(&profile, share, value.clone());
+        assert_eq!(admitted(&validator, "Profile", &changed), within, "{value}");
+    }
+
+    // A step and an attempt's number are counted from 1.
+    let attempt = event_with("/body/step");
+    for pointer in ["/body/step", "/body/number"] {
+        for (value, within) in [(json!(1), true), (json!(7), true), (json!(0), false)] {
+            let changed = replaced(&attempt, pointer, value.clone());
+            assert_eq!(
+                admitted(&validator, "Event", &changed),
+                within,
+                "{pointer} {value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn t_run_8_what_a_profile_also_holds_tolerates_a_new_member_outside_one() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    for (schema, file, pointer) in [
+        (
+            "ToolDescriptor",
+            "ToolDescriptor.confirm-order.json",
+            "/owes/0/receipt",
+        ),
+        ("Failure", "Failure.limit.json", "/owed/0/result"),
+        ("Failure", "Failure.limit.json", "/owed/1/receipt"),
+        (
+            "Snapshot",
+            "Snapshot.session.json",
+            "/providers/1/tools/1/owes/0/receipt",
+        ),
+        (
+            "CapabilityDescription",
+            "CapabilityDescription.profile.json",
+            "/profile/context_replacement",
+        ),
+        (
+            "CapabilityDescription",
+            "CapabilityDescription.profile.json",
+            "/profile/child_profiles/0/network",
+        ),
+        (
+            "CapabilityDescription",
+            "CapabilityDescription.profile.json",
+            "/profile/child_profiles/0/limits",
+        ),
+        (
+            "CapabilityDescription",
+            "CapabilityDescription.profile.json",
+            "/profile/child_profiles/0/limits/cost",
+        ),
+    ] {
+        let mut changed = example(file);
+        let owed = changed
+            .pointer_mut(pointer)
+            .unwrap_or_else(|| panic!("{file} has nothing at {pointer}"));
+        owed.as_object_mut()
+            .unwrap()
+            .insert("x_not_in_any_schema".into(), json!(true));
+        assert!(admitted(&validator, schema, &changed), "{file} {pointer}");
+    }
+
+    // Outside a profile and a label, the one object a schema closes is that
+    // of an externally tagged variant, which has the variant's name as its
+    // one member.
+    let index = committed(INDEX_FILE);
+    let mut pending: Vec<String> = index["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| text(&record["name"]).to_string())
+        .filter(|name| name != "Profile" && name != "ProfileSet")
+        .collect();
+    let mut visited = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        let inside = ["Profile", "SnapshotProfile"].contains(&name.as_str())
+            || KERNEL_FORMS.contains(&name.as_str());
+        if inside || visited.contains(&name) {
+            continue;
+        }
+        each_value(&bundle["$defs"][&name], &mut |schema| {
+            if let Some(reference) = schema.get("$ref") {
+                pending.push(text(reference).strip_prefix("#/$defs/").unwrap().into());
+            }
+            if schema.get("additionalProperties") == Some(&json!(false)) {
+                let members = schema["properties"]
+                    .as_object()
+                    .map_or(0, |members| members.len());
+                let required = schema["required"].as_array().map_or(0, Vec::len);
+                assert_eq!((members, required), (1, 1), "{name} closes {schema}");
+            }
+        });
+        visited.insert(name);
+    }
+    assert!(visited.contains("Owed") && visited.contains("DescribedLimits"));
+    // The same member inside the profile a snapshot holds is refused, as it
+    // is in a profile (RUN-14).
+    let mut changed = example("Snapshot.session.json");
+    let owed = changed.pointer_mut("/profile/owes/1/receipt").unwrap();
+    owed.as_object_mut()
+        .unwrap()
+        .insert("x_not_in_any_schema".into(), json!(true));
+    assert!(!admitted(&validator, "Snapshot", &changed));
+}
+
+//
+// The examples agree with each other
+//
+
+#[test]
+fn t_run_8_an_example_capability_description_lists_what_the_crate_defines() {
+    let schemas = serde_json::to_value(schema_revisions()).unwrap();
+    let methods: Vec<&str> = METHODS.iter().map(|method| method.name).collect();
+    let mut descriptions: Vec<(String, Value)> = documents("CapabilityDescription");
+    for (file, message) in documents("Message") {
+        if message.pointer("/result/schema/name") == Some(&json!("CapabilityDescription")) {
+            descriptions.push((file, message["result"].clone()));
+        }
+    }
+    assert!(descriptions.len() >= 3);
+    for (file, description) in descriptions {
+        assert_eq!(description["schemas"], schemas, "{file}");
+        assert_eq!(description["methods"], json!(methods), "{file}");
+        assert_eq!(
+            description["repeatable_profile_fields"],
+            json!(REPEATABLE_PROFILE_FIELDS),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn t_run_8_every_address_of_an_example_is_one_the_address_parser_reads() {
+    let (mut addresses, mut spaces) = (0, 0);
+    for (_, file, text) in examples() {
+        let document: Value = serde_json::from_str(&text).unwrap();
+        each_value(&document, &mut |value| {
+            let Some(text) = value.as_str() else { return };
+            if text.starts_with("cf://") {
+                assert!(address::parse_strict(text).is_ok(), "{file}: {text}");
+                addresses += 1;
+            }
+            if text.starts_with("did:peer:") {
+                let written = format!("cf://bakery.example/{text}");
+                assert!(address::parse_strict(&written).is_ok(), "{file}: {text}");
+                spaces += 1;
+            }
+        });
+    }
+    assert!(addresses > 0 && spaces > 0);
+}
+
+/// The stored events of the examples by session, each session's in the
+/// order of its file.
+fn sessions() -> BTreeMap<String, Vec<Value>> {
+    let mut sessions: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for (file, event) in stored_events() {
+        // `Event.turn-started.json` repeats an event of a session's file.
+        if file.contains(".jsonl:") {
+            let session = event["session"].as_str().unwrap().to_string();
+            sessions.entry(session).or_default().push(event);
+        }
+    }
+    sessions
+}
+
+fn text(value: &Value) -> &str {
+    value
+        .as_str()
+        .unwrap_or_else(|| panic!("{value} is not a string"))
+}
+
+fn number(value: &Value) -> u64 {
+    value
+        .as_u64()
+        .unwrap_or_else(|| panic!("{value} is not a count or a time"))
+}
+
+#[test]
+fn t_run_8_the_example_events_of_a_session_are_in_order() {
+    let sessions = sessions();
+    assert!(sessions.len() >= 3);
+    let mut reports = Vec::new();
+    for (session, events) in &sessions {
+        let mut ids = BTreeSet::new();
+        let mut turns = BTreeMap::new();
+        for (index, event) in events.iter().enumerate() {
+            let place = format!("{session} at {index}");
+            assert_eq!(number(&event["position"]), index as u64, "{place}");
+            assert!(ids.insert(event["id"].as_str().unwrap()), "{place}");
+            let time = number(&event["time"]);
+            if index > 0 {
+                assert!(number(&events[index - 1]["time"]) <= time, "{place}");
+            }
+            let body = &event["body"];
+            // Whatever an event records ended before the event was recorded.
+            let spans = match event["kind"].as_str().unwrap() {
+                "turn-started" => {
+                    turns.insert(text(&body["run"]), time);
+                    None
+                }
+                "model-attempt" => Some(body),
+                "tool-call-outcome" => Some(&body["record"]),
+                "run-completed" | "run-failed" | "run-cancelled" => {
+                    let report = &body["report"];
+                    assert_eq!(report["session"], event["session"], "{place}");
+                    assert_eq!(report["run"], event["run"], "{place}");
+                    assert_eq!(report["turn"], event["turn"], "{place}");
+                    let started = turns
+                        .get(text(&report["run"]))
+                        .unwrap_or_else(|| panic!("{place}: the run has no `turn-started`"));
+                    assert_eq!(number(&report["started"]), *started, "{place}");
+                    reports.push(report.clone());
+                    Some(report)
+                }
+                _ => None,
+            };
+            if let Some(span) = spans {
+                let (started, ended) = (number(&span["started"]), number(&span["ended"]));
+                assert!(started <= ended && ended <= time, "{place}");
+            }
+        }
+    }
+
+    // A report that is an example of its own is the report of an event.
+    for (file, report) in documents("TerminalReport") {
+        assert!(
+            reports.contains(&report),
+            "{file} is the report of no event"
+        );
+    }
+    // An entry of a transcript is read from the event at its position.
+    let entries = documents("TranscriptEntry");
+    assert!(entries.len() >= 4);
+    for (file, entry) in entries {
+        let session = entry["session"].as_str().unwrap();
+        let event = &sessions[session][number(&entry["position"]) as usize];
+        assert_eq!(entry["time"], event["time"], "{file}");
+        assert_eq!(entry.get("run"), event.get("run"), "{file}");
+    }
+}
+
+/// Checks that `events` are sent events at the positions from `from` on, and
+/// returns the position after the last.
+fn contiguous(events: &[Value], from: u64, place: &str) -> u64 {
+    let mut next = from;
+    for event in events {
+        assert_eq!(number(&event["position"]), next, "{place}");
+        next += 1;
+    }
+    next
+}
+
+#[test]
+fn t_run_8_an_example_page_of_events_ends_where_the_next_begins() {
+    let results = documents("EventsReadResult");
+    assert!(!results.is_empty());
+    for (file, result) in results {
+        let events = result["events"].as_array().unwrap();
+        let from = number(&events[0]["position"]);
+        assert_eq!(
+            number(&result["next"]),
+            contiguous(events, from, &file),
+            "{file}"
+        );
+    }
+}
+
+/// A follow of an example connection: its session and the position its next
+/// event has.
+struct Follow {
+    session: Value,
+    next: u64,
+}
+
+#[test]
+fn t_run_8_an_example_connection_reads_and_follows_in_order() {
+    let mut connections: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
+    for (file, message) in documents("Message") {
+        let connection = file.split(':').next().unwrap().to_string();
+        connections
+            .entry(connection)
+            .or_default()
+            .push((file, message));
+    }
+    assert!(connections.len() >= 2);
+    let (mut frames, mut pages, mut states, mut stops) = (0, 0, 0, 0);
+    for messages in connections.values() {
+        let mut requests: BTreeMap<&str, &Value> = BTreeMap::new();
+        let mut follows: BTreeMap<&str, Follow> = BTreeMap::new();
+        // What the frames sent so far say of each session: the position
+        // after the last, the run's status, and the state of each call's
+        // last outcome.
+        let mut sent: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut statuses: BTreeMap<&str, &Value> = BTreeMap::new();
+        let mut outcomes: BTreeMap<&str, &Value> = BTreeMap::new();
+        for (file, message) in messages {
+            if message.get("method").is_some() {
+                requests.insert(message["id"].as_str().unwrap(), message);
+                continue;
+            }
+            if let Some(event) = message.get("event") {
+                let follow = follows
+                    .get_mut(message["follow"].as_str().unwrap())
+                    .unwrap_or_else(|| panic!("{file} is sent for no follow in progress"));
+                assert_eq!(event["session"], follow.session, "{file}");
+                assert_eq!(number(&event["position"]), follow.next, "{file}");
+                follow.next += 1;
+                sent.insert(text(&event["session"]), follow.next);
+                match event["kind"].as_str().unwrap() {
+                    _ if event.get("withheld").is_some() => {}
+                    "status-changed" => {
+                        statuses.insert(text(&event["session"]), &event["body"]["status"]);
+                    }
+                    "tool-call-outcome" => {
+                        let record = &event["body"]["record"];
+                        outcomes.insert(text(&record["call"]), &record["outcome"]["disposition"]);
+                    }
+                    _ => {}
+                }
+                frames += 1;
+                continue;
+            }
+            if let Some(notice) = message.get("notice") {
+                let follow = follows
+                    .get(message["follow"].as_str().unwrap())
+                    .unwrap_or_else(|| panic!("{file} is sent for no follow in progress"));
+                assert_eq!(notice["session"], follow.session, "{file}");
+                continue;
+            }
+            let id = message["id"].as_str().unwrap();
+            let request = requests
+                .get(id)
+                .unwrap_or_else(|| panic!("{file} is the response to no request before it"));
+            let Some(result) = message.get("result") else {
+                continue;
+            };
+            let params = &request["params"];
+            match request["method"].as_str().unwrap() {
+                "events.follow" => {
+                    let follow = Follow {
+                        session: params["session"].clone(),
+                        next: number(&params["from"]),
+                    };
+                    follows.insert(id, follow);
+                }
+                "events.stop" => {
+                    let follow = follows
+                        .remove(params["follow"].as_str().unwrap())
+                        .unwrap_or_else(|| panic!("{file} stops no follow in progress"));
+                    assert_eq!(number(&result["next"]), follow.next, "{file}");
+                    stops += 1;
+                }
+                "events.read" => {
+                    let events = result["events"].as_array().unwrap();
+                    let next = contiguous(events, number(&params["from"]), file);
+                    assert_eq!(number(&result["next"]), next, "{file}");
+                    if let Some(limit) = params.get("limit") {
+                        assert!(events.len() as u64 <= number(limit), "{file}");
+                    }
+                    for event in events {
+                        assert_eq!(event["session"], params["session"], "{file}");
+                    }
+                    pages += 1;
+                }
+                "session.open" | "session.get" | "session.close" => {
+                    // The state is the session's when the request was
+                    // handled, which is no earlier than the last frame.
+                    let state = &result["session"];
+                    let session = text(&state["session"]);
+                    if let Some(next) = sent.get(session) {
+                        assert!(number(&state["next_position"]) >= *next, "{file}");
+                    }
+                    if let Some(status) = statuses.get(session) {
+                        assert_eq!(&state["run"]["status"], *status, "{file}");
+                    }
+                    let calls = state["run"]["calls"].as_array();
+                    for call in calls.into_iter().flatten() {
+                        // A call in flight has no outcome, or a pending one.
+                        if let Some(disposition) = outcomes.get(text(&call["call"])) {
+                            assert_eq!(disposition["state"], "pending", "{file}");
+                            assert_eq!(call["pending"], disposition["on"], "{file}");
+                        }
+                    }
+                    states += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            follows.is_empty(),
+            "a connection's last message leaves a follow in progress"
+        );
+    }
+    assert!(frames > 40 && pages > 0 && states >= 4 && stops >= 2);
+}
+
+/// Every tool outcome of the examples as a provider returns it.
+fn tool_outcomes() -> Vec<(String, Value)> {
+    let mut outcomes = documents("ToolOutcome");
+    for (file, event) in stored_events() {
+        if let Some(outcome) = event.pointer("/body/raw/outcome") {
+            outcomes.push((file, outcome.clone()));
+        }
+    }
+    outcomes
+}
+
+#[test]
+fn t_run_8_an_example_outcome_names_every_referent_it_lists() {
+    let mut listed = 0;
+    for (file, outcome) in tool_outcomes() {
+        let count = outcome["referents"].as_array().map_or(0, Vec::len) as u64;
+        let view = &outcome["view"];
+        let mut named = BTreeSet::new();
+        for span in view["text"].as_array().into_iter().flatten() {
+            if let Some(referent) = span.get("referent") {
+                named.insert(number(referent));
+            }
+        }
+        for field in view["field_referents"].as_array().into_iter().flatten() {
+            let pointer = field["pointer"].as_str().unwrap();
+            assert!(
+                view["fields"].pointer(pointer).is_some(),
+                "{file}: {pointer}"
+            );
+            named.insert(number(&field["referent"]));
+        }
+        let all: BTreeSet<u64> = (0..count).collect();
+        assert_eq!(named, all, "{file}");
+        listed += count;
+    }
+    assert!(listed >= 4);
+}
+
+#[test]
+fn t_run_14_an_example_snapshot_describes_every_tool_it_offers() {
+    let snapshots = documents("Snapshot");
+    assert!(snapshots.len() >= 2);
+    for (file, snapshot) in snapshots {
+        let profile = &snapshot["profile"];
+        let entries = profile["providers"].as_array().unwrap();
+        let mut offered = BTreeSet::new();
+        for provider in snapshot["providers"].as_array().unwrap() {
+            let entry = entries
+                .iter()
+                .find(|entry| entry["name"] == provider["name"])
+                .unwrap_or_else(|| panic!("{file}: the profile has no {}", provider["name"]));
+            if provider["state"]["state"] != "opened" {
+                // Only a provider that is not required may be left out.
+                assert_eq!(entry["required"], false, "{file}");
+                assert!(provider.get("tools").is_none(), "{file}");
+                continue;
+            }
+            // Every tool the profile allows of an opened provider has a
+            // descriptor (RUN-14).
+            let described: BTreeSet<&str> = provider["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|descriptor| text(&descriptor["name"]))
+                .collect();
+            for tool in entry["tools"].as_array().unwrap().iter().map(text) {
+                assert!(described.contains(tool), "{file}: no descriptor of {tool}");
+                offered.insert(tool);
+            }
+        }
+        assert_eq!(
+            snapshot["providers"].as_array().unwrap().len(),
+            entries.len(),
+            "{file}"
+        );
+        // The tools of the session are those and the profile's loop tools.
+        let loop_tools = profile["loop_tools"].as_array();
+        offered.extend(loop_tools.into_iter().flatten().map(text));
+        let tools: BTreeSet<&str> = snapshot["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(text)
+            .collect();
+        assert_eq!(tools, offered, "{file}");
+        assert_eq!(
+            tools.len(),
+            snapshot["tools"].as_array().unwrap().len(),
+            "{file}"
+        );
+    }
+}
+
+/// The total over usage records (AGENT-23): counters summed for each source
+/// apart, and a cost only where every record has one that can be added.
+fn usage_total(records: &[&Value]) -> Value {
+    let mut sources: Vec<(Value, u64, BTreeMap<String, u64>)> = Vec::new();
+    for record in records {
+        let source = &record["source"];
+        let key = match source["kind"].as_str().unwrap() {
+            "attempt" => json!({ "adapter": source["adapter"] }),
+            "call" => json!({ "provider": source["provider"] }),
+            kind => panic!("{kind} is no kind of usage source"),
+        };
+        let index = sources
+            .iter()
+            .position(|(known, _, _)| *known == key)
+            .unwrap_or_else(|| {
+                sources.push((key, 0, BTreeMap::new()));
+                sources.len() - 1
+            });
+        sources[index].1 += 1;
+        for (counter, value) in record["usage"]["tokens"].as_object().unwrap() {
+            *sources[index].2.entry(counter.clone()).or_default() += number(value);
+        }
+    }
+    let cost = |member: &str, same: &[&str]| {
+        let costs: Vec<&Value> = records
+            .iter()
+            .map(|record| &record["usage"][member])
+            .collect();
+        let Some(first) = costs.first() else {
+            return json!({ "absent": "no-records" });
+        };
+        if costs.iter().any(|cost| cost.is_null()) {
+            return json!({ "absent": "incomplete-coverage" });
+        }
+        if costs
+            .iter()
+            .any(|cost| same.iter().any(|name| cost[name] != first[name]))
+        {
+            return json!({ "absent": "incompatible" });
+        }
+        let mut total = (*first).clone();
+        let amount: f64 = costs
+            .iter()
+            .map(|cost| cost["amount"].as_f64().unwrap())
+            .sum();
+        total["amount"] = json!(amount);
+        json!({ "total": total })
+    };
+    let mut total = json!({
+        "records": records.len(),
+        "reported_cost": cost("reported_cost", &["currency"]),
+        "estimated_cost":
+            cost("estimated_cost", &["currency", "price_table", "price_table_version"]),
+    });
+    if !sources.is_empty() {
+        total["tokens"] = sources
+            .into_iter()
+            .map(|(source, records, tokens)| {
+                json!({ "source": source, "records": records, "tokens": tokens })
+            })
+            .collect();
+    }
+    total
+}
+
+/// Whether two documents are equal, with amounts compared as the sums of
+/// decimal fractions they are.
+fn same_amounts(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => {
+            (left.as_f64().unwrap() - right.as_f64().unwrap()).abs() < 1e-9
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_amounts(left, right))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(name, member)| {
+                    right
+                        .get(name)
+                        .is_some_and(|other| same_amounts(member, other))
+                })
+        }
+        _ => left == right,
+    }
+}
+
+#[test]
+fn t_run_8_the_totals_of_an_example_ledger_are_those_of_its_records() {
+    let sessions = sessions();
+    // The run of each ledger, by its session and its identifier.
+    let key = |session: &Value, run: &Value| (text(session).to_string(), text(run).to_string());
+    let mut runs: BTreeMap<(String, String), Value> = BTreeMap::new();
+    for (_, ledger) in documents("UsageLedger") {
+        for run in ledger["runs"].as_array().unwrap() {
+            runs.insert(key(&ledger["session"], &run["run"]), run.clone());
+        }
+    }
+    assert!(runs.len() >= 4);
+    let mut with_children = 0;
+    for ((session, run), entry) in &runs {
+        let place = format!("{session} {run}");
+        let events = &sessions[session];
+        let of_run = |kind: &str| -> Vec<&Value> {
+            events
+                .iter()
+                .filter(|event| event["kind"] == kind && event["run"] == **run)
+                .collect()
+        };
+        // The ledger holds the usage the run's events recorded, in order.
+        let recorded: Vec<&Value> = of_run("usage").iter().map(|event| &event["body"]).collect();
+        let records: Vec<&Value> = entry["records"].as_array().unwrap().iter().collect();
+        assert_eq!(records, recorded, "{place}");
+
+        let kind = |kind: &str| -> Vec<&Value> {
+            let of_kind = records
+                .iter()
+                .filter(|record| record["source"]["kind"] == kind);
+            of_kind.copied().collect()
+        };
+        let totals = &entry["totals"];
+        let direct = usage_total(&kind("attempt"));
+        assert!(
+            same_amounts(&totals["direct"], &direct),
+            "{place}: {direct}"
+        );
+        let tool_calls = usage_total(&kind("call"));
+        assert!(
+            same_amounts(&totals["tool_calls"], &tool_calls),
+            "{place}: {tool_calls}"
+        );
+
+        // The report holds the same totals (AH-USAGE-6), and names the
+        // children whose records the total with children counts once.
+        let ended: Vec<&Value> = ["run-completed", "run-failed", "run-cancelled"]
+            .iter()
+            .flat_map(|kind| of_run(kind))
+            .collect();
+        let [ended] = ended[..] else {
+            panic!("{place}: the run has not one terminal event");
+        };
+        let report = &ended["body"]["report"];
+        assert_eq!(&report["usage"], totals, "{place}");
+        let mut all = records.clone();
+        for child in report["children"].as_array().into_iter().flatten() {
+            // The child of the examples has no child of its own, so its own
+            // records are all it adds.
+            let child = &runs[&key(&child["session"], &child["run"])];
+            let records = child["records"].as_array().unwrap();
+            let counted = number(&child["totals"]["with_children"]["records"]);
+            assert_eq!(counted, records.len() as u64, "{place}");
+            all.extend(records);
+            with_children += 1;
+        }
+        let whole = usage_total(&all);
+        assert!(
+            same_amounts(&totals["with_children"], &whole),
+            "{place}: {whole}"
+        );
+    }
+    assert!(with_children >= 1);
+}
+
+#[test]
+fn t_run_8_a_message_with_a_member_that_names_another_message_is_read_as_its_own() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    let request = example("Request.turn-start.json");
+    let response = example("Response.result.json");
+    let refusal = example("Response.error.json");
+    let frame = example("EventFrame.outcome.json");
+    let notice = example("NoticeFrame.progress.json");
+    let with = |message: &Value, member: &str, value: Value| {
+        let mut changed = message.clone();
+        changed
+            .as_object_mut()
+            .unwrap()
+            .insert(member.into(), value);
+        changed
+    };
+
+    // A member that tells one message apart is an unknown member of another.
+    let cases = [
+        (with(&request, "result", json!({ "n": 1 })), "request"),
+        (with(&request, "event", json!(1)), "request"),
+        (with(&response, "event", json!(1)), "response"),
+        (with(&response, "notice", json!("n")), "response"),
+        (with(&response, "follow", json!("req_3")), "response"),
+        (with(&refusal, "result", Value::Null), "response"),
+        (with(&frame, "result", json!({ "n": 1 })), "event"),
+        (with(&frame, "error", json!("e")), "event"),
+        (with(&notice, "result", json!({ "n": 1 })), "notice"),
+    ];
+    for (message, expected) in cases {
+        assert!(admitted(&validator, "Message", &message), "{message}");
+        let read = match serde_json::from_value::<Message>(message.clone()).unwrap() {
+            Message::Request(_) => "request",
+            Message::Response(_) => "response",
+            Message::Event(_) => "event",
+            Message::Notice(_) => "notice",
+        };
+        assert_eq!(read, expected, "{message}");
+    }
+
+    // A response holds a result or an error and never both, and a message
+    // with none of the telling members is no message.
+    let both = with(&refusal, "result", json!({}));
+    assert!(!admitted(&validator, "Message", &both));
+    // A request's parameters and a response's result are objects.
+    for (message, member) in [(&request, "params"), (&response, "result")] {
+        for value in [json!([]), json!("text"), json!(7), Value::Null] {
+            let changed = with(message, member, value);
+            assert!(!admitted(&validator, "Message", &changed), "{changed}");
+        }
+    }
+    assert!(!admitted(&validator, "Message", &json!({ "id": "req_1" })));
 }

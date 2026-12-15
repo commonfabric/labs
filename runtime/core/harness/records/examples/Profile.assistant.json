@@ -65,7 +65,7 @@
             "value": "example-secret-not-a-real-one"
           },
           "spaces": [
-            "did:key:z6MkBakerySpace"
+            "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV"
           ],
           "caller": {
             "shop": "north",

@@ -1,106 +1,14 @@
 {
-  "call": "run_c1:resp_1:0",
+  "call": "run_c1:resp_c1:0",
   "session": "ses_91c2",
   "run": "run_c1",
   "ceiling": {
-    "confidentiality": [
-      [
-        {
-          "user": "did:key:z6MkAda"
-        }
-      ]
-    ],
+    "confidentiality": [],
     "integrity": []
   },
   "conversation": {
-    "confidentiality": [
-      [
-        {
-          "user": "did:key:z6MkAda"
-        }
-      ]
-    ],
-    "integrity": [
-      {
-        "prompt_slot_influence": {
-          "role": "direct-command",
-          "kernel_name": "harness",
-          "surface": "console",
-          "subject": "did:key:z6MkAda",
-          "event_id": null,
-          "slot_digest": [
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17,
-            17
-          ],
-          "value_digest": [
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34,
-            34
-          ],
-          "snapshot_digest": null,
-          "target_path": null
-        }
-      }
-    ]
+    "confidentiality": [],
+    "integrity": []
   },
   "evidence": [
     {
@@ -200,6 +108,6 @@
       }
     }
   ],
-  "deadline": 1797238890000,
-  "delegate": "run_1:resp_3:0"
+  "delegate": "run_1:resp_3:0",
+  "deadline": 1797238827000
 }

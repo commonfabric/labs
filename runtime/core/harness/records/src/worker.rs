@@ -48,7 +48,13 @@ pub struct WorkerResult {
     pub event: String,
     /// The terminal state of the run.
     pub state: TerminalState,
-    /// The result the run supplied with `submit_result`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The result the run supplied with `submit_result`. A result of
+    /// `null` is written `null`, and the member is absent where the run
+    /// supplied none.
+    #[serde(
+        default,
+        deserialize_with = "crate::raw::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub result: Option<Value>,
 }

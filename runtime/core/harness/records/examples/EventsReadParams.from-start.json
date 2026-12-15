@@ -1,9 +1,4 @@
 {
   "session": "ses_7f3a",
-  "from": 0,
-  "limit": 100,
-  "ceiling": {
-    "confidentiality": [],
-    "integrity": []
-  }
+  "from": 0
 }

@@ -19,9 +19,9 @@
     {
       "handle": "h_p2m4",
       "referent": {
-        "identity": "cf://example.com/did:key:z6MkBakerySpace/cfrow1:ab12",
+        "identity": "cf://bakery.example/did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV/cfrow1:ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
         "kind": "order",
-        "space": "did:key:z6MkBakerySpace",
+        "space": "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV",
         "label": {
           "confidentiality": [
             [
@@ -41,7 +41,18 @@
         "shape": "An order with two lines."
       },
       "source": {
-        "parent": "run_0:resp_4:1"
+        "outcome": "run_1:resp_1:0"
+      }
+    },
+    {
+      "handle": "h_r8t2",
+      "referent": {
+        "identity": "result:run_1:resp_2:1",
+        "kind": "result",
+        "shape": "A list of prices."
+      },
+      "source": {
+        "outcome": "run_1:resp_2:1"
       },
       "held": {
         "label": {

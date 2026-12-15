@@ -17,7 +17,7 @@ use crate::{
         ToolName, TurnId,
     },
     label::Label,
-    profile::{ContextReplacement, EnforcementMode, Limits, NetworkPosture, ProfileChoice},
+    profile::{ContextReplacement, EnforcementMode, Limits, NetworkPosture, ProfileChoice, Share},
     prompt::PromptPart,
     raw::{CallerRecord, RawJson},
     run::{Boundary, InputSummary, RunStatus},
@@ -25,6 +25,7 @@ use crate::{
     sent::{SentEvent, SentPart},
     snapshot::{ParentRef, ReducedAssurance, SuppliedAttribution},
     tool::PendingOn,
+    usage::Money,
 };
 
 //
@@ -85,6 +86,96 @@ pub struct DescribeParams {
     pub profile: Option<ProfileChoice>,
 }
 
+/// A profile's limits, as a description states them. A description skips a
+/// member it does not know, where a profile's `Limits` refuses one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DescribedLimits {
+    /// The greatest number of model requests.
+    pub model_requests: u64,
+    /// The greatest number of tool calls.
+    pub tool_calls: u64,
+    /// The greatest elapsed time, in milliseconds.
+    pub elapsed_ms: u64,
+    /// The greatest number of bytes of output.
+    pub output_bytes: u64,
+    /// The greatest size of the context, in tokens, where the profile
+    /// states one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// The greatest cost, where the profile states one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Money>,
+}
+
+impl From<&Limits> for DescribedLimits {
+    fn from(limits: &Limits) -> Self {
+        Self {
+            model_requests: limits.model_requests,
+            tool_calls: limits.tool_calls,
+            elapsed_ms: limits.elapsed_ms,
+            output_bytes: limits.output_bytes,
+            context_tokens: limits.context_tokens,
+            cost: limits.cost.as_ref().map(|cost| Money {
+                amount: cost.amount,
+                currency: cost.currency.clone(),
+            }),
+        }
+    }
+}
+
+/// A profile's network posture, as a description states it. A description
+/// skips a member it does not know, where a profile's `NetworkPosture`
+/// refuses one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "posture", rename_all = "kebab-case")]
+pub enum DescribedNetwork {
+    /// No network.
+    None,
+    /// The stated destinations and no other.
+    Constrained {
+        /// The destinations.
+        destinations: Vec<String>,
+    },
+    /// General network access.
+    General,
+}
+
+impl From<&NetworkPosture> for DescribedNetwork {
+    fn from(posture: &NetworkPosture) -> Self {
+        match posture {
+            NetworkPosture::None {} => Self::None,
+            NetworkPosture::Constrained { destinations } => Self::Constrained {
+                destinations: destinations.clone(),
+            },
+            NetworkPosture::General {} => Self::General,
+        }
+    }
+}
+
+/// When the loop replaces a session's context, as a description states it.
+/// A description skips a member it does not know, where a profile's
+/// `ContextReplacement` refuses one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "when", rename_all = "kebab-case")]
+pub enum DescribedContextReplacement {
+    /// Never.
+    Never,
+    /// When the next request would pass a share of the model's context size.
+    AtShare {
+        /// The share, greater than 0 and at most 1.
+        share: Share,
+    },
+}
+
+impl From<&ContextReplacement> for DescribedContextReplacement {
+    fn from(replacement: &ContextReplacement) -> Self {
+        match replacement {
+            ContextReplacement::Never {} => Self::Never,
+            ContextReplacement::AtShare { share } => Self::AtShare { share: *share },
+        }
+    }
+}
+
 /// A child profile, with what AH-DEL-2 names for it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ChildProfileDescription {
@@ -96,15 +187,19 @@ pub struct ChildProfileDescription {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools_outside_sandbox: Vec<ToolName>,
     /// Its network posture.
-    pub network: NetworkPosture,
+    pub network: DescribedNetwork,
     /// Its skills.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
     /// Its limits.
-    pub limits: Limits,
+    pub limits: DescribedLimits,
     /// The JSON Schema its return is checked against, where it has one
     /// (AGENT-42).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::raw::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub return_schema: Option<Value>,
 }
 
@@ -121,7 +216,7 @@ pub struct ProfileDescription {
     /// The model service's own tools.
     pub native_tools: Vec<String>,
     /// When the loop replaces the context (AH-LIFE-7).
-    pub context_replacement: ContextReplacement,
+    pub context_replacement: DescribedContextReplacement,
 }
 
 /// The capability description (RUN-2, AH-CAP-1). A caller decides what it
@@ -544,7 +639,8 @@ pub struct Request {
     pub id: RequestId,
     /// The method's name.
     pub method: String,
-    /// The method's parameters.
+    /// The method's parameters, which are one JSON object.
+    #[serde(deserialize_with = "crate::raw::object")]
     pub params: RawJson,
 }
 
@@ -571,9 +667,17 @@ impl JsonSchema for Request {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let id = generator.subschema_for::<RequestId>();
-        let alternatives = request_alternatives(generator);
+        let mut alternatives = request_alternatives(generator);
+        // A request of a method the protocol does not list is a request all
+        // the same: its reader responds with the class `unsupported`.
+        let listed: Vec<&str> = METHODS.iter().map(|method| method.name).collect();
+        alternatives.push(json!({
+            "properties": { "method": { "not": { "enum": listed } } },
+        }));
         json_schema!({
-            "description": "A request: an identifier, a method, and parameters (RUN-6).",
+            "description": "A request: an identifier, a method, and parameters (RUN-6). The \
+                parameters of a method the protocol lists are that method's. A request of any \
+                other method is refused with the class `unsupported`.",
             "type": "object",
             "properties": {
                 "id": id,
@@ -653,7 +757,8 @@ impl TryFrom<ResponseForm> for Response {
 
     fn try_from(form: ResponseForm) -> Result<Self, Self::Error> {
         let result = match (form.result, form.error) {
-            (Some(result), None) => Ok(result),
+            (Some(result), None) if result.is_object() => Ok(result),
+            (Some(_), None) => return Err("a response's result is one JSON object"),
             (None, Some(error)) => Err(error),
             _ => return Err("a response holds exactly one of `result` and `error`"),
         };
@@ -743,29 +848,55 @@ impl<'de> Deserialize<'de> for Message {
         #[derive(Deserialize)]
         struct Members {
             method: Option<IgnoredAny>,
+            follow: Option<IgnoredAny>,
             result: Option<IgnoredAny>,
             error: Option<IgnoredAny>,
             event: Option<IgnoredAny>,
             notice: Option<IgnoredAny>,
         }
 
-        // The text is read twice so that a request's parameters and a
-        // response's result keep the bytes they arrived in.
+        type Reading = fn(&RawJson) -> Result<Message, serde_json::Error>;
+        const READINGS: [Reading; 4] = [
+            |raw| raw.decode().map(Message::Request),
+            |raw| raw.decode().map(Message::Response),
+            |raw| raw.decode().map(Message::Event),
+            |raw| raw.decode().map(Message::Notice),
+        ];
+
+        // The text is read more than once so that a request's parameters and
+        // a response's result keep the bytes they arrived in.
         let raw = RawJson::deserialize(deserializer)?;
         let members: Members = raw.decode().map_err(D::Error::custom)?;
-        if members.method.is_some() {
-            raw.decode().map(Self::Request)
+        let framed = members.follow.is_some();
+        // The message the members point to. A member that tells one message
+        // apart can be an unknown member of another, which that one skips.
+        let first = if members.method.is_some() {
+            0
+        } else if framed && members.event.is_some() {
+            2
+        } else if framed && members.notice.is_some() {
+            3
         } else if members.result.is_some() || members.error.is_some() {
-            raw.decode().map(Self::Response)
+            1
         } else if members.event.is_some() {
-            raw.decode().map(Self::Event)
+            2
         } else if members.notice.is_some() {
-            raw.decode().map(Self::Notice)
+            3
         } else {
             return Err(D::Error::custom(
                 "a message holds one of `method`, `result`, `error`, `event`, and `notice`",
             ));
+        };
+        // A message is any of the four it decodes as, as its schema states.
+        // One that is none of them is refused with the reason it is not the
+        // message its members point to.
+        let refusal = match READINGS[first](&raw) {
+            Ok(message) => return Ok(message),
+            Err(refusal) => refusal,
+        };
+        match READINGS.iter().find_map(|reading| reading(&raw).ok()) {
+            Some(message) => Ok(message),
+            None => Err(D::Error::custom(refusal)),
         }
-        .map_err(D::Error::custom)
     }
 }

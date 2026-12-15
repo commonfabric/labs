@@ -67,10 +67,11 @@ pub enum RunsIn {
     Service,
 }
 
-/// Something a run owes before it may end (AGENT-15). A profile or a tool
-/// declares it.
+/// Something a run owes before it may end (AGENT-15), as a tool's descriptor
+/// declares it and as a record names it. A profile declares it as a
+/// `ProfileOwed`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub enum Owed {
     /// A result that satisfies a JSON Schema, supplied with `submit_result`.
     Result {
@@ -260,7 +261,11 @@ pub struct ModelView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text: Vec<Span>,
     /// Typed fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::raw::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub fields: Option<Value>,
     /// The positions of `fields` that name a referent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

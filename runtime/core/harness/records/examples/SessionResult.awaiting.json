@@ -48,25 +48,15 @@
           "call": "run_1:resp_2:0",
           "tool": "confirm_order",
           "input": {
-            "text": "{\"order\":\"h_k3v9\",\"note\":\"Two loaves, Friday.\"}",
+            "text": "{\"order\":\"h_p2m4\",\"note\":\"Two loaves, Friday.\"}",
             "bytes": 47,
             "bound": 2048
           },
-          "started": 1797238809000,
+          "started": 1797238815400,
           "pending": "person"
-        },
-        {
-          "call": "run_1:resp_2:1",
-          "tool": "run_command",
-          "input": {
-            "text": "{\"command\":\"python3 report.py --month 2026-11 --format",
-            "bytes": 1048576,
-            "bound": 2048
-          },
-          "started": 1797238809300
         }
       ]
     },
-    "next_position": 16
+    "next_position": 21
   }
 }

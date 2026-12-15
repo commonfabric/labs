@@ -3,18 +3,33 @@
     "name": "TerminalReport",
     "revision": 1
   },
-  "session": "ses_7f3a",
-  "turn": "turn_2",
-  "run": "run_2",
+  "session": "ses_b20c",
+  "turn": "turn_f1",
+  "run": "run_f1",
   "outcome": {
     "state": "failed",
     "failure": {
       "class": "configuration",
       "boundary": "gateway",
       "message": "The run reached its limit on model requests.",
-      "detail": "40 of 40 requests were sent.",
+      "detail": "1 of 1 requests were sent.",
       "limit": "model-requests",
       "owed": [
+        {
+          "result": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "order": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "order"
+              ]
+            }
+          }
+        },
         {
           "receipt": {
             "name": "order_receipt"
@@ -23,28 +38,81 @@
       ]
     }
   },
-  "started": 1797238900000,
-  "ended": 1797238940000,
-  "mode": "enforce-strict",
+  "started": 1797242401000,
+  "ended": 1797242406000,
+  "mode": "disabled",
+  "reduced_assurance": [
+    {
+      "reason": "mode",
+      "mode": "disabled"
+    }
+  ],
   "usage": {
     "direct": {
-      "records": 0,
-      "tokens": {},
+      "records": 1,
+      "tokens": [
+        {
+          "source": {
+            "adapter": "chat"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 420,
+            "output": 35
+          }
+        }
+      ],
       "reported_cost": {
-        "absent": "missing-detail"
+        "total": {
+          "amount": 0.0004,
+          "currency": "USD"
+        }
       },
       "estimated_cost": {
-        "absent": "invalid-counters"
+        "total": {
+          "amount": 0.00042,
+          "currency": "USD",
+          "price_table": "deployment-prices",
+          "price_table_version": "2026-12-01"
+        }
+      }
+    },
+    "tool_calls": {
+      "records": 0,
+      "reported_cost": {
+        "absent": "no-records"
+      },
+      "estimated_cost": {
+        "absent": "no-records"
       }
     },
     "with_children": {
-      "records": 0,
-      "tokens": {},
+      "records": 1,
+      "tokens": [
+        {
+          "source": {
+            "adapter": "chat"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 420,
+            "output": 35
+          }
+        }
+      ],
       "reported_cost": {
-        "absent": "missing-detail"
+        "total": {
+          "amount": 0.0004,
+          "currency": "USD"
+        }
       },
       "estimated_cost": {
-        "absent": "invalid-counters"
+        "total": {
+          "amount": 0.00042,
+          "currency": "USD",
+          "price_table": "deployment-prices",
+          "price_table_version": "2026-12-01"
+        }
       }
     }
   }

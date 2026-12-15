@@ -201,11 +201,11 @@
         }
       }
     ],
-    "deadline": 1797238890000
+    "deadline": 1797238906000
   },
   "tool": "confirm_order",
   "input": {
-    "order": "cf://example.com/did:key:z6MkBakerySpace/cfrow1:ab12",
+    "order": "cf://bakery.example/did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV/cfrow1:ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
     "note": "Two loaves, Friday."
   },
   "caller": {

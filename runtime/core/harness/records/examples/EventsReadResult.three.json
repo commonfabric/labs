@@ -1,44 +1,52 @@
 {
   "events": [
     {
-      "id": "evt_0000",
-      "session": "ses_7f3a",
-      "position": 0,
-      "time": 1797238800000,
-      "kind": "session-opened",
-      "body": {
-        "profile": "assistant"
-      }
-    },
-    {
-      "id": "evt_0001",
-      "session": "ses_7f3a",
-      "position": 1,
-      "time": 1797238801000,
-      "turn": "turn_1",
-      "run": "run_1",
-      "kind": "turn-started",
-      "body": {
-        "turn": "turn_1",
-        "run": "run_1",
-        "parts": [
-          {
-            "role": "direct-command",
-            "text": "Order two sourdough loaves for Friday."
-          }
-        ]
-      }
-    },
-    {
       "id": "evt_0017",
       "session": "ses_7f3a",
       "position": 17,
       "time": 1797238817000,
       "turn": "turn_1",
       "run": "run_1",
+      "kind": "status-changed",
+      "body": {
+        "status": {
+          "status": "awaiting",
+          "awaited": [
+            {
+              "call": "run_1:resp_2:0",
+              "on": "person"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "evt_0018",
+      "session": "ses_7f3a",
+      "position": 18,
+      "time": 1797238818000,
+      "turn": "turn_1",
+      "run": "run_1",
+      "kind": "decision",
+      "body": {
+        "check": "ceiling",
+        "subject": {
+          "call": "run_1:resp_2:1"
+        },
+        "verdict": "withheld",
+        "class": "above-ceiling"
+      }
+    },
+    {
+      "id": "evt_0019",
+      "session": "ses_7f3a",
+      "position": 19,
+      "time": 1797238819000,
+      "turn": "turn_1",
+      "run": "run_1",
       "kind": "tool-call-outcome",
       "withheld": true
     }
   ],
-  "next": 3
+  "next": 20
 }

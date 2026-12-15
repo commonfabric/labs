@@ -14,7 +14,7 @@
     "message": "The order is placed and confirmed."
   },
   "started": 1797238801000,
-  "ended": 1797238895000,
+  "ended": 1797238837000,
   "mode": "enforce-strict",
   "reduced_assurance": [
     {
@@ -24,38 +24,100 @@
   ],
   "usage": {
     "direct": {
-      "records": 2,
-      "tokens": {
-        "input": 2150,
-        "output": 256,
-        "cache_read": 1024,
-        "cache_write": 96,
-        "reasoning": 64
-      },
+      "records": 3,
+      "tokens": [
+        {
+          "source": {
+            "adapter": "responses"
+          },
+          "records": 3,
+          "tokens": {
+            "input": 6540,
+            "output": 422,
+            "cache_read": 1024,
+            "cache_write": 96,
+            "reasoning": 64
+          }
+        }
+      ],
       "reported_cost": {
-        "absent": "incomplete-coverage"
+        "total": {
+          "amount": 0.0343,
+          "currency": "USD"
+        }
       },
       "estimated_cost": {
         "total": {
-          "amount": 0.0131,
-          "currency": "USD"
+          "amount": 0.0371,
+          "currency": "USD",
+          "price_table": "deployment-prices",
+          "price_table_version": "2026-12-01"
         }
       }
     },
-    "with_children": {
-      "records": 3,
-      "tokens": {
-        "input": 2460,
-        "output": 300,
-        "cache_read": 1024,
-        "cache_write": 96,
-        "reasoning": 64
-      },
+    "tool_calls": {
+      "records": 1,
+      "tokens": [
+        {
+          "source": {
+            "provider": "bakery"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 310,
+            "output": 44
+          }
+        }
+      ],
       "reported_cost": {
         "absent": "incomplete-coverage"
       },
       "estimated_cost": {
-        "absent": "unsupported-pricing"
+        "absent": "incomplete-coverage"
+      }
+    },
+    "with_children": {
+      "records": 5,
+      "tokens": [
+        {
+          "source": {
+            "adapter": "responses"
+          },
+          "records": 3,
+          "tokens": {
+            "input": 6540,
+            "output": 422,
+            "cache_read": 1024,
+            "cache_write": 96,
+            "reasoning": 64
+          }
+        },
+        {
+          "source": {
+            "provider": "bakery"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 310,
+            "output": 44
+          }
+        },
+        {
+          "source": {
+            "adapter": "chat"
+          },
+          "records": 1,
+          "tokens": {
+            "input": 900,
+            "output": 60
+          }
+        }
+      ],
+      "reported_cost": {
+        "absent": "incomplete-coverage"
+      },
+      "estimated_cost": {
+        "absent": "incomplete-coverage"
       }
     }
   },

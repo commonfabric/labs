@@ -25,6 +25,9 @@
           },
           "note": {
             "type": "string"
+          },
+          "receipt": {
+            "type": "string"
           }
         },
         "required": [
@@ -38,7 +41,7 @@
           "kind": "order"
         },
         {
-          "pointer": "/attachment"
+          "pointer": "/receipt"
         }
       ],
       "concurrent": false,

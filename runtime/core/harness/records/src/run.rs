@@ -1,6 +1,8 @@
 //! What a run records: its status, its model requests, its tool calls, the
 //! decisions about them, its children, and its terminal report.
 
+use std::num::{NonZeroU32, NonZeroU64};
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -244,9 +246,9 @@ pub struct ModelAttempt {
     /// The attempt.
     pub attempt: AttemptId,
     /// The step of the run the request belongs to, counted from 1.
-    pub step: u64,
+    pub step: NonZeroU64,
     /// The attempt's number among those of its request, counted from 1.
-    pub number: u32,
+    pub number: NonZeroU32,
     /// The gateway entry.
     pub gateway: String,
     /// The gateway adapter.
@@ -292,7 +294,11 @@ pub struct ModelMessageRaw {
     pub inputs: Vec<Content>,
     /// What the adapter needs in order to send the message back to the model
     /// service in a later request, in the adapter's own form.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::raw::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub continuation: Option<Value>,
 }
 
@@ -335,7 +341,11 @@ pub struct ShownView {
     /// The text.
     pub text: String,
     /// Typed fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::raw::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub fields: Option<Value>,
     /// Attachments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -495,8 +505,14 @@ pub struct CallResource {
 pub enum RunOutcome {
     /// The run completed.
     Completed {
-        /// The result the run supplied with `submit_result`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// The result the run supplied with `submit_result`. A result of
+        /// `null` is written `null`, and the member is absent where the run
+        /// supplied none.
+        #[serde(
+            default,
+            deserialize_with = "crate::raw::present",
+            skip_serializing_if = "Option::is_none"
+        )]
         result: Option<Value>,
         /// The model's last message.
         #[serde(default, skip_serializing_if = "Option::is_none")]

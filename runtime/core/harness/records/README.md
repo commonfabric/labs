@@ -47,11 +47,33 @@ influence, and the kernel defines that atom only in its native build.
 - A recorded terminal state is written `cancelled`.
 - A time is a count of milliseconds since the Unix epoch.
 - A label is the kernel's `Label` exactly as the kernel serializes it.
-- A member that is absent is left out. It is not written as `null`.
+- A member that is absent is left out. It is not written as `null`. A member
+  that holds any JSON value is the exception, such as the result a run
+  submitted: there `null` is a value, and decoding keeps it apart from a member
+  that is absent.
+- A number with a stated range is refused outside it by the decoder and by the
+  schema: a share is greater than 0 and at most 1, and a step and an attempt's
+  number are counted from 1.
 
 A protocol message and a record tolerate a member they do not know, so a reader
 of one revision can read what a later one wrote (RUN-6). A profile and
 everything inside one refuse an unknown member (T-RUN-14), and so does a label.
+The object that selects a variant by its one key, as in `{"receipt": {...}}`,
+holds that key and no other everywhere.
+
+What a profile and a record both state has a type for each: `ProfileOwed` in a
+profile and `Owed` in a failure and a tool descriptor, and `Limits`,
+`NetworkPosture`, and `ContextReplacement` in a profile and `DescribedLimits`,
+`DescribedNetwork`, and `DescribedContextReplacement` in the capability
+description. The profile's type refuses an unknown member and the other skips
+it. A test fails when a schema outside a profile and a label closes any other
+object.
+
+A profile holds the secret of a tool endpoint, written `{"value": "..."}`. A
+snapshot holds the profile it was opened from with the digest of each secret,
+written `{"digest": "..."}`, and its type and its schema admit nothing else
+there: the snapshot's profile is `SnapshotProfile`, which is
+`Profile<SecretDigest>`. `Profile::map_secrets` makes one from a profile.
 
 A request's parameters, a response's result, and the caller's record are kept as
 the JSON text that arrived (`RawJson`). Decode a type that holds one from text
@@ -84,9 +106,11 @@ The name is the type's name and the key of its schema. The list of them is
 A record that is stored or exported as a document of its own carries a member
 `schema`, as in `{"schema": {"name": "Snapshot", "revision": 1}}`. The field's
 type is `Stamp<Self>`. Decoding refuses a document that names another schema,
-and keeps the revision the writer stated. Messages of a protocol and profiles
-carry no stamp: the capability description lists the schemas with their
-revisions (`schema_revisions()`), and that is what a caller compares.
+and keeps the revision the writer stated. A profile carries no stamp, and
+neither does a message of a protocol, with one exception: the result of
+`describe` is a `CapabilityDescription`, which carries its stamp. It lists every
+schema with its revision (`schema_revisions()`), and that list is what a caller
+compares.
 
 ## The committed schemas
 
@@ -112,6 +136,23 @@ named `<Schema>.<what it shows>.json`, or `.jsonl` for one document per line.
 The tests decode each example, encode it again, and compare. They also check
 that the examples together use every member and every alternative of every
 schema, so a new field needs an example that uses it.
+
+The examples are records of the same few sessions, and the tests check that they
+agree with each other:
+
+- The events of a session have consecutive positions and times in order, and a
+  report, a tool call, and a model attempt ended before the event that records
+  it.
+- A page of events and a follow hold consecutive positions, and `next` is the
+  position after the last. A session's state in a connection is no older than
+  the frames sent before it.
+- A capability description lists the schemas, the methods, and the repeatable
+  profile fields the crate defines.
+- A snapshot describes every tool it offers, and offers the tools its profile
+  allows of the providers that opened.
+- A tool outcome names every referent it lists.
+- The totals of a usage ledger are those of its records.
+- Every address is one the address parser of `commonfabric-core-address` reads.
 
 ## The reader in another language
 
@@ -150,13 +191,20 @@ To add a top-level type:
 
 To change a type, change it, raise the revision in `records!` of every top-level
 type whose schema the change reaches, update the examples, and regenerate. A
-change that adds an optional member is one an older reader tolerates. Any other
-change to what is written is not, and the readers of that record change in the
-same commit.
+change that adds an optional member to a protocol message or a record is one an
+older reader tolerates. A profile, everything inside one, and a label refuse a
+member they do not know, so an older reader refuses a document that has the new
+member there. Any other change to what is written is one an older reader does
+not tolerate either. The readers of the record change in the same commit as a
+change they do not tolerate.
 
 A new method of the control protocol is a line in `methods!` in
 `src/control.rs`, and a new request of the external tools protocol is an entry
 in `ENDPOINT_REQUESTS` in `src/external.rs`. Both reach `schemas/index.json`.
+The schema of a `Request` states the parameters of each method the protocol
+lists, and admits a request of any other method with an object as its
+parameters, so a reader that checks a request against the schema can respond
+with the class `unsupported` (RUN-6).
 
 When the kernel adds an atom, `tests/schemas.rs` stops compiling until it holds
 a sample of the atom, and then fails until the schema in `src/label.rs` admits

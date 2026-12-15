@@ -749,7 +749,7 @@
       "description": "A child profile, with what AH-DEL-2 names for it.",
       "properties": {
         "limits": {
-          "$ref": "#/$defs/Limits",
+          "$ref": "#/$defs/DescribedLimits",
           "description": "Its limits."
         },
         "name": {
@@ -757,7 +757,7 @@
           "description": "The profile's name."
         },
         "network": {
-          "$ref": "#/$defs/NetworkPosture",
+          "$ref": "#/$defs/DescribedNetwork",
           "description": "Its network posture."
         },
         "return_schema": {
@@ -989,7 +989,8 @@
           "properties": {
             "share": {
               "description": "The share, greater than 0 and at most 1.",
-              "format": "double",
+              "exclusiveMinimum": 0,
+              "maximum": 1,
               "type": "number"
             },
             "when": {
@@ -1038,6 +1039,11 @@
       "description": "Why a total has no cost (AH-USAGE-5).",
       "oneOf": [
         {
+          "const": "no-records",
+          "description": "The total has no records under it, so it has no currency to state an amount in.",
+          "type": "string"
+        },
+        {
           "const": "incomplete-coverage",
           "description": "A record under the total has no cost.",
           "type": "string"
@@ -1055,6 +1061,11 @@
         {
           "const": "invalid-counters",
           "description": "A counter under the total cannot be used.",
+          "type": "string"
+        },
+        {
+          "const": "incompatible",
+          "description": "The costs under the total cannot be added: they are in different currencies, or were estimated with different price tables or different versions of one.",
           "type": "string"
         }
       ]
@@ -1080,11 +1091,11 @@
       "type": "object"
     },
     "CostTotal": {
-      "description": "The cost of a total: an amount, or the reason there is none (AH-USAGE-5).",
+      "description": "The total of the costs that services reported: an amount, or the reason there is none (AH-USAGE-5).",
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "Every record under the total has a cost that can be added.",
+          "description": "Every record under the total has a reported cost, all in one currency.",
           "properties": {
             "total": {
               "$ref": "#/$defs/Money"
@@ -1097,7 +1108,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Some record under the total lacks one.",
+          "description": "Some record under the total lacks a cost that can be added.",
           "properties": {
             "absent": {
               "$ref": "#/$defs/CostGap"
@@ -1105,6 +1116,37 @@
           },
           "required": [
             "absent"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CounterSource": {
+      "description": "Who reported a counter. A counter keeps the meaning its reporter documents (AH-USAGE-3).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A gateway adapter, for the run's own model requests.",
+          "properties": {
+            "adapter": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "adapter"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A tool provider, for the model calls inside it.",
+          "properties": {
+            "provider": {
+              "$ref": "#/$defs/ProviderName"
+            }
+          },
+          "required": [
+            "provider"
           ],
           "type": "object"
         }
@@ -1231,6 +1273,152 @@
         }
       },
       "type": "object"
+    },
+    "DescribedContextReplacement": {
+      "description": "When the loop replaces a session's context, as a description states it. A description skips a member it does not know, where a profile's `ContextReplacement` refuses one.",
+      "oneOf": [
+        {
+          "description": "Never.",
+          "properties": {
+            "when": {
+              "const": "never",
+              "type": "string"
+            }
+          },
+          "required": [
+            "when"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "When the next request would pass a share of the model's context size.",
+          "properties": {
+            "share": {
+              "description": "The share, greater than 0 and at most 1.",
+              "exclusiveMinimum": 0,
+              "maximum": 1,
+              "type": "number"
+            },
+            "when": {
+              "const": "at-share",
+              "type": "string"
+            }
+          },
+          "required": [
+            "when",
+            "share"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DescribedLimits": {
+      "description": "A profile's limits, as a description states them. A description skips a member it does not know, where a profile's `Limits` refuses one.",
+      "properties": {
+        "context_tokens": {
+          "description": "The greatest size of the context, in tokens, where the profile states one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Money"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The greatest cost, where the profile states one."
+        },
+        "elapsed_ms": {
+          "description": "The greatest elapsed time, in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model_requests": {
+          "description": "The greatest number of model requests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_bytes": {
+          "description": "The greatest number of bytes of output.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tool_calls": {
+          "description": "The greatest number of tool calls.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "model_requests",
+        "tool_calls",
+        "elapsed_ms",
+        "output_bytes"
+      ],
+      "type": "object"
+    },
+    "DescribedNetwork": {
+      "description": "A profile's network posture, as a description states it. A description skips a member it does not know, where a profile's `NetworkPosture` refuses one.",
+      "oneOf": [
+        {
+          "description": "No network.",
+          "properties": {
+            "posture": {
+              "const": "none",
+              "type": "string"
+            }
+          },
+          "required": [
+            "posture"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The stated destinations and no other.",
+          "properties": {
+            "destinations": {
+              "description": "The destinations.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "posture": {
+              "const": "constrained",
+              "type": "string"
+            }
+          },
+          "required": [
+            "posture",
+            "destinations"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "General network access.",
+          "properties": {
+            "posture": {
+              "const": "general",
+              "type": "string"
+            }
+          },
+          "required": [
+            "posture"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Destination": {
       "description": "Where a tool's input goes when it leaves the deployment (AGENT-56).",
@@ -1475,6 +1663,37 @@
           "const": "enforce-strict",
           "description": "Every observation and every change requires its evidence.",
           "type": "string"
+        }
+      ]
+    },
+    "EstimateTotal": {
+      "description": "The total of the costs the harness estimated: an amount with the price table it was estimated with, or the reason there is none (AH-USAGE-4, AH-USAGE-5).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Every record under the total has an estimate, all in one currency and from one version of one price table.",
+          "properties": {
+            "total": {
+              "$ref": "#/$defs/CostEstimate"
+            }
+          },
+          "required": [
+            "total"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Some record under the total lacks an estimate that can be added.",
+          "properties": {
+            "absent": {
+              "$ref": "#/$defs/CostGap"
+            }
+          },
+          "required": [
+            "absent"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -2932,7 +3151,7 @@
         "number": {
           "description": "The attempt's number among those of its request, counted from 1.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "result": {
@@ -2946,7 +3165,7 @@
         "step": {
           "description": "The step of the run the request belongs to, counted from 1.",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         }
       },
@@ -3447,14 +3666,13 @@
       ]
     },
     "Owed": {
-      "description": "Something a run owes before it may end (AGENT-15). A profile or a tool declares it.",
+      "description": "Something a run owes before it may end (AGENT-15), as a tool's descriptor declares it and as a record names it. A profile declares it as a `ProfileOwed`.",
       "oneOf": [
         {
           "additionalProperties": false,
           "description": "A result that satisfies a JSON Schema, supplied with `submit_result`.",
           "properties": {
             "result": {
-              "additionalProperties": false,
               "properties": {
                 "schema": {
                   "description": "The JSON Schema of the result."
@@ -3476,7 +3694,6 @@
           "description": "A receipt that a tool provider names.",
           "properties": {
             "receipt": {
-              "additionalProperties": false,
               "properties": {
                 "name": {
                   "description": "The receipt's name.",
@@ -3581,7 +3798,7 @@
     },
     "Profile": {
       "additionalProperties": false,
-      "description": "A profile: the data a session is opened from (RUN-13).",
+      "description": "A profile: the data a session is opened from (RUN-13).\n\n`S` is the form of a secret. A profile holds each secret itself, and the profile of a snapshot, `SnapshotProfile`, holds its digest.",
       "properties": {
         "attachments": {
           "anyOf": [
@@ -3667,7 +3884,7 @@
         "owes": {
           "description": "What a run owes.",
           "items": {
-            "$ref": "#/$defs/Owed"
+            "$ref": "#/$defs/ProfileOwed"
           },
           "type": "array"
         },
@@ -3752,7 +3969,7 @@
           "type": "array"
         },
         "context_replacement": {
-          "$ref": "#/$defs/ContextReplacement",
+          "$ref": "#/$defs/DescribedContextReplacement",
           "description": "When the loop replaces the context (AH-LIFE-7)."
         },
         "native_tools": {
@@ -3789,6 +4006,56 @@
     "ProfileName": {
       "description": "The name of a profile in the configuration.",
       "type": "string"
+    },
+    "ProfileOwed": {
+      "description": "Something a run owes before it may end, as a profile declares it (AGENT-15). It is `Owed` with a profile's refusal of a field it does not know.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A result that satisfies a JSON Schema, supplied with `submit_result`.",
+          "properties": {
+            "result": {
+              "additionalProperties": false,
+              "properties": {
+                "schema": {
+                  "description": "The JSON Schema of the result."
+                }
+              },
+              "required": [
+                "schema"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A receipt that a tool provider names.",
+          "properties": {
+            "receipt": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "description": "The receipt's name.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "receipt"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ProfileSet": {
       "additionalProperties": false,
@@ -4391,7 +4658,7 @@
       ]
     },
     "Request": {
-      "description": "A request: an identifier, a method, and parameters (RUN-6).",
+      "description": "A request: an identifier, a method, and parameters (RUN-6). The parameters of a method the protocol lists are that method's. A request of any other method is refused with the class `unsupported`.",
       "oneOf": [
         {
           "properties": {
@@ -4535,6 +4802,29 @@
               "$ref": "#/$defs/ExportParams"
             }
           }
+        },
+        {
+          "properties": {
+            "method": {
+              "not": {
+                "enum": [
+                  "connect",
+                  "describe",
+                  "session.open",
+                  "session.get",
+                  "session.list",
+                  "session.close",
+                  "turn.start",
+                  "turn.message",
+                  "turn.cancel",
+                  "events.read",
+                  "events.follow",
+                  "events.stop",
+                  "export"
+                ]
+              }
+            }
+          }
         }
       ],
       "properties": {
@@ -4656,7 +4946,7 @@
               ]
             },
             "result": {
-              "description": "The result the run supplied with `submit_result`."
+              "description": "The result the run supplied with `submit_result`. A result of `null` is written `null`, and the member is absent where the run supplied none."
             },
             "state": {
               "const": "completed",
@@ -4831,19 +5121,24 @@
       ]
     },
     "RunUsage": {
-      "description": "A run's usage, without its children and with them (AH-USAGE-2).",
+      "description": "A run's usage. Each total states which records are under it, and the run's own usage is kept apart from its children's (AH-USAGE-2).",
       "properties": {
         "direct": {
           "$ref": "#/$defs/UsageTotal",
-          "description": "The usage of the run's own model requests and tool calls."
+          "description": "The usage of the run's own model requests: its records of the kind `attempt`."
+        },
+        "tool_calls": {
+          "$ref": "#/$defs/UsageTotal",
+          "description": "The usage of the model calls inside the providers of the run's tool calls: its records of the kind `call` (TOOL-6)."
         },
         "with_children": {
           "$ref": "#/$defs/UsageTotal",
-          "description": "The usage of the run and of every child under it, with each child counted once."
+          "description": "The usage of the run and of every child under it: the records of `direct` and of `tool_calls`, and the same records of each child, with each record counted once."
         }
       },
       "required": [
         "direct",
+        "tool_calls",
         "with_children"
       ],
       "type": "object"
@@ -5011,37 +5306,6 @@
         "revision"
       ],
       "type": "object"
-    },
-    "Secret": {
-      "description": "A secret of a profile. A profile a caller sends holds the value, and a snapshot holds only the digest (AH-INV-2).",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "description": "The secret itself.",
-          "properties": {
-            "value": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "value"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "The digest of the secret.",
-          "properties": {
-            "digest": {
-              "$ref": "#/$defs/Digest"
-            }
-          },
-          "required": [
-            "digest"
-          ],
-          "type": "object"
-        }
-      ]
     },
     "SentCallResource": {
       "description": "A resource one of a run's outcomes named, with the call that named it, as a caller is sent it.",
@@ -5318,7 +5582,7 @@
               ]
             },
             "result": {
-              "description": "The result the run supplied with `submit_result`."
+              "description": "The result the run supplied with `submit_result`. A result of `null` is written `null`, and the member is absent where the run supplied none."
             },
             "state": {
               "const": "completed",
@@ -6287,8 +6551,8 @@
           "description": "The run that started the session, for a child."
         },
         "profile": {
-          "$ref": "#/$defs/Profile",
-          "description": "The profile as the session was accepted with it, with each secret replaced by its digest. It holds the limits, the ceiling, the enforcement mode, the mounts, the working directory, and each provider's entry."
+          "$ref": "#/$defs/SnapshotProfile",
+          "description": "The profile as the session was accepted with it, with the digest of each secret in place of the secret. It holds the limits, the ceiling, the enforcement mode, the mounts, the working directory, and each provider's entry."
         },
         "profile_name": {
           "anyOf": [
@@ -6360,6 +6624,292 @@
         "workspace",
         "tools",
         "attribution"
+      ],
+      "type": "object"
+    },
+    "SnapshotProfile": {
+      "additionalProperties": false,
+      "description": "A profile: the data a session is opened from (RUN-13).\n\n`S` is the form of a secret. A profile holds each secret itself, and the profile of a snapshot, `SnapshotProfile`, holds its digest.",
+      "properties": {
+        "attachments": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttachmentBounds"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The bounds on an attachment."
+        },
+        "ceiling": {
+          "$ref": "#/$defs/Label",
+          "description": "The ceiling: a bound on the label of anything the model may be shown (AGENT-26)."
+        },
+        "child_profiles": {
+          "description": "The profiles a run may start a child with (AGENT-39).",
+          "items": {
+            "$ref": "#/$defs/ProfileName"
+          },
+          "type": "array"
+        },
+        "context_replacement": {
+          "$ref": "#/$defs/ContextReplacement",
+          "description": "When the loop replaces the context."
+        },
+        "enforcement": {
+          "$ref": "#/$defs/EnforcementMode",
+          "description": "The enforcement mode."
+        },
+        "idle_ms": {
+          "description": "After how many milliseconds with no run in flight the session's providers are closed (TOOL-1).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "instructions": {
+          "description": "The instructions the model is given.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits": {
+          "$ref": "#/$defs/Limits",
+          "description": "The limits of a run."
+        },
+        "loop_tools": {
+          "description": "The loop's tools the session is offered.",
+          "items": {
+            "$ref": "#/$defs/LoopTool"
+          },
+          "type": "array"
+        },
+        "model": {
+          "$ref": "#/$defs/ModelChoice",
+          "description": "The model and the gateway entry."
+        },
+        "mounts": {
+          "description": "The mounts.",
+          "items": {
+            "$ref": "#/$defs/Mount"
+          },
+          "type": "array"
+        },
+        "network": {
+          "$ref": "#/$defs/NetworkPosture",
+          "description": "The network posture."
+        },
+        "owed_reminders": {
+          "description": "How many times the loop reminds a model that stops while its run owes something. Absent, the loop reminds it twice (AGENT-15).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "owes": {
+          "description": "What a run owes.",
+          "items": {
+            "$ref": "#/$defs/ProfileOwed"
+          },
+          "type": "array"
+        },
+        "pending_ms": {
+          "description": "For how many milliseconds a pending call may wait before it fails with the class `timeout` (TOOL-12).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "providers": {
+          "description": "The providers.",
+          "items": {
+            "$ref": "#/$defs/SnapshotProviderEntry"
+          },
+          "type": "array"
+        },
+        "skills": {
+          "description": "The skills.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "working_directory": {
+          "description": "The working directory, as a path inside the mounts.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "limits",
+        "ceiling",
+        "enforcement",
+        "context_replacement",
+        "working_directory",
+        "network"
+      ],
+      "type": "object"
+    },
+    "SnapshotProviderEntry": {
+      "additionalProperties": false,
+      "description": "A profile's entry for one provider (RUN-13).",
+      "properties": {
+        "default_label": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Label"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The label joined with every outcome's label, for an unvouched provider (TOOL-8)."
+        },
+        "destination": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Destination"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a tool's input goes, where it leaves the deployment (AGENT-56)."
+        },
+        "mediator": {
+          "description": "The mediator that bounds what the provider's tools change, where a tool does not attach the conversation's label itself (AGENT-29).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "$ref": "#/$defs/ProviderName",
+          "description": "The name the profile gives the provider."
+        },
+        "required": {
+          "description": "Whether the session requires the provider. A session is refused when a required provider does not open or is not healthy (RUN-14).",
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/$defs/SnapshotProviderSource",
+          "description": "What supplies the provider's tools."
+        },
+        "tools": {
+          "description": "The tools allowed from the provider (TOOL-4).",
+          "items": {
+            "$ref": "#/$defs/ToolName"
+          },
+          "type": "array"
+        },
+        "trust": {
+          "$ref": "#/$defs/TrustKind",
+          "description": "The provider's trust kind (TOOL-8)."
+        }
+      },
+      "required": [
+        "name",
+        "source",
+        "trust",
+        "required",
+        "tools"
+      ],
+      "type": "object"
+    },
+    "SnapshotProviderSource": {
+      "description": "What supplies a provider's tools.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A provider built into the binary.",
+          "properties": {
+            "built_in": {
+              "additionalProperties": false,
+              "properties": {
+                "provider": {
+                  "description": "The provider's name, as the capability description lists it.",
+                  "type": "string"
+                },
+                "settings": {
+                  "additionalProperties": true,
+                  "description": "The provider's own settings, which the provider checks when it is opened.",
+                  "type": "object"
+                }
+              },
+              "required": [
+                "provider"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "built_in"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A tool endpoint.",
+          "properties": {
+            "tool_endpoint": {
+              "$ref": "#/$defs/SnapshotToolEndpoint"
+            }
+          },
+          "required": [
+            "tool_endpoint"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SnapshotToolEndpoint": {
+      "additionalProperties": false,
+      "description": "A tool endpoint: a program outside the harness that supplies tools (TOOL-39).",
+      "properties": {
+        "caller": {
+          "additionalProperties": true,
+          "description": "An object of the caller's own, which is sent with every call and never read. A product's identifiers travel here (TOOL-46).",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "connect": {
+          "$ref": "#/$defs/EndpointAddress",
+          "description": "Where to connect."
+        },
+        "secret": {
+          "additionalProperties": false,
+          "description": "The secret every request to the endpoint carries (TOOL-41).",
+          "properties": {
+            "digest": {
+              "$ref": "#/$defs/Digest"
+            }
+          },
+          "required": [
+            "digest"
+          ],
+          "type": "object"
+        },
+        "spaces": {
+          "description": "The spaces whose addresses the endpoint may be sent (TOOL-43).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "connect",
+        "secret"
       ],
       "type": "object"
     },
@@ -6741,6 +7291,31 @@
       },
       "type": "object"
     },
+    "TokenTotal": {
+      "description": "The counters of the records that one source reported. Counters of two sources are never added, because no adapter states that they mean the same (AGENT-23, AH-USAGE-3).",
+      "properties": {
+        "records": {
+          "description": "The number of records under the total.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source": {
+          "$ref": "#/$defs/CounterSource",
+          "description": "Who reported the counters."
+        },
+        "tokens": {
+          "$ref": "#/$defs/TokenCounts",
+          "description": "The sum of each counter over the records that reported it. A counter no record reported is absent."
+        }
+      },
+      "required": [
+        "source",
+        "records",
+        "tokens"
+      ],
+      "type": "object"
+    },
     "ToolCallOutcome": {
       "description": "The body of the event that a tool call has an outcome.",
       "properties": {
@@ -7024,8 +7599,18 @@
           "description": "Where to connect."
         },
         "secret": {
-          "$ref": "#/$defs/Secret",
-          "description": "The secret every request to the endpoint carries (TOOL-41)."
+          "additionalProperties": false,
+          "description": "The secret every request to the endpoint carries (TOOL-41).",
+          "properties": {
+            "value": {
+              "description": "The secret.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "type": "object"
         },
         "spaces": {
           "description": "The spaces whose addresses the endpoint may be sent (TOOL-43).",
@@ -7556,13 +8141,6 @@
     "UsageRecord": {
       "description": "The usage of one attempt or of one tool call (AH-USAGE-1).",
       "properties": {
-        "adapter": {
-          "description": "The gateway adapter that reported it, for an attempt.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "source": {
           "$ref": "#/$defs/UsageSource",
           "description": "What consumed it."
@@ -7579,31 +8157,51 @@
       "type": "object"
     },
     "UsageSource": {
-      "description": "What consumed the usage of a record.",
+      "description": "What consumed the usage of a record, and who reported it.",
       "oneOf": [
         {
-          "additionalProperties": false,
-          "description": "An attempt of one of the run's own model requests.",
+          "description": "An attempt of one of the run's own model requests (AGENT-23).",
           "properties": {
+            "adapter": {
+              "description": "The gateway adapter that reported the usage.",
+              "type": "string"
+            },
             "attempt": {
-              "$ref": "#/$defs/AttemptId"
+              "$ref": "#/$defs/AttemptId",
+              "description": "The attempt."
+            },
+            "kind": {
+              "const": "attempt",
+              "type": "string"
             }
           },
           "required": [
-            "attempt"
+            "kind",
+            "attempt",
+            "adapter"
           ],
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "description": "A model call inside the provider of a tool call (TOOL-6).",
           "properties": {
             "call": {
-              "$ref": "#/$defs/CallId"
+              "$ref": "#/$defs/CallId",
+              "description": "The tool call."
+            },
+            "kind": {
+              "const": "call",
+              "type": "string"
+            },
+            "provider": {
+              "$ref": "#/$defs/ProviderName",
+              "description": "The provider that reported the usage."
             }
           },
           "required": [
-            "call"
+            "kind",
+            "call",
+            "provider"
           ],
           "type": "object"
         }
@@ -7613,7 +8211,7 @@
       "description": "A total over usage records.",
       "properties": {
         "estimated_cost": {
-          "$ref": "#/$defs/CostTotal",
+          "$ref": "#/$defs/EstimateTotal",
           "description": "The total of the costs the harness estimated."
         },
         "records": {
@@ -7627,13 +8225,15 @@
           "description": "The total of the costs the services reported."
         },
         "tokens": {
-          "$ref": "#/$defs/TokenCounts",
-          "description": "The sum of each counter over the records that reported it. A counter no record reported is absent."
+          "description": "The counters, with one entry for each source that reported any. A run's own model requests are under their adapters, and the model calls inside tool providers are under their providers.",
+          "items": {
+            "$ref": "#/$defs/TokenTotal"
+          },
+          "type": "array"
         }
       },
       "required": [
         "records",
-        "tokens",
         "reported_cost",
         "estimated_cost"
       ],
@@ -7801,7 +8401,7 @@
           "type": "string"
         },
         "result": {
-          "description": "The result the run supplied with `submit_result`."
+          "description": "The result the run supplied with `submit_result`. A result of `null` is written `null`, and the member is absent where the run supplied none."
         },
         "schema": {
           "description": "The record's schema.",

@@ -9,7 +9,7 @@ use crate::{
         AttributionValue, CallId, IdempotencyKey, ProfileName, ProviderName, RunId, SessionId,
         Timestamp, ToolName,
     },
-    profile::{EnforcementMode, Profile},
+    profile::{EnforcementMode, SnapshotProfile},
     raw::CallerRecord,
     schema::Stamp,
     tool::ToolDescriptor,
@@ -199,11 +199,11 @@ pub struct Snapshot {
     /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_name: Option<ProfileName>,
-    /// The profile as the session was accepted with it, with each secret
-    /// replaced by its digest. It holds the limits, the ceiling, the
+    /// The profile as the session was accepted with it, with the digest of
+    /// each secret in place of the secret. It holds the limits, the ceiling, the
     /// enforcement mode, the mounts, the working directory, and each
     /// provider's entry.
-    pub profile: Profile,
+    pub profile: SnapshotProfile,
     /// The model.
     pub model: ModelSnapshot,
     /// The credential's owner and where the credential came from.

@@ -4,7 +4,26 @@ use std::{borrow::Cow, fmt};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned, de::Error as _};
-use serde_json::value::RawValue;
+use serde_json::{Value, value::RawValue};
+
+/// Decodes an optional member that holds any JSON value. A member that is
+/// present and `null` is a JSON `null`, and only a member that is absent is
+/// `None`, so a result of `null` is kept apart from no result.
+pub(crate) fn present<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// Decodes a member that holds one JSON object, kept as text.
+pub(crate) fn object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<RawJson, D::Error> {
+    let raw = RawJson::deserialize(deserializer)?;
+    if raw.is_object() {
+        Ok(raw)
+    } else {
+        Err(D::Error::custom("the member is not a JSON object"))
+    }
+}
 
 /// One JSON value, kept as text. Encoding writes the text as it was read.
 ///
@@ -29,6 +48,11 @@ impl RawJson {
     /// The JSON text.
     pub fn text(&self) -> &str {
         self.0.get()
+    }
+
+    /// Whether the value is a JSON object.
+    pub fn is_object(&self) -> bool {
+        self.text().starts_with('{')
     }
 }
 
@@ -81,7 +105,7 @@ impl TryFrom<RawJson> for CallerRecord {
     type Error = InvalidCallerRecord;
 
     fn try_from(raw: RawJson) -> Result<Self, InvalidCallerRecord> {
-        if !raw.text().starts_with('{') {
+        if !raw.is_object() {
             Err(InvalidCallerRecord::NotAnObject)
         } else if raw.text().len() > CALLER_RECORD_MAX_BYTES {
             Err(InvalidCallerRecord::TooLarge {

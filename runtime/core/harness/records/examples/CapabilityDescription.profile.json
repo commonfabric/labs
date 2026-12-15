@@ -58,11 +58,187 @@
   ],
   "schemas": [
     {
-      "name": "Snapshot",
+      "name": "Message",
+      "revision": 1
+    },
+    {
+      "name": "Request",
+      "revision": 1
+    },
+    {
+      "name": "Response",
+      "revision": 1
+    },
+    {
+      "name": "EventFrame",
+      "revision": 1
+    },
+    {
+      "name": "NoticeFrame",
+      "revision": 1
+    },
+    {
+      "name": "ConnectParams",
+      "revision": 1
+    },
+    {
+      "name": "ConnectResult",
+      "revision": 1
+    },
+    {
+      "name": "DescribeParams",
+      "revision": 1
+    },
+    {
+      "name": "CapabilityDescription",
+      "revision": 1
+    },
+    {
+      "name": "SessionOpenParams",
+      "revision": 1
+    },
+    {
+      "name": "SessionParams",
+      "revision": 1
+    },
+    {
+      "name": "SessionListParams",
+      "revision": 1
+    },
+    {
+      "name": "SessionResult",
+      "revision": 1
+    },
+    {
+      "name": "SessionListResult",
+      "revision": 1
+    },
+    {
+      "name": "TurnStartParams",
+      "revision": 1
+    },
+    {
+      "name": "TurnMessageParams",
+      "revision": 1
+    },
+    {
+      "name": "TurnResult",
+      "revision": 1
+    },
+    {
+      "name": "EventsReadParams",
+      "revision": 1
+    },
+    {
+      "name": "EventsReadResult",
+      "revision": 1
+    },
+    {
+      "name": "EventsFollowParams",
+      "revision": 1
+    },
+    {
+      "name": "EventsFollowResult",
+      "revision": 1
+    },
+    {
+      "name": "EventsStopParams",
+      "revision": 1
+    },
+    {
+      "name": "EventsStopResult",
+      "revision": 1
+    },
+    {
+      "name": "ExportParams",
+      "revision": 1
+    },
+    {
+      "name": "ExportResult",
       "revision": 1
     },
     {
       "name": "Event",
+      "revision": 1
+    },
+    {
+      "name": "SentEvent",
+      "revision": 1
+    },
+    {
+      "name": "Notice",
+      "revision": 1
+    },
+    {
+      "name": "Snapshot",
+      "revision": 1
+    },
+    {
+      "name": "TerminalReport",
+      "revision": 1
+    },
+    {
+      "name": "Failure",
+      "revision": 1
+    },
+    {
+      "name": "HandleTable",
+      "revision": 1
+    },
+    {
+      "name": "UsageLedger",
+      "revision": 1
+    },
+    {
+      "name": "TranscriptEntry",
+      "revision": 1
+    },
+    {
+      "name": "SessionRemoval",
+      "revision": 1
+    },
+    {
+      "name": "Profile",
+      "revision": 1
+    },
+    {
+      "name": "ProfileSet",
+      "revision": 1
+    },
+    {
+      "name": "ToolDescriptor",
+      "revision": 1
+    },
+    {
+      "name": "CallContext",
+      "revision": 1
+    },
+    {
+      "name": "ToolOutcome",
+      "revision": 1
+    },
+    {
+      "name": "Health",
+      "revision": 1
+    },
+    {
+      "name": "ToolList",
+      "revision": 1
+    },
+    {
+      "name": "CallRequest",
+      "revision": 1
+    },
+    {
+      "name": "EndpointError",
+      "revision": 1
+    },
+    {
+      "name": "WorkerClaim",
+      "revision": 1
+    },
+    {
+      "name": "WorkerResult",
       "revision": 1
     }
   ],
@@ -84,10 +260,12 @@
         "name": "research",
         "tools": [
           "fetch",
+          "submit_form",
           "finish"
         ],
         "tools_outside_sandbox": [
           "fetch",
+          "submit_form",
           "finish"
         ],
         "network": {
@@ -100,7 +278,12 @@
           "model_requests": 3,
           "tool_calls": 12,
           "elapsed_ms": 120000,
-          "output_bytes": 65536
+          "output_bytes": 65536,
+          "context_tokens": 64000,
+          "cost": {
+            "amount": 0.5,
+            "currency": "USD"
+          }
         },
         "return_schema": {
           "type": "object",

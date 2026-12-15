@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AttemptId, CallId, RunId};
+use crate::ids::{AttemptId, CallId, ProviderName, RunId};
 
 /// The counters a model service reported. A counter the service did not
 /// report is absent and is never zero, and each keeps the meaning its
@@ -64,14 +64,24 @@ pub struct Usage {
     pub estimated_cost: Option<CostEstimate>,
 }
 
-/// What consumed the usage of a record.
+/// What consumed the usage of a record, and who reported it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum UsageSource {
-    /// An attempt of one of the run's own model requests.
-    Attempt(AttemptId),
+    /// An attempt of one of the run's own model requests (AGENT-23).
+    Attempt {
+        /// The attempt.
+        attempt: AttemptId,
+        /// The gateway adapter that reported the usage.
+        adapter: String,
+    },
     /// A model call inside the provider of a tool call (TOOL-6).
-    Call(CallId),
+    Call {
+        /// The tool call.
+        call: CallId,
+        /// The provider that reported the usage.
+        provider: ProviderName,
+    },
 }
 
 /// The usage of one attempt or of one tool call (AH-USAGE-1).
@@ -79,17 +89,42 @@ pub enum UsageSource {
 pub struct UsageRecord {
     /// What consumed it.
     pub source: UsageSource,
-    /// The gateway adapter that reported it, for an attempt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adapter: Option<String>,
     /// What was consumed.
     pub usage: Usage,
+}
+
+/// Who reported a counter. A counter keeps the meaning its reporter
+/// documents (AH-USAGE-3).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CounterSource {
+    /// A gateway adapter, for the run's own model requests.
+    Adapter(String),
+    /// A tool provider, for the model calls inside it.
+    Provider(ProviderName),
+}
+
+/// The counters of the records that one source reported. Counters of two
+/// sources are never added, because no adapter states that they mean the
+/// same (AGENT-23, AH-USAGE-3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenTotal {
+    /// Who reported the counters.
+    pub source: CounterSource,
+    /// The number of records under the total.
+    pub records: u64,
+    /// The sum of each counter over the records that reported it. A counter
+    /// no record reported is absent.
+    pub tokens: TokenCounts,
 }
 
 /// Why a total has no cost (AH-USAGE-5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum CostGap {
+    /// The total has no records under it, so it has no currency to state an
+    /// amount in.
+    NoRecords,
     /// A record under the total has no cost.
     IncompleteCoverage,
     /// The price table has no price for a model under the total.
@@ -98,16 +133,34 @@ pub enum CostGap {
     MissingDetail,
     /// A counter under the total cannot be used.
     InvalidCounters,
+    /// The costs under the total cannot be added: they are in different
+    /// currencies, or were estimated with different price tables or
+    /// different versions of one.
+    Incompatible,
 }
 
-/// The cost of a total: an amount, or the reason there is none
-/// (AH-USAGE-5).
+/// The total of the costs that services reported: an amount, or the reason
+/// there is none (AH-USAGE-5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CostTotal {
-    /// Every record under the total has a cost that can be added.
+    /// Every record under the total has a reported cost, all in one
+    /// currency.
     Total(Money),
-    /// Some record under the total lacks one.
+    /// Some record under the total lacks a cost that can be added.
+    Absent(CostGap),
+}
+
+/// The total of the costs the harness estimated: an amount with the price
+/// table it was estimated with, or the reason there is none (AH-USAGE-4,
+/// AH-USAGE-5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EstimateTotal {
+    /// Every record under the total has an estimate, all in one currency
+    /// and from one version of one price table.
+    Total(CostEstimate),
+    /// Some record under the total lacks an estimate that can be added.
     Absent(CostGap),
 }
 
@@ -116,22 +169,30 @@ pub enum CostTotal {
 pub struct UsageTotal {
     /// The number of records under the total.
     pub records: u64,
-    /// The sum of each counter over the records that reported it. A counter
-    /// no record reported is absent.
-    pub tokens: TokenCounts,
+    /// The counters, with one entry for each source that reported any. A
+    /// run's own model requests are under their adapters, and the model
+    /// calls inside tool providers are under their providers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<TokenTotal>,
     /// The total of the costs the services reported.
     pub reported_cost: CostTotal,
     /// The total of the costs the harness estimated.
-    pub estimated_cost: CostTotal,
+    pub estimated_cost: EstimateTotal,
 }
 
-/// A run's usage, without its children and with them (AH-USAGE-2).
+/// A run's usage. Each total states which records are under it, and the
+/// run's own usage is kept apart from its children's (AH-USAGE-2).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunUsage {
-    /// The usage of the run's own model requests and tool calls.
+    /// The usage of the run's own model requests: its records of the kind
+    /// `attempt`.
     pub direct: UsageTotal,
-    /// The usage of the run and of every child under it, with each child
-    /// counted once.
+    /// The usage of the model calls inside the providers of the run's tool
+    /// calls: its records of the kind `call` (TOOL-6).
+    pub tool_calls: UsageTotal,
+    /// The usage of the run and of every child under it: the records of
+    /// `direct` and of `tool_calls`, and the same records of each child,
+    /// with each record counted once.
     pub with_children: UsageTotal,
 }
 

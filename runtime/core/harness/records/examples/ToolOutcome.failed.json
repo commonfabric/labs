@@ -7,7 +7,13 @@
   "view": {
     "text": [
       {
-        "text": "The order names no bread."
+        "text": "The order "
+      },
+      {
+        "referent": 0
+      },
+      {
+        "text": " names no bread."
       }
     ]
   },
@@ -36,9 +42,9 @@
   },
   "referents": [
     {
-      "identity": "cf://example.com/did:key:z6MkBakerySpace/cfrow1:ab12",
+      "identity": "cf://bakery.example/did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV/cfrow1:ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
       "kind": "order",
-      "space": "did:key:z6MkBakerySpace",
+      "space": "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV",
       "label": {
         "confidentiality": [
           [

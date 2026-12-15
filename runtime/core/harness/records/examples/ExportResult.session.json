@@ -9,6 +9,8 @@
     "usage.json",
     "reports.jsonl",
     "outputs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "children/ses_91c2/snapshot.json"
+    "outputs/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "children/ses_91c2/snapshot.json",
+    "children/ses_91c2/events.jsonl"
   ]
 }

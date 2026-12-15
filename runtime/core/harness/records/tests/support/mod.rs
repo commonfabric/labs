@@ -161,15 +161,23 @@ impl Validator<'_> {
                         return fail(format!("{} items break {keyword} {bound}", items.len()));
                     }
                 }
-                "minimum" | "maximum" => {
+                "not" => {
+                    if self
+                        .validate(rule, &format!("{path}/not"), instance, at)
+                        .is_ok()
+                    {
+                        return fail(format!("{instance} is what the schema excludes"));
+                    }
+                }
+                "minimum" | "maximum" | "exclusiveMinimum" => {
                     let Some(number) = instance.as_f64() else {
                         continue;
                     };
                     let bound = rule.as_f64().ok_or("a bound is a number")?;
-                    let within = if keyword == "minimum" {
-                        number >= bound
-                    } else {
-                        number <= bound
+                    let within = match keyword.as_str() {
+                        "minimum" => number >= bound,
+                        "maximum" => number <= bound,
+                        _ => number > bound,
                     };
                     if !within {
                         return fail(format!("{number} breaks {keyword} {bound}"));

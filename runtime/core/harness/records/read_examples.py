@@ -112,7 +112,7 @@ class Decoders:
             elif keyword == "properties":
                 for name, member in rule.items():
                     self.check_schema(member, f"{path}/properties/{name}")
-            elif keyword in ("items", "additionalProperties"):
+            elif keyword in ("items", "additionalProperties", "not"):
                 self.check_schema(rule, f"{path}/{keyword}")
             elif keyword in ("oneOf", "anyOf", "allOf"):
                 for index, part in enumerate(rule):
@@ -147,6 +147,14 @@ class Decoders:
             largest = INTEGER_FORMATS.get(schema["format"])
             if largest is not None and not 0 <= value <= largest:
                 raise Mismatch(f"{at or '/'}: {value} is no {schema['format']} ({path}/format)")
+
+        if "not" in schema:
+            try:
+                self.read(schema["not"], f"{path}/not", value, at)
+            except Mismatch:
+                pass
+            else:
+                raise Mismatch(f"{at or '/'}: the value is what the schema excludes ({path}/not)")
 
         decoded = value
         if "$ref" in schema:
@@ -269,6 +277,7 @@ SIMPLE = {
     "required": check_required,
     "pattern": check_pattern,
     "minimum": bound(is_number, lambda value, rule: value >= rule, "minimum"),
+    "exclusiveMinimum": bound(is_number, lambda value, rule: value > rule, "exclusive minimum"),
     "maximum": bound(is_number, lambda value, rule: value <= rule, "maximum"),
     "minItems": bound(is_list, lambda value, rule: len(value) >= rule, "least count"),
     "maxItems": bound(is_list, lambda value, rule: len(value) <= rule, "greatest count"),
@@ -286,6 +295,32 @@ def documents(path):
         yield path.name, text
     else:
         raise SystemExit(f"examples/{path.name} is neither a `.json` nor a `.jsonl` file")
+
+
+def read_result(decoders, results, methods, message):
+    """Decodes a response's result as the result of its request's method.
+
+    `methods` holds the method of each request read so far, by the request's
+    identifier. A member named `result` is an unknown member, which is
+    skipped, in a request and in a message sent for a follow, and a response
+    that holds `error` has no result to decode.
+    """
+    if "method" in message:
+        methods[message["id"]] = message["method"]
+        return
+    if "follow" in message and ("event" in message or "notice" in message):
+        return
+    if "result" not in message or "error" in message:
+        return
+    method = methods.get(message.get("id"))
+    if method is None:
+        raise Mismatch(f"no request of the file has the identifier {message.get('id')!r}")
+    if method not in results:
+        raise Mismatch(
+            f"the response is to a request of {method!r}, which index.json does not list, "
+            "so its result has no schema"
+        )
+    decoders.decode(results[method], message["result"], "/result")
 
 
 def read_examples(decoders, index):
@@ -306,12 +341,8 @@ def read_examples(decoders, index):
                 decoded = decoders.decode(schema, document)
                 if not same(encode(decoded), document):
                     raise Mismatch("the decoded document does not encode back to itself")
-                if schema == "Message" and "method" in document:
-                    methods[document["id"]] = document["method"]
-                if schema == "Message" and "result" in document:
-                    if document["id"] not in methods:
-                        raise Mismatch(f"no request of the file has the identifier {document['id']!r}")
-                    decoders.decode(results[methods[document["id"]]], document["result"], "/result")
+                if schema == "Message":
+                    read_result(decoders, results, methods, document)
             except (Mismatch, json.JSONDecodeError) as refusal:
                 mismatches.append(f"{place} is not a {schema}:\n    {refusal}")
             counts[schema] = counts.get(schema, 0) + 1
@@ -342,7 +373,7 @@ def check_refusals(decoders):
     """Checks that the decoders refuse documents the schemas do not admit.
 
     Decoders that admitted every document would decode every example, so this
-    changes three examples into documents that must not decode.
+    changes examples into documents that must not decode.
     """
 
     def example(name):
@@ -354,9 +385,20 @@ def check_refusals(decoders):
     stamped["schema"]["name"] = "TerminalReport"
     event = example("Event.turn-started.json")
     event["kind"] = "turn-paused"
+    secret = example("Snapshot.session.json")
+    endpoints = [
+        entry["source"]["tool_endpoint"]
+        for entry in secret["profile"]["providers"]
+        if "tool_endpoint" in entry["source"]
+    ]
+    endpoints[0]["secret"] = {"value": "example-secret"}
+    share = example("Profile.assistant.json")
+    share["context_replacement"] = {"when": "at-share", "share": 0}
     cases = [
         ("Profile", profile, "a profile with a field outside its schema (T-RUN-14)"),
+        ("Profile", share, "a profile that replaces the context at a share of 0"),
         ("Snapshot", stamped, "a snapshot that names another schema"),
+        ("Snapshot", secret, "a snapshot that holds a secret and not its digest"),
         ("Event", event, "an event of a kind the schema does not state"),
     ]
     problems = []

@@ -74,7 +74,7 @@
               "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
             },
             "spaces": [
-              "did:key:z6MkBakerySpace"
+              "did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV"
             ],
             "caller": {
               "shop": "north",
@@ -222,6 +222,25 @@
           "effect": "change",
           "concurrent": false,
           "runs_in": "sandbox"
+        },
+        {
+          "name": "read_file",
+          "title": "Read a file",
+          "description": "Reads a file under the mounts.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          },
+          "effect": "read",
+          "concurrent": true,
+          "runs_in": "sandbox"
         }
       ]
     },
@@ -256,6 +275,9 @@
               },
               "note": {
                 "type": "string"
+              },
+              "receipt": {
+                "type": "string"
               }
             },
             "required": [
@@ -269,7 +291,7 @@
               "kind": "order"
             },
             {
-              "pointer": "/attachment"
+              "pointer": "/receipt"
             }
           ],
           "concurrent": false,
@@ -284,11 +306,12 @@
           "view_bytes": 16384
         }
       ],
-      "authority": "Addresses in the space did:key:z6MkBakerySpace."
+      "authority": "Addresses in the space did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV."
     }
   ],
   "tools": [
     "run_command",
+    "read_file",
     "list_flavors",
     "confirm_order",
     "finish",
