@@ -52,8 +52,9 @@ labels, and an existence label.
 | Group and aggregate | One row per distinct grouping value, with aggregates over the group |
 | Distinct | One row per distinct value |
 | Sort and window | The input in a stated order, restricted to a window |
-| Union | The rows of both inputs |
+| Union | The rows of the first input and then the rows of the second (VIEW-87) |
 | Per row, by reference | For each input row, the columns of the plan the row's pattern reference names, joined to the row, with the rows grouped by plan (DATA-77) |
+| Once, by reference | The columns of the plan that a pattern reference of the instance names, for the instance (DATA-77) |
 | Members | For each instance a collection of instances refers to, the fields of the reader's interface from the member's own plan, with each distinct plan evaluated once over its members (DATA-44) |
 | Apply | For each input row, the columns of a sub-pattern's plan joined to the row (DATA-39) |
 | Text search | The input rows that match a query's words, each with its score, in order of score ([Search](15-search.md)) |
@@ -76,6 +77,18 @@ labels, and an existence label.
   by row identifier. A window, a cursor, and an index that serves a sorted
   window each carry the whole of this key. Two evaluations of one query
   over the same rows return the same sequence.
+- **VIEW-87.** A union is what `a.concat(b)` and `[...a, ...b]` give in
+  JavaScript: the rows of its first input in their order, and then the
+  rows of its second in theirs. Its order key is the input a row came
+  from and then the order the row had there (VIEW-2), so a row added to
+  the first input moves no row of the second in a keyed list. A row that
+  both inputs hold appears once for each. An output row has the identity
+  it had in its input, so state that an element owns stays with a row
+  that leaves one input and enters the other. Where both inputs give a
+  row of one identity, the second input's row has a sub-key that states
+  its input as well (DATA-41), and the two have separate state. A union
+  of unions is one union over the inputs in order. Each input may be a
+  stored collection, a derived one, or a window.
 - **VIEW-3.** A left join's output states, for each row, whether a match
   existed. That mark is separate from a matched row whose fields hold no
   value (DATA-7).
@@ -811,6 +824,16 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   drops the row under `skip`, and over a pending field is pending. A
   pending result writes nothing to the store. A reason whose label the
   viewer may not read arrives as refused with no message.
+- **T-VIEW-25. Concatenation.** `older.concat(latest)` and
+  `[...older, ...latest]`, where the two inputs are a window of the first
+  replies of a thread and a window of its last 100, give under the engine
+  and under the recomputing evaluator the sequence JavaScript gives. That
+  holds after an insert into either input, after a row leaves the second
+  input and enters the first, and while a short thread puts one row in
+  both. A keyed list over the union reports no move of a row of the second
+  input when the first gains a row. A sub-pattern's `PerSession` flag set
+  on a row is still set after the row changes input, and the two elements
+  of a row that both inputs hold have separate flags.
 - **T-VIEW-23. Mixed classes and integrity.** A window of 50 over 10,000 groups
   whose contributors are of two classes that rank the groups alike reads a
   number of derived rows proportional to 50 for a count, on a first read and

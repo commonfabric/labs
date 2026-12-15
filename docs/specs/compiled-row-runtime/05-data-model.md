@@ -466,7 +466,10 @@ name.
   name the owning row, the site, and the pattern, so a row whose reference
   changes to another pattern starts that pattern's state from its defaults
   and finds its earlier state again if the reference changes back. The
-  rows are evaluated grouped by plan, each plan once (DATA-44).
+  rows are evaluated grouped by plan, each plan once (DATA-44). A site
+  outside a list is owned by the instance whose view applies it: its
+  state rows name that instance, the site, and the pattern, and removing
+  the instance removes them (DATA-80).
 - **DATA-78.** All instances of a pattern in a space run one version of its
   plan (D20), the version that space holds. A pattern reference whose hash
   names a later version than the space holds makes no instance there until
