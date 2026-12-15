@@ -249,21 +249,27 @@ leaves from a handler's commit.
   relation holds one row for each key under which an event was sent, with the
   event's identifier and, once it has settled, its outcome. A rule
   ([VIEW-63](07-queries-views-and-rules.md#rules)) has the trigger that the
-  event has a value and no marker exists for its key. The rule fires for the
-  latest state, on written rows and never on demand, and runs as its writer
-  (VIEW-90). Its handler writes the marker and sends the event, in one commit,
-  with an identifier minted from the marker (DATA-17), so the event is
+  event has a value and no marker exists for its key. An issue is in the space
+  scope or the user scope ([LANG-136](02-pattern-language.md)). The rule of a
+  space-scope issue fires for the latest state, on written rows and never on
+  demand, and runs as its writer (VIEW-90). The rule of a user-scope issue
+  fires for one user at a time, on that user's own act: a commit of theirs
+  after which the event has a value for them, or a subscription of theirs
+  becoming the first of theirs to read the call's value while it has one,
+  which is the demand transition of VIEW-63 taken for that user alone. It runs
+  as that user. Its handler writes the marker and sends the event, in one
+  commit, with an identifier minted from the marker (DATA-17), so the event is
   admitted once however often the firing is delivered (VIEW-65). The key is
-  the instance, the call site, the owning row, the user where the event reads
-  user-scope state, and the author's key. It holds no digest of the event and
-  no label class: the event is computed once, by the firing's handler, as the
-  firing's acting principal. A marker is owned by the instance or the row its
-  call belongs to (DATA-77). It is removed with its owner and returns with it
-  on an undo or a recovery, and nothing else removes one, so no retention
-  makes a key send twice. A marker whose key names a user is in that user's
-  partition. A firing is held to the budget and the hop limit of every rule
-  (VIEW-69, VIEW-70), and carries the label of what triggered it (VIEW-68), so
-  the verb's handler writes only where that label may flow.
+  the instance, the call site, the owning row, the user in the user scope, and
+  the author's key. It holds no digest of the event and no label class: the
+  event is computed once, by the firing's handler, as the firing's acting
+  principal. A marker is owned by the instance or the row its call belongs to
+  (DATA-77). It is removed with its owner and returns with it on an undo or a
+  recovery, and nothing else removes one, so no retention makes a key send
+  twice. A marker whose key names a user is in that user's partition. A firing
+  is held to the budget and the hop limit of every rule (VIEW-69, VIEW-70),
+  and carries the label of what triggered it (VIEW-68), so the verb's handler
+  writes only where that label may flow.
 - **EFFECT-62.** An `agent` call ([LANG-137](02-pattern-language.md)) compiles
   to an event issued once, sent to a handler the compiler emits, and to a
   response relation as a generation has. That handler enqueues one request to
@@ -676,7 +682,10 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   in the requester's home. That home holds the request's identifier and a
   reference to its row, and no prompt, input, or result, and the notice is
   gone once the result is recorded. A requester with no home space has a
-  request that waits.
+  request that waits. With `PerUser` around the result type, Ana and Ben each
+  get a run on their own harness when each first opens the view, each result
+  is in its owner's partition and is shown to its owner alone, and Cy, who
+  never opens it, has none.
 - **T-EFFECT-17. End to end.** For each connector the product ships, one
   request goes from a pattern's source through the compiler, the commit, the
   dispatcher, the connector's process, and back to a hole on a screen in a

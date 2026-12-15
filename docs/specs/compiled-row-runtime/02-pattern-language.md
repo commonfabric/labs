@@ -1150,15 +1150,23 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   verb's handler's (D14), and the derived value still writes nothing
   (LANG-46). The event is sent once for each instance and call site, for each
   row where the call is inside a `map` over a collection, for each user where
-  the event reads a field of the user scope, and for each value of `key` where
-  a third argument gives one, as `once(verb, event, key)`. A key is a scalar,
-  a reference, or a record of those. The event is sent after the commit that
-  first makes `event` a value other than `undefined` for a key under which
-  none was sent. Nobody has to be reading: what sends it is the data and not
-  demand ([EFFECT-61](10-effects-and-agents.md)). An author holds a send back
-  by making the event `undefined`, and asks for another by changing the key. A
-  later change of `event` under the same key sends nothing. The event runs as
-  the principal whose write caused it
+  the call is in the user scope, and for each value of `key` where a third
+  argument gives one, as `once(verb, event, key)`. A key is a scalar, a
+  reference, or a record of those. A call has a scope, as a field has
+  (LANG-12). It is in the space scope unless a scope type wraps its result
+  type argument, as `once<PerUser<Result>>(verb, event)`. A space-scope call
+  whose event reads a field of the user scope is a compile error that offers
+  `PerUser`. In the space scope the event is sent after the commit that first
+  makes `event` a value other than `undefined` for a key under which none was
+  sent. Nobody has to be reading: what sends it is the data and not demand. In
+  the user scope it is sent for a user by that user's own act: a commit of
+  theirs after which the event has a value for them, or their first read of
+  the call's value while it has one. No person's event is sent because another
+  person wrote or looked ([EFFECT-61](10-effects-and-agents.md)). An author
+  holds a send back by making the event `undefined`, and asks for another by
+  changing the key. A later change of `event` under the same key sends
+  nothing. The event runs as the principal whose act caused it, which is the
+  writer in the space scope and that user in the user scope
   ([VIEW-90](07-queries-views-and-rules.md#rules)). The call's value reads as
   an effect's does (LANG-65): pending, then the verb's result, or an error
   that holds a refusal's reason, and a refused event is not sent again. An
@@ -1198,14 +1206,19 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   asked for it: the latest milestone the run reported, with `message`, a
   `sequence` number, and the time (EFFECT-63). Starting a run is not
   repeatable, so a call in a derived position is issued as `once` issues an
-  event (LANG-136): once for each instance, call site, row, user, and key,
-  when the request first has a value, as the principal whose write caused it.
-  The request is evaluated then, and a later change of it under the same key
-  starts no second run. What a run may change follows the integrity of the
-  prompt. A part that is a value a person authored, passed on unchanged, is
-  that person's command to the run. A part the pattern composed is context,
-  whatever it says, so an author who wants a person's words to be a command
-  keeps them a part of their own. The spelling is a placeholder.
+  event (LANG-136), and its scope decides how many runs there are.
+  `agent<Result>` is in the space scope: there is one run for each instance,
+  call site, row, and key, started by the write that first gives the request a
+  value, as that writer, and one result that each reader is shown where its
+  label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
+  run and a result of their own, done by their own harness, started by their
+  own write or their first read. The request is evaluated then, and a later
+  change of it under the same key starts no second run. What a run may change
+  follows the integrity of the prompt. A part that is a value a person
+  authored, passed on unchanged, is that person's command to the run. A part
+  the pattern composed is context, whatever it says, so an author who wants a
+  person's words to be a command keeps them a part of their own. The spelling
+  is a placeholder.
 
   An invented example:
 
@@ -1783,7 +1796,10 @@ implementation plan sets out.
   presence field, a verb argument that is not a verb reference, and a key that
   holds a collection. The plan of the pattern holds, for each call, a derived
   value, a marker relation, and a rule that runs as its writer, and holds no
-  request to a non-repeatable sink in a derived value.
+  request to a non-repeatable sink in a derived value. A space-scope call
+  whose event reads a field of the user scope fails to compile, and the same
+  call with `PerUser` around its result type compiles to an issue in the user
+  scope.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored

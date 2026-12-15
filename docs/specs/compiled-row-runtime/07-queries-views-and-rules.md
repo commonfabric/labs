@@ -667,13 +667,17 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   was itself a firing or a response, the firing has the principal that event
   had. The record that fixes the principal (LABEL-99) is the causing event's
   own record, beside which the firing is written (VIEW-65), so no party
-  chooses it afterwards. The check of VIEW-67 is made for that principal when
-  the firing runs: a writer whose access ended between the write and the
-  firing causes a refusal, which is recorded. Where the causing event came
-  from a session with an `acts-for` link, the firing is bound by that chain as
-  the event was (IDENT-14) and records the same delegate (IDENT-16). A rule
-  runs as its writer only where the plan marks it as the rule of an issue
-  (PLAN-105).
+  chooses it afterwards. A firing of a user-scope issue
+  ([EFFECT-61](10-effects-and-agents.md)) has the principal of the user it
+  fires for: the one whose commit caused it, or the one whose session's read
+  caused it, in which case the firing is recorded with that session's
+  principal as an event of that session is. The check of VIEW-67 is made for
+  that principal when the firing runs: a writer whose access ended between the
+  write and the firing causes a refusal, which is recorded. Where the causing
+  event came from a session with an `acts-for` link, the firing is bound by
+  that chain as the event was (IDENT-14) and records the same delegate
+  (IDENT-16). A rule runs as its writer only where the plan marks it as the
+  rule of an issue (PLAN-105).
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
@@ -889,7 +893,10 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   write. A row added through a session with an `acts-for` link gives an event
   that records the delegate and is refused a verb the delegation does not
   cover. A firing carries no evidence of a gesture, and a verb that requires
-  it refuses the event.
+  it refuses the event. A user-scope issue sends nothing for a person who has
+  neither written nor read. It sends one event for a person on their first
+  read, as that person, and none on their second read or on another person's
+  read or write. Each person's marker is in that person's partition.
 - **T-VIEW-25. Concatenation.** `older.concat(latest)` and
   `[...older, ...latest]`, where the two inputs are a window of the first
   replies of a thread and a window of its last 100, give under the engine

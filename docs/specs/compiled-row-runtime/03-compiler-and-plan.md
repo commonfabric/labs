@@ -783,15 +783,17 @@ know about a plan without reading its body.
   the plan marks as one _issue_: the derived value that computes the event and
   the key, the marker relation, and the rule
   ([EFFECT-61](10-effects-and-agents.md)). The verifier checks an issue as a
-  whole. The rule's trigger is that derived value with the marker excluded,
-  and reads no session-scope or presence field. The rule fires for the latest
-  state and runs as its writer. Its handler writes the marker and sends one
-  event to the verb the issue names, and does nothing else. The marker is
-  owned by the instance or the row the call belongs to. For an `agent` call
-  the issue also names the result's type and the response relation, and the
-  handler's one request is to the harness's sink (EFFECT-62). A plan in which
-  any other rule runs as its writer, or in which a derived value requests from
-  a sink that is not repeatable, is rejected.
+  whole. The issue states its scope. The rule's trigger is that derived value
+  with the marker excluded. It reads no session-scope or presence field, and
+  in the space scope no user-scope field. The rule fires for the latest state
+  and runs as its writer, which in the user scope is the user it fires for.
+  Its handler writes the marker and sends one event to the verb the issue
+  names, and does nothing else. The marker is owned by the instance or the row
+  the call belongs to. For an `agent` call the issue also names the result's
+  type and the response relation, and the handler's one request is to the
+  harness's sink (EFFECT-62). A plan in which any other rule runs as its
+  writer, or in which a derived value requests from a sink that is not
+  repeatable, is rejected.
 - **PLAN-102.** An exported output whose value is a collection of rows is
   a view of those rows whether or not its expression ends in a `map`. An
   export of `rows.toSorted(compare).slice(a, b)`, or of a filter of a
