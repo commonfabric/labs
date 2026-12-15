@@ -182,10 +182,11 @@ scores as the first.
 ### Writes
 
 Each transaction ends with one sync that reaches stable media (`fullfsync`).
-A rate is the median of four rounds. Each round takes every row of a group
-once, in the same order, so the rows that are compared are spread over the
-same minutes and not taken one after another. The result files hold every
-round with its number.
+A rate is the median of four rounds. A round takes each transaction size
+once, one after another, and the four rounds follow one another. The three
+lines that compare what is kept are taken the same way in four rounds of
+their own. The lines that are compared are therefore spread over the same
+minutes, and the result files hold every round with its number.
 
 | Write, by messages stored | 1,000 | 10,000 | 100,000 | 215,000 | 1,000,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -313,9 +314,13 @@ to 1.1 GB from 100,000 messages on. That is not memory the searches hold.
 The read mode was run once more at 100,000 messages with [one probe
 added](memory-probe/probe.patch), which prints SQLite's own count of the
 bytes it holds after each figure, and [its output](memory-probe/output.txt)
-is in this directory. After every search that count is 81 MB, of which 64
-MiB is the page cache, and its highest value during any ranked search is 115
-MB, while the resident memory rises by up to 200 MB at each ranked search of
+is in this directory. A figure the program takes at two bounds is printed
+twice there, first for the smaller: the newest 1,000 and then the newest
+10,000 matches, and the 50 best and then the 1,000 best rows. The count is
+47 MB after the search for one token, where the page cache is not yet full,
+and 81 MB after every search from the first ranked one on, of which 64 MiB
+is the page cache. Its highest value during any ranked search is 115 MB,
+while the resident memory rises by up to 200 MB at each ranked search of
 many matches and never falls. The program itself keeps the scores of one
 query and nothing more, so the rest is pages that have been freed and that
 the system's allocator has not returned. A server whose memory is read from

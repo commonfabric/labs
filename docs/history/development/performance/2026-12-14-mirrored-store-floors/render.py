@@ -78,7 +78,7 @@ timed("Three of the most frequent words, the 50 best rows, every match scored", 
 timed("The same, the lists of frequent words skipped", "search.any.common_words.frequent_words_skipped", lists, limit=50)
 
 print("\n### Writes\n")
-print("Each transaction ends with one sync that reaches stable media (`fullfsync`).\nA rate is the median of four rounds. Each round takes every row of a group\nonce, in the same order, so the rows that are compared are spread over the\nsame minutes and not taken one after another. The result files hold every\nround with its number.\n")
+print("Each transaction ends with one sync that reaches stable media (`fullfsync`).\nA rate is the median of four rounds. A round takes each transaction size\nonce, one after another, and the four rounds follow one another. The three\nlines that compare what is kept are taken the same way in four rounds of\ntheir own. The lines that are compared are therefore spread over the same\nminutes, and the result files hold every round with its number.\n")
 head("Write, by messages stored")
 timed("One message with its body, its text index entries, and its conversation's kept row, in milliseconds", "write.one_message")
 timed("One field of a row found by its key, in milliseconds", "write.update_by_key.row_only")
