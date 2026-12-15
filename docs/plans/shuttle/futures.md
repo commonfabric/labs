@@ -246,9 +246,9 @@ decisions point here where they defer.
    one shuttle its own past, never another tool the session's present.
    And a colored prompt, to tell a command from its output in
    scrollback: the escapes are zero-width, so every width computation
-   on a painted string goes through `visibleWidth`, or the cursor
-   arithmetic that reads terminal columns rather than code points lands
-   in the wrong one at a wrap.
+   on a painted string goes through `columns(stripAnsi(text))`, or the
+   cursor arithmetic that reads terminal columns rather than code points
+   lands in the wrong one at a wrap.
 7. **Completion that walks a path.** Completion is place-relative: it
    offers what stands where shuttle stands, so a path typed into a target
    — `get %1/zones/0/n` — completes nothing, which is exactly when a

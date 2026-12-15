@@ -80,7 +80,7 @@ invisible, the prompt renders the whole ambient record — place and scope
    is `cf`'s own subsystem rather than a package beside it: it calls the seams
    as neighbors, `cf sh` imports what it runs, and there is no package
    boundary for a cycle to form across. It keeps its own directory, beside
-   `lib/view/` and `lib/completion/`, the two other subsystems `cf` gives one
+   `lib/tui/` and `lib/completion/`, the two other subsystems `cf` gives one
    to. A person's flags are read once, in the command, in the words every
    other command reads a space and an identity in, so nothing under it parses
    a command line a second time. The pace layer is `cli`'s, and the seam work
@@ -469,7 +469,7 @@ several) stay reachable later.
 | Cell reference grammar | [`cell-reference-grammar.md`](../../specs/cell-reference-grammar.md); `runtime/runner/src/cell-reference.ts` — `parseCellReference`, `parseRelativeReference`, `parsePieceSegment`, `renderCellReference` — and `runtime/cli/lib/llm-friendly-ref.ts` at the CLI's intake | The address syntax; shuttle consumes it and must not fork it |
 | Target option surface | `targetOptions` in `runtime/cli/commands/piece.ts` | The enumeration of exactly what a place must supply |
 | Live-state listing and completion | `keysOf` in `runtime/cli/lib/cell-listing.ts` — exported, beside the `listCellKeys` that reads a cell through it, which path completion in `runtime/cli/lib/completion/providers.ts` uses | The `ls` primitive and tab completion; shuttle reads the cell over the connection it holds and names its rows through `keysOf`, and a failed read raises rather than listing empty. Shuttle's own tab completion reads that listing rather than a second read, and swallows the failure at its own call site, as the providers do at theirs |
-| Pager/TUI substrate | `runtime/cli/lib/view/` — `pager.ts` is the only module doing raw-mode full-screen TTY handling; `mod.ts` and `loadinput.ts` touch stdio for the one-shot path (capability probes, plain-output writes, piped input); `keys.ts`, `ansi.ts`, `render.ts`, `session.ts` hold state and decoding as pure logic | The full-screen half: raw mode, frames, key decoding, testable without a terminal; already follows references and edits buffers |
+| TUI substrate | `runtime/cli/lib/tui/` — `keys.ts`, `ansi.ts`, `editbuffer.ts`, `display.ts`, `lines.ts`, `markdown.ts`, `model.ts`, `theme.ts`, and `width.ts` hold key decoding, ANSI escapes, line editing, line offsets, Markdown rendering and line types, and styling as pure logic | The terminal-UI primitives: key decoding, escape sequences, and line editing, testable without a terminal |
 | FUSE mount | `runtime/fuse` | The same addressing as a POSIX filesystem; prior art for layout (arrays as numeric directories, handlers as executables, links as symlinks). Shuttle is its interactive, live sibling, not a replacement |
 | Offline inspector | `runtime/state-inspector`, `cf inspect` | The forensic counterpart (snapshots, scopes, history); its HTML explorer is prior art for tree-plus-detail browsing |
 | Entry-point resolution | `cf wish` | Headless resolution of `#favorites`-style targets — the mounts of decision 5 |
@@ -521,7 +521,7 @@ stands deferred is a *live* view of one, and that whole
 - Not an agent surface (stable machine-readable output, one-shot scripting)
   — leave the door open.
 - Not a bulk-operations or migration driver — leave the door open.
-- Not a replacement for `runtime/fuse`, `cf view`, or `cf inspect`.
+- Not a replacement for `runtime/fuse` or `cf inspect`.
 - No persisted cross-process ambient place, and no environment-variable
   mutation, ever.
 - Not a hosted or remote terminal — but shuttle must not assume a local

@@ -342,7 +342,6 @@ export const NO_OPTION_CANDIDATES = new Map<string, string>([
     "main-export",
     "an export name inside a pattern file, which needs the file compiled",
   ],
-  ["filename", "a display name for what `cf view` is rendering"],
   // The commands where an option a provider answers elsewhere means something
   // else. `--from` and `--to` bound a range of commits here, where on
   // `space clone` they name a snapshot file and a destination directory.

@@ -10,7 +10,7 @@
 #
 # What is NOT exercised entry by entry is the rest of the provider table: a
 # dozen slots that hand the shell a constant `files` or `dirs` directive and
-# nothing else — --datafile, `view <file>`, `exec <mountedFile>`,
+# nothing else — --datafile, `exec <mountedFile>`,
 # `id did <keypath>`, the space-management directories, and the two entries
 # item 16 of the plan records as belonging to commands that declare no options
 # at all. They read no state, so a fabric cannot change what they answer, and

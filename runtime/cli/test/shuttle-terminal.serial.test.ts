@@ -30,7 +30,7 @@ import {
 import type { PromptTerminal } from "../lib/shuttle/prompt.ts";
 import { ASSUMED_ROWS } from "../lib/shuttle/page.ts";
 import { consoleRows, withPromptTerminal } from "../lib/shuttle/terminal.ts";
-import type { Key } from "../lib/view/keys.ts";
+import type { Key } from "../lib/tui/keys.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
 /** What the terminal sends to take the screen for a frame, and to give it back. */

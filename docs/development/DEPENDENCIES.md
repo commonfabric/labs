@@ -431,13 +431,6 @@ Two things keep this off the table today. The fold happens only when minifying,
 and the shell is the only caller that minifies. The shell also lowers `using`,
 and the lowered form is not folded. esbuild fixed the underlying bug in 0.28.1.
 
-### Tree-sitter
-
-`cf view`, the CLI's terminal file viewer, pins the Tree-sitter runtime and the
-grammar packages its languages load. Its own guide, beside its source, says
-why each is pinned and how to roll it:
-[`runtime/cli/lib/view/DEPENDENCIES.md`](../../runtime/cli/lib/view/DEPENDENCIES.md).
-
 ### SES
 
 `runtime/runner` pins `ses` to an exact release, because a range reaches
@@ -486,13 +479,9 @@ and inspect the generated HTML before accepting a new release.
 ### entities
 
 The CLI and the agent harness both declare `entities` at `^8.1.0`, and the
-lockfile resolves them to one copy, so change the two together. 8.1.0 is the
-floor because `entities` 8.0.0's `decodeHTMLAttribute` decodes some character
-references in attribute values that the HTML standard leaves as written, such
-as `&ltimeout`, which it reads as `<imeout`. `cf view` reads HTML attribute
-values through it, and its HTML tests hold it to the standard's reading. Run
-those tests, and the Markdown tests of `cf view` and the harness console,
-after rolling it.
+lockfile resolves them to one copy, so change the two together. Both render
+Markdown with `decodeHTMLStrict`. Run the Markdown tests of `runtime/cli` and
+the harness console after rolling it.
 
 ### Cliffy
 

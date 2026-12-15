@@ -9,7 +9,7 @@ reason: "Point-in-time measurements of the shipped cf view C, C++, CUDA, and hea
 
 This report records what the `cf view` C-family languages cost, measured
 against the operating maximums in the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md),
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md),
 and how well they cover the C-family files in the organization's repositories.
 C runs on the shared Tree-sitter adapter with the official `tree-sitter-c`
 0.23.6 grammar. C++, CUDA, and headers whose dialect is not known run on it

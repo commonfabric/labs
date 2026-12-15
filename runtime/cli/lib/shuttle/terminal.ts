@@ -13,7 +13,7 @@
  * instead of the editor the terminal driver would otherwise be.
  */
 
-import { decodeKeys, type Key } from "../view/keys.ts";
+import { decodeKeys, type Key } from "../tui/keys.ts";
 import type { FrameCursor } from "./lens.ts";
 import { ASSUMED_COLUMNS, ASSUMED_ROWS } from "./page.ts";
 import {
@@ -543,8 +543,7 @@ class StandardTerminal implements PromptTerminal {
    * A write is allowed to accept part of what it is offered, so what is left
    * is offered again until none is: a drawing that went out in pieces would
    * be escape sequences cut in half, and half a sequence is text on the
-   * screen. This is `lib/view/mod.ts`'s `writeAllSync` in the module that
-   * needs it, as `lib/view/filegateway.ts` also keeps one.
+   * screen.
    *
    * @throws Error if a write accepts nothing at all, which no number of
    * further attempts would improve on.
@@ -597,14 +596,12 @@ export function consoleRows(): number {
  * Helper for the two above, which is the dimension `pick` reads: what the
  * terminal says, then what `variable` declares, then `assumed`.
  *
- * The three sources are the ones the pager (`lib/view/pager.ts`) asks in that
- * order, and a dimension is taken only where it is a finite count above zero,
+ * A dimension is taken only where it is a finite count above zero,
  * so a terminal reporting none — which one that cannot measure itself does —
  * leads to the next source rather than into arithmetic over it. Each
- * dimension is decided on its own here, where the pager decides both on the
- * pair: a terminal answering with one usable dimension and one zero gives the
- * width from itself and the height from the environment, rather than both
- * from the environment.
+ * dimension is decided on its own: a terminal answering with one usable
+ * dimension and one zero gives the width from itself and the height from the
+ * environment, rather than both from the environment.
  */
 function measured(
   pick: (size: { columns: number; rows: number }) => number,

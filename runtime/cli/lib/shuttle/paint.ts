@@ -32,7 +32,7 @@
 
 import { unicodeWidth } from "@std/cli/unicode-width";
 
-import { CSI, ESC, term } from "../view/ansi.ts";
+import { CSI, ESC, term } from "../tui/ansi.ts";
 import { wrapped } from "./page.ts";
 import { escapeControlCharacters } from "./place.ts";
 

@@ -8,7 +8,7 @@ reason: "Measurements from the cf view parser-adapter spike."
 # `cf view` parser-adapter spike
 
 This report records the parser-adapter spike required by the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md).
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md).
 It measures parser behavior and integration cost. It does not make the parser
 decision, which remains a separate plan item.
 

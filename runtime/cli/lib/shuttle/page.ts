@@ -18,15 +18,13 @@ import { unicodeWidth } from "@std/cli/unicode-width";
 
 /**
  * The height assumed where nothing will say how tall the terminal is. It is
- * the rows a terminal has had since the VT100, which is what the pager
- * (`lib/view/pager.ts`) assumes for the same reason.
+ * the rows a terminal has had since the VT100.
  */
 export const ASSUMED_ROWS = 24;
 
 /**
  * The width assumed where nothing will say how wide the terminal is. It is the
- * columns a terminal has had for as long, and what the pager assumes beside
- * the height.
+ * columns a terminal has had for as long.
  */
 export const ASSUMED_COLUMNS = 80;
 
