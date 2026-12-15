@@ -22,7 +22,11 @@ pub(super) struct Windows {
 }
 
 impl Windows {
-    fn assets(&mut self, live: &Live, hash: PlanHash) -> Option<std::sync::Arc<PlanAssets>> {
+    pub(super) fn assets(
+        &mut self,
+        live: &Live,
+        hash: PlanHash,
+    ) -> Option<std::sync::Arc<PlanAssets>> {
         if let Some(assets) = self.assets.get(&hash) {
             return Some(assets.clone());
         }
