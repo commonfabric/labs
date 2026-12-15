@@ -128,8 +128,8 @@ on stdout, and exits. Its operations are:
   `{"op":"deleteLineage","lineageId":"..."}` a pattern's whole history. Each
   result is the index's answer to the client method of the same name. A deletion
   is for good, and what was shared stays readable by id. Status 404 is for an id
-  that names nothing of the member's, and 409 for a history that changed during
-  the deletion.
+  that names nothing of the member's, and 409 for `deleteVersion` on a history
+  that changed meanwhile.
 
 Membership operations (`whoami`, `admit`, `join`, `chain`) are described under
 "Membership" below.

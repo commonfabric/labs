@@ -52,7 +52,7 @@
  * {lineageId}` a pattern's whole history, each as the client's call of the
  * same name returns it. A deletion is for good, and what was shared stays
  * readable by id; 404 is for an id that names nothing of the member's, and
- * 409 for a history that changed while it was being deleted from.
+ * 409 for `deleteVersion` on a history that changed meanwhile.
  *
  * `--membership-store <dir>` names the directory `cf index join` keeps
  * memberships under (`~/.local/state/commonfabric/pattern-index` by default

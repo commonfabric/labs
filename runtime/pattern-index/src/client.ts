@@ -867,7 +867,7 @@ export interface PatternIndexDeleteVersionResponse {
   /** Whether it was the lineage's last version, which takes the lineage. */
   lineageDeleted: boolean;
 
-  /** The lineage's head now, when it was the head and others remain. */
+  /** The lineage's head now, whether or not it changed; absent with none left. */
   head?: string;
 
   /** Whether a share not yet exposed was dropped with it. */
@@ -876,7 +876,9 @@ export interface PatternIndexDeleteVersionResponse {
 
 export interface PatternIndexDeleteLineageResponse {
   lineageId: string;
-  deleted: true;
+
+  /** How many versions were deleted. */
+  deleted: number;
 
   /** How many shares not yet exposed were dropped with it. */
   droppedShares: number;

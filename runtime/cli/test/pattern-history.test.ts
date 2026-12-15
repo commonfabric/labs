@@ -597,14 +597,15 @@ describe("pattern-history", () => {
             deleted: true,
             lineageDeleted: false,
             droppedShare: false,
-            ...(request.versionId === "ver-2" ? { head: "ver-1" } : {}),
+            // The index names the head whichever version was deleted.
+            head: request.versionId === "ver-2" ? "ver-1" : "ver-2",
           });
         },
         deleteLineage: (request) => {
           deleted.push(request);
           return Promise.resolve({
             lineageId: request.lineageId,
-            deleted: true,
+            deleted: 2,
             droppedShares: 1,
           });
         },
@@ -629,6 +630,7 @@ describe("pattern-history", () => {
         droppedShare: false,
         shared: false,
       });
+      expect(private1).not.toHaveProperty("newest");
       expect(shared2).toMatchObject({ seq: 2, shared: true, newest: 1 });
     });
 

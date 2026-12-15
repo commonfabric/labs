@@ -499,7 +499,7 @@ describe("cli", () => {
         lineageDeleted: false,
         droppedShare: false,
       },
-      deleteLineage: { lineageId: "lin-1", deleted: true, droppedShares: 0 },
+      deleteLineage: { lineageId: "lin-1", deleted: 2, droppedShares: 0 },
     };
     reply = (call) => Response.json(answers[call.fn]);
 
