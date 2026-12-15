@@ -94,13 +94,16 @@ pub struct Seen {
     pub shown: String,
 }
 
+/// What a test runs when an attempt arrives.
+pub type OnRequest = Box<dyn Fn(&Seen) + Send + Sync>;
+
 /// A gateway that returns the replies a test wrote, in order.
 pub struct Script {
     replies: Mutex<VecDeque<Reply>>,
     pub seen: Mutex<Vec<Seen>>,
     pub support: Mutex<ModelSupport>,
     /// Runs when an attempt arrives, before its reply.
-    pub on_request: Mutex<Option<Box<dyn Fn(&Seen) + Send + Sync>>>,
+    pub on_request: Mutex<Option<OnRequest>>,
 }
 
 impl Script {
