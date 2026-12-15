@@ -1042,10 +1042,11 @@ impl BrowserCore {
         // reference still needs its captures to route the call.
         let remote = match &target {
             Target::Handler(id, _)
-                if verified.handlers[id]
-                    .effects
-                    .context
-                    .contains(&ContextValue::SessionKey) =>
+                if remote.is_none()
+                    && verified
+                        .handlers
+                        .get(id)
+                        .is_some_and(|h| h.effects.context.contains(&ContextValue::SessionKey)) =>
             {
                 Some(*id)
             }

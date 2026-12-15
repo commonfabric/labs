@@ -15,11 +15,6 @@ import { selectViewer } from "./viewer.ts";
 
 const root = document.querySelector("main")!;
 const config = JSON.parse(document.querySelector("#boot")!.textContent!);
-const first = await adoptFirst(root, config);
-root.replaceChildren();
-registerComponents();
-selectViewer(root, config.viewers, config.viewer);
-
 // A history entry survives reload and isolates simultaneous tabs for one
 // principal. Each adoption starts with fresh rows and subscription positions.
 const tab = history.state?.cfTab ?? crypto.randomUUID();
@@ -33,6 +28,10 @@ const readable = await events.load().then(() => true, (error) => {
   console.error("Cannot read unconfirmed actions", error);
   return false;
 });
+const first = await adoptFirst(root, config);
+root.replaceChildren();
+registerComponents();
+selectViewer(root, config.viewers, config.viewer);
 const codec = editorCodec(
   browserCoreCodec,
   first.sub.instance,
