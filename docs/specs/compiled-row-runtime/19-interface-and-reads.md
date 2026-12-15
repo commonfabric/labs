@@ -201,6 +201,14 @@ struct Export {
   the `history` and `branches` views, a read on a branch made at an earlier
   position, and `undo`
   ([LIFE-68](13-lifecycle-and-migration.md#administration)).
+- **READ-20.** A read or a subscription that reaches a bound of the server
+  is refused, and the space answers the next request. Which bound was
+  reached depends on everything the evaluation read
+  ([LABEL-34](08-labels-and-policy.md#observations)). A session that may
+  be shown every row the evaluation was given receives a `refusal` that
+  names the bound and states its value, with the names of
+  [CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds). Any
+  other session receives the uniform refusal.
 
 ## Failure modes this design rules out
 
@@ -240,7 +248,9 @@ struct Export {
   the selected fields of the window's rows and no other bytes of the
   rows, counted in the message's length against a relation of 10,000
   rows. A projection that names a field the view does not export is
-  refused.
+  refused. A read of a view that holds more elements in one value than a
+  value may is refused with the bound `elements` and its value, and a
+  read of another view of the same instance is answered after it.
 - **T-READ-5. Listings.** For each view of the space instance and for a
   pattern's exported list, two worlds differ only in a row the reader
   may not read. A strict view refuses in both. A view whose relation

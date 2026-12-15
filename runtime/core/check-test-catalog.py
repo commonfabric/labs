@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 TEST_ID = r"T-[A-Z]+-[0-9]+"
-PACKAGE_ID = r"(?:(?:M[0-9]+|L)\.[1-9][0-9]*|C\.(?:0|[1-9][0-9]*))"
+PACKAGE_ID = r"(?:(?:M[0-9]+|L|LS)\.[1-9][0-9]*|[CH]\.(?:0|[1-9][0-9]*))"
 TEST_RANGE = re.compile(rf"\b({TEST_ID})\b(?:\s+to\s+((?:T-|[0-9])\S*))?")
 PACKAGE_HEADING = re.compile(rf"^### ({PACKAGE_ID}) .+$", re.MULTILINE)
 MARKDOWN_TEST_ID = rf"(?:{TEST_ID}|`{TEST_ID}`)"
@@ -112,9 +112,10 @@ def assigned_tests(plan_dir, errors):
     assignments = set()
     packages = set()
     sources = [*plan_dir.glob("m[0-9]*.md"), plan_dir / "language-lane.md"]
-    contracts = plan_dir / "contracts-lane.md"
-    if contracts.exists():
-        sources.append(contracts)
+    for extra in ("contracts-lane.md", "harness-lane.md", "large-store-lane.md"):
+        path = plan_dir / extra
+        if path.exists():
+            sources.append(path)
     for source in sorted(sources):
         text = source.read_text(encoding="utf-8")
         for match in PACKAGE_HEADING.finditer(text):
