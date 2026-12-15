@@ -1178,6 +1178,25 @@ describe("piece-command-actions", () => {
       expect(applied).toEqual([]);
     });
 
+    it("refuses under `check` the version options applying would refuse, checking nothing", async () => {
+      const checked: string[] = [];
+
+      await expect(
+        setsrcFromCommand(
+          { check: true, keepPrivate: true, indexVersion: false },
+          "./main.tsx",
+          {
+            ...deps,
+            checkPieceSourceFromCommand: (_options, mainPath) => {
+              checked.push(mainPath);
+              return Promise.reject(new Error("checked"));
+            },
+          },
+        ),
+      ).rejects.toThrow(/--no-index-version keeps none/);
+      expect(checked).toEqual([]);
+    });
+
     it("applies the source without `check`, and checks nothing", async () => {
       const applied: string[] = [];
       const checked: string[] = [];

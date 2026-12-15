@@ -685,10 +685,14 @@ describe("pattern-history", () => {
             ...deps.client,
             deleteVersion: () =>
               Promise.reject(new PatternIndexError("deleteVersion", status)),
+            deleteLineage: () =>
+              Promise.reject(new PatternIndexError("deleteLineage", status)),
           },
         };
 
         await expect(deleteKept({ ...ofEntry(), version: "1" }, racing))
+          .rejects.toThrow(/changed while this ran, so nothing was deleted/);
+        await expect(deleteKept({ ...ofEntry(), all: true }, racing))
           .rejects.toThrow(/changed while this ran, so nothing was deleted/);
       }
     });

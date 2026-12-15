@@ -3487,6 +3487,10 @@ export async function setsrcFromCommand(
 ): Promise<void> {
   setQuietMode(!!options.quiet);
   if (options.check) {
+    // What applying the same command line would refuse is refused here too,
+    // so a check never passes an invocation the apply rejects.
+    versionEntryOf(options, mainPath);
+    versionFactsOf(options);
     const { config, summary } = await (
       deps.checkPieceSourceFromCommand ?? checkPieceSourceFromCommand
     )(options, mainPath);

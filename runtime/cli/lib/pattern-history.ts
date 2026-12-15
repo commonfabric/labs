@@ -557,6 +557,24 @@ const lineageToDelete = async (
 };
 
 /**
+ * Helper for {@link deleteKept}, which rethrows a deletion's failure, as a
+ * refusal in words when the index says the lineage changed meanwhile (409:
+ * it got a version or lost one) or that what was named is gone (404: another
+ * deletion took it).
+ */
+const changedMeanwhile = (error: unknown): never => {
+  if (
+    error instanceof PatternIndexError &&
+    (error.status === 409 || error.status === 404)
+  ) {
+    throw new PatternHistoryError(
+      "The pattern's versions changed while this ran, so nothing was deleted; cf pattern history lists them as they are now.",
+    );
+  }
+  throw error;
+};
+
+/**
  * Deletes what `request` names from the index, for good. The files on disk
  * and running pieces are left as they are.
  *
@@ -571,7 +589,8 @@ export async function deleteKept(
   const { client } = deps;
   const lineage = await lineageToDelete(request.lineage, deps);
   if ("all" in request) {
-    const gone = await client.deleteLineage({ lineageId: lineage.lineageId });
+    const gone = await client.deleteLineage({ lineageId: lineage.lineageId })
+      .catch(changedMeanwhile);
     return {
       deleted: "lineage",
       lineageId: gone.lineageId,
@@ -585,19 +604,7 @@ export async function deleteKept(
   });
   const target = findVersion(versions, request.version);
   const gone = await client.deleteVersion({ versionId: target.versionId })
-    .catch((error) => {
-      // 409: the lineage got a version or lost one meanwhile. 404: this
-      // version is the one it lost.
-      if (
-        error instanceof PatternIndexError &&
-        (error.status === 409 || error.status === 404)
-      ) {
-        throw new PatternHistoryError(
-          "The pattern's versions changed while this ran, so nothing was deleted; cf pattern history lists them as they are now.",
-        );
-      }
-      throw error;
-    });
+    .catch(changedMeanwhile);
   const newest = gone.head === undefined
     ? undefined
     : versions.find((version) => version.versionId === gone.head)?.seq;
@@ -615,7 +622,7 @@ export async function deleteKept(
 /** The deletion as lines for a person. */
 export const deleteLines = (report: DeleteReport): string[] => {
   const untouched =
-    "Your files and running pieces are as they were; the next deploy keeps a new version unless it says --no-index-version.";
+    "Your files and running pieces are as they were, and deploys go on keeping versions unless they say --no-index-version.";
   if (report.deleted === "lineage") {
     return [
       `Deleted the pattern's ${report.versions} version${

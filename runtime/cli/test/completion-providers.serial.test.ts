@@ -457,6 +457,14 @@ test("live candidates: every path-shaped slot hands the shell its own directive"
   }
 });
 
+test("cf pattern delete offers no files for the version --lineage leaves it", async () => {
+  const result = await liveCandidates(
+    lineFor("cf pattern delete --lineage lin-1 "),
+  );
+  assertEquals(result.directives, []);
+  assertEquals(result.candidates, []);
+});
+
 test("provider keys report which commands each option provider answers on", () => {
   // What the slot gate subtracts from the command tree. An option keyed here
   // with no commands answers wherever it is declared; one keyed with commands
