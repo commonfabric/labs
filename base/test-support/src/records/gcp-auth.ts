@@ -18,6 +18,9 @@ export interface ServiceAccountKey {
   /** PEM, PKCS#8. */
   private_key: string;
 
+  /** The key's id in IAM, which an assertion names the key by. */
+  private_key_id?: string;
+
   token_uri: string;
 }
 
@@ -36,13 +39,15 @@ export async function importRsaSigningKey(pem: string): Promise<CryptoKey> {
   if (label !== "RSA PRIVATE KEY" && label !== "PRIVATE KEY") {
     throw new Error("expected a PEM RSA private key");
   }
-  const der = Uint8Array.from(
+  const bytes = Uint8Array.from(
     atob(pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "")),
     (c) => c.charCodeAt(0),
   );
   return await crypto.subtle.importKey(
     "pkcs8",
-    label === "PRIVATE KEY" ? der : pkcs8FromPkcs1(der),
+    label === "PRIVATE KEY"
+      ? bytes
+      : der(0x30, PKCS8_RSA_PREFIX, der(0x04, bytes)),
     { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
     false,
     ["sign"],
@@ -52,30 +57,27 @@ export async function importRsaSigningKey(pem: string): Promise<CryptoKey> {
 // The DER encoding of the PKCS#8 fields ahead of the key: version 0, then the
 // algorithm identifier for `rsaEncryption` with its null parameters.
 // deno-fmt-ignore
-const PKCS8_RSA_PREFIX = [
+const PKCS8_RSA_PREFIX = new Uint8Array([
   0x02, 0x01, 0x00,
   0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
   0x05, 0x00,
-];
+]);
 
-/** Helper for `importRsaSigningKey()`, which wraps a PKCS#1 key as PKCS#8. */
-function pkcs8FromPkcs1(pkcs1: Uint8Array): Uint8Array<ArrayBuffer> {
-  const octets = [0x04, ...derLength(pkcs1.length)];
-  const content = PKCS8_RSA_PREFIX.length + octets.length + pkcs1.length;
-  const header = [0x30, ...derLength(content)];
-  const out = new Uint8Array(header.length + content);
-  out.set(header);
-  out.set(PKCS8_RSA_PREFIX, header.length);
-  out.set(octets, header.length + PKCS8_RSA_PREFIX.length);
-  out.set(pkcs1, header.length + PKCS8_RSA_PREFIX.length + octets.length);
-  return out;
+/** A DER value: its tag, the length of its contents, and the contents. */
+export function der(
+  tag: number,
+  ...contents: Uint8Array[]
+): Uint8Array<ArrayBuffer> {
+  const body = contents.flatMap((part) => [...part]);
+  return new Uint8Array([tag, ...derLength(body.length), ...body]);
 }
 
 /**
- * Helper for `pkcs8FromPkcs1()`, which encodes `length` in the long form DER
- * uses for every length an RSA key's structures have.
+ * Encodes a length as DER writes it: a byte for one under 128, and otherwise
+ * a byte counting the bytes that follow, which hold the length.
  */
 function derLength(length: number): number[] {
+  if (length < 0x80) return [length];
   const bytes: number[] = [];
   for (let rest = length; rest > 0; rest = Math.floor(rest / 256)) {
     bytes.unshift(rest % 256);
@@ -83,13 +85,18 @@ function derLength(length: number): number[] {
   return [0x80 | bytes.length, ...bytes];
 }
 
-/** Returns a JWT carrying `claims`, signed RS256 with `key`. */
+/**
+ * Returns a JWT carrying `claims`, signed RS256 with `key`, which its header
+ * names as `keyId` where there is one.
+ */
 export async function rs256Jwt(
   key: CryptoKey,
   claims: Readonly<Record<string, string | number>>,
+  keyId?: string,
 ): Promise<string> {
   const enc = (o: unknown) => toUnpaddedBase64urlFromText(JSON.stringify(o));
-  const signed = `${enc({ alg: "RS256", typ: "JWT" })}.${enc(claims)}`;
+  const header = { alg: "RS256", typ: "JWT", kid: keyId };
+  const signed = `${enc(header)}.${enc(claims)}`;
   const sig = await crypto.subtle.sign(
     "RSASSA-PKCS1-v1_5",
     key,
@@ -115,7 +122,7 @@ export async function saAssertion(
     aud: key.token_uri,
     iat: nowSec,
     exp: nowSec + 3600,
-  });
+  }, key.private_key_id);
 }
 
 /**
@@ -125,13 +132,14 @@ export async function saAssertion(
 export async function tokenFromKey(
   key: ServiceAccountKey,
   scope: string,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<string> {
   const assertion = await saAssertion(
     key,
     Math.floor(Date.now() / 1000),
     scope,
   );
-  const res = await fetch(key.token_uri, {
+  const res = await fetchImpl(key.token_uri, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({

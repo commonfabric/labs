@@ -627,13 +627,14 @@ the only one that writes what CI produced — holds create on
 workflow file on the default branch, with the impersonation binding keyed
 to that exact workflow ref. **People** hold per-person service accounts
 (`test-records-gh-<username>`, the login lowercased)
-with create on their own `submissions/local/<username>/` folders, minted
-by a dispatch-gated workflow and delivered sealed to a
-requester-generated X25519 identity. Each of a person's machines holds
-a key of its own. A mint revokes, before the new key exists, the key the
-requesting machine is replacing, or every key of the account when asked
-to, which is how a lost or compromised key is rotated; an account at
-IAM's limit of ten keys also loses its oldest. A daily
+with create on their own `submissions/local/<username>/` folders. Each of
+a person's machines makes a key pair of its own and keeps the private
+half. A dispatch-gated workflow gives the account the public half, as a
+certificate the machine sends it, and handles no private key. Before it
+adds a key it revokes the key the requesting machine is replacing, or
+every key made before the new one when asked to, which is how a lost or
+compromised key is rotated; an account at IAM's limit of ten keys also
+loses its oldest. A daily
 janitor disables accounts after a month without pull-request activity
 in any reporting repository and re-enables them on return. The accounts
 live in a project of their own, `cf-test-record-keys`, which holds

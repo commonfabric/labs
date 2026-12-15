@@ -209,7 +209,7 @@ export function readPersonalKey(
     warnOnConsole(`cannot read the reporting key at ${path}: ${error}`);
     return undefined;
   }
-  const key = parsePersonalKeyFile(names, text);
+  const key = parsePersonalKeyFile(text);
   if (key === undefined) {
     warnOnConsole(`${path} is not a personal test-records key file`);
   }
