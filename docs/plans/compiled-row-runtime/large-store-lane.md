@@ -35,7 +35,7 @@ and the contracts lane's row client can drive a server
 
 ## Work packages
 
-L.1 comes first, because every other package is shown by its figures. L.2
+LS.1 comes first, because every other package is shown by its figures. LS.2
 comes second, because a store that goes offline at a bound cannot be
 measured past it. The others follow in the order below, which is cheapest
 and most enabling first, and packages that own different files run at the
@@ -43,18 +43,18 @@ same time.
 
 | Package | Needs | Owns |
 | --- | --- | --- |
-| L.1 The workload and its floors | M7, C.1 | The mail workload, its generator, its floors, and its driver |
-| L.2 A reached bound is a stated refusal | L.1 | The budget detail of an outcome and of a read's refusal |
-| L.3 A request loads what it reads | L.1 | How the server host builds the state a read or an event is evaluated on |
-| L.4 Windows and lookups from indexes | L.3 | The indexes the compiler declares, and the evaluator's seeks |
-| L.5 A lookup in a handler, and the newest row for each value | L.4 | The handler's keyed lookup, and the grouped window |
-| L.6 Text search from the index | L.4 | The text index of a compiled `searchText` |
-| L.7 Bulk writes | L.2, L.5 | What one event carries, and the commit of a large batch |
-| L.8 Memory | L.4, L.6 | The space's memory budget and what a loaded relation holds |
-| L.9 Text values | L.7 | The size of a value on the wire and in a run |
-| L.10 Disk | L.7 | What the log holds for a large argument, and the index's detail |
+| LS.1 The workload and its floors | M7, C.1 | The mail workload, its generator, its floors, and its driver |
+| LS.2 A reached bound is a stated refusal | LS.1 | The budget detail of an outcome and of a read's refusal |
+| LS.3 A request loads what it reads | LS.1 | How the server host builds the state a read or an event is evaluated on |
+| LS.4 Windows and lookups from indexes | LS.3 | The indexes the compiler declares, and the evaluator's seeks |
+| LS.5 A lookup in a handler, and the newest row for each value | LS.4 | The handler's keyed lookup, and the grouped window |
+| LS.6 Text search from the index | LS.4 | The text index of a compiled `searchText` |
+| LS.7 Bulk writes | LS.2, LS.5 | What one event carries, and the commit of a large batch |
+| LS.8 Memory | LS.4, LS.6 | The space's memory budget and what a loaded relation holds |
+| LS.9 Text values | LS.7 | The size of a value on the wire and in a run |
+| LS.10 Disk | LS.7 | What the log holds for a large argument, and the index's detail |
 
-### L.1 The workload and its floors
+### LS.1 The workload and its floors
 
 - [ ] **Goal.** The "A mirrored store" workload: its pattern in the
       language, a generator that writes a store of a stated size from a
@@ -69,7 +69,7 @@ same time.
   through the pattern's verbs.
 - **Tests.** T-TGT-12, T-TGT-14.
 
-### L.2 A reached bound is a stated refusal
+### LS.2 A reached bound is a stated refusal
 
 - [ ] **Goal.** An event larger than one event may be, a commit larger
       than one commit may be, and a read or a run that passes a bound are
@@ -82,7 +82,7 @@ same time.
   `runtime/row-client/src/protocol/`.
 - **Tests.** T-CALL-8, T-READ-4.
 
-### L.3 A request loads what it reads
+### LS.3 A request loads what it reads
 
 - [ ] **Goal.** A read is evaluated on the relations its view's inputs
       name, and an event on the relations its handler's effect summary
@@ -95,7 +95,7 @@ same time.
 - **Tests.** T-TGT-3 at the five sizes for a read of a count and for an
   event that reads no collection.
 
-### L.4 Windows and lookups from indexes
+### LS.4 Windows and lookups from indexes
 
 - [ ] **Goal.** The compiler declares an index for each recognized window
       and each equality filter, and the evaluator answers them by seeks in
@@ -106,7 +106,7 @@ same time.
   `runtime/core/exec/src/eval/indexed.rs`.
 - **Tests.** T-STORE-9 and T-VIEW-5 at the five sizes, T-TGT-14.
 
-### L.5 A lookup in a handler, and the newest row for each value
+### LS.5 A lookup in a handler, and the newest row for each value
 
 - [ ] **Goal.** A `find` by a field's value in a handler is one seek, and
       the newest row for each value of a field is a window whose work is
@@ -116,7 +116,7 @@ same time.
   handler's lookup, and the grouped window in `runtime/core/exec/src/eval/`.
 - **Tests.** T-LANG-8 at the five sizes, T-VIEW-23.
 
-### L.6 Text search from the index
+### LS.6 Text search from the index
 
 - [ ] **Goal.** A compiled `searchText` reads the text index its call site
       declares, at every size.
@@ -125,7 +125,7 @@ same time.
   compiler's declaration of the index.
 - **Tests.** The search rows of T-TGT-14.
 
-### L.7 Bulk writes
+### LS.7 Bulk writes
 
 - [ ] **Goal.** One event carries 1,000 rows or 8 MB, and a client that
       sends such events one after another writes at the rate the target
@@ -135,7 +135,7 @@ same time.
   `runtime/core/store/src/binding/` for the size of one commit.
 - **Tests.** The bulk rows of T-TGT-14.
 
-### L.8 Memory
+### LS.8 Memory
 
 - [ ] **Goal.** The memory the server holds for a space is bounded by what
       its sessions read. A relation past the budget is not loaded, and a
@@ -144,7 +144,7 @@ same time.
 - **Files owned.** `runtime/core/store/src/` for the memory image.
 - **Tests.** The memory row of T-TGT-14.
 
-### L.9 Text values
+### LS.9 Text values
 
 - [ ] **Goal.** A text value of 1 MiB is written, stored, read, and
       searched.
@@ -152,7 +152,7 @@ same time.
 - **Files owned.** `runtime/core/protocol/src/wire.rs`.
 - **Tests.** T-SERVER-4 with a value of 1 MiB.
 
-### L.10 Disk
+### LS.10 Disk
 
 - [ ] **Goal.** The space's files are at most three times the text they
       hold, or up to five where the record states what the larger size
