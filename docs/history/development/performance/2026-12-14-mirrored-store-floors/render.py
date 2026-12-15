@@ -53,7 +53,7 @@ timed("The same by grouping every row", "read.newest_per_key.group_every_row")
 timed("Opening the file on a new connection and reading the 50 newest messages", "wake.window")
 
 print("\n### Text search\n")
-print("Milliseconds for a 50-row window, as median / 95th percentile where 300\nsamples were taken, with the rows that match. A row of this table matches\nwhen it holds every word of the query, which is the default of a search.\n")
+print("Milliseconds for a 50-row window, or for 1,000 rows where the row says so,\nas median / 95th percentile where 300 samples were taken, with the rows that\nmatch. A row of this table matches when it holds every word of the query,\nwhich is the default of a search.\n")
 head("Search, by messages stored")
 timed("One token that one message holds, ranked", "search.one_match")
 timed("The first three words of a stored subject, ranked", "search.subject_words.ranked", lambda r: "median " + n(r["matches_median"]) + " match, most " + n(r["matches_max"]))
@@ -67,7 +67,7 @@ timed("Three of the most frequent words, the best 50 of the newest 1,000 matches
 timed("The same, of the newest 10,000 matches", "search.common_words.newest_scored", scored=10000)
 
 print("\n### A search for any of its words\n")
-print("Milliseconds for the scores of the best rows among those that hold any word\nof the query, as the median of 20 queries. The second row of each pair\nreads the whole list of a word only where the word can change the best\nrows, and gives the same scores as the first.\n")
+print("Milliseconds for the scores of the best rows among those that hold any word\nof the query, as the median of 20 queries, or of three runs of the one query\nfor the frequent words. The second row of each pair reads the whole list of\na word only where the word can change the best rows, and gives the same\nscores as the first.\n")
 head("Search, by messages stored")
 def lists(r):
     return f"{r['lists_read_whole_mean']:.1f} of 3 lists read whole"
@@ -78,7 +78,7 @@ timed("Three of the most frequent words, the 50 best rows, every match scored", 
 timed("The same, the lists of frequent words skipped", "search.any.common_words.frequent_words_skipped", lists, limit=50)
 
 print("\n### Writes\n")
-print("Each transaction ends with one sync that reaches stable media (`fullfsync`).\nA rate is the median of four rounds. The rounds alternate between the rows\nthey compare, so that a change in the machine's load reaches each of them,\nand the result files hold every round with its number.\n")
+print("Each transaction ends with one sync that reaches stable media (`fullfsync`).\nA rate is the median of four rounds. Each round takes every row of a group\nonce, in the same order, so the rows that are compared are spread over the\nsame minutes and not taken one after another. The result files hold every\nround with its number.\n")
 head("Write, by messages stored")
 timed("One message with its body, its text index entries, and its conversation's kept row, in milliseconds", "write.one_message")
 timed("One field of a row found by its key, in milliseconds", "write.update_by_key.row_only")
