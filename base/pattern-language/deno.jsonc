@@ -7,6 +7,7 @@
     ".": "./src/mod.ts",
     "./dialog": "./src/dialog/mod.ts",
     "./fidelity/fabrichat": "./fidelity/fabrichat/conversation.ts",
+    "./guest": "./guest/mod.ts",
     "./home-steps": "./fidelity/home-protocols/steps.ts",
     "./jsx-runtime": "./src/jsx-runtime.ts",
     "./plain-eval": "./src/plain-eval.ts",
