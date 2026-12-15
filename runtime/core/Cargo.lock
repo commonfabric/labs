@@ -743,6 +743,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-kit"
+version = "0.0.0"
+dependencies = [
+ "harness-records",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harness-records"
 version = "0.0.0"
 dependencies = [

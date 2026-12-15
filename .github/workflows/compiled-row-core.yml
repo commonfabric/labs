@@ -27,6 +27,7 @@ on:
       - "base/pattern-language/**"
       - "base/pattern-compiler/**"
       - "docs/specs/compiled-row-runtime/**"
+      - "docs/specs/agent-harness/**"
       - "docs/plans/compiled-row-runtime/**"
       - ".github/workflows/compiled-row-core.yml"
 
@@ -79,6 +80,7 @@ jobs:
             tasks/check-row-patterns.ts tasks/test-topology/compiled-row.ts .github/row-binaryen \
             base/api/cfc-authoring.ts runtime/html/src/jsx.d.ts 'runtime/ui/src/v2/row-components*.ts' \
             base/pattern-language base/pattern-compiler docs/specs/compiled-row-runtime \
+            docs/specs/agent-harness \
             docs/plans/compiled-row-runtime .github/workflows/compiled-row-core.yml; then
             echo "unchanged=true" >> "$GITHUB_OUTPUT"
             if git diff --quiet HEAD^1 HEAD -- runtime/shell runtime/lib-shell runtime/ui \
@@ -127,6 +129,44 @@ jobs:
         run: |
           cargo test --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --lib
           cargo test --locked --workspace --target wasm32-unknown-unknown --lib
+
+  # The harness kit's scenarios of kept behavior run against today's harness,
+  # which Deno runs (T-HTEST-7). The job has its own check for changes, since
+  # a change to today's harness alone leaves the builds of `rust` out.
+  harness-kit:
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - *checkout
+
+      - name: Check for harness changes
+        id: harness
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- runtime/cf-harness runtime/core/harness \
+            runtime/core/Cargo.toml runtime/core/Cargo.lock deno.jsonc deno.lock \
+            docs/specs/agent-harness 'docs/specs/compiled-row-runtime/2[6-9]-*.md' \
+            .github/workflows/compiled-row-core.yml; then
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 🔧 Set up Deno for today's harness
+        if: &kit steps.harness.outputs.unchanged != 'true'
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - name: Install the workspace toolchain
+        if: *kit
+        run: rustup show
+
+      - name: 🧪 Run the harness kit against today's harness
+        if: *kit
+        run: cargo test --locked -p harness-kit --test t_htest_7 -- --ignored
 
   browser-and-harness:
     timeout-minutes: 60

@@ -186,9 +186,20 @@ of a session of its own (AGENT-39).
   turn; `submit_result`, which supplies a result checked against the
   profile's schema; `report_progress`, which sends a message to the
   caller; and `delegate`, which starts a child run. A profile says which
-  of them a session is offered.
+  of them a session is offered. `finish` takes a message for the caller
+  and how the turn ended: `completed`, `question`, or `gave-up`.
+  `submit_result` takes the result. `report_progress` takes a message.
+  `delegate` takes a goal, the name of a child profile, and the handles
+  the child is to hold (AGENT-40). The schema of each input is in the
+  records crate. `finish`, `submit_result`, and `report_progress` change
+  nothing outside the run, and the gate passes them as it passes a read.
+  A `delegate` call is under AGENT-55.
 - **AGENT-17.** A model request is retried a bounded number of times, and
-  each attempt is an event (AH-LIFE-5). A tool call is sent a second time
+  each attempt is an event (AH-LIFE-5). The profile's limits state the
+  number. A request is sent again when the connection failed, when a
+  stream ended before its last event, and when the service answered with
+  status 408, 429, or 500 or above. Any other refusal fails the run at
+  once. A tool call is sent a second time
   only under its own identifier and only when its descriptor says it is
   repeatable (TOOL-2).
 - **AGENT-18.** Canceling a run stops its model request, cancels its tool

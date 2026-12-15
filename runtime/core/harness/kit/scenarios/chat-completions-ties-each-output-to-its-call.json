@@ -1,0 +1,141 @@
+{
+  "title": "Over the chat completions format, each tool output is sent back tied to its call and the turn ends on a response with no call",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-11",
+      "AGENT-12",
+      "AGENT-21"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "model": {
+        "model": "kit-chat"
+      }
+    }
+  },
+  "gateway": {
+    "format": "chat-completions",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {
+                  "word": "rye"
+                }
+              },
+              {
+                "tool": "another_missing_tool",
+                "input": {
+                  "word": "spelt"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Use the bread tools."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "request": {
+        "number": 1,
+        "model": "kit-chat",
+        "tools": {
+          "exactly": [
+            "finish"
+          ]
+        },
+        "ends_with": [
+          {
+            "message": {
+              "role": "user",
+              "equals": "Use the bread tools."
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "no_such_tool",
+              "arguments": [
+                {
+                  "pointer": "/word",
+                  "equals": "rye"
+                }
+              ]
+            }
+          },
+          {
+            "call": {
+              "tool": "another_missing_tool",
+              "arguments": [
+                {
+                  "pointer": "/word",
+                  "equals": "spelt"
+                }
+              ]
+            }
+          },
+          {
+            "output": {
+              "tool": "no_such_tool"
+            }
+          },
+          {
+            "output": {
+              "tool": "another_missing_tool"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Done."
+        }
+      }
+    }
+  ]
+}

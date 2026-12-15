@@ -233,12 +233,12 @@ engine's protocol, and a _server outcome_ is the outcome of
 The sandbox provider runs commands in a container and supplies the file
 tools. It is a mediator for what a process in the container read.
 
-- **TOOL-21.** The tools are a shell command, with an optional named
-  _terminal_; reading a file; writing a file; replacing text in a file; and
-  attaching an image. Each resolves its paths against the session's table
-  of mounts and refuses a path or a symbolic link that leaves it
-  (AH-CONT-1). A mount is read-only or writable, and the difference is
-  applied and is in the snapshot (AH-CONT-2). A session's working
+- **TOOL-21.** The tools are `bash`, a shell command with an optional named
+  _terminal_; `read_file`; `write_file`; `edit_file`, which replaces text in a
+  file; and `view_image`, which attaches an image. Each resolves its paths
+  against the session's table of mounts and refuses a path or a symbolic link
+  that leaves it (AH-CONT-1). A mount is read-only or writable, and the
+  difference is applied and is in the snapshot (AH-CONT-2). A session's working
   directory is inside its mounts (AH-CONT-6).
 - **TOOL-22.** A command runs under `runsc` as today's harness runs it: one
   container for a call, or one attached container for a named terminal with
@@ -268,12 +268,12 @@ tools. It is a mediator for what a process in the container read.
 
 ### The web provider
 
-- **TOOL-27.** The fetch tool resolves a name, classifies every address it
-  resolved to, refuses an address that is not on the open internet, and
-  connects to an address it classified. A redirect is checked the same
-  way. The response's type and size are bounded before any of it is shown
-  (AH-OBS-2). The address a fetch names leaves the deployment for the open
-  internet, so the call is under AGENT-56.
+- **TOOL-27.** The fetch tool, `web_fetch`, resolves a name, classifies every
+  address it resolved to, refuses an address that is not on the open internet,
+  and connects to an address it classified. A redirect is checked the same way.
+  The response's type and size are bounded before any of it is shown (AH-OBS-2).
+  The address a fetch names leaves the deployment for the open internet, so the
+  call is under AGENT-56.
 - **TOOL-28.** The provider is labeled by origin (TOOL-8).
 - **TOOL-29.** A search that a model service runs itself is not a tool of
   this provider. It is a feature of the gateway adapter (AGENT-20), a
@@ -347,8 +347,9 @@ holds no name of either.
 
   Every body is a type of the records crate
   ([RUN-17](28-harness-runs-and-records.md#records)).
-- **TOOL-41.** Every request carries the endpoint's secret, and an endpoint
-  refuses a request without it. An endpoint that is not on a Unix socket or
+- **TOOL-41.** Every request carries the endpoint's secret in an
+  `Authorization` header of the `Bearer` scheme, and an endpoint refuses a
+  request without it. An endpoint that is not on a Unix socket or
   a loopback address is refused when the session is opened.
 - **TOOL-42.** The endpoint's descriptors are read once, when the session
   is accepted (TOOL-4). A descriptor that does not match the schema of
