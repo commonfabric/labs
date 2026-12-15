@@ -257,12 +257,12 @@ code it tests.
 | [Addresses](18-addresses.md#tests) | `T-ADDR-1` to `T-ADDR-10` | 10 | The contracts lane: C.1 and C.4 from M1 for the codec, C.5 at M5 for resolution, C.12 for the tools |
 | [Interface and reads](19-interface-and-reads.md#tests) | `T-READ-1` to `T-READ-8` | 8 | The contracts lane: C.6 at M4, and M7 for descriptions (T-READ-8) |
 | [Invocation and outcomes](20-invocation-and-outcomes.md#tests) | `T-CALL-1` to `T-CALL-14` | 14 | The contracts lane: C.7 from M3, with the effect cases at M9 |
-| [Spaces and membership](21-spaces-and-membership.md#tests) | `T-SPACE-1` to `T-SPACE-12` | 12 | The contracts lane: C.8 at M6, M8 for evidence (T-SPACE-7), and C.14 at M10 across servers (T-SPACE-11) |
+| [Spaces and membership](21-spaces-and-membership.md#tests) | `T-SPACE-1` to `T-SPACE-13` | 13 | The contracts lane: C.8 at M6, M8 for evidence (T-SPACE-7), and C.14 at M10 across servers (T-SPACE-11) |
 | [Identity and delegation](22-identity-and-delegation.md#tests) | `T-IDENT-1` to `T-IDENT-15` | 15 | The contracts lane: C.1 for vectors, C.9, C.15 for the shell (T-IDENT-9), and C.14 at M10 (T-IDENT-10), with T-IDENT-15 at M11.9 |
 | [Sharing and invitations](23-sharing-and-invitations.md#tests) | `T-SHARE-1` to `T-SHARE-14` | 14 | The contracts lane: C.10, and C.17 for the shipped protocols (T-SHARE-11) |
 | [Releases and following](25-releases-and-following.md#tests) | `T-FOLLOW-1` to `T-FOLLOW-16` | 16 | M11.9, with the statement vectors (T-FOLLOW-1) at C.1 and the commands (T-FOLLOW-16) at C.12 |
 
-There are 428 tests in all. The six tests of this module run for every
+There are 429 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules

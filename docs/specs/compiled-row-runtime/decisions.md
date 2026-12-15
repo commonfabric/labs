@@ -50,6 +50,7 @@ one.
 | A pattern test is compiled from the pattern language and run with no browser, and tests in a browser are the framework's own | The owner. D34 | LIFE-78 to LIFE-82, and LIFE-40 asks for no browser |
 | A person's key may delegate the person's reads to a profile, and it holds in every deployment with no setting | The owner. D37 | IDENT-24. A scope finer than IDENT-6 states stays open |
 | Data written with no label is governed by its space: whoever may read the space reads it, and whoever may write the space writes it | The owner. D38 | LIFE-34 carries a source document of the class "no label", and the tool gives it no label |
+| A principal whose role is `reader` or higher reads a space's member list, and the list is to move under a label of its own | The owner | SPACE-16 and SPACE-21 give `members` to readers, LANG-129 lets a pattern read it, and `changes` stays with owners |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
@@ -163,7 +164,7 @@ built as proposed and marked.
 | --- | --- | --- | --- |
 | Outcomes | The parts of an outcome under separate labels. What the sender of an undisclosed outcome learns. An outcome delivered after access changed | CALL-15, CALL-16, CALL-21 | None |
 | Metadata | Who may read an interface. Listings as row-set reads. A name readable by every reader. One result for everything not found | READ-6, READ-15, READ-16, ADDR-15, ADDR-17, SPACE-23 | None |
-| Members | A principal's role where `everyone` has an entry. Several owners, the last owner, no owner by configuration. Adding a member as a release. Removing a member. Who reads the member list. The members of a home space. Evidence for a verb with no template | SPACE-11 to SPACE-18, SPACE-25 | None |
+| Members | A principal's role where `everyone` has an entry. Several owners, the last owner, no owner by configuration. Adding a member as a release. Removing a member. The members of a home space. Evidence for a verb with no template | SPACE-11 to SPACE-18, SPACE-25 | None |
 | Sending without reading | A role that admits a write without a read, and the label of what it writes | SPACE-10, SHARE-14 to SHARE-16 | `sender_role` |
 | Delegation | The acting principal of a device's session. A profile that acts as itself. The acting principal, integrity, and access of an agent's session. A bound a session states for itself. When a revoked delegation stops | IDENT-9 to IDENT-21 | None |
 | Invitations | An invitation addressed to a principal. What a preview shows | SHARE-3, SHARE-9, SHARE-11 | None |

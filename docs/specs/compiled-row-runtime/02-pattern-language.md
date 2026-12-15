@@ -930,10 +930,29 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   compile error. What a principal may send is the role its verb declares
   ([SHARE-14, SHARE-23](23-sharing-and-invitations.md#sending-without-reading)),
   and what a handler decides about a person it decides from `issuer` and
-  the pattern's own rows (LANG-30). No expression reads another
-  principal's role, the list of members, or whether a space was deleted
-  (SPACE-21, SPACE-23), and none makes a space or changes its members
+  the pattern's own rows (LANG-30). The list of members is read with
+  `members()` (LANG-129). No expression reads whether a space was
+  deleted (SPACE-23), and none makes a space or changes its members
   (CLIENT-93). The spelling is a placeholder.
+- **LANG-129.** `members()` gives the list of members of the space the
+  instance is in, and `members(ref)` gives that of the space that holds
+  the instance or the row `ref` names. It is a collection that a pattern
+  reads and never writes: each row has `subject`, a `Principal`, or
+  `undefined` in the `everyone` entry, and `role`, typed as `myRole` is.
+  A row's identity is the entry's identifier
+  ([SPACE-9](21-spaces-and-membership.md#members-and-roles)), so a list
+  keyed by it keeps a row's state while the entry's role changes. A
+  view, a derived value, a handler, and a rule read it as they read any
+  collection, each as its reader: the viewer in a view, and the acting
+  principal in a handler and in a rule. A commit that changes the member
+  relation is a change to it for every view, derived value, and rule
+  that reads it. For a reader whose role in that space is below `reader`
+  it is unavailable as `refused` (XSPACE-56), and a handler that reads
+  it is then not run (VIEW-84). Every value read from it is labeled with
+  the space
+  ([SPACE-21](21-spaces-and-membership.md#the-space-instance)). It gives
+  no cause of an entry and no record of a change, which owners read from
+  the space instance. The spelling is a placeholder.
 - **LANG-64.** A pattern that returns a record built from its inputs, its
   stored fields, and its derived values exports each as an output. A reader
   of an output does not declare whether the field behind it is stored,

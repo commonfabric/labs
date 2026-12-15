@@ -226,7 +226,7 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Create a space for a Loom and finish an interrupted creation | SPACE-2, SPACE-5, SPACE-7, LIFE-69 | `create` returns after the space is durable and is idempotent by identifier, and the root is made once by `instantiate`. |
 | Decide which product draws a space | SPACE-3, SPACE-16 | A client reads the root lineage from the `space` view. |
 | Check what a root offers before using it | READ-4, READ-7 | `describe` returns the root's verbs and types as data and runs nothing. |
-| List members and remove one | SPACE-13, SPACE-16, SPACE-17, SPACE-18 | Owners read `members` and `changes`, each member reads its own role from `me`, and `revoke` by any owner is a reviewed action that never leaves a space with no owner. |
+| List members and remove one | SPACE-13, SPACE-16, SPACE-17, SPACE-18 | Every `reader` or higher reads `members`, owners read `changes`, each member reads its own role from `me`, and `revoke` by any owner is a reviewed action that never leaves a space with no owner. |
 | Leave a space | SPACE-19, SHARE-18 | `leave` removes the principal's own entry, and the client then removes the row in the home space. |
 | End a removed member's reading | SPACE-15 | The role is checked at each use, and the member's subscriptions receive a `refusal` in the frame of the batch that changed it. |
 | Invite a person by a link | SHARE-3, SHARE-4, SHARE-5, SHARE-6 | An owner sends `invite` as a reviewed action for an open invitation with a role, uses, and an expiry, and the secret travels only in the link's fragment. |
@@ -237,7 +237,7 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Keep the list of a person's spaces | SPACE-24, SHARE-18, SHARE-2 | The list is rows in the home space, written after `create` and after `redeem` with client event identifiers derived from the space or the invitation. |
 | Offer a space to a person who shares none | SHARE-14, SHARE-15, SHARE-16, SHARE-17 | The sender grants or invites, then sends an event to a verb of the person's home pattern that admits the `sender` role, and reads only its own outcome. |
 | Accept offers with no client connected | SHARE-19, VIEW-63 | A rule of the home pattern lists a new offer on the server. |
-| Show a roster in a room | SPACE-21, SHARE-2 | No pattern reads the member relation, so the roster is rows the room's pattern keeps. |
+| Show a roster in a room | SPACE-21, LANG-129 | The room's pattern reads the list of members as its viewer, and keeps rows of its own for what it adds about each member. |
 | Give every guest of one meeting the same room | SHARE-2 | A pattern's verb records the first space registered for a key and returns it, as the product protocols table states. |
 | Keep a standing share of a person's connector data | SPACE-10, SHARE-2 | The rows carry a label that names the space, which every `reader` or higher satisfies when it reads, and the record of consent is the product's. |
 | Retry any step after a lost response | CALL-10, CALL-18, CALL-20, CALL-23 | Every step is an event with a client event identifier, and its recorded outcome is its receipt. |
@@ -274,7 +274,7 @@ that runs the shell's engine client, from a build that CFS serves
 | Open a pane on an instance | ADDR-4, ADDR-21 | A pane's location holds the canonical address as one component, with the variant beside it. |
 | Keep addresses in receipts, panels, and tiles | ADDR-4, ADDR-7 | A stored address holds identifiers, so it designates the same row after an upgrade, a rename, and a restore. |
 | Join from a link in the application | SHARE-6, SHARE-8, SHARE-9, ADDR-21 | Each link form holds the canonical address as one component and the secret in its fragment, and the application sends `redeem` when the person asks. |
-| Show members with the cause of each one's access | SPACE-16, SPACE-20, SHARE-12 | Owners read `members`, the cause of each change from `changes`, and outstanding invitations from `invitations`. |
+| Show members with the cause of each one's access | SPACE-16, SPACE-20, SHARE-12 | Members are read from `members`, and owners read the cause of each change from `changes` and outstanding invitations from `invitations`. |
 | Receive notices of roster and membership changes | READ-14, SPACE-15 | CFS follows the views that hold them and is sent a `refusal` when its access ends. |
 | Make a named instance and change its source in place | LIFE-69, ADDR-17, LIFE-12, LIFE-67 | The tool instantiates, binds a name, and saves, and a `save` with `check` says whether stored data fits the new plan and why not. |
 | Confirm a reviewed action in a native control | Not served | CLIENT-65 and CLIENT-73 place a pattern's reviewed surface in the shell, SPACE-25 names the shell and a terminal for the verbs of the space instance, and a host's own control is neither. |

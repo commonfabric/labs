@@ -228,7 +228,7 @@ same time.
   [M8](m8-client.md) supplies for the shell: T-SPACE-7 is written here
   and passes then. The evidence of SPACE-25 needs no template and is
   built here.
-- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12.
+- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12, T-SPACE-13.
 
 ### C.9 Identity and delegation
 

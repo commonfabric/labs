@@ -245,10 +245,10 @@ from, and what the engine does not hold for it.
 | Add a person whose principal is known | `grant`, or an addressed invitation the person accepts | The picker that finds the principal |
 | Offer a person something in a space of mine | An addressed invitation or a grant, and an event to an `offer` verb of the person's home pattern, which admits senders. With `sender_role` off, an offer reaches only a person who shares a space with the offerer, and otherwise the product gives the offerer a link | The offer's rows, and the rule in the home pattern that lists them |
 | A person's list of spaces | Rows in the home space, written after `create` and after `redeem` | The rows and their view |
-| A roster shown in a room | Rows of the room's pattern, written by a verb a new member calls | The rows |
+| A roster shown in a room | `members()` for who has a role ([LANG-129](02-pattern-language.md)), joined with rows of the room's pattern for what the room keeps about each member | Those rows |
 | A room in a space of its own, made from a pattern's view | The space control and the run of SHARE-24 | The row that holds the reference to the room's root, and the room's roster |
 | Add or remove a room's member from inside the room | The space control's `grant` or `revoke` ([CLIENT-93](09-client-and-rendering.md#trusted-actions)), whose event then reaches a verb of the room that writes or removes the roster row and that only an owner may send (SHARE-23) | The roster rows |
-| A roster that agrees with the member relation | An owner's client reads `members`, compares it with the roster rows, and sends the room's owner verbs for the difference. A redemption, a `leave`, and a change made on another surface reach the roster this way | The roster rows |
+| Rows that a room keeps for each member, in step with the member relation | A rule of the room's pattern that reads `members()` and writes or removes the room's row for each entry that was added or removed. A redemption, a `leave`, and a change made on another surface reach the rows this way | The rows |
 | Tell a room's members something when none of them is connected | Each roster row holds a reference to an export of that member's home pattern, taken from a wish when the member joined ([DATA-95](05-data-model.md)). A handler of the room sends its verb an event, which the `sender` role admits (SHARE-14) | The rows each home pattern keeps |
 | A room that was deleted, or that the person was removed from | The read through the room's reference is `refused` for both ([XSPACE-56](12-across-spaces-and-servers.md)). An owner who deletes a room first tells its members, as the row above says | The notice, and the control that removes the room's row from a list |
 | Tell "joined" from "ready to show" | A committed `redeem` and a role in `me` (SHARE-20), then the first frame of a subscription to the root | Nothing |
@@ -458,8 +458,8 @@ from, and what the engine does not hold for it.
   them on its own surface before it sends them. A pattern whose bundle
   the client cannot obtain begins no run. Inside the room, the owner adds
   a third member and removes one through the control, and the roster
-  rows follow. A member who joined by a link has no roster row until an
-  owner's client compares `members` with the roster. A handler of the
+  follows. A member who joined by a link is in the roster, which reads
+  `members()`, with no act of an owner. A handler of the
   room sends a notice to each member's home through the reference in the
   roster row, with no client of those members connected, and each home
   lists it. The owner deletes the room: each member's list reads it as
