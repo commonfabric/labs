@@ -372,12 +372,12 @@ a record: archive it to `docs/history/plans/` following the procedure in
   one, the two routes a design could take and what each gives up, and the
   provider-side stack left standing in the meantime.
 - [A signer's ML-DSA-65 key travels as a `did:key`](mldsa65-key-as-did-key.md)
-  moves an ML-DSA-65 key out of the front of every signature made with it:
-  whatever a principal signs names its signer by the key's `did:key`, the
-  signature is the ML-DSA-65 signature alone, and every other mention of the
-  principal stays its `did:peer:3`. It gives the rule, where the tree stands,
-  and the steps, and has a deployment run without the memory router until the
-  router does the same.
+  moves an ML-DSA-65 key out of the front of every signature the compiled row
+  runtime makes with it: a statement whose verifier does not hold the signer's
+  key names the signer by the key's `did:key`, the signature is the ML-DSA-65
+  signature alone, and every other mention of a principal or a space stays its
+  `did:peer:3`. It gives the rule, each carrier of a signature, and the steps,
+  which land before the switch to that runtime.
 
 ## Concepts not planned for deployment
 

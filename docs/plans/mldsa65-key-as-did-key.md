@@ -2,195 +2,192 @@
 
 ## Why
 
-[`hybrid-identity.md`](../specs/hybrid-identity.md) gives an ML-DSA-65 key an
-identifier, a `did:peer:3` that names a hash of the key, and sends the key
-itself inside every signature made with it: a principal signature is the
-1,952-byte key followed by the ML-DSA-65 signature. A signature field then holds
-a key and a signature, and its length is what tells a reader which forms it
-holds.
+The compiled row runtime
+([pull request 10529](https://github.com/commonfabric/labs/pull/10529)) names
+every principal and every space by the identifier of an ML-DSA-65 key, a
+`did:peer:3` that holds a hash of the key. It sends the key itself inside every
+signature: a principal signature is the 1,952-byte key followed by the ML-DSA-65
+signature, as [`hybrid-identity.md`](../specs/hybrid-identity.md) and that
+runtime's identity module (IDENT-1) say. A signature field then holds a key and
+a signature, and a signer sends its key again to a verifier that already holds
+it.
 
-This plan sends the key as a key. Whatever an ML-DSA-65 principal signs names
-its signer by the `did:key` of the ML-DSA-65 key, and the signature beside it is
-the ML-DSA-65 signature alone. Every other mention of a principal stays its
-identifier.
+This plan sends the key as a key. A statement whose verifier does not yet hold
+the signer's key names the signer by the key's `did:key`, and every signature is
+the ML-DSA-65 signature alone. Every other mention of a principal or a space
+stays its identifier.
 
 ## Status
 
-Not started. Step 1 of that specification's rollout changes no signer, and
-signers take up ML-DSA-65 keys in step 2. The form changes without a reader for
-both forms while this work, and the decision "Open" asks for about a bound
-Ed25519 principal, land before that step. After it, signatures in the earlier
-form are stored: a delegation that a self-owned space's key signs once cannot be
-signed again.
+Not started.
+
+The plan covers the compiled row runtime alone. Today's runtime signs with
+Ed25519 keys until it is removed, and no identity or data is carried from it, so
+the signatures it sends (UCAN delegations, signed HTTP requests, routed memory
+records) keep their form and go with it.
+
+The form changes without a reader for both forms while this work lands before
+the switch to the new runtime (M12.3 of its plan). After the switch, statements
+in the earlier form are stored, and some can never be signed again: the key that
+signs a space's genesis, and the key that signs a profile's control statement,
+are discarded once they have signed. A deployment made before this work lands is
+made again.
+
+The code and the specification modules this plan names by path, other than
+`base/identity` and `hybrid-identity.md`, are on the branch `compiled-row/v2`
+until pull request 10529 merges. The work goes to that branch, or to `main` once
+it has merged.
 
 ## The rule
 
-- A principal's identifier is what `hybrid-identity.md` says it is: an Ed25519
-  principal's `did:key`, or an ML-DSA-65 principal's `did:peer:3`.
-- The `did:key` of an ML-DSA-65 key K is
-  `did:key:z<base58btc(varint(0x1211) || K)>`, 2,678 characters. Its text after
-  `did:key:` is the text the identifier hashes after `.V`, so a reader derives
-  the identifier from the `did:key` by hashing its text, without decoding it:
+- A principal's identifier, and a space's, is what `hybrid-identity.md` says it
+  is: the `did:peer:3` of its ML-DSA-65 key, 57 characters. "Open" has the one
+  proposal to change it.
+- The `did:key` of an ML-DSA-65 key K is the form the
+  [`did:key` draft](https://w3c-ccg.github.io/did-key-spec/) gives that key:
 
-      did:peer:3z<base58btc(0x12 || 0x20 || SHA-256(".V" || "z…"))>
+      did:key:u<base64url(0x91 0x24 || K)>
 
-- A reader refuses a `did:key` that does not decode to the bytes `91 24`
-  followed by 1,952 bytes, or whose text is not the base58btc encoding of those
-  bytes, so a key has one `did:key` and one identifier.
-- Where an ML-DSA-65 principal signs, what it signs names the signer by that
-  `did:key`, and the signature there is the ML-DSA-65 signature, 3,309 bytes.
-  The signed things are a delegation, a `session.open` or `connection.auth`
-  invocation, a first-party HTTP request, a routed record, and an owner's
-  release of a value by intent.
-- A delegation keeps UCAN's form wherever it is presented as a proof: its `iss`
-  is the issuer's `did:key` as text, and its signature is bytes.
-- Where a principal is named and does not sign, the name is its identifier: a
-  delegation's `aud` and `sub`, a space, an access-list entry, an invite, and
-  whatever a server records about a signer. A reader that compares a signer with
-  one of these compares the identifier of the signer's `did:key`.
-- The context of an ML-DSA-65 signature stays the UTF-8 identifier of the
-  principal it is made as. FIPS 204 limits a context to 255 bytes, which a
-  2,678-character `did:key` exceeds.
-- An Ed25519 principal's `did:key` and its bare signature are unchanged. What an
-  Ed25519 principal that has bound an ML-DSA-65 key sends is open.
+  The base64url is unpadded, and `91 24` is the varint of the multicodec code
+  `0x1211`. The text has 2,615 characters and starts with `did:key:ukS`.
+- A reader decodes a `did:key` once. It refuses one with another prefix, length
+  or tag, and one whose text is not the base64url encoding of the bytes it
+  decodes to, which includes a last character with unused bits set. A key then
+  has one `did:key`.
+- A reader derives the identifier from the decoded key, as `hybrid-identity.md`
+  says. Hashing the `did:key`'s own text gives a different value, because the
+  identifier is a hash of the key's base58btc text.
+- A `did:key` names a key that signs. It names no principal and no space. An
+  address, a label, a member entry, a delegation's delegate and scope, a space's
+  first owner, a configuration, and a record of who acted each hold an
+  identifier, and a reader refuses a `did:key` there. A reader that compares a
+  signer with one of these compares the identifier of the signer's key.
+- A signature is the ML-DSA-65 signature, 3,309 bytes. Its context stays the
+  identifier of the key that made it. FIPS 204 limits a context to 255 bytes,
+  which a `did:key` exceeds.
+- A statement names its signer by `did:key` when its verifier may not hold the
+  key, and always when it is stored or passed on to another verifier. Where the
+  signed bytes name the signer, they hold the `did:key` as it is sent.
+- A verifier that holds a signer's key from an earlier message of the same
+  session or connection verifies later signatures with that key, and those
+  messages carry the signature alone.
 
 ## Where it stands
 
-- **The principal signature.** `signAsPrincipal` in
-  `base/identity/src/principals/principal-signature.ts` returns the key followed
-  by the signature, and `verifyPrincipalSignature` reads the key from the front
-  of the signature and tells the forms apart by length: 64, 5,261 or 5,325
-  bytes. `Identity` builds the 5,325-byte bound form from `signAsPrincipal` and
-  the binding statement's signature.
-- **What a signer's DID may be.** `isPrincipalDID` admits an ML-DSA-65
-  identifier or a canonical Ed25519 `did:key`, and refuses the `did:key` of an
-  ML-DSA-65 key. `isWellFormedDID` refuses a DID longer than 256 characters.
-  `isDIDKey` and `hasPrincipalMethod` decode nothing and admit that `did:key`,
-  so a caller that admits a mention by one of them alone would record a
-  principal under a second name.
-- **Base58.** `base/identity/src/principals/base58.ts` encodes and does not
-  decode. The `multiformats` decoder takes about 5 ms for an ML-DSA-65 key's
-  `did:key` on one Apple silicon Mac, where that file's encoder takes 0.2 ms for
-  the same bytes.
-- **Delegations.** `checkPayload` in `base/identity/src/delegation.ts` requires
-  `iss` and `aud` to be principal DIDs and `sub` to be one or `null`, and
-  `verifyDelegation` verifies the signature against `iss`. These readers compare
-  `iss`, `aud` and `sub` as strings:
-  - `verifySessionOpenProofs` in `runtime/memory/v2/session-open-auth.ts`
-    requires each `aud` to equal the next `iss`, and returns the first `iss` as
-    the chain's root issuer and every `iss` as its issuers. The memory server
-    (`runtime/memory/v2/server.ts`) reads the access list with the root issuer,
-    and compares the issuers with the space and with its read-only peers.
-  - `runtime/runner/src/storage/delegation-store.ts` requires each `aud` to
-    equal the next `iss`, and takes a chain as rooted where its first `iss`
-    equals the space.
-  - `runtime/pattern-index/src/membership.ts` requires each `aud` to equal the
-    next `iss` and every `sub` to equal the first `iss`, and
-    `runtime/pattern-index/src/join.ts` requires a move's `sub` to equal its
-    `iss`.
-  - `runtime/cli/lib/pattern-named.ts`, `runtime/cli/lib/retire.ts`,
-    `runtime/cli/lib/delegation.ts` and
-    `runtime/piece/src/ops/profile-space-root.ts` compare a delegation's `iss`
-    with a space or its `aud` with the signer.
-- **Sessions.** `verifySignedInvocation` returns `invocation.iss` as the
-  principal the open authenticated. The memory server reads the access list with
-  it where the open carries no chain.
-- **HTTP requests.** `runtime/runner/src/toolshed-http-auth.ts` sends the
-  signer's DID in `CF-User-DID` and in the `proof-did` of `CF-Request-Auth`,
-  signs it in the `user-did` line of the proof text, and requires the two sent
-  values to be equal.
-- **Routed records.** [`routed-mode-a.md`](../specs/memory-v2/routed-mode-a.md)
-  has seven signed records: `mra1` by a client, `mrc1`, `mrr1`, `rpc1` and
-  `rdb1` by a router, and `rph1` and `rdh1` by a toolshed. Each ends in a
-  principal signature whose length `routedSignatureLength` in
-  `runtime/memory/v2/routed-wire.ts` takes from the signer's DID and the
-  record's length. A record names a principal in a `text` field of at most 256
-  bytes, a statement's payload is at most 1,024 bytes, and a signed record at
-  most 8,192. `verifyRoutedProof` compares the statement's principal with the
-  receipt's as strings.
-- **An owner's release by intent.**
-  `runtime/memory/v2/cfc-owner-release-by-intent.ts` names the request's
-  `signer`, carries its principal signature as base64url, stores the request and
-  the signature in the committed record with the signer again as `owner`, and
-  compares the signer with the space's owner as strings.
-- **A key derived from a signature.** `blindedEntryKey` in
-  `runtime/runner/src/cfc/custody-seal.ts` is a digest of a signature's bytes.
-- **Test vectors.**
-  [`hybrid-identity.json`](../../base/identity/test/vectors/hybrid-identity.json)
-  holds principal signatures in the form with the key in front, and
-  `hybrid-identity.md` has every implementation check itself against it.
+Every carrier below except `challenge` holds a 5,261-byte principal signature.
+The third column is how the key reaches the verifier under this plan.
+
+| Carrier                                                               | How it names its signer                                                    | Under this plan                                                           |
+| --------------------------------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| The server description (CONN-3)                                       | `identity`, an identifier                                                  | `identity` is the `did:key`                                               |
+| `challenge`                                                           | The server's identity, an identifier; not signed                           | The identity is the `did:key`                                             |
+| `open` (CONN-8)                                                       | `signing_key`, an identifier                                               | `signing_key` is the `did:key`                                            |
+| `welcome`                                                             | The client holds the server's identity                                     | Signature alone, verified with the key from `challenge`                   |
+| `renew`                                                               | The session holds the signer                                               | Signature alone                                                           |
+| Evidence of a gesture (CLIENT-65, SPACE-25)                           | The session holds the signer                                               | Signature alone                                                           |
+| A delegation, a `reads-for` delegation, a control statement (IDENT-5) | The issuer, an identifier                                                  | The issuer is the `did:key`                                               |
+| A revocation (IDENT-18)                                               | The issuer. A device that represents the issuer may sign, and is not named | The statement gains its signer's `did:key` beside the issuer              |
+| A space's genesis (SPACE-2)                                           | The space, as a digest                                                     | The statement gains its signer's `did:key`, whose identifier is the space |
+| A release statement, and the three like it (FOLLOW-3, FOLLOW-6)       | The publisher and a chain. The chain's last delegate signs                 | The statement gains its signer's `did:key` beside the publisher           |
+| An upgrade record                                                     | The server, an identifier                                                  | The statement gains its signer's `did:key` beside the server              |
+| A plan endorsement, its revocation, and a succession claim (LABEL-97) | The issuer or the signer, as a digest                                      | The statement gains its signer's `did:key`                                |
+| The handshake between two servers                                     | Each server's configuration holds the other's identifier                   | Each side's first frame carries its `did:key`                             |
+| A lease, a fence confirmation, a spend receipt between servers        | The authority's identifier, which the reader holds                         | Signature alone where the handshake gave the key, otherwise a `did:key`   |
+| A viewer's proof that a server passes on, and an operator's command   | The viewer or the operator, as a digest                                    | The proof gains its signer's `did:key`                                    |
+
+- **The libraries.** `runtime/core/identity` in Rust, and
+  `runtime/row-client/src/identity/principal.ts` and `base/identity` in
+  TypeScript, each make and verify the 5,261-byte form. Each verification
+  derives the identifier from the key again.
+- **Fixed lengths.** `PRINCIPAL_SIGNATURE_LEN` in `runtime/core/identity`,
+  `PROOF_BYTES` in `runtime/core/protocol/src/session.rs`, `SuccessionSignature`
+  in `runtime/core/ir/src/plan/mod.rs`, and `PRINCIPAL_SIGNATURE_LENGTH`,
+  `proofBytes` and `proofLength` in `runtime/row-client/src` each state 5,261
+  bytes. Fields that name a signer are read as exactly 57 bytes or as a 32-byte
+  digest.
+- **Sizes.** A signer's `did:key` and signature are 5,924 bytes, 606 more than
+  an identifier and a principal signature. An `open` with four delegations holds
+  five of them, 29,620 bytes. The rule that sets
+  `MIN_FOUR_DELEGATION_OPEN_BYTES` gives 65,536 bytes for either form. A `renew`
+  and a gesture's evidence are each 1,952 bytes smaller.
+- **Test vectors.** `hybrid-identity.json`, `delegations.json`, `reads-for.json`
+  and `releases.json` hold signatures in the 5,261-byte form.
 
 ## The steps
 
-Each step changes `hybrid-identity.md`, the test vectors and the documents of
-the carrier it touches in the same change.
+Steps 2 to 5 land together, or one after another on a branch no deployment runs,
+so no deployment holds statements in two forms.
 
-1. **The `did:key` of an ML-DSA-65 key, in `base/identity`.** The `did:key` of a
-   key, the identifier a `did:key` names, the key a `did:key` decodes to with a
-   decoder as fast as the encoder, and verification of a bare ML-DSA-65
-   signature against a `did:key`.
-2. **Delegations.** `iss` is the issuer's `did:key` and the envelope's signature
-   is the bare signature. One function in `base/identity` returns the identifier
-   a delegation's `iss` names, and every reader under "Delegations" above
-   compares through it, so a root issuer and a chain's issuers reach the memory
-   server as identifiers.
-3. **Invocations.** `session.open` and `connection.auth` name their signer by
-   its `did:key`, and the principal a server authenticates, records and reads
-   the access list with is the identifier.
-4. **HTTP requests.** The request names its signer by its `did:key`, and the
-   route receives the identifier.
-5. **Routed records.** Each signed record names its signer by its `did:key` and
-   ends in the bare signature. The `text` field that names a signer grows from
-   256 bytes to hold a `did:key`, and a statement's payload limit of 1,024 bytes
-   grows by as much; a signed statement stays within the 8,192 bytes a signed
-   record may have. The receipt names the statement's principal by its
-   identifier, and `verifyRoutedProof` compares identifiers.
-6. **An owner's release by intent.** The request names its signer by its
-   `did:key`, the record's `owner` is the identifier, and the comparison with
-   the space's owner is of identifiers.
-7. **The key leaves the principal signature.** With no carrier left that sends
-   an ML-DSA-65 principal's key in front of its signature, the 5,261-byte form
-   is removed. `signAsPrincipal`'s concatenation goes with it once the bound
-   form no longer builds on it.
-
-## The memory router
-
-The memory router ([routed Mode A](../specs/memory-v2/routed-mode-a.md))
-replaces the authentication of each `session.open` with authentication of the
-connection. A client authenticates to the router with a signed `mra1` statement
-in `connection.auth`. The router verifies the statement and vouches for the
-client to each toolshed with an issuance and a receipt it signs, and the
-client's sessions then open without a signature of their own. The router is a
-Rust program in another repository, `commonfabric/infra/memory-router`, and it
-reads, verifies and signs Ed25519 alone.
-
-A principal that signs with an ML-DSA-65 key cannot authenticate through a
-router that does not verify its statement. Until the router verifies and signs
-with ML-DSA-65 keys in the form this plan gives, a deployment whose principals
-sign with them runs with the router off: it leaves `MEMORY_PUBLIC_URL` unset, so
-its clients open Memory at the toolshed, which verifies each `session.open` or
-`connection.auth` itself.
-
-With the router off no routed record is signed with an ML-DSA-65 key. Step 5
-therefore lands with the router's own change, and does not have to land before
-step 2 of the rollout. A routed `connection.auth` keeps its frame: the statement
-travels as base64url in JSON.
+1. **The specifications.** `hybrid-identity.md` gains the `did:key` of an
+   ML-DSA-65 key, and its "Principal signatures" makes an ML-DSA-65 signature
+   the signature alone. In the new runtime's modules, IDENT-1, IDENT-5, CONN-3,
+   CONN-8, CONN-9, SPACE-2 and FOLLOW-3 say which field carries the `did:key`,
+   and the modules of the other carriers above follow. Section 4.9.5 of the
+   Contextual Flow Control specification, which
+   [specs pull request 129](https://github.com/commonfabric/specs/pull/129)
+   proposes, says that a `did:key` names nothing and that a principal is
+   established by its key followed by a signature. It says instead that a
+   principal is established by its key and a signature under that key, however
+   the two are sent. That a `did:key` names no principal stays. That change goes
+   through the specification first, as
+   [`cfc-spec-correspondence.md`](../development/cfc-spec-correspondence.md)
+   says.
+2. **The libraries.** The `did:key` of a key, the key a `did:key` decodes to,
+   the identifier of a key, and verification of a 3,309-byte signature with a
+   key already decoded, in `runtime/core/identity` and in `base/identity`. A
+   signing key and an identifier are separate types with separate parsers.
+   `base/identity` is to be the one TypeScript library (IDENT-1), so this step
+   follows the removal of the row client's copy, or is made in both. The vectors
+   gain, for each key, its `did:key` and bare signatures, and cases that are
+   refused: a wrong tag, a wrong length, padding, unused bits set, another
+   alphabet, a key that is not the named signer's, and a `did:key` where an
+   identifier belongs.
+3. **Sessions.** The server description, `challenge`, `open`, `welcome`, `renew`
+   and evidence of a gesture. A client compares the identifier of the server's
+   key with the deployment it expects before it signs `open`. A session keeps
+   its signer's key for as long as it is open.
+4. **Statements that are stored.** Delegations, revocations, a genesis, release
+   statements, upgrade records, endorsements and successions. A chain holds when
+   the identifier of each link's issuer is the delegate of the link before, and
+   the identifier of the session's signing key is the last delegate. A signer
+   that a statement names beside its issuer or publisher is accepted only as the
+   chain allows.
+5. **Between servers.** The handshake, leases, fences, spend receipts, and the
+   proofs a server passes on for a viewer.
+6. **The key leaves the signature.** The 5,261-byte form and the fixed lengths
+   above are removed. In `hybrid-identity.md` and `base/identity` this goes with
+   the removal of Ed25519 principals, which rewrites the same sections at the
+   cutover.
+7. **Other repositories.** cfs, the Weaver and pattern-index verify ML-DSA-65
+   signatures against `hybrid-identity.md` and its vectors, and change with
+   them. cfs and the Weaver start empty at the switch. pattern-index keeps what
+   it holds, so it takes the new form before it stores an ML-DSA-65 signature.
 
 ## Open
 
-- **A bound Ed25519 principal.** It signs as its Ed25519 `did:key` with an
-  ML-DSA-65 key, and its 5,325-byte signature also carries the Ed25519 signature
-  of the binding statement. Which field carries the ML-DSA-65 key's `did:key`,
-  and which the binding statement's signature, is not decided. From step 2 of
-  the rollout every Ed25519 principal signs in this form.
-- **A request's two copies of its DID.** Whether a request sends two copies of
-  the `did:key`, or one header carries the identifier. With two, a request's
-  headers grow by about 2,600 characters, which matters to a server that limits
-  the headers in total.
-- **A key derived from a signature.** Whether the custody seal's entry key is
-  made from a signature before this lands, since the bytes it digests change.
-- **Length limits.** `isWellFormedDID`'s 256 characters, and every proxy, log
-  and column a signer's DID passes through. `hybrid-identity.md` asks proxies
-  for a header line of 8 KiB, which a `did:key` and a proof each fit.
-- **Verifiers in other repositories.** They follow `hybrid-identity.md` and its
-  vectors, and change with them.
+- **The identifier's form.**
+  [Pull request 10594](https://github.com/commonfabric/labs/pull/10594) proposes
+  `did:cf:1z<base58btc(SHA-256(K))>` in place of the `did:peer:3`, with an empty
+  signature context. It leaves how a signer's key travels as it is here. It
+  would spare a verifier the base58btc encoding of a whole key, which takes
+  about 0.15 ms in TypeScript
+  ([pull request 10593](https://github.com/commonfabric/labs/pull/10593)) and
+  which this plan limits to once for each `did:key` a verifier decodes. It would
+  change every identifier: the grammar of an address (ADDR-2), the fixed 57-byte
+  fields, section 4.9.5 of the Contextual Flow Control specification, and the
+  checks cfs, the Weaver and pattern-index make. With an empty context, each
+  protocol has to tell its statements apart by what it signs, and the context no
+  longer names the principal a signature is made as (T-IDENT-13). If it is
+  adopted, it lands with step 2, since both change the same bytes and the same
+  vectors.
+- **The key's form in binary records.** The new runtime's messages and
+  statements are binary. The 1,952 key bytes in a fixed field would be 663 bytes
+  shorter than the `did:key`'s text, and would need no base64url decoder. The
+  text gives one form for JSON and binary carriers.
+- **Where a key is stored.** A stored statement repeats its signer's key. A
+  store with many statements by one signer could keep the key once and the
+  identifier in each statement.
+- **Requests signed outside a session.** The new runtime has none: a request
+  outside the socket carries the session's token (CONN-13). cfs and the Weaver
+  sign requests to cfs. Whether those name their signer in this form is decided
+  in those repositories.
