@@ -39,6 +39,7 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 import { loadVerifiedSourceClosure } from "../../runner/src/compilation-cache/cell-cache.ts";
+import { watchMetaReads } from "../../runner/test/support/watch-meta-reads.ts";
 import { PiecesController } from "../src/ops/pieces-controller.ts";
 import {
   buildServedLifecycleVerb,
@@ -127,6 +128,15 @@ const NUMERIC_SEED_PROGRAM = programOf([
 const UNION_VALUE_PROGRAM = programOf([
   "import { pattern } from 'commonfabric';",
   "export default pattern<{}, { value: number | string }>(() => ({",
+  "  value: 1,",
+  "}));",
+  "",
+].join("\n"));
+
+/** A piece publishing a numeric `value`. */
+const NUMBER_VALUE_PROGRAM = programOf([
+  "import { pattern } from 'commonfabric';",
+  "export default pattern<{}, { value: number }>(() => ({",
   "  value: 1,",
   "}));",
   "",
@@ -1651,6 +1661,52 @@ export default pattern(() => {
       expect(
         getPatternIdentityRef((await unchanged.get(created.pieceId)).getCell()),
       ).toEqual(created.pattern);
+    });
+
+    it("refuses as `setup-failed`, not `incompatible`, when reading a retained link's producer schema fails, and applies once the read succeeds", async () => {
+      const linked = await instantiate({ program: NUMBER_VALUE_PROGRAM });
+      const created = await instantiate(
+        { program: modedProgram("value: number;") },
+        { value: 4 },
+      );
+      const client = await clientPieces();
+      const producer = await (await client.get(linked.pieceId)).result
+        .getCell();
+      const producerId = producer.getAsNormalizedFullLink().id;
+      const value = producer.key("value");
+      const input = await (await client.get(created.pieceId)).input.getCell();
+      const write = await client.runtime.editWithRetry((tx) => {
+        input.withTx(tx).key("mode").setRawUntyped(value.getAsLink({
+          base: input,
+          includeSchema: true,
+        }));
+      });
+      expect(write.error).toBeUndefined();
+      await client.synced();
+
+      const candidate = modedProgram("value: number; mode?: number;");
+      const readFailure = "the producer's result schema could not be read";
+      const unwatch = watchMetaReads("schema", (address) => {
+        if (address.id === producerId) throw new Error(readFailure);
+      });
+      let refusal: { code: string; message: string };
+      try {
+        refusal = await refusalOf(
+          setSource(created.pieceId, { program: candidate }),
+        );
+      } finally {
+        unwatch();
+      }
+
+      expect(refusal.code).toBe("setup-failed");
+      expect(refusal.message).toContain(readFailure);
+      const unchanged = await clientPieces();
+      expect(
+        getPatternIdentityRef((await unchanged.get(created.pieceId)).getCell()),
+      ).toEqual(created.pattern);
+
+      const applied = await setSource(created.pieceId, { program: candidate });
+      expect(applied.pattern).not.toEqual(created.pattern);
     });
 
     it("refuses a piece the space does not hold, and an address that names none", async () => {
