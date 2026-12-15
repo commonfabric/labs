@@ -451,12 +451,17 @@ impl Shared {
             && let Some(live) = slot.live.as_ref()
         {
             live.reader.borrow().take_work();
+            live.core.store().take_work();
         }
         let result = self.serve(slot, peer, request, extensions, compiled, admission);
         if let Some(kind) = recorded
             && let Some(live) = slot.live.as_ref()
         {
-            super::work::record(kind, live.reader.borrow().take_work());
+            super::work::record(
+                kind,
+                live.reader.borrow().take_work(),
+                live.core.store().take_work(),
+            );
         }
         if home && write {
             if let Some(live) = slot.live.as_ref() {

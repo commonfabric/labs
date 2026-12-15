@@ -57,6 +57,9 @@ pub(super) struct Worker {
     pub homes: crate::exec_core::roots::Homes,
     identity: SpaceIdentity,
     admission: Option<ReadAdmission>,
+    /// The writer epoch and head of the last application commit, resumed
+    /// by the next one while the store still holds them (STORE-49).
+    sequencing: Option<commonfabric_core_store::sequencer::SequencerState>,
     public: u32,
     pub effects: std::sync::Arc<crate::connectors::Registry>,
     pub receipts: Receipts,
@@ -69,6 +72,33 @@ impl Worker {
         self.admission
             .as_mut()
             .ok_or_else(|| "Missing ingress reservation".into())
+    }
+
+    /// Reports whether the next admission has to reserve first: the held
+    /// block is spent, or another admission of the space reserved after it,
+    /// so the identifiers left in it would not be the highest handed out
+    /// (STORE-13).
+    fn needs_ingress(&self, store: &Store) -> HostResult<bool> {
+        Ok(match &self.admission {
+            Some(held) => {
+                held.needs_ingress()
+                    || held.ingress_bound()
+                        != commonfabric_core_store::events::reserved_bound(store)?
+            }
+            None => true,
+        })
+    }
+
+    /// Leaves an identifier for the next admission after an event settled.
+    /// The block is kept from one event to the next, so an event reserves
+    /// only when [`Self::needs_ingress`] says it must.
+    fn replenish(&mut self, store: &mut Store) -> HostResult<()> {
+        if self.needs_ingress(store)? {
+            self.admission = Some(admission(store)?);
+        } else if let Some(held) = &mut self.admission {
+            held.forget_retries();
+        }
+        Ok(())
     }
 
     pub fn new(store: &mut Store, policy: &CreationPolicy) -> HostResult<Self> {
@@ -97,6 +127,7 @@ impl Worker {
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
             admission: None,
+            sequencing: None,
             public,
         })
     }
@@ -186,14 +217,10 @@ impl Live {
         Ok(self)
     }
 
-    /// Reserves the first application ingress under the exclusive space turn.
+    /// Reserves application ingress under the exclusive space turn when the
+    /// next admission needs it.
     fn with_ingress(mut self, settings: &CreationPolicy) -> HostResult<Self> {
-        if self
-            .application
-            .admission
-            .as_ref()
-            .is_none_or(ReadAdmission::needs_ingress)
-        {
+        if self.application.needs_ingress(self.core.store())? {
             let mut store = self.core.into_store()?;
             self.application.admission = Some(admission(&mut store)?);
             self.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
@@ -1017,10 +1044,9 @@ pub(crate) fn bind_inputs(
 
 fn reservations(store: &mut Store) -> HostResult<(AdmissionConfig, IngressReservations<'static>)> {
     // Administration and application turns share the durable ingress bound.
-    let config = AdmissionConfig {
-        block_size: 1.try_into()?,
-        ..Default::default()
-    };
+    // Each reserves above it, and the worker gives up what is left of its
+    // block once another turn has reserved (`Worker::needs_ingress`).
+    let config = AdmissionConfig::default();
     let (bound, append) = journal(store)?;
     let reservations = IngressReservations::open(store, config.block_size, bound, append)?;
     Ok((config, reservations))

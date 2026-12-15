@@ -1,10 +1,11 @@
 //! An operator's record of the store work each request to a space did.
 //!
 //! When `CF_ROW_WORK_LOG` names a file, the directory appends one JSON line
-//! for each request it serves: the kind of request, and the rows and pages
-//! the space's projection reader read for it. The counts are the store binding's own
-//! (TGT-5), taken around the request, so the code that serves the request
-//! does not report its own work.
+//! for each request it serves: the kind of request, the rows and pages the
+//! space's projection reader read for it, and under `writer` what the
+//! space's writer connection read, wrote and synced for it. The counts are
+//! the store binding's own (TGT-5), taken around the request, so the code
+//! that serves the request does not report its own work.
 
 use std::{fs::OpenOptions, io::Write, path::PathBuf, sync::OnceLock};
 
@@ -31,13 +32,26 @@ pub(super) fn kind(request: &Request) -> Option<&'static str> {
 
 /// Appends one request's line. A failure to write it does not fail the
 /// request.
-pub(super) fn record(kind: &str, work: Work) {
+pub(super) fn record(kind: &str, work: Work, writer: Work) {
     let Some(path) = path() else {
         return;
     };
     let line = format!(
-        "{{\"request\":\"{kind}\",\"rows_read\":{},\"rows_decoded\":{},\"pages_read\":{}}}\n",
-        work.rows_read, work.rows_decoded, work.pages_read
+        concat!(
+            "{{\"request\":\"{}\",\"rows_read\":{},\"rows_decoded\":{},\"pages_read\":{},",
+            "\"writer\":{{\"rows_read\":{},\"pages_read\":{},\"bytes_read\":{},",
+            "\"bytes_written\":{},\"syncs\":{},\"transactions\":{}}}}}\n"
+        ),
+        kind,
+        work.rows_read,
+        work.rows_decoded,
+        work.pages_read,
+        writer.rows_read,
+        writer.pages_read,
+        writer.bytes_read,
+        writer.bytes_written,
+        writer.syncs,
+        writer.transactions,
     );
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(line.as_bytes());

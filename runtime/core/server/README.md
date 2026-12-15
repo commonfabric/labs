@@ -133,10 +133,12 @@ Other settings take effect at startup.
 
 Set `CF_ROW_WORK_LOG` to a file path to record the store work of each request to
 a space. The server appends one JSON line for each request: its kind
-(`subscribe`, `window`, `event` or `other`) and the `rows_read`, `rows_decoded`
-and `pages_read` that the store binding counted on the space's projection reader
-while the request was served. A line holds counts only. The setting has no field
-in the configuration file and is read once at startup.
+(`subscribe`, `window`, `event` or `other`), the `rows_read`, `rows_decoded` and
+`pages_read` that the store binding counted on the space's projection reader
+while the request was served, and under `writer` the `rows_read`, `pages_read`,
+`bytes_read`, `bytes_written`, `syncs` and `transactions` it counted on the
+space's writer connection. A line holds counts only. The setting has no field in
+the configuration file and is read once at startup.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_ROW_AUTHORITY` to
 the authority used in the signed exchange. For a loopback development proxy an

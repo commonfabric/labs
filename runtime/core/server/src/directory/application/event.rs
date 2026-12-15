@@ -1,7 +1,7 @@
 //! Executes an installed verb and commits its row changes and invocation
 //! receipt in a single sequencer turn.
 
-use super::{Execution, Live, Peer, Projection, Ui, admission, owner};
+use super::{Execution, Live, Peer, Projection, Ui, owner};
 use crate::{
     HostResult,
     auth::did,
@@ -28,7 +28,10 @@ use commonfabric_core_store::{
     labels::{ConsumedClaim, LabelStore},
     log::{EventOutcome, LoggedArgument, PlaneRecord, RefusalReason},
     schema::{Index, RelationKey},
-    sequencer::{BatchLimits, BatchOptions, BatchReport, EventOverlay, QueuedEvent, Sequencer},
+    sequencer::{
+        BatchLimits, BatchOptions, BatchReport, EventOverlay, QueuedEvent, Sequencer,
+        SequencerState,
+    },
 };
 use std::collections::BTreeMap;
 
@@ -447,6 +450,7 @@ impl Live {
                         );
                         let report = match commit(
                             &mut store,
+                            &mut self.application.sequencing,
                             registry,
                             plan,
                             queued.clone(),
@@ -474,6 +478,7 @@ impl Live {
                                 ));
                                 commit(
                                     &mut store,
+                                    &mut self.application.sequencing,
                                     registry,
                                     plan,
                                     queued,
@@ -494,7 +499,7 @@ impl Live {
                         (store, Outcome::Receipt(receipt))
                     }
                 };
-                self.application.admission = Some(admission(&mut store)?);
+                self.application.replenish(&mut store)?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
                 if branch.is_none()
@@ -1813,6 +1818,7 @@ impl Live {
             let mut store = self.core.into_store()?;
             let report = commit(
                 &mut store,
+                &mut self.application.sequencing,
                 registry,
                 installed.as_ref().map(|p| &p.plan),
                 reply.queued,
@@ -1853,6 +1859,7 @@ fn invocation(
 /// registry can also change independently between evaluation and commit.
 fn commit(
     store: &mut Store,
+    sequencing: &mut Option<SequencerState>,
     registry: &Registry,
     plan: Option<&ExecutablePlan>,
     queued: QueuedEvent,
@@ -1886,7 +1893,14 @@ fn commit(
     {
         child.prepare(store, peer.session.principal)?;
     }
-    let mut sequencer = Sequencer::open(store, limits)?;
+    // The writer claims an epoch when it first commits to the space and
+    // again once another sequencer has written to it. In between it resumes
+    // the claim, which every transaction still verifies (STORE-27).
+    let state = match sequencing.take() {
+        Some(state) if state.holds(store)? => state,
+        _ => SequencerState::open(store, limits)?,
+    };
+    let mut sequencer = Sequencer::resume(store, sequencing.insert(state));
     let time = time.max(sequencer.coarse_time_ms());
     let text = ExecSpaceCore::directory_text(
         sequencer.store(),
@@ -2058,16 +2072,8 @@ impl super::Worker {
             handler: verb,
             owning_row,
         };
-        if self
-            .admission
-            .as_ref()
-            .is_none_or(super::ReadAdmission::needs_ingress)
-        {
-            self.admission = Some(
-                admission(store)
-                    .map_err(|_| binding::Error::Format("Cannot reserve replay ingress"))?,
-            );
-        }
+        self.replenish(store)
+            .map_err(|_| binding::Error::Format("Cannot reserve replay ingress"))?;
         let entry = match self
             .admission
             .as_mut()
@@ -2136,6 +2142,7 @@ impl super::Worker {
             });
         let report = commit(
             store,
+            &mut self.sequencing,
             &self.effects,
             Some(&installed.plan),
             queued,
@@ -2143,10 +2150,8 @@ impl super::Worker {
             Some((peer, &message, generation)),
         )?;
         self.pending |= !report.outbox.is_empty();
-        self.admission = Some(
-            admission(store)
-                .map_err(|_| binding::Error::Format("Cannot reserve ingress after replay"))?,
-        );
+        self.replenish(store)
+            .map_err(|_| binding::Error::Format("Cannot reserve ingress after replay"))?;
         Ok(report
             .outcomes
             .into_iter()

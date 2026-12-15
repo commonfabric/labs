@@ -20,7 +20,7 @@ use commonfabric_core_store::{
     sequencer::{
         BatchLimits, BatchOptions, BatchView, ChangeWindow, DeriveHook, DerivedBatch, DerivedRows,
         EventOverlay, IndexedChange, OutboxEntry, OverlayView, QueuedEvent, RowWrites, RuleFiring,
-        Sequencer, SpacePositions, read_changes,
+        Sequencer, SequencerState, SpacePositions, read_changes,
     },
 };
 use rusqlite::{Connection, params};
@@ -1390,6 +1390,48 @@ fn writer_epoch_is_checked_again_inside_the_write_transaction() {
             .batch,
         1
     );
+}
+
+/// STORE-49: a writer resumes the epoch it claimed while the store still
+/// holds it, and claims again once another sequencer has opened the store.
+#[test]
+fn a_kept_state_holds_until_another_sequencer_opens_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kept");
+    let mut store = installed(&path);
+    let mut kept = SequencerState::open(&mut store, BatchLimits::default()).unwrap();
+    assert!(kept.holds(&store).unwrap());
+    store.take_work();
+    for ingress in 1..=3 {
+        assert!(kept.holds(&store).unwrap());
+        Sequencer::resume(&mut store, &mut kept)
+            .submit(
+                vec![event(ingress)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(ingress, 7, 10))),
+                BatchOptions::default(),
+            )
+            .unwrap();
+    }
+    let work = store.take_work();
+    assert_eq!((work.transactions, work.syncs), (3, 3), "{work:?}");
+
+    let mut other = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    other
+        .submit(
+            vec![event(4)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(4, 7, 10))),
+            BatchOptions::default(),
+        )
+        .unwrap();
+    assert!(!kept.holds(&store).unwrap());
+    // The fence does not depend on the caller asking first.
+    let stale = Sequencer::resume(&mut store, &mut kept).submit(
+        vec![event(5)],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(5, 7, 10))),
+        BatchOptions::default(),
+    );
+    assert!(matches!(stale, Err(Error::Format("Stale writer epoch"))));
+    assert!(!kept.holds(&store).unwrap());
 }
 
 #[test]

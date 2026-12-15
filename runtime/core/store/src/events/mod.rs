@@ -19,7 +19,7 @@ use crate::{
     sequencer::QueuedEvent,
 };
 
-pub use self::ingress::{IngressBlock, IngressReservations};
+pub use self::ingress::{IngressBlock, IngressReservations, reserved_bound};
 pub(crate) use self::rows::find_retry;
 use self::rows::record_committed;
 pub use self::rows::{complete_internal, enqueue_internal, pending_internal};
@@ -406,6 +406,20 @@ impl ReadAdmission {
     /// Evicts cached lookups while preserving the identities of queued events.
     pub fn clear_completed_retries(&mut self) {
         self.retries.clear_completed();
+    }
+
+    /// Returns the upper bound of the block this admission was last supplied.
+    /// A host that shares the space's writer compares it with
+    /// [`reserved_bound`] to learn that another admission reserved since.
+    pub fn ingress_bound(&self) -> IngressId {
+        self.ingress.bound()
+    }
+
+    /// Forgets every cached lookup, as a newly opened admission does, and
+    /// keeps the reserved block. For a host that settles each event before
+    /// it admits the next, so no admitted event is still queued.
+    pub fn forget_retries(&mut self) {
+        self.retries.entries.clear();
     }
 
     /// Returns work observed on the retry reader and resets its counters.

@@ -376,6 +376,15 @@ impl SequencerState {
     pub(crate) fn durable(&self) -> &SpacePositions {
         &self.durable
     }
+
+    /// Reports whether `store` still holds the epoch this state claimed and
+    /// the head it last made durable, so the next turn can resume the state
+    /// instead of claiming an epoch. Another sequencer opened on the store,
+    /// or a failed write of this one, makes it `false`. Each transaction
+    /// still verifies the epoch before it writes (STORE-27).
+    pub fn holds(&self, store: &Store) -> Result<bool> {
+        Ok(!self.needs_reopen && commit::holds_head(store.db(), self.epoch, &self.durable)?)
+    }
 }
 
 impl<'a> Sequencer<'a> {

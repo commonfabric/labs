@@ -1855,9 +1855,9 @@ export const List = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// The rows the space's reader read for requests of one kind, as the store
-/// binding counted them, among the requests `step` made.
-fn rows_read(s: &Server, kind: &str, step: impl FnOnce()) -> u64 {
+/// The work log's lines for requests of one kind among the requests `step`
+/// made. The counts in a line are the store binding's own.
+fn work(s: &Server, kind: &str, step: impl FnOnce()) -> Vec<Value> {
     let log = s.dir.path().join("work.jsonl");
     let lines = || fs::read_to_string(&log).unwrap_or_default();
     let before = lines().lines().count();
@@ -1867,6 +1867,14 @@ fn rows_read(s: &Server, kind: &str, step: impl FnOnce()) -> u64 {
         .skip(before)
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .filter(|record| record["request"] == kind)
+        .collect()
+}
+
+/// The rows the space's reader read for requests of one kind among the
+/// requests `step` made.
+fn rows_read(s: &Server, kind: &str, step: impl FnOnce()) -> u64 {
+    work(s, kind, step)
+        .iter()
         .map(|record| record["rows_read"].as_u64().unwrap())
         .sum()
 }
@@ -1916,6 +1924,81 @@ fn a_request_reads_only_the_relations_it_names() {
     );
     // The counter does see the collection: a read that names it loads it.
     assert!(large.2 >= small.2 + 2_500, "{small:?} {large:?}");
+}
+
+/// STORE-13 and STORE-49: admission costs no sync of its own, and the writer
+/// claims its epoch when it opens the space, so the one sync of an event is
+/// its commit's.
+#[test]
+fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
+    let s = Server::start();
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    fs::write(s.dir.path().join("main.tsx"), APART).unwrap();
+    let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let count = || scalar(&s.ok(&["read", &format!("{app}/count")])).clone();
+    let rename = |note: &str| {
+        let reply = call(&s, &format!("{app}/rename"), json!({"0": note}));
+        assert_eq!(reply["status"], "committed", "{reply}");
+    };
+    rename("before");
+    // (rows read, pages read, syncs of the commit, syncs of a new log's
+    // header) on the writer for one event.
+    let writer = |event: &Value| {
+        let count = |name: &str| event["writer"][name].as_u64().unwrap();
+        // The log is written in frames of a page and its 24-byte header.
+        // The first commit after a checkpoint emptied the log also writes
+        // the log's 32-byte header, and syncs it.
+        let header = u64::from(count("bytes_written") % (4096 + 24) == 32);
+        (
+            count("rows_read"),
+            count("pages_read"),
+            count("syncs") - header,
+            header,
+        )
+    };
+    let mut measured = vec![];
+    for size in [500, 3_000] {
+        while (count().as_f64().unwrap() as usize) < size {
+            let reply = call(&s, &format!("{app}/fill"), titles(500, 8));
+            assert_eq!(reply["status"], "committed", "{reply}");
+        }
+        // The first event after the fill loads the pages an event of this
+        // kind touches into the writer's cache.
+        rename(&format!("near {size}"));
+        let events = work(&s, "event", || {
+            for n in 0..8 {
+                rename(&format!("{n} at {size}"));
+            }
+        });
+        assert_eq!(events.len(), 8, "{events:?}");
+        measured.push(events.iter().map(writer).collect::<Vec<_>>());
+    }
+    let stated = "(rows read, pages read, syncs, syncs of a new log's header) on the writer \
+        for each of eight events at 500 rows, then at 3,000";
+    for &(rows, pages, syncs, _) in measured.iter().flatten() {
+        assert_eq!(syncs, 1, "{stated}: {measured:?}");
+        assert_eq!(rows, measured[0][0].0, "{stated}: {measured:?}");
+        // A page count can differ by the depth of a tree the event appends
+        // to, and the writer's cache holds most of what an event reads.
+        assert!(pages <= 4, "{stated}: {measured:?}");
+    }
+
+    // An administration turn reserves an identifier and claims an epoch of
+    // its own. The event after it gives up the rest of its block and its
+    // claim, so it syncs a reservation and a claim before its commit. The
+    // event after that syncs once again.
+    s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
+    let events = work(&s, "event", || {
+        rename("after the grant");
+        rename("and after that");
+    });
+    let syncs = events.iter().map(|e| writer(e).2).collect::<Vec<_>>();
+    assert_eq!(syncs, [3, 1], "{events:?}");
 }
 
 #[test]
