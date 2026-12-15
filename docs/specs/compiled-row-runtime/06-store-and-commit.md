@@ -299,8 +299,10 @@ runs.
 
 The sequencer is the one writer of a space. When it becomes free, the
 server host passes it every event that is queued as one _batch_ in one call
-to `submit`, up to a bound on the batch's number of events and bytes. Each
-handler's fuel is bounded, so the time one batch can take is bounded.
+to `submit`, up to the batch caps of
+[SERVER-2](11-server-host.md#the-sequencers-queue): a number of events, the
+bytes of their arguments, and the sum of their fuel. Each handler's fuel is
+bounded (CORE-111), so the time one batch can take is bounded.
 
 1. **Order.** The batch's events are ordered by ingress identifier.
 2. **Run.** Each event's handler runs against the state its predecessors in
@@ -349,6 +351,16 @@ handler's fuel is bounded, so the time one batch can take is bounded.
   grant records, outbox rows, and the new positions. It is one transaction
   with one sync. Space-partition rows and user-partition rows of one event
   never commit apart.
+- **STORE-83.** The size of one commit is bounded, and the bound is set
+  from the largest event: a batch that holds one event of the largest
+  size, whose handler stores what the event carries, commits. Its bytes
+  are written once in the table or in `blobs`, its index entries and its
+  text index entries are written in the same transaction (SEARCH-16), and
+  it has one sync. A commit that passes the bound is undone whole, and
+  its event is recorded as refused with the bound `commit-pages`
+  ([CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds)). The
+  events before it in the batch commit, and the space takes the next
+  batch.
 - **STORE-27.** Each transaction verifies the writer epoch it opened with
   (STORE-49) before it writes.
 - **STORE-28.** Nothing a reader can see changes before the sync returns.
@@ -779,6 +791,14 @@ after the database is closed and reopened.
   the earlier plan and the earlier bundle, or the new plan and the new
   bundle, and never one of each.
 
+- **T-STORE-27. The size of a commit.** An event of the largest size,
+  whose handler stores 1,000 records with their text, commits with one
+  sync, and a restart finds every row and every text index entry. An
+  event whose handler would change more pages than a commit may is
+  recorded as refused with `commit-pages`, no row it wrote remains after
+  a restart, the event before it in the same batch is committed, and the
+  next batch commits.
+
 ## Interfaces to other modules
 
 - [Core execution](04-core-execution.md) defines the entry points
@@ -808,7 +828,10 @@ after the database is closed and reopened.
 
 - **The size of a batch.** The bound on a batch's events and bytes decides
   how long an acknowledgment can wait behind other events. It is set by
-  measurement of the burst target.
+  measurement of the burst target and of the bulk write of the large-store
+  targets, which pull in opposite directions: a burst of small events wants
+  a batch that fills and syncs quickly, and a bulk write wants events of
+  megabytes.
 - **Running the next batch during a sync.** STORE-46 allows one sequenced
   batch ahead of the durable position, and nothing reads it. Whether the
   sequencer starts another while the sync is in flight is decided by the
