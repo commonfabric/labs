@@ -112,6 +112,10 @@ pub enum Evidence {
         /// A part that states none is a capture of its own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capture: Option<String>,
+        /// Whether the evidence names no capture at all, which the loop
+        /// does not accept (AGENT-50).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_capture: bool,
     },
     /// This record, as written: for evidence from an unnamed surface or
     /// over other bytes.
@@ -571,6 +575,17 @@ impl Scenario {
         for action in &self.actions {
             if let Action::Turn(prompt) | Action::Start(prompt) | Action::Message(prompt) = action {
                 for part in &prompt.parts {
+                    if let Some(Evidence::Kit {
+                        capture: Some(name),
+                        no_capture: true,
+                        ..
+                    }) = &part.evidence
+                    {
+                        return Err(format!(
+                            "a prompt part's evidence names the capture `{name}` and states \
+                             that it names none"
+                        ));
+                    }
                     let Some(image) = &part.image else { continue };
                     if !part.text.is_empty() {
                         return Err("a prompt part states a text and an image".into());

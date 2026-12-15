@@ -181,12 +181,13 @@ turn an expectation off.
   `status` (an HTTP status and body), `raw` bytes, or `"drop"`, which closes the
   connection. `"hold": true` keeps the response until an action releases it. A
   step's `capture` takes a value from a tool output in its request, and a later
-  response, of any of these kinds, writes it as `{{capture.NAME}}`. A `message`
-  states its `usage` as the counters the service reports: `input_tokens`,
-  `output_tokens`, `cached_input_tokens`, `cache_write_tokens`, and
-  `reasoning_tokens`, each written only where the scenario states it. A request
-  the script does not expect fails the scenario, and so does a step no request
-  reached.
+  response, of any of these kinds, writes it as `{{capture.NAME}}`. A capture
+  with `"withheld": true` takes the handle the output's withheld view names
+  (AGENT-27), found by the records crate's fixed text. A `message` states its
+  `usage` as the counters the service reports: `input_tokens`, `output_tokens`,
+  `cached_input_tokens`, `cache_write_tokens`, and `reasoning_tokens`, each
+  written only where the scenario states it. A request the script does not
+  expect fails the scenario, and so does a step no request reached.
 - **`actions`** is what the kit does as the caller, in order: `turn` (start a
   turn and wait for the end of its run), `start`, `message`, `cancel`, `close`,
   `await_request`, `await_run_end`, `await_close` (wait until the harness has
@@ -204,8 +205,9 @@ turn an expectation off.
   kit to bind the part as the surface the session's configuration names. Each
   bound part is a capture of its own (AGENT-50). Two parts that state the same
   `capture` name in their evidence present one capture, which is how a scenario
-  states a capture that is presented a second time. A part that states the role
-  of a direct command and has no evidence is sent as it is (HTEST-10).
+  states a capture that is presented a second time, and `"no_capture": true`
+  binds the part with evidence that names no capture. A part that states the
+  role of a direct command and has no evidence is sent as it is (HTEST-10).
   `"refused": true` on a prompt expects the harness to refuse it, with a class.
 - **`expect`** is the list of expectations, described below.
 
@@ -334,9 +336,10 @@ protocol, has these things to add to this driver:
   of evidence the records crate defines, and sends a part with the role of a
   direct command and no evidence unbound. The kit defines no form of signature
   of its own.
-- It gives each bound part a capture identifier (AGENT-50) from
-  `driver::Captures`, which mints a new one for each part and gives the parts of
-  a session that state one `capture` name the same one.
+- It makes each bound part's evidence with `driver::Captures::evidence`, which
+  writes the records crate's record with the identifier of the part's capture
+  (AGENT-50): a new one for each part, the same one for the parts of a session
+  that state one `capture` name, and none for a part that states `no_capture`.
 - It sends the session's profile with `session.open`, together with each profile
   of `Setup::profiles`, which are the child profiles it names (RUN-13).
 - It sends a prompt part that states an `image` as the records crate writes an

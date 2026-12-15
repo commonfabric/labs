@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use harness_records::{Handle, ShownView};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -41,6 +42,12 @@ pub struct Capture {
     /// Text of the output at which the value ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    /// Whether the value is the handle the output's withheld view names
+    /// (AGENT-27). The view is found in the output by its fixed text, which
+    /// is the records crate's, so the output may hold it inside an object
+    /// of the adapter's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withheld: bool,
 }
 
 /// The body of a response that is not a model's message.
@@ -274,6 +281,16 @@ fn capture(capture: &Capture, view: &RequestView) -> Result<String, String> {
                 capture.name, capture.output_of
             )
         })?;
+    if capture.withheld {
+        return held_handle(output)
+            .map(|handle| handle.as_str().to_owned())
+            .ok_or_else(|| {
+                format!(
+                    "capture `{}`: the output holds no withheld view that names a handle",
+                    capture.name
+                )
+            });
+    }
     let mut value = output.clone();
     if let Some(pointer) = &capture.pointer {
         let parsed: Value = serde_json::from_str(output).map_err(|error| {
@@ -312,6 +329,20 @@ fn capture(capture: &Capture, view: &RequestView) -> Result<String, String> {
         value.truncate(end);
     }
     Ok(value)
+}
+
+/// The handle the withheld view in `output` names, where the output holds
+/// one that names a handle.
+fn held_handle(output: &str) -> Option<Handle> {
+    // The records crate writes the view's text around the handle. Writing
+    // it around a marker gives the text before the handle and after it.
+    const MARKER: &str = "KIT-HANDLE";
+    let around = ShownView::withheld(Some(&Handle(MARKER.into()))).text;
+    let (before, after) = around.split_once(MARKER)?;
+    let start = output.find(before)? + before.len();
+    let length = output[start..].find(after)?;
+    let view = ShownView::withheld(Some(&Handle(output[start..start + length].into())));
+    view.held()
 }
 
 impl Shared {
@@ -782,6 +813,7 @@ mod tests {
                         pointer: Some("/handle".into()),
                         after: None,
                         until: None,
+                        withheld: false,
                     },
                     Capture {
                         name: "word".into(),
@@ -789,6 +821,7 @@ mod tests {
                         pointer: Some("/note".into()),
                         after: Some("is ".into()),
                         until: Some(".".into()),
+                        withheld: false,
                     },
                 ],
                 respond: Respond::Message(ModelReply {
@@ -821,6 +854,18 @@ mod tests {
     }
 
     #[test]
+    fn htest_9_the_handle_a_withheld_view_names_is_captured_where_the_output_holds_it() {
+        let view = ShownView::withheld(Some(&Handle("h-7".into()))).text;
+        assert_eq!(held_handle(&view), Some(Handle("h-7".into())));
+        // An adapter may write the view inside an object of its own.
+        let wrapped = json!({ "outcome": view, "class": "ceiling" }).to_string();
+        assert_eq!(held_handle(&wrapped), Some(Handle("h-7".into())));
+        // A view withheld because the outcome had no label names no handle.
+        assert_eq!(held_handle(&ShownView::withheld(None).text), None);
+        assert_eq!(held_handle("order h-7 found"), None);
+    }
+
+    #[test]
     fn a_capture_the_request_cannot_supply_fails_the_scenario() {
         let step = Step {
             capture: vec![Capture {
@@ -829,6 +874,7 @@ mod tests {
                 pointer: None,
                 after: None,
                 until: None,
+                withheld: false,
             }],
             ..message("one")
         };
@@ -889,6 +935,7 @@ mod tests {
                 pointer: None,
                 after: None,
                 until: None,
+                withheld: false,
             }],
             respond: Respond::Status(StatusReply {
                 code: 400,
