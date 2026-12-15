@@ -46,6 +46,17 @@ export function personalDataFiles(
   );
 }
 
+/**
+ * Returns the publish request field that keeps a version of `program`
+ * private, for a program with {@link personalDataFiles}, and no field for
+ * any other: what a publisher spreads into the request it sends.
+ */
+export function keepPrivateFor(
+  program: Pick<PatternIndexProgram, "dataFiles">,
+): { keepPrivate?: true } {
+  return personalDataFiles(program).length > 0 ? { keepPrivate: true } : {};
+}
+
 /** What the privacy gardener judges about one pattern. */
 export interface GardenerInput {
   name?: string;

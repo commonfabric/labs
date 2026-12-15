@@ -471,6 +471,25 @@ describe("pattern-history", () => {
       expect(report.version?.seq).toBe(3);
     });
 
+    it("keeps the new head private when the version it restores has a data file that may be the person's own", async () => {
+      const { deps, rollbacks } = await indexWith(entry, {
+        "ver-1": {
+          main: "/count.tsx",
+          files: [
+            { name: "/count.tsx", contents: V1 },
+            { name: "/notes.json", contents: "{}" },
+          ],
+          dataFiles: ["/notes.json"],
+        },
+      });
+
+      await rollbackEntry(entry, "1", {}, deps);
+
+      expect(rollbacks).toEqual([
+        { lineageId: "lin-1", toVersionId: "ver-1", keepPrivate: true },
+      ]);
+    });
+
     it("refuses, writing nothing anywhere, over edits no version keeps", async () => {
       const { deps, rollbacks } = await indexWith();
       await Deno.writeTextFile(entry, "export default () => 99;\n");

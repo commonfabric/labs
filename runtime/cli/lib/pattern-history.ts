@@ -27,6 +27,7 @@ import {
   type PatternIndexPublishResponse,
   type PatternIndexVersionSummary,
 } from "@commonfabric/pattern-index/client";
+import { keepPrivateFor } from "@commonfabric/pattern-index/privacy";
 import { decodeDataFile, encodeDataFile } from "@commonfabric/text/data-file";
 import { lineageForEntry, type SlotSources } from "./pattern-versions.ts";
 import { shellWord } from "./shell-quote.ts";
@@ -426,9 +427,12 @@ export async function rollbackEntry(
     await deps.writeFile(path, bytes[i]);
     written.push(relative(Deno.cwd(), path));
   }
+  // The index keeps the new head private when the version it restores was;
+  // one kept before data files were a reason to is restored private too.
   const version = target.head ? undefined : await client.rollback({
     lineageId: lineage.lineageId,
     toVersionId: target.versionId,
+    ...keepPrivateFor(restored.program),
   });
   return {
     restored: target.seq,

@@ -644,8 +644,9 @@ export async function checkpoint(
       // A piece following a system or repository pattern is not the
       // person's work, and keeps no version, as a deploy of it does not.
       ...(running.origin === undefined ? {} : { origin: running.origin }),
-      // No keepPrivate: the sharing setting covers a checkpoint as it does a
-      // deploy, and the index shares one only once it has settled.
+      // No `keepPrivate` of its own: the sharing setting covers a checkpoint
+      // as it does a deploy, one with data files that may be the person's own
+      // included, which is kept private either way.
     });
   if (options.json) {
     out(versionJson(outcome), { json: true });

@@ -3,6 +3,7 @@ import type { PatternIndexGardenerPromptResponse } from "../src/client.ts";
 import {
   type GardenerInput,
   InvalidModelAnswer,
+  keepPrivateFor,
   type ObjectGenerator,
   personalDataFiles,
   readPrivacyRewrite,
@@ -107,6 +108,16 @@ describe("privacy", () => {
 
     it("returns none for a program with no data files", () => {
       expect(personalDataFiles({})).toEqual([]);
+    });
+  });
+
+  describe("keepPrivateFor()", () => {
+    it("returns the field for a program with a personal data file, and no field for any other", () => {
+      expect(keepPrivateFor({ dataFiles: ["/notes.json"] })).toEqual({
+        keepPrivate: true,
+      });
+      expect(keepPrivateFor({ dataFiles: ["/guest.html"] })).toEqual({});
+      expect(keepPrivateFor({})).toEqual({});
     });
   });
 
