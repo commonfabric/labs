@@ -21,8 +21,9 @@ The program is [floors.rs](floors.rs), with the generator
 its own. `fill` writes the store, 1,000 messages to a transaction. `read`
 takes the read and search figures in a process that has done nothing else.
 `write` takes the write figures and leaves the store larger than it found
-it, so it runs last. [run.sh](run.sh) runs the three for one size, and is
-the script that was used with its paths made arguments. The files
+it, so it runs last. [run.sh](run.sh) runs the three for one size. It is
+the script that was used, with its paths made arguments and with a stop at
+a mode that fails, and no mode failed in these runs. The files
 `results-*.jsonl` hold every line the program printed, and after each mode
 one line that the script adds, `mode.seconds`, with the mode's wall time
 and the machine's load averages when it ended. The tables below are those
@@ -37,8 +38,9 @@ run.sh mail-floors DIR 1000000 10000 > results-1000000.jsonl
 python3 render.py results-*.jsonl
 ```
 
-The last argument is the mean length of a body in bytes, which is 7,300 to
-215,000 messages and 10,000 at 1,000,000, as the workload states.
+The last argument is the mean length of a body in bytes: 7,300 for the
+stores of 1,000 to 215,000 messages and 10,000 for the store of 1,000,000,
+as the workload states.
 
 The store is laid out as the specification lays out a space:
 
@@ -87,15 +89,30 @@ so the most frequent sender holds about one message in nine.
   by transaction size, 24,000 for the three rows that compare what is kept,
   and 5,000 for the transactions of 1,000 records. Every line it prints
   carries the size the store had when the mode started. The rates in the
-  columns for 1,000 and 10,000 messages are therefore those of a store that
-  grows to several times that size while they are taken.
+  column for 1,000 messages are therefore those of a store that grows to
+  57,000 while they are taken, and those in the column for 10,000 of one
+  that grows to 66,000.
 - The messages the `write` mode adds come from a second generator, which
-  numbers its conversations and its rare tokens from one. A message it adds
-  therefore joins a stored conversation, so its kept row is changed and
-  not created, and the token at the end of its body is one that a stored
-  message holds. The reads run before the `write` mode and see neither.
+  numbers its conversations and its rare tokens from one, and reaches
+  about 49,000 conversations. A message it adds therefore joins a stored
+  conversation wherever the store holds one of its number, so its kept row
+  is changed and not created: every added message from 100,000 messages
+  up, and about the first sixth and the first fiftieth of them in the
+  stores of 10,000 and of 1,000. The token at the end of its body is one that a
+  stored message holds. The reads run before the `write` mode and see
+  neither.
+- The first of the three changes to a row found by its key changes the
+  subject in the row and not in the text index, as a store with no text
+  index does. In the smaller stores a later change can pick the same row
+  and remove its entries by a subject that was never indexed, so the text
+  index is not a correct index of the store once the `write` mode has run.
+  Nothing reads it afterwards.
 - The counts of matching rows beside the searches for a subject's words
-  are those of the first 20 of the 100 queries that are timed.
+  are those of the first 20 of the 99 queries that are timed. In the table
+  of searches for any word they are those of the first 10 of the 20, and
+  the program compares the scores of the two rows of a pair for those 10.
+- Where fewer rows match than the 1,000 or the 10,000 newest that a row of
+  the search table names, every match is scored.
 - A store of 1,000 messages is written in one transaction, so it has no
   tenths.
 - The text is synthetic. Every body shares its paragraphs with others, so
@@ -125,9 +142,10 @@ alone where fewer were taken.
 
 ### Text search
 
-Milliseconds for a 50-row window, as median / 95th percentile where 300
-samples were taken, with the rows that match. A row of this table matches
-when it holds every word of the query, which is the default of a search.
+Milliseconds for a 50-row window, or for 1,000 rows where the row says so,
+as median / 95th percentile where 300 samples were taken, with the rows that
+match. A row of this table matches when it holds every word of the query,
+which is the default of a search.
 
 | Search, by messages stored | 1,000 | 10,000 | 100,000 | 215,000 | 1,000,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -145,9 +163,10 @@ when it holds every word of the query, which is the default of a search.
 ### A search for any of its words
 
 Milliseconds for the scores of the best rows among those that hold any word
-of the query, as the median of 20 queries. The second row of each pair
-reads the whole list of a word only where the word can change the best
-rows, and gives the same scores as the first.
+of the query, as the median of 20 queries, or of three runs of the one query
+for the frequent words. The second row of each pair reads the whole list of
+a word only where the word can change the best rows, and gives the same
+scores as the first.
 
 | Search, by messages stored | 1,000 | 10,000 | 100,000 | 215,000 | 1,000,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -161,9 +180,10 @@ rows, and gives the same scores as the first.
 ### Writes
 
 Each transaction ends with one sync that reaches stable media (`fullfsync`).
-A rate is the median of four rounds. The rounds alternate between the rows
-they compare, so that a change in the machine's load reaches each of them,
-and the result files hold every round with its number.
+A rate is the median of four rounds. Each round takes every row of a group
+once, in the same order, so the rows that are compared are spread over the
+same minutes and not taken one after another. The result files hold every
+round with its number.
 
 | Write, by messages stored | 1,000 | 10,000 | 100,000 | 215,000 | 1,000,000 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -281,47 +301,66 @@ still grows with the store, from 2 ms to 148 ms, for the reason above: FTS5
 reads each word's whole list to count its rows before it scores the first
 one. A search whose cost is to be flat needs those counts kept.
 
-**The memory of a process that searches is not bounded by the page cache.**
-The page cache is capped at 64 MiB. After the windows and lookups the
-process's resident memory is 7, 12, 50, 88, and 88 MB at the five sizes,
-which is the part of the cache it has filled and little else. A pass that
-groups every row adds nothing, because SQLite streams it through the same
-cache. After the searches the
-process holds 850 MB to 1.1 GB from 100,000 messages on.
+**The resident memory of a process that searches is several times what
+SQLite holds.** The page cache is capped at 64 MiB. After the windows and
+lookups the process's resident memory is 7, 12, 50, 88, and 88 MB at the
+five sizes, which is the part of the cache it has filled and little else. A
+pass that groups every row adds nothing, because SQLite streams it through
+the same cache. After the searches the process's resident memory is 850 MB
+to 1.1 GB from 100,000 messages on. That is not memory the searches hold.
+The read mode was run once more at 100,000 messages with one line added,
+which prints SQLite's own count of the bytes it has allocated after each
+figure. After every search that count is 81 MB, of which 64 MiB is the page
+cache, and its highest value during any ranked search is 115 MB, while the
+resident memory rises by up to 190 MB at each ranked search of many matches
+and never falls. The program itself keeps the scores of one query and
+nothing more, so the rest is pages that have been freed and that the
+system's allocator has not returned. A server whose memory is read from
+outside the process is charged for them.
 
 **The file is about 1.6 times the text.** The bodies are the text once, the
 text index is about half of it again, and the rows, five indexes, and the
 kept table are a twentieth. Nothing here holds the text a second time.
 
-**A bulk write holds the target's rate at every size, and its rate does
-not fall as one store grows.** Writing the store at 1,000 messages to a
-transaction gives 494 to 2,235 messages a second and 4.9 to 17.1 MB of text
-a second. Within the largest store, the first tenth, which is its first
-100,000 messages, was written at 624 messages a second and the last tenth
-at 619. The tenths of one store differ by up to a factor of three with no
-trend from first to last: the last tenth was written at 0.56, 0.75, 1.29,
-and 0.99 of the rate of the first, in the order of the sizes from 10,000
-up, and a tenth of the smallest of those is one transaction. The text index
-merges its segments at intervals, and the machine's load changed during the
-longer runs. The rates of the five stores differ by more than that, and the
-difference is the sitting and not the size: the store of 100,000 messages
-was written at 1,807 messages a second, and the first 100,000 messages of
-the largest store at 624, with bodies a third longer. The text index is
-most of the cost of a write: without it the rate is two to four times
-higher. One transaction of 1,000 messages takes 0.45 to 2.0 seconds, one of
-100 takes 83 to 309 ms, and one of 10 takes 17 to 58 ms. One message alone
-takes 7 to 13 ms, of which the sync is about 4.
+**A bulk write holds the target's rate at every size, and its rate varies
+between the tenths of one store with no trend.** Writing the store at 1,000
+messages to a transaction gives 494 to 2,235 messages a second and 4.9 to
+17.1 MB of text a second. Within the largest store, the first tenth, which
+is its first 100,000 messages, was written at 624 messages a second and the
+last tenth at 619. The tenths of one store differ by up to a factor of three
+with no trend from first to last: the last tenth was written at 0.56, 0.75,
+1.29, and 0.99 of the rate of the first, in the order of the sizes from
+10,000 up, and a tenth of the smallest of those is one transaction. The text
+index merges its segments at intervals, and the machine's load changed
+during the longer runs. The rates of the five stores differ by more than
+that, and the record cannot say how much of the difference is the size. The
+store of 100,000 messages was written at 1,807 messages a second in one
+sitting, and the first 100,000 messages of the largest store at 624 in the
+other, with bodies a third longer, so most of the difference is there before
+the two stores differ in size. The load and the length of a body differ
+between the columns as well. The text index is most of the cost of a write:
+without it the rate is two to four times higher. One transaction of 1,000
+messages takes 0.45 to 2.0 seconds, one of 100 takes 83 to 309 ms, and one
+of 10 takes 17 to 58 ms. One message alone takes 7 to 13 ms in the first row
+of the write table and 9 to 19 ms a transaction in the rounds, of which the
+sync is about 4.
 
 **A change to a row found by its key costs one small write, and a change to
-one searched field need not write the others' entries.** Changing one field
-of a row found by a unique index takes 7 to 14 ms, as one message does.
-Where the field is in the text index, removing that field's old entries and
-writing its new ones takes the same time to within 15%. Removing and
-writing the entries of every field of the row, the body included, takes
-2.6 to 7.6 times as long. The index has secure deletion on, as the
-specification requires, so each removal rewrites the lists it touches. One
-transaction that finds 1,000 records by key, changes 500, and creates 500
-takes 0.3 to 0.9 seconds.
+one searched field costs the row's whole text.** Changing one field of a
+row found by a unique index takes 7 to 14 ms, as one message does. Where
+the field is in the text index, the specification removes the row's entries
+with each field's text as it was and writes them again (SEARCH-16), which
+is the third row of that group: the body is tokenized twice to change a
+subject, and it takes 2.6 to 7.6 times as long as the second row. The index
+has secure deletion on, as the specification requires, so each removal
+rewrites the lists it touches. The second row removes and writes the
+entries of the changed field alone, in the same time as a change to a field
+that is not searched, to within 15%. FTS5 accepts that, and a search still
+finds the row by its other fields. FTS5's own record of the row's length
+then holds the changed field alone, so the form is open only to a design
+that keeps each field's length outside FTS5, and no requirement asks for
+it. One transaction that finds 1,000 records by key, changes 500, and
+creates 500 takes 0.3 to 0.9 seconds.
 
 **A body of 1 MiB is written in 55 to 103 ms and read back in 0.16 to
 0.24 ms.**
