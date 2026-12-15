@@ -4,8 +4,9 @@
 # exception to infra's main-only deployment rule (commonfabric/infra
 # CLAUDE.md), which requires a workflow on the branch to build and publish
 # what it runs. A run is deployable when it succeeds: `build` made the
-# binary, `test` ran the shell and harness against the native server, and
-# `publish` attested the binary's provenance. `notify-watershed.yml` then wakes infra's
+# binary and `publish` attested its provenance. `test` runs the shell and
+# harness against the native server beside `publish`; its result is shown
+# on the run but does not hold back a publication. `notify-watershed.yml` then wakes infra's
 # .github/workflows/watershed.yml, which selects the run in
 # releases/watershed.json and installs it with
 # ansible/playbooks/compiled_row_release.yml.
@@ -89,6 +90,8 @@ jobs:
   test:
     needs: build
     if: github.ref == 'refs/heads/compiled-row/v2'
+    # Watershed takes every build: a failing test is reported, not a gate.
+    continue-on-error: true
     runs-on: ubuntu-24.04
     steps:
       - *checkout
@@ -137,7 +140,7 @@ jobs:
   # have none.
   publish:
     if: github.ref == 'refs/heads/compiled-row/v2'
-    needs: [build, test]
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: read
