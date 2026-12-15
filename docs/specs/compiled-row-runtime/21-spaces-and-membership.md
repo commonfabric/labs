@@ -452,9 +452,4 @@ built as this module proposes behind a marker that names the requirement.
 - **Moving a space to another server** changes where its address
   resolves and nothing else here. The procedure is a host operation that
   [Server host](11-server-host.md#open-questions) leaves open.
-- **The message that issues a nonce.**
-  [Client and rendering](09-client-and-rendering.md#trusted-actions) says
-  the server issues a nonce for a review and names no message. SPACE-25
-  names `review` for the verbs of the space instance. One message should
-  serve a template's review as well.
 - **A limit of spaces per principal** is configuration with no default.

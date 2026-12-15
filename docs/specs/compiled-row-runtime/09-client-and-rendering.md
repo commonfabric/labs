@@ -125,7 +125,7 @@ that a reader can skip
 | `resolve`, `resolved` | Client to server, and back | A canonical address, and what it designates ([ADDR-14](18-addresses.md#resolution)) |
 | `describe`, `described` | Client to server, and back | An instance, and its interface ([READ-4](19-interface-and-reads.md#describing)) |
 | `outcome`, `settled` | Client to server, and back | A client event identifier and its target, and the event's recorded outcome or its state ([CALL-18](20-invocation-and-outcomes.md#finding-an-outcome-again)) |
-| `review`, `nonce` | Client to server, and back | A space and a reviewed verb of its space instance, and a nonce for evidence of a gesture ([SPACE-25](21-spaces-and-membership.md#the-space-instance)) |
+| `review`, `nonce` | Client to server, and back | A reviewed action of a template (CLIENT-90), or a space and a reviewed verb of its space instance ([SPACE-25](21-spaces-and-membership.md#the-space-instance)), and a nonce for evidence of a gesture |
 | `create`, `created` | Client to server, and back | A genesis, and the space it made ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) |
 
 A `subscribe` may also carry the flag `once`
@@ -550,6 +550,21 @@ recomputing the disclosure set is a row in
   Two items of a list that show the same values share a plan, a template,
   and an action node, and evidence of a gesture on one does not authorize
   the action on the other.
+- **CLIENT-90.** A client asks for the nonce of a template's reviewed
+  action (PLAN-100) with `review`, which carries the instance, the owning
+  row, the template hash, the action node, and the positions the client's
+  rows are current at. The server returns `nonce` and keeps the record of
+  CLIENT-80. A client asks when it draws the action's element or when the
+  element takes focus, so the gesture itself sends one `event`. Asking
+  ahead admits nothing the person did not see: the evidence states the
+  positions, and a disclosed value that changed after them refuses the
+  action (CLIENT-72). A nonce admits one event and lapses at the time
+  `nonce` states. The server keeps at most a configured number of unspent
+  nonces for a session and answers `busy` beyond it (CLIENT-24), and a
+  session with an `acts-for` link is sent none (IDENT-15). The shell
+  signs the evidence when the person acts on the element that the host
+  drew from the template (CLIENT-31). No code of a pattern and no guest
+  frame takes part in it.
 - **CLIENT-66.** The server verifies the signature and each covered field. It
   does not construct evidence, and no field has a default. An action with no
   evidence is refused (LABEL-25).
@@ -786,6 +801,18 @@ process, with the registered `cf-*` components.
   before the HTTP response of the first screen leaves the client at the
   later state. A subscription from a running worker receives no filled
   change list.
+- **T-CLIENT-24. A reviewed action of a template.** The compiler marks
+  the binding of a handler that a trusted-action policy names. A
+  `discloses` value that fills no hole, and an argument that reads a view
+  value outside the disclosure set, fail to compile, and a plan with the
+  mark removed is rejected by the verifier. The client sends `review`
+  when the control takes focus, and one gesture then sends one `event`.
+  The disclosed title changes after the nonce was issued: the action is
+  refused and the client is given the new title. A change to a value
+  outside the set refuses nothing. An event whose arguments name another
+  row than the nonce's record runs on the record's row. A session over
+  its bound of unspent nonces is answered `busy`, and a lapsed nonce is
+  refused after a restart.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,

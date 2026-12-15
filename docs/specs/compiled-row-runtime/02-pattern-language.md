@@ -290,7 +290,10 @@ meanings: `Confidential`, `Integrity`, `RequiresIntegrity`,
 `AnyOf`, `ExactCopy`, and the atom constructors. This module adds no policy
 semantics. What a declaration decides is the CFC specification's, and how it
 is represented and enforced is in
-[Labels and policy](08-labels-and-policy.md#policy-representation).
+[Labels and policy](08-labels-and-policy.md#policy-representation). The
+three types that say who writes a field, `WriteAuthorizedBy`,
+`TrustedActionWrite`, and `WritePolicyAnyOf`, are written as LANG-120 and
+LANG-121 say, and what they decide is §8.15 of that specification.
 
 One wrapper of a handler's event type is not a policy type. `AdmitsSender`
 states that the verb admits a principal whose role is `sender`, and
@@ -326,6 +329,69 @@ states that the verb admits a principal whose role is `sender`, and
   the workload patterns use the restrictive defaults. A default that every
   surveyed pattern overrides is recorded by the survey as a finding against
   the default.
+- **LANG-120.** Who writes a field is declared by type.
+  `WriteAuthorizedBy<T, typeof h>` declares that the handler `h` writes
+  the field and that no other code does (§8.15.1 of the CFC
+  specification). On a field of a row type it governs that field in every
+  row. On a collection it governs adding a row to it, removing one from
+  it, and moving one in it. `WritePolicyAnyOf<T, [P, Q]>` lists several
+  such policies over `unknown`, and a write is admitted when one of them
+  admits it whole. A handler names itself in its own state's types
+  through the written type of its `const` (LANG-102). A write by any
+  other handler is a compile error at the write (LANG-80), and the commit
+  check refuses it in a plan the compiler did not emit (LABEL-103).
+- **LANG-121.** `TrustedActionWrite<T, typeof h>` declares what
+  `WriteAuthorizedBy<T, typeof h>` declares, and also that a write is
+  admitted only in an event that carries evidence of a person's gesture
+  on a reviewed action of `h` (§8.15.9, CLIENT-65). It takes no name for
+  the action or for the surface (LANG-23). The action is an event binding
+  of `h` in a view (LANG-122), and the surface is the template that holds
+  the binding, which a trust statement endorses by its hash (CLIENT-70).
+  An event that another handler sends, a rule's firing, an effect's
+  response, an event from a guest frame, an event to `h` as an exported
+  verb from a tool, and an event from a session with an `acts-for` link
+  carry no such evidence, so none of them writes the field. A pattern
+  writes one handler for each act a person reviews, such as sending,
+  editing, and removing a message, and a field that several acts write
+  lists each under `WritePolicyAnyOf`. `AuthoredByCurrentUser` over such
+  a field then says that the principal's own gesture wrote it. How the
+  type names its surface is proposed, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+- **LANG-122.** An event attribute bound to a handler that a
+  `TrustedActionWrite` names is a _reviewed action_. Its element takes
+  the attribute `discloses`, an array of view values, as
+  `discloses={[state.title, member.name]}`. They are the action's
+  disclosure set: what the person has to have seen for the gesture to
+  mean what the surface says. Each disclosed value fills a hole of the
+  same template that shows it, in the same item where the action sits in
+  a list. Each argument of the binding (LANG-56) reads only the rows of
+  the lists the element sits in, values of the disclosure set, where a
+  row counts as disclosed when a field of it is, and the component's own
+  event, which is what the person entered. The state the handler is
+  applied to is bound by reference and is not an argument (LANG-111). A
+  disclosed value with no hole, and an argument that reads anything
+  else, are compile errors. An action with no `discloses` discloses
+  nothing, and its arguments are then the rows of its lists and what the
+  person entered. The rule on arguments is proposed, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+
+An invented example: a tasting room where a note is added only by a
+person's own gesture on the room's form.
+
+```text
+const addNote = handler<{ text: string }, Pick<RoomState, "notes">>(
+  ({ text }, state, { issuer }) => {
+    state.notes.push({ taster: issuer, text });
+  },
+);
+
+interface RoomState {
+  title: string;
+  notes: TrustedActionWrite<Note[], typeof addNote>;
+}
+
+<cf-submit-input discloses={[state.title]} onSubmit={addNote(state)} />
+```
 
 ### Handlers
 

@@ -255,6 +255,18 @@ struct Plan {
   `send.verb` is given an event of the reference's event type, and
   rejects a `VerbRef` as the type of a field of a row type, of an event,
   or of a parameter of a pure function.
+- **PLAN-100.** An event binding of a template is marked _reviewed_
+  exactly when the handler it names is named by a trusted-action write
+  policy of the plan (LANG-121). A reviewed binding states its disclosure
+  set as holes of the template, and states for each argument whether the
+  server computes it from rows or the person entered it (CLIENT-67). The
+  handler's entry states that it writes under evidence, and the interface
+  states it for an exported verb. The verifier computes the mark from the
+  policies and the templates and rejects a plan whose stated mark
+  differs. It also rejects a disclosed value that fills no hole, an
+  argument that reads a view value outside the disclosure set
+  (LANG-122), and a write to a field under a write policy by a handler
+  the policy does not name.
 - **PLAN-99.** An input's entry may state a wish: `space` or `home`, and
   the name of an export (DATA-91). The entry states the shape the plan
   asks for, as every input's entry does, and no instruction resolves a

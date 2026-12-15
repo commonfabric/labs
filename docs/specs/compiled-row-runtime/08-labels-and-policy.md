@@ -512,6 +512,26 @@ none (D6).
   recipient states a requirement on its input. It keeps code that is trusted
   to write from lending that trust to an untrusted supplier's choice of
   target.
+- **LABEL-103.** A field's write policy (LANG-120) is a requirement of the
+  field (LABEL-47). It names a handler by the plan that holds the handler
+  and by the handler's permanent identifier, which are the pair of
+  §8.15.1, and it does not change from one write to the next (§8.15.3).
+  An upgrade's plan states the policy again over its own handlers, and
+  adding, dropping, or changing one is a change of declared policy that
+  LABEL-86 checks. A write under a trusted-action policy (LANG-121) is
+  admitted when three things hold. The handler that writes is the one
+  the policy names. The event carries evidence that the server verified
+  (CLIENT-66) for a reviewed binding of that handler, in a template of
+  the handler's plan that a trust statement endorses (CLIENT-70). The
+  instance and the owning row in the evidence's record are the ones the
+  event runs on (CLIENT-80).
+  The commit consumes the evidence (CLIENT-69, LABEL-77), so one gesture
+  admits the writes of one event. An event that the handler sends
+  (CORE-102) is given the evidence for the handler and the destination
+  it names and for nothing else (LABEL-76), so it admits no write of
+  another handler. Under `WritePolicyAnyOf` one policy admits a write
+  whole: the gesture one policy names never admits the handler of
+  another.
 - **LABEL-49.** A requirement that depends only on the plan and on the class
   of principal is evaluated when the input is bound. A view can then disable
   an action that would always be refused. A requirement that depends on a
@@ -809,6 +829,21 @@ requirements are changed to say so when this engine implements D13.
   role, the upgrade is admitted with that issuer as its acting principal,
   and after the follow is withdrawn it is not. An event of either kind
   that is given evidence of a gesture is refused.
+- **T-LABEL-38. A write under a reviewed action.** A room declares its
+  notes `TrustedActionWrite<Note[], typeof addNote>` and binds `addNote`
+  to a control that discloses the room's title. A gesture on the control
+  commits one note. The same event is refused at commit and writes
+  nothing when it carries no evidence, evidence for a binding of another
+  handler, evidence whose record names another instance, or evidence
+  already used. It is also refused from a session with an `acts-for`
+  link, from a rule, from a tool that calls `addNote` as an exported
+  verb, and when a handler of the same module sends it. A second handler
+  that pushes onto `notes` does not compile, and a plan edited to make
+  that write is rejected by the verifier and refused at commit. With
+  `WritePolicyAnyOf` over `addNote` and `removeNote`, evidence for one
+  does not admit the other's write. A plan no trust statement endorses
+  commits no such write. An upgrade that drops the policy is refused
+  under LABEL-86.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is
@@ -989,6 +1024,8 @@ proposed.
 | Adding a member as a release | [SPACE-18](21-spaces-and-membership.md#the-space-instance) admits a `grant` only with a gesture that showed what the member will read, and treats a grant to `everyone` the same way. §3.6.5 says a new member reads existing data, and §5.3.1 says a wider audience is a new release judgment. |
 | Removing a member | SPACE-15 applies a removal at the next check and rewrites no label. Not stated in the specification. |
 | Who reads the member list | SPACE-16 gives the list and the record of its changes to owners, and gives each member its own role. Not stated. |
+| The surface a trusted-action write names | LANG-121 and LABEL-103 name the handler and no surface: the surface is any endorsed template of the handler's own plan that binds the handler, and the action is that binding. §8.15.9 has a contract that names the trusted surface and the action. |
+| The arguments of a reviewed action | LANG-122 lets an argument read the rows of the lists the action sits in, disclosed values, and what the person entered, and nothing else. §3.8.4 requires integrity of the parameters of an intent and does not say which rendered values a parameter may be computed from. |
 | The members of a home space | SPACE-13 fixes a home space's owner and admits no `reader` or `writer`. §3.6.4 says a personal space has fixed membership and also that it can be converted. |
 | The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |
 | A profile that acts as itself | IDENT-11 and IDENT-12 let a person open a session as a profile through the profile's control statement, with no access of the person's. Not stated. |
