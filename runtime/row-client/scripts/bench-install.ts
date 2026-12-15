@@ -564,10 +564,12 @@ export async function install(
     if (metadata.holes.length !== 1) {
       throw new Error("Expected the room title disclosure");
     }
+    const fields = app.lock.fields[session].active;
     chat = {
       ...metadata,
       session,
-      draft: app.lock.fields[session].active.draft,
+      draft: fields.draft,
+      editing: fields.editing,
     };
     await Deno.writeTextFile(
       creation,

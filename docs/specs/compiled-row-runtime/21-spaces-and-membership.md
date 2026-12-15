@@ -121,7 +121,7 @@ enum CreateResult {
   | --- | --- |
   | `sender` | Opening a session with the space, describing the verbs of an instance it holds an address for, and sending events. It reads its own outcomes and rows whose label names it, and nothing else |
   | `reader` | Subscriptions and reads, each decided by labels. A label clause that names the space is satisfied by `reader` or higher |
-  | `writer` | Events whose writes are decided by integrity as any write is ([LABEL-46](08-labels-and-policy.md)), including the write that makes an instance ([DATA-72](05-data-model.md)) |
+  | `writer` | Events whose writes are decided by integrity as any write is ([LABEL-46](08-labels-and-policy.md)), including the write that makes an instance ([DATA-72](05-data-model.md)), and publications of presence, which are writes of the same kind ([LABEL-106](08-labels-and-policy.md)) |
   | `owner` | Every act this specification gives to the space's owner (SPACE-12), and the verbs of SPACE-17 |
 
   A role admits a message. It never decides a read or a write that labels
@@ -203,7 +203,7 @@ struct MembershipChange {
   | --- | --- | --- |
   | `me` | The caller's role, whether it comes from the caller's own entry, and that entry's identifier (SPACE-9) | Any principal with a role, `sender` included |
   | `space` | The space's identifier, root lineage, creation time, and generation | `reader` and higher |
-  | `members` | Every entry of the member relation | Owners |
+  | `members` | Every entry of the member relation: its subject, its role, and its identifier | `reader` and higher |
   | `changes` | Every membership change (SPACE-20) | Owners |
 
   [Sharing and invitations](23-sharing-and-invitations.md) adds
@@ -275,19 +275,24 @@ struct MembershipChange {
   are rows of the space's file, written in that transaction. No part of a
   space's state is kept in a file beside it, apart from the restore journal
   that the directory keeps ([SERVER-48](11-server-host.md)).
-- **SPACE-21.** A stored plan learns nothing from the member relation
-  except through labels: a policy that names the space, and the acting
-  principal's own role where a declared policy tests it. No pattern reads
-  the list of members. A pattern that shows who is in a room keeps its own
-  rows for that, and those rows are data with the pattern's labels. Two
-  things of the relation reach a pattern, each about one principal alone.
-  A view reads the viewer's own role
-  ([LANG-125](02-pattern-language.md)). A verb declares the least role
-  that may send it an event
+- **SPACE-21.** A stored plan writes nothing of the member relation and
+  reads four things of it. A policy names the space, and a declared
+  policy tests the acting principal's own role. A verb declares the
+  least role that may send it an event
   ([SHARE-14, SHARE-23](23-sharing-and-invitations.md#sending-without-reading)).
-  A pattern's view asks the person to make a space or to change a
-  space's members through the space control, and the acts are the
-  person's own
+  A view reads the viewer's own role
+  ([LANG-125](02-pattern-language.md)). A pattern reads the list of
+  members, the rows of the `members` view, as the reader of each use
+  ([LANG-129](02-pattern-language.md)). A principal whose role is below
+  `reader` is refused the list, and in a space whose `everyone` entry is
+  `reader` or higher every principal reads it. What is read is labeled
+  with the space, as data written with no label is, so a pattern passes
+  the list on only where the space's data may go. A plan reads no other
+  view that the space instance gives owners: not `changes`, and not
+  `invitations` or `redemptions`. What a pattern keeps about a member,
+  such as a profile or a name, is rows of its own with its own labels. A
+  pattern's view asks the person to make a space or to change a space's
+  members through the space control, and the acts are the person's own
   ([CLIENT-93](09-client-and-rendering.md#trusted-actions)).
 
 ### The end of a space
@@ -408,6 +413,21 @@ struct MembershipChange {
   line's prompt commits, and its record states `terminal`. The command
   line run with its input closed sends no event. A session with an
   `acts-for` link is sent no nonce.
+- **T-SPACE-13. The member list.** A reader subscribes to `members` and
+  is sent every entry with its subject and its role, the `everyone` entry
+  and an entry with the `sender` role included. A principal whose role is
+  `sender` and a principal with no role are refused, the second in equal
+  bytes with a space that does not exist. A reader is refused `changes`,
+  `invitations`, and `redemptions`. A room's view lists `members()`: a
+  grant adds a row and a revocation removes one on the connection that
+  is open, and the member who was removed receives a `refusal` for the
+  view in that batch's frame. A rule that reads `members()` writes a row
+  of the room for each new entry with no client connected. A handler
+  that copies the list into a field that a principal outside the space
+  may read is refused. A list of rooms in ten spaces shows
+  `members(room).length` for each, and a room in a space where the
+  viewer has no role reads as `refused`. In plain evaluation the harness
+  states the entries.
 
 ## Interfaces to other modules
 
@@ -449,12 +469,20 @@ built as this module proposes behind a marker that names the requirement.
 | Adding a member as a release | SPACE-18 requires a gesture that showed what the member will read | The specification says a new member reads existing data, and also that a wider audience is a new release judgment |
 | Evidence for a verb with no template | SPACE-25 signs the verb and its arguments, and counts a terminal's prompt as a surface | The specification defines a reviewed surface as a rendered tree and has no surface for an act of the system itself |
 | Removal | SPACE-15 applies it at the next check and rewrites no label | Not stated |
-| Who reads the member list | SPACE-16 gives it to owners, and each member its own role. A pattern's view reads the viewer's own role and nothing else of the relation (LANG-125) | Not stated |
 | A deleted space | SPACE-23 makes it equal to a missing one for every principal | Not stated |
 | A home space's members | SPACE-13 fixes its owner and admits no reader or writer | The specification says a personal space has fixed membership and also that it can be converted |
 
+The owner has ruled on who reads the member list: a principal whose role
+is `reader` or higher reads it, and a pattern reads it as its reader
+(SPACE-16, SPACE-21). The record of changes stays with owners.
+
 ## Open questions
 
+- **The member list under a label of its own.** The list is read by role
+  (SPACE-16) and is labeled with the space (SPACE-21). It is to be
+  governed by a label that the Contextual Flow Control specification
+  defines, so that a space can show its members to fewer principals than
+  read its data. That label is not designed.
 - **A space whose owners have all lost their keys** cannot be
   administered. Whether the operator of the server may name a new owner,
   and what record that leaves, is the owner's to decide.
