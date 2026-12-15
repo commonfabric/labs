@@ -148,6 +148,10 @@ pub enum ItemMatch {
         /// Texts the message does not hold.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lacks: Vec<String>,
+        /// The message's images, each as the URL the request gives: for an
+        /// image sent with the request, `data:MEDIA-TYPE;base64,BYTES`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images: Option<Vec<String>>,
     },
     /// A tool call of an earlier response.
     Call {
@@ -186,15 +190,18 @@ impl ItemMatch {
                     equals,
                     contains,
                     lacks,
+                    images,
                 },
                 Item::Message {
                     role: found,
                     text: body,
+                    images: shown,
                     ..
                 },
             ) => {
                 role.as_ref().is_none_or(|role| role == found)
                     && text_matches(equals.as_deref(), contains, lacks, body)
+                    && images.as_ref().is_none_or(|images| images == shown)
             }
             (
                 Self::Call { tool, arguments },
@@ -381,6 +388,14 @@ pub struct EndpointMatch {
     /// the one before it. A condition's pointer is into the call request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Vec<Where>>,
+    /// Requests the endpoint received, each as its method and target, as
+    /// `GET /health`, and each found after the one before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<String>,
+    /// How many call requests the endpoint received under each identifier:
+    /// one number for each call, in the order its first request arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sends: Option<Vec<usize>>,
     /// Whether every request carried the endpoint's secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_authorized: Option<bool>,
@@ -404,6 +419,16 @@ pub struct ExportMatch {
     pub contains: Vec<String>,
 }
 
+/// What a caller that reads a session's events from a position receives
+/// (RUN-8): each event after the position once, in order, and no other.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CursorMatch {
+    /// How many events precede the position: the caller holds the first
+    /// `after` events and asks for the rest.
+    pub after: usize,
+}
+
 /// One expectation of a scenario.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -422,6 +447,8 @@ pub enum Expectation {
     Endpoint(EndpointMatch),
     /// Conditions on the export of the session.
     Export(ExportMatch),
+    /// What a read of the events from a position returns.
+    Cursor(CursorMatch),
 }
 
 impl Expectation {
@@ -460,6 +487,14 @@ impl Expectation {
     pub fn reads_export(&self) -> bool {
         matches!(self, Self::Export(_))
     }
+
+    /// The position the expectation reads the session's events from.
+    pub fn reads_from(&self) -> Option<usize> {
+        match self {
+            Self::Cursor(CursorMatch { after }) => Some(*after),
+            _ => None,
+        }
+    }
 }
 
 /// What one tool endpoint received in a run.
@@ -491,6 +526,10 @@ pub struct Observed {
     pub endpoints: Vec<EndpointObserved>,
     /// The export, where an expectation reads it.
     pub export: Option<Export>,
+    /// What the harness returned for a read of the session's events from
+    /// each position an expectation names, by the number of events before
+    /// the position.
+    pub cursors: BTreeMap<usize, Vec<Value>>,
 }
 
 fn holds_in_order<P, T>(patterns: &[P], items: &[T], matches: impl Fn(&P, &T) -> bool) -> usize {
@@ -729,6 +768,37 @@ fn check_endpoint(wanted: &EndpointMatch, observed: &Observed, failures: &mut Ve
         .filter(|request| request.method == "POST" && request.target == "/calls")
         .filter_map(|request| serde_json::from_slice(&request.body).ok())
         .collect();
+    let requests: Vec<String> = endpoint
+        .received
+        .iter()
+        .map(|request| format!("{} {}", request.method, request.target))
+        .collect();
+    let found = holds_in_order(&wanted.requests, &requests, |wanted, request| {
+        wanted == request
+    });
+    if found < wanted.requests.len() {
+        failures.push(format!(
+            "the endpoint `{name}` received no request `{}` after the requests before it; its \
+             requests are {requests:?}",
+            wanted.requests[found]
+        ));
+    }
+    if let Some(sends) = &wanted.sends {
+        let mut found: Vec<(&Value, usize)> = Vec::new();
+        for id in calls.iter().map(|call| &call["context"]["call"]) {
+            match found.iter_mut().find(|(seen, _)| *seen == id) {
+                Some((_, count)) => *count += 1,
+                None => found.push((id, 1)),
+            }
+        }
+        let found: Vec<usize> = found.into_iter().map(|(_, count)| count).collect();
+        if &found != sends {
+            failures.push(format!(
+                "the endpoint `{name}` received its calls' requests {found:?} times, one \
+                 number for each call, not {sends:?}"
+            ));
+        }
+    }
     let found = holds_in_order(&wanted.calls, &calls, |conditions, call| {
         all_match(conditions, call)
     });
@@ -772,6 +842,26 @@ pub fn check(expectations: &[Expectation], observed: &Observed) -> Vec<String> {
     let mut failures = Vec::new();
     for expectation in expectations {
         match expectation {
+            Expectation::Cursor(CursorMatch { after }) => {
+                let all = &observed.events;
+                match observed.cursors.get(after) {
+                    None => failures.push(format!(
+                        "the events after the first {after} were not read from the harness"
+                    )),
+                    Some(_) if *after > all.len() => failures.push(format!(
+                        "the session has {} events, and an expectation reads those after the \
+                         first {after}",
+                        all.len()
+                    )),
+                    Some(read) if read[..] != all[*after..] => failures.push(format!(
+                        "a read of the events after the first {after} returned {}, and the \
+                         session's events after them are {}",
+                        Value::Array(read.clone()),
+                        Value::Array(all[*after..].to_vec())
+                    )),
+                    Some(_) => {}
+                }
+            }
             Expectation::Requests(Count { count }) => {
                 if observed.requests.len() != *count {
                     failures.push(format!(
@@ -885,6 +975,7 @@ mod tests {
             arrived: Duration::ZERO,
             left: Some(Duration::ZERO),
             closed: None,
+            dropped: None,
         }
     }
 
@@ -917,6 +1008,7 @@ mod tests {
             ],
             endpoints: Vec::new(),
             export: None,
+            cursors: BTreeMap::new(),
         }
     }
 

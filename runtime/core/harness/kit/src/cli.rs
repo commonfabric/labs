@@ -1,13 +1,17 @@
 //! The kit's command line. `README.md` describes each command.
 
-use std::path::PathBuf;
+use std::{
+    os::unix::process::ExitStatusExt,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     binary::Binary,
-    coverage,
+    clock, coverage,
     driver::Driver,
     run::{Verdict, run},
     scenario::{Loaded, Tier, load_all, scenarios_directory},
+    sweep,
     today::Today,
 };
 
@@ -20,6 +24,13 @@ usage:
       Runs the scenarios marked as kept against today's harness.
   harness-kit run --binary PATH [NAME...]
       Runs the scenarios against the harness binary at PATH.
+  harness-kit sweep --binary PATH [NAME...]
+      Runs each scenario with no interruption, and then once for each event
+      its store held, with the harness ended after that event and started
+      again, and compares what each run produced.
+  harness-kit wrap-runsc RECORD COMMAND [ARGUMENT...]
+      Runs COMMAND and appends to RECORD one line with the times it started
+      and exited.
   harness-kit coverage
       Checks that each clause and requirement has a scenario, a stated other
       check, or an entry in the owed list.
@@ -41,10 +52,24 @@ pub struct Summary {
 /// Runs each of `scenarios` against the harness of `driver`, and writes one
 /// line for each to the standard output.
 pub fn run_all(scenarios: &[&Loaded], driver: &dyn Driver) -> Summary {
+    all_with(scenarios, driver, run)
+}
+
+/// Sweeps each of `scenarios` against the harness of `driver` (HTEST-15),
+/// and writes one line for each to the standard output.
+pub fn sweep_all(scenarios: &[&Loaded], driver: &dyn Driver) -> Summary {
+    all_with(scenarios, driver, sweep::verdict)
+}
+
+fn all_with(
+    scenarios: &[&Loaded],
+    driver: &dyn Driver,
+    verdict: impl Fn(&Loaded, &dyn Driver) -> Verdict,
+) -> Summary {
     let mut summary = Summary::default();
     for loaded in scenarios {
         let name = loaded.scenario.name.clone();
-        match run(loaded, driver) {
+        match verdict(loaded, driver) {
             Verdict::Passed => {
                 println!("passed       {name}");
                 summary.passed.push(name);
@@ -124,12 +149,17 @@ fn run_options(arguments: &[String]) -> Result<RunOptions, String> {
     })
 }
 
-fn run_command(arguments: &[String]) -> Result<bool, String> {
+fn run_command(arguments: &[String], sweeps: bool) -> Result<bool, String> {
     let RunOptions {
         harness,
         tier,
         names,
     } = run_options(arguments)?;
+    if sweeps && harness == Harness::Today {
+        // Nothing outside today's harness sees the moment it stores an
+        // event, and it has no option that ends it at one.
+        return Err("`sweep` takes `--binary PATH`".into());
+    }
     // Against today's harness, a run of a whole tier is of the scenarios
     // marked as kept (T-HTEST-7).
     let kept_only = harness == Harness::Today;
@@ -154,8 +184,27 @@ fn run_command(arguments: &[String]) -> Result<bool, String> {
             }
         })
         .collect();
-    let summary = run_all(&chosen, driver.as_ref());
+    let summary = if sweeps {
+        sweep_all(&chosen, driver.as_ref())
+    } else {
+        run_all(&chosen, driver.as_ref())
+    };
     Ok(summary.failed.is_empty() && summary.unsupported.is_empty())
+}
+
+/// Runs a command as the `runsc` wrapper, and returns its exit code. A
+/// command a signal ended has no exit code, and the wrapper returns 128 and
+/// the signal's number, as a shell does.
+fn wrap_runsc(arguments: &[String]) -> Result<i32, String> {
+    let [record, command, arguments @ ..] = arguments else {
+        return Err("`wrap-runsc` takes a record file and a command".into());
+    };
+    let status = clock::wrap(Path::new(command), arguments, Path::new(record))
+        .map_err(|error| format!("`{command}` could not be run and recorded: {error}"))?;
+    Ok(status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .expect("a command that has exited has an exit code or a signal"))
 }
 
 fn list() -> Result<bool, String> {
@@ -189,7 +238,14 @@ fn list() -> Result<bool, String> {
 /// exit code.
 pub fn main(arguments: &[String]) -> i32 {
     let result = match arguments.split_first() {
-        Some((command, rest)) if command == "run" => run_command(rest),
+        Some((command, rest)) if command == "wrap-runsc" => {
+            return wrap_runsc(rest).unwrap_or_else(|message| {
+                eprintln!("{message}");
+                2
+            });
+        }
+        Some((command, rest)) if command == "run" => run_command(rest, false),
+        Some((command, rest)) if command == "sweep" => run_command(rest, true),
         Some((command, [])) if command == "list" => list(),
         Some((command, [])) if command == "coverage" => coverage::command(),
         _ => Err(USAGE.to_owned()),
@@ -244,5 +300,46 @@ mod tests {
             assert!(options(&["--today", "--tier", tier]).is_err(), "{tier}");
         }
         assert!(options(&["--today", "--tier"]).is_err());
+    }
+
+    fn arguments(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|text| (*text).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_sweep_is_of_a_harness_binary() {
+        assert_eq!(
+            run_command(&arguments(&["--today"]), true),
+            Err("`sweep` takes `--binary PATH`".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_wrapper_returns_its_commands_exit_code_and_records_the_command() {
+        let directory = crate::temp::TempDir::new("wrap").unwrap();
+        let record = directory.path().join("runsc.jsonl");
+        let record_text = record.to_str().unwrap();
+        let code = wrap_runsc(&arguments(&[record_text, "/bin/sh", "-c", "exit 7"])).unwrap();
+        assert_eq!(code, 7);
+        let records =
+            clock::read_runsc_records(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, Some(7));
+        assert_eq!(records[0].arguments, ["-c", "exit 7"]);
+        assert!(wrap_runsc(&arguments(&[record_text])).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_wrapper_returns_128_and_the_signal_for_a_command_a_signal_ended() {
+        let directory = crate::temp::TempDir::new("wrap").unwrap();
+        let record = directory.path().join("runsc.jsonl");
+        let record_text = record.to_str().unwrap();
+        let code = wrap_runsc(&arguments(&[record_text, "/bin/sh", "-c", "kill -9 $$"])).unwrap();
+        assert_eq!(code, 128 + 9);
+        let records =
+            clock::read_runsc_records(&std::fs::read_to_string(&record).unwrap()).unwrap();
+        assert_eq!(records[0].status, None);
     }
 }

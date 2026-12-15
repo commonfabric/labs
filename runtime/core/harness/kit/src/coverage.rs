@@ -37,6 +37,10 @@ pub struct Owed {
     pub package: String,
     /// The tests of modules 26 to 29 the scenario is a part of.
     pub tests: Vec<String>,
+    /// A part of it that the kit cannot state yet, with what the kit or the
+    /// records crate lacks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<String>,
 }
 
 /// One stated other check.
@@ -349,6 +353,10 @@ pub fn command() -> Result<bool, String> {
     );
     by_package(&report.owed_only);
     println!("stated other check:                {}", report.other);
+    println!("owed entries with a part the kit cannot state yet:");
+    for entry in inputs.owed.iter().filter(|entry| entry.rest.is_some()) {
+        println!("    {}", entry.id);
+    }
     println!("scenarios of behavior the design changes (T-HTEST-7):");
     for scenario in inputs.scenarios.iter().filter(|scenario| !scenario.kept) {
         println!("    {}: {}", scenario.name, scenario.changed_by.join(", "));
@@ -377,6 +385,7 @@ mod tests {
             id: id.into(),
             package: "H.5".into(),
             tests: vec!["T-AGENT-3".into()],
+            rest: None,
         }
     }
 

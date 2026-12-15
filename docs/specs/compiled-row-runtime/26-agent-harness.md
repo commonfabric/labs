@@ -415,11 +415,13 @@ model never sees an address.
   providers are opened for it from its own snapshot, and it shares no provider
   instance, no engine session, and no terminal with its parent. Its tools are
   the profile's, and may include tools its parent does not have: the class of
-  the `delegate` call bounds what they may do (AGENT-55). Its limits, its
-  mounts, and its enforcement mode are the profile's and never wider than its
-  parent's: a profile that names a child profile wider than itself in any of the
-  three refuses the session when it opens (RUN-14). Its working directory is a
-  root its profile names inside its own mounts (AH-CONT-6). Its ceiling is its
+  the `delegate` call bounds what they may do (AGENT-55). The network those
+  tools need may be wider than its parent's too, and each call that leaves the
+  deployment is tested under AGENT-56. Its limits, its mounts, and its
+  enforcement mode are the profile's and never wider than its parent's: a
+  profile that names a child profile wider than itself in any of the three
+  refuses the session when it opens (RUN-14). Its working directory is a root
+  its profile names inside its own mounts (AH-CONT-6). Its ceiling is its
   profile's, and the kernel tests that it is within its parent's. A child whose
   profile fails that test is not started (AH-CFC-12, AH-CFC-12a).
 - **AGENT-40.** A child holds the handles its parent names in the call that

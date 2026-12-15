@@ -71,7 +71,8 @@
     "package": "H.5",
     "tests": [
       "T-RUN-15"
-    ]
+    ],
+    "rest": "A receipt in the record of the call that supplied it. An outcome of the records crate has no member for a receipt, so an endpoint of the kit cannot supply one."
   },
   {
     "id": "AGENT-16",
@@ -86,7 +87,8 @@
     "tests": [
       "T-AGENT-16",
       "T-AGENT-12"
-    ]
+    ],
+    "rest": "A run whose last attempt is a response with no text and no call fails with a class of its own. The limits of the records crate do not state the number of attempts, so a script cannot hold one step for each."
   },
   {
     "id": "AGENT-18",
@@ -103,7 +105,8 @@
     "tests": [
       "T-AGENT-18",
       "T-AGENT-19"
-    ]
+    ],
+    "rest": "Every part of it. The scripted gateway has no reply for the request by which an adapter reports a model's context size, and no module states the wire form of a model service's own compaction. Today's harness drops the prompt parts before a compaction item of the Responses format, which AGENT-19 changes."
   },
   {
     "id": "AGENT-20",
@@ -160,7 +163,8 @@
     "package": "H.5",
     "tests": [
       "T-AGENT-5"
-    ]
+    ],
+    "rest": "A withheld outcome's handle passed to a tool. The fixed text of a withheld view is not in the records crate, so a script's capture cannot say where in the output the handle stands."
   },
   {
     "id": "AGENT-28",
@@ -281,7 +285,8 @@
     "package": "H.5",
     "tests": [
       "T-AGENT-10"
-    ]
+    ],
+    "rest": "A result a child supplies with `submit_result` that fails its schema. The input of `submit_result` is not a record of the records crate yet. The scenarios state a child that ends with a message in place of the result."
   },
   {
     "id": "AGENT-43",
@@ -320,7 +325,8 @@
     "tests": [
       "T-AGENT-12",
       "T-RUN-5"
-    ]
+    ],
+    "rest": "A repeatable call is sent again only while the time its descriptor states for repeating has not passed, and a resume refuses a configuration that differs from the snapshot and a log that is incomplete. No action of a scenario makes the kit's endpoint forget a call, and none edits a stored snapshot or log."
   },
   {
     "id": "AGENT-48",
@@ -1294,7 +1300,8 @@
       "T-TOOL-15",
       "T-AGENT-10",
       "T-RUN-14"
-    ]
+    ],
+    "rest": "A sandbox provider's entry that names no runtime refuses the session. The runtime is named in the provider's entry, whose settings the sandbox provider's package defines, so the scenario is that package's. Today's harness refuses every request when no runtime is named."
   },
   {
     "id": "TOOL-22",

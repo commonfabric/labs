@@ -1,0 +1,102 @@
+{
+  "title": "Under an enforcing mode a session whose profile has an unvouched provider with no default label is refused when it is opened",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "TOOL-8",
+      "AGENT-33"
+    ],
+    "does": "Has no tool endpoint and no trust kind: every tool is the harness's own."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "TOOL-8"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "enforcement": "enforce-explicit",
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "unvouched",
+          "required": true,
+          "tools": [
+            "list_flavors"
+          ]
+        }
+      ]
+    }
+  },
+  "open": {
+    "refused": true
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "kit-endpoint-secret",
+        "tools": [
+          {
+            "name": "list_flavors",
+            "title": "list_flavors",
+            "description": "The kit's tool list_flavors.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service"
+          }
+        ],
+        "calls": [
+          {
+            "tool": "list_flavors",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "rye, spelt"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": []
+  },
+  "actions": [],
+  "expect": [
+    {
+      "requests": {
+        "count": 0
+      }
+    }
+  ]
+}

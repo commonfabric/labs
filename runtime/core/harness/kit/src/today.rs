@@ -28,6 +28,7 @@
 //! sandbox is of the second tier and does not run through this adapter.
 
 use std::{
+    collections::BTreeMap,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
@@ -37,10 +38,11 @@ use std::{
 };
 
 use harness_records::{
-    ContextReplacement, EnforcementMode, LoopTool, NetworkPosture, Profile, PromptRole,
-    ProviderSource,
+    ContextReplacement, EnforcementMode, LoopTool, NetworkPosture, Profile, ProfileOwed,
+    PromptRole, ProviderSource,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     driver::{Accepted, Driver, DriverError, Session, Setup},
@@ -122,7 +124,38 @@ fn enforcement(mode: EnforcementMode) -> &'static str {
 /// The parameters of `start_session` that state the profile, or the first
 /// member of the profile today's harness cannot be given. `base` is the
 /// kit's base profile.
-fn policy_of(profile: &Profile, base: &Profile, names: NameTable) -> Result<Value, DriverError> {
+fn policy_of(
+    profile: &Profile,
+    base: &Profile,
+    names: NameTable,
+    profiles: &BTreeMap<String, Profile>,
+) -> Result<Value, DriverError> {
+    // Today's harness holds its child profiles itself. The kit states the
+    // one named `default` as `scenarios/profiles/child.json`, and a child of
+    // today's harness runs under its parent's enforcement mode. A scenario
+    // that states another child would run with today's own.
+    for name in &profile.child_profiles {
+        let mut child = crate::scenario::kit_child_profile().map_err(failed)?;
+        child.enforcement = profile.enforcement;
+        let same = |stated: &Profile| {
+            // A child of today's harness returns its last message, checked
+            // against a schema its parent's call states (`adapt_call`), and
+            // is reminded of nothing. So a child may owe one result, with no
+            // reminder.
+            let mut stated = stated.clone();
+            if returned_schema(&stated).is_some() && stated.owed_reminders == Some(0) {
+                stated.owes.clear();
+                stated.owed_reminders = None;
+            }
+            serde_json::to_value(&stated).ok() == serde_json::to_value(&child).ok()
+        };
+        if name.as_str() != "default" || !profiles.get(name.as_str()).is_some_and(same) {
+            return unsupported(
+                "a child profile other than `default` as `scenarios/profiles/child.json` states \
+                 it, with its parent's enforcement mode",
+            );
+        }
+    }
     if profile.instructions.is_some() {
         return unsupported("a profile's instructions");
     }
@@ -205,6 +238,15 @@ fn policy_of(profile: &Profile, base: &Profile, names: NameTable) -> Result<Valu
     }))
 }
 
+/// The schema of the one result a profile says its run owes, where it owes
+/// that and nothing else.
+fn returned_schema(profile: &Profile) -> Option<&Value> {
+    match &profile.owes[..] {
+        [ProfileOwed::Result { schema }] => Some(schema),
+        _ => None,
+    }
+}
+
 /// Translates one event of the chat service. Returns nothing for an event
 /// with no counterpart in the control protocol.
 fn translate(event: &Value, names: NameTable) -> Option<Value> {
@@ -247,10 +289,21 @@ fn translate(event: &Value, names: NameTable) -> Option<Value> {
             "cache_write": event.pointer("/usage/cacheWriteTokens"),
             "reasoning": event.pointer("/usage/reasoningTokens"),
         } } } }),
-        "turn_completed" => json!({ "kind": "run-completed", "body": { "report": { "outcome": {
-            "state": "completed",
-            "message": text("/finalText"),
-        } } } }),
+        // The usage of a completed turn is the total over the turn's own
+        // model requests and its children's. Today's chat service sends no
+        // figure without the children.
+        "turn_completed" => json!({ "kind": "run-completed", "body": { "report": {
+            "outcome": { "state": "completed", "message": text("/finalText") },
+            "usage": event.get("usage").map(|usage| json!({ "with_children": {
+                "tokens": [{ "tokens": {
+                    "input": usage.get("inputTokens"),
+                    "output": usage.get("outputTokens"),
+                    "cache_read": usage.get("cachedInputTokens"),
+                    "cache_write": usage.get("cacheWriteTokens"),
+                    "reasoning": usage.get("reasoningTokens"),
+                } }],
+            } })),
+        } } }),
         "turn_failed" => json!({ "kind": "run-failed", "body": { "report": { "outcome": {
             "state": "failed",
             "failure": { "message": text("/error/message") },
@@ -373,13 +426,29 @@ impl Driver for Today {
         ]
     }
 
+    fn adapt_call(&self, tool: &str, input: &mut Value, profiles: &BTreeMap<String, Profile>) {
+        // Today's harness checks a child's return against the schema its
+        // parent's `delegate_task` call states. This design takes the schema
+        // from the result the child's profile owes (AGENT-42).
+        if tool != "delegate" {
+            return;
+        }
+        let name = text_of(input, "/profile").unwrap_or("default");
+        let schema = profiles.get(name).and_then(returned_schema).cloned();
+        if let (Some(schema), Some(input)) = (schema, input.as_object_mut()) {
+            input.insert("returnSchema".into(), schema);
+        }
+    }
+
     fn start(&self, setup: &Setup<'_>) -> Result<Box<dyn Session>, DriverError> {
         let names = self.names();
         let profile = setup.profile;
         let base = crate::scenario::kit_base_profile().map_err(failed)?;
-        let policy = policy_of(profile, &base, names)?;
+        let policy = policy_of(profile, &base, names, setup.profiles)?;
         let model = profile.model.model.clone();
-        if format_of_model(&model) != setup.format {
+        // A session with no model is refused before any request, so the
+        // format of its requests states nothing.
+        if !model.trim().is_empty() && format_of_model(&model) != setup.format {
             return unsupported(format!(
                 "the format `{}` for a model named `{model}`: today's harness chooses the \
                  format by the model's name",
@@ -599,7 +668,10 @@ impl TodaySession {
         });
         match self.request("start_session", params)? {
             Ok(_) => Ok(()),
-            Err(error) => Err(failed(format!("`start_session` was refused: {error}"))),
+            Err(error) => Err(DriverError::Refused {
+                class: text_of(&error, "/code").unwrap_or_default().to_owned(),
+                message: text_of(&error, "/message").unwrap_or_default().to_owned(),
+            }),
         }
     }
 
@@ -629,11 +701,33 @@ impl TodaySession {
 
     /// The parameters of `start_turn` for these parts.
     fn turn_params(&self, parts: &[Part], turn: &str) -> Result<Value, DriverError> {
-        let [part] = parts else {
-            return unsupported("a turn of more or fewer than one prompt part");
+        // The chat service takes one text and a list of images for a
+        // turn, with one binding for all of it.
+        let (images, texts): (Vec<&Part>, Vec<&Part>) =
+            parts.iter().partition(|part| part.image.is_some());
+        let [part] = texts[..] else {
+            return unsupported("a turn of more or fewer than one prompt part that is text");
         };
-        if part.label.is_some() {
+        if parts.iter().any(|part| part.label.is_some()) {
             return unsupported("a prompt part's label");
+        }
+        if images.iter().any(|image| image.evidence.is_some()) {
+            return unsupported("evidence for a prompt part that is an image");
+        }
+        let mut attachments = Vec::new();
+        for image in images.iter().filter_map(|part| part.image.as_ref()) {
+            let path = self.workspace.join(&image.file);
+            let bytes = std::fs::read(&path)
+                .map_err(|error| failed(format!("the image `{}`: {error}", image.file)))?;
+            attachments.push(json!({
+                "type": "cf-harness.image-attachment",
+                "hostPath": path,
+                "mediaType": image.media_type,
+                "bytes": bytes.len(),
+                // The records crate states a digest's form and computes none.
+                // Once it has `Digest::of`, the kit takes the digest from it.
+                "digest": format!("sha256:{:x}", Sha256::digest(&bytes)),
+            }));
         }
         let role = match part.role {
             PromptRole::DirectCommand => "direct-command",
@@ -642,7 +736,7 @@ impl TodaySession {
         };
         let mut policy = self.policy.clone();
         match &part.evidence {
-            Some(Evidence::Kit { subject }) => {
+            Some(Evidence::Kit { subject, .. }) => {
                 policy["promptSlot"] = json!({
                     "type": PROMPT_SLOT_BOUND,
                     "source": "harness-kit",
@@ -661,10 +755,14 @@ impl TodaySession {
             }
             None => {}
         }
+        let mut input = json!({ "text": part.text });
+        if !attachments.is_empty() {
+            input["imageAttachments"] = Value::Array(attachments);
+        }
         Ok(json!({
             "sessionId": SESSION,
             "turnId": turn,
-            "input": { "text": part.text },
+            "input": input,
             "policy": policy,
         }))
     }
@@ -791,6 +889,47 @@ impl Session for TodaySession {
         Ok(events)
     }
 
+    fn events_from(&mut self, after: usize) -> Result<Vec<Value>, DriverError> {
+        if !self.earlier.is_empty() {
+            return unsupported("reading events from a position after a restart");
+        }
+        // The chat service numbers every event it sends, and the kit's
+        // events are those with a counterpart. The position after the first
+        // `after` of the kit's events is the number of the last of them.
+        let sequence = match after.checked_sub(1) {
+            None => Some(0),
+            Some(last) => {
+                let lines = self.process.shared.lock();
+                lines
+                    .received
+                    .iter()
+                    .filter(|line| text_of(line, "/type") == Some("cf-harness.chat.event"))
+                    .filter(|line| {
+                        line.get("event")
+                            .is_some_and(|event| translate(event, self.names).is_some())
+                    })
+                    .nth(last)
+                    .and_then(|line| line.get("sequence")?.as_u64())
+            }
+        };
+        let Some(sequence) = sequence else {
+            return Ok(Vec::new());
+        };
+        let params = json!({ "sessionId": SESSION, "afterSequence": sequence });
+        let listed = match self.request("list_events", params)? {
+            Ok(listed) => listed,
+            Err(error) => return Err(failed(format!("`list_events` was refused: {error}"))),
+        };
+        let events = listed
+            .get("events")
+            .and_then(Value::as_array)
+            .ok_or_else(|| failed("`list_events` returned no list of events"))?;
+        Ok(events
+            .iter()
+            .filter_map(|envelope| translate(envelope.get("event")?, self.names))
+            .collect())
+    }
+
     fn export(&mut self) -> Result<Export, DriverError> {
         unsupported("an export of the session: the chat service has no such request")
     }
@@ -876,7 +1015,7 @@ mod tests {
             let mut profile = serde_json::to_value(&base).unwrap();
             change(&mut profile);
             let profile: Profile = serde_json::from_value(profile).unwrap();
-            policy_of(&profile, &base, names)
+            policy_of(&profile, &base, names, &BTreeMap::new())
         };
         assert!(changed(&|_| {}).is_ok());
         assert!(changed(&|profile| profile["limits"]["model_requests"] = json!(3)).is_ok());
@@ -910,5 +1049,38 @@ mod tests {
     fn the_format_follows_the_models_name() {
         assert_eq!(format_of_model("gpt-kit"), WireFormat::Responses);
         assert_eq!(format_of_model("kit-chat"), WireFormat::ChatCompletions);
+    }
+
+    #[test]
+    fn a_delegate_call_states_the_schema_of_the_result_its_child_profile_owes() {
+        let schema = json!({ "type": "object", "required": ["word"] });
+        let mut owing = crate::scenario::kit_child_profile().unwrap();
+        owing.owes = vec![ProfileOwed::Result {
+            schema: schema.clone(),
+        }];
+        let profiles = BTreeMap::from([
+            ("default".to_owned(), owing),
+            (
+                "plain".to_owned(),
+                crate::scenario::kit_child_profile().unwrap(),
+            ),
+        ]);
+        let today = Today::in_this_checkout();
+        let adapted = |tool: &str, mut input: Value| {
+            today.adapt_call(tool, &mut input, &profiles);
+            input
+        };
+        assert_eq!(
+            adapted("delegate", json!({ "goal": "Look." })),
+            json!({ "goal": "Look.", "returnSchema": schema })
+        );
+        assert_eq!(
+            adapted("delegate", json!({ "goal": "Look.", "profile": "plain" })),
+            json!({ "goal": "Look.", "profile": "plain" })
+        );
+        assert_eq!(
+            adapted("finish", json!({ "message": "Done." })),
+            json!({ "message": "Done." })
+        );
     }
 }

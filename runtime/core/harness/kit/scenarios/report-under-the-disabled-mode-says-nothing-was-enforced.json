@@ -1,0 +1,164 @@
+{
+  "title": "The report of a run under the mode `disabled` states the mode and that nothing was enforced",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-33"
+    ],
+    "does": "Sends a caller no mode with the end of the turn."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-14"
+    ],
+    "requirements": [
+      "AGENT-33"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "default"
+      ],
+      "enforcement": "disabled"
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "default": {
+        "base": "child",
+        "merge": {
+          "enforcement": "disabled"
+        }
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Look up the word.",
+                  "profile": "default"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The answer is rye."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The child says rye."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Delegate the lookup."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "holds": [
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "Look up the word."
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "delegate"
+            }
+          },
+          {
+            "output": {
+              "tool": "delegate"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "The child says rye."
+        }
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "run-completed",
+            "where": [
+              {
+                "pointer": "/body/report/mode",
+                "equals": "disabled"
+              },
+              {
+                "pointer": "/body/report/reduced_assurance/0/reason",
+                "equals": "mode"
+              },
+              {
+                "pointer": "/body/report/reduced_assurance/0/mode",
+                "equals": "disabled"
+              }
+            ]
+          }
+        ],
+        "lacks": [
+          {
+            "kind": "decision"
+          }
+        ]
+      }
+    }
+  ]
+}

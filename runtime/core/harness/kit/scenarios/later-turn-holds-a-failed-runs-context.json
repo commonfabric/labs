@@ -1,0 +1,133 @@
+{
+  "title": "The context a later turn starts with holds the prompt, the response, and the outcome of an earlier run that failed",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-49"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {
+                  "word": "rye"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "status": {
+            "code": 400,
+            "body": {
+              "error": {
+                "message": "The request is malformed.",
+                "type": "invalid_request_error"
+              }
+            }
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Second turn."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Use the bread tool."
+          }
+        ]
+      }
+    },
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Go on."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "run": {
+        "number": 1,
+        "state": "failed"
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "holds": [
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "Use the bread tool."
+              ]
+            }
+          },
+          {
+            "call": {
+              "tool": "no_such_tool"
+            }
+          },
+          {
+            "output": {
+              "tool": "no_such_tool"
+            }
+          },
+          {
+            "message": {
+              "role": "user",
+              "contains": [
+                "Go on."
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "number": 2,
+        "state": "completed",
+        "message": {
+          "equals": "Second turn."
+        }
+      }
+    }
+  ]
+}

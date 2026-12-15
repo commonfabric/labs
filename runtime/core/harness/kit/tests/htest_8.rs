@@ -16,7 +16,10 @@ fn htest_8_the_kit_depends_on_the_records_crate_and_no_other_crate_of_the_tree()
         .filter_map(|line| line.split('=').next())
         .map(str::trim)
         .collect();
-    assert_eq!(dependencies, ["harness-records", "serde", "serde_json"]);
+    assert_eq!(
+        dependencies,
+        ["harness-records", "base64", "serde", "serde_json", "sha2"]
+    );
     let paths: Vec<&str> = manifest
         .lines()
         .filter(|line| line.contains("path = \"../"))
