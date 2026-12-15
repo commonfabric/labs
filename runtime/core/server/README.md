@@ -140,6 +140,15 @@ while the request was served, and under `writer` the `rows_read`, `pages_read`,
 space's writer connection. A line holds counts only. The setting has no field in
 the configuration file and is read once at startup.
 
+Set `CF_ROW_CHECK_LOADS` to any value to check that a read loads everything its
+result depends on. A read of a row client loads only the relations its view
+reads. With the setting, the server computes each such read a second time from
+every relation of the instance, and panics with both results when the rows and
+labels it would send, the positions, the read's dependencies or the bound it
+would state differ. Every read then costs a load of the whole instance, so the
+setting is for tests and for diagnosis. It has no field in the configuration
+file and is read once at startup.
+
 For a reverse proxy, terminate TLS at the proxy and set `CF_ROW_AUTHORITY` to
 the authority used in the signed exchange. For a loopback development proxy an
 exact origin such as `https://example.ts.net:8090` can be supplied with

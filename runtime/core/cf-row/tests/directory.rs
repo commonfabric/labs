@@ -67,6 +67,17 @@ impl Server {
     }
 
     fn with_mode(deployment: u8, policy: Value, mode: &str) -> Self {
+        Self::launch_mode(Self::deployed(deployment, policy), deployment, mode)
+    }
+
+    /// A server that computes each read a second time from every relation
+    /// and ends on a difference.
+    fn checking_loads() -> Self {
+        let dir = Self::deployed(9, json!({}));
+        Self::launch_with(dir, 9, "in-process", &[("CF_ROW_CHECK_LOADS", "1")])
+    }
+
+    fn deployed(deployment: u8, policy: Value) -> TempDir {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::create_dir(root.join("public")).unwrap();
@@ -83,13 +94,17 @@ impl Server {
             "data_dir": root, "server": did(deployment)
         });
         fs::write(root.join("config.json"), config.to_string()).unwrap();
-        Self::launch_mode(dir, deployment, mode)
+        dir
     }
     fn launch(dir: TempDir, deployment: u8) -> Self {
         Self::launch_mode(dir, deployment, "in-process")
     }
 
     fn launch_mode(dir: TempDir, deployment: u8, mode: &str) -> Self {
+        Self::launch_with(dir, deployment, mode, &[])
+    }
+
+    fn launch_with(dir: TempDir, deployment: u8, mode: &str, settings: &[(&str, &str)]) -> Self {
         let root = dir.path();
         let process = Process(
             Command::new(binary())
@@ -99,6 +114,7 @@ impl Server {
                 .env("TOKIO_WORKER_THREADS", "2")
                 .env("CF_ROW_SIGNING_SEED_FILE", root.join("seed"))
                 .env("CF_ROW_WORK_LOG", root.join("work.jsonl"))
+                .envs(settings.iter().copied())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -1924,6 +1940,36 @@ fn a_request_reads_only_the_relations_it_names() {
     );
     // The counter does see the collection: a read that names it loads it.
     assert!(large.2 >= small.2 + 2_500, "{small:?} {large:?}");
+}
+
+/// With `CF_ROW_CHECK_LOADS` a read is computed from the relations its view
+/// reads and again from every relation, and the server panics where the two
+/// differ.
+#[test]
+fn a_checked_read_loads_every_relation_and_answers_the_same() {
+    let s = Server::checking_loads();
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    fs::write(s.dir.path().join("main.tsx"), APART).unwrap();
+    let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let read = |name: &str| scalar(&s.ok(&["read", &format!("{app}/{name}")])).clone();
+    let reply = call(&s, &format!("{app}/rename"), json!({"0": "kept"}));
+    assert_eq!(reply["status"], "committed", "{reply}");
+    for _ in 0..2 {
+        let reply = call(&s, &format!("{app}/fill"), titles(500, 8));
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
+    let mut note = Value::Null;
+    let rows = rows_read(&s, "subscribe", || note = read("note"));
+    assert_eq!(note, json!("kept"));
+    // The view reads the scalar. The second computation loads the
+    // collection too.
+    assert!(rows >= 1_000, "{rows}");
+    assert_eq!(read("count").as_f64().unwrap() as usize, 1_000);
 }
 
 /// STORE-13 and STORE-49: admission costs no sync of its own, and the writer

@@ -183,28 +183,125 @@ impl Read {
                 self.instance,
             )?);
         }
+        let skip = installed.plan.queries[&installed.plan.views[&self.slot].query].row_set_mode
+            == commonfabric_core_ir::plan::RowSetMode::Skip;
+        let mut limit = self.limit;
+        let computed = live
+            .projection_of(
+                peer,
+                self.instance,
+                &installed,
+                skip,
+                super::reads::view(&installed.plan, self.slot),
+            )
+            .and_then(|projection| {
+                self.compute(
+                    live, peer, demand, sub, &installed, &verified, projection, delta, &mut limit,
+                )
+            });
+        if check_loads() {
+            let mut whole_limit = self.limit;
+            let whole = live
+                .projection(peer, self.instance, &installed, skip)
+                .and_then(|projection| {
+                    self.compute(
+                        live,
+                        peer,
+                        demand,
+                        sub,
+                        &installed,
+                        &verified,
+                        projection,
+                        delta,
+                        &mut whole_limit,
+                    )
+                });
+            let named = computed.as_ref().map(Computed::sent);
+            let whole = whole.as_ref().map(Computed::sent);
+            // A refused read states its bound only where the session may
+            // be shown every row the evaluation was given. The relations the
+            // view reads can pass that test where the whole instance does
+            // not, because the rows withheld from the session are all in
+            // relations the view does not read. The bound is then stated
+            // from the first load and not from the second.
+            let stated_only_here =
+                named.is_none() && whole.is_none() && limit.is_some() && whole_limit.is_none();
+            assert!(
+                stated_only_here || (&named, &limit) == (&whole, &whole_limit),
+                "CF_ROW_CHECK_LOADS: view {} of instance {} differs between the relations it \
+                 reads and every relation.\nread relations: {named:?} bound {limit:?}\nevery \
+                 relation: {whole:?} bound {whole_limit:?}",
+                self.slot.0,
+                crate::auth::hex(&self.instance),
+            );
+        }
+        self.limit = limit;
+        let Computed {
+            mut bytes,
+            next,
+            mut positions,
+            dependencies,
+        } = computed?;
+        let view = self.slot;
+        let count = &demand.window.count;
+        if let Some(delivery) = &mut self.delivery {
+            if delta {
+                delivery.count = *count;
+            }
+            delivery.release(sub, &mut positions, &mut bytes, delta, tables)?;
+        } else {
+            let (projected, more) = commonfabric_core_abi::describe::project_rows(
+                &bytes,
+                delta,
+                view.0,
+                &[0, 1, 2].into(),
+                *count,
+            )?;
+            bytes = projected;
+            positions.user = None;
+            tables.identifiers.extend(sub.to_le_bytes());
+            tables.identifiers.extend(self.instance);
+            tables.identifiers.extend(self.hash.0);
+            tables.identifiers.extend(view.0.to_le_bytes());
+            tables.identifiers.push(more.into());
+        }
+        self.dependencies = dependencies;
+        self.positions = positions;
+        self.recipient = next;
+        Some(bytes)
+    }
+
+    /// Evaluates the view over one projection and checks what the recipient
+    /// may be sent. `limit` receives the bound a refused evaluation reached,
+    /// where this session may be told it.
+    #[allow(clippy::too_many_arguments)]
+    fn compute(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        demand: &Demand,
+        sub: u32,
+        installed: &InstancePlan,
+        verified: &commonfabric_core_verify::VerifiedPlan<'_>,
+        projection: Projection,
+        delta: bool,
+        limit: &mut Option<(call::Limit, u64)>,
+    ) -> Option<Computed> {
         let Projection {
             mut policy,
             session,
             world,
             mut labels,
-            mut positions,
+            positions,
             dependencies,
             classes,
             ..
-        } = live.projection_of(
-            peer,
-            self.instance,
-            &installed,
-            installed.plan.queries[&installed.plan.views[&self.slot].query].row_set_mode
-                == commonfabric_core_ir::plan::RowSetMode::Skip,
-            super::reads::view(&installed.plan, self.slot),
-        )?;
+        } = projection;
         let (caller, display) = policy.session(&session, 0, &labels).ok()?;
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let eval = Evaluator::new(
-            &verified,
+            verified,
             &world,
             &caller,
             &live.application.identity,
@@ -235,7 +332,7 @@ impl Read {
             window: window.clone(),
         };
         let template = installed.plan.views[&view].template.is_some();
-        self.limit = None;
+        *limit = None;
         let image = match super::ui::view_image(
             &installed.plan,
             &subscription,
@@ -245,10 +342,10 @@ impl Read {
             template,
         ) {
             Ok(image) => image,
-            Err(limit) => {
+            Err(reached) => {
                 // The session learns the bound only where it may be shown
                 // every row the evaluation was given.
-                if limit.is_some()
+                if reached.is_some()
                     && world.rows.iter().all(|(_, row)| {
                         row.fields
                             .values()
@@ -257,7 +354,7 @@ impl Read {
                             .all(|label| labels.can_access_id(&display, label) == Ok(true))
                     })
                 {
-                    self.limit = limit;
+                    *limit = reached;
                 }
                 return None;
             }
@@ -292,11 +389,11 @@ impl Read {
             .map(|id| Some((id, super::ui::portable(classes.class_shape(id)?)?)))
             .collect::<Option<Vec<_>>>()?;
         let release = Release {
-            plan: &verified,
+            plan: verified,
             session: &session,
             policy: &policy,
         };
-        let (mut bytes, next) = if delta {
+        let (bytes, next) = if delta {
             let edits = views::diff(self.recipient.views(sub)?, &image);
             let frame = client::Frame {
                 sequence: 1,
@@ -358,30 +455,35 @@ impl Read {
             next.admit(&checked).ok()?;
             (f.rows, next)
         };
-        if let Some(delivery) = &mut self.delivery {
-            if delta {
-                delivery.count = *count;
-            }
-            delivery.release(sub, &mut positions, &mut bytes, delta, tables)?;
-        } else {
-            let (projected, more) = commonfabric_core_abi::describe::project_rows(
-                &bytes,
-                delta,
-                view.0,
-                &[0, 1, 2].into(),
-                *count,
-            )?;
-            bytes = projected;
-            positions.user = None;
-            tables.identifiers.extend(sub.to_le_bytes());
-            tables.identifiers.extend(self.instance);
-            tables.identifiers.extend(self.hash.0);
-            tables.identifiers.extend(view.0.to_le_bytes());
-            tables.identifiers.push(more.into());
-        }
-        self.dependencies = dependencies;
-        self.positions = positions;
-        self.recipient = next;
-        Some(bytes)
+        Some(Computed {
+            bytes,
+            next,
+            positions,
+            dependencies,
+        })
     }
+}
+
+/// What one release computed from a projection.
+struct Computed {
+    /// The rows or the delta as the recipient decodes them, with their
+    /// labels.
+    bytes: Vec<u8>,
+    next: Recipient,
+    positions: Positions,
+    dependencies: std::collections::BTreeSet<[u8; 32]>,
+}
+
+impl Computed {
+    /// The parts a client or a later release can observe.
+    fn sent(&self) -> (&[u8], Positions, &std::collections::BTreeSet<[u8; 32]>) {
+        (&self.bytes, self.positions, &self.dependencies)
+    }
+}
+
+/// Whether `CF_ROW_CHECK_LOADS` asks each read to be computed a second time
+/// from every relation and compared.
+fn check_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CF_ROW_CHECK_LOADS").is_some())
 }
