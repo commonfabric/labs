@@ -611,7 +611,7 @@ fn string_replace_enforces_the_scalar_result_size_on_every_substitution() {
                 source: ValueId(0),
                 needle: ValueId(1),
                 replacement: ValueId(2),
-                all: false,
+                all: true,
             },
         )],
         Exit::Return(ValueId(3)),
@@ -630,12 +630,16 @@ fn string_replace_enforces_the_scalar_result_size_on_every_substitution() {
             }),
         ),
     ] {
+        let mut input = vec![97; size / 2];
+        if size % 2 == 1 {
+            input.push(98);
+        }
         let args = [
-            labeled(Value::String(vec![0xd800; size - 1]), 1),
-            labeled(Value::String(Vec::new()), 2),
-            labeled(Value::String(vec![0xd800]), 4),
+            labeled(Value::String(input), 1),
+            labeled(Value::String(vec![97]), 2),
+            labeled(Value::String(vec![0xd800; 2]), 4),
         ];
-        let observed = run(&replace, &args, 300_000);
+        let observed = run(&replace, &args, 16_777_216);
         assert_eq!(observed.result, result);
         assert_eq!(observed.fuel.label, 7);
     }

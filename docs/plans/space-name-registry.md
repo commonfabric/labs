@@ -72,7 +72,7 @@ random space identities use existing DID routes without this registry.
 - The [Home space list](../common/conventions/HOME_SPACE.md#spaces) is personal
   display metadata. It does not become an implicit registry or change what a
   public URL resolves to.
-- The [FUSE path specification](../specs/fuse-filesystem/2-path-scheme.md#space-name-resolution)
+- The [FUSE path specification](../history/specs/fuse-filesystem/2-path-scheme.md#space-name-resolution)
   uses explicit name-to-DID mappings. It can remember a resolved Common Fabric
   URL, but directory lookup does not claim or derive a registry name.
 - [Toolshed request authentication](../history/specs/toolshed-access-control.md#request-proof-format)

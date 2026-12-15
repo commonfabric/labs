@@ -4,6 +4,7 @@ export {
   FrameReader,
   FrameWriter,
   MAX_FRAME_BYTES,
+  MAX_TEXT_UNITS,
   type Session,
 } from "./binary.ts";
 export {

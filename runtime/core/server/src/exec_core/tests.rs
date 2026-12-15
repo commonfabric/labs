@@ -466,3 +466,35 @@ fn a_list_can_render_its_own_view_with_a_separate_item_template() {
     *view = ViewId(99);
     assert_eq!(crate::http::root_view(&plan), Some(ViewId(99)));
 }
+
+#[test]
+fn retained_plans_require_the_current_root_and_all_stored_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("with-child")).unwrap();
+    let child = fixture();
+    let child_hash = executable_hash(&child).unwrap();
+    let mut parent = fixture();
+    parent.header.lineage = LineageId([42; 32]);
+    parent.sub_plans.insert(
+        SubPlanUseId(4),
+        SubPlanUse {
+            site: SiteId([17; 32]),
+            target: SubPlanTarget::Plan { hash: child_hash },
+            mode: SubPlanMode::Once,
+            bindings: Default::default(),
+        },
+    );
+    let root = executable_hash(&parent).unwrap();
+    store.install_plan(&child).unwrap();
+    store.install_plan(&parent).unwrap();
+    let mut cache = None;
+    let initial = PlanAssets::load_retained(&store, root, &mut cache).unwrap();
+    let again = PlanAssets::load_retained(&store, root, &mut cache).unwrap();
+    assert!(Arc::ptr_eq(&initial, &again));
+    let mut missing = Store::open(dir.path().join("missing-child")).unwrap();
+    missing.install_plan(&parent).unwrap();
+    assert!(PlanAssets::load_retained(&missing, root, &mut cache).is_err());
+    let other = PlanAssets::load_retained(&store, child_hash, &mut cache).unwrap();
+    assert!(other.root(child_hash).is_some());
+    assert!(!other.entries.contains_key(&root));
+}

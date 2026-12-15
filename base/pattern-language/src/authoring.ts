@@ -225,7 +225,10 @@ export declare function handler<Event, State extends object>(
 
 type PatternInput<Input> =
   & StoredTypeCheck<Input>
-  & Omit<Input, OptionalCreationFields<Input>>
+  & {
+    [Key in keyof Omit<Input, OptionalCreationFields<Input>>]:
+      Input[Key] extends Members<object> ? Input[Key] | [] : Input[Key];
+  }
   & Partial<Pick<Input, OptionalCreationFields<Input>>>;
 
 /** All keys that may be supplied when binding inputs. */

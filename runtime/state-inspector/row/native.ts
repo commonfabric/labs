@@ -25,7 +25,7 @@ export function buildDecoder(
     join(
       Deno.env.get("HOME") ?? directory,
       ".cache",
-      "cf-row-inspector",
+      "cf-inspector",
       "target",
     );
   const artifacts = run("cargo", [

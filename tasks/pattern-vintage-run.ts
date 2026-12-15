@@ -15,7 +15,7 @@ import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { resolveLocalProgram } from "@commonfabric/runner/local-program.deno";
 import { FragmentWriter } from "@commonfabric/test-support/records";
 import type { Identity } from "@commonfabric/identity";
-import { runTestPattern } from "../runtime/cli/lib/test-runner.ts";
+import { runTestPattern } from "./connector-tests/test-runner.ts";
 import {
   AUTO,
   autoGenerationsToPrune,

@@ -61,7 +61,7 @@ import {
   markRendererTrustedEvent,
   reportCfcDenial,
 } from "@commonfabric/runner/cfc";
-import type { CellRef } from "@commonfabric/runtime-client";
+import type { CellRef } from "../vdom-ops.ts";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { getLogger } from "@commonfabric/logger";
 import {

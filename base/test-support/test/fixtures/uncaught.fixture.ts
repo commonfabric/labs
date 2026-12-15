@@ -117,6 +117,20 @@ if (scenario === "step") {
   test("rejects without awaiting", () => {
     Promise.reject(new Error("nobody awaited this"));
   });
+} else if (scenario === "load-throws") {
+  test("one", () => {});
+  throw new Error("the file stopped loading here");
+} else if (scenario === "load-handled") {
+  test("one", () => {});
+  // Registered after the test module's listeners, which hear the error
+  // first and leave it to this one to handle.
+  globalThis.addEventListener("error", (event) => event.preventDefault());
+  globalThis.dispatchEvent(
+    new ErrorEvent("error", {
+      error: new Error("handled as the file loaded"),
+      cancelable: true,
+    }),
+  );
 } else {
   test("rejects without awaiting", () => {
     Promise.reject(new Error("nobody awaited this"));

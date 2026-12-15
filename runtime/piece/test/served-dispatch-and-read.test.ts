@@ -229,6 +229,39 @@ describe("served dispatch and read", () => {
     });
   });
 
+  describe("a send whose echo aborts", () => {
+    it("names the receipt the server writes the handler's result to", async () => {
+      const { pieceId } = await instantiate();
+      const sender = await clientPieces();
+      const result = await openResult(sender, pieceId);
+      // The echo aborts before its handler runs, so it names no receipt of
+      // its own, as an echo the scheduler gives up on does.
+      using _queue = stub(
+        sender.runtime.scheduler,
+        "queueEvent",
+        (_link, _event, _retries, onCommit) => {
+          const echo = sender.runtime.edit();
+          echo.abort(new Error("The echo gave up."));
+          onCommit?.(echo);
+        },
+      );
+      const stream = result.key("setName" as never)
+        .asSchemaFromLinks() as Cell<unknown>;
+
+      const sent = await sendVerbEvent(stream, { name: "alice" }, {
+        invocation: { id: crypto.randomUUID(), session: "test-session" },
+      });
+      if (sent.status !== "committed") {
+        throw new Error(`The send failed: ${sent.error.message}`);
+      }
+
+      expect(await sent.handled()).toEqual({ status: "handled" });
+      expect(sent.receipt).toBeDefined();
+      const receipt = sender.runtime.getCellFromLink(sent.receipt!);
+      expect(await receipt.pull()).toEqual({ saved: "alice" });
+    });
+  });
+
   describe("pullFromServer()", () => {
     it("returns `settled` once the value the server derives has arrived", async () => {
       const { pieceId } = await instantiate();

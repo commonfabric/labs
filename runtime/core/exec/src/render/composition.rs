@@ -613,45 +613,6 @@ impl Frame<'_> {
         }
     }
 
-    /// A local projection can retain explicit presence wrappers that a
-    /// delivered row flattens. Give computed bindings the same typed row
-    /// and preserve the labels of both presence and payload.
-    fn capture_row(
-        &mut self,
-        plan: &ExecutablePlan,
-        function: FunctionId,
-        row: &OutputRow,
-    ) -> Result<Datum, Refusal> {
-        let ty = plan.functions[function.0 as usize].body.parameters[0];
-        let TypeDef::Row { fields } = &plan.types[ty.0 as usize] else {
-            return Err(Refusal::InvalidInput);
-        };
-        let mut record = None;
-        let columns = row.fields()?;
-        for (&id, value) in columns {
-            let Value::Some(inner) = &*value.value else {
-                continue;
-            };
-            let field = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
-            if field.optional
-                && !matches!(plan.types[field.ty.0 as usize], TypeDef::Optional { .. })
-            {
-                if *inner.value == Value::Undefined {
-                    return Err(Refusal::InvalidInput);
-                }
-                let values = record.get_or_insert_with(|| columns.clone());
-                let label = cfc::join(self.labels, &value.label, &inner.label)?;
-                let mut payload = inner.clone();
-                payload.label = label;
-                values.insert(id, payload);
-            }
-        }
-        Ok(match record {
-            Some(values) => Datum::new(Value::Record(values), row.record.label.clone()),
-            None => row.record.clone(),
-        })
-    }
-
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn capture(
         &mut self,
@@ -670,29 +631,11 @@ impl Frame<'_> {
             Binding::Column { field } => row.ok_or(Refusal::Missing)?.field(field)?.clone(),
             Binding::Constant { constant } => evaluator.constant(constant, self.labels)?,
             Binding::Compute { function } => {
-                let args = if evaluator.plan().functions[function.0 as usize]
-                    .body
-                    .parameters
-                    .is_empty()
-                {
-                    vec![]
-                } else {
-                    vec![
-                        self.capture_row(evaluator.plan(), function, row.ok_or(Refusal::Missing)?)
-                            .inspect_err(|_| {
-                                cfc::Cause::ChildInput.refused();
-                            })?,
-                    ]
-                };
-                let run = evaluator
-                    .function(function, args, self.labels, self.fuel)
-                    .inspect_err(|_| {
-                        cfc::Cause::ChildInput.refused();
-                    })?;
-                self.fuel -= run.fuel_used;
-                self.counters.fuel_used += run.fuel_used;
-                cfc::event_admitted(&run, evaluator.session.clearance(), self.labels)?;
-                run.result.map_err(|_| Refusal::Refused)?
+                let (value, used) =
+                    evaluator.computed_capture(function, row, self.labels, self.fuel)?;
+                self.fuel -= used;
+                self.counters.fuel_used += used;
+                return Ok(value);
             }
             Binding::FieldRef { row: column, field } => {
                 let source = row.ok_or(Refusal::Missing)?.field(column)?;
@@ -716,5 +659,80 @@ impl Frame<'_> {
             return Err(Refusal::Refused);
         }
         Ok(value)
+    }
+}
+
+impl Evaluator<'_> {
+    /// Evaluate a computed application input identically for local rendering
+    /// and for a host projecting the child's window (LANG-54, LANG-89).
+    pub fn computed_capture(
+        &self,
+        function: FunctionId,
+        row: Option<&OutputRow>,
+        labels: &mut LabelDictionary,
+        fuel: u64,
+    ) -> Result<(Datum, u64), Refusal> {
+        let mut args = Vec::new();
+        if !self.plan().functions[function.0 as usize]
+            .body
+            .parameters
+            .is_empty()
+        {
+            args.push(
+                Self::capture_row(labels, self.plan(), function, row.ok_or(Refusal::Missing)?)
+                    .inspect_err(|_| {
+                        cfc::Cause::ChildInput.refused();
+                    })?,
+            );
+        }
+        let run = self
+            .function(function, args, labels, fuel)
+            .inspect_err(|_| {
+                cfc::Cause::ChildInput.refused();
+            })?;
+        cfc::event_admitted(&run, self.session.clearance(), labels)?;
+        let value = run.result.map_err(|_| Refusal::Refused)?;
+        if !cfc::readable(&value, self.session.clearance(), labels).map_err(|_| Refusal::Refused)? {
+            return Err(Refusal::Refused);
+        }
+        Ok((value, run.fuel_used))
+    }
+    /// A local projection can retain explicit presence wrappers that a
+    /// delivered row flattens. Give computed bindings the same typed row
+    /// and preserve the labels of both presence and payload.
+    fn capture_row(
+        labels: &mut LabelDictionary,
+        plan: &ExecutablePlan,
+        function: FunctionId,
+        row: &OutputRow,
+    ) -> Result<Datum, Refusal> {
+        let ty = plan.functions[function.0 as usize].body.parameters[0];
+        let TypeDef::Row { fields } = &plan.types[ty.0 as usize] else {
+            return Err(Refusal::InvalidInput);
+        };
+        let mut record = None;
+        let columns = row.fields()?;
+        for (&id, value) in columns {
+            let Value::Some(inner) = &*value.value else {
+                continue;
+            };
+            let field = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
+            if field.optional
+                && !matches!(plan.types[field.ty.0 as usize], TypeDef::Optional { .. })
+            {
+                if *inner.value == Value::Undefined {
+                    return Err(Refusal::InvalidInput);
+                }
+                let values = record.get_or_insert_with(|| columns.clone());
+                let label = cfc::join(labels, &value.label, &inner.label)?;
+                let mut payload = inner.clone();
+                payload.label = label;
+                values.insert(id, payload);
+            }
+        }
+        Ok(match record {
+            Some(values) => Datum::new(Value::Record(values), row.record.label.clone()),
+            None => row.record.clone(),
+        })
     }
 }

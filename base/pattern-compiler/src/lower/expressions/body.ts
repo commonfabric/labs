@@ -2191,11 +2191,14 @@ class Builder implements BodyScope {
       );
     }
     if (bind) {
+      if (!plan.bind) {
+        refuse(node, "Cannot resolve the bound pattern interface.");
+      }
       return this.emit({
         variant: "PatternBind",
         reference: this.slot(ref),
         bindings,
-      }, ref.type);
+      }, bindings.size ? plan.bind(bindings) : ref.type);
     }
     if (this.#kind.variant !== "Handler") {
       refuse(

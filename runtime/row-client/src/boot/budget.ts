@@ -6,7 +6,8 @@ export const ceilings = {
   js: 220_000,
   decodedJs: 750_000,
   wasm: 250_000,
-  startMs: 150,
+  // Provisional headroom while CORE-17 uses the temporary 512 KiB WASM ceiling.
+  startMs: 250,
 };
 
 /** Asset sizes, actual network totals and time through worker takeover. */

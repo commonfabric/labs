@@ -13,7 +13,6 @@ import {
   leafTask,
   main,
   memberRecordingArguments,
-  memberTestTask,
   readMemberRecords,
   readWorkspaceMembers,
   recordingSpool,
@@ -22,6 +21,7 @@ import {
   runTests,
   testConcurrency,
   testPackage,
+  unitRerun,
 } from "./workspace-tests.ts";
 import { expect } from "@std/expect";
 import * as path from "@std/path";
@@ -30,10 +30,12 @@ import {
   RECORD_SCHEMA_VERSION,
   RECORDS_DIR_VARIABLE,
   type ResultLine,
+  ROOT_VARIABLE,
 } from "@commonfabric/test-support/records";
-import { test } from "@commonfabric/test-support/test";
+import { describe, it, test } from "@commonfabric/test-support/test";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
-import type { RunRecording } from "./test-records.ts";
+import type { RunRecording } from "@commonfabric/ci/records-local";
+import { LABS_LOCAL } from "./local-recording.ts";
 
 // Write a minimal workspace under `dir`: a root deno.jsonc listing the
 // members, and one directory per package whose `test` task records that it
@@ -199,18 +201,24 @@ test("runTests drains every package with a concurrency limit of one", async () =
 });
 
 // Run `runTests` over a one-member workspace whose member writes down the
-// spool it was handed, with recording pointed at a spool of the test's own,
-// and return what the member saw and what the run left in that spool.
+// spool and the root it was handed, with recording pointed at a spool of the
+// test's own, and return what the member saw, the workspace, and what the run
+// left in that spool.
 async function recordingSeenBy(
   options: { recordResults?: boolean },
-): Promise<{ spool: string; seen: string; left: string[] }> {
+): Promise<
+  { spool: string; seen: string; root: string; dir: string; left: string[] }
+> {
   const dir = await Deno.makeTempDir({ prefix: "ws-records-" });
   try {
     await makeWorkspace(dir, ["a"]);
     await Deno.writeTextFile(
       `${dir}/runtime/a/deno.jsonc`,
       JSON.stringify({
-        tasks: { test: 'echo "[$CF_TEST_RECORDS_DIR]" > seen.txt' },
+        tasks: {
+          test: 'echo "[$CF_TEST_RECORDS_DIR]" > seen.txt && ' +
+            'echo "$CF_TEST_ROOT" > root.txt',
+        },
       }),
     );
     const spool = path.join(dir, "spool");
@@ -221,6 +229,8 @@ async function recordingSeenBy(
     return {
       spool,
       seen: (await Deno.readTextFile(`${dir}/runtime/a/seen.txt`)).trim(),
+      root: (await Deno.readTextFile(`${dir}/runtime/a/root.txt`)).trim(),
+      dir: Deno.realPathSync(dir),
       left: [...Deno.readDirSync(spool)].map((entry) => entry.name),
     };
   } finally {
@@ -233,9 +243,12 @@ test("runTests records nothing into the spool it inherited for a caller that did
   // neither the run nor any member writes into the spool the test inherited.
   // Each member is still handed a spool of its own beside its log, which is
   // what the summary is read from.
-  const { spool, seen, left } = await recordingSeenBy({});
+  const { spool, seen, root, dir, left } = await recordingSeenBy({});
   expect(seen).toMatch(/^\[.*\/deno-task-test-[^/]+\/a\.records\]$/);
   expect(seen).not.toContain(spool);
+  // Its tests name their files relative to the workspace being tested, with
+  // every symbolic link resolved.
+  expect(root).toBe(dir);
   assertEquals(left, []);
 });
 
@@ -510,15 +523,13 @@ test("testPackage reports a failure when the package directory cannot be spawned
   const dir = await Deno.makeTempDir({ prefix: "ws-nodir-" });
   try {
     const log = path.join(dir, "missing.log");
-    const outcome = await testPackage(
-      "./runtime/missing",
+    const success = await testPackage(
       "missing",
       `${dir}/runtime/missing`,
       undefined,
       log,
     );
-    assertEquals(outcome.success, false);
-    assertEquals(outcome.packageName, "missing");
+    assertEquals(success, false);
     assertStringIncludes(await Deno.readTextFile(log), "NotFound");
   } finally {
     await Deno.remove(dir, { recursive: true });
@@ -626,7 +637,7 @@ test("acceptsAppendedFlags takes a runner only when it is known to forward", () 
   );
 });
 
-test("memberTestTask accepts a directory path as well as a URL", async () => {
+test("leafTask accepts a directory path as well as a URL", async () => {
   const dir = await Deno.makeTempDir({ prefix: "ws-manifest-root-" });
   try {
     await Deno.mkdir(`${dir}/runtime/probe`, { recursive: true });
@@ -636,15 +647,15 @@ test("memberTestTask accepts a directory path as well as a URL", async () => {
     );
     // A plain path is the natural thing to pass, and reading through it
     // must find the manifest rather than quietly reporting none.
-    assertEquals(await memberTestTask("./runtime/probe", dir), "deno test");
+    assertEquals(await leafTask("./runtime/probe", dir), "deno test");
     assertEquals(
-      await memberTestTask("./runtime/probe", path.toFileUrl(`${dir}/`)),
+      await leafTask("./runtime/probe", path.toFileUrl(`${dir}/`)),
       "deno test",
     );
     // Without the trailing slash a member resolves beside the directory
     // rather than inside it, which reads as a member with no manifest.
     assertEquals(
-      await memberTestTask("./runtime/probe", path.toFileUrl(dir)),
+      await leafTask("./runtime/probe", path.toFileUrl(dir)),
       "deno test",
     );
   } finally {
@@ -652,7 +663,7 @@ test("memberTestTask accepts a directory path as well as a URL", async () => {
   }
 });
 
-test("memberTestTask reads deno.json ahead of deno.jsonc", async () => {
+test("leafTask reads deno.json ahead of deno.jsonc", async () => {
   const dir = await Deno.makeTempDir({ prefix: "ws-manifest-order-" });
   try {
     await Deno.mkdir(`${dir}/runtime/probe`, { recursive: true });
@@ -665,7 +676,7 @@ test("memberTestTask reads deno.json ahead of deno.jsonc", async () => {
       `${dir}/runtime/probe/deno.jsonc`,
       JSON.stringify({ tasks: { test: "echo 'No tests defined.'" } }),
     );
-    assertEquals(await memberTestTask("./runtime/probe", dir), "deno test");
+    assertEquals(await leafTask("./runtime/probe", dir), "deno test");
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -745,9 +756,10 @@ test("the flag reaches the `deno-test` of a member running the wrapper", async (
 });
 
 test("every member whose leaf takes appended flags lets its tests read their variables", async () => {
-  // The test module reads the spool and the skip list from the environment,
-  // and a refused read is swallowed, so a leaf that cannot read them records
-  // nothing and skips nothing it is told to skip, silently.
+  // The test module reads the spool, the skip list and the root from the
+  // environment, and a refused read is swallowed, so a leaf that cannot read
+  // the first two records nothing and skips nothing it is told to skip,
+  // silently, and one that cannot read the root refuses to run.
   const rootUrl = new URL("../", import.meta.url);
   const members = await readWorkspaceMembers(new URL("deno.jsonc", rootUrl));
   const unreadable: string[] = [];
@@ -758,6 +770,7 @@ test("every member whose leaf takes appended flags lets its tests read their var
       flag === "-A" || flag === "--allow-all" || flag === "--allow-env" ||
       (flag.startsWith("--allow-env=") &&
         flag.includes("CF_TEST_RECORDS_DIR") &&
+        flag.includes("CF_TEST_ROOT") &&
         flag.includes("CF_TEST_SKIP_LIST"))
     );
     if (!reads) unreadable.push(member);
@@ -941,10 +954,10 @@ test("assertMemberTestTasksDefined accepts a test task defined by dependencies a
 
     // Such a task resolves in the member's own directory, so the suite
     // cannot re-enter itself through it. Whether it carries a command line
-    // is a different question, and the one `memberTestTask()` asks.
+    // is a different question, and the one `leafTask()` asks.
     const members = await readWorkspaceMembers(`${dir}/deno.jsonc`);
     await assertMemberTestTasksDefined(members, dir);
-    assertEquals(await memberTestTask("./runtime/a", dir), undefined);
+    assertEquals(await leafTask("./runtime/a", dir), undefined);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -1011,6 +1024,8 @@ test("every workspace member defines a test task of its own", async () => {
 function ownedRecording(dir: string): RunRecording {
   return {
     mode: "own",
+    repository: LABS_LOCAL,
+    checkout: `${dir}/tree`,
     spool: { dir, close() {} },
     context: {
       schema: RECORD_SCHEMA_VERSION,
@@ -1116,13 +1131,14 @@ test("runRootTestTask returns 0 for a passing run and 1 for a failing one", asyn
   expect(failing.calls).toEqual(["pin", "start", "run", "finish off"]);
 });
 
-test("runRootTestTask points the members at the spool of a run it owns", async () => {
+test("runRootTestTask points the members at the spool and root of a run it owns", async () => {
   const { host, calls } = rootTestHost(ownedRecording("/spool"), true);
   expect(await runRootTestTask([], host)).toBe(0);
   expect(calls).toEqual([
     "pin",
     "start",
     `set ${RECORDS_DIR_VARIABLE}=/spool`,
+    `set ${ROOT_VARIABLE}=/spool/tree`,
     "run",
     "finish own",
   ]);
@@ -1341,7 +1357,6 @@ test("testPackage appends the recording arguments to the member's task", async (
     const log = path.join(dir, "a.log");
     const { result } = await capturingOutput(() =>
       testPackage(
-        "./runtime/a",
         "a",
         dir,
         undefined,
@@ -1350,11 +1365,29 @@ test("testPackage appends the recording arguments to the member's task", async (
         ["--allow-write=/spool", "--allow-env"],
       )
     );
-    expect(result.success).toBe(true);
+    expect(result).toBe(true);
     expect(await Deno.readTextFile(log)).toContain(
       "\n--allow-write=/spool --allow-env\n",
     );
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
+});
+
+describe("unitRerun()", () => {
+  it("filters on the outermost describe of a nested test", () => {
+    expect(unitRerun("runtime/runner", "Cell writes > keeps order")).toBe(
+      "cd runtime/runner && deno task test --filter 'Cell writes'",
+    );
+  });
+
+  it("takes a member path as the workspace lists it", () => {
+    expect(unitRerun("./runtime/runner", "a"))
+      .toBe("cd runtime/runner && deno task test --filter a");
+  });
+
+  it("filters on the whole name of a top-level test", () => {
+    expect(unitRerun("tasks", "parses"))
+      .toBe("cd tasks && deno task test --filter parses");
+  });
 });

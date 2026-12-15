@@ -368,7 +368,7 @@ async function startNative(
     command,
     {
       args: ["--compile-mode", "in-process", local],
-      env: { CF_ROW_SIGNING_SEED_FILE: seed },
+      env: { CF_SIGNING_SEED_FILE: seed },
       stderr: "piped",
     },
   ).spawn();

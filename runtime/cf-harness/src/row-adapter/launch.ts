@@ -139,12 +139,12 @@ export function resolveRowRun(
 /** Host-owned configuration. Only the described interface reaches the model. */
 export type RowRun = NonNullable<ReturnType<typeof resolveRowRun>>;
 
-/** Opens a dedicated session from the binary files written by `cf-row`. */
+/** Opens a dedicated session from the binary files written by `cf`. */
 export async function openRowRun(run: RowRun, home: string) {
   const seed = await Deno.readFile(run.identity);
   if (seed.length !== 32) {
     throw new Error(
-      "--fabric-identity requires the 32-byte ML-DSA-65 seed from cf-row keygen. PKCS#8 keys cannot open a row session.",
+      "--fabric-identity requires the 32-byte ML-DSA-65 seed from cf keygen. PKCS#8 keys cannot open a row session.",
     );
   }
   const delegationChain = await Promise.all(

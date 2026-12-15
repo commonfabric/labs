@@ -31,7 +31,10 @@ import { SigningKey } from "../../row-client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import { publishFiles } from "./row-shell-directory.ts";
 
-const entry = "patterns-row/system/home/main.tsx";
+const entry = "patterns/system/home/main.tsx";
+const chatRoom = "patterns/system/fabrichat/main.tsx";
+const chatManager = "patterns/system/fabrichat/manager.tsx";
+const systemPatterns = fromFileUrl(new URL("patterns/system", root));
 
 type MountedRowPage = typeof globalThis & {
   commonfabric: { viewSettled(): Promise<void> };
@@ -96,8 +99,8 @@ async function checkAssets(origin: string, manifest: BuildManifest) {
   for (
     const path of [
       "/",
-      "/row/test",
-      "/.embed/row/test",
+      "/join",
+      "/.embed/test",
       "/spaces/test",
       "/another",
     ]
@@ -149,18 +152,18 @@ async function build(dir: string) {
   });
   expect(result.success, new TextDecoder().decode(result.stderr)).toBe(true);
   const core = new URL("runtime/core/", root);
-  const release = Deno.env.get("CF_ROW_RELEASE");
+  const release = Deno.env.get("CF_RELEASE");
   await run("cargo", [
     "build",
     "--locked",
-    ...(release ? [] : ["--bin", "cf-row"]),
+    ...(release ? [] : ["--bin", "cf"]),
     "--bin",
     "commonfabric-row-server",
     "--bin",
     "commonfabric-compiler",
   ], core);
   const binary = (name: string) =>
-    name === "cf-row" && release
+    name === "cf" && release
       ? release
       : fromFileUrl(new URL("target/debug/" + name, core));
   return { assets, binary, release };
@@ -187,7 +190,11 @@ interface Deployment {
   secondDevice(address: string): Promise<Page>;
   writer(space: string, read?: string): Promise<() => Promise<void>>;
   input(name: string): number;
-  recipients(): Promise<string[]>;
+  recipient(): Promise<{
+    did: string;
+    login(): Promise<Page>;
+    denied(address: string, args: object): Promise<void>;
+  }>;
   page: Page;
   cli: ReturnType<typeof connectCli>;
   install(
@@ -203,11 +210,12 @@ interface Deployment {
 async function withPatterns(
   visit: (deployment: Deployment) => Promise<void>,
   enableSenders = false,
+  reviewedSources: string[] = [],
 ) {
   const dir = await Deno.makeTempDir();
   try {
     const { assets, binary, release } = await build(dir);
-    const cli = binary("cf-row");
+    const cli = binary("cf");
     const key = join(dir, "owner.key");
     await run(cli, ["keygen", key]);
     await run(cli, [
@@ -219,13 +227,34 @@ async function withPatterns(
       key,
       ...(enableSenders ? ["--any-creator-limit", "1"] : []),
     ]);
-    if (enableSenders) {
+    const reviewed = new Map<string, { lock: string; hash: string }>();
+    if (enableSenders || reviewedSources.length) {
       const settings = join(dir, "data", "creation.json");
+      const actions = [];
+      for (const source of reviewedSources) {
+        const out = await Deno.makeTempDir({ dir });
+        const artifact = await compileRust(
+          fromFileUrl(new URL(source, root)),
+          out,
+          source === chatRoom ? systemPatterns : undefined,
+        );
+        expect(artifact.reviewedActions.length).toBeGreaterThan(0);
+        reviewed.set(source, {
+          lock: join(out, "instance.lock"),
+          hash: artifact.plans[0].hash,
+        });
+        for (const action of artifact.reviewedActions) actions.push(action);
+      }
       await Deno.writeTextFile(
         settings,
         JSON.stringify({
           ...JSON.parse(await Deno.readTextFile(settings)),
-          sender_role: true,
+          sender_role: enableSenders,
+          reviewed_actions: actions,
+          max_file_bytes: 1024,
+          max_pending_file_bytes: 4096,
+          upload_lifetime_ms: 60000,
+          file_retention_ms: 60000,
         }),
       );
     }
@@ -310,32 +339,85 @@ async function withPatterns(
               if (!field) throw new Error("Unknown input " + name);
               return inputs[field];
             },
-            async recipients() {
+            async recipient() {
               const { did: sender } = await command("identity");
-              return await Promise.all([1, 2, 3].map(async (i) => {
-                const key = join(dir, "recipient-" + i);
-                const { did } = JSON.parse(await run(cli, ["keygen", key]));
-                const recipient = connectCli(cli, host, dir, key);
-                const { address } = await recipient("home", "setup", entry);
-                await grant(key, address, sender, "sender");
-                return did as string;
-              }));
+              const folder = await Deno.makeTempDir({ dir });
+              const key = join(folder, "recipient.key");
+              const { did } = JSON.parse(await run(cli, ["keygen", key]));
+              const recipient = connectCli(cli, host, folder, key);
+              const { address, instance } = await recipient(
+                "home",
+                "setup",
+                entry,
+              );
+              await grant(key, address, sender, "sender");
+              return {
+                did,
+                async login() {
+                  const second = await page.context().browser()!.newPage();
+                  await second.goto(
+                    rowLocation(base, { address: instance, embed: false }).href,
+                  );
+                  await second.getByLabel("Identity key file").setInputFiles(
+                    key,
+                  );
+                  return second;
+                },
+                async denied(address, args) {
+                  const result = await new Deno.Command(cli, {
+                    args: [
+                      "--server",
+                      "ws://" + host,
+                      "--key",
+                      key,
+                      "--journal-dir",
+                      join(folder, "journal"),
+                      "call",
+                      address,
+                      JSON.stringify(args),
+                    ],
+                  }).output();
+                  expect(result.code).toBe(4);
+                  expect(JSON.parse(new TextDecoder().decode(result.stdout)))
+                    .toMatchObject({
+                      status: "rejected",
+                      class: "policy",
+                    });
+                },
+              };
             },
             async install(source, mode, bindings = "{}", publish = false) {
-              const lockDir = await Deno.makeTempDir({ dir });
-              await run(binary("commonfabric-compiler"), [
-                "--compile",
-                source,
-                "--out-dir",
-                lockDir,
-              ]);
-              const lock = join(lockDir, "root.lock");
+              const paths = source === chatRoom
+                ? ["--root", systemPatterns]
+                : [];
+              const endorsed = reviewed.get(source);
+              let lock = endorsed?.lock;
+              if (!lock) {
+                const lockDir = await Deno.makeTempDir({ dir });
+                await run(binary("commonfabric-compiler"), [
+                  "--compile",
+                  source,
+                  "--out-dir",
+                  lockDir,
+                  ...paths,
+                ]);
+                lock = join(lockDir, "root.lock");
+              }
               const { lineage } = JSON.parse(await Deno.readTextFile(lock));
               inputs = JSON.parse(await Deno.readTextFile(lock)).exports.active;
               const { address } = mode === "rootless"
                 ? await command("create")
                 : await command("create", "--root", lineage);
-              await command("save", address, source, "--first", "--lock", lock);
+              const saved = await command(
+                "save",
+                address,
+                source,
+                "--first",
+                "--lock",
+                lock,
+                ...paths,
+              );
+              if (endorsed) expect(saved.plan_hash).toBe(endorsed.hash);
               if (publish) {
                 await command(
                   "publish",
@@ -484,7 +566,7 @@ for (const restart of [false, true]) {
     () =>
       withPatterns(
         async (
-          { page, cli, install, open, recipients, input, secondDevice },
+          { page, cli, install, open, recipient, input, secondDevice },
         ) => {
           const file = await Deno.makeTempFile({ suffix: ".tsx" });
           try {
@@ -498,7 +580,10 @@ for (const restart of [false, true]) {
       `,
             );
             const source = await install(file, "root", "{}", restart);
-            const [a, b, c] = await recipients();
+            const [a, b, c] =
+              (await Promise.all([recipient(), recipient(), recipient()])).map((
+                person,
+              ) => person.did);
             await Deno.writeTextFile(
               file,
               `
@@ -757,6 +842,208 @@ it("T-CLIENT-27 sends the record event before leaving the pattern's own space", 
     }
   }, true));
 
+/** Publishes a name from the same Home that will send messages. */
+async function chatProfile(page: Page, name: string) {
+  await page.getByRole("button", { name: "Profile", exact: true }).click();
+  await input(page, "Chat display name").fill(name);
+  await settled(page);
+  await page.getByRole("button", { name: "Share name in chats" }).click();
+  await page.getByText("Chat display name · " + name, { exact: true })
+    .waitFor();
+}
+
+/** Checks what the shell discloses before approving a reviewed action. */
+async function approve(page: Page, ...values: string[]) {
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor({ timeout: 10000 });
+  const review = await dialog.innerText();
+  for (const value of values) expect(review).toContain(value);
+  await dialog.getByRole("button", { name: "Confirm", exact: true }).click();
+}
+
+/** Waits for a signed space mutation, which outlives the room's subscription. */
+function spaceReceipt(page: Page, verb: number) {
+  const committed = Promise.withResolvers<string>();
+  page.on("websocket", (socket) => {
+    let target: { id: string; space: string } | undefined;
+    socket.on("framesent", ({ payload }) => {
+      if (typeof payload === "string" || payload[5] !== 3) return;
+      const event = decodeClientMessage(new Uint8Array(payload));
+      if (
+        event.kind === "event" && !event.planHash && event.handler === verb &&
+        event.evidence?.length
+      ) {
+        target = { id: event.clientEventId, space: event.space };
+      }
+    });
+    socket.on("framereceived", ({ payload }) => {
+      if (!target || typeof payload === "string" || payload[5] !== 5) return;
+      const reply = decodeServerMessage(new Uint8Array(payload));
+      if (reply.kind !== "frame") return;
+      const outcome = reply.outcomes.find((o) =>
+        o.clientEventId === target?.id
+      );
+      if (outcome?.kind === "committed") committed.resolve(target.space);
+    });
+  });
+  return committed.promise;
+}
+
+it("FabriChat creates a space, shares a file and thread, and enforces ownership in Chrome", () =>
+  withPatterns(
+    async ({ page: ada, cli, install, open, recipient, input: inputId }) => {
+      const home = await cli("home", "setup", entry);
+      const { did } = await cli("identity");
+      const peer = await recipient();
+      const bea = await peer.login();
+      await open(home.instance);
+      const group = "Street gardens";
+      const message = "Our first plan";
+      const reply = "Let's plant basil.";
+      const button = (page: Page, name: string) =>
+        page.getByRole("button", { name, exact: true });
+      try {
+        await chatProfile(ada, "Ada");
+        await chatProfile(bea, "Bea");
+        const source = await install(chatRoom, "root");
+        const manager = await install(
+          chatManager,
+          "root",
+          JSON.stringify({
+            root: source,
+            titleInput: inputId("title"),
+            directInput: inputId("direct"),
+          }),
+        );
+        const granted = spaceReceipt(ada, spaceVerbs.grant);
+        const revoked = spaceReceipt(ada, spaceVerbs.revoke);
+        const deleted = spaceReceipt(ada, spaceVerbs.delete);
+        await open(manager);
+        await ada.locator("cf-principal").filter({ hasText: did }).first()
+          .waitFor();
+        await input(ada, "New group").fill(group);
+        await settled(ada);
+        const invitee = ada.getByLabel("Principal DID").first();
+        await invitee.fill(peer.did);
+        await invitee.blur();
+        await settled(ada);
+        await button(ada, "Prepare direct chat").click();
+        await approve(ada);
+        await button(ada, "Discard proposal").click();
+        await settled(ada);
+        await button(ada, "Prepare group").click();
+        await approve(ada, group);
+        await settled(ada);
+        await ada.locator("cf-space-act button").click();
+        await approve(ada, source, group, peer.did, "writer");
+        const address = ada.locator("main").getByText(/^cf:\/\/.*\/~root$/);
+        const room = (await address.innerText({ timeout: 45000 })).trim();
+        expect(room).not.toBe(source);
+        expect(room).not.toBe(manager);
+        const space = spaceDigest(room.split("/")[3]);
+        expect(await withStuckNet(granted, "Room grant")).toBe(space);
+        await bea.reload();
+        await button(bea, "Accept invitation").click();
+        const heading = bea.getByRole("heading", { name: group, exact: true });
+        const roomLink = bea.getByRole("link", {
+          name: room.split("/")[3],
+          exact: true,
+        });
+        await heading.or(roomLink).first().waitFor();
+        if (!await heading.isVisible()) await roomLink.click();
+        await heading.waitFor();
+        await ada.getByRole("link", { name: "Open conversation" }).click();
+        await ada.getByRole("heading", { name: group, exact: true }).waitFor();
+        await ada.locator("cf-principal").filter({ hasText: did }).first()
+          .waitFor();
+        await bea.locator("cf-principal").filter({ hasText: peer.did }).first()
+          .waitFor();
+        const file = await Deno.makeTempFile({ suffix: ".svg" });
+        const picture =
+          '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="11"><rect width="13" height="11" fill="green"/></svg>';
+        try {
+          await Deno.writeTextFile(file, picture);
+          await ada.locator("cf-file input").setInputFiles(file);
+          await ada.getByRole("button", { name: /Download .*\.svg/ }).waitFor();
+        } finally {
+          await Deno.remove(file);
+        }
+        await ada.locator("footer cf-textarea textarea").fill(message);
+        await settled(ada);
+        await button(ada, "Send").click();
+        await approve(ada, group);
+        await settled(ada);
+        const posted = bea.locator("article").filter({ hasText: message });
+        await posted.waitFor();
+        expect(await posted.innerText()).toContain("Ada");
+        await bea.locator("cf-principal").filter({ hasText: did }).waitFor();
+        expect(await ada.locator("footer cf-textarea textarea").inputValue())
+          .toBe("");
+        const preview = bea.locator("main img[src^='blob:']");
+        await preview.waitFor();
+        expect(
+          await preview.evaluate(async (img: HTMLImageElement) => {
+            await img.decode();
+            return [img.naturalWidth, img.naturalHeight];
+          }),
+        ).toEqual([13, 11]);
+        const download = bea.waitForEvent("download");
+        await bea.getByRole("button", { name: /Download .*\.svg/ }).click();
+        expect(await Deno.readTextFile(await (await download).path())).toBe(
+          picture,
+        );
+        expect(await button(bea, "Obliterate").count()).toBe(0);
+        await peer.denied(room + "/obliterate", { confirm: true });
+        await button(bea, "👍 0").click();
+        await approve(bea);
+        await button(ada, "👍 1").waitFor();
+        const draft = bea.locator("footer cf-textarea textarea");
+        await draft.fill("Still drafting");
+        await settled(bea);
+        await button(bea, "0 replies").click();
+        await bea.locator("main aside cf-textarea textarea").fill(reply);
+        await settled(bea);
+        await button(bea, "Reply in thread").click();
+        await approve(bea, group);
+        await settled(bea);
+        expect(
+          await bea.locator("main aside cf-textarea textarea").inputValue(),
+        ).toBe("");
+        expect(await draft.inputValue()).toBe("Still drafting");
+        await button(ada, "1 reply").click();
+        const response = ada.locator("main aside article").filter({
+          hasText: reply,
+        });
+        await response.waitFor();
+        expect(await response.innerText()).toContain("Bea");
+        await ada.locator("cf-principal").filter({ hasText: peer.did })
+          .waitFor();
+        await ada.getByText("Invite people", { exact: true }).click();
+        const remove = ada.getByLabel("Principal DID");
+        await remove.fill(peer.did);
+        await remove.blur();
+        await settled(ada);
+        await button(ada, "revoke…").click();
+        await approve(ada, peer.did);
+        expect(await withStuckNet(revoked, "Room revocation")).toBe(space);
+        await bea.reload();
+        await bea.getByText("Address not found", { exact: true }).waitFor();
+        expect(await bea.locator("article").count()).toBe(0);
+        await button(ada, "delete…").click();
+        await approve(ada, "Delete this space");
+        expect(await withStuckNet(deleted, "Room deletion")).toBe(space);
+        await ada.reload();
+        await ada.getByText("Address not found", { exact: true }).waitFor();
+      } catch (error) {
+        console.log("Ada", await ada.locator("body").innerText());
+        console.log("Bea", await bea.locator("body").innerText());
+        throw error;
+      }
+    },
+    true,
+    [chatManager, chatRoom],
+  ));
+
 describe("row-assets", () => {
   it("files the full title at zero key delay in a rootless Topics instance", () =>
     withPatterns(async ({ page, cli, open }) => {
@@ -764,7 +1051,7 @@ describe("row-assets", () => {
       const { lineage } = await cli(
         "save",
         address,
-        "patterns-row/apps/topics/ui.tsx",
+        "patterns/apps/topics/ui.tsx",
         "--first",
       );
       const { instance } = await cli("instantiate", address, lineage);
@@ -785,7 +1072,7 @@ describe("row-assets", () => {
   it("opens the designated root and renders both Battleship boards without renderer issues", () =>
     withPatterns(async ({ page, install, open }) => {
       const game = await install(
-        "patterns-row/showcase/battleship/pass-and-play/main.tsx",
+        "patterns/showcase/battleship/pass-and-play/main.tsx",
         "designate",
       );
       const diagnostics: string[] = [];
@@ -811,12 +1098,12 @@ describe("row-assets", () => {
     it(`uses the Home profile for FabriChat and Lunch Poll and clears a submitted draft (${mode})`, () =>
       withPatterns(async ({ page, cli, install, open }) => {
         const chat = await install(
-          "patterns-row/system/fabrichat/main.tsx",
+          chatRoom,
           mode,
-          '{"attachments":[]}',
+          mode === "rootless" ? '{"attachments":[]}' : "{}",
         );
         const poll = await install(
-          "patterns-row/apps/lunch-poll/main.tsx",
+          "patterns/apps/lunch-poll/main.tsx",
           mode,
         );
         const prompt = page.getByText(
@@ -847,7 +1134,12 @@ describe("row-assets", () => {
         await settled(page);
         await page.getByText("default", { exact: true }).waitFor();
         await open(chat);
-        await page.getByText(name, { exact: true }).waitFor();
+        await prompt.waitFor();
+        expect(await page.getByText(name, { exact: true }).count()).toBe(0);
+        await open(home.instance);
+        await chatProfile(page, "Sam in chats");
+        await open(chat);
+        await page.getByText("Sam in chats", { exact: true }).waitFor();
         await open(poll);
         await joinPoll.click();
         await settled(page);
@@ -877,7 +1169,7 @@ describe("row-assets", () => {
       );
       const compiled = await compileRust(entry, dir);
       const key = join(dir, "owner.key");
-      const { did } = JSON.parse(await run(binary("cf-row"), ["keygen", key]));
+      const { did } = JSON.parse(await run(binary("cf"), ["keygen", key]));
       const config = join(dir, "server.json");
       const signing = join(dir, "deployment.seed");
       await Deno.writeFile(
@@ -902,8 +1194,8 @@ describe("row-assets", () => {
       );
       const serve = (dev: boolean, visit: (host: string) => Promise<void>) =>
         withServer(binary("commonfabric-row-server"), [config], visit, {
-          CF_ROW_SIGNING_SEED_FILE: signing,
-          CF_ROW_DEV_RELOAD: String(dev),
+          CF_SIGNING_SEED_FILE: signing,
+          CF_DEV_RELOAD: String(dev),
         });
       const publish = async () =>
         publishFiles(assets, {
@@ -915,7 +1207,7 @@ describe("row-assets", () => {
           "index.html": new TextEncoder().encode("<main>Updated</main>"),
         });
       await serve(false, async (host) => {
-        const cli = connectCli(binary("cf-row"), host, dir, key);
+        const cli = connectCli(binary("cf"), host, dir, key);
         const { lineage } = compiled.lock;
         const { address } = await cli("create", "--home", "--root", lineage);
         const saved = await cli("save", address, entry, "--first");
@@ -1041,7 +1333,7 @@ describe("row-assets", () => {
         expect(
           (await verifiedBuild({ base, identity: before.identity })).manifest,
         ).toEqual(next);
-        expect(await (await fetch(origin + "/row/test")).text()).toBe(
+        expect(await (await fetch(origin + "/join")).text()).toBe(
           "<main>Updated</main>",
         );
         const old = manifest.files.find((f) => f.name === "index.html")!;

@@ -69,8 +69,7 @@ created.
 module-scope functions get `Object.freeze()` and the module is shaped for
 the SES sandbox.
 
-You can watch all of this on any file (append `| deno task cf view` for a
-navigable, syntax-colored view of the dense output):
+You can watch all of this on any file:
 
 ```bash
 deno task cf check pattern.tsx --show-transformed --no-run

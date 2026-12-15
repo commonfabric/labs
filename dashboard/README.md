@@ -43,6 +43,9 @@ dashboard/
   green-star.ts THE ONE PLACE the green branch's star is drawn
   green-branch.ts the commits each repository's green branch is at and was at
   github-webhooks.ts the GitHub webhook relay's deliveries, and whether what was read from GitHub is still current
+  latest-event.ts  the newest of a stream of server-sent events, and whether the stream can still be read
+  tailnet-proxy.ts  the proxy that requests to hosts on the tailnet go through
+  onboarding-chart.ts  the onboarding tile's bar for each step
   detail-list.ts  the row list a tile's body is built from
   theme.ts      light/dark surface colors, theme switch markup and browser behavior
   lib.ts        shared helpers (github, memo, escapeHtml, sparkline, strip, …)
@@ -63,6 +66,10 @@ dashboard/
   ci-jobs-page.ts the page behind the ci tile, and its table sorting
   offcuts-scan.ts the ci tile's search of every repository for references into the offcuts organization
   repo-page.ts  the page for each repository, and the index of them all
+  tile-page.ts  the page of a tile shown on its own rather than on the dashboard
+  tile-page-client.ts  the browser half of that page
+  viewer-times.ts  the times a page marks, shown in the reader's time zone
+  texture.ts    the textures behind a box that shows a status
   runners-page.ts  the runners page, and the script it hands the browser
   runners-feed.ts  the jobs and runners the runners page shows, and its WebSocket
   runner-jobs.ts   which jobs are queued and running, from deliveries and GitHub's API
@@ -74,16 +81,20 @@ dashboard/
   runner-gl.ts     the WebGL drawing of the runners page's balls
   runner-view.ts   the browser half of the runners page: drawing, motion, pointing, the socket
   server.ts     generic runtime: scheduler, SSE, route mounting, page assembly
-  registry.ts   THE ONE REGISTRATION POINT — the array of tiles
+  registry.ts   THE ONE REGISTRATION POINT — the array of tiles, and the grid's arrangements of them
+  board-fit.ts  how the page picks an arrangement and scales itself to fit its window
   tiles/*.ts     one tile per file
 ```
 
 `server.ts` knows nothing about individual tiles. It runs a single ticker,
 collects each tile that is due (respecting its `intervalMs`), renders the
 results uniformly, mounts any drill-down routes a tile declares, and pushes new
-tile markup as each independent collection completes. Every registered tile has
-a gray placeholder under its label in its registered position until its first
-collection completes, so slow collectors do not leave holes in the board.
+tile markup as each independent collection completes. Every tile the dashboard
+shows has a gray placeholder under its label in its registered position until
+its first collection completes, so slow collectors do not leave holes in the
+board. A tile that names a page of its own (`page`) is collected the same way,
+but is shown on that page rather than on the dashboard, as
+[Tiles on pages of their own](#tiles-on-pages-of-their-own) describes.
 A later ticker pass skips a tile or shared workflow fetch that is still
 updating. It starts every other due collection, so pending work does not pause
 the rest of the dashboard. A collection that remains active for one minute
@@ -102,7 +113,8 @@ breaks the board.
 
 The text field filling the space between the dashboard identity and the
 freshness indicator is a shared message. On a screen narrower than 560 pixels
-it takes a row of its own below them. The badge is as wide as it is when it
+it takes a row of its own below them, and the identity and the freshness
+indicator each keep their whole width. The badge is as wide as it is when it
 reads OFFLINE, and the freshness indicator as wide as it is for an age of four
 digits, so the field keeps its place as either changes. Only an age of five
 digits or more pushes it aside. Editing the field and leaving it saves the text
@@ -110,6 +122,73 @@ for every connected dashboard and persists it in the dashboard cache. The
 message remains fully visible for two hours. It then fades linearly for four
 hours, after which the server replaces it with the empty string. A new edit
 starts the timing again.
+
+### How the board fits its window
+
+Every tile on the dashboard is 256 pixels wide, and every row of tiles is as
+tall as the tallest tile, so each tile has one shape wherever it is shown.
+`registry.ts` lays the tiles out in several arrangements: three, four, five,
+six and eight tiles across, and a single column. The page lays itself out in
+each arrangement at its natural size, header and foot included. It then shows
+the arrangement that fits the window at the largest scale, scaled to fit, the
+way a browser zooms a page. A wide window takes a wide arrangement, a tall one
+a tall arrangement, and a wall screen is filled from side to side or top to
+bottom. The page fits itself again when the window changes size, and after
+every update, since an update can change how tall a tile is.
+
+Below a scale of 0.6 the text is too small to read, so a window that cannot hold
+any arrangement whole at that scale scrolls instead. The board then fits the
+window's width, in the widest arrangement still readable at that width. On a
+phone that is the single column. A window too narrow for even a readable column
+takes the column, scaled to its width. Fitting the page again, as the window
+changes size or an update arrives, keeps the reader's place in it.
+
+That smallest readable scale is measured in the page's own pixels, which the
+browser's zoom enlarges or shrinks on the screen. So zooming the browser sets
+the smallest a tile is shown: zoomed in, the board scrolls rather than show its
+tiles any smaller than that; zoomed out, it fits whole in a smaller window. A
+board that fits whole fills its window at any zoom.
+
+Every arrangement but the single column keeps related tiles beside each other,
+in a line across or down, in the same order: the tiles of each repository, each
+kind of tile across the repositories (trust, duration, flakes, selection,
+coverage), the two benchmark tiles, the two production tiles, the three spend
+tiles, and the people, which are the onboarding tile and the three counts of
+people. A line can run across in one arrangement and down in another; six across
+is four across turned on its side, and eight across is three across turned on
+its side. A single column cannot keep each kind of tile across the repositories
+together and each repository's tiles together too. It keeps the kinds: the ci
+tile, then trust, duration, flakes, selection and coverage across the
+repositories, then the benchmarks, production, spend, and the people.
+
+Every arrangement fills every cell. The placeholder fills a cell that the other
+tiles leave over, as they do in five across, and the other arrangements hide it.
+A tile can fill more than one cell: the page then shows copies of it, and an
+arrangement with fewer cells for it hides the rest. `registry.test.ts` checks
+that every arrangement holds every tile but the placeholder once, and keeps
+every line unbroken, apart from each repository's tiles in the single column.
+
+### Tiles on pages of their own
+
+A tile can name a page of its own in its `page`: a `path`, a `title`, an `icon`
+(a symbol), and optionally a `note`, markup for the page's foot such as a legend
+of the tile's marks. The dashboard then leaves the tile out of its grid, and a
+link at its foot, after the **Repositories** and **Runners** buttons, opens the
+page instead. The link shows the symbol and the title. The page is live, as
+described below, and shows the tile alone, with its latest view, under the
+title; until the tile's first collection completes, it shows the tile's gray
+placeholder. Its favicon shows the tile's status. The tile's status does not
+count towards the dashboard's favicon, its collections do not move the
+dashboard's freshness indicator, and a collection of the tile sends the
+dashboard nothing. Like any collector, though, it is one of those that must
+finish before a red streak that has ended is reset. The page brings its tile up
+to date the way the dashboard brings its tiles up to date, with
+`reconcileTiles`, so a reader's keyboard focus stays on a link whose element
+carries a `data-focus-key` as fresh renderings arrive. The times in it are in
+the reader's time zone, as they would be on the dashboard. The recent commits
+tile is shown this way, at `/commits`, because its list of commits is longer
+than the dashboard has room for. On its page, the list holds all of its rows
+without a scroll box of its own.
 
 The trust, duration and recent-run tiles declare the workflow snapshots they
 read in `runSources`. A snapshot holds either a workflow's runs on main or its
@@ -127,13 +206,13 @@ sweep of its own, described below, which runs in the background so that no
 snapshot's tiles wait for it. A problem with either snapshot turns only that
 main build's row unreadable, rather than graying the whole tile.
 
-A tile that reads snapshots can ask, through `ctx.collectAgain()`, to be
-collected again, for when it has data of its own that arrived after its last
-collection. The scheduler collects it from the snapshots it was last published
-from beside its neighbours, without fetching them again, so the tile still
-describes the same runs as they do. A tile that asks while it is being
-collected is collected again once that collection's views are published, so it
-never gets ahead of the tiles sharing its snapshot.
+A tile can ask, through `ctx.collectAgain?.()`, to be collected again ahead of
+its interval, for when it has data of its own that arrived after its last
+collection. The scheduler collects a tile that reads snapshots from those it was
+last published from beside its neighbours, without fetching them again, so the
+tile still describes the same runs as they do. A tile that asks while it is
+being collected is collected again once that collection's views are published,
+so it never gets ahead of the tiles sharing its snapshot.
 
 A tile still being collected when one of its sources falls due is left out of
 that source's collection, and counts as collected with it. Once its own
@@ -253,12 +332,13 @@ A heartbeat slower than the silence interval would replace a healthy stream on
 every page tick.
 
 The indicator and the reconnect run off different clocks and mean different
-things. The indicator counts from the last tile update, so red means the data
-is old. The reconnect counts from the last event of any kind, heartbeats
-included, so reaching the interval means the server cannot be heard at all. A
-page can be red on a perfectly good stream, when every collector has been slow
-at once. The header badge is what tells the two apart, reading OFFLINE instead
-of LIVE whenever the page has no stream it is hearing the server on.
+things. The indicator counts from the last update of a tile the dashboard shows,
+so red means the data is old. The reconnect counts from the last event of any
+kind, heartbeats included, so reaching the interval means the server cannot be
+heard at all. A page can be red on a perfectly good stream, when every collector
+has been slow at once. The header badge is what tells the two apart, reading
+OFFLINE instead of LIVE whenever the page has no stream it is hearing the server
+on.
 
 Reopening the stream and saying whether the server can be heard are separate
 questions and get separate answers. Reopening is paced, because each attempt
@@ -273,55 +353,58 @@ tab's timers are throttled to about one a minute and a sleeping machine's stop
 altogether, so the page checks its stream on becoming visible and on the browser
 regaining the network as well as on its own tick.
 
-A drill-down page can be kept current the same way. A route that declares
-`live: true` serves a page built by `livePage` in `live-page.ts`, which carries
-the client script and keeps everything that changes inside its `<main>` element,
-apart from the tab's favicon.
-The page opens `/events?page=<its path and query>`. On every serving tick the
-server sends a heartbeat down that stream and renders the page again by calling
-the route's handler, and when the new markup differs from what it last sent, it
-sends the edits from the one to the other.
-A page that connects is sent the whole of the current markup whether or not it
-changed. The browser keeps every element whose tags, attributes, and text
-between its children match the new markup's, and whose children match in number,
-and compares those children the same way; any other element that differs is
-replaced whole. So when the header's age ticks over, only the text giving the
-age is replaced, and the rest of the page keeps a reader's focus and selection.
-A manifest that adds or removes a section of the page replaces the whole of
-`<main>`. Before it compares, the page sends its `<main>` a `live-page-update`
-event carrying the new `<main>`, which bubbles to the document. A page the
-reader can rearrange listens for it and arranges the new markup the same way, so
-a rearranged part that did not change still compares equal and is kept. Every
-rendering it sends names the version being served, and a page built by another
-version reloads instead. The page follows its stream with the dashboard's own
-code (`followUpdates` in `stream-client.ts`), reopens it once it has heard
-nothing for three heartbeat periods, and its badge reads OFFLINE while it cannot
-hear the server. A page is rendered only while some browser is showing it. The
-test selection page, the CI jobs page, and the repository pages are live, so a
-screen left on one follows the manifests as the publisher writes them, or the
-tiles' collections as they make them.
+A drill-down page can be kept current the same way. A route that declares `live:
+true` serves a page built by `livePage` in `live-page.ts`, which carries the
+client script and keeps everything that changes inside its `<main>` element,
+apart from the tab's favicon. The page opens `/events?page=<its path and
+query>`. On every serving tick the server sends a heartbeat down that stream and
+renders the page again by calling the route's handler. It also renders the page
+again as soon as any tile's view changes, so a page showing a tile's view
+follows it as the dashboard does. When the new markup differs from what it last
+sent, it sends the edits from the one to the other. A page that connects is sent
+the whole of the current markup whether or not it changed. The browser keeps
+every element whose tags, attributes, and text between its children match the
+new markup's, and whose children match in number, and compares those children
+the same way; any other element that differs is replaced whole. So when the
+header's age ticks over, only the text giving the age is replaced, and the rest
+of the page keeps a reader's focus and selection. A manifest that adds or
+removes a section of the page replaces the whole of `<main>`. Before it
+compares, the page sends its `<main>` a `live-page-update` event carrying the
+new `<main>`, which bubbles to the document. A page the reader can rearrange
+listens for it and arranges the new markup the same way, so a rearranged part
+that did not change still compares equal and is kept. Every rendering it sends
+names the version being served, and a page built by another version reloads
+instead. The page follows its stream with the dashboard's own code
+(`followUpdates` in `stream-client.ts`), reopens it once it has heard nothing
+for three heartbeat periods, and its badge reads OFFLINE while it cannot hear
+the server. A page is rendered only while some browser is showing it. The test
+selection page, the CI jobs page, the repository pages, and the pages of tiles
+shown on their own are live, so a screen left on one follows the manifests as
+the publisher writes them, or the tiles' collections as they make them.
 
-The tab favicon follows the most urgent visible tile. It is red when any tile is
-red, orange when there are no red tiles but at least one orange tile, and green
-otherwise. Gray tiles do not turn the favicon gray. The page uses one URL-backed
-PNG favicon. Scalable source artwork is used only to generate and verify those
-raster assets; it is not part of the runtime dependency graph. The green face is
-a rounded square, the orange warning face is a triangle, and the red faces are
-octagons. The eyes and mouth of the warning face sit ten percent of the canvas
-height below the level the other faces use, which places them in the wide part
-of the triangle instead of near its apex. The red favicon starts sad and
-becomes a crying face after the dashboard stays red for one continuous hour. The
-server retains the elapsed time across reloads. Returning below red resets it
-once every collector due in the same pass has finished.
+The tab favicon follows the most urgent tile on the dashboard. It is red when
+any tile is red, orange when there are no red tiles but at least one orange
+tile, and green otherwise. Gray tiles do not turn the favicon gray. The page
+uses one URL-backed PNG favicon. Scalable source artwork is used only to
+generate and verify those raster assets; it is not part of the runtime
+dependency graph. The green face is a rounded square, the orange warning face is
+a triangle, and the red faces are octagons. The eyes and mouth of the warning
+face sit ten percent of the canvas height below the level the other faces use,
+which places them in the wide part of the triangle instead of near its apex. The
+red favicon starts sad and becomes a crying face after the dashboard stays red
+for one continuous hour. The server retains the elapsed time across reloads.
+Returning below red resets it once every collector due in the same pass has
+finished.
 
-A repository's page and the CI jobs page show a status in their favicons the
-same way. A repository's page shows the repository's standing. The CI jobs page
-shows the color of the ci tile's latest collection. A live page takes its
-favicon from each rendering the server sends, so the favicon changes when the
-status does. While the status is gray, and on a live page with no status, the
-favicon is empty. These pages use the green, orange, and red faces. The crying
-face, which measures how long the whole dashboard has stayed red, appears only
-on the dashboard.
+A repository's page, the CI jobs page, and the page of a tile shown on its own
+show a status in their favicons the same way. A repository's page shows the
+repository's standing. The CI jobs page shows the color of the ci tile's latest
+collection, and the page of a tile shown on its own the color of the tile. A
+live page takes its favicon from each rendering the server sends, so the favicon
+changes when the status does. While the status is gray, and on a live page with
+no status, the favicon is empty. These pages use the green, orange, and red
+faces. The crying face, which measures how long the whole dashboard has stayed
+red, appears only on the dashboard.
 
 After changing `favicon-artwork.ts`, regenerate the embedded PNGs and their
 content-based cache version from the dashboard package directory:
@@ -620,13 +703,14 @@ import { runSource, type Status, type Tile, type TileView } from "../types.ts";
 export const myTile: Tile = {
   label: "my tile",       // the header on every view; unique among tiles
   intervalMs: 60_000,     // how often collect() runs
-  // wide: true,           // optional full-width placement
+  // page: { path: "/my-tile", title: "My tile", icon: "≡" }, // shown on a page of its own
   // runSources: [runSource("owner/repo", "ci.yml", "main")], // or "pull requests"
   // reportsSourceProblems: true, // read ctx.runSourceProblem(); never grayed
   // repo: "owner/repo",   // the one repository it reports on; its page shows the tile
   async collect(ctx): Promise<TileView> {
     // ctx.runs() -> shared CI runs; ctx.env("KEY") -> env var.
     // If a required env var is missing, return a gray "unknown" view — don't throw.
+    // When a source pushes data, ctx.collectAgain?.() collects the tile at once.
     const s: Status = "good";
     return { status: s, value: "42", sub: "things" };
   },
@@ -634,9 +718,12 @@ export const myTile: Tile = {
 };
 ```
 
-2. Register it in `registry.ts` (import + one line in the `TILES` array).
+2. Register it in `registry.ts`: import it, and place it in each of the grid's
+   arrangements, beside the tiles it relates to. If it belongs in a line of
+   related tiles, add it to that line in `registry.test.ts` too. A tile with a
+   `page` of its own goes in `TILES` alone, after the grid.
 
-That's it. Remove a tile by deleting its line from `registry.ts` (and its file).
+That's it. Remove a tile by deleting it from `registry.ts` (and its file).
 
 ### Philosophy and values
 
@@ -663,10 +750,11 @@ two common forms of red/green color blindness and fails if any pair comes
 within reach of reading as one color.
 
 The second is the shape of the status dot: a circle for good, a triangle for
-warn, a diamond for bad, and a hollow ring for unknown. A shape survives any
-kind of color vision, and any distance at which the dot is still visible at
-all. Every surface that draws a dot draws these shapes, a tile's header and the
-rows of a drill-down page alike, rather than coloring a circle of its own.
+warn, a diamond for bad, and a hollow ring for unknown; a run still going is a
+ring half filled. A shape survives any kind of color vision, and any distance at
+which the dot is still visible at all. Every surface that draws a dot draws
+these shapes, a tile's header and the rows of a drill-down page alike, rather
+than coloring a circle of its own.
 
 The third is weight. A tile's background wash and its border both get stronger
 as its status gets more serious, so a good tile is the quietest thing on the
@@ -682,7 +770,10 @@ about a third of an amber one. Green tiles
 are left plain, which is the calm the rest of the dashboard is measured against.
 Every texture fades out down the tile: it is whole for the tile's top seventh,
 thins from there, and is gone seven tenths of the way down, which leaves the
-sub line and the foot of a chart on plain color.
+sub line and the foot of a chart on plain color. A tile more than one and a half
+times as tall as it is wide, as the recent commits tile is on its page, has its
+texture over its top alone, as tall as one and a half times its width, and the
+texture fades out the same way within that.
 
 Everything the dashboard draws over a texture has to stay legible against it,
 and the faintest marks are the ones that decide how strong a texture can be: a
@@ -721,9 +812,9 @@ wrapping. A line longer than that width is not shortened by the renderer so much
 as cut off by it, and a line that ends in an ellipsis has taken the whole line
 and delivered none of it. So the headline figure and the sub line under it are
 what a tile has room to say. Text can go below them — the host names down the
-production tile, the commit list on the full-width recent commits — but only text
-short enough to be read whole at the width the tile is actually given. Something
-longer is not a longer tile, it is a page.
+production tile, the commit list of the recent commits tile on its page — but
+only text short enough to be read whole at the width the tile is actually given.
+Something longer is not a longer tile, it is a page.
 
 That page is an ordinary drill-down — a route the tile declares, reached through
 the tile's `href` and indicated by the top-right arrow. The tile's `hint` supplies
@@ -854,6 +945,22 @@ its queue is on the left and its runners are on the right, in boxes:
   it is for, is on the machine the first label names. Each machine is a box with
   a slot for each of its runners. An offline runner's slot is red and crossed
   out. Machines that share a label other than their names form one pool.
+- A runner that GitHub lists with no labels of its own, beyond those that say
+  what system it runs, when it had some, is out of service, as a CI Mac's
+  runners are while an update takes their labels away so that they take no
+  jobs. It stays where the labels it had put it, and counts as neither idle nor
+  offline. A machine's runner out of service has its slot outlined in dashes,
+  and its box and the board's summary count it as out of service. A machine
+  whose runners are all out of service has its box striped across. The server
+  remembers the labels of its own each runner GitHub lists has, or last had, in
+  `fabric-wall-runners-labels.json` in its cache directory, holding the file's
+  lock and starting from what is there, so a restart forgets none. When two
+  reads of the runners overlap, what the one that started later found stands,
+  except that a runner it listed and knew no labels for keeps any the earlier
+  one found. The server forgets a runner once two reads in turn have not listed
+  it, as GitHub's list, read a page at a time, can leave out a runner while
+  others come and go. A runner that never had labels of its own is pooled as
+  any other is.
 - Other self-hosted runners, such as virtual machines made for each job, are
   pooled by their labels. A job that asks for a runner group rather than labels
   is pooled by that group, queued or running.
@@ -879,13 +986,35 @@ pool can run at once, when that is known and so many are left of the 512 the
 board gives out to its pools in turn. Any other box, such as one of GitHub's own
 runners, has as many places as it has needed.
 
-Pools and boxes stay where they are, empty if their jobs have gone, until
-keeping them would make the balls smaller or leave a pool off the board. The
-balls are as big as lets every pool fit, from 16 pixels down to 6; pools that do
-not fit at 6 are left off and counted at the bottom.
+Every configured runner is on the board, whether it runs a job or not: each
+machine's box while GitHub lists the machine's runners, each larger runner
+GitHub lists, and each pool of runners that come and go that `RUNNER_MAXIMUMS`
+names, such as `cf-spot`, whose autoscaled runners GitHub lists only while they
+exist, so that the dashboard's own configuration is what says the pool exists.
+Each goes as soon as it leaves those lists. GitHub lists none of its own
+runners, so for them the board remembers each kind of job, the labels its jobs
+ask for, for a day after its last job leaves, and keeps the box of GitHub's
+runners for those labels for that day, empty if no job is there. A kind whose
+last job ran in another runner group keeps nothing once it would wait for
+GitHub's runners, as it would once the larger runner it ran on is no longer
+listed. When the day is over, the box goes with the next change the board shows,
+or with the server's next ping, which comes every fifteen seconds. The server
+takes the kinds in from every delivery that says a job ended, whether or not a
+page is open, and sends them to every page, with how long ago each last left, so
+a page opened or reloaded shows the same boxes whatever its own clock says. It
+writes them to `fabric-wall-runners-recent.json` in its cache directory as they
+change, one write at a time, holding the file's lock and taking in first what
+another process wrote there, and reads them back when it starts, so a restart
+forgets none, and neither does a deploy when the cache directory is on a volume
+that outlasts it. Any other pool or box, such as the pool of runners that came
+and went without running a job, leaves as soon as nothing keeps it on the board.
+The balls are as big as lets every pool fit, from 16 pixels down to 6; when not
+every pool fits even at 6, the pools with no jobs are left off first, if any
+pool has jobs, and those left off are counted at the bottom.
 
-A queued job waits in the pool of the first online runner that has every label
-it asks for, or, when all those runners are offline, of the first of them.
+A queued job waits in the pool of the first runner online and in service that
+has every label it asks for, or, when none of those runners is, of the first of
+them.
 Failing that, it waits for the larger runner it names, or in the pool of runners
 with its labels, made for it if it asks for a self-hosted runner, so that a job
 that may never be taken can be seen. Any other job waits for GitHub's runners.
@@ -946,29 +1075,37 @@ reads again by its id each run young enough that they name further down, since
 those lists can be behind, remembering those found completed; later reads under
 the connection need not, since every run started since the first was delivered.
 A run held that no list names is read again by its id. Then it reads the jobs of
-each run under way, starts afresh from what it read, takes in again what the
-relay delivered during the read, and sends every page a new snapshot. A held run
-found completed ends its jobs as it ended. A repository GitHub says does not
-exist has no runs. One the dashboard is forbidden to read keeps the jobs the
-relay told of, counts as a failed request, and does not keep the read from
-counting as current, since reading it again would be forbidden again. The jobs
-of a repository that could not be read for any other reason, or of a run whose
-jobs could not be read, are kept as they were, and the read does not count as
-current; a read that cannot list the repositories changes nothing. While no page
-is open, the server holds no jobs and takes in no deliveries, and the next page
-to open has them read afresh. A page tells the server whether a reader can see
-it, and the server reads GitHub, jobs and runners alike, only while one can: a
-page left open behind other tabs is still sent every delivery, which costs
-nothing, and what is not current is read when a reader looks at one again. When
-the relay falls silent for two minutes, or is heard again, open pages are told.
-The organization's self-hosted and larger runners are read when a page
-opens, at most twice a minute, and on the server's tick every five minutes while
-a page is open, since no delivery says when a runner comes, goes, or loses its
-connection. A list that cannot be read is kept as it was, and counts as a failed
-request. The larger runners are read group by group, so listing both takes one
-permission: a GitHub App or a fine-grained token needs read-only access to the
-organization's "Self-hosted runners", and a classic token needs `admin:org`.
-Without it, the jobs' runners are pooled by what the jobs say.
+each run under way, takes in what it read over the jobs held, takes in again
+what the relay delivered during the read, and sends every page a new snapshot.
+GitHub's API can answer with an older state than a delivery gave, such as a job
+still queued that a delivery said runs, or a list of a run's jobs that leaves
+out a job just delivered. So what a read says of a job changes it only as a
+delivery out of order would: a job held as running stays running, on the runner
+it was heard to run on when the read names none, and a job held of a run under
+way that the read leaves out is kept. A held run found completed ends its jobs
+as it ended, and the jobs held of a deleted run are forgotten. A repository
+GitHub says does not exist has no runs, and the jobs held of it are forgotten.
+One the dashboard is forbidden to read keeps the jobs the relay told of, counts
+as a failed request, and does not keep the read from counting as current, since
+reading it again would be forbidden again. The jobs of a repository that could
+not be read for any other reason, or of a run whose jobs could not be read, are
+kept as they were, and the read does not count as current; a read that cannot
+list the repositories changes nothing. While no page is open, the server holds
+no jobs, reads nothing from GitHub, and takes in only the deliveries that say a
+job ended, and the next page to open has the jobs read afresh. A page tells the
+server whether a reader can see it, and the server reads GitHub, jobs and
+runners alike, only while one can: a page left open behind other tabs is still
+sent every delivery, which costs nothing, and what is not current is read when a
+reader looks at one again. When the relay falls silent for two minutes, or is
+heard again, open pages are told. The organization's self-hosted and larger
+runners are read when a page opens, at most twice a minute, and on the server's
+tick every five minutes while a page is open, since no delivery says when a
+runner comes, goes, or loses its connection. A list that cannot be read is kept
+as it was, and counts as a failed request. The larger runners are read group by
+group, so listing both takes one permission: a GitHub App or a fine-grained
+token needs read-only access to the organization's "Self-hosted runners", and a
+classic token needs `admin:org`. Without it, the jobs' runners are pooled by
+what the jobs say.
 
 The page moves its balls in the browser, every frame while any moves, by the
 time the frame took (`runner-physics.ts`), and stops drawing once everything is
@@ -1133,7 +1270,7 @@ installation with the same permissions; see [Credentials](#credentials).
 | labs ci trust, labs ci duration | GitHub Actions (`deno.yml` in `commonfabric/labs`), via the REST API. Trust reads the runs on main; duration reads the pull request runs. Each trust tile opens its repository's page, and each cell of its strip opens its run | `GH_TOKEN` (or `GITHUB_TOKEN`) |
 | cfs ci trust, cfs ci duration | the same two tiles for `commonfabric/cfs` (`test-fast.yml`) | `GH_TOKEN` (read access to cfs); optional `DASHBOARD_CFS_REPO`, or `DASHBOARD_LOOM_REPO` when that is unset, which the cfs flakes, selection, and coverage debt tiles do not follow (see [Repositories with test records](#repositories-with-test-records)) |
 | weaver ci trust, weaver ci duration | the same two tiles for `commonfabric/weaver` (`ci.yml`). The duration tile is not a link, because the history views cover only labs and cfs | `GH_TOKEN` (read access to weaver); optional `DASHBOARD_WEAVER_REPO` |
-| recent commits | the newest commits on the default branch of every repository the token can see that is not archived, interleaved newest first and each tagged with its repository: each commit that landed a pull request opened by an account GitHub does not mark as a bot, and each commit that the labs, cfs, or weaver main CI workflow ran on after a push. The commit a pull request landed is the one GitHub merged it with: the squashed commit, the merge commit, or the last commit rebased onto the branch, so a pull request is one row. The rest are left out: a commit pushed without a pull request, and a bot's pull request, such as an automated deployment's, unless one of those workflows ran on it. So a repository used as a notebook adds no rows. A pull request counts only when it was merged into the repository's default branch. The tile lists the organization's repositories at most every thirty seconds, and while the GitHub webhook relay vouches for the last listing, not at all. When a repository's last push has changed since its commits were read, or a push to its default branch has been delivered, one GraphQL query reads its newest hundred commits again, each with the pull request that landed it; a delivered push has them read at once (see [Following the GitHub webhook relay](#following-the-github-webhook-relay)). A repository GitHub refuses to read, for want of permission for example, keeps the commits already read until its next push, and the tile's sub line counts such repositories. A repository whose read GitHub rate-limited, or that failed for any other reason, keeps them too, and is read again on the next refresh without being counted. That read runs in the background, and the tile is collected again when it finds new commits. A commit one of those workflows ran on carries the newest such run's result and duration, from the same main-run snapshots the ci trust tiles read, and its text links to that run; the text of any other commit links to the commit. A pull request number in a title, such as "(#1234)", links to that pull request, and the row's arrow links to the pull request that landed the commit, or to the commit when its title names none. A row whose commit the repository's green branch is or was at opens with a star, read from GitHub's activity record for the repository. The tile is red when the newest finished run of those workflows failed, and orange when one of the nine before it did | `GH_TOKEN` (Actions read on labs, cfs, and weaver; Contents and Pull requests read across the organization) |
+| recent commits | the newest commits on the default branch of every repository the token can see that is not archived, interleaved newest first and each tagged with its repository: each commit that landed a pull request opened by an account GitHub does not mark as a bot, and each commit that the labs, cfs, or weaver main CI workflow ran on after a push. The commit a pull request landed is the one GitHub merged it with: the squashed commit, the merge commit, or the last commit rebased onto the branch, so a pull request is one row. The rest are left out: a commit pushed without a pull request, and a bot's pull request, such as an automated deployment's, unless one of those workflows ran on it. So a repository used as a notebook adds no rows. A pull request counts only when it was merged into the repository's default branch. The tile lists the organization's repositories at most every thirty seconds, and while the GitHub webhook relay vouches for the last listing, not at all. When a repository's last push has changed since its commits were read, or a push to its default branch has been delivered, one GraphQL query reads its newest hundred commits again, each with the pull request that landed it; a delivered push has them read at once (see [Following the GitHub webhook relay](#following-the-github-webhook-relay)). A repository GitHub refuses to read, for want of permission for example, keeps the commits already read until its next push, and the tile's sub line counts such repositories. A repository whose read GitHub rate-limited, or that failed for any other reason, keeps them too, and is read again on the next refresh without being counted. That read runs in the background, and the tile is collected again when it finds new commits. A commit one of those workflows ran on carries the newest such run's result and duration, from the same main-run snapshots the ci trust tiles read, and its text links to that run; the text of any other commit links to the commit. The run's result is shown by the row's dot alone, whose tooltip names it, and a legend under the tile on its page says what each dot and star means. A pull request number in a title, such as "(#1234)", links to that pull request, and the row's arrow links to the pull request that landed the commit, or to the commit when its title names none. A row whose commit the repository's green branch is or was at opens with a star, read from GitHub's activity record for the repository. The tile is red when the newest finished run of those workflows failed, and orange when one of the nine before it did | `GH_TOKEN` (Actions read on labs, cfs, and weaver; Contents and Pull requests read across the organization) |
 | commit CI Gantt → `/ci-gantt` | job and step timing for every successful main workflow run attached to one commit, linked from run durations in recent commits; the commit wears the green branch's star when the branch is or was at it | `GH_TOKEN` |
 | CI duration history → `/bench?view=ci` | labs and cfs job, shard-group, and end-to-end workflow duration trends. The labs and cfs duration tiles open their repository's view, which charts runs on main rather than the pull request runs the tiles measure | `GH_TOKEN` |
 | CI run Gantt → `/bench?view=gantt` | detailed labs or cfs job phases from `scripts/ci-gantt.ts`, backed by the CI history cache | `GH_TOKEN` |
@@ -1152,7 +1289,8 @@ installation with the same permissions; see [Credentials](#credentials).
 | discord online | Discord gateway presence, team vs visitors over time | `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID` (Server Members + Presence intents) |
 | dau | distinct people active per UTC day on one named service, counted from the `enduser.id` attribute the memory server sets on the `memory.session.open`, `memory.transact` and `memory.subscriber.sync` spans in SigNoz. The headline is yesterday, the last day that ran to the end (today is still filling, and a part-day always reads as a drop); the sparkline is the retained history. Gray while the named service has sent no spans at all — which is the resting state until a deployment's tracing is switched on — and gray, naming the last day it sent any, when it sent none yesterday, so a deployment that stopped exporting does not show an old count as current. A day the service exported with nobody in it is a zero. Keys that nobody linked by delegation count as separate people; see [dau](#dau) below | `SIGNOZ_URL`, `SIGNOZ_API_KEY`; optional `PROD_SERVICE`, `SIGNOZ_UI_URL` |
 | github users | organization members plus outside collaborators, with each roster's size charted over about two months. The headline counts unique users across both rosters | `GH_TOKEN` (with org Members read) |
-| your metric here | nothing: it is gray, holding a place in the grid for a measurement nobody has built yet, and points at [Add a tile](#add-a-tile). Being gray, it never colors the favicon | none |
+| onboarding | how the early testers' onboarding is going, from the tester onboarding app (see [Following the onboarding app](#following-the-onboarding-app)). When a tester waits for someone at Common Fabric, the headline counts them, as in `2 need staff`, and the line under it says how long the one waiting longest has waited. The tile is then orange, and red once that wait reaches `ONBOARDING_STUCK_HOURS`. It is orange too when a provider the app uses is failing, as in `Apple failing`, or has stopped sending the app its news, as in `GitHub silent`; and when the app has been busy with one step for `ONBOARDING_APP_STUCK_HOURS`, as in `app stuck 3h`. Otherwise it is green, and the headline counts the testers being onboarded or, when there are none, those who have been. Under that is a bar for each step, divided among the states the testers are in: failed in red, waiting in faint gray, invited in gray, working in blue, and done in green. A bar's tooltip has the numbers. It links to the app, which decides for itself what to show whom. Gray, with `no data` and why, while the app cannot be read | optional `ONBOARDING_URL`, `PROD_PROXY` |
+| your metric here | nothing: it is gray, holding a place in the grid for a measurement nobody has built yet, and points at [Add a tile](#add-a-tile). Being gray, it never colors the favicon. Only an arrangement with a cell to spare shows it | none |
 
 The **production** tile starts gray and says `waiting for connectivity` until
 its direct **commonfabric.com** check receives an HTTP response. It performs no
@@ -1458,12 +1596,13 @@ of one repository are the same code as another's. An entry names:
 | `name` | `labs` | `cfs` | the first word of each tile's label, the first segment of the paths of its pages and routes (`/<name>/test-selection`, `/<name>/test-selection/flaky.json`, and `/<name>/test-selection/flaky/fixes`), and the middle of the names of its cache files (`fabric-wall-<name>-<kind>.json`) |
 | `repo` | `commonfabric/labs` | `commonfabric/cfs` | the repository whose page shows the tiles, whose commits a fix is checked against, and whose runs and commits the pages link to |
 | `store` | `labs/test-records`, `labs/test-selection` | `cfs/test-records`, `cfs/test-selection` | the bucket, `cf-ci-metadata` for both, and the folders of it holding the records and the manifests |
-| `coverageWorkflow` | `deno.yml` | `test-fast.yml` | the workflow whose `main` runs say whether a coverage measurement's attempt passed |
+| `defaultBranch` | `main` | `main` | the branch whose head the repository's full run tests, whose runs alone the coverage figures come from |
+| `coverageWorkflow` | `deno.yml` | `test-fast.yml` | the workflow whose runs on `defaultBranch` say whether a coverage measurement's attempt passed |
 | `selectionWorkflow` | `test-selection.yml` | none | the selection publisher whose runs light the **running** badge; with none, the tiles carry no badge |
 
 A repository whose area holds nothing yet has gray tiles that say so: `no
 selection manifest yet` on the two selection tiles, whose page says no manifest
-has been published, and `no main run has measured coverage yet` on the coverage
+has been published, and `no run has measured coverage yet` on the coverage
 debt tile. Each refresh of an empty area costs one listing of the manifests,
 and one listing of the records for each of today and yesterday once the first
 collection has listed the coverage window. Reading an empty area asks GitHub
@@ -1666,6 +1805,42 @@ dashboard cache directory, so they outlast a deploy when that directory is on a 
 does. If that file cannot be read, the tile turns gray, the page lists
 every test as not marked and says so, and `flaky.json` is answered with status
 503.
+
+### Following the onboarding app
+
+The tester onboarding app, in `onboarding/` in the infra repository, invites
+each early tester to the services they need and sets up their cloud host. It
+gives the dashboard a summary at `/summary/changes`, which its README describes
+under "Watching it": a stream of server-sent events, each carrying the whole
+summary. Everyone who can open the dashboard sees the onboarding tile, so the
+summary has only counts, times to the hour, and the names of steps. The app has
+another view that says who each tester is, and the tile must not read it.
+
+The app pushes the summary whenever it changes, and the tile is collected again
+at once. The tile is also collected about every thirty seconds, which keeps the
+waits it shows up to date, and opens the stream again when it has ended, as it
+does when the app restarts. A connection whose far end has gone can stay open
+and carry nothing. The app sends a comment whenever it has sent nothing for
+fifteen seconds, so a connection that has carried nothing for a minute is
+replaced at the next collection. The tile drops its counts and says `no data` as
+soon as it finds that the stream cannot be read, or that nothing has confirmed
+the counts for a minute, since a count that may be out of date looks the same as
+a current one.
+
+The app knows the dashboard by its place in the tailnet, so no credential is
+involved. The policy in infra's `tofu/tailnet` grants `tag:dashboard` the role
+`observer` in the `commonfabric.com/cap/onboarding` capability, on the app's port
+8443, and that role reads the summary alone. In the deployment, the request goes
+through the Tailscale sidecar, at `PROD_PROXY`. A dashboard on an employee's own
+computer reads the summary as that employee.
+
+To develop the tile against made-up testers, run the app's demo server, from
+`onboarding/` in an infra checkout, and point the dashboard at it:
+
+```bash
+deno run -A demo.ts 8741
+ONBOARDING_URL=http://dashboard.localhost:8741 deno task dashboard
+```
 
 ### What the GitHub figure covers
 
@@ -2130,11 +2305,12 @@ it.
 | `ESTUARY_URL` | production | the estuary server as an origin. The tile checks `/_health` on it and links to it. Defaults to `https://estuary.saga-castor.ts.net`. `PROD_URL` remains an alias when `ESTUARY_URL` is unset. |
 | `RAPIDS_URL` | production | the rapids server as an origin. The tile checks `/_health` on it and links to it. Defaults to `https://rapids.saga-castor.ts.net`. |
 | `BASTION_HOST` | production | the deployment bastion's hostname. A URL is also accepted; its hostname is used, along with its port when it carries one, which otherwise is 22. A tailnet name is checked hourly by connecting through `PROD_PROXY`, and any other name by an A and AAAA lookup on every refresh. Defaults to `bastion.saga-castor.ts.net`. |
-| `PROD_PROXY` | production | optional proxy for reaching tailnet hosts. Use `socks5h://127.0.0.1:1055` with the Tailscale userspace proxy. Also accepts `socks5://`, `http://`, and `https://`; invalid values and URLs containing credentials fail closed instead of fetching directly. Setting it also moves the tailnet name checks onto the proxy, since a dashboard that needs a proxy cannot resolve MagicDNS names itself. The bastion check needs a SOCKS5 proxy to do that, and stays gray over an `http://` or `https://` one. |
+| `ONBOARDING_URL` | onboarding | the tester onboarding app as an origin. The tile reads `/summary/changes` on it and links to it. Defaults to `https://onboarding.saga-castor.ts.net:8443`. See [Following the onboarding app](#following-the-onboarding-app). |
+| `PROD_PROXY` | production, onboarding | optional proxy for reaching tailnet hosts. Use `socks5h://127.0.0.1:1055` with the Tailscale userspace proxy. Also accepts `socks5://`, `http://`, and `https://`; invalid values and URLs containing credentials fail closed instead of fetching directly. Setting it also moves the tailnet name checks onto the proxy, since a dashboard that needs a proxy cannot resolve MagicDNS names itself. The bastion check needs a SOCKS5 proxy to do that, and stays gray over an `http://` or `https://` one. |
 | `COMMON_FABRIC_URL` | production | override the public-site URL (e.g. the `www` host if the apex redirects). |
 | `DASHBOARD_REPO` | CI tiles, github users | which repo the CI tiles read. Its owner is the organization the **github users** tile reads (default `commonfabric/labs`). The flakes, selection, and coverage debt tiles read the repository their dataset names instead (see [Repositories with test records](#repositories-with-test-records)). |
 | `GITHUB_WEBHOOK_RELAY` | GitHub tiles | the `host:port` of the GitHub webhook relay's subscriber listener (default `github-webhooks.stage.commonfabric.dev:8081`). An empty value turns the relay off, and the dashboard then reads GitHub on its intervals alone. See [Following the GitHub webhook relay](#following-the-github-webhook-relay). |
-| `DASHBOARD_CACHE_DIR` | server caches | directory for all persistent dashboard cache files (default: the platform temp directory), including the `fabric-wall-run-lists-*.json` files that keep the run-list reader's runs across restarts. The first time a process takes the lock on the CI run index, a run-list file, the GitHub rate-limit ledger, the test-records history, the flaky tests' marks, or the runtime benchmark history, it removes the temporary files beside that file that interrupted writes left behind. |
+| `DASHBOARD_CACHE_DIR` | server caches | directory for all persistent dashboard cache files (default: the platform temp directory), including the `fabric-wall-run-lists-*.json` files that keep the run-list reader's runs across restarts, and the `fabric-wall-runners-recent.json` and `fabric-wall-runners-labels.json` files that keep the runners page's kinds of job and runners' labels across restarts. The first time a process takes the lock on the CI run index, a run-list file, the GitHub rate-limit ledger, the test-records history, the flaky tests' marks, the runtime benchmark history, or one of the runners page's files, it removes the temporary files beside that file that interrupted writes left behind. |
 | `SIGNOZ_UI_URL` | prod errors, dau | browser-facing SigNoz URL for the explorer pop-outs: **prod errors** links to `/logs/logs-explorer` and **dau** to `/traces-explorer` under it. Defaults to `SIGNOZ_URL` when that is a public `https://` URL. An in-cluster `http://` URL, which a browser cannot reach, leaves both tiles with no pop-out at all, so set this whenever the server reaches SigNoz over one. |
 | `PROD_SERVICE` | prod errors, dau | the `service.name` production reports under in SigNoz, which both trace-reading tiles scope to. Defaults to `toolshed-production`. A name outside `[A-Za-z0-9._-]` is ignored, since it lands inside a query expression. |
 
@@ -2572,8 +2748,12 @@ Env knobs for the dev loop:
 - `COMMON_FABRIC_URL` — replace the public-site target in the production tile.
 - `BASTION_HOST` — replace the default bastion hostname the production tile
   checks.
-- `PROD_PROXY` — route the estuary and rapids health checks through a proxy, for
-  example `socks5h://127.0.0.1:1055` with a local Tailscale userspace proxy.
+- `ONBOARDING_URL` — point the onboarding tile at another copy of the tester
+  onboarding app, such as its demo server (see
+  [Following the onboarding app](#following-the-onboarding-app)).
+- `PROD_PROXY` — route the estuary and rapids health checks, and the onboarding
+  tile's stream, through a proxy, for example `socks5h://127.0.0.1:1055` with a
+  local Tailscale userspace proxy.
 - The other credential envs (see **Credentials** above — `SIGNOZ_*`, `GCP_*`,
   `OPENAI_ADMIN_KEY`/`ANTHROPIC_ADMIN_KEY`/`OPENROUTER_KEY`, `DISCORD_*`) — set
   one to develop that gated tile against its real backend.

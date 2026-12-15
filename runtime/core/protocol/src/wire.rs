@@ -19,7 +19,6 @@ pub const SETTLED: u8 = 25;
 pub const HEADER: &[u8] = b"CRAB\x01";
 pub const MAX_POLICY_BYTES: usize = 65_536;
 const BODY_START: usize = HEADER.len() + 1 + 4;
-const MAX_TEXT_UNITS: usize = 32_768;
 #[cfg(feature = "tooling")]
 const DATA_SLOT_BYTES: usize = 64;
 #[cfg(feature = "tooling")]
@@ -183,7 +182,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn text_bytes(&mut self) -> Result<&'a [u8]> {
-        let count = self.count(MAX_TEXT_UNITS, 2)?;
+        let count = self.count(crate::MAX_STRING_UNITS, 2)?;
         self.take(count * 2)
     }
 
@@ -368,7 +367,7 @@ impl Writer {
     }
 
     pub fn text(&mut self, units: &[u16]) -> Result<()> {
-        if units.len() > MAX_TEXT_UNITS {
+        if units.len() > crate::MAX_STRING_UNITS {
             return Err(Error::Limit);
         }
         self.len(units.len())?;
@@ -442,6 +441,29 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_limit_counts_utf16_units_before_encoding() {
+        let mut units =
+            [0xfeff, 0xd800, 0, 0xdc00, 0xd83d, 0xde00, 65, 0xffff].repeat(1_048_576 / 8);
+        assert_eq!(units.len(), crate::MAX_STRING_UNITS);
+        let mut writer = Writer::payload();
+        writer.text(&units).unwrap();
+        let mut bytes = writer.finish();
+        assert_eq!(bytes.len(), 4 + 2 * units.len());
+        let mut reader = Reader::payload(&bytes);
+        assert_eq!(text(reader.text_bytes().unwrap()), units);
+        reader.finish().unwrap();
+
+        units.push(1);
+        assert!(matches!(Writer::payload().text(&units), Err(Error::Limit)));
+        bytes[..4].copy_from_slice(&(units.len() as u32).to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        assert!(matches!(
+            Reader::payload(&bytes).text_bytes(),
+            Err(Error::Limit)
+        ));
+    }
 
     #[test]
     fn maximum_values_are_distinct_from_short_reads() {

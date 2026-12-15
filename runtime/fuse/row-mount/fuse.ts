@@ -34,7 +34,18 @@ function string(ptr: Pointer) {
 
 /** Uses a stable inode per path. Direct I/O keeps every read behind the session fence. */
 export function rowHandlers(
-  vfs: RowMountVfs,
+  vfs: Pick<
+    RowMountVfs,
+    | "getattr"
+    | "read"
+    | "write"
+    | "close"
+    | "release"
+    | "readdir"
+    | "getxattr"
+    | "listxattr"
+    | "readlink"
+  >,
   platform: FuseOperationsPlatform & Pick<FusePlatform, "FH_OFFSET">,
   reply: FuseReplySymbols,
 ): FuseOperationHandlers & { shutdown(): Promise<void> } {

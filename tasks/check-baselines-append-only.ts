@@ -108,6 +108,22 @@ export async function main(
     ),
   );
 
+  // A complete, byte-identical archive preserves every recorded contract.
+  // Compare the Git trees so a partial move or an edited file still fails.
+  if (deleted.some((path) => baselineKeyOf(path) !== undefined)) {
+    const source =
+      (await run("ls-tree", mergeBase, "patterns/baselines")).split("\t")[0];
+    const archive =
+      (await run("ls-tree", "HEAD", "patterns-legacy/baselines")).split(
+        "\t",
+      )[0];
+    if (source.startsWith("040000 tree ") && source === archive) {
+      return {
+        out: "All pattern baselines preserved in the read-only archive.",
+        code: 0,
+      };
+    }
+  }
   const offenders = unjustifiedDeletions(deleted, deletedPatterns);
   if (offenders.length === 0) {
     return {

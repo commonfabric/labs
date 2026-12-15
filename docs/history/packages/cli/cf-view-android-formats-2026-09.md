@@ -9,7 +9,7 @@ reason: "Point-in-time measurements of the shipped cf view Kotlin, TOML, Java pr
 
 This report records what the `cf view` support for the Android port's file
 formats costs, measured against the operating maximums in the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md),
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md),
 and how well it covers the files in the organization's repositories. Kotlin
 and TOML run on the shared Tree-sitter adapter. Java properties files,
 ProGuard rules, and XML use focused scanners.

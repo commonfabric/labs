@@ -237,7 +237,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "commonfabric-core-cf-row"
+name = "commonfabric-core-cf"
 version = "0.0.0"
 dependencies = [
  "clap",

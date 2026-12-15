@@ -177,23 +177,26 @@ impl OrderState {
     fn get_or_build(
         &self,
         arena: &MemoryAccounting,
-        build: impl FnOnce() -> OrderedIndex,
-    ) -> &OrderedIndex {
+        build: impl FnOnce() -> Result<OrderedIndex>,
+    ) -> Result<&OrderedIndex> {
         if let Some(index) = self.index.get() {
-            return index;
+            return Ok(index);
         }
         let mut pending = self.patch.lock().expect("Ordered index state is available");
-        let index = self.index.get_or_init(|| {
-            pending
-                .as_ref()
-                .and_then(|pending| {
-                    Self::apply_patches(arena, &pending.patch, true)
-                        .expect("Waits for predecessor builders")
-                })
-                .unwrap_or_else(build)
+        if let Some(index) = self.index.get() {
+            return Ok(index);
+        }
+        let inherited = pending.as_ref().and_then(|pending| {
+            Self::apply_patches(arena, &pending.patch, true)
+                .expect("Waits for predecessor builders")
         });
+        let index = match inherited {
+            Some(index) => index,
+            None => build()?,
+        };
+        arena.check_room(0)?;
         *pending = None;
-        index
+        Ok(self.index.get_or_init(|| index))
     }
 
     fn inherit(&self, arena: &MemoryAccounting) {
@@ -208,7 +211,9 @@ impl OrderState {
         };
         match Self::apply_patches(arena, &edits.patch, false) {
             Ok(index) => {
-                if let Some(index) = index {
+                if let Some(index) = index
+                    && arena.check_room(0).is_ok()
+                {
                     self.index.get_or_init(|| index);
                 }
                 // When every predecessor is still cold, the next window builds this root.
@@ -305,7 +310,15 @@ pub struct RelationImage {
     header: HeaderColumns,
     fields: Directory<FieldColumns>,
     indexes: Arc<Allocation<Orders>>,
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub(super) blobs: Option<Arc<super::blobs::Blobs>>,
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pending: Option<Arc<Allocation<Mutex<PendingValues>>>>,
 }
+
+/// Values for a staged batch remain readable before the SQLite commit.
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+type PendingValues = Map<[u8; 32], Arc<Allocation<Vec<u8>>>>;
 
 impl RelationImage {
     pub(super) fn new<const ORDERED: bool>(
@@ -342,6 +355,10 @@ impl RelationImage {
             header: HeaderColumns::default(),
             fields,
             indexes: arena.allocate(indexes, index_bytes),
+            #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+            blobs: None,
+            #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+            pending: None,
         })
     }
 
@@ -371,10 +388,16 @@ impl RelationImage {
     /// Materializes the portable fields and labels without index visibility.
     #[inline]
     pub fn unindexed_row(&self, slot: Slot) -> Option<Row> {
-        let mut row = self.row_header(slot)?;
+        self.read_unindexed(slot).ok().flatten()
+    }
+
+    fn read_unindexed(&self, slot: Slot) -> Result<Option<Row>> {
+        let Some(mut row) = self.row_header(slot) else {
+            return Ok(None);
+        };
         for &(id, _) in &self.layout.fields {
             let field = self.fields.get(id).expect("Declared field");
-            if let Some(value) = field.value.value(slot) {
+            if let Some(value) = self.read_column(&field.value, slot)? {
                 row.fields.insert(id, value);
             }
             if let Some(label) = field.label.get(slot) {
@@ -384,12 +407,19 @@ impl RelationImage {
                 row.reference_labels.insert(id, labels);
             }
         }
-        Some(row)
+        Ok(Some(row))
     }
 
     /// Materializes a live row, including its columnar labels and index classes.
     pub fn row(&self, slot: Slot) -> Option<Row> {
-        let mut row = self.unindexed_row(slot)?;
+        self.try_row(slot).ok().flatten()
+    }
+
+    /// Returns an error if an external value fails verification.
+    pub fn try_row(&self, slot: Slot) -> Result<Option<Row>> {
+        let Some(mut row) = self.read_unindexed(slot)? else {
+            return Ok(None);
+        };
         for (layout, state) in self.layout.indexes.iter().zip(self.indexes.iter()) {
             let class = state
                 .visibility
@@ -397,14 +427,37 @@ impl RelationImage {
                 .expect("Live rows carry visibility");
             row.visibility.insert(layout.index, class);
         }
-        Some(row)
+        Ok(Some(row))
     }
 
     /// Reads one field from a live row.
     pub fn field(&self, slot: Slot, field: u32) -> Option<Value> {
+        self.try_field(slot, field).ok().flatten()
+    }
+
+    /// Reads just the named field and reports a failed external read.
+    pub fn try_field(&self, slot: Slot, field: u32) -> Result<Option<Value>> {
         self.touch();
-        self.header.live(slot).then_some(())?;
-        self.fields.get(field)?.value.value(slot)
+        if self.header.live(slot)
+            && let Some(field) = self.fields.get(field)
+        {
+            return self.read_column(&field.value, slot);
+        }
+        Ok(None)
+    }
+
+    fn read_column(&self, column: &Column, slot: Slot) -> Result<Option<Value>> {
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        if let Some((kind, hash)) = column.address(slot) {
+            if let Some(pending) = &self.pending
+                && let Some(bytes) = pending.lock().expect("Staged values").get(&hash)
+            {
+                return Ok(Some(kind.load(bytes)?));
+            }
+            let blobs = self.blobs.as_ref().expect("External column source");
+            return blobs.read(&self.arena, hash, kind).map(Some);
+        }
+        Ok(column.value(slot))
     }
 
     /// Reads the labels on a live row header.
@@ -456,11 +509,13 @@ impl RelationImage {
             on_scan();
             let mut order = OrderedIndex::default();
             for slot in self.slots() {
-                let key = self.slot_keys(slot, layout, state);
+                let key = self.slot_keys(slot, layout, state)?;
+                self.arena.check_room(key.iter().map(Vec::capacity).sum())?;
                 order.replace(&self.arena, slot, None, Some(key));
+                self.arena.check_room(0)?;
             }
-            order
-        });
+            Ok(order)
+        })?;
         Ok(order.seek(&prefix, window.reverse, window.limit))
     }
 
@@ -474,8 +529,19 @@ impl RelationImage {
 
     /// Bytes reachable from this relation version, counting shared data once.
     pub fn bytes(&self) -> usize {
-        arc_bytes::<Self>()
-            + self.lifetime.bytes()
+        let mut bytes = arc_bytes::<Self>();
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        if let Some(pending) = &self.pending {
+            bytes += pending.bytes()
+                + pending
+                    .lock()
+                    .expect("Staged values")
+                    .iter()
+                    .map(|(_, value)| PendingValues::node_bytes() + value.bytes())
+                    .sum::<usize>();
+        }
+        bytes += self.lifetime.bytes();
+        bytes
             + self.layout.bytes()
             + self.indexes.bytes()
             + self.by_id.iter().count() * Map::<RowId, Slot>::node_bytes()
@@ -555,12 +621,16 @@ impl RelationImage {
         before: &Self,
         changes: impl IntoIterator<Item = &'a RowChange>,
     ) -> Result<()> {
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        {
+            self.pending = None;
+        }
         let mut slots = Vec::new();
         for change in changes {
             let id = change.id();
             match change {
                 RowChange::Upsert { row, .. } => self.upsert::<ORDERED>(row)?,
-                RowChange::Delete { .. } => self.delete::<ORDERED>(&id),
+                RowChange::Delete { .. } => self.delete::<ORDERED>(&id)?,
             }
             if ORDERED && self.has_orders() {
                 slots.extend(before.lookup_slot(&id));
@@ -576,25 +646,46 @@ impl RelationImage {
         for (position, layout) in self.layout.indexes.iter().enumerate() {
             let previous = &before.indexes[position];
             let current = &self.indexes[position];
-            let edits = slots
-                .iter()
-                .filter_map(|&slot| {
-                    let old = before
-                        .live_id(slot)
-                        .map(|_| before.slot_keys(slot, layout, previous));
-                    let new = self
-                        .live_id(slot)
-                        .map(|_| self.slot_keys(slot, layout, current));
-                    (old != new).then_some((slot, old, new))
+            #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+            if layout.columns.iter().any(|column| {
+                let OrderColumn::Field(field) = column.key.column else {
+                    return false;
+                };
+                slots.iter().any(|&slot| {
+                    [before, &*self].iter().any(|relation| {
+                        relation
+                            .fields
+                            .get(field)
+                            .is_some_and(|f| f.value.address(slot).is_some())
+                    })
                 })
-                .collect::<Box<[_]>>();
+            }) {
+                // Defer reading changed external order keys to the next window.
+                Arc::make_mut(&mut self.indexes)[position].order =
+                    OrderState::new(&self.arena, None);
+                continue;
+            }
+            let mut edits = Vec::new();
+            for &slot in &slots {
+                let old = before
+                    .live_id(slot)
+                    .map(|_| before.slot_keys(slot, layout, previous))
+                    .transpose()?;
+                let new = self
+                    .live_id(slot)
+                    .map(|_| self.slot_keys(slot, layout, current))
+                    .transpose()?;
+                if old != new {
+                    edits.push((slot, old, new));
+                }
+            }
             let state = &mut Arc::make_mut(&mut self.indexes)[position];
             if !edits.is_empty() {
                 state.order = OrderState::new(
                     &self.arena,
                     Some(OrderPatch {
                         base: Some(previous.order.clone()),
-                        edits,
+                        edits: edits.into_boxed_slice(),
                     }),
                 );
             }
@@ -604,6 +695,10 @@ impl RelationImage {
 
     /// Reuses indexes completed on the predecessor through the instant of publication.
     pub(super) fn inherit_orders(&self) {
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        if let Some(pending) = &self.pending {
+            *pending.lock().expect("Staged values") = Map::default();
+        }
         for state in self.indexes.iter() {
             state.order.inherit(&self.arena);
         }
@@ -630,7 +725,7 @@ impl RelationImage {
             );
             ids.push((row.id, slot));
             self.update_visibility(slot, Some(row));
-            self.header.set(&self.arena, slot, row);
+            self.header.set(&self.arena, slot, row)?;
         }
         for &(id, kind) in &self.layout.fields {
             let column = self
@@ -643,11 +738,49 @@ impl RelationImage {
         Ok(())
     }
 
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub(super) fn attach_blobs(
+        &mut self,
+        path: &str,
+        schema: &crate::schema::Schema,
+    ) -> Result<()> {
+        for (&id, def) in &schema.fields {
+            if def.kind.external_column()
+                || (!def.column && matches!(def.kind, Kind::Opaque | Kind::Compound))
+            {
+                if !self.fields.get(id).is_some_and(
+                    |field| matches!(field.value, Column::Var(kind, _) if kind == def.kind),
+                ) {
+                    return Err(Error::Format("Incompatible external field"));
+                }
+                self.fields
+                    .edit(id, &self.arena, || unreachable!())
+                    .external = true;
+                if self.blobs.is_none() {
+                    self.blobs = Some(self.arena.blob_source(path)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub(super) fn set_hash(&mut self, slot: Slot, field: u32, hash: &[u8; 32]) -> Result<()> {
+        if !self.fields.get(field).is_some_and(|field| field.external) {
+            return Err(Error::Format("Unknown external field"));
+        }
+        self.fields
+            .edit(field, &self.arena, || unreachable!())
+            .value
+            .set_hash(&self.arena, slot, hash)
+    }
+
     /// Publishes the slot directory only after all ranges have passed validation.
     #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-    pub(super) fn finish_sorted(&mut self, ids: &[(RowId, Slot)]) {
-        self.by_id = Map::from_sorted(&self.arena, ids);
+    pub(super) fn finish_sorted(&mut self, ids: &[(RowId, Slot)]) -> Result<()> {
+        self.by_id = Map::from_sorted(&self.arena, ids)?;
         self.lifetime.next_slot.store(ids.len() as u64, Relaxed);
+        Ok(())
     }
 
     pub(super) fn upsert<const ORDERED: bool>(&mut self, row: &Row) -> Result<()> {
@@ -671,19 +804,45 @@ impl RelationImage {
         if ORDERED {
             self.update_visibility(slot, Some(row));
         }
-        self.header.set(&self.arena, slot, row);
+        self.header.set(&self.arena, slot, row)?;
         for &(id, kind) in &self.layout.fields {
             let field = self
                 .fields
                 .edit(id, &self.arena, || (FieldColumns::new(kind), 0));
+            #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+            if field.external
+                && let Some(value) = row.fields.get(&id)
+                && let Column::Var(kind, _) = &field.value
+            {
+                let bytes = kind.store(value)?;
+                if let Some(hash) = crate::binding::external_hash(&bytes) {
+                    if field.value.address(slot) != Some((*kind, hash)) {
+                        self.arena.check_room(bytes.capacity())?;
+                        let pending = self.pending.get_or_insert_with(|| {
+                            self.arena.allocate(Mutex::new(Map::default()), 0)
+                        });
+                        let len = bytes.capacity();
+                        pending.lock().expect("Staged values").insert(
+                            &self.arena,
+                            hash,
+                            self.arena.allocate(bytes, len),
+                        );
+                    }
+                    field.value.set_hash(&self.arena, slot, &hash)?;
+                    field
+                        .label
+                        .set(&self.arena, slot, row.field_labels.get(&id).copied());
+                    continue;
+                }
+            }
             field.set(&self.arena, slot, row, id, was_live)?;
         }
-        Ok(())
+        self.arena.check_room(0)
     }
 
-    fn delete<const ORDERED: bool>(&mut self, id: &RowId) {
+    fn delete<const ORDERED: bool>(&mut self, id: &RowId) -> Result<()> {
         let Some(slot) = self.lookup_slot(id) else {
-            return;
+            return Ok(());
         };
         if ORDERED {
             self.update_visibility(slot, None);
@@ -696,11 +855,12 @@ impl RelationImage {
                 self.fields
                     .edit(id, &self.arena, || (FieldColumns::new(kind), 0))
                     .value
-                    .delete(&self.arena, slot);
+                    .delete(&self.arena, slot)?;
             }
         }
-        self.header.delete(&self.arena, slot);
+        self.header.delete(&self.arena, slot)?;
         self.by_id.remove(id);
+        self.arena.check_room(0)
     }
 
     fn validate(&self, row: &Row) -> Result<()> {
@@ -738,17 +898,16 @@ impl RelationImage {
             .map_err(|_| Error::Format("Index is absent from the loaded relation"))
     }
 
-    fn slot_keys(&self, slot: Slot, layout: &IndexLayout, state: &IndexState) -> [Vec<u8>; 2] {
+    fn slot_keys(&self, slot: Slot, layout: &IndexLayout, state: &IndexState) -> Result<IndexKeys> {
         let header = self.header.row(slot);
         let values = layout
             .columns
             .iter()
-            .map(|column| {
-                self.order_value(&header, column.key.column, |field| {
-                    self.fields.get(field)?.value.value(slot)
-                })
+            .map(|column| match column.key.column {
+                OrderColumn::Field(field) => self.try_field(slot, field),
+                other => Ok(self.order_value(&header, other, |_| unreachable!())),
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         keys(
             state
                 .visibility
@@ -758,7 +917,6 @@ impl RelationImage {
             &values,
             header.id,
         )
-        .expect("Stored index keys are valid")
     }
 
     fn order_value(
@@ -807,10 +965,12 @@ fn store_39_concurrent_readers_build_one_index() {
         for _ in 0..16 {
             scope.spawn(|| {
                 ready.wait();
-                order.get_or_build(&arena, || {
-                    builds.fetch_add(1, Relaxed);
-                    OrderedIndex::default()
-                });
+                order
+                    .get_or_build(&arena, || {
+                        builds.fetch_add(1, Relaxed);
+                        Ok(OrderedIndex::default())
+                    })
+                    .unwrap();
             });
         }
     });
@@ -848,7 +1008,7 @@ impl RelationImage {
             .into_iter()
             .map(|(key, slot)| {
                 let row = self
-                    .row(slot)
+                    .try_row(slot)?
                     .ok_or(Error::Format("Index names an absent row"))?;
                 let values = layout
                     .columns

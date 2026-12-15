@@ -289,6 +289,105 @@ describe("invalidation", () => {
         );
       });
     });
+
+    describe("a revert of a write its reader made", () => {
+      // `reader` reads `of:cell` and wrote it in the reverted transaction, as
+      // a computation that reads its own output does.
+
+      /** A revert of `writer`'s change to `read`, refused for `reason`. */
+      const revertOf = (writer: Action, reason: Record<string, unknown>) => ({
+        type: "revert" as const,
+        space: read.space,
+        changes: [{
+          address: { id: read.id, type: "application/json", path: [] },
+          before: { value: 2 },
+          after: { value: 1 },
+        }] as IMemoryChange[],
+        reason: reason as never,
+        source: { sourceAction: writer } as IStorageTransaction,
+      });
+
+      const deterministic = {
+        "an encode refusal": {
+          name: "UnencodableValueError",
+          message: "Cannot encode a record key of 1025 code points",
+        },
+        "a row-label verdict": {
+          name: "RowLabelCommitError",
+          message: "sqlite commit refused: row label verdict",
+        },
+        "a refusal for lack of a grant": {
+          name: "AuthorizationError",
+          message: "write authorization denied",
+          permanentEvidence: true,
+          aclRevision: 3,
+        },
+      };
+
+      for (const [what, reason] of Object.entries(deterministic)) {
+        it(`leaves the writer clean for ${what}`, () => {
+          const reader: Action = function reader() {};
+          const { state, nodes } = readerState({
+            reader,
+            diagnosisEnabled: false,
+            changeGroupToActionId: new Map(),
+          });
+
+          processStorageNotification(state, revertOf(reader, reason));
+
+          expect(nodes.get(reader)?.status).toBe("clean");
+        });
+      }
+
+      const convergent = {
+        "a stale basis": {
+          name: "ConflictError",
+          message: "stale confirmed read: of:cell at seq 1 conflicted with " +
+            "seq 2",
+        },
+        "an unclassified refusal": {
+          name: "TransactionError",
+          message: "unclassified",
+        },
+        "a speculative read basis": {
+          name: "SpeculativeBasisError",
+          message: "authored commit refused: its read basis names " +
+            "speculative overlay layer(s) 3",
+        },
+      };
+
+      for (const [what, reason] of Object.entries(convergent)) {
+        it(`invalidates the writer for ${what}`, () => {
+          const reader: Action = function reader() {};
+          const { state, nodes } = readerState({
+            reader,
+            diagnosisEnabled: false,
+            changeGroupToActionId: new Map(),
+          });
+
+          processStorageNotification(state, revertOf(reader, reason));
+
+          expect(nodes.get(reader)?.status).toBe("invalid");
+        });
+      }
+
+      it("invalidates a reader other than the writer for an encode refusal", () => {
+        const reader: Action = function reader() {};
+        const writer: Action = function writer() {};
+        const { state, nodes } = readerState({
+          reader,
+          diagnosisEnabled: false,
+          changeGroupToActionId: new Map(),
+        });
+
+        processStorageNotification(
+          state,
+          revertOf(writer, deterministic["an encode refusal"]),
+        );
+
+        expect(nodes.get(reader)?.status).toBe("invalid");
+      });
+    });
   });
 
   describe("markInvalid()", () => {

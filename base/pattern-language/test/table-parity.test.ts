@@ -113,45 +113,53 @@ function declarations(ts: typeof TS) {
     ts.forEachChild(node, register);
   }
   register(registry);
-  register(parse("runtime/ui/src/v2/row-components-with-runtime.ts"));
-  // Read the additional controls from their own registrations.
-  for (
-    const tag of [
-      "cf-copy-button",
-      "cf-render",
-      "cf-tags",
-      "cf-fab",
-      "cf-pattern-install",
-      "cf-tabs",
-      "cf-tab-list",
-      "cf-tab",
-      "cf-tab-panel",
-      "cf-cfc-authorship",
-      "cf-cfc-label",
-      "cf-custody-answer",
-      "cf-empty-state",
-      "cf-image-input",
-      "cf-link-preview",
-      "cf-message-input",
-    ]
-  ) {
-    const entry = parse(`runtime/ui/src/v2/components/${tag}/index.ts`);
-    const definition = (node: TS.Node) => {
-      if (
-        ts.isCallExpression(node) &&
-        node.expression.getText() === "customElements.define" &&
-        ts.isStringLiteral(node.arguments[0]) &&
-        node.arguments[0].text === tag
-      ) {
-        const element = node.arguments[1].getText();
-        if (tags.has(tag)) expect(tags.get(tag)).toEqual(element);
-        tags.set(tag, element);
+  // Controls implemented by host bindings carry their declaration in JSX.
+  const hostTags = new Set([
+    "cf-cell-link",
+    "cf-code-editor",
+    "cf-profile-badge",
+    "cf-submit-input",
+    "cf-copy-button",
+    "cf-render",
+    "cf-tags",
+    "cf-fab",
+    "cf-pattern-install",
+    "cf-tabs",
+    "cf-tab-list",
+    "cf-tab",
+    "cf-tab-panel",
+    "cf-cfc-authorship",
+    "cf-cfc-label",
+    "cf-custody-answer",
+    "cf-empty-state",
+    "cf-image-input",
+    "cf-link-preview",
+    "cf-message-input",
+  ]);
+  const sinkTags = new Set<string>();
+  function readSinks(node: TS.Node) {
+    if (
+      ts.isVariableDeclaration(node) &&
+      node.name.getText() === "componentProperties" &&
+      node.initializer && ts.isNewExpression(node.initializer)
+    ) {
+      const entries = node.initializer.arguments?.[0];
+      if (!entries || !ts.isArrayLiteralExpression(entries)) {
+        throw new Error("componentProperties");
       }
-      ts.forEachChild(node, definition);
-    };
-    definition(entry);
-    if (!tags.has(tag)) throw new Error(tag);
+      for (const entry of entries.elements) {
+        if (!ts.isArrayLiteralExpression(entry)) {
+          throw new Error(entry.getText());
+        }
+        const key = entry.elements[0];
+        if (!ts.isStringLiteral(key)) throw new Error(entry.getText());
+        sinkTags.add(key.text);
+      }
+    }
+    ts.forEachChild(node, readSinks);
   }
+  readSinks(parse("runtime/row-client/src/render/sinks.ts"));
+  for (const tag of hostTags) expect(sinkTags.has(tag)).toBe(true);
   const jsx = parse("runtime/html/src/jsx.d.ts");
   const attrs = new Map<string, Record<string, string>>();
   const names = new Map<string, string>();
@@ -161,6 +169,14 @@ function declarations(ts: typeof TS) {
       for (const member of n.members) {
         if (!ts.isPropertySignature(member) || !member.type) continue;
         const key = member.name.getText().replaceAll('"', "");
+        if (hostTags.has(key) && ts.isTypeReferenceNode(member.type)) {
+          const element = member.type.typeArguments?.[1]?.getText();
+          if (!element?.endsWith("Element")) throw new Error(key);
+          const name = element.slice(0, -"Element".length);
+          if (tags.has(key)) expect(tags.get(key)).toEqual(name);
+          tags.set(key, name);
+          hostTags.delete(key);
+        }
         if (tags.has(key) && ts.isTypeReferenceNode(member.type)) {
           const first = member.type.typeArguments?.[0];
           if (first && ts.isTypeReferenceNode(first)) {
@@ -174,6 +190,7 @@ function declarations(ts: typeof TS) {
     ts.forEachChild(n, collect);
   }
   collect(jsx);
+  expect([...hostTags]).toEqual([]);
   const rowJsx = parse("base/pattern-language/src/jsx-runtime.ts");
   function rowControls(n: TS.Node) {
     if (

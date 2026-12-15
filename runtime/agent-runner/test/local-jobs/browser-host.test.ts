@@ -390,6 +390,56 @@ describe("LocalJobBrowserHost", () => {
       host.close();
     });
 
+    it("frames each operation with the minted scope it addresses, as the run sent it", async () => {
+      const host = new LocalJobBrowserHost();
+      const stream = reader(host.attach());
+      const operation = { action: "back" } as const;
+      host.perform({ scope: "reading-1", session: "bank", operation });
+
+      expect((await stream.next())?.data).toEqual({
+        id: "1",
+        scope: "reading-1",
+        session: "bank",
+        operation,
+      });
+      host.close();
+    });
+
+    it("holds back a withdrawing session in its own scope, and not the session of that name in another", async () => {
+      const host = new LocalJobBrowserHost();
+      const stream = reader(host.attach());
+      const abort = new AbortController();
+      const click = host.perform(
+        { session: "a", operation: { action: "click", ref: "@e1" } },
+        abort.signal,
+      );
+      await stream.next();
+      abort.abort(new Error("moved on"));
+      await expect(click).rejects.toThrow("moved on");
+      await stream.next();
+
+      const held = host.perform({
+        session: "a",
+        operation: { action: "back" },
+      });
+      const scoped = host.perform({
+        scope: "reading-1",
+        session: "a",
+        operation: { action: "back" },
+      });
+
+      expect((await stream.next())?.data).toEqual({
+        id: "3",
+        scope: "reading-1",
+        session: "a",
+        operation: { action: "back" },
+      });
+      host.acceptResult("3", NAMED_OK);
+      expect(await scoped).toEqual(NAMED_OK);
+      expect(await settled(held)).toBe(false);
+      host.close();
+    });
+
     it("says which sessions hold the person's account data", async () => {
       const host = new LocalJobBrowserHost();
       const stream = reader(host.attach());

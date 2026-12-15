@@ -25,6 +25,11 @@ const NAVIGATION =
 const SCALE = "patterns/integration/topic-board-scale.bench.ts";
 const SETUP = "patterns/integration/fabrichat-setup.bench.ts";
 
+const ENGINE = "runtime/memory/test/v2-engine-read.bench.ts";
+const PIECE = "runtime/piece/test/piece-cold-runtime.bench.ts";
+const GET_DEFAULT = "PiecesController.getDefaultPattern(runIt=true, fresh runtime)";
+const ADD = "PiecesController.add(single persisted piece, fresh runtime)";
+
 const STATS = {
   min: 1,
   avg: 2,
@@ -56,6 +61,10 @@ const report = (benches: Bench[]): string =>
 /** A report carrying everything the tiles read. */
 const completeBenches = (): Bench[] => [
   bench(CALIBRATION_FILE, null, "integer arithmetic"),
+  bench(ENGINE, "engine read", "256 docs at head"),
+  bench(ENGINE, "engine read", "256 docs on a fork"),
+  bench(PIECE, null, GET_DEFAULT),
+  bench(PIECE, null, ADD),
   bench(NAVIGATION, "topic board", "journey"),
   bench(SCALE, "topic board scale", "100"),
   bench(SETUP, "fabrichat setup", "home cold"),
@@ -163,17 +172,12 @@ describe("bench-report", () => {
   });
 
   describe("KEY_BENCHMARKS", () => {
-    // Spelled out rather than read from the constant: these strings are the
-    // dashboard's side of a contract with three benchmark files, and a test
-    // that reads the constant agrees with whatever it comes to say.
-
-    it("is the topic board journey, the 100-topic board load, and the FabriChat Home and room setup", () => {
+    it("requires the engine read and cold runtime series in live reports", () => {
       expect([...KEY_BENCHMARKS]).toEqual([
-        `${NAVIGATION} > topic board/journey`,
-        `${SCALE} > topic board scale/100`,
-        `${SETUP} > fabrichat setup/home cold`,
-        `${SETUP} > fabrichat setup/home warm`,
-        `${SETUP} > fabrichat setup/room`,
+        `${ENGINE} > engine read/256 docs at head`,
+        `${ENGINE} > engine read/256 docs on a fork`,
+        `${PIECE} > ${GET_DEFAULT}`,
+        `${PIECE} > ${ADD}`,
       ]);
     });
   });
@@ -217,6 +221,10 @@ describe("bench-report", () => {
       const { metrics } = parseBenchmarkReport(report(completeBenches()));
       expect([...metrics.keys()]).toEqual([
         `${CALIBRATION_FILE} > integer arithmetic`,
+        `${ENGINE} > engine read/256 docs at head`,
+        `${ENGINE} > engine read/256 docs on a fork`,
+        `${PIECE} > ${GET_DEFAULT}`,
+        `${PIECE} > ${ADD}`,
         `${NAVIGATION} > topic board/journey`,
         `${SCALE} > topic board scale/100`,
         `${SETUP} > fabrichat setup/home cold`,
@@ -299,23 +307,23 @@ describe("bench-report", () => {
 
     it("returns the key benchmark a renamed group took out of the report", () => {
       const benches = completeBenches().map((b) =>
-        b.group === "topic board" ? { ...b, group: "topic board (x)" } : b
+        b.name === "256 docs at head" ? { ...b, group: "read" } : b
       );
       expect(benchmarkReportProblem(report(benches)))
-        .toContain(`no "${NAVIGATION} > topic board/journey"`);
+        .toContain(`no "${ENGINE} > engine read/256 docs at head"`);
     });
 
     it("returns the key benchmark a moved file took out of the report", () => {
       const benches = completeBenches().map((b) =>
-        b.origin.endsWith(SCALE)
+        b.name === "256 docs on a fork"
           ? {
             ...b,
-            origin: b.origin.replace(SCALE, "runtime/x/scale.bench.ts"),
+            origin: b.origin.replace(ENGINE, "runtime/x/scale.bench.ts"),
           }
           : b
       );
       expect(benchmarkReportProblem(report(benches)))
-        .toContain(`no "${SCALE} > topic board scale/100"`);
+        .toContain(`no "${ENGINE} > engine read/256 docs on a fork"`);
     });
 
     it("returns every key benchmark when none is in the report", () => {
@@ -333,10 +341,10 @@ describe("bench-report", () => {
       // benchmark that threw is a key benchmark that is not there.
 
       const benches = completeBenches().map((b) =>
-        b.group === "topic board scale" ? threw(b) : b
+        b.name === "256 docs on a fork" ? threw(b) : b
       );
       expect(benchmarkReportProblem(report(benches)))
-        .toContain(`no "${SCALE} > topic board scale/100"`);
+        .toContain(`no "${ENGINE} > engine read/256 docs on a fork"`);
     });
   });
 });

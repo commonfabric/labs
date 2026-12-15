@@ -18,14 +18,7 @@ deno task cf check pattern.tsx --verbose-errors     # more error context
 pattern once, so it catches both type errors and graph-construction errors
 ("reactive reference outside context", handlers in the wrong scope, ...).
 `--show-transformed` is your X-ray: when behavior is mysterious, look at
-what your source actually compiled into before theorizing. The transformed
-output is dense — pipe it into `cf view`, an interactive syntax-aware pager
-that colors builders, schemas, and closures and lets you navigate the
-structure tree:
-
-```bash
-deno task cf check pattern.tsx --show-transformed --no-run | deno task cf view
-```
+what your source actually compiled into before theorizing.
 
 ## Set up identity and server
 

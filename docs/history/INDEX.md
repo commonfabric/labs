@@ -233,6 +233,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Executed plans and work orders
 
+- [`cf view` language and syntax coverage](plans/cf-view-language-coverage.md) — 2026-07 to 2026-12 plan for syntax highlighting, structure trees, and file-format selection in `cf view`, archived 2026-12-14 when `cf view` was extracted to the standalone `hixide` tool in the `contraptions` repository and removed from `labs`.
 - [Indexed collections without server execution](plans/indexed-collections-without-server-execution.md) — 2026-11-24 plan, executed the same day: toolshed's `IndexedCollectionHost` keeps indexed collections current while server execution is off, with one maintenance runtime fed by the memory server's admitted commits and built only once a space lists a collection, the toolshed identity a memory service principal on that arm, clients that maintain `"none"`, and `add()` listing its collection in its own commit; rehearsed on a local toolshed with `cf` and two browser tabs.
 - [Sending a message to a local job](plans/agent-runner-job-continuation.md) — 2026-10-27 plan, executed 2026-10-28: the local job route `POST /jobs/<id>/messages`, which steers a queued or running job before its next model turn and follows up a finished one as a new job continuing its conversation; the message lifecycle in which every accepted message is delivered, opens a follow-up, or is dropped with a reason before its holder's terminal event; replay on the caller's key; the cf-harness steer seam (`takeMessages`) and `--continue-run`, a new run from another run's last complete checkpoint; the runner wiring that gives a conversation one workspace and each job its own result file; and stage 5, which shares one next-run builder between continuation and chat turns, rebuilds a continued run's system prompt from recorded inputs, carries attachments into follow-ups, streams text and usage, and lets a conversation survive a runner restart.
 - [The serving cycle without server round trips](plans/serving-cycle-local-quiescence.md) — 2026-10-11 plan, executed the same day: timing rows for each phase of the serving cycle, the demand pass answered from a per-session share cache, the settle decided locally under the store read-through with the feed's drain as its barrier, the post-commit publish and outbox drain pipelined and reverted on the measurement, and the flush deadline measured as the cadence; the record under development/performance holds the numbers.
@@ -412,9 +413,14 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 - [topics-indexed-collection-rollback.md](topics-indexed-collection-rollback.md) — decision record for reverting the Topics board's move to an indexed collection (#10025) the day it merged, to roll it out after a test migration of the team's board; the accepted break forgives `result.board` and `result.adoptTopics` over the five collection-board baselines the revert keeps.
 - [topics-collection-board-rework-break.md](topics-collection-board-rework-break.md) — decision record for the Topics board's contract break when the collection board returned after its rollback: `topics`, `index` and `mentionable` read as the rows of one query over the collection, numbering by a counter cell, an indexed number column for lookups, the `names` map kept for `top/<n>` slug addressing, and the removal of `namesTable`, `backfillNames`, `crossrefs` and `crossrefIndex`, November 2026.
 - [fabrichat-room-participant-outputs-break.md](fabrichat-room-participant-outputs-break.md) — decision record for the FabriChat room participant outputs break: why a room stopped offering `participantEntries` and `participantPrincipals`, the older shapes of its `members`, once a native client no longer read them, what the pattern-update gate reports against the room's recorded baselines, which entries name which baselines, and what a running piece sees, December 2026.
+- [fabrichat-room-participants-link-break.md](fabrichat-room-participants-link-break.md) — decision record for the FabriChat room participants link break: why a room's `participants`, and the Loom root's, became an optional link to the roster the space's root stores, replacing the room's `roster`, why a room that isn't its space's root lists and joins its container's participants alone, why the default app and the manager's `ChatRoomLink` keep their shapes, what the pattern-update gate reports against the room's and the Loom root's recorded baselines, which entries name which baselines, and what a running piece sees, December 2026.
+- [budget-tracker-category-entries-break.md](budget-tracker-category-entries-break.md) — decision record for the budget tracker's `spentByCategory` becoming a list of `{ category, spent }` entries in place of a record keyed by category, after a category over FVJ1's 1,024-code-point record-key limit made the derived record impossible to store: the one path the update proof names over the data view's one baseline, and a vintage replay showing an updated piece recomputes the entries, December 2026.
+- [fabrichat-room-member-surface-break.md](fabrichat-room-member-surface-break.md) — decision record for the FabriChat room member surface break: why a room no longer offers an add of its own, removing `addMember`, `addRequests` and its picker of people, why `canAdd` stays, why the manager keeps `createGroup`'s members, `offerRoom` (which now refuses) and `joinableByLink` (now refused) declared so Home's contract does not change, what the pattern-update gate reports against the room's recorded baselines, which entries name which baselines, and what a running piece sees, December 2026.
+- [fabrichat-group-member-surface-break.md](fabrichat-group-member-surface-break.md) — decision record for the FabriChat group member surface break: why the manager creates a group with its creator alone and refuses a `createGroup` naming members with a reason telling the person to update their app, why `members` and `profiles` stay declared, why `offerRoom`, `people`, `askedPeople`, `askForPeople` and the events' `member` and `joinableByLink` go while direct rooms keep their grant, offer and notice, what the pattern-update gate reports against the manager's and Home's recorded baselines, which entries name which baselines and Home's required-pattern override, and what a running piece and an older client see, December 2026.
 
 ## Runtime specifications superseded at cutover
 
+- [cfc-render-boundary-composition.md](specs/cfc-render-boundary-composition.md) — Browser worker and live Cell render boundaries.
 - [PATTERN_TESTING_SPEC.md](specs/PATTERN_TESTING_SPEC.md) — Pattern testing.
 - [cell-reference-grammar.md](specs/cell-reference-grammar.md) — The cell reference grammar.
 - [cfc-commit-preparation.md](specs/cfc-commit-preparation.md) — CFC commit preparation.
@@ -468,6 +474,45 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 - [ts-transformer/](specs/ts-transformer/) — TypeScript pattern language, lowering and transformation stages. Start at [README.md](specs/ts-transformer/README.md).
 - [verifiable-execution/](specs/verifiable-execution/) — Verifiable state updates, capabilities and receipts. Start at [README.md](specs/verifiable-execution/README.md).
 - [webhook-ingress/](specs/webhook-ingress/) — Webhook routing and ingestion. Start at [README.md](specs/webhook-ingress/README.md).
+
+- [non-idempotent-detection.md](development/debugging/non-idempotent-detection.md) — Detecting Non-Idempotent Computations.
+- [host-embedding.md](features/host-embedding.md) — Host Embedding Contract.
+- [ChatIndexEntry.md](specs/fabrichat/ChatIndexEntry.md) — ChatIndexEntry.
+- [ChatManagerOutput.md](specs/fabrichat/ChatManagerOutput.md) — ChatManagerOutput.
+- [ChatMessage.md](specs/fabrichat/ChatMessage.md) — ChatMessage.
+- [ChatMessageList.md](specs/fabrichat/ChatMessageList.md) — ChatMessageList.
+- [ChatMessageWindow-cutover.md](specs/fabrichat/ChatMessageWindow-cutover.md) — ChatMessageWindow.
+- [ChatProfile.md](specs/fabrichat/ChatProfile.md) — ChatProfile.
+- [ChatReaction.md](specs/fabrichat/ChatReaction.md) — ChatReaction.
+- [ChatReply.md](specs/fabrichat/ChatReply.md) — ChatReply.
+- [ChatRoomAbout.md](specs/fabrichat/ChatRoomAbout.md) — ChatRoomAbout.
+- [ChatRoomOutput.md](specs/fabrichat/ChatRoomOutput.md) — ChatRoomOutput.
+- [ChatRoomPolicy.md](specs/fabrichat/ChatRoomPolicy.md) — ChatRoomPolicy.
+- [ChatThreadSummary.md](specs/fabrichat/ChatThreadSummary.md) — ChatThreadSummary.
+- [FabriChatAdapter.md](specs/fabrichat/FabriChatAdapter.md) — FabriChatAdapter.
+- [FabriChatManager.md](specs/fabrichat/FabriChatManager.md) — FabriChatManager.
+- [FabriChatPlacement.md](specs/fabrichat/FabriChatPlacement.md) — FabriChatPlacement.
+- [FabriChatRoom.md](specs/fabrichat/FabriChatRoom.md) — FabriChatRoom.
+- [README.md](specs/fabrichat/README.md) — FabriChat.
+- [clients.md](specs/fabrichat/clients.md) — FabriChat: requirements on clients.
+- [FileEntry.md](specs/fabrifile/FileEntry.md) — FileEntry.
+- [FileStore.md](specs/fabrifile/FileStore.md) — FileStore.
+- [FileStoreOutput.md](specs/fabrifile/FileStoreOutput.md) — FileStoreOutput.
+- [FileStoreView.md](specs/fabrifile/FileStoreView.md) — FileStoreView.
+- [README.md](specs/fabrifile/README.md) — FabriFile.
+- [clients.md](specs/fabrifile/clients.md) — FabriFile: requirements on clients.
+- [1-overview.md](specs/fuse-filesystem/1-overview.md) — 1. Overview and Motivation.
+- [10-cfc-filesystem-api-semantics.md](specs/fuse-filesystem/10-cfc-filesystem-api-semantics.md) — 10. CFC Filesystem API Semantics.
+- [11-entity-lookup-enumeration.md](specs/fuse-filesystem/11-entity-lookup-enumeration.md) — 11. Entity Lookup, Enumeration, and Performance.
+- [2-path-scheme.md](specs/fuse-filesystem/2-path-scheme.md) — 2. Path Scheme and Filesystem Layout.
+- [3-json-mapping.md](specs/fuse-filesystem/3-json-mapping.md) — 3. JSON-to-Filesystem Mapping.
+- [4-read-write.md](specs/fuse-filesystem/4-read-write.md) — 4. Read/Write Semantics.
+- [5-architecture.md](specs/fuse-filesystem/5-architecture.md) — 5. Architecture.
+- [6-reactivity.md](specs/fuse-filesystem/6-reactivity.md) — 6. Reactivity and Caching.
+- [7-open-questions.md](specs/fuse-filesystem/7-open-questions.md) — 7. Open Questions.
+- [8-fs-projections.md](specs/fuse-filesystem/8-fs-projections.md) — 8. Filesystem Projections (`[FS]`).
+- [9-cfc-annotations.md](specs/fuse-filesystem/9-cfc-annotations.md) — CFC FUSE Annotation Slice.
+- [README.md](specs/fuse-filesystem/README.md) — FUSE Filesystem for Common Fabric Spaces.
 
 ## Investigations, journals, and working notes
 

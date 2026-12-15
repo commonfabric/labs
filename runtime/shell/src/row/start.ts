@@ -9,8 +9,8 @@ const script = document.querySelector<HTMLScriptElement>(
 );
 if (script?.src === import.meta.url) {
   const initial = location.href;
-  if (/^\/row\/join(?:\/|$)/.test(location.pathname)) {
-    history.replaceState(null, "", "/row/join");
+  if (/^\/join(?:\/|$)/.test(location.pathname)) {
+    history.replaceState(null, "", "/join");
   }
   const { worker, wasm } = script.dataset;
   await startRowShell(initial, worker && wasm ? { worker, wasm } : undefined);

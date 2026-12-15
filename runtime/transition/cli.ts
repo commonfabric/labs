@@ -26,10 +26,10 @@ export function confirmMembers(review: readonly Review[]) {
 }
 
 /** Accepts a raw seed or its hexadecimal representation from a local file. */
-async function readKey(file = Deno.env.get("CF_ROW_IDENTITY")) {
+async function readKey(file = Deno.env.get("CF_IDENTITY")) {
   if (!file) {
     throw new Error(
-      "Select a seed file with `--identity` or `CF_ROW_IDENTITY`",
+      "Select a seed file with `--identity` or `CF_IDENTITY`",
     );
   }
   const bytes = await Deno.readFile(file);

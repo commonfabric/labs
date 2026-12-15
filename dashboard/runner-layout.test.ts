@@ -34,8 +34,8 @@ const token = (id: number): Token => ({
 const slot = (
   id: string,
   job: Token | null = null,
-  { online = true, place = false }: { online?: boolean; place?: boolean } = {},
-): Slot => ({ id, name: id, label: id, online, job, place });
+  { online = true, outOfService = false, place = false }: { online?: boolean; outOfService?: boolean; place?: boolean } = {},
+): Slot => ({ id, name: id, label: id, online, outOfService, job, place });
 
 const box = (fields: Partial<Box> & { id: string }): Box => ({
   title: "",
@@ -115,6 +115,16 @@ describe("runner-layout", () => {
       expect(boxCount(box({ id: "m", slots: runners }))).toBe("1/3, 2 offline");
       expect(boxCount(box({ id: "m", slots: [slot("a"), slot("b")] }))).toBe("0/2");
     });
+
+    it("says how many of a machine's runners are out of service, counting none of them offline", () => {
+      const runners = [
+        slot("a", token(1), { outOfService: true }),
+        slot("b", null, { online: false, outOfService: true }),
+        slot("c", null, { online: false }),
+      ];
+      expect(boxCount(box({ id: "m", slots: runners }))).toBe("1/3, 1 offline, 2 out of service");
+      expect(boxCount(box({ id: "m", slots: runners.slice(0, 2) }))).toBe("1/2, 2 out of service");
+    });
   });
 
   describe("layoutBoard()", () => {
@@ -172,6 +182,18 @@ describe("runner-layout", () => {
           rect: { x: BOARD_INSET, y: 14, width: 800 - 2 * BOARD_INSET, height: 16 },
           style: "heading",
         });
+      });
+
+      it("counts the machine runners out of service apart from those in service, and only when there are some", () => {
+        const machines = (slots: Slot[]) => pool({ id: "m", kind: 0, boxes: [box({ id: "m", title: "m", slots })] });
+        const out = [slot("c", null, { outOfService: true }), slot("d", null, { online: false, outOfService: true })];
+        const layout = layoutBoard(board([machines([slot("a"), slot("b", token(1)), ...out])]), 800, 600, 16, measure);
+        expect(textsOf(layout)[0]).toBe("1 running · 0 queued · 1 of 2 machine runners idle · 2 out of service");
+        expect(textsOf(layout)).not.toContain("1 offline");
+        expect(textsOf(layoutBoard(board([machines(out)]), 800, 600, 16, measure))[0])
+          .toBe("0 running · 0 queued · 2 out of service");
+        expect(textsOf(layoutBoard(board([machines([slot("a")])]), 800, 600, 16, measure))[0])
+          .toBe("0 running · 0 queued · 1 of 1 machine runner idle");
       });
 
       it("leaves out the idle machine runners when there are none", () => {
@@ -266,6 +288,20 @@ describe("runner-layout", () => {
         expect(line.text).toBe("2 more pools not shown");
         expect(line.rect.y).toBeGreaterThan(lastPoolBottom(layout));
         expect(bottomOf(line.rect)).toBeLessThanOrEqual(height);
+      });
+
+      it("leaves off the pools with no jobs first, keeping the board's order, and counts them, when not every pool fits", () => {
+        const idle = Array.from({ length: 4 }, (_, i) => pool({ id: `idle${i}`, boxes: [box({ id: `idle${i}` })] }));
+        const busy = busyPool("busy", 100, 3);
+        const roomy = layoutBoard(board([...idle, busy]), 800, 100_000, 6, measure);
+        const height = bottomOf(roomy.pools[1].rect) + 30;
+
+        const layout = layoutBoard(board([...idle, busy]), 800, height, 16, measure);
+        expect(layout.pools.map((shown) => shown.id)).toEqual(["idle0", "busy"]);
+        expect(layout.hidden).toBe(3);
+        expect(textsOf(layout, "warning")).toContain("3 more pools not shown");
+        const quiet = layoutBoard(board(idle), 800, height, 16, measure);
+        expect(quiet.pools.map((shown) => shown.id)).toEqual(["idle0", "idle1"]);
       });
 
       it("shows every pool, and says none are hidden, when they fit", () => {
@@ -404,6 +440,23 @@ describe("runner-layout", () => {
     });
 
     describe("a box", () => {
+      it("is listed as out of service when every runner of its machine is, and not otherwise", () => {
+        const out = { outOfService: true };
+        const machines = pool({
+          id: "m",
+          kind: 0,
+          boxes: [
+            box({ id: "out", title: "out", slots: [slot("a", null, out), slot("b", token(1), out)] }),
+            box({ id: "part", title: "part", slots: [slot("c", null, out), slot("d")] }),
+            box({ id: "in", title: "in", slots: [slot("e")] }),
+          ],
+        });
+        const places = pool({ id: "p", boxes: [box({ id: "places", slots: [slot("x", null, { place: true })] })] });
+        const layout = layoutBoard(board([machines, places]), 800, 600, 16, measure);
+        expect(layout.boxes).toHaveLength(4);
+        expect(layout.outOfService).toEqual([layout.boxes[0]]);
+      });
+
       it("puts a running job's circle inside its runner's slot, and none in an empty slot", () => {
         const machine = pool({
           id: "m",

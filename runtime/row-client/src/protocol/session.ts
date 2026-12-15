@@ -48,7 +48,14 @@ export interface Welcome extends Session {
   renewalNonce: Bytes;
   retryWindowMs: bigint;
   maxSessions?: number;
-  limits: { message: number; window: number; eventsPerSecond: number };
+  limits: {
+    message: number;
+    window: number;
+    eventsPerSecond: number;
+    maxEventBytes?: number;
+    /** Text counts UTF-16 code units before wire encoding. */
+    maxValueBytes?: number;
+  };
   token: Bytes;
   serverSignature: Bytes;
 }
@@ -117,8 +124,8 @@ export function encodeControl(m: Control): Bytes {
   w.messageKind(tags[m.kind]);
   const fields: [number, Bytes][] = [];
   const put = (tag: number, value: Bytes) => fields.push([tag, value]);
-  const wait = (tag: number, ms?: number) => {
-    if (ms !== undefined) put(tag, payload((w) => w.u32(ms)));
+  const optionalU32 = (tag: number, value?: number) => {
+    if (value !== undefined) put(tag, payload((w) => w.u32(value)));
   };
   switch (m.kind) {
     case "further":
@@ -180,13 +187,15 @@ export function encodeControl(m: Control): Bytes {
       );
       put(6, m.token);
       put(7, m.serverSignature);
-      wait(8, m.maxSessions);
       if (m.offers?.length) put(9, names(m.offers));
+      optionalU32(10, m.limits.maxEventBytes);
+      optionalU32(11, m.limits.maxValueBytes);
+      optionalU32(8, m.maxSessions);
       break;
     case "refused":
       put(1, Uint8Array.of(refusals.indexOf(m.reason)));
       put(2, names(m.features));
-      wait(3, m.retryAfterMs);
+      optionalU32(3, m.retryAfterMs);
       break;
     case "renew":
       put(1, m.signature);
@@ -197,7 +206,7 @@ export function encodeControl(m: Control): Bytes {
       break;
     case "closing":
       put(1, Uint8Array.of(endings.indexOf(m.reason)));
-      wait(2, m.retryAfterMs);
+      optionalU32(2, m.retryAfterMs);
       break;
   }
   const bytes = w.finishMessage(fields, m.session);
@@ -208,7 +217,9 @@ export function encodeControl(m: Control): Bytes {
 /** Decodes exactly one control, skipping unknown extensions. */
 export function decodeControl(bytes: Bytes): Control {
   const { kind, body } = readEnvelope(bytes);
-  const lastTag = kind === tags.further ? 0 : [5, 11, 9, 3, 1, 2, 2][kind - 13];
+  const lastTag = kind === tags.further
+    ? 0
+    : [5, 11, 11, 3, 1, 2, 2][kind - 13];
   if (lastTag === undefined) throw new TypeError("Unknown session control");
   const fields = new Map<number, Bytes>();
   const route = new FrameReader(body, "payload").endMessage((tag, b) => {
@@ -317,6 +328,8 @@ export function decodeControl(bytes: Bytes): Control {
             message: r.u32(),
             window: r.u32(),
             eventsPerSecond: r.u32(),
+            ...(fields.has(10) && { maxEventBytes: read(10, (b) => b.u32()) }),
+            ...(fields.has(11) && { maxValueBytes: read(11, (b) => b.u32()) }),
           }),
         ),
         token: field(6, 32),

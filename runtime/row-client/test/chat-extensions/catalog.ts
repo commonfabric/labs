@@ -77,7 +77,7 @@ export async function install(
   const dir = name === "helpers"
     ? import.meta.dirname!
     : control
-    ? fromFileUrl(new URL("patterns-row/apps/shared-note/", root))
+    ? fromFileUrl(new URL("patterns/apps/shared-note/", root))
     : survey;
   const entry = control ? "main.tsx" : name + ".tsx";
   const modules = new Map<string, Uint8Array<ArrayBuffer>>();

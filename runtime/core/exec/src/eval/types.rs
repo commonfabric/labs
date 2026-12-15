@@ -56,11 +56,11 @@ fn matches(
         None => ty.optional,
     };
     match (ty, &*value.value) {
+        (TypeDef::String, Value::Text(text)) => text.fits_value_limit(),
         (TypeDef::Unit, Value::Undefined)
         | (TypeDef::Bool, Value::Bool(_))
         | (TypeDef::Number, Value::Number(_))
         | (TypeDef::Int, Value::Int(_))
-        | (TypeDef::String, Value::Text(_))
         | (TypeDef::Bytes, Value::Bytes(_))
         | (TypeDef::Opaque, Value::Opaque(_))
         | (TypeDef::Blob, Value::Blob(_) | Value::Upload(_))

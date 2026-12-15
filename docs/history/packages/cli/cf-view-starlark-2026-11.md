@@ -9,7 +9,7 @@ reason: "Point-in-time measurements of the shipped cf view Starlark and Bazel rc
 
 This report records what the `cf view` Starlark and Bazel rc languages cost,
 measured against the operating maximums in the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md),
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md),
 and how well they cover the Bazel files in the organization's repositories.
 Starlark runs on the shared Tree-sitter adapter with the Python grammar from
 `tree-sitter-python` 0.25.0, which the pager already ships. Bazel rc files use

@@ -360,6 +360,30 @@ export async function walkTestFiles(
   }
 }
 
+/**
+ * The `.test.ts` files directly inside `directory`, a path relative to
+ * `root`, repository-relative and sorted.
+ */
+export async function filesIn(
+  root: string,
+  directory: string,
+): Promise<string[]> {
+  const found: string[] = [];
+  try {
+    for await (const entry of Deno.readDir(path.join(root, directory))) {
+      if (entry.isFile && entry.name.endsWith(".test.ts")) {
+        found.push(`${directory}/${entry.name}`);
+      }
+    }
+  } catch (error) {
+    // A directory the tree does not hold contributes nothing, which is
+    // what a package without integration tests looks like. Anything else
+    // would silently take tests out of the topology, so it is raised.
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  return found.sort();
+}
+
 /** The `exclude` lists a member's manifest carries, for tests and overall. */
 async function memberExcludes(memberDir: string): Promise<string[]> {
   for (const manifest of ["deno.json", "deno.jsonc"]) {

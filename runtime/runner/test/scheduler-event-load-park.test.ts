@@ -1128,6 +1128,23 @@ describe("event dispatch parks on in-flight closure loads", () => {
     }]);
 
     expect(
+      await dispatch("unencodable-value", {
+        name: "UnencodableValueError",
+        message: "Cannot encode a record key of 1025 code points",
+      }),
+    ).toEqual([{
+      kind: "deferred",
+      cause: "delivery-failure",
+      role: "failed-head",
+      phase: "commit-finalization",
+      failure: {
+        failureClass: "protocol",
+        recoveryEpoch: "unencodable-value",
+        permanentEvidence: true,
+      },
+    }]);
+
+    expect(
       await dispatch("current-acl", {
         name: "AuthorizationError",
         message: "write authorization denied",

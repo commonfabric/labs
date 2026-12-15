@@ -19,14 +19,8 @@ const LOADS =
 /** Components that show a sign of loading but load nothing a value chooses. */
 const LOADS_NOTHING_A_VALUE_CHOOSES: Readonly<Record<string, string>> = {
   "cf-button": "its stylesheet's background-image is `none`",
-  "cf-file-input": "previews files the user chose, from its own state",
-  "cf-image-input": "previews files the user chose, from its own state",
-  "cf-piece-menu": "its stylesheet's background-images are gradients",
   "cf-progress": "its stylesheet's background-image is a gradient",
-  "cf-prompt-input": "fetches a pasted image, on the user's paste",
   "cf-select": "its stylesheet's background-image is an inline `data:` SVG",
-  "cf-voice-input": "posts to a fixed transcription endpoint",
-  "cf-webhook": "posts to fixed endpoints",
 };
 
 async function componentSources(): Promise<Map<string, string>> {
@@ -64,7 +58,13 @@ test("the table and the reasons name components that exist, once", async () => {
   const tableTags = [...REMOTE_LOAD_PROPS.keys()].filter((tag) =>
     tag.startsWith("cf-")
   );
-  assertEquals(tableTags.filter((tag) => !sources.has(tag)), []);
+  const jsx = await Deno.readTextFile(
+    new URL("../src/jsx.d.ts", import.meta.url),
+  );
+  assertEquals(
+    tableTags.filter((tag) => !sources.has(tag) && !jsx.includes(`"${tag}":`)),
+    [],
+  );
   assertEquals(
     Object.keys(LOADS_NOTHING_A_VALUE_CHOOSES).filter((tag) =>
       !sources.has(tag)

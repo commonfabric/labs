@@ -36,8 +36,8 @@ const usage = `deno task bench-row-demos [--only server|browser] [--port 8360]
 Default mode runs core and stress. The stress and topics suites omit Rust workloads.
 The topics suite runs the snapshot and generated boards. Oversized boards
 report refused mentions separately from successful commit timings.
-CF_ROW_RELEASE_DIR reuses release binaries, ../browser/commonfabric_core_wasm.wasm
-and the demo fixture loader (CF_ROW_FIXTURE or RELEASE_DIR/fixture) without builds.
+CF_RELEASE_DIR reuses release binaries, ../browser/commonfabric_core_wasm.wasm
+and the demo fixture loader (CF_FIXTURE or RELEASE_DIR/fixture) without builds.
 Use --skip-rust-workloads when only demo executables are available.
 Allow 15 minutes or more. --rebuild also builds the binaries independently.
 Quick mode uses two demo samples, Gate A smoke and up to 100 local topics.

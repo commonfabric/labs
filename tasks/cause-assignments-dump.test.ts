@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { fromFileUrl, join } from "@std/path";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
-import { createRuntime } from "../runtime/cli/lib/dev.ts";
+import { createRuntime } from "./connector-tests/runtime.ts";
 import {
   buildAssignment,
   type DumpOutput,

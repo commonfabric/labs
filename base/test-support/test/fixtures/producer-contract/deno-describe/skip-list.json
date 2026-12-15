@@ -1,0 +1,5 @@
+{
+  "base/bakery/test/oven.test.ts": [
+    "oven > bakes"
+  ]
+}

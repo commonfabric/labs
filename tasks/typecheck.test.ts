@@ -11,7 +11,6 @@ import {
   checkGroup,
   collectPathsByScope,
   excludedByManifest,
-  isTestModule,
   main,
   MODULE_EXTENSIONS,
   runTypecheck,
@@ -57,20 +56,6 @@ describe("typecheck", () => {
       expect(scopeOfPath("runtime/cli/lib")).toBe("cli");
       expect(scopeOfPath("patterns/dev/catalog/ui/controls")).toBe(
         "patterns",
-      );
-      expect(scopeOfPath("connectors/agents/connector")).toBe(
-        "connectors/agents/connector",
-      );
-      expect(
-        scopeOfPath("connectors/github/connector/src/client.ts"),
-      ).toBe(
-        "connectors/github/connector",
-      );
-      expect(scopeOfPath("connectors/github/host/src/host.ts")).toBe(
-        "connectors/github/host",
-      );
-      expect(scopeOfPath("connectors/pattern-sources.ts")).toBe(
-        "connectors",
       );
       expect(scopeOfPath("base/data-model/src/x.ts")).toBe(
         "data-model",
@@ -133,92 +118,14 @@ describe("typecheck", () => {
       expect(uncovered).toEqual([]);
     });
 
-    it("splits the patterns tree where cfcheck's own population splits", async () => {
-      // Two entries divide this tree, and only one of them points at
-      // `deno task cfcheck`. That is the one worth pinning: it reads as
-      // coverage, so a file it wrongly matches is a file every later reader
-      // believes is checked. It is held to that gate's own collector rather
-      // than to prose, so a change in cfcheck's population fails here
-      // instead of leaving the reason quietly false.
-      //
-      // The other direction — that no file cfcheck walks is a pattern test
-      // — is not asserted here, because it cannot fail. `isPatternSource()`
-      // filters test files out before the collector returns, so a walk of
-      // the tree can only ever confirm it. The test below pins that
-      // exclusion at its source instead.
-
-      // Rooted at an absolute directory, since `collectPatternFiles()`
-      // otherwise resolves its default against the working directory, which
-      // for a test run is the package rather than the repository.
-      const patternsRoot = join(REPO_ROOT, "patterns");
-      const owned = new Set(
-        (await collectPatternFiles(patternsRoot)).map((file) =>
-          relative(REPO_ROOT, file)
-        ),
-      );
-      const checkedPaths = [...(await collectPathsByScope(REPO_ROOT)).values()]
-        .flat();
-      // A file a manifest excludes is opened by no gate, so neither side of
-      // the split speaks for it.
-      const dropped = await excludedByManifest(
-        REPO_ROOT,
-        (await readWorkspaceMembers(join(REPO_ROOT, "deno.jsonc"))).map((
-          member,
-        ) => member.replace(/^\.\//, "")),
-      );
-      const unchecked: string[] = [];
-      const straddling = new Set<string>();
-      const excusedOwned = new Map<UncheckedTree, boolean>();
-      for await (
-        const entry of walk(join(REPO_ROOT, "patterns"), {
-          includeDirs: false,
-          exts: MODULE_EXTENSIONS,
-        })
-      ) {
-        const file = relative(REPO_ROOT, entry.path);
-        if (checkedPaths.some((checkPath) => covers(checkPath, file))) continue;
-        if (dropped.some((pattern) => pattern.test(file))) continue;
-        // A non-test file left to cfcheck has to be one cfcheck walks.
-        if (!isTestModule(file) && !owned.has(file)) unchecked.push(file);
-        // And no entry may speak for files on both sides of that line,
-        // because a single reason cannot be true of both. Without this, an
-        // entry widened back into a blanket would excuse the tests under the
-        // reason written for the sources, which is the failure this split
-        // exists to prevent and the one no coverage count would show. Every
-        // entry matching the file is examined rather than the first, so a
-        // widened one cannot shelter behind a narrower entry declared above
-        // it and never be looked at.
-        for (const excuse of excusedBy(file)) {
-          const seen = excusedOwned.get(excuse);
-          if (seen !== undefined && seen !== owned.has(file)) {
-            straddling.add(excuse.because);
-          }
-          excusedOwned.set(excuse, owned.has(file));
-        }
+    it("checks compiled sources together and leaves the archive out", async () => {
+      const scopes = await collectPathsByScope(REPO_ROOT);
+      expect(scopes.get("patterns")).toEqual(["patterns"]);
+      expect(scopes.has("patterns-legacy")).toBe(false);
+      for (const tree of ["patterns", "patterns-legacy"]) {
+        expect(await collectPatternFiles(join(REPO_ROOT, tree))).toEqual([]);
+        expect(isPatternSource(tree + "/example/main.tsx")).toBe(false);
       }
-      expect(unchecked.sort()).toEqual([]);
-      expect([...straddling]).toEqual([]);
-    });
-
-    it("pins the collector exclusion the pattern-test entry rests on", () => {
-      // That entry says cfcheck never walks a pattern test. Nothing in this
-      // package maintains that — it holds only while `isPatternSource()`
-      // excludes test files — so it is asserted at its source, where it
-      // can fail, rather than over a tree the collector has already
-      // filtered. If cfcheck starts type-checking pattern tests, this is
-      // what says so, and the entry needs rewriting.
-
-      for (
-        const file of [
-          "patterns/example/main.test.ts",
-          "patterns/example/main.test.tsx",
-        ]
-      ) {
-        expect(isPatternSource(file), file).toBe(false);
-      }
-      // Paired with the other direction, so a predicate that rejected
-      // everything would not pass as an exclusion.
-      expect(isPatternSource("patterns/example/main.tsx")).toBe(true);
     });
 
     it("records no entry that matches nothing in the tree", async () => {
@@ -254,55 +161,6 @@ describe("typecheck", () => {
       for (const { tree } of UNCHECKED_TREES) {
         const stat = await Deno.stat(join(REPO_ROOT, tree)).catch(() => null);
         expect(stat?.isDirectory, tree).toBe(true);
-      }
-    });
-
-    it("takes an iframe guest at any depth and leaves other guests to cfcheck", async () => {
-      // `isPatternSource()` sets a guest or contract aside only under an
-      // `iframe-` directory, so that prefix is the condition this task's
-      // claim on them rests on. A same-named file elsewhere is a pattern
-      // source cfcheck compiles, and taking it here too would put one file
-      // through two JSX environments that disagree.
-
-      const root = await Deno.makeTempDir({ prefix: "typecheck-guests-" });
-      try {
-        for (
-          const [directory, file] of [
-            ["showcase/iframe-board", "guest.ts"],
-            ["showcase/iframe-board/nested-canvas", "guest.tsx"],
-            ["showcase/iframe-board", "contract.ts"],
-            ["showcase/plain-name", "guest.ts"],
-            ["showcase/plain-name", "guest.tsx"],
-            ["showcase/plain-name", "contract.ts"],
-          ]
-        ) {
-          const path = join(
-            root,
-            "patterns",
-            ...directory.split("/"),
-          );
-          await Deno.mkdir(path, { recursive: true });
-          await Deno.writeTextFile(join(path, file), "export {};\n");
-        }
-
-        const patterns = (await collectPathsByScope(root)).get("patterns") ??
-          [];
-        expect(patterns).toContain("patterns/showcase/iframe-board/guest.ts");
-        expect(patterns).toContain(
-          "patterns/showcase/iframe-board/nested-canvas/guest.tsx",
-        );
-        expect(patterns).toContain(
-          "patterns/showcase/iframe-board/contract.ts",
-        );
-        expect(patterns).not.toContain("patterns/showcase/plain-name/guest.ts");
-        expect(patterns).not.toContain(
-          "patterns/showcase/plain-name/guest.tsx",
-        );
-        expect(patterns).not.toContain(
-          "patterns/showcase/plain-name/contract.ts",
-        );
-      } finally {
-        await Deno.remove(root, { recursive: true });
       }
     });
   });

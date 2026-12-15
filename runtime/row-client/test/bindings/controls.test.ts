@@ -124,7 +124,7 @@ describe("controls", () => {
     ) {
       expect(linkPath(target, "", page)).toBe(rowPath(address, false));
     }
-    expect(linkPath(handle, did, new URL("/.embed/row/", origin))).toBe(
+    expect(linkPath(handle, did, new URL("/.embed/", origin))).toBe(
       rowPath(address, true),
     );
     for (

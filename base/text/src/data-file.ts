@@ -40,6 +40,36 @@ const MEDIA_TYPES: ReadonlyMap<string, MediaTypeEntry> = new Map([
 ]);
 
 /**
+ * The extensions of the text files an interface is written in: an iframe
+ * guest's document, script and style sheet, which a pattern reads as data
+ * files as it does its data.
+ */
+const INTERFACE_EXTENSIONS: ReadonlySet<string> = new Set([
+  "css",
+  "htm",
+  "html",
+  "js",
+  "mjs",
+]);
+
+/** What a data file is for, going by its extension. */
+export type DataFileKind = "media" | "interface" | "data";
+
+/**
+ * Returns what the data file `name` names is for, from its extension: `media`
+ * for a file the media type table has, `interface` for a file an interface is
+ * written in, and `data` for every other file, one with no extension among
+ * them. A `data` file is the kind that may hold what its author keeps: notes,
+ * records, a list of people.
+ */
+export function dataFileKind(name: string): DataFileKind {
+  const extension = extensionOf(name);
+  if (extension === undefined) return "data";
+  if (MEDIA_TYPES.has(extension)) return "media";
+  return INTERFACE_EXTENSIONS.has(extension) ? "interface" : "data";
+}
+
+/**
  * Returns the media type of the file `name` names, from its extension, or
  * `undefined` when the table has none for it. A file name that is only an
  * extension, such as `.png`, has none.
@@ -179,10 +209,19 @@ export function dataFileAssets(
 
 /** Helper for the functions above, which looks `name` up by its extension. */
 function mediaTypeEntry(name: string): MediaTypeEntry | undefined {
+  const extension = extensionOf(name);
+  return extension === undefined ? undefined : MEDIA_TYPES.get(extension);
+}
+
+/**
+ * Helper for the functions above, which returns the lowercase extension of the
+ * file `name` names, or `undefined` for a name with none, a name that is only
+ * an extension among them.
+ */
+function extensionOf(name: string): string | undefined {
   const base = name.slice(name.lastIndexOf("/") + 1);
   const dot = base.lastIndexOf(".");
-  if (dot <= 0) return undefined;
-  return MEDIA_TYPES.get(base.slice(dot + 1).toLowerCase());
+  return dot <= 0 ? undefined : base.slice(dot + 1).toLowerCase();
 }
 
 /**

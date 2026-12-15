@@ -182,10 +182,13 @@ const REFUSED_ERROR_NAMES = new Set([
   // transient server fault (events.md §5's drop predicate is "cannot
   // run at all", never "the attempt faulted"). "ConflictError" is
   // likewise transient-shaped: a readless, precondition-less append
-  // cannot deterministically conflict.
+  // cannot deterministically conflict. An "UnencodableValueError" is the
+  // boundary codec's refusal of a payload it cannot carry, which it refuses
+  // again on every resend.
   "ProtocolError",
   "RowLabelCommitError",
   "PreconditionFailedError",
+  "UnencodableValueError",
 ]);
 
 export class EventAppendQueue {

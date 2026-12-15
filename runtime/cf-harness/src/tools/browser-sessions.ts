@@ -66,6 +66,13 @@ export type BrowserSessionsToolOutput =
 
     /** For `locate`: the committed address, as a URL reference. */
     urlRef?: string;
+
+    /**
+     * For opening a locked-down session: the values the run's starter
+     * released to its site, each string as a value reference, and `null` for
+     * a need read at a site that found none.
+     */
+    released?: { what?: string; value: unknown }[];
     signIn?: { handoff?: "done" | "declined" };
     handOff?: { handoff?: "done" | "declined" };
     cfc?: { observedLabel: IFCLabel };
@@ -170,7 +177,7 @@ const INPUT_SCHEMA: JSONSchema = {
   additionalProperties: false,
 };
 
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
 export const browserSessionsTool: HarnessToolDefinition<
   BrowserSessionsToolInput,
   BrowserSessionsToolOutput
@@ -205,6 +212,12 @@ export const browserSessionsTool: HarnessToolDefinition<
         "not_allowed",
       );
     }
+    if (access.sessions.namesPassage(JSON.stringify(input))) {
+      return refuse(
+        "a passage reference goes only into your answer to the person",
+        "not_allowed",
+      );
+    }
     const action = ACTIONS.find((known) => known === input.action);
     if (action === undefined) {
       return refuse(`action must be one of: ${ACTIONS.join(", ")}`);
@@ -217,6 +230,15 @@ export const browserSessionsTool: HarnessToolDefinition<
       return refuse(`${extra} does not apply to ${action}`);
     }
     const { sessions } = access;
+    // A reading run works in the one session the harness opened for it.
+    if (
+      access.reading !== undefined && (action === "open" || action === "close")
+    ) {
+      return refuse(
+        "a reading run uses the one session the harness opened for it",
+        "not_allowed",
+      );
+    }
     const fits = (confidentiality: readonly CfcConfClause[]) =>
       sessions.admits(browsingCeilingOf("main"), confidentiality);
     // What the main agent may not observe it learns nothing of but that, which
@@ -273,26 +295,48 @@ export const browserSessionsTool: HarnessToolDefinition<
         if (outcome.outcome !== "performed") {
           return browsingRefusalOutput(sessions, outputId, outcome);
         }
-        // That it opened, a fixed fact, tells of its first load, and its site
-        // is labeled by how it was chosen.
-        const { confidentiality: opened = [] } = browsingInertLabel(
-          sessions.confidentialityOf(outcome.session, undefined),
-        );
-        const confidentiality = [
-          ...outcome.siteLabel,
-          ...opened,
-        ];
-        return fits(confidentiality)
-          ? {
-            outputId,
-            status: "ok",
-            session: summaryOf(outcome.session),
-            cfc: { observedLabel: { confidentiality } },
-          }
-          : above(
+        const confidentiality = [...outcome.confidentiality];
+        if (!fits(confidentiality)) {
+          return above(
             "the session opened, but your ceiling does not admit what its first load showed",
             confidentiality,
           );
+        }
+        // What the run's starter released to the session's site the main
+        // agent is given now that it can enter it there. The closed forms are
+        // from sets code checked, and every other string is a reference.
+        const { site } = outcome.session;
+        const held = kind === "locked-down" && site !== null
+          ? sessions.takeHeldForSite(site)
+          : [];
+        const inert = browsingInertLabel(
+          held.flatMap((value) => value.confidentiality),
+        );
+        return {
+          outputId,
+          status: "ok",
+          session: summaryOf(outcome.session),
+          ...(held.length > 0
+            ? {
+              released: held.map(({ what, value }) => ({
+                ...(what !== undefined ? { what } : {}),
+                value,
+              })),
+            }
+            : {}),
+          cfc: {
+            observedLabel: held.length === 0 ? { confidentiality } : {
+              confidentiality: [
+                ...confidentiality,
+                ...inert.confidentiality ?? [],
+              ],
+              integrity: [
+                ...inert.integrity ?? [],
+                ...held.flatMap((value) => value.integrity),
+              ],
+            },
+          },
+        };
       }
       case "list": {
         // The browser host is not asked: what became of a session depends on

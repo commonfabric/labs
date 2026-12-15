@@ -49,14 +49,15 @@ const FIXTURE = TIER_MARKERS.fixture;
 
 describe("tierOf", () => {
   it("tiers a file by the directory holding it", () => {
-    expect(tierOf("dev/factory-outputs/lot-watch/main.tsx")).toBe("legacy");
+    expect(tierOf("dev/regression/member-identity-argument.tsx")).toBe(
+      "fixture",
+    );
     expect(tierOf("dev/gideon-tests/test-cell-equals.tsx")).toBe("fixture");
     expect(tierOf("dev/test/non-idempotent/shuffle.tsx")).toBe("fixture");
   });
 
   it("tiers a loose file by name", () => {
-    expect(tierOf("dev/factory-outputs/vehicles.ts")).toBe("legacy");
-    expect(tierOf("dev/render-test/render-test.tsx")).toBe("fixture");
+    expect(tierOf("dev/plain-array-callback-locals/main.tsx")).toBe("fixture");
   });
 
   it("leaves the copyable tiers unmarked", () => {
@@ -221,7 +222,9 @@ describe("staleTableEntries", () => {
   it("reports a file entry that is no longer a pattern source", () => {
     const stale = staleTableEntries(["examples/counter/main.tsx"]);
     expect(
-      stale.some((entry) => entry.includes("dev/factory-outputs/vehicles.ts")),
+      stale.some((entry) =>
+        entry.includes("dev/plain-array-callback-locals/main.tsx")
+      ),
     ).toBe(true);
   });
 });

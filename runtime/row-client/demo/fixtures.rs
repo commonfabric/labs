@@ -1,5 +1,10 @@
 //! Imports test vectors and their initial rows into a stopped demo directory.
 
+#[path = "../scripts/reviewed-actions.rs"]
+mod reviews;
+#[path = "../scripts/source-bundle.rs"]
+mod source;
+
 use commonfabric_core_server::{
     auth::parse_did,
     exec_core::{Bootstrap, ExecSpaceCore},
@@ -160,7 +165,75 @@ fn install(
     Ok(())
 }
 
+/// Uses the native session keys and reviewed binding of the installed room.
+/// The wire benchmark supplies only the same draft column as the browser.
+fn chat() -> HostResult<()> {
+    let (db, source, relation, submit, viewers, history): (
+        PathBuf,
+        PathBuf,
+        u32,
+        u32,
+        Vec<String>,
+        Vec<Json>,
+    ) = serde_json::from_reader(io::stdin())?;
+    if !history.is_empty() {
+        install(&db, &source, &history, &viewers[0])?;
+    }
+    let plan = decode_executable(&std::fs::read(source)?)?;
+    let store = Store::open(db)?;
+    let instance = store.read(|s| s.root_instance())?.ok_or("Missing room")?.id;
+    let rows: Vec<_> = viewers
+        .iter()
+        .map(|viewer| {
+            let digest = parse_did(viewer).unwrap().digest();
+            let partition = u32::from_le_bytes(digest[..4].try_into().unwrap()).max(1);
+            let key = client::session_key(*instance.as_bytes(), RelationId(relation), partition);
+            commonfabric_core_server::auth::hex(key.id.as_bytes())
+        })
+        .collect();
+    let actions = reviews::reviewed_actions(&plan);
+    // Delete and reply share this handler. Select a binding for the
+    // main composer by its two reviewed constants (erase, inThread).
+    let (send, binding) = actions
+        .iter()
+        .filter(|a| a["verb"] == submit)
+        .find_map(|send| {
+            let template = plan.templates.values().find(|t| {
+                commonfabric_core_server::auth::hex(&template_hash(t).unwrap()) == send["template"]
+            })?;
+            let binding = template.reviewed(send["action"].as_str()?.parse().ok()?)?;
+            (binding.arguments.len() == 2
+                && binding.arguments.values().all(|arg| {
+                    matches!(arg, EventArgument::Constant {value} if matches!(
+                        plan.constants[value.0 as usize],
+                        Constant::Value {value: Literal::Bool {value:false},..}
+                    ))
+                }))
+            .then_some((send, binding))
+        })
+        .ok_or("Missing reviewed room send")?;
+    let EventBindingTarget::Reviewed { discloses, .. } = &binding.target else {
+        unreachable!()
+    };
+    let holes = discloses.iter().map(|id| id.0).collect::<Vec<_>>();
+    println!(
+        "{}",
+        serde_json::json!({"rows": rows, "actions": actions, "send": send, "holes": holes})
+    );
+    store.park()?;
+    Ok(())
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--modules") {
+        let (root, entry): (PathBuf, String) = serde_json::from_reader(io::stdin()).unwrap();
+        let source = source::source_bundle(root.join(entry), Some(root)).unwrap();
+        println!("{}", source["modules"]);
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--chat") {
+        return chat().unwrap();
+    }
     let (path, plans, libraries, viewers, seed, has_source): (
         PathBuf,
         Vec<PathBuf>,

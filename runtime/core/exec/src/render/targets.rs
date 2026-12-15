@@ -179,7 +179,11 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
                 } else {
                     matches!(
                         (tag, name),
-                        (b"cf-markdown", b"content")
+                        // CLIENT-93: the renderer retains these arguments in
+                        // the shell's proposal. Only confirmation sends their
+                        // values. Routing fields still require a public sink.
+                        (b"cf-space-act", b"bindings" | b"subjects" | b"subject")
+                            | (b"cf-markdown", b"content")
                             | (b"cf-textarea", b"rows")
                             | (b"cf-button" | b"cf-textarea" | b"cf-input", b"disabled")
                     )
@@ -202,5 +206,34 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
     }
     for child in children {
         target_holes(child, targets);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_shell_held_space_arguments_are_local_to_the_viewer() {
+        let hole = HoleId(0);
+        let component = |name: &str, property: &str| TemplateNode::Component {
+            component: name.into(),
+            properties: [(property.into(), Attribute::Hole { hole })].into(),
+            events: Default::default(),
+            children: vec![],
+        };
+        for property in ["bindings", "subjects", "subject"] {
+            let control = component("cf-space-act", property);
+            assert!(hole_targets(&control)[&hole].local);
+            let other = component("cf-input", property);
+            assert!(!hole_targets(&other)[&hole].local);
+            let both = TemplateNode::Fragment {
+                children: vec![control, other],
+            };
+            assert!(!hole_targets(&both)[&hole].local);
+        }
+        for property in ["act", "verb", "root", "space", "role"] {
+            assert!(!hole_targets(&component("cf-space-act", property))[&hole].local);
+        }
     }
 }

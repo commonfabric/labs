@@ -300,9 +300,9 @@ describe("Compiled space inspection", () => {
         "b.ts",
         "main.ts",
       ]);
-      const previous = Deno.env.get("CF_ROW_INSPECTOR_DECODER");
+      const previous = Deno.env.get("CF_INSPECTOR_DECODER");
       try {
-        Deno.env.set("CF_ROW_INSPECTOR_DECODER", decoder);
+        Deno.env.set("CF_INSPECTOR_DECODER", decoder);
         for (const json of [true, false]) {
           const lines: string[] = [];
           expect(
@@ -317,8 +317,8 @@ describe("Compiled space inspection", () => {
           expect(lines[0]).not.toContain("secret_digest");
         }
       } finally {
-        if (previous === undefined) Deno.env.delete("CF_ROW_INSPECTOR_DECODER");
-        else Deno.env.set("CF_ROW_INSPECTOR_DECODER", previous);
+        if (previous === undefined) Deno.env.delete("CF_INSPECTOR_DECODER");
+        else Deno.env.set("CF_INSPECTOR_DECODER", previous);
       }
       const { spaceMeta, instances, plans, relations, batchLog } = inspection;
       const owner = "01".repeat(32), reader = "02".repeat(32);

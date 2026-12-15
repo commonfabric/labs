@@ -2,10 +2,13 @@ import { expect } from "@std/expect";
 import { SKIP_LIST_VARIABLE } from "@commonfabric/test-support/records";
 import { shuffleFlag, shuffleSeed } from "@commonfabric/test-support/shuffle";
 import { describe, it } from "@commonfabric/test-support/test";
-import { loadUnitSuites } from "./unit.ts";
-import type { Suite } from "./suite.ts";
-import { EXCLUDED_FROM_COVERAGE_GATE } from "../test-selection/policy.ts";
-import { withoutPackageParent } from "../package-layout.ts";
+import {
+  coverageMembers,
+  EXCLUDED_FROM_COVERAGE_GATE,
+  loadUnitSuites,
+} from "./unit.ts";
+import type { Suite } from "@commonfabric/ci/suite";
+import { packageDirOf, withoutPackageParent } from "../package-layout.ts";
 
 /** A workspace holding the members a case describes. */
 async function workspace(
@@ -986,5 +989,68 @@ describe("a member whose tests a lane cannot hand a file list", () => {
       "`RUNS_WHOLE` lists members the workspace does not hold: " +
         "`./runtime/pantry`.",
     );
+  });
+});
+
+describe("the coverage exclusion list", () => {
+  it("gives every excluded member a reason", () => {
+    for (const [member, { reason }] of EXCLUDED_FROM_COVERAGE_GATE) {
+      expect(packageDirOf(member)).not.toBe(undefined);
+      expect(reason.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("gives `size` as the kind of a member on the list for its size", () => {
+    expect(EXCLUDED_FROM_COVERAGE_GATE.get("runtime/runner")?.kind).toBe(
+      "size",
+    );
+  });
+
+  it("gives `source` as the kind of a member on the list for what measures it", () => {
+    expect(EXCLUDED_FROM_COVERAGE_GATE.get("runtime/cli")?.kind).toBe(
+      "source",
+    );
+  });
+
+  it("gives no kind for a member not on the list", () => {
+    expect(EXCLUDED_FROM_COVERAGE_GATE.get("runtime/memory")?.kind)
+      .toBeUndefined();
+  });
+});
+
+describe("coverageMembers()", () => {
+  it("returns each member inside a package directory, sorted, owning its own directory under its own scope", async () => {
+    const root = await workspace({
+      "./runtime/oven": { tasks: {} },
+      "./base/flour": { tasks: {} },
+      "./connectors/github": { tasks: {} },
+    });
+    try {
+      expect(await coverageMembers(root)).toEqual([
+        { name: "base/flour", scope: "flour", sources: ["base/flour"] },
+        {
+          name: "connectors/github",
+          scope: "connectors/github",
+          sources: ["connectors/github"],
+        },
+        { name: "runtime/oven", scope: "oven", sources: ["runtime/oven"] },
+      ]);
+    } finally {
+      await Deno.remove(root, { recursive: true });
+    }
+  });
+
+  it("returns no member outside a package directory", async () => {
+    const root = await workspace({
+      "./tasks": { tasks: {} },
+      "./scripts/bakery": { tasks: {} },
+      "./runtime/oven": { tasks: {} },
+    });
+    try {
+      expect((await coverageMembers(root)).map((member) => member.name))
+        .toEqual(["runtime/oven"]);
+    } finally {
+      await Deno.remove(root, { recursive: true });
+    }
   });
 });

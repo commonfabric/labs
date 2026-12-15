@@ -114,7 +114,7 @@ neither the calibration's position nor any other file's can be arranged from
 here.
 
 Benchmark results are not gated, and neither is CI wall time. The counts CI
-gates on include the measured-set coverage gate (`tasks/coverage-gate.ts`, a step
+gates on include the measured-set coverage gate (`tasks/ci.ts coverage-gate`, a step
 of `Status`), the read limits of the headless lunch-poll render fixtures
 ([below](#headless-render-read-limits), tests of the `pattern-unit` suite), and
 the limit on how many documents one Topics topic's row in its board's
@@ -253,13 +253,10 @@ and misses others.
 **Names identify chart series.** The dashboard tracks each benchmark by its
 origin file, group, and verbatim name. Renaming a bench or its group breaks
 the series: history stays under the old name and the renamed bench starts
-over. Five of those keys are written out in `KEY_BENCHMARKS` in
-`dashboard/bench-report.ts`: the topic board's `journey`, the 100-topic board
-load, and the `home cold`, `home warm`, and `room` steps of
-[the FabriChat setup benchmark](#setup-steps). The key benchmarks tile trends
-those and nothing else, so moving or renaming one of them costs that tile a
-fifth of what it reads, and moving the FabriChat setup file or renaming its
-group costs three fifths at once. Two things hold that in place:
+over. The live keys in `dashboard/bench-report.ts` cover engine reads at
+the head and on a fork and both cold-runtime piece benchmarks. The dashboard
+also recognizes archived Topic board and FabriChat setup measurements in
+stored reports. The workflow checks the live keys in two places.
 `deno task check-bench-workflow` fails a change that leaves one of those files
 out of the workflow's `deno bench` list, and the validation step fails a run
 whose report is missing any of them, which together keep such a change to a red
@@ -1062,15 +1059,17 @@ brought up by `ensureDefaultPattern()` and a profile created through Home's
 `createProfile` under its reviewed action. That profile is the root of a space
 of its own and carries the `represents-principal` label, as one created in the
 browser does. The starter creates the room from their manager's `createGroup`,
-naming every other member by address, and the members write in it with trusted
-`ChatSend` events. Writing is what joins a member to the room's roster. In a
-room of fewer messages than members, a member left with nothing to write joins
-the way a visit joins them in the shell, through `joinVisitedRoomOf()` and their
-manager's `joinRoom`, so every room has all of its members on the roster
-whatever its size.
+which admits the starter alone, and the fixture then has the starter grant
+every other member OWNER of its space, as offering them the space does. Every
+other member joins the room as the shell joins them when they open its page, by
+a visit (`joinVisitedSpaceOf()`), which lists the room in their Home and puts
+them on its roster, and then writes in it with trusted `ChatSend` events; a
+member left with nothing to write, in a room of fewer messages than members,
+only visits. So every room has all of its members on the roster whatever its
+size.
 
 The profiles are the reason the fixture goes through Home rather than a
-stand-in. Every participant chip and every author badge reads a profile in
+stand-in. Every member chip and every author badge reads a profile in
 another space, so a room of twelve members opens thirteen spaces besides its
 own, and a stand-in profile would leave all of those reads out.
 

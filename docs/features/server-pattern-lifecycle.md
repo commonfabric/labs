@@ -78,12 +78,12 @@ holds. A body naming both or neither fails validation. `follow` takes neither:
 it takes an `origin`, a `system:` ref or a fabric URL, which the serving runtime
 resolves ([Following an origin](#following-an-origin) below).
 
-| verb          | arguments                                                                                                                                                  | receipt                                                                                                                                                                                                                                                                                              |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `upload`      | `program`                                                                                                                                                  | `{ pattern }` — the pointer the space now holds the program under                                                                                                                                                                                                                                    |
-| `instantiate` | `program` or `pattern`; optional `argument`, `repository`, `slug`, `force`, `register`, `start`, `requestKey`                                              | `{ pieceId, pattern, slug?, requestKey, registration: { status, error?, attempt?, terminal? }, timings? }`                                                                                                                                                                                           |
-| `setsrc`      | `piece`; `program` or `pattern`; optional `scope`, `repository`, `dangerouslyAllowIncompatibleSchema`, `expectedPattern`, `origin`, `start`                | `{ pieceId, pattern, revisionId, seq, detachedOrigin, origin?, scope? }` — the accepted setup transaction's receipt, `seq` its position in the space's commit log, `origin` the origin it records when the request named one, `scope` the scope of the instance it changed when that was not `space` |
-| `follow`      | `piece`, `origin`; optional `scope`, `expectedPattern`, `expectedRevision` (`null` for an empty source log), `dangerouslyAllowIncompatibleSchema`, `start` | `{ pieceId, pattern, origin, revisionId, acceptedIncompatibility?, scope? }` — the pointer and the origin the piece now holds, the revision the transition appended, the incompatibility the override accepted, and `scope` as for `setsrc`                                                          |
+| verb          | arguments                                                                                                                                                                                                      | receipt                                                                                                                                                                                                                                                                                              |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `upload`      | `program`                                                                                                                                                                                                      | `{ pattern }` — the pointer the space now holds the program under                                                                                                                                                                                                                                    |
+| `instantiate` | `program` or `pattern`; optional `argument`, `repository`, `slug`, `force`, `register`, `start`, `requestKey`                                                                                                  | `{ pieceId, pattern, slug?, requestKey, registration: { status, error?, attempt?, terminal? }, timings? }`                                                                                                                                                                                           |
+| `setsrc`      | `piece`; `program` or `pattern`; optional `scope`, `repository`, `dangerouslyAllowIncompatibleSchema`, `expectedPattern`, `expectedRevision` (`null` for an empty source log), `revisionId`, `origin`, `start` | `{ pieceId, pattern, revisionId, seq, detachedOrigin, origin?, scope? }` — the accepted setup transaction's receipt, `seq` its position in the space's commit log, `origin` the origin it records when the request named one, `scope` the scope of the instance it changed when that was not `space` |
+| `follow`      | `piece`, `origin`; optional `scope`, `expectedPattern`, `expectedRevision` (`null` for an empty source log), `dangerouslyAllowIncompatibleSchema`, `start`                                                     | `{ pieceId, pattern, origin, revisionId, acceptedIncompatibility?, scope? }` — the pointer and the origin the piece now holds, the revision the transition appended, the incompatibility the override accepted, and `scope` as for `setsrc`                                                          |
 
 `scope` is the scope the client addresses the piece at: `space`, the default,
 `user`, or `session`. For `user` and `session` the verb reads and writes the
@@ -93,6 +93,22 @@ came on, which is the session the client's own scoped reads and writes resolve
 against. A requester who holds no such instance is refused `piece-not-found`. A
 memory server takes `scope` while it advertises `patternLifecycleScopes`; an
 older one reads past it and changes the space instance.
+
+A `setsrc` that names `expectedRevision` is refused `source-moved` unless the
+piece's source log ends at that revision when the verb reads it, and its commit
+refuses any write to the source after that read. One that names `revisionId`
+appends its revision under that id, of 1 to 128 letters, digits, `.`, `_`, `:`
+or `-`, starting with a letter or a digit and not `none` (another is
+`invalid-request`), and is refused `revision-exists` when the log already holds
+it, whatever its pins say: the verb checks the id before either pin. A memory
+server takes both while it advertises `patternLifecycleRevisions`;
+an older one reads past them.
+
+A `setsrc` or `follow` receipt's `pieceId` is the id of the piece the verb
+changed. A `piece` that is a value-link slot, the address of a piece stored into
+another piece's list or object, opens the piece the slot redirects to, so the
+receipt names that piece rather than the slot, and the verb's confirmation, its
+demand and the client's refresh all read it.
 
 Once creation commits, a preparation or completion refusal returns the created
 receipt with failed registration and its retained request key. It makes no new
@@ -120,21 +136,23 @@ failure keeps its refusal code across the worker port.
 A refusal is an error response named `PatternLifecycleRefusal`. Its `code` is
 stable and is what a client branches on; its `message` is prose for a person.
 
-| code                                             | meaning                                                                                                                                                                                                                                  |
-| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `lifecycle-unsupported`                          | raised by the client before sending: the memory server does not advertise `patternLifecycle`                                                                                                                                             |
-| `origin-unsupported`                             | raised by the client before sending: the memory server does not advertise `patternLifecycleOrigins`, so a `follow`, or a `setsrc` carrying an origin, is not sent                                                                        |
-| `scope-unsupported`                              | raised by the client before sending: the memory server does not advertise `patternLifecycleScopes`, so a `setsrc` or `follow` for a piece addressed at a user or session scope is not sent                                               |
-| `payload-too-large`                              | the message takes more than 8 MiB in UTF-8; the client refuses before sending past that, or past 4 MiB on a routed connection                                                                                                            |
-| `invalid-request`                                | `body` does not match the verb's schema, including a body naming both `program` and `pattern`, or neither                                                                                                                                |
-| `forbidden`                                      | the caller is not a writer of the space, or there is no such space                                                                                                                                                                       |
-| `pattern-not-found`, `piece-not-found`           | the named pattern, or the named piece, is not in the space                                                                                                                                                                               |
-| `slug-taken`, `source-moved`                     | the slug names something and `force` was not set; the piece is not on the pattern the update was proved against, or for `follow` not at the source-log head it was pinned to, or moved between the follow's two cycles                   |
-| `origin-unreachable`                             | the origin a `follow` or a `setsrc` names is not one a piece can follow; for `follow`, also when the source it names could not be read or compiled, or exports no pattern                                                                |
-| `compile-failed`, `setup-failed`, `incompatible` | the program an `upload`, an `instantiate` or a `setsrc` carries did not compile, or exports no pattern; setup refused the pattern or the argument; the candidate cannot run over the piece's retained state and the override was not set |
-| `server-execution-off`                           | the memory server has no handler installed: no serving loop runs on this deployment                                                                                                                                                      |
-| `space-not-served`                               | the serving loop on this process cannot serve the space                                                                                                                                                                                  |
-| `internal`                                       | the handler threw, or the serving side failed for a reason it does not name                                                                                                                                                              |
+| code                                             | meaning                                                                                                                                                                                                                                                   |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lifecycle-unsupported`                          | raised by the client before sending: the memory server does not advertise `patternLifecycle`                                                                                                                                                              |
+| `origin-unsupported`                             | raised by the client before sending: the memory server does not advertise `patternLifecycleOrigins`, so a `follow`, or a `setsrc` carrying an origin, is not sent                                                                                         |
+| `scope-unsupported`                              | raised by the client before sending: the memory server does not advertise `patternLifecycleScopes`, so a `setsrc` or `follow` for a piece addressed at a user or session scope is not sent                                                                |
+| `revision-unsupported`                           | raised by the client before sending: the memory server does not advertise `patternLifecycleRevisions`, so a `setsrc` carrying `expectedRevision` or `revisionId` is not sent                                                                              |
+| `payload-too-large`                              | the message takes more than 8 MiB in UTF-8; the client refuses before sending past that, or past 4 MiB on a routed connection                                                                                                                             |
+| `invalid-request`                                | `body` does not match the verb's schema, including a body naming both `program` and `pattern`, or neither                                                                                                                                                 |
+| `forbidden`                                      | the caller is not a writer of the space, or there is no such space                                                                                                                                                                                        |
+| `pattern-not-found`, `piece-not-found`           | the named pattern, or the named piece, is not in the space                                                                                                                                                                                                |
+| `slug-taken`, `source-moved`                     | the slug names something and `force` was not set; the piece is not on the pattern, or at the source-log head, the update was pinned to, or another write changed its source before the update committed, or a follow's piece moved between its two cycles |
+| `revision-exists`                                | the piece's source log already holds the `revisionId` a `setsrc` named                                                                                                                                                                                    |
+| `origin-unreachable`                             | the origin a `follow` or a `setsrc` names is not one a piece can follow; for `follow`, also when the source it names could not be read or compiled, or exports no pattern                                                                                 |
+| `compile-failed`, `setup-failed`, `incompatible` | the program an `upload`, an `instantiate` or a `setsrc` carries did not compile, or exports no pattern; setup refused the pattern or the argument; the candidate cannot run over the piece's retained state and the override was not set                  |
+| `server-execution-off`                           | the memory server has no handler installed: no serving loop runs on this deployment                                                                                                                                                                       |
+| `space-not-served`                               | the serving loop on this process cannot serve the space                                                                                                                                                                                                   |
+| `internal`                                       | the handler threw, or the serving side failed for a reason it does not name                                                                                                                                                                               |
 
 `cf` takes every refusal but `internal` and `space-not-served` as a decision
 that the verb did not run. It takes those two, and a connection lost before the
@@ -348,7 +366,18 @@ does, committed directly, with the piece not started here. A piece the loop runs
 is swapped by its pointer watcher; a piece nothing runs waits for demand, and
 unless `start` is `false` the verb names the root of a piece's space instance
 as its demand so the cycle after derives it. The requester's instance of a
-scoped piece derives when the requester demands it.
+scoped piece derives when the requester demands it. Another write that moves the
+piece's source after the update read it and before it commits refuses the
+update `source-moved` too, whether or not the request pinned it. A serving
+runtime from before that refusal was named refuses such an update all the same,
+as `setup-failed`.
+
+The confirmation of a `setsrc` or a `follow` reads the revision the verb's
+transaction appended to the piece's source log, and checks that it names the
+pattern and the origin the receipt names. It does not read the piece's current
+pointer. The log only grows, so a verb that committed is confirmed even when
+another verb in the same cycle, which the confirmation follows, moved the piece
+on.
 
 ### Following an origin
 
@@ -431,12 +460,35 @@ that advertises `patternLifecycleScopes`. Against one that does not, the
 command refuses as `scope-unsupported` before sending, since such a server would
 change the piece's space instance. Neither `setsrc` nor `follow` changes a
 piece's source in the command's process under the flag.
+With `--expect` the command sends its pin as `expectedPattern`, and answers a
+`source-moved` refusal as a client-side update answers a piece off its pin.
+Every deployment that serves `setsrc` enforces the pin; one whose runtime
+predates the `source-moved` name for a write that lands inside the update's
+window answers that case `setup-failed`, which the command reports as a failure
+rather than as a refused pin.
+With `--expect-revision` and `--revision-id` the command sends
+`expectedRevision` and `revisionId` to a memory server that advertises
+`patternLifecycleRevisions`, and answers `source-moved` and `revision-exists` as
+a client-side update answers a piece off its pin and a held id. Against one that
+does not, or where the connection cannot report the flag, it refuses as
+`revision-unsupported` before sending, since such a server would drop both.
 `cf piece setsrc --origin <origin>` sends the origin with the program to a
 memory server that advertises `patternLifecycleOrigins`. Against one that does
 not, it refuses as `origin-unsupported` before sending, since such a server
-drops the field and detaches the piece. Where the connection cannot report the
-flag, a receipt naming no origin fails the command, saying the source update
-committed but the piece follows nothing.
+drops the field and detaches the piece.
+
+What decides each of these, and a `scope` on `setsrc` or `follow`, is the
+connection the verb goes out on. The command asks the deployment first, and the
+memory client checks the flags of the connection it sends the request on once
+the request is encoded for it (`runPatternLifecycle`'s `requires`), refusing it
+unsent with the same code when that connection's server did not advertise the
+flag. A deployment whose processes answer differently, one of them built before
+the flag, cannot have a field read past. The origin `follow` carries is not
+checked there: every memory server that serves `follow` advertises
+`patternLifecycleOrigins`, so one that does not advertise it refuses the request
+unread. Should a `setsrc --origin` receipt name no origin all the same, the
+update has committed detached, and the command fails after it, saying the piece
+follows nothing.
 
 `cf piece follow` sends the `follow` verb against a serving deployment, with the
 piece's id, the origin, and the pins and override it was given, and answers as a

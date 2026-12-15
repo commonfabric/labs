@@ -58,8 +58,7 @@ const MAX_SLOTS: usize = 1_024;
 const MAX_ITEMS: usize = 65_536;
 const MAX_CONSTANT_UNITS: usize = 1_048_576;
 
-/// Maximum size of a scalar string measured in its UTF-16 code units.
-pub const MAX_STRING_UNITS: usize = 32_768;
+pub use commonfabric_core_oplib::text::MAX_STRING_UNITS;
 
 /// The rule that caused a function to be refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -7,6 +7,7 @@ export * from "./forward.tsx";
 export * from "./long-running-job.tsx";
 export * from "./provenance-review.tsx";
 export * from "./publish.tsx";
+export { TrustedPublishSurface as default } from "./publish.tsx";
 export * from "./recipient-confirm.tsx";
 export * from "./redacted-release.tsx";
 export * from "./review.tsx";

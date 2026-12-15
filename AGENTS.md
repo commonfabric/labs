@@ -1,38 +1,32 @@
 # Repository Guidelines for AI Agents
 
-This repository represents the Common Fabric runtime: a fully integrated,
-reactive runtime and execution environment for user-created programs. These
-programs are known as patterns and somewhat similar to Solid.js components. Each
-pattern is comprised of reactive `Cell`s stored in `Space`s (defined by a DID).
-These cells enable durable communication between patterns. The reactivity is
-enabled by subscribing to the result of a query, defined by the schemas/type
-signatures.
+Common Fabric compiles patterns into plans. The engine executes them over
+labeled rows, and clients subscribe to projections of those rows. Start with
+`docs/specs/compiled-row-runtime/README.md` for the contracts. The Deno agent
+harness still loads the Cell runtime and its TypeScript compiler.
 
 ## Pace Layers
 
 This repository contains many packages that compose and stack to create the
 Common Fabric product. Each package is a directory inside `base/` or `runtime/`,
-or is one of the three top-level directories `connectors/`, `dashboard/`, and
-`patterns/`. `LAYOUT.md` says what each of these holds.
-`tasks/package-layout.ts` encodes the same rule for the repository's tools.
+or is one of the two top-level directories `dashboard/` and `patterns/`.
+`LAYOUT.md` says what each of these holds. `tasks/package-layout.ts` encodes the
+same rule for the repository's tools.
 
 These places are layers, and dependencies run between them in one order:
-`base/`, then `runtime/`, then `connectors/`, `dashboard/`, and `patterns/`
-together. A package imports from packages in its own layer or an earlier one.
-Inside `patterns/`, the categories are ordered the same way: `system`,
-`product`, `apps`, `examples`, `showcase`, `dev`. A pattern imports from its own
-category or an earlier one. `deno task check-dependency-direction` fails on a
-production import that runs against either order, and
-`deno task check-package-cycles` fails when two packages import each other.
+`base/`, then `runtime/`, then `dashboard/` and `patterns/` together. A package
+imports from packages in its own layer or an earlier one. Inside `patterns/`,
+the categories are ordered the same way: `system`, `product`, `apps`,
+`examples`, `showcase`, `dev`. A pattern imports from its own category or an
+earlier one. `deno task check-dependency-direction` fails on a production import
+that runs against either order, and `deno task check-package-cycles` fails when
+two packages import each other.
 
-Inside `runtime/`, the packages stack further. `runner` and `memory` are at the
-bottom. `piece`, `html`, and `navigation` come next, then `cf-harness`, `cli`,
-`fuse`, and `state-inspector`, then `toolshed`, `shell`, `lib-shell`, and
-`runtime-client`, and `ui` is at the top. A package imports from its own level
-or a lower one. The other packages in `runtime/`, such as test support and the
-agent runner, sit outside that stack. No check enforces this order, and some
-imports in the tree run against it, so an existing import upward is not a
-precedent for the next one.
+Inside `runtime/`, the shell uses `lib-shell`, the row client and UI controls.
+FUSE uses the row client. Keep the browser and mount independent of the
+harness's Cell stack. Within that stack, `runner` and `memory` sit below
+`piece`, `html` and `navigation`, which sit below `cf-harness`. Avoid imports
+from a lower layer into a higher one.
 
 When a module looks as though it belongs to a higher layer but something lower
 needs it, decide by what the module actually touches rather than by what it is
@@ -100,23 +94,27 @@ comments a pull request collects.
 
 ### Running the CLI
 
-The `cf` CLI runs from source through `bin/cf`, which `deno task install-cf`
-puts on PATH once per machine, and `skills/cf/SKILL.md` covers invoking it.
-`deno task cf …` runs the same CLI from any directory inside the checkout and
-needs nothing on PATH, so use it in a shell where `cf` is not found. Only
-`bin/cf` answers `cf which`, which reports the checkout a `cf` would run.
+The Rust CLI in `runtime/core/cf/` runs through `bin/cf`, which
+`deno task install-cf` puts on PATH once per machine, and `skills/cf/SKILL.md`
+covers invoking it. `deno task cf …` runs the same CLI from any directory inside
+the checkout and needs nothing on PATH, so use it in a shell where `cf` is not
+found. Only `bin/cf` answers `cf which`, which reports the checkout a `cf` would
+run.
 
 ### Test-reporting key
 
-If `CF_TEST_RECORDS_KEY_FILE` is unset or names a missing file, mention once per
-session, as a friendly suggestion, that `deno task test-records-key setup` is
-worth running once your user contributes regularly
-(`docs/development/test-records.md`, "Getting a key").
+If `CF_TEST_RECORDS_KEY_FILE` is unset and no reporting key is installed
+(`test-records-key.json` in `$XDG_CONFIG_HOME/commonfabric/`, or in
+`~/.config/commonfabric/` when that variable is unset), or the variable names a
+file that does not exist, mention once per session, as a friendly suggestion,
+that `deno task test-records-key setup` is worth running once your user
+contributes regularly (`docs/development/test-records.md`, "Getting a key").
 
 ### Pattern Development
 
-If you are developing patterns, use the `pattern-dev` skill at
-`skills/pattern-dev/SKILL.md`. `docs/common/README.md` indexes the pattern
+The compiled patterns live in `patterns/`. Keep `patterns-legacy/` read-only as
+a porting reference. If you are developing patterns, use the `pattern-dev` skill
+at `skills/pattern-dev/SKILL.md`. `docs/common/README.md` indexes the pattern
 documentation. When authoring or reviewing a skill itself, read
 `docs/development/skill-authoring.md` and `docs/development/skill-audit.md`. For
 reading or changing Topics on Estuary, use `skills/topics/SKILL.md`.
@@ -126,7 +124,7 @@ reading or changing Topics on Estuary, use `skills/topics/SKILL.md`.
 If you are developing runtime code, start with:
 
 - `docs/development/LOCAL_DEV_SERVERS.md` - **CRITICAL**: How to start local dev
-  servers correctly (use `dev-local` for shell, not `dev`)
+  servers correctly (use `bin/cf dev`)
 - `docs/development/TESTING.md` - Running the test suites, and the hub that
   links the other testing docs
 - `docs/development/unit-test-coding-style.md` - How a unit test file is shaped.
@@ -154,11 +152,10 @@ their tests (`runtime/memory/test/v2-cfc-*.test.ts` and
 `runtime/memory/test/v2-envelope-admission.test.ts`), the render boundaries in
 `runtime/html/src/worker/reconciler.ts`,
 `runtime/html/src/worker/display-fit.ts` and
-`runtime/html/src/worker/display-fit-atoms.ts`, the worker's decision on a
-host's reads in `runtime/runtime-client/src/backends/host-read-gate.ts`, the
-harness's CFC enforcement in `runtime/cf-harness/src/` (`cfc-*.ts`,
-`contracts/cfc-*.ts`, `sandbox/runsc-cfc-result.ts`), the harness console's
-display ceiling in `runtime/cf-harness/console/display-ceiling.ts`, and every
+`runtime/html/src/worker/display-fit-atoms.ts`, the harness's CFC enforcement in
+`runtime/cf-harness/src/` (`cfc-*.ts`, `contracts/cfc-*.ts`,
+`sandbox/runsc-cfc-result.ts`), the harness console's display ceiling in
+`runtime/cf-harness/console/display-ceiling.ts`, and every
 `docs/specs/cfc-*.md`; the harness audit's clause derivation is
 `docs/specs/agent-harness/04-cfc-spec-correspondence.md`.
 
@@ -190,12 +187,12 @@ On macOS, a command that can launch a browser needs unsandboxed execution. Your
 harness reports whether your session is sandboxed: if it is, request unsandboxed
 execution rather than trying the command there first. The browser-launching
 commands are the root `deno task test`; the unfiltered root
-`deno task integration`; unfiltered integration runs for `shell`, `patterns`, or
-`patterns-reload`; `deno task demo`; `deno task test-gap` when what it chose
-includes browser tests; `deno-web-test`; and focused or filtered tests whose
-setup launches Chrome through Astral or `ShellIntegration`. Deno's `-A` flag
-does not escape the outer sandbox, and a browser startup failure caused by that
-sandbox is not test evidence. The complete rule is in
+`deno task integration`; unfiltered integration runs for `shell` and
+`row-client`; `deno task test-gap` when what it chose includes browser tests;
+`deno-web-test`; and focused or filtered tests whose setup launches Chrome
+through Astral or `ShellIntegration`. Deno's `-A` flag does not escape the outer
+sandbox, and a browser startup failure caused by that sandbox is not test
+evidence. The complete rule is in
 [`docs/development/TESTING.md`](docs/development/TESTING.md#browser-tests-in-agent-sandboxes).
 
 #### Starting Chrome without the launcher
@@ -217,8 +214,9 @@ pull request will not run; prefer it to choosing tests by hand
 (`docs/development/TESTING.md`, "Running what a pull request leaves out"). The
 type check is its own step: a package's `test` task runs its tests, and whatever
 those happen to type-check on the way is no substitute for checking the
-workspace. Patterns are the exception `deno task check` does not own:
-`deno task cfcheck` is the authoritative pattern type-check.
+workspace. The workspace check uses the pattern language JSX declarations for
+`patterns/`. Run `deno task check-row-patterns` for native verification and
+`bin/cf test patterns/` for the pattern tests.
 
 A pull request's `ci:` label changes how much its continuous integration runs
 ([details](docs/development/test-selection.md#how-continuous-integration-runs-the-lanes)).
@@ -228,11 +226,11 @@ run.
 
 - `ci: full` runs every test, as `main` does: around sixty lanes of half an hour
   each, roughly fifty times the runner time of an unlabelled run
-  (`deno run -A tasks/ci-lane.ts --lane-count --full` prints the count). It runs
-  up to forty lanes at once on the organization's sixty shared runners, keeping
-  them busy for an hour or more and delaying every other pull request. Use it
-  only when a change can break tests far from the files it edits (the runtime's
-  core, the test harness, the CI workflow, a dependency upgrade) and
+  (`deno task ci lane --lane-count --full` prints the count). It runs up to
+  forty lanes at once on the organization's sixty shared runners, keeping them
+  busy for an hour or more and delaying every other pull request. Use it only
+  when a change can break tests far from the files it edits (the runtime's core,
+  the test harness, the CI workflow, a dependency upgrade) and
   `deno task test-gap` cannot cover that reach. Never use it on a change that
   fixes a flaky test: under this label, flaky tests do not fail the pull
   request.
@@ -286,8 +284,6 @@ leaves out; read it when one fails, or before adding a check exemption.
 - `check-address-examples` — a written cell address the reference parser refuses
 - `check-cfc-correspondence` — the runtime's CFC claims against the committed
   specification snapshot
-- `check-verb-session-sync` — a command in the verb-session documents that its
-  demo script does not back
 - `check-single-copy-deps`, `check-unused-deps`, `check-deno-pins` — dependency
   declarations
 - `check-package-cycles` — two packages that import each other
@@ -295,8 +291,7 @@ leaves out; read it when one fails, or before adding a check exemption.
   layer, or from a pattern to a later category
 - `check-completion-slots` — a `cf` option or positional nobody decided about
   completing
-- `check-command-docs` — a `cf` command or shuttle verb that no live document
-  describes
+- `check-command-docs` — a public `cf` command missing help or a manual entry
 - `check-local-program` — a program built from local files without
   `resolveLocalProgram`
 - `check-baselines-append-only` — a pattern baseline deleted rather than added
@@ -306,6 +301,9 @@ leaves out; read it when one fails, or before adding a check exemption.
 - `check-test-aliases` — a test-identity alias line edited, removed, duplicated,
   or cyclic
 - `check-pattern-tiers` — a legacy or fixture pattern without its marker
+- `check-iframe-bundles` — an iframe pattern's committed `guest.js` that differs
+  from what its guest source builds; `deno task bundle-iframe-guests` rebuilds
+  them
 
 The detail behind each gate also lives in `.claude/rules/`, one file per kind of
 file it governs. Claude Code loads the matching rule on its own when it reads a

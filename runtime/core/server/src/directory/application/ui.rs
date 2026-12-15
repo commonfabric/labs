@@ -205,6 +205,102 @@ type Key = ([u8; 32], u64, [u8; 32], PlanHash);
 pub(super) type Controls = BTreeMap<FieldUse, views::Field>;
 type State = Arc<Mutex<Controls>>;
 
+pub(super) fn is_directory(installed: &InstancePlan) -> bool {
+    installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
+}
+
+/// EFFECT-59 requires a checked child window for file fetches. Configured
+/// roots can compose locally only when no linked template renders a file.
+fn project_windows(
+    installed: &InstancePlan,
+    assets: Option<&crate::http::PlanAssets>,
+) -> Option<bool> {
+    if is_directory(installed) {
+        return Some(true);
+    }
+    let Some(assets) = assets else {
+        return Some(false);
+    };
+    for hash in assets.delivery_hashes([installed.hash]).ok()? {
+        if hash == installed.hash {
+            continue;
+        }
+        let child = assets.entries.get(&hash)?.installed.verified();
+        if child
+            .templates
+            .values()
+            .flat_map(|t| t.holes.values())
+            .any(|hole| hole.sink == SinkClass::BlobSource)
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+pub(super) fn collection(
+    live: &Live,
+    installed: &InstancePlan,
+    labels: &LabelDictionary,
+) -> Option<Option<crate::exec_core::composition::Collection>> {
+    if !is_directory(installed) {
+        return Some(None);
+    }
+    let Some(input) = inputs::member_input(&installed.plan) else {
+        return Some(None);
+    };
+    let program = compose::Program::load(live, installed)?;
+    Some(Some(
+        crate::exec_core::composition::Collection::new(
+            &program.declaration(),
+            input,
+            labels.public(),
+        )
+        .ok()?,
+    ))
+}
+
+type Defaults = BTreeMap<FieldUse, (views::Field, Option<commonfabric_core_exec::Datum>)>;
+
+/// CLIENT-90 binds a review to the same session-scoped controls used to
+/// project the mounted template, including conditionally visible actions.
+pub(super) fn apply_controls(
+    controls: &State,
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    world: &mut World,
+    labels: &mut LabelDictionary,
+) -> Option<Defaults> {
+    let mut saved = BTreeMap::new();
+    for (field, packed) in controls.lock().ok()?.iter() {
+        let key = client::session_key(policy.instance, field.relation, policy.partition);
+        let ty = &plan.relations[&field.relation].fields[&field.field].ty;
+        let value = packed.restore(plan, ty, labels).ok()?;
+        let default = world.rows.get_mut(&key)?.fields.insert(field.field, value);
+        saved.insert(field.clone(), (packed.clone(), default));
+    }
+    Some(saved)
+}
+
+/// The handler receives its own admitted session inputs. A field absent
+/// before review must also be absent when the handler starts.
+pub(super) fn restore_controls(
+    saved: Defaults,
+    policy: &BrowserPolicy,
+    world: &mut World,
+) -> Option<()> {
+    for (field, (_, default)) in saved {
+        let key = client::session_key(policy.instance, field.relation, policy.partition);
+        let fields = &mut world.rows.get_mut(&key)?.fields;
+        if let Some(value) = default {
+            fields.insert(field.field, value);
+        } else {
+            fields.remove(&field.field);
+        }
+    }
+    Some(())
+}
+
 /// A live subscription owns the only strong reference to its controls.
 #[derive(Default)]
 pub(super) struct Mounts(BTreeMap<Key, Weak<Mutex<Controls>>>);
@@ -278,9 +374,14 @@ impl Browser {
         dependencies: &mut BTreeSet<[u8; 32]>,
         delta: bool,
     ) -> Option<Vec<u8>> {
-        let plan = &installed.plan;
+        let plan = installed.plan.as_ref();
+        let mut windows = windows::Windows::default();
         let assets = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
-            Some(crate::http::PlanAssets::from_store(live.core.store(), installed.hash).ok()?)
+            Some(
+                live.application
+                    .assets(live.core.store(), installed.hash)
+                    .ok()?,
+            )
         } else {
             None
         };
@@ -316,15 +417,7 @@ impl Browser {
         };
         let labels = &mut projection.labels;
         let world = &mut projection.world;
-        let mut saved = BTreeMap::new();
-        for (field, packed) in self.controls.lock().ok()?.iter() {
-            let key = client::session_key(policy.instance, field.relation, policy.partition);
-            let ty = &plan.relations[&field.relation].fields[&field.field].ty;
-            let value = packed.restore(plan, ty, labels).ok()?;
-            if let Some(default) = world.rows.get_mut(&key)?.fields.insert(field.field, value) {
-                saved.insert(field.clone(), (packed.clone(), default));
-            }
-        }
+        let saved = apply_controls(&self.controls, plan, policy, world, labels)?;
         let (caller, display) = policy.session(session, 0, labels).ok()?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
@@ -336,35 +429,17 @@ impl Browser {
             &bindings,
             &authority,
         );
-        let directory =
-            installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured);
-        let members;
-        if directory
-            && let Some((&input, _)) = plan.inputs.iter().find(|(_, def)| {
-                matches!(
-                    plan.types[def.ty.0 as usize],
-                    TypeDef::Reference {
-                        kind: RefKind::Members { .. }
-                    }
-                )
-            })
-        {
-            let program = compose::Program::load(live.core.store(), installed)?;
-            members = crate::exec_core::composition::Collection::new(
-                &program.declaration(),
-                input,
-                labels.public(),
-            )
-            .ok()?;
-            eval.query_bindings = Some(&members);
+        let project = project_windows(installed, assets.as_deref())?;
+        let members = collection(live, installed, labels)?;
+        if let Some(members) = &members {
+            eval.query_bindings = Some(members);
         }
-        let mut image = view_image(plan, &request, &eval, &display, labels, directory)?;
-        let mut windows = windows::Windows::default();
+        let mut image = view_image(plan, &request, &eval, &display, labels, project)?;
         windows.origins = projection.origins;
-        if directory {
+        if project {
             windows.collect(live, peer, &eval, &request, &display, &image, labels, 0, 0)?;
         }
-        let check = if directory {
+        let check = if project {
             views::check_window
         } else {
             views::check
@@ -388,7 +463,7 @@ impl Browser {
                     if let Some(editor) = verified.text_editor(template_id, hole_id)
                         && let Some(field) = policy.inputs.get(&editor.input)
                         && field.field == editor.field
-                        && let Some((control, default)) = saved.get(field)
+                        && let Some((control, Some(default))) = saved.get(field)
                     {
                         crate::exec_core::restore_editor(output, hole.field, control, default);
                     }
@@ -396,7 +471,7 @@ impl Browser {
             }
         }
         let mut policy = policy.clone();
-        if directory
+        if project
             && plan
                 .templates
                 .values()
@@ -712,6 +787,57 @@ fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_restores_labeled_defaults_and_missing_session_fields() {
+        use commonfabric_core_exec::{Datum, Row, Value};
+        let policy = BrowserPolicy {
+            instance: [2; 32],
+            partition: 3,
+            ..Default::default()
+        };
+        let relation = RelationId(7);
+        let key = client::session_key(policy.instance, relation, policy.partition);
+        let mut labels = LabelDictionary::new();
+        let label = labels
+            .intern(event::authored(PrincipalId([4; 32])))
+            .unwrap();
+        let prior = Datum::new(Value::Int(1), label);
+        let shown = Datum::new(Value::Int(2), labels.public());
+        let mut world = World::default();
+        world.rows.insert(
+            key.clone(),
+            Row {
+                existence: labels.public(),
+                fields: [(FieldId(0), shown.clone()), (FieldId(1), shown)].into(),
+            },
+        );
+        let packed = views::Field {
+            wrapped: false,
+            value: None,
+            labels: vec![],
+            references: Default::default(),
+        };
+        let saved = [
+            (
+                FieldUse {
+                    relation,
+                    field: FieldId(0),
+                },
+                (packed.clone(), Some(prior.clone())),
+            ),
+            (
+                FieldUse {
+                    relation,
+                    field: FieldId(1),
+                },
+                (packed, None),
+            ),
+        ]
+        .into();
+        restore_controls(saved, &policy, &mut world).unwrap();
+        assert_eq!(world.rows[&key].fields, [(FieldId(0), prior)].into());
+    }
 
     #[test]
     fn frame_merges_provider_plans_and_rejects_conflicting_bytes() {

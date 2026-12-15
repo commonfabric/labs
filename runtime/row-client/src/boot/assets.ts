@@ -37,7 +37,10 @@ async function bundle(entry: string): Promise<Bytes> {
   if (offset < 0) throw new Error("Missing browser source map");
   const map = JSON.parse(atob(source.slice(offset + marker.length).trim()));
   for (const path of map.sources) {
-    if (/(?:^|\/)runtime\/(?:runner|runtime-client|html)\//.test(path)) {
+    if (
+      /(?:^|\/)(?:runtime\/(?:runner|runtime-client|html|toolshed|memory|piece|cf-harness)|base\/(?:ts-transformers|schema-generator)|connectors)\//
+        .test(path)
+    ) {
       throw new Error("Replaced package in browser bundle: " + path);
     }
   }

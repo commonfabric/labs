@@ -25,9 +25,8 @@ The shell reads four of them — `lib/piece`, `lib/wish`,
 `lib/llm-friendly-ref` and `lib/cell-listing` — with `lib/cell-selection`
 beside them and `commands/piece` read by the command rather than by a place;
 `lib/piece-render` waits for the milestone that renders a piece. Each is
-reached by relative path, the view substrate with them: the shell is this
-package's own code, so `runtime/cli/deno.jsonc` carries `.` alone, under the
-rule the map states.
+reached by relative path, the TUI substrate (`lib/tui/`) with them: the shell
+is this package's own code, so calling them costs no export entry.
 
 **A2 — connection injection for the write path.** Done (#6646). The write
 path takes the connection as a parameter, so a held `PiecesController`
@@ -264,7 +263,7 @@ Landed:
   line — what the seam's distinction buys here is that a shell whose server
   went away is still a shell.
 
-  The line editor is the view substrate's rather than `node:readline`'s.
+  The line editor is the TUI substrate's rather than `node:readline`'s.
   `EditBuffer` holds the motions and `decodeKeys` supplies the key stream a
   binding table reads, so the bindings are a value with room for a second table
   beside it — which is what keeps modal editing an option
@@ -607,7 +606,7 @@ Landed:
   which ends the process without unwinding. It is pure logic plus a frame the
   prompt draws: the prompt owns the keyboard, so a lens is a state of its loop
   rather than a program beside it, which is the shape every view here takes
-  and the reason `pager.ts` is not the substrate ([`views.md`](views.md)).
+  ([`views.md`](views.md)).
   The terminal keeps what was announced while a frame held the screen. The two
   lifetimes are separate, which is what the slice is for: `q` cancels the
   lens's own subscription and leaves the watch armed.

@@ -17,7 +17,7 @@ export async function buildRelease(
   quick: boolean,
 ) {
   const release = resolve(
-    Deno.env.get("CF_ROW_RELEASE_DIR") ?? join(core, "target/release"),
+    Deno.env.get("CF_RELEASE_DIR") ?? join(core, "target/release"),
   );
   if (basename(release) !== "release" || release.split("/").includes("debug")) {
     throw new Error("Expected a Cargo release directory");
@@ -25,11 +25,11 @@ export async function buildRelease(
   const target = dirname(release);
   await outsideSnapshots(target);
   await outsideSnapshots(release);
-  const names = ["cf-row", "commonfabric-row-server", "commonfabric-compiler"];
+  const names = ["cf", "commonfabric-row-server", "commonfabric-compiler"];
   const tests = skip || quick
     ? []
     : ["topics-figures", ...(refresh ? ["gate-a-parked"] : [])];
-  if (Deno.env.has("CF_ROW_RELEASE_DIR") && !rebuild) {
+  if (Deno.env.has("CF_RELEASE_DIR") && !rebuild) {
     const binaries: Record<string, string> = {};
     const directory = await Deno.realPath(release);
     const requireBinary = async (name: string, path: string) => {

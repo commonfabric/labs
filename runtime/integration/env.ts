@@ -7,13 +7,11 @@ export const ROW_ENGINE = Deno.permissions.querySync({
     }).state === "granted" && Deno.env.get("CF_INTEGRATION_ENGINE") === "row";
 
 /** Existing server to leave running when the suite closes. */
-export const ROW_SERVER = ROW_ENGINE
-  ? Deno.env.get("CF_ROW_SERVER")
-  : undefined;
+export const ROW_SERVER = ROW_ENGINE ? Deno.env.get("CF_SERVER") : undefined;
 
 /** Uses a dedicated test port unless an existing loopback deployment is selected. */
 function rowOrigin(): string {
-  const port = Deno.env.get("CF_ROW_TEST_PORT") ?? "8270";
+  const port = Deno.env.get("CF_TEST_PORT") ?? "8270";
   const url = new URL(
     ROW_SERVER ?? `ws://127.0.0.1:${port}`,
   );

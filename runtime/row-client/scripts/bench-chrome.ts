@@ -2,6 +2,7 @@
 
 import type { Browser, Page } from "playwright-core";
 
+import { bindFixture } from "../integration/browser.ts";
 import {
   decodeClientMessage,
   decodeServerMessage,
@@ -293,9 +294,7 @@ async function viewer(
   });
   await network(page, net.rtt);
   await page.addInitScript(transport, net.delay);
-  await page.addInitScript(({ url, value }) => {
-    if (location.origin === url) sessionStorage.setItem("row-fixture", value);
-  }, { url, value: await demo.credentials(viewer) });
+  await bindFixture(page, url, await demo.credentials(viewer));
   const ready: Record<string, Parameters<typeof arm>[0]> = {
     home: { selector: 'cf-tab[value="favorites"] button' },
     chat: { selector: "footer button:enabled", expected: "Send" },
@@ -320,7 +319,7 @@ async function viewer(
   }
   await page.addInitScript(arm, ready[demo.name]);
   let sent = 0, incoming = 0;
-  let handler: number;
+  let handler: number | undefined;
   let receipt:
     | ReturnType<typeof Promise.withResolvers<number | "budget">>
     | undefined;
@@ -435,8 +434,8 @@ async function viewer(
       return { ms, sentBytes: sent, payloadBytes: sent + incoming, http };
     },
     async ack(key: string) {
-      const expected: Record<string, number> = {
-        send: demo.handlers["rows.tsx#submit"],
+      const expected: Record<string, number | undefined> = {
+        send: demo.chat?.send.verb,
         vote: demo.handlers["entry#cast"],
         add: demo
           .handlers[
@@ -448,8 +447,7 @@ async function viewer(
           .handlers[
             demo.name === "topics" ? "board.ts#comment" : "entry#addComment"
           ],
-        react: demo.handlers["entry#react"],
-        setup: demo.handlers["entry#createGroup"],
+        react: demo.handlers["fabrichat/rows.tsx#react"],
       };
       handler = expected[key];
       if (!Number.isInteger(handler)) {
@@ -572,16 +570,6 @@ export async function browserSample(
     if (scenario.kind === "burst" && bob) {
       const peer = bob;
       const poll = demo.name === "poll";
-      if (!poll) {
-        const group = page.locator('cf-input[aria-label="New group"] input');
-        await group.fill("Bench group");
-        await measure(
-          "setup",
-          { selector: "nav button", expected: "Bench group" },
-          () => group.press("Enter"),
-          "keydown",
-        );
-      }
       stage = "observer convergence";
       const observed = await burst(demo, url, async (expected) => {
         const watch = async (selector: string, exact: string[]) => {
@@ -622,16 +610,25 @@ export async function browserSample(
         break;
       case "chat": {
         await page.locator("footer cf-textarea textarea").fill(token);
+        const confirm = () =>
+          page.locator("dialog").getByRole("button", {
+            name: "Confirm",
+            exact: true,
+          }).click();
+        await button("Send").click();
+        await page.locator("dialog").waitFor();
         await measure(
           "send",
           { selector: "article", expected: token },
-          () => button("Send").click(),
+          confirm,
         );
         if (scenario.kind === "core") {
+          await button("👍 0").first().click();
+          await page.locator("dialog").waitFor();
           await measure("react", {
             selector: "section button",
             expected: "👍 1",
-          }, () => button("👍 0").first().click());
+          }, confirm);
           await measure("thread", {
             selector: "aside article",
             expected: "Sunday at noon.",

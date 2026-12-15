@@ -1,29 +1,26 @@
 import { expect } from "@std/expect";
 import { parse as parseJsonc } from "@std/jsonc";
 import * as path from "@std/path";
-import {
-  capabilitiesBySuite,
-  claimsFor,
-  identityKeys,
-  loadTopology,
-  suiteById,
-  topologyUnits,
-} from "./test-topology.ts";
+import { claimsFor } from "@commonfabric/ci/topology";
+import { loadTopology } from "./test-topology.ts";
 import {
   parseSkipList,
   SKIP_LIST_VARIABLE,
 } from "@commonfabric/test-support/records";
 import { describe, it } from "@commonfabric/test-support/test";
-import { CAPABILITIES } from "./ci-capabilities.ts";
+import { LABS } from "./ci-repository.ts";
+import { census } from "@commonfabric/ci/selection/census";
+import { deriveDials } from "@commonfabric/ci/selection/policy";
 import { commandsWrittenIn } from "./check-test-shuffle.ts";
-import { collectMeasuredSetDebt } from "./coverage-metrics.ts";
+import { collectMeasuredSetDebt } from "@commonfabric/ci/coverage-metrics";
 import { DENO_TEST_FILE } from "./test-topology/deno-task.ts";
-import { MEASURED_BATCH_SUFFIX } from "./lane-measurement.ts";
-import { serverExecutionCiLane } from "./server-execution-ci.ts";
-import { readWorkspaceMembers } from "./workspace-tests.ts";
+import { checkSuiteIds } from "@commonfabric/ci/check-topology";
 
 const root = path.dirname(path.dirname(path.fromFileUrl(import.meta.url)));
 const suites = await loadTopology(root);
+
+/** One of the topology's suites, by its identifier. */
+const suiteNamed = (id: string) => suites.find((suite) => suite.id === id)!;
 
 /**
  * The suites a lane runs. A suite of verdicts builds no command, since
@@ -79,12 +76,7 @@ describe("the test topology", () => {
         // A suite whose runner is a script of its own runs no Deno
         // subcommand and names no task.
         if (invocation.command[0] !== Deno.execPath()) continue;
-        // What the command runs, which for a gate is what the recorder
-        // was handed rather than the recorder's own task.
-        const separator = invocation.command.indexOf("--");
-        const run = separator < 0
-          ? invocation.command.slice(1)
-          : invocation.command.slice(separator + 2);
+        const run = invocation.command.slice(1);
         if (!SUBCOMMANDS.has(run[0]!)) {
           missing.push(`${suite.id}: ${run[0]} is no subcommand of Deno`);
           continue;
@@ -108,19 +100,11 @@ describe("the test topology", () => {
     // so the two counts agree only where each of them was reached and read
     // past the recorder.
     const gates = ["repo-gates", "repo-history-gates"]
-      .flatMap((id) => suiteById(suites, id)!.units)
+      .flatMap((id) => suiteNamed(id).units)
       .filter((unit) => unit.startsWith("check-"))
       .map((unit) => unit.split(" ")[0]!);
     expect(named.filter((task) => task.startsWith("check-")).toSorted())
       .toEqual(gates.toSorted());
-  });
-
-  it("asks only for capabilities the registry declares", () => {
-    for (const [id, needs] of capabilitiesBySuite(suites)) {
-      for (const need of needs) {
-        expect([id, CAPABILITIES.has(need)]).toEqual([id, true]);
-      }
-    }
   });
 
   it("gives every suite something to run", () => {
@@ -200,43 +184,6 @@ describe("the test topology", () => {
     expect(written).toEqual([]);
   });
 
-  it("lets a default suite and a variant suite hold one source file", () => {
-    const defaults = suites.find((suite) =>
-      suite.id === "package-integration"
-    )!;
-    const opposite = suites.find((suite) =>
-      suite.id === "package-integration-opposite"
-    )!;
-    // Pinned to a runner-scope file rather than whichever unit sorts
-    // first: a record's scope has to match the part that holds the file,
-    // and taking the first shared unit would make this fail for the
-    // wrong reason the day a whole-file skip changes the order.
-    const shared = defaults.units.filter((unit) =>
-      opposite.units.includes(unit) && unit.startsWith("runtime/runner/")
-    );
-    expect(shared.length > 0).toBe(true);
-    // They are distinct execution surfaces, so the same file being a unit
-    // of both is right; what must not happen is one identity reaching
-    // both, and the variant is what keeps them apart.
-    for (const unit of shared.slice(0, 1)) {
-      const record = {
-        test: { k: "integration", s: "runner", n: "x" },
-        file: unit,
-      };
-      expect(claimsFor(suites, record).map((claim) => claim.suite.id))
-        .toEqual(["package-integration"]);
-      expect(
-        claimsFor(suites, {
-          ...record,
-          test: {
-            ...record.test,
-            v: serverExecutionCiLane("opposite").recordVariant,
-          },
-        }).map((claim) => claim.suite.id),
-      ).toEqual(["package-integration-opposite"]);
-    }
-  });
-
   it("claims a recorded identity for exactly one suite", () => {
     // Every name here is one some suite claims, which is what the count
     // being one says. A name nothing claims satisfies "at most one" as
@@ -250,52 +197,19 @@ describe("the test topology", () => {
         test: {
           k: "gate",
           s: "repo",
-          n: "pattern-compat apps/annotation/annotation.tsx",
+          n: "pattern-compat system/fabrichat/room.tsx",
         },
       },
       // The vintage gate's wrapper record. Its per-fixture records are
       // named after fixtures in the tree, which `test-topology/gates.test.ts`
       // checks against the tree itself.
       { test: { k: "gate", s: "repo", n: "pattern-vintage" } },
-      {
-        test: {
-          k: "typecheck",
-          s: "repo",
-          n: "cfcheck patterns/apps/annotation/annotation.tsx",
-        },
-      },
       { test: { k: "typecheck", s: "memory", n: "deno-check" } },
-      {
-        test: {
-          k: "integration",
-          s: "cli",
-          n: "integration.sh verbs-walkthrough",
-        },
-      },
-      {
-        test: {
-          k: "integration",
-          s: "cli",
-          n: "fuse-exec.sh .status reads as a whole JSON document",
-        },
-      },
     ];
     for (const record of records) {
       const claims = claimsFor(suites, record);
       expect([record.test.n, claims.length]).toEqual([record.test.n, 1]);
     }
-  });
-
-  it("keeps the overlapping script record out of every unit", () => {
-    // `integration.sh` records its whole invocation as well as each step,
-    // and the same identity appears whichever arm dispatched it. Summing
-    // it with its own steps would double-count them.
-    const claims = claimsFor(suites, {
-      test: { k: "integration", s: "cli", n: "integration.sh" },
-    });
-    expect(claims.map((claim) => [claim.suite.id, claim.level])).toEqual([
-      ["cli-core", "suite"],
-    ]);
   });
 });
 
@@ -338,16 +252,22 @@ describe("type checking in a test run", () => {
     expect(started).toBeGreaterThan(0);
   });
 
-  it("passes `--no-check` to every `deno test` a manifest or script writes", async () => {
-    // Some tasks a lane runs as they stand, and every other one is how
-    // somebody runs the same tests by hand, so a task that checks is
-    // either a lane repeating the type check or a hand run unlike the
-    // lane's.
+  it("checks native suites independently and avoids duplicate checks in Deno lanes", async () => {
+    // The native and release workflows also run without a Deno typecheck lane.
     const written = (await commandsWrittenIn(root))
       .filter(({ command }) => startsDenoTest(command));
     expect(
       written
-        .filter(({ command }) => !/(^|\s)--no-check(\s|$)/.test(command))
+        .filter(({ where, command }) => {
+          if (
+            /^\.github\/workflows\/compiled-row-(core|publish)\.yml:/.test(
+              where,
+            )
+          ) {
+            return command.includes("--no-check");
+          }
+          return !/(^|\s)--no-check(\s|$)/.test(command);
+        })
         .map(({ where, command }) => `${where}: ${command}`),
     ).toEqual([]);
     expect(written.length).toBeGreaterThan(0);
@@ -355,47 +275,8 @@ describe("type checking in a test run", () => {
 });
 
 describe("reading the topology as a whole", () => {
-  it("finds a suite by the identifier its manifest entries carry", () => {
-    expect(suiteById(suites, "workspace-unit")?.id).toBe("workspace-unit");
-    expect(suiteById(suites, "no-such-suite")).toBeUndefined();
-  });
-
-  it("pairs every unit with the suite that runs it", () => {
-    // Against suites written out here rather than against the topology:
-    // asserting that the pairs come from the units they were built from
-    // is a claim about the expression, not about the function.
-    const pairs = topologyUnits([
-      { ...suites[0]!, id: "one", units: ["a", "b"] },
-      { ...suites[0]!, id: "other", units: ["c"] },
-    ]);
-    expect(pairs.map((pair) => [pair.suite.id, pair.unit])).toEqual([
-      ["one", "a"],
-      ["one", "b"],
-      ["other", "c"],
-    ]);
-    expect(topologyUnits([])).toEqual([]);
-  });
-
-  it("names no suite the batch measurement suffix could swallow", () => {
-    // A lane's batch measurement is named for its suite and marked with
-    // `MEASURED_BATCH_SUFFIX` when coverage was on. A suite whose id
-    // ended with that suffix would have its unmeasured name read as the
-    // measured name of a shorter suite, so the two would be fitted as
-    // one. Reserving the suffix is cheaper than escaping every id.
-    for (const suite of suites) {
-      expect([suite.id, suite.id.endsWith(MEASURED_BATCH_SUFFIX)])
-        .toEqual([suite.id, false]);
-    }
-  });
-
-  it("names no suite with a space, which a hooks measurement's name ends its suite at", () => {
-    // A lane's measurement of a unit's hooks names the suite and then the
-    // unit, and is read back by splitting at the first separator after
-    // the suite, which holds a space. A suite id holding a space could
-    // put that separator inside the suite.
-    for (const suite of suites) {
-      expect([suite.id, suite.id.includes(" ")]).toEqual([suite.id, false]);
-    }
+  it("names no suite a lane's measurement names could misread", () => {
+    expect(checkSuiteIds(suites)).toEqual([]);
   });
 
   it("gives every measured set a member with lines a report can name", async () => {
@@ -403,7 +284,7 @@ describe("reading the topology as a whole", () => {
     // its member, which is sound only where the member has a line a
     // report could name. An empty report charges every such line, so a
     // member it charges nothing has none.
-    const members = await readWorkspaceMembers(path.join(root, "deno.jsonc"));
+    const members = await LABS.coverage.members(root);
     for (const suite of suites) {
       for (const set of suite.measured ?? []) {
         const { uncoveredLines } = await collectMeasuredSetDebt({
@@ -411,60 +292,42 @@ describe("reading the topology as a whole", () => {
           lcov: "",
           member: set.member,
           members,
+          sources: LABS.coverage.sources,
         });
         expect([set.member, uncoveredLines > 0]).toEqual([set.member, true]);
       }
     }
   });
-
-  it("keys a set of records the way the store keys them", () => {
-    // A variant is the fourth part of a key, so one identity in two
-    // configurations is two keys rather than one.
-    const keys = identityKeys([
-      { test: { k: "unit", s: "oven", n: "bakes" } },
-      { test: { k: "unit", s: "oven", n: "bakes" } },
-      { test: { k: "unit", s: "oven", n: "bakes", v: "server-execution" } },
-    ]);
-    expect(keys.size).toBe(2);
-  });
 });
-
-describe("what the command-line dispatch table becomes", () => {
-  /** Every step the dispatch script begins itself. */
-  async function recordedSteps(): Promise<string[]> {
-    const script = await Deno.readTextFile(
-      new URL("../runtime/cli/integration/integration.sh", import.meta.url),
+describe("the identity a unit nothing has recorded stands on", () => {
+  it("gives the whole topology as many stand-ins as it has units", () => {
+    // The property the census's own tests show over a pair of suites built
+    // for it, over the repository's real suites. A gate's unit is a
+    // verdict rather than lane work, so it is offered as a gate and never
+    // stands in.
+    const seen = census(
+      suites,
+      undefined,
+      new Set(),
+      new Set(),
+      deriveDials(LABS.dials),
+      LABS.coverage.excluded,
     );
-    return [
-      ...new Set(
-        [...script.matchAll(/^ {4}cf_test_step_begin (\S+)$/gm)]
-          .map((found) => found[1]!),
-      ),
-    ];
-  }
-
-  it("makes a unit of every recorded step, and of nothing else", async () => {
-    // Both halves matter. A step with no arm running it alone is a step
-    // nothing can be asked to run; a group arm that became a unit would
-    // run steps another unit already holds, and the packer would pay for
-    // them twice.
-    const steps = await recordedSteps();
-    const suite = suiteById(suites, "cli-core")!;
-    const fromSteps = suite.units
-      .filter((unit) => unit.startsWith("integration.sh "))
-      .map((unit) => unit.slice("integration.sh ".length));
-    expect(fromSteps.sort()).toEqual(steps.sort());
-  });
-
-  it("gives each recorded step's identity to its own unit", async () => {
-    for (const step of await recordedSteps()) {
-      const name = `integration.sh ${step}`;
-      expect([
-        name,
-        suiteById(suites, "cli-core")!.locate({
-          test: { k: "integration", s: "cli", n: name },
-        }),
-      ]).toEqual([name, { level: "unit", unit: name }]);
-    }
+    const available = suites
+      .filter((suite) => suite.judges === undefined)
+      .reduce(
+        (total, suite) =>
+          total + suite.units.length -
+          suite.unavailable.filter((entry) => entry.leafName === undefined)
+            .length,
+        0,
+      );
+    const gates = suites
+      .filter((suite) => suite.judges !== undefined)
+      .reduce((total, suite) => total + suite.units.length, 0);
+    expect(gates).toBeGreaterThan(0);
+    expect(seen.manifest.entries.length).toBe(available);
+    expect(new Set(seen.mandatory.keys()).size).toBe(available);
+    expect(seen.gates).toHaveLength(gates);
   });
 });

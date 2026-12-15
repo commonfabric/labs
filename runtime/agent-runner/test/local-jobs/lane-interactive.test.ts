@@ -39,6 +39,7 @@ const heldLane = (maxConcurrent: number) => {
     token: "test",
     kick: () => lane.kick(),
     cancel: (id) => lane.cancel(id),
+    wantChanged: (change) => lane.wantChanged(change),
   });
   const enqueue = async (task: string, interactive?: boolean) => {
     const response = await api(

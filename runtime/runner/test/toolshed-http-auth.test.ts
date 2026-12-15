@@ -407,7 +407,7 @@ describe("first-party toolshed HTTP request proofs", () => {
     );
   });
 
-  it("accepts a proof that names the server's public origin, and no other", async () => {
+  it("accepts a proof that names a served origin, and no other", async () => {
     const path = "/api/agent-tools/web-search?q=1";
     const signed = await signedRequest(`https://public.test${path}`, {
       method: "POST",
@@ -419,19 +419,117 @@ describe("first-party toolshed HTTP request proofs", () => {
         headers: signed.headers,
         body: "{}",
       });
-    const verify = (publicOrigin?: string) =>
+    const verify = (...servedOrigins: string[]) =>
       verifyFirstPartyHttpRequest({
         request: arrived(),
-        publicOrigin: publicOrigin === undefined
-          ? undefined
-          : new URL(publicOrigin),
+        servedOrigins: servedOrigins.map((origin) => new URL(origin)),
         nowSeconds: NOW_SECONDS,
       });
 
     expect((await verify("https://public.test")).userDid).toBe(signer.did());
+    expect(
+      (await verify("http://internal.test:8007", "https://public.test"))
+        .userDid,
+    ).toBe(signer.did());
     await expect(verify()).rejects.toThrow();
     await expect(verify("https://other.test")).rejects.toThrow();
     await expect(verify("https://public.test:8443")).rejects.toThrow();
+  });
+
+  it("checks a path that starts with two slashes as a path, not as a host", async () => {
+    const path = "//other.test/x?q=1";
+    const verify = async (signedFor: string) => {
+      const signed = await signedRequest(signedFor, {
+        method: "POST",
+        body: "{}",
+      });
+      return await verifyFirstPartyHttpRequest({
+        request: new Request(`http://127.0.0.1:8007${path}`, {
+          method: "POST",
+          headers: signed.headers,
+          body: "{}",
+        }),
+        servedOrigins: [new URL("https://public.test")],
+        nowSeconds: NOW_SECONDS,
+      });
+    };
+
+    expect((await verify(`https://public.test${path}`)).userDid).toBe(
+      signer.did(),
+    );
+    await expect(verify("http://other.test/x?q=1")).rejects.toThrow();
+  });
+
+  describe("with served origins", () => {
+    const path = "/api/sandbox/exec";
+    const servedOrigins = [
+      new URL("https://public.test"),
+      new URL("http://internal.test:8007"),
+    ];
+    const verifyAt = async (authority: string, signedFor = authority) => {
+      const signed = await signedRequest(`http://${signedFor}${path}`, {
+        method: "POST",
+        body: "{}",
+      });
+      return await verifyFirstPartyHttpRequest({
+        request: new Request(`http://${authority}${path}`, {
+          method: "POST",
+          headers: signed.headers,
+          body: "{}",
+        }),
+        servedOrigins,
+        nowSeconds: NOW_SECONDS,
+      });
+    };
+
+    it("accepts a request to a served host, localhost or an IP address, signed for it", async () => {
+      for (
+        const authority of [
+          "public.test",
+          "public.test:8000",
+          "internal.test:8007",
+          "localhost:8000",
+          "127.0.0.1:8000",
+          "10.0.0.5:8000",
+          "[::1]:8000",
+        ]
+      ) {
+        expect((await verifyAt(authority)).userDid).toBe(signer.did());
+      }
+    });
+
+    it("refuses a request to another host, whatever its proof names", async () => {
+      for (
+        const signedFor of [
+          "rebound.test:8000",
+          "public.test",
+          "localhost:8000",
+        ]
+      ) {
+        await expect(verifyAt("rebound.test:8000", signedFor)).rejects
+          .toThrow("request names a host this server does not serve");
+      }
+      await expect(verifyAt("localhost.rebound.test:8000")).rejects.toThrow(
+        "request names a host this server does not serve",
+      );
+      await expect(verifyAt("127.0.0.1.rebound.test:8000")).rejects.toThrow(
+        "request names a host this server does not serve",
+      );
+    });
+
+    it("accepts the same request to another host when given no served origins", async () => {
+      const signed = await signedRequest(`http://rebound.test:8000${path}`, {
+        method: "POST",
+        body: "{}",
+      });
+
+      expect(
+        (await verifyFirstPartyHttpRequest({
+          request: signed,
+          nowSeconds: NOW_SECONDS,
+        })).userDid,
+      ).toBe(signer.did());
+    });
   });
 
   it("rejects a tampered path", async () => {

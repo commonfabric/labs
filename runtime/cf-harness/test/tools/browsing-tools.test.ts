@@ -14,11 +14,13 @@ import {
   BrowsingAnswerSlot,
   mainBrowsingAccess,
 } from "../../src/browsing/access.ts";
-import type {
-  BrowsingAgentSpec,
-  RunBrowsingAgent,
+import {
+  type BrowsingAgentSpec,
+  consentChoicesOf,
+  type RunBrowsingAgent,
 } from "../../src/browsing/agents.ts";
 import { parseNeed } from "../../src/browsing/needs.ts";
+import { ReadingSlot } from "../../src/browsing/reading.ts";
 import { MemoryScopeRecord } from "../../src/browsing/scope-record.ts";
 import {
   BrowsingSessions,
@@ -29,6 +31,7 @@ import {
   browserTaskAtom,
   browsingPageCaveat,
   releasedToSiteAtom,
+  webAccountDataAtom,
   webAccountDataConfidentiality,
 } from "../../src/cfc-browsing.ts";
 import type { BrowsingReceipt } from "../../src/contracts/browsing-receipt.ts";
@@ -196,7 +199,7 @@ describe("browsing tools", () => {
       value: spec.role === "checker"
         ? spec.checker === "goal"
         : spec.role === "consent-checker"
-        ? true
+        ? consentChoicesOf(spec.consent)[0].name
         : 7,
       confidentiality: [],
     });
@@ -508,6 +511,25 @@ describe("browsing tools", () => {
       expect(host.actionsOn(shop)).toEqual(["session-open", "scroll"]);
     });
 
+    it("lets a reading run's reader scroll, whose only released value is its need's text", async () => {
+      const shop = await open("locked-down", `${SHOP}/`);
+      const reader: BrowsingAccess = {
+        role: "reader",
+        sessions,
+        session: shop,
+        answer: new BrowsingAnswerSlot({ type: "boolean" }),
+        scrolls: true,
+      };
+
+      const scrolled = (await engineFor(reader).invokeBuiltinTool("page", {
+        action: "scroll",
+        direction: "down",
+      })).output;
+
+      expect(scrolled).toMatchObject({ status: "ok" });
+      expect(host.actionsOn(shop)).toEqual(["session-open", "scroll"]);
+    });
+
     it("shows a locked-down page that holds the person's account data on its site", async () => {
       const name = await open("locked-down", `${SHOP}/`);
 
@@ -751,6 +773,114 @@ describe("browsing tools", () => {
       expect(slot.answer).toEqual({ value: { found: false } });
     });
 
+    it("returns a passage the agent selected as a reference that only the answer to the person may cite", async () => {
+      const handed = await open("read-only", "https://dentists.example/near");
+      host.setText(
+        handed,
+        "Dentists near you:\n  Dr. Lee,   1 Main St\n  Dr. Kim",
+      );
+      const access = research(handed, { type: "passage" });
+      const engine = engineFor(access);
+      const unread = (await engine.invokeBuiltinTool("answer", {
+        value: "Dr. Lee, 1 Main St",
+      })).output;
+      await engine.invokeBuiltinTool("browse", { action: "snapshot" });
+      const invented = (await engine.invokeBuiltinTool("answer", {
+        value: "Dr. Moe, call 555-0100",
+      })).output;
+
+      const output = (await engine.invokeBuiltinTool("answer", {
+        value: "Dr. Lee, 1 Main St",
+      })).output;
+      const token = String(
+        access.role === "research" ? access.answer.answer?.value : undefined,
+      );
+      const asked = (await engineFor(main()).invokeBuiltinTool("ask_agent", {
+        role: "research",
+        session: handed,
+        question: `Is ${token} open on Sundays?`,
+        answer: { type: "boolean" },
+      })).output;
+
+      expect(unread).toMatchObject({ status: "error" });
+      expect(invented).toMatchObject({ status: "error" });
+      expect(output).toMatchObject({ status: "ok" });
+      expect(token).toMatch(/^passage-/);
+      expect(sessions.passagesIn(`See [[${token}]], and [[${token}]] again.`))
+        .toEqual([expect.objectContaining({
+          ref: token,
+          site: "https://dentists.example",
+          text: "Dr. Lee, 1 Main St",
+        })]);
+      expect(sessions.passagesIn(`See ${token}.`)).toEqual([]);
+      expect(asked).toMatchObject({ status: "error", code: "not_allowed" });
+      expect(sessions.namesPassage(`ask about ${token.toUpperCase()}`)).toBe(
+        true,
+      );
+    });
+
+    it("shows a passage beside the site of the page that showed it, not the session's first", async () => {
+      const handed = await open("read-only", "https://dentists.example/near");
+      const access = research(handed, { type: "passage" });
+      const engine = engineFor(access);
+      await engine.invokeBuiltinTool("browse", {
+        action: "open",
+        url: "https://reviews.example/lee",
+      });
+      host.setText(handed, "Dr. Lee is open on Sundays.");
+      await engine.invokeBuiltinTool("browse", { action: "snapshot" });
+
+      await engine.invokeBuiltinTool("answer", {
+        value: "Dr. Lee is open on Sundays.",
+      });
+
+      const token = String(
+        access.role === "research" ? access.answer.answer?.value : undefined,
+      );
+      expect(sessions.passagesIn(`[[${token}]]`)).toEqual([
+        expect.objectContaining({ site: "https://reviews.example" }),
+      ]);
+    });
+
+    it("takes no passage from a script's result or a page with another site's frame", async () => {
+      const handed = await open("read-only", "https://dentists.example/near");
+      const access = research(handed, { type: "passage" });
+      const engine = engineFor(access);
+      await engine.invokeBuiltinTool("browse", {
+        action: "evaluate",
+        script: "'evaluated'",
+      });
+      const scripted = (await engine.invokeBuiltinTool("answer", {
+        value: "evaluated",
+      })).output;
+      host.setText(handed, "Win a prize at prizes.example");
+      host.setFrames(handed, ["https://ads.example"]);
+      await engine.invokeBuiltinTool("browse", { action: "snapshot" });
+      const framed = (await engine.invokeBuiltinTool("answer", {
+        value: "Win a prize",
+      })).output;
+
+      expect(scripted).toMatchObject({ status: "error" });
+      expect(framed).toMatchObject({ status: "error" });
+    });
+
+    it("finds a passage's token in a tool's input however it is spelled", () => {
+      const token = sessions.mintRef({
+        kind: "passage",
+        text: "Dr. Lee",
+        site: "https://dentists.example",
+        confidentiality: [],
+      });
+      const digits = token.slice("passage-".length);
+
+      expect(sessions.namesPassage(`about ${token}`)).toBe(true);
+      expect(sessions.namesPassage(`about ${digits.toUpperCase()}`)).toBe(true);
+      expect(
+        sessions.namesPassage(`about ${digits.split("").join(" ")}`),
+      ).toBe(true);
+      expect(sessions.namesPassage("about passage-0000")).toBe(false);
+    });
+
     it("accepts no node reference on a session that has closed", async () => {
       const name = await open("locked-down", `${SHOP}/`);
       host.setElement(name, "@e3", PLAIN_LINK);
@@ -905,6 +1035,37 @@ describe("browsing tools", () => {
   });
 
   describe("browser_sessions", () => {
+    it("opens and closes no session for a reading run, which uses the one the harness opened, and lists it", async () => {
+      const shop = await open("locked-down", `${SHOP}/`);
+      const engine = engineFor({
+        role: "main",
+        sessions,
+        reading: new ReadingSlot(SHOP, []),
+      });
+
+      const opened = (await engine.invokeBuiltinTool("browser_sessions", {
+        action: "open",
+        kind: "locked-down",
+        url: `${SHOP}/account`,
+        purpose: "read the person's account",
+      })).output;
+      const closed = (await engine.invokeBuiltinTool("browser_sessions", {
+        action: "close",
+        session: shop,
+      })).output;
+      const listed = (await engine.invokeBuiltinTool("browser_sessions", {
+        action: "list",
+      })).output;
+
+      expect(opened).toMatchObject({ status: "error", code: "not_allowed" });
+      expect(closed).toMatchObject({ status: "error", code: "not_allowed" });
+      expect(listed).toMatchObject({
+        status: "ok",
+        sessions: [{ name: shop }],
+      });
+      expect(host.actionsOn(shop)).toEqual(["session-open"]);
+    });
+
     it("opens, lists, and closes sessions, telling the main agent nothing of a page, and labels an opening by its first load and a list by what decided which sessions there are", async () => {
       const news = caveats("https://news.example");
       const engine = engineFor(main(), { holding: news });
@@ -1491,6 +1652,40 @@ describe("browsing tools", () => {
       expect(host.actionsOn(shop).at(-1)).toBe("click");
     });
 
+    it("returns `not_allowed` for an action naming a passage reference, and performs the same action without one", async () => {
+      const shop = await open("locked-down", `${SHOP}/`);
+      host.setElement(shop, "@e3", PLAIN_LINK);
+      const engine = engineFor(main());
+      engine.setBrowsingAgentRunner(passing);
+      const node = sessions.mintRef({
+        kind: "node",
+        session: shop,
+        ref: "@e3",
+        confidentiality: [],
+      });
+      const passage = sessions.mintRef({
+        kind: "passage",
+        text: "Dr. Lee",
+        site: SHOP,
+        confidentiality: [],
+      });
+      const act = async (goal: string) =>
+        (await engine.invokeBuiltinTool("browser_act", {
+          session: shop,
+          action: "click",
+          node,
+          goal,
+        })).output;
+
+      expect(await act(`open the page of ${passage}`)).toMatchObject({
+        status: "error",
+        code: "not_allowed",
+      });
+      expect(host.actionsOn(shop)).toEqual(["session-open"]);
+      expect(await act("open the next page")).toMatchObject({ status: "ok" });
+      expect(host.actionsOn(shop).at(-1)).toBe("click");
+    });
+
     it("refuses an action it does not know, whatever its name", async () => {
       const shop = await open("locked-down", `${SHOP}/`);
 
@@ -1691,6 +1886,11 @@ describe("browsing tools", () => {
         subagent: "run-child",
         status: "answered",
         value: 7,
+        label: {
+          confidentiality: expect.arrayContaining([
+            webAccountDataConfidentiality(PERSON, SHOP),
+          ]),
+        },
       })]);
     });
 
@@ -1928,6 +2128,11 @@ describe("browsing tools", () => {
         status: "answered",
       })]);
       expect(JSON.stringify(receipts)).not.toContain('"value"');
+      expect(receipts[0]).toMatchObject({
+        label: {
+          confidentiality: expect.arrayContaining(["did:key:zAnotherSpace"]),
+        },
+      });
     });
 
     /** A value `state_need` released, to the task or to `site`. */
@@ -2327,6 +2532,12 @@ describe("browsing tools", () => {
         const [hit, beyond] of [
           [labeled([OTHER]), OTHER],
           [labeled([OWNER, SPACE]), SPACE],
+          // The main agent's ceiling admits a released value or account data
+          // standing alone, but no source of either is searched.
+          [
+            labeled([webAccountDataAtom(PERSON, "https://bank.example")]),
+            webAccountDataAtom(PERSON, "https://bank.example"),
+          ],
           [labeled([]), OWNER],
           [unlabeled, OWNER],
           ["no hit", OWNER],
@@ -2348,7 +2559,10 @@ describe("browsing tools", () => {
       }
     });
 
-    it("withholds a hit that holds the person's account data, whose label the answer carries", async () => {
+    it("withholds a hit that holds the person's account data, whose clause the answer's own implies once released", async () => {
+      // The clause gains the release to the shop beside the bank, and the
+      // answer's own clause, the person or the shop, implies it.
+
       const bank = webAccountDataConfidentiality(
         PERSON,
         "https://bank.example",
@@ -2368,8 +2582,13 @@ describe("browsing tools", () => {
       const hits = output.status === "ok" ? output.hits : [];
       expect(hits.map(({ valueRef }) => sessions.valueRef(valueRef)?.value))
         .toEqual(["grace@example.com"]);
-      expect(output.status === "ok" && output.cfc.observedLabel.confidentiality)
-        .toContainEqual(bank);
+      const observed = output.status === "ok"
+        ? output.cfc.observedLabel.confidentiality
+        : [];
+      expect(observed).toEqual(
+        expect.arrayContaining(ANSWER_LABEL.confidentiality),
+      );
+      expect(observed).not.toContainEqual(bank);
     });
   });
 
@@ -2416,6 +2635,17 @@ describe("browsing tools", () => {
       expect(byGrant?.sessions.holdsConsent("want:w")).toBe(true);
     });
 
+    it("lets a run read in minted scopes only where its host declared them", () => {
+      const inputs = { authorizedBy: "intent-1", person: PERSON };
+
+      expect(
+        mainBrowsingAccess(host, { ...inputs, readingScopes: true }, "buy")
+          ?.sessions.readsInScopes,
+      ).toBe(true);
+      expect(mainBrowsingAccess(host, inputs, "buy")?.sessions.readsInScopes)
+        .toBe(false);
+    });
+
     it("gives no other run any", () => {
       const inputs = {
         authorizedBy: "intent-1",
@@ -2440,6 +2670,118 @@ describe("browsing tools", () => {
     it("cannot be made without the person's consent", () => {
       expect(() => scope({ consent: { intents: [], standingGrants: [] } }))
         .toThrow("without the person's consent");
+    });
+
+    it("keeps a reading run's sessions in the scope minted for it, apart from the run's own", async () => {
+      const own = await open("locked-down", `${SHOP}/`);
+      const reading = sessions.readingScope("reading-1");
+      const read = await open("locked-down", `${SHOP}/account`, reading);
+
+      expect(host.requestsIn("reading-1").map((request) => request.session))
+        .toEqual([read]);
+      expect(reading.session(own)).toBeUndefined();
+      expect(sessions.session(read)).toBeUndefined();
+      expect(reading.task.browsingScope).toBe("reading-1");
+      expect(reading.consent).toEqual(sessions.consent);
+      expect(() => sessions.readingScope("scope-2")).toThrow(
+        "not a browsing scope the harness mints",
+      );
+    });
+
+    it("ends all the consent of a reading run whose need rests on a standing grant when the grant ends, the person's requests included, and only the grant in one whose need rests on a request", async () => {
+      const REQUEST = { authorizedBy: "intent-1", prompt: "find a dentist" };
+      const grantEnds = new AbortController();
+      sessions = scope({
+        consent: {
+          intents: [REQUEST],
+          standingGrants: [{ want: "w", text: "t" }],
+        },
+        standingGrantEnds: grantEnds.signal,
+      });
+      const onGrant = sessions.readingScope(
+        "reading-1",
+        sessions.standingGrantEnds,
+      );
+      const onRequest = sessions.readingScope("reading-2");
+      const ended = await open("locked-down", `${SHOP}/a`, onGrant);
+      const kept = await open("locked-down", `${SHOP}/b`, onRequest);
+      const person = host.keepPersonWaiting();
+      const asking = onGrant.perform(ended, {
+        action: "handoff",
+        reason: "choice",
+      });
+      await person.asked;
+      grantEnds.abort();
+      person.answer();
+      const look = { action: "get", kind: "title" } as const;
+
+      expect(await asking).toEqual({
+        status: "failed",
+        message: "the standing grant this rested on has ended",
+      });
+      expect(onGrant.consented).toBe(false);
+      expect(await onGrant.perform(ended, look)).toEqual({
+        status: "failed",
+        message: "the person's consent to this run has ended",
+      });
+      expect(onRequest.consent).toEqual({
+        intents: [REQUEST],
+        standingGrants: [],
+      });
+      expect(await onRequest.perform(kept, look)).toMatchObject({
+        status: "ok",
+      });
+    });
+
+    it("closes every session of a reading run's scope once the consent it rested on has ended, and leaves the run's own open", async () => {
+      const grantEnds = new AbortController();
+      sessions = scope({
+        consent: { intents: [], standingGrants: [{ want: "w", text: "t" }] },
+        standingGrantEnds: grantEnds.signal,
+      });
+      const own = await open("locked-down", `${SHOP}/`);
+      const reading = sessions.readingScope("reading-1");
+      const first = await open("locked-down", `${SHOP}/a`, reading);
+      const second = await open("locked-down", `${SHOP}/b`, reading);
+      grantEnds.abort();
+
+      await reading.closeAll();
+
+      expect(host.sessionsIn("reading-1")).toEqual([]);
+      expect(host.actionsOn(first)).toEqual(["session-open", "session-close"]);
+      expect(host.actionsOn(second)).toEqual(["session-open", "session-close"]);
+      expect(reading.sessions).toEqual([]);
+      expect(host.actionsOn(own)).toEqual(["session-open"]);
+    });
+
+    it("closes a session of a reading run's scope that the host opened after the run stopped waiting for it", async () => {
+      // The host opens the session, and the run stops before the answer
+      // reaches it.
+      const stopped = new AbortController();
+      const reading = new BrowsingSessions({
+        perform: async (request, signal) => {
+          const result = await host.perform(request, signal);
+          if (request.operation.action === "session-open") stopped.abort();
+          signal?.throwIfAborted();
+          return result;
+        },
+      }, { person: PERSON, consent: CONSENT }).readingScope("reading-1");
+      const name = reading.newSessionName("locked-down");
+      await expect(
+        reading.perform(name, {
+          action: "session-open",
+          kind: "locked-down",
+          url: `${SHOP}/`,
+        }, stopped.signal),
+      ).rejects.toThrow();
+      expect(reading.session(name)).toBeUndefined();
+      expect(host.sessionsIn("reading-1")).toEqual([name]);
+
+      await reading.closeAll();
+      await reading.closeAll();
+
+      expect(host.sessionsIn("reading-1")).toEqual([]);
+      expect(host.actionsOn(name)).toEqual(["session-open", "session-close"]);
     });
 
     it("refuses to name a new session as one the scope already has", async () => {

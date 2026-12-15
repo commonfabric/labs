@@ -50,7 +50,7 @@ async function deploy(server: string, path: string) {
   });
   if (!response.ok) throw new Error("Deployment discovery failed");
   const { identity } = await response.json();
-  const pin = Deno.env.get("CF_ROW_DEPLOYMENT");
+  const pin = Deno.env.get("CF_DEPLOYMENT");
   if (!parseDid(identity) || (pin && pin !== identity)) {
     throw new Error("Unexpected deployment identity");
   }

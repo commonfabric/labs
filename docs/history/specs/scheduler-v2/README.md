@@ -540,12 +540,19 @@ and sits there at zero cost (D5).
 
 Reverts take the channel like any other notification: a revert's changes
 transition values back, the comparison fires, affected readers re-invalidate,
-and the optimistic chain re-settles. One revert is self-suppressed for one
-reader under P5: the revert of a write the space refused for lack of a grant
-(an `AuthorizationError` carrying the server's permanent evidence) does not
+and the optimistic chain re-settles. The revert of a write the space refused
+deterministically is self-suppressed for one reader under P5: it does not
 invalidate the writer whose transaction it reverts, since that writer read the
-restored value before it wrote and would recompute the refused write. Every
-other reader of the reverted document re-invalidates as usual.
+restored value before it wrote and would recompute the refused write. A refusal
+is deterministic when it is a terminal refusal of the committed data
+(`isTerminalDataRefusal()`: a commit-rule or CFC verdict, a value the boundary
+codec cannot encode, or a commit too large to send) or a refusal for lack of a
+grant (an `AuthorizationError` carrying the server's permanent evidence). A
+revert for any other reason still invalidates its writer: after a stale basis,
+its re-run against the restored value is how it converges, and after a
+refusal of a speculative read basis (`SpeculativeBasisError`, terminal but not
+a verdict on the data), its re-run once that basis settles is how the write is
+made. Every other reader of the reverted document re-invalidates as usual.
 
 ### 6.2 First-run dependencies — no prefetch
 
@@ -680,10 +687,12 @@ Retry counters belong to the action across registrations. A successful commit,
 a permanent or terminal refusal, or a refusal for lack of a grant (an
 `AuthorizationError` carrying the server's permanent evidence) of a write the
 replica reverted clears them even if its registration has retired; terminal
-refusals still reach the error channel. Such a grant refusal takes no attempt
-beyond the one refused, and the revert of the refused write is self-suppressed
-for its writer as P5 suppresses the writer's own commit, so the writer runs
-again when another input changes rather than against the same refusal. A grant
+refusals still reach the error channel. A terminal or grant refusal takes no
+attempt beyond the one refused. For a grant refusal or a terminal refusal of
+the data, the revert of the refused write is also self-suppressed for its
+writer as P5 suppresses the writer's own commit (§6.1), so the writer runs
+again when another input changes rather than against the same refusal, and a
+terminal refusal reaches the error channel once. A grant
 refusal of a write the replica kept as a local fold takes the bounded retry,
 whose run reads the kept value. Waking consumers on success requires the
 committing run's registration to remain active.
@@ -1279,6 +1288,18 @@ per-pass cap. The hold is counted per deferred node and per idle episode. When
 the bound is exhausted, `idle()` resolves while retry wakes continue at their
 rate-limited cadence; every actual idle boundary resets the episode counters so
 a later, unrelated demand wave receives its own full convergence allowance.
+
+`runtime.settled()` waits out what `idle()` lets pass. Once its commit-aware
+rounds are quiet, it asks the scheduler for the deferred nodes that `idle()`
+tracks whose run a throttle or debounce window holds back, re-runs of
+already-ran computations included, as a `wish` re-run is held after its inputs
+change. It waits until an idle episode ends after the last of those windows
+closes, then settles again, and repeats while a window still holds such a run
+back, at most `maxRounds` times. A chain of windows, or paths that converge
+through windows of different lengths, are followed to the end; a loop that
+keeps re-arming a window holds `settled()` for `maxRounds` windows. A backoff
+alone does not hold `settled()`, though one that outlasts a window on the same
+node lengthens the wait for it.
 
 A disposed scheduler releases idle waiters — those already parked, at dispose,
 and any requested afterwards. Quiescence is final once nothing can run again,

@@ -19,33 +19,11 @@ and one left out by accident look identical in a list of paths, so the record is
 what separates them: a tree nobody decided about fails the test rather than
 passing in silence. Adding an exemption means adding an entry that says why.
 
-Five trees are recorded as unchecked. `base/schema-generator/test/fixtures`
-and `base/ts-transformers/test/fixtures` are fixture corpora — the inputs
-those tests feed their transformer, and the outputs they compare against —
-`runtime/runner/test/fixtures/compile-cache-corpus` is the frozen pattern
-corpus a build compiles to hash the compiler's output into the compile-cache
-version, and `base/static/assets/types` is the ambient environment a
-pattern compiles against, handed to the in-memory compiler. What earns all four
-the exemption is holding data rather than modules this repository builds;
-neither test corpus compiles as a unit, though files within one may well compile
-alone. The fifth is `patterns`, which the next paragraph covers.
-
-An exemption's reason is held to being true of every file it matches, which is
-what decides how wide the entry may be. Two entries divide `patterns`,
-because two different things happen to the files there. The one pointing at
-`deno task cfcheck` may excuse only files the collector in
-`tasks/pattern-files.ts` hands that gate, and no single entry may span both
-sides of that line; a test cross-checks both against the collector itself. The
-other covers pattern tests, the `.test.tsx` files that `cf test` compiles
-through the runtime harness the way a running pattern is compiled. That compile
-is the behavior those tests exercise, and the harness reports a type error as a
-failed test. Every other test file in the repository is named by a checked path,
-because every `deno test` runs under `--no-check` and a checked path is then the
-only type check a test file gets. An entry claiming coverage is the one that can
-mislead most quietly, since a file it wrongly matches is one every later reader
-believes is checked — and where these keep going wrong is a predicate matching
-by a file's shape while the reason beside it names a lane, the two agreeing in
-the middle and parting at the edges.
+The compiled patterns in `patterns/` have their own type-check group with
+the JSX declarations from `@commonfabric/pattern-language`. Their tests
+run with `bin/cf test patterns/`. The root manifest excludes the read-only
+porting reference in `patterns-legacy/`. Connector sources have a separate
+Cell compiler check through `deno task cfcheck`.
 
 The reasons that do not name another gate say what a tree _is_ rather than
 asserting a property of each file in it. That is why the four above are
@@ -109,7 +87,7 @@ Each of these gates fails CI on its own, and none of them run as part of
   string. `tasks/check-address-examples.ts` states what counts as an example
 - `deno task check-cfc-correspondence` — the runtime's claim about which
   Contextual Flow Control specification it implements, held to the snapshot
-  committed at `runtime/runner/src/cfc/kernel/spec-snapshot.json`: a kernel
+  committed at `tasks/spec-snapshot.json`: a kernel
   function whose `@spec` header hash the snapshot no longer carries or that
   imports past the kernel, a manifest row in
   `runtime/runner/src/cfc/kernel/manifest.ts` naming a function the snapshot
@@ -128,31 +106,17 @@ Each of these gates fails CI on its own, and none of them run as part of
   compiled row production sources, or code in a host adapter that interprets
   plan instructions. The Compiled row core workflow runs this SERVER-6 check
   on every pull request. It scans comments and string literals as well as code
-- `deno task check-verb-session-sync` — a `cf` command or act reference in
-  `docs/common/verbs/the-verb-session.md` or
-  `docs/common/verbs/session-walkthrough.md` that its demo script does not back;
-  both documents quote commands, never compose them
 - `deno task check-single-copy-deps`, `check-unused-deps`, `check-deno-pins` —
   dependency declarations across the workspace
 - `deno task check-package-cycles` — two packages that import each other
 - `deno task check-dependency-direction` — a production import that runs against
   the order in `AGENTS.md`, "Pace Layers": from a package to one in a later
   layer, or from a pattern to one in a later category
-- `deno task check-completion-slots` — a `cf` option or positional nobody
-  decided about completing. Shell completion's values come from two
-  hand-maintained tables, and a slot missing from both is silent: it offers
-  nothing, exactly as an unreachable fabric does. Give it candidates, or record
-  in the task why it has none
-- `deno task check-command-docs` — a `cf` command, or a shuttle verb, that no
-  live document describes. The obligation to update a document when behavior
-  changes cannot fire for a surface no document describes, so a command ships
-  and its prose does not. Describe it in a live document — the README of the
-  package that implements it is the usual home — or record in the task why it
-  needs none. What counts as described differs with the surface: a command is
-  named the way a caller types it, and a verb, whose name is a word a sentence
-  may hold for its own reasons, is given a row of its own in a table. It fails
-  the other way round too, on a recorded reason naming a command or a verb that
-  no longer exists: one removed takes its entry with it
+- `deno task check-completion-slots` checks the Rust CLI's value-taking
+  arguments against Clap's hints, enumerated values and the explicit
+  classifications in `runtime/core/cf/src/surface.rs`.
+- `deno task check-command-docs` checks the public leaf commands in the
+  same tree against their help and [manual](cf.md).
 - `deno task check-local-program` — a program built from local files by hand
   rather than through `resolveLocalProgram`, which silently drops any data files
   the caller attached
@@ -213,6 +177,23 @@ Each of these gates fails CI on its own, and none of them run as part of
   authority, and the marker is what stops the wrong example being copied by
   someone who never found the index. Membership is `tasks/pattern-tiers.ts`, and
   `deno task fix-pattern-tiers` applies or corrects a marker
+- `deno task check-iframe-bundles` — an iframe pattern's committed `guest.js`
+  that differs, by a byte or more, from the bundle its `guest.ts` or
+  `guest.tsx` builds now. A guest bundle is build output the pattern reads as a
+  data file, and it inlines everything the guest imports, the data model's
+  codec and `@commonfabric/iframe-sandbox` among them, so a change to any of
+  those leaves every bundle running the guest as it was, and no other check
+  compiles the bundle again. The gate builds each bundle to `deno bundle`'s
+  standard output, with the lockfile frozen, and writes nothing.
+  `tasks/iframe-guest-bundles.ts` holds the one command every guest bundle is
+  built with, the one the iframe pattern guides give and
+  `scripts/write-iframe-wrapper.ts` runs too, so the gate has one generator to
+  learn. The build is deterministic for a given tree, lockfile and Deno version,
+  so a difference is a stale bundle and never noise; a Deno upgrade that
+  changes the bundler's output fails it as well, and is answered the same way.
+  `deno task bundle-iframe-guests` rebuilds every stale bundle in place. A
+  bundle with no single guest source beside it fails, since nothing can build
+  it
 
 Three of these gates compare the tree with history:
 `check-baselines-append-only`, `check-cause-assignments`, and

@@ -1704,7 +1704,7 @@ export async function counterparts(path: string, bin: string) {
 
 async function execute(s: Scenario, path: string, bin: string) {
   const modules = Object.fromEntries(
-    s.files.map((file) => [file, source("patterns-row/" + path + "/" + file)]),
+    s.files.map((file) => [file, source("patterns/" + path + "/" + file)]),
   );
   // The shipped catalog uses room keys as addresses within a single instance.
   // Expose the stored keys and the independent per-user selection to both

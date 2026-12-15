@@ -15,6 +15,7 @@ pub mod lifecycle;
 #[cfg(feature = "tooling")]
 #[cfg(not(target_arch = "wasm32"))]
 pub mod protocol;
+pub use commonfabric_core_oplib::text::MAX_STRING_UNITS;
 pub const MAX_IDENTIFIER_BYTES: usize = 65_536;
 
 #[cfg(feature = "tooling")]
