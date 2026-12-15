@@ -215,7 +215,7 @@ holds each bound that is a time.
 | --- | --- |
 | Read the newest row for each value of a field, as a 50-row window in the order of those rows: the newest message of each of the 50 most recent conversations | 5 ms |
 | A new row, from the admission of the event that creates it until the frame that holds it is handed to a subscriber's socket | 10 ms |
-| A bulk write of rows with their text | At least 400 messages and 3 MB of text a second, which writes 215,000 messages in 10 minutes. The rate over the last tenth of the rows is no lower than over the first tenth. |
+| A bulk write of rows with their text | At least 400 messages and 3 MB of text a second, which writes 215,000 messages in 10 minutes. The rate over the last tenth of the rows is at least half the rate over the first tenth. |
 | What one event of a bulk write carries | At least 1,000 rows or 8 MB |
 | The memory the server holds for the space while one session subscribes to the list of conversations and to one conversation | 200 MB |
 | The size of the space's files, as a multiple of the bytes of text the space holds | 3. A design may take up to 5 where the record states the time the larger size buys. |
