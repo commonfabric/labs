@@ -20,7 +20,7 @@ import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { X509Certificate } from "node:crypto";
 import { toLongQuotedDebugString } from "@commonfabric/data-model";
 import { type Environment, readEnv } from "@commonfabric/test-support/records";
-import { keyIdOf } from "@commonfabric/ci/records-certificate";
+import { keyIdOf, pemOf } from "@commonfabric/ci/records-certificate";
 import { accountEmailFor, isRevocation } from "@commonfabric/ci/personal-key";
 import {
   DATASET_PREFIXES,
@@ -297,7 +297,7 @@ export async function registerKey(
     `uploading a key to ${email}`,
     () =>
       gcp(client, "POST", `${account}/keys:upload`, {
-        publicKeyData: encodeBase64(parsed.toString()),
+        publicKeyData: encodeBase64(pemOf(certificate)),
       }),
   ) as { name?: string };
 
@@ -344,7 +344,7 @@ export function readCertificate(text: string, username: string): Uint8Array {
   } catch {
     throw new Error(damaged);
   }
-  // The key's id is a digest of these bytes, so they are to be the
+  // The key's id is a digest of these bytes in PEM, so they are to be the
   // certificate and nothing else: a DER sequence of the length it gives.
   // Four bytes of tag and length open one of any size a certificate has.
   const opening = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0);

@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 // deno-lint-ignore no-external-import
-import { X509Certificate } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 
 import {
   displayNameFor,
@@ -386,6 +386,8 @@ describe("test-records-mint", () => {
       );
       expect(sent).toMatch(/^-----BEGIN CERTIFICATE-----\n/);
       expect(sent.replace(/-----[A-Z ]+-----|\n/g, "")).toBe(CERTIFICATE_TEXT);
+      // Google names an uploaded key by the SHA-1 of the text uploaded.
+      expect(createHash("sha1").update(sent).digest("hex")).toBe(KEY_ID);
     });
 
     describe("what it revokes", () => {

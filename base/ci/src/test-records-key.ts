@@ -33,7 +33,9 @@
  */
 
 import { delay } from "@std/async/delay";
-import { encodeBase64 } from "@std/encoding/base64";
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
+// deno-lint-ignore no-external-import
+import { X509Certificate } from "node:crypto";
 import { exists } from "@std/fs";
 import { dirname, join } from "@std/path";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
@@ -290,16 +292,37 @@ async function pendingKey(deps: KeyToolDeps): Promise<PendingKey | undefined> {
   if (text === undefined) return undefined;
   const key = parsePersonalKeyFile(text);
   // A key that cannot sign is never accepted, so waiting for it would never
-  // end.
+  // end. The id is the certificate's, whatever the file says.
   const signs = key === undefined ||
     await importRsaSigningKey(key.private_key).then(() => true, () => false);
-  if (key?.certificate === undefined || key.revoke === undefined || !signs) {
+  const certificate = key?.certificate;
+  const keyId = idOfCertificate(certificate);
+  if (
+    certificate === undefined || keyId === undefined ||
+    key?.revoke === undefined || !signs
+  ) {
     throw new KeyToolError(
       `${path} holds no key made here; remove it and run ` +
         `\`${deps.broker.command} setup\` again`,
     );
   }
-  return { ...key, certificate: key.certificate, revoke: key.revoke };
+  return {
+    ...key,
+    private_key_id: keyId,
+    certificate,
+    revoke: key.revoke,
+  };
+}
+
+/** The id of the key a base64 certificate certifies, if it is one. */
+function idOfCertificate(certificate: string | undefined): string | undefined {
+  if (certificate === undefined) return undefined;
+  try {
+    const der = decodeBase64(certificate);
+    return new X509Certificate(der).raw.length > 0 ? keyIdOf(der) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** A file's text, or undefined when there is no file. */
@@ -476,6 +499,12 @@ function mintRunUrl(broker: KeyBroker, run: number): string {
 }
 
 /**
+ * What the minting workflow names each run, followed by the login it
+ * registers a key for. A run started in a browser is found by it.
+ */
+export const MINT_RUN_TITLE = "Register reporting key for ";
+
+/**
  * Asks GitHub to run the minting workflow for a key, with each of the
  * person's tokens until one may, and returns the run it started.
  * Dispatching takes repository write access — that call is the
@@ -547,6 +576,46 @@ that ${username} is your own GitHub login. None of them is secret.
 interface MintRun {
   status: string;
   conclusion?: string;
+}
+
+/** The newest run a search for runs found, or why there is no answer. */
+interface Found {
+  run?: number | undefined;
+  problem?: string;
+}
+
+/**
+ * The newest minting run for `username` started since `since`: the one
+ * somebody started in a browser for the key waiting here, or the last of
+ * several when a run failed and was started again. A run another machine
+ * of the same person asked for at the same time is found as readily.
+ */
+async function findRun(
+  deps: KeyToolDeps,
+  tokens: readonly [string, ...string[]],
+  username: string,
+  since: string,
+): Promise<Found> {
+  const res = await github(
+    deps,
+    tokens,
+    "GET",
+    `/repos/${deps.broker.repository}/actions/workflows/` +
+      `${deps.broker.mintWorkflow}/runs?event=workflow_dispatch&created=` +
+      encodeURIComponent(`>=${since}`),
+  );
+  if (!res.ok) {
+    await res.text();
+    return { problem: `Listing minting runs failed: HTTP ${res.status}` };
+  }
+  const { workflow_runs = [] } = await res.json() as {
+    workflow_runs?: { id: number; display_title: string }[];
+  };
+  const title = `${MINT_RUN_TITLE}${username}`.toLowerCase();
+  return {
+    run: workflow_runs.find((run) => run.display_title.toLowerCase() === title)
+      ?.id,
+  };
 }
 
 /** What GitHub says a minting run is doing. */
@@ -788,23 +857,38 @@ Once the run finishes:
 
 /**
  * Watches until Google accepts `key`, printing what is happening as that
- * changes, and failing when `run` does. There is no bound on the wait: a
- * run takes as long as it takes, Google can take a minute or more to start
- * accepting a key, and Ctrl-C is how a person stops watching.
+ * changes. There is no bound on the wait: a run takes as long as it takes,
+ * Google can take a minute or more to start accepting a key, and Ctrl-C is
+ * how a person stops watching.
+ *
+ * A run this command started that fails ends the wait. Without one, it
+ * follows the newest run for the login since the key was made, which a
+ * person starts in a browser and starts again when it fails, so a failure
+ * is reported and the wait goes on.
  */
 async function awaitAcceptance(
   deps: KeyToolDeps,
   tokens: readonly [string, ...string[]],
-  key: PersonalKeyFile,
-  run: number | undefined,
+  key: PendingKey,
+  started: number | undefined,
 ): Promise<void> {
   let said: string | undefined;
-  const say = (line: string): void => {
-    if (line === said) return;
-    said = line;
-    console.log(line);
+  const say = (text: string): void => {
+    if (text === said) return;
+    said = text;
+    console.log(wrap(text));
   };
-  let registered = false;
+  // Clocks can differ by up to five minutes, which the tool checks.
+  const made = Date.parse(
+    new X509Certificate(decodeBase64(key.certificate)).validFrom,
+  );
+  const since = new Date(made - 5 * 60_000).toISOString().slice(0, 19) + "Z";
+  const waitForGoogle = "Waiting for Google to accept the key, which can " +
+    "take a few minutes. If another machine has revoked it meanwhile, it " +
+    `never will; \`${deps.broker.command} setup\` then asks for it again.`;
+  // What a run this command started said when it succeeded, after which
+  // only Google is asked.
+  let succeeded: string | undefined;
   for (;;) {
     const { works, reason } = await keyStanding(deps, key);
     if (works === true) return;
@@ -815,28 +899,34 @@ async function awaitAcceptance(
           `for. Run \`${deps.broker.command} setup\` to see what is here now.`,
       );
     }
-    let line: string;
-    if (run === undefined) {
-      line = "Waiting for the key to be registered. If the run fails, its " +
-        "page says why; then start it again with the same three values.";
-    } else if (registered) {
-      line = "Waiting for Google to accept the key, which can take a few " +
-        "minutes. One revoked from another machine since is never " +
-        `accepted; \`${deps.broker.command} setup\` asks for it again.`;
-    } else {
-      const { status, conclusion } = await readRun(deps, tokens, run);
-      const url = mintRunUrl(deps.broker, run);
-      if (status !== "completed") {
-        line = `Minting run ${status.replace("_", " ")}: ${url}`;
-      } else if (conclusion === "success") {
-        registered = true;
-        line = `Minting run succeeded: ${url}`;
+    let line = succeeded ?? "";
+    if (succeeded === undefined) {
+      const { run, problem } = started === undefined
+        ? await findRun(deps, tokens, key.cf_username, since)
+        : { run: started };
+      if (problem !== undefined) {
+        line = `Waiting for the minting run to start. ${problem}`;
+      } else if (run === undefined) {
+        line = "Waiting for the minting run to start.";
       } else {
-        throw new KeyToolError(
-          `The minting run finished as ${conclusion}: ${url}\n` +
-            "Open it to see which step failed. Run " +
-            `\`${deps.broker.command} setup\` to ask again.`,
-        );
+        const { status, conclusion } = await readRun(deps, tokens, run);
+        const url = mintRunUrl(deps.broker, run);
+        if (status !== "completed") {
+          line = `Minting run ${status.replace("_", " ")}: ${url}`;
+        } else if (conclusion === "success") {
+          line = `Minting run succeeded: ${url}\n${waitForGoogle}`;
+          if (started !== undefined) succeeded = line;
+        } else if (started !== undefined) {
+          throw new KeyToolError(
+            `The minting run finished as ${conclusion}: ${url}\n` +
+              "Open it to see which step failed. Run " +
+              `\`${deps.broker.command} setup\` to ask again.`,
+          );
+        } else {
+          line = `The minting run finished as ${conclusion}: ${url}\n` +
+            "Open it to see which step failed, then start it again with " +
+            "the same three values. This command goes on waiting.";
+        }
       }
     }
     // Until a key is registered, and for a while after, Google refuses it
@@ -850,6 +940,28 @@ async function awaitAcceptance(
     );
     await deps.pause();
   }
+}
+
+/**
+ * Text as a terminal shows it best: each line longer than 72 columns broken
+ * between words, apart from an indented line, which is a value to copy.
+ */
+export function wrap(text: string): string {
+  return text.split("\n").map((line) => {
+    if (line.length <= 72 || line.startsWith(" ")) return line;
+    const lines: string[] = [];
+    let current = "";
+    for (const word of line.split(" ")) {
+      if (current !== "" && current.length + 1 + word.length > 72) {
+        lines.push(current);
+        current = word;
+      } else {
+        current = current === "" ? word : `${current} ${word}`;
+      }
+    }
+    lines.push(current);
+    return lines.join("\n");
+  }).join("\n");
 }
 
 /**
@@ -938,9 +1050,9 @@ export async function collectCommand(deps: KeyToolDeps): Promise<void> {
       (works === false
         ? "Google does not accept the key yet."
         : `Whether Google accepts the key yet could not be asked: ${reason}`) +
-        `\nRun this command again once the minting run has ` +
-        `finished. If the run failed, \`${deps.broker.command} setup\` asks ` +
-        "for the key again and waits for it.",
+        "\nRun this command again once the minting run has finished. If the " +
+        `run failed, \`${deps.broker.command} setup\` asks for the key again ` +
+        "and waits for it.",
     );
   }
   await install(deps, pending);
@@ -1251,7 +1363,7 @@ export async function main(
     }
   } catch (error) {
     if (!(error instanceof KeyToolError)) throw error;
-    console.error(`\n${error.message}\n`);
+    console.error(`\n${wrap(error.message)}\n`);
     return 1;
   }
 }

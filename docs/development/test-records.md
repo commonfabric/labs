@@ -220,20 +220,23 @@ a working `gh` sign-in. When none works, it names each token GitHub
 refused and the status it answered with.
 
 The workflow the command dispatches belongs to the key broker its
-repository names, which for labs and every repository that reports is labs'
-own `test-records-mint.yml` (`LABS_KEY_BROKER` in
-`tasks/test-records-config.ts`), so the command and the key it installs are
-the same from any of their checkouts. The dispatch is the authorization
-check, which is why it takes write access to labs.
-With a token that can only read, the command prints the workflow page to
-open in a browser, and the three values to fill in there, then keeps
-watching for the key to be accepted. The wait has no bound, since a run
-takes as long as it takes; Ctrl-C stops watching, and `deno task
-test-records-key setup` picks up where it left off. Run it on a
-workstation that already holds a working key and it says which key test
-runs use rather than making a second one, unless a key it made is still
-waiting to be accepted, or the one installed was made somewhere else and
-delivered, which it replaces.
+repository names, which for labs and every repository that reports is
+labs' own `test-records-mint.yml` (`LABS_KEY_BROKER` in
+`tasks/test-records-config.ts`), so the command and the key it installs
+are the same from any of their checkouts. The dispatch is the
+authorization check, which is why it takes write access to labs. With a
+token that can only read, the command prints the workflow page to open
+in a browser, and the three values to fill in there, then follows the
+newest run of the workflow named "Register reporting key for" and the
+login since the key was made. A run that fails is reported with a link,
+and the command goes on waiting for the person to start it again; a run
+another of their machines asked for at the same time would be followed
+as readily. The wait has no bound, since a run takes as long as it
+takes; Ctrl-C stops watching, and `deno task test-records-key setup`
+picks up where it left off. Run it on a workstation that already holds a
+working key and it says which key test runs use rather than making a
+second one, unless a key it made is still waiting to be accepted, or the
+one installed was made somewhere else and delivered, which it replaces.
 
 The key file lives in `~/.config/commonfabric/` (or
 `$XDG_CONFIG_HOME/commonfabric/` when that variable is set), and a key
@@ -281,12 +284,13 @@ deno task test-records-key collect
 The private half of the key never leaves the machine that made it, so
 nothing secret is sent, published or logged on the way. The machine
 writes its whole key file before it asks for anything: it knows which
-account its login reports as, and the id Google gives a key is the SHA-1
-of its certificate. The workflow takes the certificate, checks that it
-is of an RSA key of at least 2,048 bits and names the login, and uploads
-it to the person's service account. If Google gave the key any other id
-the workflow would take the upload back and fail. The certificate does
-not expire; a key ends when it is revoked.
+account its login reports as, and the id Google gives an uploaded key is
+the SHA-1 of the text it was uploaded as, which is the certificate in
+PEM. The workflow takes the certificate, checks that it is of an RSA key
+of at least 2,048 bits and names the login, and uploads it to the
+person's service account. If Google gave the key any other id the
+workflow would take the upload back and fail. The certificate does not
+expire; a key ends when it is revoked.
 
 Keys stay valid while you stay active: a daily janitor disables the
 accounts of people with no pull-request activity for a month, in any

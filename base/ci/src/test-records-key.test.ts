@@ -13,6 +13,7 @@ import {
   defaultGithubTokens,
   type KeyToolDeps,
   main,
+  MINT_RUN_TITLE,
   requestCommand,
   runCommand,
   setupCommand,
@@ -104,6 +105,9 @@ interface WorldOptions {
   /** What the token endpoint answers with in place of its judgment. */
   tokenStatus?: number;
 
+  /** What GitHub answers the next search for runs with, in place of runs. */
+  listStatus?: number;
+
   /** How many minutes Google's clock is ahead of this machine's. */
   googleAhead?: number;
 
@@ -121,6 +125,12 @@ interface World {
 
   /** Does what the minting workflow does with these inputs. */
   mint: (inputs: Inputs) => void;
+
+  /**
+   * Starts a minting run with these inputs, as a browser does, which says
+   * what `outcome` lists, or what runs say by default.
+   */
+  start: (inputs: Inputs, outcome?: string[]) => void;
 
   /** Called at each pause of the tool, before anything else moves on. */
   onPause: () => void | Promise<void>;
@@ -148,7 +158,19 @@ describe("test-records-key", () => {
   /** Points the tool at a simulated Google and GitHub, and returns it. */
   function withWorld(options: WorldOptions = {}): World {
     const said = options.runs ?? ["queued", "in_progress", "success"];
-    const runs: { inputs: Inputs; step: number }[] = [];
+    const runs: {
+      inputs: Inputs;
+      step: number;
+      said: string[];
+      created: string;
+    }[] = [];
+    const run = (inputs: Inputs, outcome = said) =>
+      runs.push({
+        inputs,
+        step: 0,
+        said: outcome,
+        created: new Date().toISOString(),
+      });
     const propagating: { id: string; pauses: number }[] = [];
     const certified = new Map<string, X509Certificate>();
     let pauses = 0;
@@ -169,6 +191,9 @@ describe("test-records-key", () => {
         else propagating.push({ id, pauses: options.propagation });
       },
       onPause: () => {},
+      start: (inputs, outcome) => {
+        run(inputs, outcome);
+      },
     };
     const json = (
       value: unknown,
@@ -215,12 +240,31 @@ describe("test-records-key", () => {
             }
             const { inputs } = JSON.parse(String(init?.body));
             world.dispatched.push(inputs);
-            runs.push({ inputs, step: 0 });
+            run(inputs);
             return json({ workflow_run_id: runs.length });
           }
-          const run = runs[Number(url.match(/\/runs\/(\d+)$/)?.[1]) - 1];
-          if (run === undefined) return json({}, 500);
-          const doing = said[Math.min(run.step, said.length - 1)]!;
+          if (url.includes("/workflows/bakery-mint.yml/runs?")) {
+            if (options.listStatus !== undefined) {
+              const status = options.listStatus;
+              delete options.listStatus;
+              return json({}, status);
+            }
+            const created = new URL(url).searchParams.get("created")!;
+            expect(created).toMatch(/^>=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+            const since = Date.parse(created.slice(2));
+            return json({
+              workflow_runs: runs.map(({ inputs, created }, index) => ({
+                id: index + 1,
+                display_title: `${MINT_RUN_TITLE}${inputs.username}`,
+                created,
+              })).filter((found) => Date.parse(found.created) >= since)
+                .reverse(),
+            });
+          }
+          const found = runs[Number(url.match(/\/runs\/(\d+)$/)?.[1]) - 1];
+          if (found === undefined) return json({}, 500);
+          const doing = found
+            .said[Math.min(found.step, found.said.length - 1)]!;
           return json(
             ["queued", "in_progress"].includes(doing)
               ? { status: doing }
@@ -238,7 +282,7 @@ describe("test-records-key", () => {
       }
       for (const run of runs) {
         run.step += 1;
-        if (run.step < said.length && said[run.step] === "success") {
+        if (run.step < run.said.length && run.said[run.step] === "success") {
           world.mint(run.inputs);
         }
       }
@@ -404,7 +448,7 @@ describe("test-records-key", () => {
         if (++pauses !== 2) return;
         const value = (name: string) =>
           said.match(new RegExp(`^ +${name}: (\\S+)$`, "m"))![1]!;
-        world.mint({
+        world.start({
           certificate: value("Certificate"),
           username: value("Username"),
           revoke: value("Revoke"),
@@ -421,9 +465,64 @@ describe("test-records-key", () => {
       );
       // Google refusing a key it does not know yet is no news.
       expect(said).not.toContain("No such oven");
+      // The run started in the browser is followed like one started here.
+      expect(said).toContain(
+        "Minting run in progress:\n" +
+          "https://github.com/commonfabric/bakery/actions/runs/1",
+      );
       expect([...world.keys]).toEqual([
         (await read(keyFile())).private_key_id,
       ]);
+    });
+
+    it("reports a run started in a browser failing, and waits for the next", async () => {
+      const world = withWorld({ dispatchStatus: 403, listStatus: 503 });
+      let pauses = 0;
+      world.onPause = async () => {
+        const { certificate, revoke } = await read(pendingFile());
+        const inputs = {
+          certificate: certificate!,
+          username: "OctoCat",
+          revoke: revoke!,
+        };
+        pauses += 1;
+        // Another login's run is not this one.
+        if (pauses === 1) {
+          world.start({ ...inputs, username: "hubot" }, ["queued"]);
+        }
+        if (pauses === 2) world.start(inputs, ["in_progress", "failure"]);
+        if (pauses === 4) world.start(inputs);
+      };
+      const said = await printed(() => setupCommand(deps));
+
+      expect(said).toContain("Listing minting runs failed: HTTP\n503");
+      expect(said).toContain(
+        "The minting run finished as failure:\n" +
+          "https://github.com/commonfabric/bakery/actions/runs/2",
+      );
+      expect(said).not.toContain("actions/runs/1");
+      expect([...world.keys]).toEqual([(await read(keyFile())).private_key_id]);
+    });
+
+    it("prints no line longer than it has to", async () => {
+      withWorld({ dispatchStatus: 403, listStatus: 503 });
+      let said = "";
+      const log = console.log;
+      console.log = (line: string) => said += `${line}\n`;
+      deps.pause = () => Promise.reject(new Error("stopped"));
+      try {
+        await expect(setupCommand(deps)).rejects.toThrow("stopped");
+      } finally {
+        console.log = log;
+      }
+      // A value to copy is indented, and a single word, a path or a URL is
+      // not broken.
+      for (const line of said.split("\n")) {
+        if (line.startsWith(" ") || !line.includes(" ") || line.includes("/")) {
+          continue;
+        }
+        expect(line.length).toBeLessThanOrEqual(72);
+      }
     });
 
     it("fails with the run, keeping the key for another try", async () => {
@@ -746,6 +845,39 @@ describe("test-records-key", () => {
         expect(new Set(world.keys)).toEqual(new Set([ELSEWHERE_ID, id]));
       });
 
+      it("finds the run started in a browser after it stopped watching", async () => {
+        await stopped(withWorld({ dispatchStatus: 403 }));
+        const { certificate, revoke } = await read(pendingFile());
+        const world = withWorld({ dispatchStatus: 403 });
+        world.start(
+          { certificate: certificate!, username: "octocat", revoke: revoke! },
+          ["in_progress", "failure"],
+        );
+        world.onPause = () => {
+          throw new Error("stopped");
+        };
+        const said = await printed(() =>
+          expect(setupCommand(deps)).rejects.toThrow("stopped")
+        );
+        expect(said).toContain(
+          "Minting run in progress:\n" +
+            "https://github.com/commonfabric/bakery/actions/runs/1",
+        );
+      });
+
+      it("names it by its certificate, whatever its file says", async () => {
+        const id = await stopped(withWorld());
+        const waiting = await read(pendingFile());
+        await Deno.writeTextFile(
+          pendingFile(),
+          JSON.stringify({ ...waiting, private_key_id: "b".repeat(40) }),
+        );
+        withWorld();
+
+        await setupCommand(deps);
+        expect((await read(keyFile())).private_key_id).toBe(id);
+      });
+
       it("installs it without GitHub when it is accepted by now", async () => {
         const id = await stopped(withWorld());
         withWorld({ keys: [id], loginStatus: 500 });
@@ -795,6 +927,7 @@ describe("test-records-key", () => {
             DELIVERED,
             JSON.stringify(unasked),
             JSON.stringify({ ...unasked, revoke: "some" }),
+            JSON.stringify({ ...JSON.parse(whole), certificate: "abc" }),
             // A key that cannot sign would be waited for forever.
             JSON.stringify({ ...JSON.parse(whole), private_key: "pem" }),
           ]
