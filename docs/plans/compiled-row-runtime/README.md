@@ -65,6 +65,13 @@ milestones 0 to 6.
       members, delegation, and invitations. It moves the command line,
       the mount, the inspector, the shell, and the agent harness onto
       them, and gives clients outside this repository a kit.
+- [ ] [The harness lane](harness-lane.md), beside M1 to M12. The agent
+      harness in Rust: the controls and floors, the records and their
+      schemas, the conformance kit with its first scenarios passing
+      against today's harness, the loop, the model gateway, the host
+      protocol, the providers, the worker, and the console as a client.
+      Most of it needs no engine. It replaces today's harness at the
+      cutover.
 - [ ] [M7 The compiler](m7-compiler.md). Lowering to plans, the complete plan
       verifier, the plain-evaluation test, the four workload patterns
       compiled from source and holding Gate A's targets, and a pattern
@@ -98,6 +105,7 @@ milestones 0 to 6.
 | Outside | M9, M10 | Gate A, and M7 for compiled workloads |
 | Lifecycle | M11, M12 | M7 and M8 |
 | Contracts | The contracts lane | M1 for its vectors and the address codec, M3 for sessions, then the milestone each package names |
+| Harness | The harness lane | M0.4 for the workspace, M1.7 for the kernel crate, then the packages of the contracts lane that H.7 names and the milestone that H.13 names |
 | Large stores | The large-store lane | M7 for the compiled workload, and C.1 and C.7 for the row client |
 
 Within a milestone, work packages that own different files run at the same

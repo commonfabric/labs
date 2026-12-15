@@ -1,0 +1,9 @@
+{
+  "schema": {
+    "name": "SessionRemoval",
+    "revision": 1
+  },
+  "session": "ses_7f3a",
+  "removed": 1799830800000,
+  "exported_to": "/var/lib/harness/exports/ses_7f3a"
+}

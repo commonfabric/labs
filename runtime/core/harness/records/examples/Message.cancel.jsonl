@@ -1,0 +1,13 @@
+{"id":"req_0","method":"connect","params":{"secret":"example-connection-secret","keys":["open-b20c"]}}
+{"id":"req_0","result":{"sessions":[{"key":"open-b20c","session":"ses_b20c"}]}}
+{"id":"req_1","method":"events.follow","params":{"session":"ses_b20c","from":8}}
+{"id":"req_1","result":{}}
+{"id":"req_2","method":"turn.start","params":{"session":"ses_b20c","parts":[{"role":"context","text":"Say which breads are left."}]}}
+{"id":"req_2","result":{"turn":"turn_x2","run":"run_x2"}}
+{"follow":"req_1","event":{"id":"evo_0008","session":"ses_b20c","position":8,"time":1797242408000,"turn":"turn_x2","run":"run_x2","kind":"turn-started","body":{"turn":"turn_x2","run":"run_x2","parts":[{"role":"context","text":"Say which breads are left."}]}}}
+{"id":"req_3","method":"turn.cancel","params":{"session":"ses_b20c"}}
+{"id":"req_3","result":{"turn":"turn_x2","run":"run_x2"}}
+{"follow":"req_1","event":{"id":"evo_0009","session":"ses_b20c","position":9,"time":1797242409000,"turn":"turn_x2","run":"run_x2","kind":"status-changed","body":{"status":{"status":"cancelled"}}}}
+{"follow":"req_1","event":{"id":"evo_0010","session":"ses_b20c","position":10,"time":1797242410000,"turn":"turn_x2","run":"run_x2","kind":"run-cancelled","body":{"report":{"session":"ses_b20c","turn":"turn_x2","run":"run_x2","outcome":{"state":"cancelled"},"started":1797242408000,"ended":1797242409000,"mode":"disabled","reduced_assurance":[{"reason":"mode","mode":"disabled"}],"usage":{"direct":{"records":0,"reported_cost":{"absent":"no-records"},"estimated_cost":{"absent":"no-records"}},"tool_calls":{"records":0,"reported_cost":{"absent":"no-records"},"estimated_cost":{"absent":"no-records"}},"with_children":{"records":0,"reported_cost":{"absent":"no-records"},"estimated_cost":{"absent":"no-records"}}}}}}}
+{"id":"req_4","method":"events.stop","params":{"follow":"req_1"}}
+{"id":"req_4","result":{"next":11}}

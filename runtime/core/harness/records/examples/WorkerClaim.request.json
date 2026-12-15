@@ -1,0 +1,12 @@
+{
+  "schema": {
+    "name": "WorkerClaim",
+    "revision": 1
+  },
+  "request": "req_58d1",
+  "person": "did:key:z6MkAda",
+  "claimant": "did:key:z6MkHarness",
+  "event": "claim:req_58d1:did:key:z6MkHarness",
+  "session": "ses_7f3a",
+  "lease_until": 1797238830000
+}
