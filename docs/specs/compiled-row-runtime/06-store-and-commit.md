@@ -111,8 +111,11 @@ CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry) WHERE expiry IS NOT NULL;
   many. It evaluates no function of a plan. The chosen rows are handed to
   the executor, so a function has one implementation whichever way its rows
   were found.
-- **STORE-6.** The plan declares the indexes: one for each key a view
-  selects or orders on, one inverse index for each reference column, and one
+- **STORE-6.** The plan declares the indexes
+  ([PLAN-101](03-compiler-and-plan.md#lowering-derived-values)): one for
+  each key a view or a handler selects or orders on, where a selection by
+  equality that an order follows is one index on the compared fields and
+  then the order keys, one inverse index for each reference column, and one
   on the owner column. Each of these is led by a _visibility class_, so a
   viewer's read seeks once per class the viewer may read and never reads an
   index entry of a class that is withheld from it. The partial index on

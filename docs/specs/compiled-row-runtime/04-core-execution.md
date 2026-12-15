@@ -410,14 +410,28 @@ branch label, and what the callee adds stays after it returns.
   handler then writes. A reference names one row and a row's identifier
   never changes, so the answer cannot depend on another row. A row has no
   identifier field (DATA-1), so a reference is the one value that names
-  it. A lookup by any field, including one declared unique, is a query
-  under CORE-56, because which row holds a value depends on every row's
-  field.
+  it. A lookup by any field, including one whose values a handler keeps
+  distinct (LANG-38), is a query under CORE-56, because which row holds a
+  value depends on every row's field.
 - **CORE-104.** A handler that reaches rows of a collection only through
   references and point reads has those rows as its read set and its write
   set, and the collection is not among its inputs for the flow analysis
   (PLAN-82) or for conflict detection. Binding a collection to a handler
   adds nothing by itself: what counts is what the handler reads.
+- **CORE-110.** A lookup by the values of fields in a handler (LANG-126)
+  is answered by a seek in the index the plan declares for it, whose
+  visibility class is that of the fields the lookup compares (PLAN-101):
+  the image's index when the relation is loaded, and the SQLite index when
+  it is not (STORE-38). It loads no relation. Its charge is a fixed amount
+  for the seek and the charge of CORE-69 for each row it returns. Its
+  label is the label CORE-56 gives. The rows considered are every row of
+  the collection, and the join of their existence labels and of the
+  compared fields' labels is the join of the index's visibility classes
+  that hold a row (STORE-73), which the store counts for each index. So
+  the label is computed without reading a row the lookup does not return.
+  The handler's read set holds the key range it looked up, so a commit
+  that adds, removes, or changes a row in that range conflicts with it,
+  and a commit elsewhere in the collection does not.
 - **CORE-57.** A write, a creation, an outbox entry, and a sent event are
   staged in the run and carry the join of their value's label and the branch
   label. The commit check of
@@ -869,6 +883,15 @@ which CORE-20, CORE-21, and CORE-61 remove.
   are equal byte for byte, and each change reports the build's size. From
   the client milestone on, the shipped build is within its ceiling and
   equals the pinned one.
+
+- **T-CORE-18. A lookup in a handler.** A handler's lookup by a field in
+  a collection of 1,000,000 rows reads one key range, loads no relation,
+  and is charged the same as in a collection of 1,000 rows. Its result
+  carries the join of the labels of every row's existence and compared
+  field, in a collection whose rows are of three classes, and equals the
+  label the recomputing evaluator gives. In two worlds that differ in a
+  row of a class the caller may not read, a lookup that does not return
+  that row gives results with the same label.
 
 ## Interfaces to other modules
 

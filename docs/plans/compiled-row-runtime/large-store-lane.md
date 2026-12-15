@@ -108,7 +108,8 @@ changes the text index after LS.6 has.
   table.
 - **Files owned.** `runtime/core/compiler/src/` for the declared indexes,
   `runtime/core/exec/src/eval/indexed.rs`.
-- **Tests.** T-STORE-9 and T-VIEW-5 at the five sizes, T-TGT-14.
+- **Tests.** T-STORE-9 and T-VIEW-5 at the five sizes, T-TGT-14, T-PLAN-25,
+  and the windows by a key of T-VIEW-26.
 
 ### LS.5 A lookup in a handler, and the newest row for each value
 
@@ -119,7 +120,8 @@ changes the text index after LS.6 has.
 - **Files owned.** `runtime/core/exec/src/runtime/machine/` for the
   handler's lookup, and the grouped window in `runtime/core/exec/src/eval/`,
   which LS.4 has finished with.
-- **Tests.** T-LANG-8 at the five sizes, T-VIEW-23.
+- **Tests.** T-LANG-8 at the five sizes, T-VIEW-23, T-LANG-27, T-CORE-18,
+  and the first rows of T-VIEW-26.
 
 ### LS.6 Text search from the index
 
