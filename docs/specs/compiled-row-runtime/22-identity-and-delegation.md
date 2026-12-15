@@ -244,6 +244,24 @@ enum Covered<T> { All, Only(Vec<T>) }
   the server applies it as IDENT-14 applies a link. A session that states
   a bound on reads is sent nothing above it, and a session whose stated
   scope the server cannot apply is refused when it opens.
+- **IDENT-26.** When an `acts-for` session states a bound on reads in
+  `open`, every argument of every event it submits carries at least that
+  confidentiality, including nested values and captured session inputs.
+  The server joins the bound with the event's own requirements, records
+  the argument labels for replay, and refuses a destination that cannot
+  accept them. A session that states no read bound gets no automatic
+  floor. This is a proposal under
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+
+  RULING-PENDING(IDENT-26) A nonpublic floor can flow to a private
+  non-root instance or name only when the issuer can absorb it in the
+  target space. Creation joins the floor into existence and input labels
+  and preserves the delegate (LIFE-84). A private name occupies only its
+  issuer's namespace. Listing, resolution, description and subscription
+  check visibility. Rebinding or removing an instance and releasing a name
+  require the floor to flow to the existing object's existence label.
+  Rebinding also raises the new input label. Private branch creation and
+  discard follow the same issuer check. Shared metadata stays closed.
 
 ### Ending a delegation
 
@@ -360,7 +378,8 @@ social space, and a profile exists so that it does not.
   events is run from a session the person's root key signed and from a
   session a device key signed with a `represents` delegation. Rows,
   labels, user-scope rows, outcomes, and frames are equal bytes, and no
-  stored row or label contains the device key's identifier.
+  stored application row or label contains the device key's identifier.
+  The creator's administration view records the signer under LIFE-84.
 - **T-IDENT-4. An agent's session.** A session acts for a person under a
   scope of one space and the `writer` role, opened with the agent's own key.
   It reads what the person may read in that space, reads the person's
@@ -441,6 +460,11 @@ social space, and a profile exists so that it does not.
   session are admitted to one batch in each order: the event commits only
   when it precedes the revocation in the batch, and the outcome is the
   same after a redelivery.
+- **T-IDENT-16. An agent's write bound.** Require `acts-for-write-bound`
+  on open and check the offer in the challenge and welcome. With a
+  private read bound, a write of the argument to a public field fails
+  and a write to a field that admits the bound succeeds with that label.
+  Omit the bound and repeat the public write successfully.
 
 ## Interfaces to other modules
 

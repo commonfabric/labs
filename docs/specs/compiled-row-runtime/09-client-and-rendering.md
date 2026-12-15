@@ -165,6 +165,20 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   uses them to give a prediction the verdict its handler would get, and for
   the check of CLIENT-55. The server remains the authority on every durable
   decision.
+- **CLIENT-89.** The native client's labeled reads and subscriptions expose
+  kernel labels for the view, each row's existence and each field. A delta
+  that omits a row label leaves it unchanged. A verb reply or lookup exposes
+  the released result or refusal detail label (CALL-28), and a description
+  exposes the instance existence label (LABEL-100). An absent observation
+  has no label. A person can join and compare labels across their sessions
+  on one deployment. A redacted atom compares by the host's stable opaque
+  commitment. Presenting the commitment grants no access. The host derives
+  a deployment key from its signing seed. It commits to each hidden atom
+  with HMAC-SHA256 over `cf-redacted-atom-v2`, a zero byte, the byte length
+  of the issuer's DID as a big-endian unsigned 64-bit integer, the UTF-8
+  DID, a zero byte and compact JSON for the kernel atom in declaration
+  order. Each issuer has distinct commitments (CLIENT-20). The same rule
+  applies to dictionary entries, inline projections and observations.
 - **CLIENT-21.** When the policy position or the grant position of a space
   advances, the server evaluates delivery again for each open subscription.
   Rows the viewer may no longer read are removed by a delta. The core drops
@@ -1235,6 +1249,11 @@ process, with the registered `cf-*` components.
   for byte in the first space and says that the plan has none in the
   second. A client changes one module, sends a `save`, and shows the
   server's diagnostic at the line it names.
+- **T-CLIENT-23. Labels across sessions.** Give the same number different
+  meanings in two live sessions. Join the released row, field, description,
+  result and refusal detail labels by value. Check a subscription delta.
+  Equal commitments compare equal across numberings. Different commitments
+  do not substitute for one another, and neither supplies clearance.
 
 ## Interfaces to other modules
 
@@ -1272,10 +1291,11 @@ evidence signed with the session's signing key by the shell. The last is
 evidence at the assurance of the client shell and the session's key, and the
 server never mints it.
 
-One further item is open. It is also in that table:
+Two items remain open in that table.
 
 | Item | Why it needs a ruling |
 | --- | --- |
+| Comparing hidden atoms across sessions | CLIENT-20 and CLIENT-89 allow comparisons across sessions of the same issuer on one deployment. |
 | Session-scope values carried in an event and recorded as its inputs | A value that is never stored on the server by its scope is stored in the batch log when a handler reads it. |
 
 ## Open questions

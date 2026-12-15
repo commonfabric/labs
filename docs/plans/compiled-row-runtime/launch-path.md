@@ -1,20 +1,18 @@
 # Proposal: how an instance of the compiled row runtime is launched
 
 Status: accepted by the owner on 2026-12-13, to be built before the cutover
-decision. This document changes no requirement and no work package.
-["Changes this asks of the specification and the plan"](#changes-this-asks-of-the-specification-and-the-plan)
-lists the changes, and each is made in the pull request that builds what it
-describes.
+decision. The [specification and plan changes](#changes-this-asks-of-the-specification-and-the-plan)
+below identify the governing decisions, requirements and work packages.
 
 This proposal says in what form a person starts an instance of
 [the compiled row runtime](../../specs/compiled-row-runtime/README.md) from
 this repository: which programs exist, how the browser's files are built and
 served, what one command a developer types, what a deployment installs, what a
 first run sets up, how the agent harness is pointed at a server, and which
-names are taken until [the cutover](m12-cutover.md).
+names apply at [the cutover](m12-cutover.md).
 
 It follows one direction from the owner: Deno is used at most to bundle the
-browser's files, and the command line is a binary named `cf-row`.
+browser's files, and the command line is a binary named `cf`.
 
 [The launch path record](../../history/development/2026-12-13-compiled-row-runtime-launch-path/launch-path-evidence.md)
 holds what the implementation built and what ran when each piece was started
@@ -23,42 +21,41 @@ that document.
 
 ## The proposal in short
 
-- **One binary.** `cf-row` is the command line, the server host
-  (`cf-row serve`), and the compile worker the server starts for an isolated
+- **One binary.** `cf` is the command line, the server host
+  (`cf serve`), and the compile worker the server starts for an isolated
   compile.
 - **Browser files are a directory that a build step writes.** Deno bundles
-  them at build time. A release build of `cf-row` embeds the directory. No
+  them at build time. A release build of `cf` embeds the directory. No
   Deno process runs beside a server.
-- **One command for a developer.** `bin/cf-row dev` builds what is stale,
+- **One command for a developer.** `bin/cf dev` builds what is stale,
   sets up a deployment on the loopback address, starts it, and prints the
   address to open and the key file to sign in with.
-- **A deployment is one file, one directory, and one secret.** The `cf-row`
+- **A deployment is one file, one directory, and one secret.** The `cf`
   binary, a data directory, and the deployment's seed.
 - **A first run is two explicit commands and no step inside `serve`.**
-  `cf-row init` writes what a server needs before it starts.
-  `cf-row home setup` creates a person's home space as that person, on a
+  `cf init` writes what a server needs before it starts.
+  `cf home setup` creates a person's home space as that person, on a
   session.
 - **The agent harness takes no selector for this engine.** The address it is
   given selects the row client. Two new settings carry what a row session
   needs that today's settings do not: the agent's delegation and the
   deployment's identifier.
-- **Nothing collides before the cutover.** The names in use until then are
-  `cf-row`, `CF_ROW_*`, `~/.cf-row/`, port 8090, and the `/row/` routes.
+- **Names.** Use `cf`, `CF_*`, `~/.cf/` and port 8090. The shell opens
+  at `/` and accepts invitations at `/join`.
 
 ## The programs
 
-Three programs are built today: the server host, the command line, and the
-compiler, which the server finds beside its own executable when it compiles
-in the isolated mode
-([SERVER-50](../../specs/compiled-row-runtime/11-server-host.md#compiling)).
+The command line, server host and isolated compiler share the `cf`
+executable ([SERVER-51](../../specs/compiled-row-runtime/11-server-host.md#compiling)).
+The compiler still runs in a separate process in isolated mode.
 
 | Option | Cost |
 | --- | --- |
 | Three binaries | Three names to install and to document. The server finds the compiler by its file name in the server's own directory. A server, a command line, and a compiler from different commits can be installed together. |
-| One binary, `cf-row`, with `serve` and a hidden `compile-worker` subcommand that the server starts by running its own executable | The wording of two requirements changes. The command line links the server host. |
+| One binary, `cf`, with `serve` and a hidden `compile-worker` subcommand that the server starts by running its own executable | The wording of two requirements changes. The command line links the server host. |
 
 **Pick: one binary.** The command line already links the store, the executor,
-and the compiler, because `cf-row test` runs a pattern's tests in its own
+and the compiler, because `cf test` runs a pattern's tests in its own
 process
 ([LIFE-78](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md#pattern-tests)),
 so the server host adds little to it. The compile worker stays a child
@@ -70,11 +67,11 @@ starts.
 
 | Option | Cost |
 | --- | --- |
-| `cargo install --path runtime/core/cf-row` | It installs a copy, and the copy is not rebuilt when the checkout changes. |
+| `cargo install --path runtime/core/cf` | It installs a copy, and the copy is not rebuilt when the checkout changes. |
 | A wrapper that calls `cargo run` | Cargo checks the whole workspace before every command. The record measured about a second for a command the binary runs in a few hundredths of one. |
-| `bin/cf-row`, a wrapper modeled on `bin/cf`: it finds the nearest checkout, rebuilds when a source file is newer than the binary, and then runs the binary | One script to keep. |
+| `bin/cf`, a checkout wrapper: it finds the nearest checkout, rebuilds when a source file is newer than the binary, and then runs the binary | One script to keep. |
 
-**Pick: the `bin/cf-row` wrapper.** A release build is what a deployment
+**Pick: the `bin/cf` wrapper.** A release build is what a deployment
 installs, and the wrapper is what a developer has on the path.
 
 ## Browser files
@@ -124,15 +121,15 @@ Whether Deno can be left out entirely depends on the step:
   that lowers standard decorators, and the manifest's writer in Rust. This
   proposal leaves that work for after the cutover, and nothing here waits
   for it.
-- **To run the agent harness and the mount: no**, while D35 stands as
-  proposed. Both keep the TypeScript row client, so both are Deno programs
-  when they run. ["The agent harness"](#the-agent-harness) holds the
+- **To run the agent harness and the mount: no.** Both use the TypeScript
+  row client on Deno. D35 records the ruling for the harness and the
+  proposal for the mount. ["The agent harness"](#the-agent-harness) holds the
   owner's ruling on it.
 
 ## One command for a developer
 
 ```bash
-bin/cf-row dev
+bin/cf dev
 ```
 
 It does the following in order, and each step is a command a person can run
@@ -140,14 +137,14 @@ alone:
 
 1. `deno task row-assets` builds the browser files when a source is newer
    than the directory.
-2. `cf-row keygen ~/.cf-row/dev.key` makes the developer's key when the file
+2. `cf keygen ~/.cf/dev.key` makes the developer's key when the file
    does not exist.
-3. `cf-row init .cf-row/dev --creator-key ~/.cf-row/dev.key` writes a
+3. `cf init .cf/dev --creator-key ~/.cf/dev.key` writes a
    deployment directory when it does not exist: a seed, a configuration
    file, and a creation policy that lets that one key create spaces.
-4. `cf-row serve .cf-row/dev --assets runtime/core/target/row-assets` starts
+4. `cf serve .cf/dev --assets runtime/core/target/row-assets` starts
    the server on the loopback address.
-5. `cf-row home setup patterns-row/system/home/main.tsx` creates the
+5. `cf home setup patterns/system/home/main.tsx` creates the
    developer's home space and its root instance when the home space does not
    exist.
 
@@ -160,15 +157,15 @@ For iteration:
   source changes. A server started by `dev` reads the build manifest again
   when the file changes. A server started any other way reads builds when it
   starts.
-- **A pattern.** `cf-row save SPACE main.tsx --lock pattern.lock --watch`
-  saves when a file of the bundle changes, and `cf-row test` runs the
+- **A pattern.** `cf save SPACE main.tsx --lock pattern.lock --watch`
+  saves when a file of the bundle changes, and `cf test` runs the
   pattern's tests with no server.
 
 ## Deployment
 
 A deployment installs:
 
-- the `cf-row` binary, built in continuous integration with the browser
+- the `cf` binary, built in continuous integration with the browser
   files embedded, the way that pipeline builds the server binary of the
   runtime being replaced
 - a data directory
@@ -180,7 +177,7 @@ A deployment installs:
 TLS ends at a proxy in front of the server, and the configuration states the
 authority that clients use. The process manager reads `/health`.
 
-`cf-row init` is run once per deployment, by the operator. It is not a step of
+`cf init` is run once per deployment, by the operator. It is not a step of
 `serve`: a server that lacks its signing key does not start
 ([CONN-23](../../specs/compiled-row-runtime/17-connection-and-compatibility.md#the-server-description)).
 
@@ -188,16 +185,16 @@ authority that clients use. The process manager reads `/health`.
 
 | What | Who makes it | How |
 | --- | --- | --- |
-| The deployment's seed | The operator | `cf-row init` |
-| The creation policy, which bounds who creates a space ([SPACE-5](../../specs/compiled-row-runtime/21-spaces-and-membership.md#what-a-space-is)) | The operator | `cf-row init`, then the configuration |
-| A person's key | The person | `cf-row keygen`, or the shell's sign-in |
-| A person's home space and its root instance | The person, on a session | `cf-row home setup`, or the shell at first sign-in |
-| Any other space and instance | A member, on a session | `cf-row create`, `save`, `instantiate` |
+| The deployment's seed | The operator | `cf init` |
+| The creation policy, which bounds who creates a space ([SPACE-5](../../specs/compiled-row-runtime/21-spaces-and-membership.md#what-a-space-is)) | The operator | `cf init`, then the configuration |
+| A person's key | The person | `cf keygen`, or the shell's sign-in |
+| A person's home space and its root instance | The person, on a session | `cf home setup`, or the shell at first sign-in |
+| Any other space and instance | A member, on a session | `cf create`, `save`, `instantiate` |
 
 The server creates no home space and makes no root instance
 ([SERVER-56](../../specs/compiled-row-runtime/11-server-host.md#compiling)),
 and its configuration names no owner, no space, and no plan (CONN-23). So
-setting up a home is a client's work. `cf-row home setup ENTRY` does, as the
+setting up a home is a client's work. `cf home setup ENTRY` does, as the
 person, the steps the record ran by hand: compile the entry to learn its
 lineage, send `create` with a genesis that names that lineage, save the
 bundle, and make the root instance.
@@ -212,8 +209,7 @@ so a developer signs in with the key file that `dev` printed.
 The agent harness is a row client with a key of its own, which acts for a
 person under a delegation
 ([the agent harness](../../specs/compiled-row-runtime/24-surfaces.md#the-agent-harness)).
-It is a TypeScript program that Deno runs, and D35 as proposed keeps it on the
-TypeScript row client.
+It runs on Deno with the TypeScript row client (D35).
 
 ### How a run selects this engine
 
@@ -234,19 +230,17 @@ other client. This is the rule
 tool: the tool selects it only when it connects to a server of this engine.
 At the cutover the other branch is deleted and no setting is left over.
 
-So selecting the engine needs no new flag and no new environment variable.
-A run does need two things that today's settings do not carry, the agent's
-delegation and the deployment's identifier. Each is one new setting with a
-default from the environment, and the existing setting for the key takes a
-key in this engine's form:
+The address selects the client. The agent's own key, the person's
+delegation and the deployment identifier establish the session. The run
+takes these settings.
 
 | Setting | Default from | What it carries |
 | --- | --- | --- |
-| `--fabric-space ADDRESS` (exists) | `CF_HARNESS_FABRIC_SPACE` | The target: a space's address ending in an instance, a bound name, `~root`, or `~space`. `--fabric-api-url` is refused beside it, because the address holds the authority. |
-| `--fabric-identity FILE` (exists) | `CF_HARNESS_FABRIC_IDENTITY` | The agent's own key, in the form `cf-row keygen` writes. A key file of the runtime being replaced is refused with a message. |
-| `--fabric-delegation FILE` (new, repeatable) | `CF_HARNESS_FABRIC_DELEGATION` | The `acts-for` chain from the person to the agent, in issuer order, each file as `cf-row delegation issue --out` writes it. It is the same input as `cf-row --delegation`. |
-| `--fabric-deployment DID` (new, required) | `CF_HARNESS_FABRIC_DEPLOYMENT` | The deployment's identifier. The session refuses a server whose description states another. `cf-row --deployment` carries the same value and is optional there. It is required here because no person is present to see which server a run reached. |
-| `--max-confidentiality JSON` (exists) | none | The run's read ceiling. The row session states it as its bound on reads when it opens ([IDENT-17](../../specs/compiled-row-runtime/22-identity-and-delegation.md)). |
+| `--fabric-space ADDRESS` | `CF_HARNESS_FABRIC_SPACE` | The target: a space's address ending in an instance, a bound name, `~root`, or `~space`. `--fabric-api-url` is refused beside it, because the address holds the authority. |
+| `--fabric-identity FILE` | `CF_HARNESS_FABRIC_IDENTITY` | The agent's own key, in the form `cf keygen` writes. A key file of the runtime being replaced is refused with a message. |
+| `--fabric-delegation FILE` (repeatable) | `CF_HARNESS_FABRIC_DELEGATION` | The `acts-for` chain from the person to the agent, in issuer order, each file as `cf delegation issue --out` writes it. It is the same input as `cf --delegation`. |
+| `--fabric-deployment DID` (required) | `CF_HARNESS_FABRIC_DEPLOYMENT` | The deployment's identifier. The session refuses a server whose description states another. `cf --deployment` carries the same value and is optional there. It is required here because no person is present to see which server a run reached. |
+| `--max-confidentiality JSON` | none | The run's read ceiling. The row session states it as its bound on reads when it opens ([IDENT-17](../../specs/compiled-row-runtime/22-identity-and-delegation.md)). |
 
 The directory that holds proposals for a person's review
 ([EFFECT-45](../../specs/compiled-row-runtime/10-effects-and-agents.md)) is a
@@ -258,30 +252,29 @@ absent from it.
 
 ### What a developer types
 
-`bin/cf-row dev --agent` also makes an agent key and an `acts-for` link from
+`bin/cf dev --agent` also makes an agent key and an `acts-for` link from
 the developer's key, scoped to the spaces of the development deployment and
 expiring in a day, and prints the four environment variables. By hand it is:
 
 ```bash
-cf-row keygen ~/.cf-row/agent.key
+cf keygen ~/.cf/agent.key
 ```
 
 ```bash
-cf-row delegation issue HOME AGENT_DID --acts-for --expires MS \
-  --out ~/.cf-row/agent.link
+cf delegation issue HOME AGENT_DID --acts-for --expires MS \
+  --out ~/.cf/agent.link
 ```
 
 ```bash
 CF_HARNESS_FABRIC_SPACE=ADDRESS \
 CF_HARNESS_FABRIC_DEPLOYMENT=DID \
-CF_HARNESS_FABRIC_IDENTITY=~/.cf-row/agent.key \
-CF_HARNESS_FABRIC_DELEGATION=~/.cf-row/agent.link \
+CF_HARNESS_FABRIC_IDENTITY=~/.cf/agent.key \
+CF_HARNESS_FABRIC_DELEGATION=~/.cf/agent.link \
 deno task run -- --model-provider NAME --prompt TEXT
 ```
 
-The first two commands exist and are in the record. The settings in the
-third are this proposal. The harness is started from `runtime/cf-harness`
-with the arguments it takes today.
+Run the third command from `runtime/cf-harness`. The address selects the
+row client for the ordinary harness run.
 
 ### Deno when the harness runs
 
@@ -302,66 +295,46 @@ mount has no ruling and stays a Deno program as D35 proposes.
 ### The file of operations
 
 The entry `--backend row run.json` is not kept as a way to launch the
-harness. `cf-row` sends each of its operations with `--delegation`. What it
-exercises that `cf-row` does not, the harness's own checks before a result
+harness. `cf` sends each of its operations with `--delegation`. What it
+exercises that `cf` does not, the harness's own checks before a result
 reaches a model, is covered by the adapter's tests, and the file of
 operations moves beside them as a test driver.
 
-## Coexistence until the cutover
+## Names at cutover
 
-The two runtimes are developed and run side by side until
-[M12](m12-cutover.md). These names are in use for this engine and none is
-used by the runtime being replaced:
-
-| Kind | This engine | The runtime being replaced |
-| --- | --- | --- |
-| Command line | `cf-row`, `bin/cf-row` | `cf`, `bin/cf` |
-| Environment | `CF_ROW_*` | others |
-| State under the home directory | `~/.cf-row/` | others |
-| Port | 8090 | 8000 and 5173 |
-| Routes in the shell | `/row/` | others |
-| Patterns | `patterns-row/` | `patterns/` |
-| Packages | `runtime/core/`, `runtime/row-client/` | others |
-| Root tasks | names that start with `row-` | others |
-
-`ports.json` gains `"row": 8090`, so a project that computes offsets from it
-offsets this server too.
-
-At the cutover `cf-row` is installed as `cf` (D35), `bin/cf-row` replaces
-`bin/cf`, `patterns-row/` replaces `patterns/`, and the route prefix, the
-environment prefix, and the state directory are renamed in the same change.
+The [cutover](m12-cutover.md) gives the Rust binary and its wrapper the
+name `cf`. The deployment uses `CF_*` settings. Local state lives in
+`~/.cf/`. Product links carry an encoded address at the root or under
+`/.embed/`. Author patterns under `patterns/` and consult the originals
+under `patterns-legacy/` only as porting references.
 
 ## The recommended path
 
-For a developer, once the work below is done:
+For a developer:
 
 ```bash
-bin/cf-row dev
+bin/cf dev
 ```
 
 For a deployment:
 
 ```bash
-cf-row init /var/lib/cf-row --creator-key OPERATOR.key
+cf init /var/lib/cf --creator-key OPERATOR.key
 ```
 
 ```bash
-cf-row serve /var/lib/cf-row
+cf serve /var/lib/cf
 ```
 
 For a person's first use of a deployment from a terminal:
 
 ```bash
-cf-row keygen ~/.cf-row/me.key
+cf keygen ~/.cf/me.key
 ```
 
 ```bash
-cf-row home setup patterns-row/system/home/main.tsx
+cf home setup patterns/system/home/main.tsx
 ```
-
-Of the subcommands on this page, `keygen`, `create`, `save`, `instantiate`,
-`delegation issue`, and `test` exist. `serve`, `init`, `dev`, `home setup`,
-the `--watch` option of `save`, and the task `row-assets` are this proposal.
 
 ## Options not taken
 
@@ -385,12 +358,11 @@ the `--watch` option of `save`, and the task `row-assets` are this proposal.
 Each item says what has to become true. The record holds the observation
 behind it.
 
-1. **The server compiles the Home and FabriChat row patterns.** A `save` of
-   either is refused with no class and no diagnostic, so a home's root
-   pattern cannot be installed on a session. A refusal carries its class and
-   the compiler's diagnostics.
+1. **The server compiles the Home and FabriChat row patterns.** A session
+   can save either pattern and install a home's root. A refusal carries its
+   class and the compiler's diagnostics.
 2. **One page joins the shell's sign-in to the worker and the core**, so the
-   shell renders a pattern's interface. Today only a test page does.
+   shell renders a pattern's interface.
 3. **`deno task row-assets` writes the product's browser files** and the
    build manifest, and the formats and profiles in the manifest come from
    one source that the server also reads.
@@ -398,9 +370,9 @@ behind it.
    returns the page of a listed build. The files at the root are the files
    the manifest lists. Responses are compressed. A server started by `dev`
    reads a new build without a restart.
-5. **`cf-row serve` and `cf-row init` exist**, the compile worker is a
+5. **`cf serve` and `cf init` exist**, the compile worker is a
    subcommand, and each setting has an override from the environment.
-6. **`cf-row home setup` exists**, `save` writes the lock file it is given,
+6. **`cf home setup` exists**, `save` writes the lock file it is given,
    and the creation policy can state a bound for every principal as well as
    for a named one.
 7. **The shell's sign-in is decided.** Choosing a key file is the only
@@ -409,10 +381,12 @@ behind it.
 8. **The agent harness's ordinary run opens a row session** from the
    settings above, and its model loop gets its tools from the adapter.
 9. **The tests that start a server pass, and continuous integration runs
-   them.** That covers the shell's browser test, the harness adapter's
-   tests, which sit outside the directories the package's test task names,
-   and a job that builds the browser files and starts the server with them.
-10. **`bin/cf-row`, `cf-row dev`, and the entry in `ports.json` exist**, and
+   them.** The [compiled row workflow](../../../.github/workflows/compiled-row-core.yml)
+   builds the native server and browser files, runs the shell's browser,
+   asset and entry tests, and runs the harness adapter tests. The asset
+   test starts the server with the packaged files and loads the shell in
+   Chrome. The harness package's test task also runs the adapter tests.
+10. **`bin/cf`, `cf dev`, and the entry in `ports.json` exist**, and
     the documents state one port.
 11. **One command line is left for this engine.** The `cf row` group inside
     the command line being replaced is removed, and the transition tool
@@ -425,37 +399,33 @@ over its size ceiling when `wasm-opt` is not installed.
 
 ## Changes this asks of the specification and the plan
 
-None is made by this document.
+The [decision register](../../specs/compiled-row-runtime/decisions.md)
+and [overview](../../specs/compiled-row-runtime/README.md#decisions) distinguish
+the owner's rulings from the proposals. The launch path relies on these
+changes.
 
-- **D35 and SERVER-51.** State that the server host and the compile worker
-  are entry points of the command line's binary, and that the child process
-  of an isolated compile is that binary. Give D35 and D36 rows in
-  [the decision register](../../specs/compiled-row-runtime/decisions.md),
-  which has none for either.
-- **D35, on Deno.** State that the agent harness is a Deno program when it
-  runs, as the owner ruled, and that the mount is one as proposed.
-- **A new decision.** Deno is used to bundle the browser's files when they
-  are built. No server, no command of `cf-row`, and nothing a browser loads
-  needs Deno to run.
-- **Module 17.** Add a requirement for how the page is served: every route
-  of the shell returns the page of a build the description lists, and the
-  page loads its files from locations that hold their digests. No
-  requirement covers this today.
-- **SERVER-42 and T-CONN-13.** List the settings a server has: the directory
-  of browser files, the origins allowed in development, the authority behind
-  a proxy, the feature lists, and the creation policy. State the override
-  per setting.
-- **LIFE-53 and LIFE-75.** Add `serve`, `init`, `dev`, and `home setup`, or
-  name them commands of the host as FOLLOW-54 names the operator's command.
-- **CORE-18 and the gate of M8.** Add a third way to fix the build a
-  deployment serves: built in continuous integration and embedded in the
-  server's binary.
-- **Module 24, the agent harness.** State that the harness selects its
-  client by the address it is given, and name the settings of a run.
-- **C.16.** Add the harness's ordinary run on a row session to its goal, and
-  its tests to the package's test task.
-- **M12.** Extend the renames at the cutover past the command's name to
-  `bin/cf-row`, `CF_ROW_*`, `~/.cf-row/`, the `/row/` routes, and
-  `patterns-row/`.
-- **Module 11's open question on the server as a new process.** It calls
-  D15 proposed, and D15 is ruled.
+- **D35 and SERVER-51.** The host and isolated compile worker share the
+  command line's executable. D36 records independent sessions on one
+  connection.
+- **D35 on Deno.** The harness runs on Deno by the owner's ruling of
+  2026-12-13. The mount does so by proposal.
+- **D43.** Deno may bundle the browser files at build time. The server,
+  command line and browser run without it.
+- **CONN-25.** Every shell route serves a listed build's page, which loads
+  that build's files by digest.
+- **SERVER-42 and T-CONN-13.** The server settings and their environment
+  overrides cover browser files, development origins, proxy authority,
+  feature lists and creation policy.
+- **LIFE-53 and LIFE-75.** The launch commands are `serve`, `init`, `dev`
+  and `home setup`. The person sets up the home on a session.
+- **CORE-18 and [M8](m8-client.md#gate).** A deployment may pin the
+  browser build by embedding it in the server binary in continuous
+  integration.
+- **[Module 24](../../specs/compiled-row-runtime/24-surfaces.md#the-agent-harness).**
+  The harness selects the client by address and pins the deployment.
+- **[C.16](contracts-lane.md#c16-the-agent-harness).** The ordinary model
+  loop runs on a row session and the package test task covers the adapter.
+- **[M12](m12-cutover.md#m125-removal).** The command, wrapper, settings,
+  state directory, routes and pattern tree change names together.
+- **[Module 11](../../specs/compiled-row-runtime/11-server-host.md#open-questions).**
+  D15 settles the server process. The first release's endpoints remain open.

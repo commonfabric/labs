@@ -206,6 +206,12 @@ lists what does.
   bound to are readable by every `reader` of the space. A name is never
   bound by a write to any other relation, and the engine derives no name
   from a title or a key.
+
+  RULING-PENDING(IDENT-26) A bounded agent creates a private binding
+  in its issuer's namespace. The issuer sees that binding in place of
+  a shared binding of the same name when its session can read the
+  existence label. Other readers see only the shared binding. The two
+  namespaces check for duplicate names independently.
 - **ADDR-18.** An address contains no secret, no credential, and no
   token. A deployment's log may record any address it is sent.
 - **ADDR-19.** The engine keeps no forwarding for a space that a

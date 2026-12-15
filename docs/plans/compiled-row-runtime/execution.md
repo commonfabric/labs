@@ -123,6 +123,9 @@ of the specification is named neither by a work package nor here.
 
 | Test | Written in |
 | --- | --- |
+| T-READ-9 | C.6 for the description and M8.6 for the trusted gesture |
+| T-EFFECT-18 | M9.6 for proposals and M8.6 for signed decisions |
+| T-EFFECT-19 | M9.3 for the local connector and M9.6 for the worker verbs |
 | T-VERIFY-1 | M1.3 for the string comparison, with M1.9 for the two builds. M3.1 for the branch label and the batch. M4.1 for the capped window and the missing input. M10.1 for the mirror. |
 | T-VERIFY-2 | M1.5, and M7.7 for the checks it adds |
 | T-VERIFY-3 | M1.4 |

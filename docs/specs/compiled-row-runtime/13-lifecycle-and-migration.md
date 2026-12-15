@@ -196,9 +196,9 @@ that space's queue.
   names the plan hash its events ran under, so a replay of the log runs each
   event under the plan it had.
 - **LIFE-14.** A client's pending event that arrives after the cutover is
-  matched to its verb by identifier. It runs under the new plan if the
-  verb's argument contract still accepts it, and is otherwise refused with
-  an outcome that tells the client to load the new plan.
+  matched to its handler by identifier. It runs under the new plan if the
+  handler is still exported or bound and its argument contract still accepts
+  the event. Otherwise the refusal tells the client to load the new plan.
 - **LIFE-15.** All instances of a pattern in a space run one version of its
   plan. An upgrade is one event and moves them together. No instance names
   a plan of its own, and none is upgraded or held back alone, so a space
@@ -441,8 +441,19 @@ and a case that shows it:
   and report each rejected construct; run the census; save a pattern's
   bundle to a space; fetch the bundle of a plan a space holds; rehearse the
   transition on copies and print its report; rehearse a plan upgrade and
-  report its changes; run a pattern's tests (LIFE-78 to LIFE-82). Each is
-  described in a live document.
+  report its changes; run a pattern's tests (LIFE-78 to LIFE-82). A live
+  document describes each command, including the following launch commands.
+
+  - `cf init` provisions the deployment seed, configuration and creation
+    policy once, before the server starts.
+  - `cf serve` starts that deployment. It refuses to start without its
+    signing key and creates no home (CONN-23, SERVER-56).
+  - `cf dev` starts a loopback deployment, sets up the developer's key
+    and home if needed, and prints the address and key path. The checkout
+    wrapper `bin/cf dev` builds stale inputs before launch (D43).
+  - `cf home setup ENTRY` acts as the person on a session. It compiles
+    the entry to identify the lineage, creates the home with that lineage
+    in its genesis, saves the bundle and instantiates the root.
 
 ### Pattern tests
 
@@ -641,10 +652,17 @@ an outcome, a retry key, and a place in the batch log
   | View | Rows |
   | --- | --- |
   | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62) |
-  | `instances` | Each instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, and the position it was made at |
+  | `instances` | Each visible instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, its creation position, whether it is the root, and the optional delegate (LIFE-84) |
   | `branches` | Each branch: its identifier, the position it was made from, and the principal that made it |
   | `history` | Each durable position within the retention of the batch log, with the time of its batch and nothing else |
 
+- **LIFE-84.** An instance retains the acting principal as its creator
+  (IDENT-13). Creation through an `acts-for` link also records the
+  delegate of IDENT-16. For a chain that only represents a principal,
+  creation records the signing principal. Direct creation has no
+  delegate. The creator can read the optional principal as field 7
+  of `~space/instances` after a restart. Other owners cannot learn
+  a profile's controlling key from this field (IDENT-12).
 - **LIFE-69.** The space instance exports these verbs:
 
   | Verb | Arguments | Admitted from | Effect |
@@ -694,8 +712,10 @@ an outcome, a retry key, and a place in the batch log
   that the operator's backup produced
   ([SERVER-46](11-server-host.md#configuration-deployment-and-backup)).
   The server serves no route that returns a space's file or its tables.
-- **LIFE-75.** Beside the commands of LIFE-53, the command line has one
-  command for each message and each verb of the space instance that a person
+- **LIFE-75.** Of the launch commands in LIFE-53, `init`, `serve` and `dev`
+  manage the host. `home setup` composes ordinary client operations with
+  the person's authority. The command line also has one command for
+  each message and each verb of the space instance that a person
   or an agent uses: resolve, describe, read, follow, call, find an outcome,
   create a space, list and change members, issue, withdraw, and redeem an
   invitation, issue, list, and revoke a delegation, bind and release a name,
@@ -772,7 +792,7 @@ an outcome, a retry key, and a place in the batch log
   keeps its state, a new site reads defaults, a consumer bound to an
   unchanged export still reads, a consumer bound to an incompatibly changed
   export caused the upgrade to be refused, a pending event for a changed
-  verb is refused with the stated outcome, and a replay of the log runs old
+  handler is refused with the stated outcome, and a replay of the log runs old
   events under the old plan. With three instances of the pattern in the
   space, all three run the new plan after the one upgrade event, and no
   command upgrades one of them alone (LIFE-15).
@@ -937,6 +957,9 @@ an outcome, a retry key, and a place in the batch log
   no real time passes. A test file with a verb's name misspelled does not
   compile, and nothing runs. Two runs with one seed write the same batch
   log. With the option that keeps the store, the inspector opens it.
+- **T-LIFE-25. Who created an instance.** Create directly and through
+  an agent of the same owner. After restarting, read `~space/instances`.
+  Both rows name the owner and only the second names the agent.
 
 ## Interfaces to other modules
 

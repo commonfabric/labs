@@ -59,6 +59,9 @@ else.
   effects, its declared requirements, and its counts of work. A bound
   handler ([CORE-108](04-core-execution.md)) is not an export and is not
   described.
+  Under [LABEL-100](08-labels-and-policy.md#rulings-needed), tagged
+  field 5 carries the session identifier and dictionary entry for the
+  instance's existence label, in the format of CALL-28.
 - **READ-5.** `described` also carries, for each export, the description
   its author wrote, which the compiler takes from the comment on the
   declaration and stores in the plan's `debug` section
@@ -120,6 +123,14 @@ struct Export {
     callable: Option<Callable>, // Meets, DoesNotMeet, or AtCommit, for a verb
 }
 ```
+
+- **READ-19.** Each described verb reports `needs_person` (`needsPerson`
+  in TypeScript). It is true for a person-only operation or one requiring
+  confirmation or gesture evidence, even when the caller meets the role
+  requirement. Tools use this bit to propose the action under EFFECT-54.
+  The server still checks evidence at invocation. Tag 6 of `described`
+  carries one boolean per verb in export order, omitting non-verbs. A
+  missing tag defaults to false for older descriptions.
 
 ### Reading
 
@@ -259,6 +270,10 @@ struct Export {
 - **T-READ-8. Descriptions.** A bundle is saved again with only a comment
   changed: the plan hash is equal, `described` carries the new
   description, and no instance is upgraded.
+
+- **T-READ-9. Person evidence.** Rust and TypeScript decode and re-encode
+  shared descriptions with both values. A live Home instance marks its
+  reviewed decisions true and its delegable proposal verb false.
 
 ## Interfaces to other modules
 

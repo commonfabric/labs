@@ -698,7 +698,7 @@ Pass when:
   because of the flag's policy and not because of its scope.
 - Each flag stays with its item after a scroll that takes the item out of the
   window and back, and after a reorder of the active list.
-- Each "Hide", "Mark done", and vote event names the verb and the row of
+- Each "Hide", "Mark done", and vote event names the handler and the row of
   its own item. No event reaches another item.
 - A "Hide" reads and writes its own item's row and no other. Ada's "Hide"
   does not conflict with a concurrent "Hide" by Bea on another item. A

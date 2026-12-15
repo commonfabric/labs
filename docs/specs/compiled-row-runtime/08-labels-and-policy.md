@@ -213,6 +213,21 @@ carried in the plan and stored in the `policies` table.
   and each effect of a function: each returned value, each write, each
   outbox entry, and each fault. For a query it carries them separately for
   values, membership, absence, order, and count.
+- **LABEL-101.** The proposed prompt check compares a `PromptSlotBound`
+  record with the host's independent capture. Source, kernel, surface,
+  subject, slot and value digests, optional event, snapshot and path,
+  and the source label all match exactly. The requested role is exactly
+  `direct-command`, `context`, or `quote`. Only the first can supply command
+  authority. The source fits the destination's confidentiality and the
+  reader's integrity floor. `PromptSlotInfluence` records one invocation,
+  grants no permission and does not survive a join.
+- **LABEL-102.** The proposed ingest check uses host measurements of
+  receipt time and the digest of the admitted bytes. It preserves the
+  host's confidentiality and adds the audience for a vouched channel or
+  a tool. It checks the channel and sender, pinned revision, or skill and
+  endpoint against independently authenticated metadata. A URL-only fetch
+  records the requested and final HTTP or HTTPS addresses and claims no
+  pin. Each receipt is an `ExternalIngest` witness bound to those bytes.
 
 ### Where checks run
 
@@ -425,6 +440,10 @@ timing the engine reports, and an audit record.
   writes it is itself a release under the declared policies, as sending
   a message releases its author's profile to the conversation, and that
   release is checked as the release of any labeled value is.
+- **LABEL-100.** The observation in `described` has the label of the
+  instance's existence. Apply READ-6 before assigning the session label
+  identifier or sending its dictionary entry. This proposal covers the
+  root and each child.
 - **LABEL-104.** The result of `principalOf` (LANG-123) is computed by the
   kernel from the label the value has at the read. It carries the
   confidentiality of the value it was asked about, as the outcome of an
@@ -699,7 +718,7 @@ requirements are changed to say so when this engine implements D13.
 | A boundary check cannot be given a purpose or the identifier of a consumed intent | LABEL-26 | T-LABEL-11 | B-060 |
 | A discharge matches by reference and ignores the digest, or is applied to a value it does not name | LABEL-27, LABEL-76 | T-LABEL-11 | B-061, B-062 |
 | A floor check accepts evidence bound to a value when it has no context to validate the binding | LABEL-28, LABEL-74 | T-LABEL-22 | B-063 |
-| A deadline scheduled at or before the current tick stays live until the next tick | LABEL-4, LABEL-64 | T-LABEL-17 | B-064, A-138 |
+| A label remains readable past its deadline until a timer fires | LABEL-4, LABEL-64 | T-LABEL-17 | B-064, A-138 |
 | An interned record can be changed by a caller, or is interned again with a conflicting class | LABEL-61 | T-LABEL-8 | B-066, B-067 |
 | A caller-supplied list bypasses the check that a declared label only tightens | LABEL-53, LABEL-75 | T-LABEL-19, T-LABEL-27 | B-068 |
 | A grant lookup with no resource matches every grant, a check with no time skips expiry, a missing member set accepts every issuer, and a missing baseline defaults to public | LABEL-74 | T-LABEL-22 | B-069, C-095, C-100, B-140 |
@@ -795,8 +814,8 @@ requirements are changed to say so when this engine implements D13.
   fixed schedule faster than a person can is held to the bound. Autorepeat
   and pointer streams are capped. A handler's time has a resolution of one
   second.
-- **T-LABEL-17. Expiry.** A label whose expiry is at or before the current
-  time is refused at the next check, with no timer running. A view over
+- **T-LABEL-17. Expiry.** A label is live at its expiry and refused at the
+  first check after it, with no timer running. A view over
   rows that expire changes when the time bucket does.
 - **T-LABEL-18. One set of authored examples.** While today's runtime is in
   use, the same authored policies run through handlers and derived views on
@@ -949,6 +968,17 @@ requirements are changed to say so when this engine implements D13.
   commits where the handler's act is a release of that value under the
   declared policies, and a gesture on a reviewed surface that names the
   reference, with no such release, leaves it refused.
+- **T-LABEL-35. Describing an instance.** Resolve the label identifier
+  returned for a root and a confidential child to each one's existence
+  label. A viewer who may read only the root gets `NotFound` for the
+  child, with no entry for it.
+- **T-LABEL-36. Prompt bindings.** Accept each role at its own slot. Refuse
+  a different role, missing capture, substituted metadata or label, weaker
+  destination and unmet integrity floor. Canonicalize duplicate influences
+  and drop even identical influences on a join.
+- **T-LABEL-37. Ingest origins.** Check channel, URL, pinned fetch and tool
+  receipts against the admitted bytes and audience. Refuse malformed
+  origins and unauthenticated claims. A URL receipt cannot satisfy a pin.
 
 ## Interfaces to other modules
 
@@ -1098,6 +1128,8 @@ proposed.
 | A strict read and a withheld row outside its window | Whether a strict read is refused for a withheld row that no window of the result would show is not stated, and the answer decides what a refusal reveals |
 | What each row mode reveals | §8.17 has to state, for each mode, what a less-cleared viewer learns and who may declare the mode on which data |
 | An atom the engine classifies differently from the registry | Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under LABEL-15, and the difference between the two runtimes is a finding under LABEL-18. |
+| Binding a prompt slot | LABEL-101 proposes the evidence that binds a role to one capture and the lifetime of its influence. The specification has to settle which fields and checks are required. |
+| Admission by origin | LABEL-102 extends the ingest row above. The confidentiality added by each origin and the distinct claims of URL and tool receipts need a ruling. |
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |
 | The acting principal of a sent event | CORE-102 runs an event one handler sends to another instance's verb as the principal of the event that caused it, with the sender's plan counted in its integrity. The specification has to say whose authority a sent event carries. |
 | The labels of a text field's version, its anchors, and presence in it | LABEL-95 gives an anchor's offset the join of its writer's label and the text field's label, gives the version the field's label, and releases carets only to sessions that may read the field. The specification has to state what a position in a labeled text reveals. |
@@ -1108,7 +1140,7 @@ proposed.
 | The parts of an outcome delivered under separate labels | [CALL-15](20-invocation-and-outcomes.md#what-the-sender-is-shown) gives the disposition, the result, and each minted identifier a label of its own. That the disposition's label is the branch label, and not its join with the result's, is an inference from LABEL-30. |
 | What the sender of an undisclosed outcome learns | CALL-16 tells the sender that its event settled. Every admitted event settles, so the fact depends on no data, but when it settles is a timing the sender observes. |
 | An outcome delivered after the sender's access changed | CALL-21 checks delivery at each sending against the sender's access at that time. The specification does not say whether a result's label is fixed at commit or evaluated again at delivery. |
-| Who may read an instance's interface | [READ-6](19-interface-and-reads.md#describing) gives the names and types an instance exports to whoever may receive its plan and may read its existence. The specification rules on values and existence, and not on interface metadata. |
+| Who may read an instance's interface | [READ-6](19-interface-and-reads.md#describing) gives the names and types an instance exports to whoever may receive its plan and may read its existence. LABEL-100 proposes the existence label for this observation (T-LABEL-35). The specification leaves the label of interface metadata open. |
 | The server's listings as row-set reads | [READ-15 and READ-16](19-interface-and-reads.md#what-reading-reveals) apply §8.17 to every view that lists things, and return no count, cursor, or order that depends on unreadable rows. That the rule covers the server's own listings, and what the mark "more rows follow" may reveal, has to be confirmed. |
 | A name readable by every reader of a space | [ADDR-17](18-addresses.md#resolution) makes a bound name, and the identifier it is bound to, readable by every reader. A name says that an entity exists, so binding one releases that fact. |
 | One result for everything not found | [ADDR-15](18-addresses.md#resolution) and [SPACE-23](21-spaces-and-membership.md#the-end-of-a-space) give a deleted space the result a missing one gets, for every principal. §8.2.7 requires one normalized outcome and does not say that a former member is included. |
@@ -1126,7 +1158,9 @@ proposed.
 | The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |
 | A profile that acts as itself | IDENT-11 and IDENT-12 let a person open a session as a profile through the profile's control statement, with no access of the person's. Not stated. |
 | The acting principal, the integrity, and the access of an agent's session | [IDENT-13 to IDENT-16](22-identity-and-delegation.md#acting-for-a-principal) make the issuer the acting principal, give the agent's writes the issuer's integrity with a record of the delegate, and give the session the issuer's access narrowed by the delegation's scope. §13.13.19.7 lets an agent act only under a person's job intent. |
+| Comparing hidden atoms across sessions | [CLIENT-20 and CLIENT-89](09-client-and-rendering.md#the-protocol) scope a commitment to one issuer on one deployment. The question is which comparisons of hidden label metadata §4.6.4 permits. |
 | A bound on reads that a session states for itself | IDENT-17 has the server apply it. Not stated. |
+| An agent writes after stating a read bound | [IDENT-26](22-identity-and-delegation.md#acting-for-a-principal) proposes the stated bound as a confidentiality floor on every event argument. The specification leaves this floor open. |
 | When a revoked delegation stops | IDENT-20 and IDENT-21 stop it at the next use on the server that holds the revocation and within the lease on another. This joins the parked row on a mirror held under a lease. |
 | An invitation addressed to a principal | [SHARE-3](23-sharing-and-invitations.md#an-invitation) and [SHARE-9](23-sharing-and-invitations.md#redemption) make it a grant of membership to a named principal, consumed once in the redeeming transaction, with the redemption taken as the invitee's consent. §4.3.5 defines single-use grants and no grant of membership. |
 | An invitation redeemed by a secret | [SHARE-4](23-sharing-and-invitations.md#an-invitation) binds the first principals that present a secret. §4.3.5 requires a principal as a grant's audience, and §8.2 says that knowing a string is not evidence. Behind `invitation_by_secret`. |

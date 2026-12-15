@@ -100,8 +100,13 @@ something others depend on. Each is confirmed by the owner before it runs.
   switch. The patterns that were not rewritten, the originals of those
   that were, M11.4's transition tool, and the transition checker in
   `base/pattern-compiler/` (PLAN-86) are removed here, which leaves the
-  plain-evaluation harness as that package's content, and the rewrites
-  move into `patterns/`. `deno task check-dependency-direction`,
+  plain-evaluation harness as that package's content.
+- **Names at cutover.** Merging `compiled-row/v2` selects the Rust `cf`
+  binary through `bin/cf`, with `CF_*` settings and `~/.cf/` state.
+  The shell serves Home at `/`, invitations at `/join` and canonical
+  addresses as single path components. The active tree is `patterns/`.
+  Keep `patterns-legacy/` as read-only porting material outside live gates.
+- **Checks.** `deno task check-dependency-direction`,
   `deno task check-package-cycles`, and `deno task check-unused-deps` hold
   after each.
 
