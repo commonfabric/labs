@@ -1,130 +1,25 @@
 {
-  "id": "req_3",
-  "method": "turn.start",
+  "id": "req_2",
+  "method": "session.open",
   "params": {
-    "session": "ses_7f3a",
-    "parts": [
-      {
-        "role": "direct-command",
-        "text": "Order two sourdough loaves for Friday.",
-        "label": {
-          "confidentiality": [
-            [
-              {
-                "user": "did:key:z6MkAda"
-              }
-            ]
-          ],
-          "integrity": [
-            {
-              "authored_by": {
-                "sender": "did:key:z6MkAda"
-              }
-            }
-          ]
-        },
-        "evidence": {
-          "source": "prompt",
-          "influence": {
-            "role": "direct-command",
-            "kernel_name": "harness",
-            "surface": "console",
-            "subject": "did:key:z6MkAda",
-            "event_id": null,
-            "slot_digest": [
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17,
-              17
-            ],
-            "value_digest": [
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34
-            ],
-            "snapshot_digest": null,
-            "target_path": null
-          },
-          "label": {
-            "confidentiality": [
-              [
-                {
-                  "user": "did:key:z6MkAda"
-                }
-              ]
-            ],
-            "integrity": [
-              {
-                "authored_by": {
-                  "sender": "did:key:z6MkAda"
-                }
-              }
-            ]
-          }
-        }
-      },
-      {
-        "role": "context",
-        "text": "The shop closes at 18:00 on Fridays."
-      }
-    ],
-    "idempotency_key": "turn-4412-1"
+    "profile": {
+      "name": "assistant"
+    },
+    "idempotency_key": "open-4412",
+    "credential_owner": "bakery-operations",
+    "attribution": {
+      "invoker": "service",
+      "session": "web-4412",
+      "principal": "host-3",
+      "command": "serve",
+      "ci": "actions:build:1182",
+      "dispatch": "interactive",
+      "agent": "none",
+      "service": "bakery-web"
+    },
+    "caller": {
+      "ticket": 4412,
+      "shop": "north"
+    }
   }
 }

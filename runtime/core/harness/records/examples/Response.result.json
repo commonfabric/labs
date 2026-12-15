@@ -1,7 +1,33 @@
 {
-  "id": "req_3",
+  "id": "req_2",
   "result": {
-    "turn": "turn_1",
-    "run": "run_1"
+    "session": {
+      "session": "ses_7f3a",
+      "status": "open",
+      "opened": 1797238800000,
+      "profile": "assistant",
+      "ceiling": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": []
+      },
+      "mode": "enforce-strict",
+      "reduced_assurance": [
+        {
+          "reason": "unvouched-provider",
+          "provider": "bakery"
+        }
+      ],
+      "caller": {
+        "ticket": 4412,
+        "shop": "north"
+      },
+      "next_position": 1
+    }
   }
 }

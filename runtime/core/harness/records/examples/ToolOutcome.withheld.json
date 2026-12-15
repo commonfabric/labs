@@ -1,6 +1,7 @@
 {
   "disposition": {
-    "state": "withheld"
+    "state": "withheld",
+    "class": "above-ceiling"
   },
   "raw": {
     "inline": {

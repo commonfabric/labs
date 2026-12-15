@@ -5,13 +5,17 @@
 
 mod support;
 
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs,
+    path::PathBuf,
+};
 
 use commonfabric_core_kernel as kernel;
 use harness_records::{
-    BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, INDEX_FILE, Label, METHODS, Message, Profile,
-    PromptEvidence, PromptRole, RECORDS, Request, Snapshot, bundle, index, label::KERNEL_FORMS,
-    reencode,
+    BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, Event, INDEX_FILE, Label, METHODS, Message,
+    Profile, PromptEvidence, PromptRole, RECORDS, Request, SentEvent, ShownEvent, Snapshot,
+    WithheldEvent, bundle, index, label::KERNEL_FORMS, reencode,
 };
 use serde_json::{Value, json};
 use support::{Marks, Validator};
@@ -695,4 +699,300 @@ fn t_run_7_a_callers_record_keeps_its_bytes_and_its_bound() {
 
     let refused = text.replace(record, "[1, 2]");
     assert!(serde_json::from_str::<Snapshot>(&refused).is_err());
+}
+
+//
+// What a caller is sent (RUN-10, T-RUN-6)
+//
+
+/// The stored events of the examples.
+fn stored_events() -> Vec<(String, Value)> {
+    examples()
+        .into_iter()
+        .filter(|(schema, _, _)| schema == "Event")
+        .map(|(_, file, text)| (file, serde_json::from_str(&text).unwrap()))
+        .collect()
+}
+
+/// Removes every member named in `names` from `value` and from everything
+/// inside it.
+fn without_members(value: &mut Value, names: &[&str]) {
+    match value {
+        Value::Object(object) => {
+            object.retain(|name, _| !names.contains(&name.as_str()));
+            object
+                .values_mut()
+                .for_each(|member| without_members(member, names));
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| without_members(item, names)),
+        _ => {}
+    }
+}
+
+#[test]
+fn t_run_6_a_sent_event_is_the_stored_event_without_what_a_caller_is_never_sent() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    let mut kinds = HashSet::new();
+    for (file, document) in stored_events() {
+        let event: Event = serde_json::from_value(document.clone()).unwrap();
+        kinds.insert(event.body.kind());
+
+        // The members the stored record has and the sent one lacks: the
+        // labels, each raw record, how a resource is found, and the stamps
+        // of the event and of a report in it.
+        let mut expected = document.clone();
+        without_members(&mut expected, &["raw", "labels", "locator"]);
+        expected.as_object_mut().unwrap().remove("schema");
+        if let Some(report) = expected.pointer_mut("/body/report") {
+            report.as_object_mut().unwrap().remove("schema");
+        }
+        let sent = serde_json::to_value(SentEvent::Shown(Box::new(ShownEvent::from(&event))));
+        let sent = sent.unwrap();
+        assert_eq!(sent, expected, "{file}");
+        validator
+            .check("SentEvent", &sent)
+            .unwrap_or_else(|refusal| panic!("{file} as a sent event: {refusal}"));
+
+        // A sent event read from the stored one's text drops the same
+        // members, because its type has nowhere to keep them.
+        let read: SentEvent = serde_json::from_value(document.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), expected, "{file}");
+
+        let withheld = serde_json::to_value(SentEvent::Withheld(WithheldEvent::from(&event)));
+        let withheld = withheld.unwrap();
+        validator.check("WithheldEvent", &withheld).unwrap();
+        let members: BTreeSet<&str> = withheld
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let allowed = BTreeSet::from([
+            "id", "session", "position", "time", "turn", "run", "kind", "withheld",
+        ]);
+        assert!(members.is_subset(&allowed), "{file}: {members:?}");
+        assert_eq!(withheld["kind"], document["kind"], "{file}");
+    }
+    assert_eq!(
+        kinds.len(),
+        17,
+        "the examples hold a stored event of every kind"
+    );
+}
+
+/// The names of the definitions `roots` reach through references.
+fn reachable(bundle: &Value, roots: &[&str]) -> BTreeSet<String> {
+    fn references(schema: &Value, found: &mut Vec<String>) {
+        match schema {
+            Value::Object(object) => {
+                for (keyword, value) in object {
+                    match value.as_str() {
+                        Some(reference) if keyword == "$ref" => {
+                            found.push(reference.strip_prefix("#/$defs/").unwrap().to_string());
+                        }
+                        _ => references(value, found),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| references(item, found)),
+            _ => {}
+        }
+    }
+
+    let mut reached = BTreeSet::new();
+    let mut pending: Vec<String> = roots.iter().map(|root| root.to_string()).collect();
+    while let Some(name) = pending.pop() {
+        let definition = bundle["$defs"]
+            .get(&name)
+            .unwrap_or_else(|| panic!("the bundle has no definition {name}"));
+        if reached.insert(name) {
+            references(definition, &mut pending);
+        }
+    }
+    reached
+}
+
+/// Every place in the definitions `names` that holds a label, as
+/// `Definition.member`, and every name of a member of those definitions.
+fn label_positions(bundle: &Value, names: &BTreeSet<String>) -> (Vec<String>, BTreeSet<String>) {
+    fn walk(schema: &Value, place: &str, labels: &mut Vec<String>, members: &mut BTreeSet<String>) {
+        match schema {
+            Value::Object(object) => {
+                if object
+                    .get("$ref")
+                    .is_some_and(|reference| reference == "#/$defs/Label")
+                {
+                    labels.push(place.to_string());
+                }
+                for (keyword, value) in object {
+                    if keyword == "properties" {
+                        for (name, member) in value.as_object().unwrap() {
+                            members.insert(name.clone());
+                            walk(member, &format!("{place}.{name}"), labels, members);
+                        }
+                    } else {
+                        walk(value, place, labels, members);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                items
+                    .iter()
+                    .for_each(|item| walk(item, place, labels, members));
+            }
+            _ => {}
+        }
+    }
+
+    let (mut labels, mut members) = (Vec::new(), BTreeSet::new());
+    for name in names {
+        // A label's own parts are not places that hold a label.
+        if !KERNEL_FORMS.contains(&name.as_str()) && name != "Label" {
+            walk(&bundle["$defs"][name], name, &mut labels, &mut members);
+        }
+    }
+    labels.sort();
+    labels.dedup();
+    (labels, members)
+}
+
+/// The definitions of records that only the store and an export hold.
+const STORED_ONLY: &[&str] = &[
+    "HandleTable",
+    "HandleEntry",
+    "HeldValue",
+    "Referent",
+    "Content",
+    "Event",
+    "EventLabels",
+    "RecordedPart",
+    "RecordedPartRaw",
+    "ModelMessage",
+    "ModelMessageRaw",
+    "ToolCallOutcome",
+    "ToolCallRecord",
+    "ToolCallRaw",
+    "ToolOutcome",
+    "Decision",
+    "DecisionBasis",
+    "ComparedLabel",
+    "TerminalReport",
+    "CallResource",
+    "Resource",
+    "Snapshot",
+    "TranscriptEntry",
+    "UsageLedger",
+];
+
+#[test]
+fn t_run_6_no_message_of_the_control_protocol_can_hold_what_an_export_alone_holds() {
+    let bundle = committed(BUNDLE_FILE);
+    let index = committed(INDEX_FILE);
+    let methods = index["methods"].as_array().unwrap();
+
+    // What the harness sends: the result of every method apart from
+    // `export`, an event, a notice, and an error.
+    let mut sent = vec!["EventFrame", "NoticeFrame", "ProtocolError"];
+    sent.extend(
+        methods
+            .iter()
+            .filter(|method| method["name"] != "export")
+            .map(|method| method["result"].as_str().unwrap()),
+    );
+    let sent = reachable(&bundle, &sent);
+    // What a caller sends: the parameters of every method.
+    let params: Vec<&str> = methods
+        .iter()
+        .map(|method| method["params"].as_str().unwrap())
+        .collect();
+    let asked = reachable(&bundle, &params);
+
+    for name in STORED_ONLY {
+        assert!(
+            bundle["$defs"].get(name).is_some(),
+            "{name} is not a definition"
+        );
+        assert!(
+            !sent.contains(*name),
+            "a message the harness sends can hold a `{name}`"
+        );
+        assert!(!asked.contains(*name), "a request can hold a `{name}`");
+    }
+    // Nothing the harness sends can hold a profile, and so none can hold a
+    // mount, how a tool endpoint is reached, or a secret.
+    for name in [
+        "Profile",
+        "Mount",
+        "ToolEndpoint",
+        "EndpointAddress",
+        "Secret",
+        "PromptEvidence",
+    ] {
+        assert!(
+            !sent.contains(name),
+            "a message the harness sends can hold a `{name}`"
+        );
+    }
+
+    let (sent_labels, sent_members) = label_positions(&bundle, &sent);
+    let (asked_labels, asked_members) = label_positions(&bundle, &asked);
+    for member in ["raw", "labels", "locator", "identity", "held", "entries"] {
+        assert!(
+            !sent_members.contains(member),
+            "a message the harness sends has `{member}`"
+        );
+        assert!(!asked_members.contains(member), "a request has `{member}`");
+    }
+
+    // The one label the harness sends is the session's ceiling (RUN-10).
+    assert_eq!(sent_labels, ["SessionState.ceiling"]);
+    // The labels a caller sends are its own: those of its prompt parts, the
+    // ceiling it follows or reads with, and those of a profile it sends
+    // whole, which states the session's ceiling.
+    assert_eq!(
+        asked_labels,
+        [
+            "EventsFollowParams.ceiling",
+            "EventsReadParams.ceiling",
+            "Mount.label",
+            "Profile.ceiling",
+            "PromptEvidence.label",
+            "PromptPart.label",
+            "ProviderEntry.default_label",
+        ],
+    );
+}
+
+#[test]
+fn t_run_6_a_sent_report_cannot_say_how_a_resource_is_found() {
+    let bundle = committed(BUNDLE_FILE);
+    let reached = reachable(&bundle, &["SentEvent", "SentReport", "SessionResult"]);
+    assert!(reached.contains("SentResource"));
+    assert!(!reached.contains("Resource") && !reached.contains("CallResource"));
+    let (_, members) = label_positions(&bundle, &reached);
+    assert!(!members.contains("locator"));
+
+    // The stored report of the examples names a locator, and the same report
+    // as a caller is sent it does not.
+    let (_, stored) = stored_events()
+        .into_iter()
+        .find(|(_, event)| {
+            event
+                .pointer("/body/report/resources/0/resource/locator")
+                .is_some()
+        })
+        .expect("an example report names a resource");
+    let event: Event = serde_json::from_value(stored).unwrap();
+    let sent = serde_json::to_value(ShownEvent::from(&event)).unwrap();
+    let resource = &sent["body"]["report"]["resources"][0]["resource"];
+    let members: Vec<&str> = resource
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(members, ["kind", "removal", "retention"]);
 }

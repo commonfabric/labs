@@ -147,6 +147,10 @@ pub struct CallContext {
     /// The evidence of the turn's direct commands.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<PromptEvidence>,
+    /// In a child, the `delegate` call of the parent's run that started it
+    /// (AGENT-55). Absent outside a child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<CallId>,
     /// When the call is to have an outcome.
     pub deadline: Timestamp,
 }
@@ -182,8 +186,7 @@ pub enum Disposition {
     /// The outcome's content may not be shown to the model.
     Withheld {
         /// The class the model is shown with the fixed text (AGENT-27).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        class: Option<Class>,
+        class: Class,
     },
     /// The call has no outcome yet.
     Pending {

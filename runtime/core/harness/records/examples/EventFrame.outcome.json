@@ -1,9 +1,6 @@
 {
+  "follow": "req_4",
   "event": {
-    "schema": {
-      "name": "Event",
-      "revision": 1
-    },
     "id": "evt_0010",
     "session": "ses_7f3a",
     "position": 10,

@@ -1,9 +1,8 @@
-//! Stored events, what a caller is sent of them, and notices (RUN-8 to
-//! RUN-10).
+//! Stored events and notices (RUN-8 to RUN-10). `sent` holds what a caller
+//! is sent of a stored event.
 
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-use std::borrow::Cow;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ids::{
@@ -249,12 +248,9 @@ pub struct EventLabels {
     pub conversation: Label,
 }
 
-/// A stored event of a session (RUN-8, RUN-9, AGENT-45).
-///
-/// A caller is sent the same record without its `labels` and without the
-/// `raw` member of anything in its body: what the model was shown, and never
-/// the raw record of a tool's output, an address, or what a decision was
-/// made on (RUN-10).
+/// A stored event of a session (RUN-8, RUN-9, AGENT-45). It is in the store
+/// and in an export. A caller is sent a `SentEvent`, which has no member for
+/// a label, for a raw record, or for what a decision was made on (RUN-10).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Event {
     /// The record's schema.
@@ -280,80 +276,6 @@ pub struct Event {
     /// in an export, and are never sent to a caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<EventLabels>,
-}
-
-//
-// What a caller is sent
-//
-
-/// The mark of an event whose content is withheld. It is written `true`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Withheld;
-
-impl Serialize for Withheld {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bool(true)
-    }
-}
-
-impl<'de> Deserialize<'de> for Withheld {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if bool::deserialize(deserializer)? {
-            Ok(Self)
-        } else {
-            Err(D::Error::custom(
-                "`withheld` is written `true` or is absent",
-            ))
-        }
-    }
-}
-
-impl JsonSchema for Withheld {
-    fn inline_schema() -> bool {
-        true
-    }
-
-    fn schema_name() -> Cow<'static, str> {
-        "Withheld".into()
-    }
-
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({ "type": "boolean", "const": true })
-    }
-}
-
-/// An event whose label is above the ceiling of the caller it is sent to:
-/// its kind and its position, and nothing of its content (RUN-10).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct WithheldEvent {
-    /// The event's identifier.
-    pub id: EventId,
-    /// The session.
-    pub session: SessionId,
-    /// The event's position.
-    pub position: u64,
-    /// When the event was recorded.
-    pub time: Timestamp,
-    /// The turn the event belongs to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn: Option<TurnId>,
-    /// The run the event belongs to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run: Option<RunId>,
-    /// The event's kind.
-    pub kind: EventKind,
-    /// The mark that the content is withheld.
-    pub withheld: Withheld,
-}
-
-/// A stored event as a caller is sent it (RUN-10).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum SentEvent {
-    /// The event, without its labels and its raw members.
-    Shown(Box<Event>),
-    /// The event's kind and position alone.
-    Withheld(WithheldEvent),
 }
 
 //

@@ -1,0 +1,19 @@
+{
+  "session": {
+    "session": "ses_91c2",
+    "status": "closed",
+    "opened": 1797238840000,
+    "profile": "research",
+    "ceiling": {
+      "confidentiality": [],
+      "integrity": []
+    },
+    "mode": "observe",
+    "parent": {
+      "session": "ses_7f3a",
+      "run": "run_1",
+      "call": "run_1:resp_3:0"
+    },
+    "next_position": 9
+  }
+}

@@ -477,6 +477,17 @@
           "$ref": "#/$defs/Timestamp",
           "description": "When the call is to have an outcome."
         },
+        "delegate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CallId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "In a child, the `delegate` call of the parent's run that started it (AGENT-55). Absent outside a child."
+        },
         "evidence": {
           "description": "The evidence of the turn's direct commands.",
           "items": {
@@ -861,6 +872,50 @@
         "label"
       ],
       "type": "object"
+    },
+    "ConnectParams": {
+      "description": "The parameters of `connect`.",
+      "properties": {
+        "keys": {
+          "description": "The keys of the sessions the connection asks to see: the idempotency keys those sessions were opened with.",
+          "items": {
+            "$ref": "#/$defs/IdempotencyKey"
+          },
+          "type": "array"
+        },
+        "secret": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectionSecret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The secret `serve` wrote beside its socket. A caller on standard input and output is the process that started the harness and presents none."
+        }
+      },
+      "type": "object"
+    },
+    "ConnectResult": {
+      "description": "The result of `connect`.",
+      "properties": {
+        "sessions": {
+          "description": "The sessions the presented keys named, which the connection now sees. A key that named no session is not listed.",
+          "items": {
+            "$ref": "#/$defs/KeyedSession"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sessions"
+      ],
+      "type": "object"
+    },
+    "ConnectionSecret": {
+      "description": "The secret a connection presents (RUN-12).",
+      "type": "string"
     },
     "Content": {
       "description": "Content that is either in the record or in a file beside the store (AGENT-48).",
@@ -1295,14 +1350,7 @@
           "description": "The outcome's content may not be shown to the model.",
           "properties": {
             "class": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Class"
-                },
-                {
-                  "type": "null"
-                }
-              ],
+              "$ref": "#/$defs/Class",
               "description": "The class the model is shown with the fixed text (AGENT-27)."
             },
             "state": {
@@ -1311,7 +1359,8 @@
             }
           },
           "required": [
-            "state"
+            "state",
+            "class"
           ],
           "type": "object"
         },
@@ -1430,7 +1479,7 @@
       ]
     },
     "Event": {
-      "description": "A stored event of a session (RUN-8, RUN-9, AGENT-45).\n\nA caller is sent the same record without its `labels` and without the `raw` member of anything in its body: what the model was shown, and never the raw record of a tool's output, an address, or what a decision was made on (RUN-10).",
+      "description": "A stored event of a session (RUN-8, RUN-9, AGENT-45). It is in the store and in an export. A caller is sent a `SentEvent`, which has no member for a label, for a raw record, or for what a decision was made on (RUN-10).",
       "oneOf": [
         {
           "description": "A session opened.",
@@ -1804,14 +1853,19 @@
       "type": "object"
     },
     "EventFrame": {
-      "description": "The message that carries a stored event to a caller.",
+      "description": "The message that carries a stored event to a caller that follows.",
       "properties": {
         "event": {
           "$ref": "#/$defs/SentEvent",
           "description": "The event."
+        },
+        "follow": {
+          "$ref": "#/$defs/RequestId",
+          "description": "The `events.follow` request the event is sent for."
         }
       },
       "required": [
+        "follow",
         "event"
       ],
       "type": "object"
@@ -1966,18 +2020,7 @@
       "type": "object"
     },
     "EventsFollowResult": {
-      "description": "The result of `events.follow`.",
-      "properties": {
-        "next": {
-          "description": "The position after the last event sent.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "next"
-      ],
+      "description": "The result of `events.follow`: the follow started. Each event and each notice sent for it names the request, and `events.stop` ends it.",
       "type": "object"
     },
     "EventsReadParams": {
@@ -2039,6 +2082,34 @@
       },
       "required": [
         "events",
+        "next"
+      ],
+      "type": "object"
+    },
+    "EventsStopParams": {
+      "description": "The parameters of `events.stop`.",
+      "properties": {
+        "follow": {
+          "$ref": "#/$defs/RequestId",
+          "description": "The `events.follow` request whose follow ends."
+        }
+      },
+      "required": [
+        "follow"
+      ],
+      "type": "object"
+    },
+    "EventsStopResult": {
+      "description": "The result of `events.stop`. No event of the follow is sent after it.",
+      "properties": {
+        "next": {
+          "description": "The position after the last event the follow sent, which a later `events.follow` states as `from` to go on.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
         "next"
       ],
       "type": "object"
@@ -2627,6 +2698,24 @@
           "type": "object"
         }
       ]
+    },
+    "KeyedSession": {
+      "description": "A session that a key of `connect` named.",
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/IdempotencyKey",
+          "description": "The key."
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId",
+          "description": "The session that was opened with it."
+        }
+      },
+      "required": [
+        "key",
+        "session"
+      ],
+      "type": "object"
     },
     "Label": {
       "additionalProperties": false,
@@ -3299,14 +3388,19 @@
       "type": "object"
     },
     "NoticeFrame": {
-      "description": "The message that carries a notice to a caller.",
+      "description": "The message that carries a notice to a caller that follows.",
       "properties": {
+        "follow": {
+          "$ref": "#/$defs/RequestId",
+          "description": "The `events.follow` request the notice is sent for."
+        },
         "notice": {
           "$ref": "#/$defs/Notice",
           "description": "The notice."
         }
       },
       "required": [
+        "follow",
         "notice"
       ],
       "type": "object"
@@ -4302,6 +4396,17 @@
         {
           "properties": {
             "method": {
+              "const": "connect",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/$defs/ConnectParams"
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {
               "const": "describe",
               "type": "string"
             },
@@ -4406,6 +4511,17 @@
             },
             "params": {
               "$ref": "#/$defs/EventsFollowParams"
+            }
+          }
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "events.stop",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/$defs/EventsStopParams"
             }
           }
         },
@@ -4596,9 +4712,9 @@
           "type": "array"
         },
         "parts": {
-          "description": "The turn's prompt parts, as a caller is sent them.",
+          "description": "The turn's prompt parts.",
           "items": {
-            "$ref": "#/$defs/RecordedPart"
+            "$ref": "#/$defs/SentPart"
           },
           "type": "array"
         },
@@ -4927,11 +5043,63 @@
         }
       ]
     },
+    "SentCallResource": {
+      "description": "A resource one of a run's outcomes named, with the call that named it, as a caller is sent it.",
+      "properties": {
+        "call": {
+          "$ref": "#/$defs/CallId",
+          "description": "The call whose outcome named the resource."
+        },
+        "resource": {
+          "$ref": "#/$defs/SentResource",
+          "description": "The resource."
+        }
+      },
+      "required": [
+        "call",
+        "resource"
+      ],
+      "type": "object"
+    },
+    "SentDecision": {
+      "description": "A decision as a caller is sent it: what was decided, and not what it was decided on (AGENT-34).",
+      "properties": {
+        "check": {
+          "$ref": "#/$defs/Check",
+          "description": "Which check decided."
+        },
+        "class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Class"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The class of a refusal or of a withholding."
+        },
+        "subject": {
+          "$ref": "#/$defs/Subject",
+          "description": "What it decided about."
+        },
+        "verdict": {
+          "$ref": "#/$defs/Verdict",
+          "description": "What it decided."
+        }
+      },
+      "required": [
+        "check",
+        "subject",
+        "verdict"
+      ],
+      "type": "object"
+    },
     "SentEvent": {
       "anyOf": [
         {
-          "$ref": "#/$defs/Event",
-          "description": "The event, without its labels and its raw members."
+          "$ref": "#/$defs/ShownEvent",
+          "description": "The event with what the model was shown."
         },
         {
           "$ref": "#/$defs/WithheldEvent",
@@ -4939,6 +5107,306 @@
         }
       ],
       "description": "A stored event as a caller is sent it (RUN-10)."
+    },
+    "SentModelMessage": {
+      "description": "A complete message of a model as a caller is sent it: its text, and a summary of the input of each tool call.",
+      "properties": {
+        "attempt": {
+          "$ref": "#/$defs/AttemptId",
+          "description": "The attempt that returned it."
+        },
+        "calls": {
+          "description": "The tool calls, in the order the response gives.",
+          "items": {
+            "$ref": "#/$defs/ModelCall"
+          },
+          "type": "array"
+        },
+        "response": {
+          "$ref": "#/$defs/ResponseId",
+          "description": "The response's identifier."
+        },
+        "text": {
+          "description": "The message's text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "response",
+        "attempt"
+      ],
+      "type": "object"
+    },
+    "SentPart": {
+      "description": "One part of a prompt as a caller is sent it: the role the loop gave it, and its text.",
+      "properties": {
+        "role": {
+          "$ref": "#/$defs/PromptRole",
+          "description": "The role the loop gave the part."
+        },
+        "text": {
+          "description": "The part's text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "text"
+      ],
+      "type": "object"
+    },
+    "SentReport": {
+      "description": "The terminal report of a run as a caller is sent it (RUN-10). It names each resource by its kind, how long it is kept, and how it is removed.",
+      "properties": {
+        "children": {
+          "description": "The run's children.",
+          "items": {
+            "$ref": "#/$defs/ChildRecord"
+          },
+          "type": "array"
+        },
+        "ended": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the run reached its terminal state."
+        },
+        "mode": {
+          "$ref": "#/$defs/EnforcementMode",
+          "description": "The session's enforcement mode (AGENT-33)."
+        },
+        "outcome": {
+          "$ref": "#/$defs/RunOutcome",
+          "description": "How the run ended."
+        },
+        "reduced_assurance": {
+          "description": "Each way in which the session ran with reduced assurance (RUN-24).",
+          "items": {
+            "$ref": "#/$defs/ReducedAssurance"
+          },
+          "type": "array"
+        },
+        "resources": {
+          "description": "Every resource the run's outcomes named (TOOL-6).",
+          "items": {
+            "$ref": "#/$defs/SentCallResource"
+          },
+          "type": "array"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId",
+          "description": "The run."
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId",
+          "description": "The session."
+        },
+        "started": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the run was created."
+        },
+        "turn": {
+          "$ref": "#/$defs/TurnId",
+          "description": "The turn."
+        },
+        "usage": {
+          "$ref": "#/$defs/RunUsage",
+          "description": "The run's usage, without its children and with them."
+        }
+      },
+      "required": [
+        "session",
+        "turn",
+        "run",
+        "outcome",
+        "started",
+        "ended",
+        "mode",
+        "usage"
+      ],
+      "type": "object"
+    },
+    "SentResource": {
+      "description": "A resource as a caller is sent it: its kind, how long it is kept, and how it is removed, and not how it is found (RUN-10).",
+      "properties": {
+        "kind": {
+          "description": "The kind of resource.",
+          "type": "string"
+        },
+        "removal": {
+          "description": "How it is removed.",
+          "type": "string"
+        },
+        "retention": {
+          "description": "How long it is kept.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "retention",
+        "removal"
+      ],
+      "type": "object"
+    },
+    "SentRunEnded": {
+      "description": "The body of the event that a run reached a terminal state, as a caller is sent it.",
+      "properties": {
+        "report": {
+          "$ref": "#/$defs/SentReport",
+          "description": "The run's terminal report."
+        }
+      },
+      "required": [
+        "report"
+      ],
+      "type": "object"
+    },
+    "SentToolCall": {
+      "description": "The record of a tool call as a caller is sent it (AGENT-51): what the model was shown of the outcome, and what was decided about the call.",
+      "properties": {
+        "call": {
+          "$ref": "#/$defs/CallId",
+          "description": "The call's identifier."
+        },
+        "decisions": {
+          "description": "What the gate and the check of the outcome's label decided.",
+          "items": {
+            "$ref": "#/$defs/SentDecision"
+          },
+          "type": "array"
+        },
+        "delegate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CallId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The `delegate` call of the parent's run that started this run, for a call of a child that is not a read (AGENT-55)."
+        },
+        "effect": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffectClass"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The effect class of the call, where the session has the tool."
+        },
+        "ended": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the call ended."
+        },
+        "input": {
+          "$ref": "#/$defs/InputSummary",
+          "description": "A summary of the input."
+        },
+        "ordinal": {
+          "description": "The call's ordinal in the response, counted from 0.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outcome": {
+          "$ref": "#/$defs/ShownOutcome",
+          "description": "The outcome as the model was shown it."
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The provider of the tool, where the session has the tool."
+        },
+        "response": {
+          "$ref": "#/$defs/ResponseId",
+          "description": "The response that made the call."
+        },
+        "started": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the call started."
+        },
+        "tool": {
+          "description": "The tool's name, as the model wrote it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "call",
+        "response",
+        "ordinal",
+        "tool",
+        "input",
+        "outcome",
+        "started",
+        "ended"
+      ],
+      "type": "object"
+    },
+    "SentToolCallOutcome": {
+      "description": "The body of the event that a tool call has an outcome, as a caller is sent it.",
+      "properties": {
+        "record": {
+          "$ref": "#/$defs/SentToolCall",
+          "description": "The record of the call."
+        }
+      },
+      "required": [
+        "record"
+      ],
+      "type": "object"
+    },
+    "SentTurnMessage": {
+      "description": "The body of the event that prompt parts were added to a run in flight, as a caller is sent it.",
+      "properties": {
+        "parts": {
+          "description": "The parts.",
+          "items": {
+            "$ref": "#/$defs/SentPart"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "parts"
+      ],
+      "type": "object"
+    },
+    "SentTurnStarted": {
+      "description": "The body of the event that a turn started, as a caller is sent it.",
+      "properties": {
+        "parts": {
+          "description": "The turn's prompt parts.",
+          "items": {
+            "$ref": "#/$defs/SentPart"
+          },
+          "type": "array"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId",
+          "description": "The run that executes it."
+        },
+        "turn": {
+          "$ref": "#/$defs/TurnId",
+          "description": "The turn."
+        }
+      },
+      "required": [
+        "turn",
+        "run",
+        "parts"
+      ],
+      "type": "object"
     },
     "SessionClosed": {
       "description": "The body of the event that a session closed. It is the last event of a session.",
@@ -5110,13 +5578,65 @@
       "type": "object"
     },
     "SessionState": {
-      "description": "A session's state (RUN-7).",
+      "description": "A session's state (RUN-7). It holds the session's ceiling and no other label, and nothing else of the snapshot that an export alone holds: no profile, no mount, no credential, and no secret (RUN-10).",
       "properties": {
+        "caller": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CallerRecord"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The caller's record the session was opened with."
+        },
+        "ceiling": {
+          "$ref": "#/$defs/Label",
+          "description": "The session's ceiling, which its profile states."
+        },
+        "mode": {
+          "$ref": "#/$defs/EnforcementMode",
+          "description": "The session's enforcement mode."
+        },
         "next_position": {
           "description": "The position the session's next event takes.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "opened": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When it was opened."
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ParentRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The run that started the session, for a child."
+        },
+        "profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProfileName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The name of its profile, where it was opened from a named one."
+        },
+        "reduced_assurance": {
+          "description": "Each way in which the session runs with reduced assurance (RUN-24).",
+          "items": {
+            "$ref": "#/$defs/ReducedAssurance"
+          },
+          "type": "array"
         },
         "run": {
           "anyOf": [
@@ -5133,10 +5653,6 @@
           "$ref": "#/$defs/SessionId",
           "description": "The session."
         },
-        "snapshot": {
-          "$ref": "#/$defs/Snapshot",
-          "description": "The snapshot of its configuration."
-        },
         "status": {
           "$ref": "#/$defs/SessionStatus",
           "description": "Whether it is open."
@@ -5145,7 +5661,9 @@
       "required": [
         "session",
         "status",
-        "snapshot",
+        "opened",
+        "ceiling",
+        "mode",
         "next_position"
       ],
       "type": "object"
@@ -5212,6 +5730,349 @@
         "session",
         "status",
         "opened"
+      ],
+      "type": "object"
+    },
+    "ShownEvent": {
+      "description": "A stored event with its content, as a caller is sent it (RUN-10): what the model was shown.",
+      "oneOf": [
+        {
+          "description": "A session opened.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SessionOpened"
+            },
+            "kind": {
+              "const": "session-opened",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A session closed.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SessionClosed"
+            },
+            "kind": {
+              "const": "session-closed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A turn started.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SentTurnStarted"
+            },
+            "kind": {
+              "const": "turn-started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Prompt parts were added to a run in flight.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SentTurnMessage"
+            },
+            "kind": {
+              "const": "turn-message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A run completed.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SentRunEnded"
+            },
+            "kind": {
+              "const": "run-completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A run failed.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SentRunEnded"
+            },
+            "kind": {
+              "const": "run-failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A run was canceled.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SentRunEnded"
+            },
+            "kind": {
+              "const": "run-cancelled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A run's status changed.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/StatusChanged"
+            },
+            "kind": {
+              "const": "status-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An attempt of a model request ended.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/ModelAttempt"
+            },
+            "kind": {
+              "const": "model-attempt",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A model returned a complete message.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SentModelMessage"
+            },
+            "kind": {
+              "const": "model-message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A tool call has an outcome.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SentToolCallOutcome"
+            },
+            "kind": {
+              "const": "tool-call-outcome",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A provider described a tool again.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/ToolDescribed"
+            },
+            "kind": {
+              "const": "tool-described",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A child run started.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/ChildStarted"
+            },
+            "kind": {
+              "const": "child-started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A child run reached a terminal state.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/ChildCompleted"
+            },
+            "kind": {
+              "const": "child-completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The gate or a check of a label decided something.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/SentDecision"
+            },
+            "kind": {
+              "const": "decision",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The session's context was replaced.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/ContextReplaced"
+            },
+            "kind": {
+              "const": "context-replaced",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Usage was recorded.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/UsageRecord"
+            },
+            "kind": {
+              "const": "usage",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/EventId",
+          "description": "The event's identifier."
+        },
+        "position": {
+          "description": "The event's position in the session's log. Positions rise by one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The run the event belongs to."
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId",
+          "description": "The session."
+        },
+        "time": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the event was recorded."
+        },
+        "turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The turn the event belongs to."
+        }
+      },
+      "required": [
+        "id",
+        "session",
+        "position",
+        "time"
       ],
       "type": "object"
     },
@@ -5615,7 +6476,7 @@
       "type": "object"
     },
     "TerminalReport": {
-      "description": "The terminal report of a run (AH-ART-1, AH-USAGE-6). It holds what the caller was shown.",
+      "description": "The terminal report of a run, as the store and an export hold it (AH-ART-1, AH-USAGE-6). A caller is sent a `SentReport`, which does not say how a resource is found (RUN-10).",
       "properties": {
         "children": {
           "description": "The run's children.",

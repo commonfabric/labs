@@ -90,6 +90,11 @@
   ],
   "methods": [
     {
+      "name": "connect",
+      "params": "ConnectParams",
+      "result": "ConnectResult"
+    },
+    {
       "name": "describe",
       "params": "DescribeParams",
       "result": "CapabilityDescription"
@@ -140,6 +145,11 @@
       "result": "EventsFollowResult"
     },
     {
+      "name": "events.stop",
+      "params": "EventsStopParams",
+      "result": "EventsStopResult"
+    },
+    {
       "name": "export",
       "params": "ExportParams",
       "result": "ExportResult"
@@ -164,6 +174,14 @@
     },
     {
       "name": "NoticeFrame",
+      "revision": 1
+    },
+    {
+      "name": "ConnectParams",
+      "revision": 1
+    },
+    {
+      "name": "ConnectResult",
       "revision": 1
     },
     {
@@ -220,6 +238,14 @@
     },
     {
       "name": "EventsFollowResult",
+      "revision": 1
+    },
+    {
+      "name": "EventsStopParams",
+      "revision": 1
+    },
+    {
+      "name": "EventsStopResult",
       "revision": 1
     },
     {

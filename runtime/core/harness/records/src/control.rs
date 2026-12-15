@@ -11,24 +11,69 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _, de::IgnoredAny
 use serde_json::{Value, json};
 
 use crate::{
-    event::{Notice, SentEvent},
+    event::Notice,
     ids::{
         CallId, Class, IdempotencyKey, ProfileName, RequestId, RunId, SessionId, Timestamp,
         ToolName, TurnId,
     },
     label::Label,
     profile::{ContextReplacement, EnforcementMode, Limits, NetworkPosture, ProfileChoice},
-    prompt::{PromptPart, RecordedPart},
+    prompt::PromptPart,
     raw::{CallerRecord, RawJson},
     run::{Boundary, InputSummary, RunStatus},
     schema::{Record, SchemaRevision, Stamp},
-    snapshot::{Snapshot, SuppliedAttribution},
+    sent::{SentEvent, SentPart},
+    snapshot::{ParentRef, ReducedAssurance, SuppliedAttribution},
     tool::PendingOn,
 };
 
 //
 // Parameters and results of the methods (RUN-7)
 //
+
+/// The secret a connection presents (RUN-12).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct ConnectionSecret(pub String);
+
+impl fmt::Debug for ConnectionSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The secret is not printed, which keeps it out of logs and of
+        // failure messages.
+        formatter.write_str("ConnectionSecret(..)")
+    }
+}
+
+/// The parameters of `connect`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConnectParams {
+    /// The secret `serve` wrote beside its socket. A caller on standard
+    /// input and output is the process that started the harness and
+    /// presents none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<ConnectionSecret>,
+    /// The keys of the sessions the connection asks to see: the idempotency
+    /// keys those sessions were opened with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<IdempotencyKey>,
+}
+
+/// A session that a key of `connect` named.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeyedSession {
+    /// The key.
+    pub key: IdempotencyKey,
+    /// The session that was opened with it.
+    pub session: SessionId,
+}
+
+/// The result of `connect`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConnectResult {
+    /// The sessions the presented keys named, which the connection now
+    /// sees. A key that named no session is not listed.
+    pub sessions: Vec<KeyedSession>,
+}
 
 /// The parameters of `describe`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -176,22 +221,40 @@ pub struct RunState {
     pub run: RunId,
     /// The run's status.
     pub status: RunStatus,
-    /// The turn's prompt parts, as a caller is sent them.
-    pub parts: Vec<RecordedPart>,
+    /// The turn's prompt parts.
+    pub parts: Vec<SentPart>,
     /// The calls in flight.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<CallInFlight>,
 }
 
-/// A session's state (RUN-7).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// A session's state (RUN-7). It holds the session's ceiling and no other
+/// label, and nothing else of the snapshot that an export alone holds: no
+/// profile, no mount, no credential, and no secret (RUN-10).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionState {
     /// The session.
     pub session: SessionId,
     /// Whether it is open.
     pub status: SessionStatus,
-    /// The snapshot of its configuration.
-    pub snapshot: Box<Snapshot>,
+    /// When it was opened.
+    pub opened: Timestamp,
+    /// The name of its profile, where it was opened from a named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileName>,
+    /// The session's ceiling, which its profile states.
+    pub ceiling: Label,
+    /// The session's enforcement mode.
+    pub mode: EnforcementMode,
+    /// Each way in which the session runs with reduced assurance (RUN-24).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reduced_assurance: Vec<ReducedAssurance>,
+    /// The caller's record the session was opened with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<CallerRecord>,
+    /// The run that started the session, for a child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ParentRef>,
     /// The run in flight or, with none in flight, the session's last run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunState>,
@@ -200,7 +263,7 @@ pub struct SessionState {
 }
 
 /// The result of `session.open`, `session.get`, and `session.close`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionResult {
     /// The session's state.
     pub session: SessionState,
@@ -300,10 +363,23 @@ pub struct EventsFollowParams {
     pub ceiling: Option<Label>,
 }
 
-/// The result of `events.follow`.
+/// The result of `events.follow`: the follow started. Each event and each
+/// notice sent for it names the request, and `events.stop` ends it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EventsFollowResult {}
+
+/// The parameters of `events.stop`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct EventsFollowResult {
-    /// The position after the last event sent.
+pub struct EventsStopParams {
+    /// The `events.follow` request whose follow ends.
+    pub follow: RequestId,
+}
+
+/// The result of `events.stop`. No event of the follow is sent after it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EventsStopResult {
+    /// The position after the last event the follow sent, which a later
+    /// `events.follow` states as `from` to go on.
     pub next: u64,
 }
 
@@ -428,6 +504,9 @@ macro_rules! methods {
 }
 
 methods!(
+    /// Presents the connection's secret and the keys of the sessions it asks
+    /// to see. On a socket it is the first request (RUN-12).
+    Connect(ConnectParams) = "connect" => ConnectResult,
     /// Returns the capability description.
     Describe(DescribeParams) = "describe" => CapabilityDescription,
     /// Opens a session.
@@ -446,8 +525,11 @@ methods!(
     TurnCancel(SessionParams) = "turn.cancel" => TurnResult,
     /// Returns a session's events from a position.
     EventsRead(EventsReadParams) = "events.read" => EventsReadResult,
-    /// Sends a session's events from a position as they are recorded.
+    /// Sends a session's events from a position as they are recorded, until
+    /// stopped.
     EventsFollow(EventsFollowParams) = "events.follow" => EventsFollowResult,
+    /// Ends the follow a request started.
+    EventsStop(EventsStopParams) = "events.stop" => EventsStopResult,
     /// Writes a session's records to a directory.
     Export(ExportParams) = "export" => ExportResult,
 );
@@ -622,16 +704,20 @@ impl JsonSchema for Response {
 // Events, notices, and the message
 //
 
-/// The message that carries a stored event to a caller.
+/// The message that carries a stored event to a caller that follows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EventFrame {
+    /// The `events.follow` request the event is sent for.
+    pub follow: RequestId,
     /// The event.
     pub event: SentEvent,
 }
 
-/// The message that carries a notice to a caller.
+/// The message that carries a notice to a caller that follows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NoticeFrame {
+    /// The `events.follow` request the notice is sent for.
+    pub follow: RequestId,
     /// The notice.
     pub notice: Notice,
 }

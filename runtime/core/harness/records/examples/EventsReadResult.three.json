@@ -1,10 +1,6 @@
 {
   "events": [
     {
-      "schema": {
-        "name": "Event",
-        "revision": 1
-      },
       "id": "evt_0000",
       "session": "ses_7f3a",
       "position": 0,
@@ -15,10 +11,6 @@
       }
     },
     {
-      "schema": {
-        "name": "Event",
-        "revision": 1
-      },
       "id": "evt_0001",
       "session": "ses_7f3a",
       "position": 1,

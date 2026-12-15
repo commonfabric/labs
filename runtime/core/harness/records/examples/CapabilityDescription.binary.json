@@ -8,6 +8,7 @@
     "profile.inline"
   ],
   "methods": [
+    "connect",
     "describe",
     "session.open",
     "session.get",
@@ -18,6 +19,7 @@
     "turn.cancel",
     "events.read",
     "events.follow",
+    "events.stop",
     "export"
   ],
   "loop_tools": [

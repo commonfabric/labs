@@ -20,6 +20,7 @@ this crate (RUN-17 in
 | `usage`    | Usage records and totals                                                                             |
 | `run`      | Failures, decisions, model attempts and messages, tool call records, handles, child records, reports |
 | `event`    | Stored events and notices                                                                            |
+| `sent`     | What a caller is sent of a stored event and of a terminal report                                     |
 | `control`  | The control protocol: requests, responses, frames, and the parameters and result of each method      |
 | `external` | The bodies of the external tools protocol                                                            |
 | `export`   | The files of an export, the transcript, the usage of a session, and the record of a removed session  |
@@ -28,10 +29,11 @@ this crate (RUN-17 in
 | `schema`   | The name and revision of a schema, and the stamp a record carries                                    |
 
 The crate holds no behavior beyond encoding and decoding. A type may refuse a
-malformed value when it decodes, and may offer a constructor. A check, a
-decision, a default that depends on a session, and anything that reads a file or
-a clock belong to the crate that uses the record. No type is named for a
-product.
+malformed value when it decodes, and may offer a constructor. A stored record
+converts to the form a caller is sent, and the conversion copies members and
+decides nothing. A check, a decision, a default that depends on a session, and
+anything that reads a file or a clock belong to the crate that uses the record.
+No type is named for a product.
 
 The crate is empty on WebAssembly. A label can hold the kernel's atom for prompt
 influence, and the kernel defines that atom only in its native build.
@@ -56,6 +58,22 @@ the JSON text that arrived (`RawJson`). Decode a type that holds one from text
 with `serde_json::from_str`, which keeps the bytes. Decoding one from a
 `serde_json::Value` writes the text again, with the members of each object in
 the order the `Value` holds them.
+
+## What a caller is sent
+
+The store and an export hold an `Event`, a `TerminalReport`, and the `Snapshot`.
+A message of the control protocol holds none of them. It holds a `SentEvent`, a
+`SentReport`, and a `SessionState`, which are types of their own with no member
+for a label, a raw record, what a decision was made on, how a resource is found,
+or a profile (RUN-10). A `SessionState` holds the session's ceiling and no other
+label. `ShownEvent::from(&event)` and `WithheldEvent::from(&event)` make the two
+forms of a sent event from a stored one. Whether an event is withheld is the
+harness's decision.
+
+`tests/schemas.rs` walks the schemas that the messages reach and fails when one
+reaches a record that an export alone holds, or a label in a place the test does
+not list (T-RUN-6). A new member of a stored record that a caller may see is
+added to the sent type as well, and the same test file fails until it is.
 
 ## Schema names and revisions
 

@@ -511,8 +511,9 @@ pub enum RunOutcome {
     Cancelled,
 }
 
-/// The terminal report of a run (AH-ART-1, AH-USAGE-6). It holds what the
-/// caller was shown.
+/// The terminal report of a run, as the store and an export hold it
+/// (AH-ART-1, AH-USAGE-6). A caller is sent a `SentReport`, which does not
+/// say how a resource is found (RUN-10).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TerminalReport {
     /// The record's schema.

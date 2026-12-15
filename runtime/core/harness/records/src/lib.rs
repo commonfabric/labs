@@ -25,6 +25,7 @@ pub mod prompt;
 pub mod raw;
 pub mod run;
 pub mod schema;
+pub mod sent;
 pub mod snapshot;
 pub mod tool;
 pub mod usage;
@@ -41,6 +42,7 @@ pub use prompt::*;
 pub use raw::*;
 pub use run::*;
 pub use schema::{Record, SchemaRevision, Stamp};
+pub use sent::*;
 pub use snapshot::*;
 pub use tool::*;
 pub use usage::*;
@@ -122,6 +124,8 @@ records!(
     Response = 1,
     EventFrame = 1,
     NoticeFrame = 1,
+    ConnectParams = 1,
+    ConnectResult = 1,
     DescribeParams = 1,
     CapabilityDescription = 1,
     SessionOpenParams = 1,
@@ -136,6 +140,8 @@ records!(
     EventsReadResult = 1,
     EventsFollowParams = 1,
     EventsFollowResult = 1,
+    EventsStopParams = 1,
+    EventsStopResult = 1,
     ExportParams = 1,
     ExportResult = 1,
     // Events and notices.
