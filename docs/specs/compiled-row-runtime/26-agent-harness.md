@@ -162,6 +162,12 @@ of a session of its own (AGENT-39).
      outcome, record it.
   5. Check what the run owes (AGENT-15).
 
+  A run that would complete while a message it stored (RUN-7) has been in
+  no request sends another request instead. A message that arrives after
+  the run's terminal state is stored is refused. A message a failed or
+  canceled run never sent stays in the session's context and authorizes
+  nothing in a later turn (AGENT-49).
+
 - **AGENT-12.** Each tool call has an identifier derived from the run's
   identifier, the identifier of the model's response, and the call's
   ordinal in it
@@ -191,27 +197,30 @@ of a session of its own (AGENT-39).
   holds no reminder for a named tool. A receipt a provider supplies is in the
   record of the call that supplied it, so a run resumed from the log owes only
   what it owed when the process ended.
-- **AGENT-16.** The loop implements four tools: `finish`, which ends the
-  turn; `submit_result`, which supplies a result checked against the
-  profile's schema; `report_progress`, which sends a message to the
-  caller; and `delegate`, which starts a child run. A profile says which
-  of them a session is offered. `finish` takes a message for the caller
-  and how the turn ended: `completed`, `question`, or `gave-up`.
-  `submit_result` takes the result. `report_progress` takes a message.
-  `delegate` takes a goal, the name of a child profile, and the handles
-  the child is to hold (AGENT-40). The schema of each input is in the
-  records crate. `finish`, `submit_result`, and `report_progress` change
-  nothing outside the run, and the gate passes them as it passes a read.
-  A `delegate` call is under AGENT-55.
+- **AGENT-16.** The loop implements four tools: `finish`, which ends the turn;
+  `submit_result`, which supplies a result checked against the profile's schema;
+  `report_progress`, which sends a message to the caller; and `delegate`, which
+  starts a child run. A profile says which of them a session is offered.
+  `finish` takes a message for the caller and how the turn ended: `completed`,
+  `question`, or `gave-up`. Each of the three completes the run, and the report
+  says which: a model that gives up has not failed the harness. `submit_result`
+  takes the result. `report_progress` takes a message. `delegate` takes a goal,
+  the name of a child profile, and the handles the child is to hold (AGENT-40).
+  The schema of each input is in the records crate. `finish`, `submit_result`,
+  and `report_progress` change nothing outside the run, and the gate passes them
+  as it passes a read. A `delegate` call is under AGENT-55.
 - **AGENT-17.** A model request is retried a bounded number of times, and each
   attempt is an event (AH-LIFE-5). The profile's limits state the number. A
   request is sent again when the connection failed, when a stream ended before
-  its last event, and when the service answered with status 408, 429, or 500 or
-  above. Any other refusal fails the run at once. A response that holds no text
-  and no tool call is a failed attempt and is sent again under the same bound,
-  and a run whose last attempt is such a response fails with a class of its own.
-  A tool call is sent a second time only under its own identifier and only when
-  its descriptor says it is repeatable (TOOL-2).
+  its last event, when the service answered with status 408, 429, or 500 or
+  above, and when a stream holds an error the service marks as overload or rate
+  limiting. A service that refuses a credential the harness can renew is sent
+  the request once more after the renewal, as one of the attempts, and a second
+  refusal fails the run. Any other refusal fails the run at once. A response
+  that holds no text and no tool call is a failed attempt and is sent again
+  under the same bound, and a run whose last attempt is such a response fails
+  with a class of its own. A tool call is sent a second time only under its own
+  identifier and only when its descriptor says it is repeatable (TOOL-2).
 - **AGENT-18.** Canceling a run stops its model request, cancels its tool
   providers' calls and its children, and waits until every process the run
   started has ended. The terminal state is reported after that (AH-LIFE-3). A
@@ -237,19 +246,29 @@ of a session of its own (AGENT-39).
 A _model service_ is the service behind a gateway that runs the model. The
 word _provider_ alone always means a tool provider.
 
-- **AGENT-20.** A gateway adapter takes a request, returns parts as they
-  arrive, and ends with the complete message and the usage the model
-  service reported. It describes what the selected model supports: the
-  context size, native tools, reasoning controls, and whether the service
-  compacts a context itself.
+- **AGENT-20.** A gateway adapter takes a request, returns parts as they arrive,
+  and ends with the complete message and the usage the model service reported.
+  It describes what the selected model supports: the context size, native tools,
+  reasoning controls, and whether the service compacts a context itself. The
+  adapter writes the loop's context into the service's format, and the wording
+  it needs is the adapter's: the loop holds none. It writes a quoted part, a
+  summary, and an outcome that is not a result as a JSON string inside an object
+  of its own, so that no text of theirs can end the marking or be read as a
+  message of the person. A response that names a more specific model than the
+  one selected is accepted, and the usage records both names. A response cut at
+  the service's limit on output fails the attempt and is not sent again.
 - **AGENT-21.** Two adapters are built in: one for a gateway that speaks
   the OpenAI Responses or chat completions format, and one for the Codex
   Responses stream. Which adapter and which format a session uses is stated by
   its configuration and never inferred from a model's name.
-- **AGENT-22.** A failure of a model service does not move a run to
-  another credential, billing route, or data-processing route (AH-INV-5).
-  The owner of the credential a session uses, and where the credential
-  came from, are in the snapshot.
+- **AGENT-22.** A failure of a model service does not move a run to another
+  credential, billing route, or data-processing route (AH-INV-5). A stored
+  credential is bound to the origin it may be sent to and is refused to a
+  gateway at any other. An adapter follows no redirect, and sends nothing over a
+  connection that is not encrypted unless the address is a loopback one or the
+  gateway's entry says so. A renewal that returns another account's credential
+  is refused and not stored. The owner of the credential a session uses, and
+  where the credential came from, are in the snapshot.
 - **AGENT-23.** Usage is recorded for each attempt, with the model, the
   adapter, and the attempt's identifier, as the model service reported it.
   A counter the service did not report is absent and is never zero
@@ -267,12 +286,13 @@ word _provider_ alone always means a tool provider.
   counters of two. The terminal report
   holds what the caller was shown (AH-USAGE-6). The price table is
   configuration.
-- **AGENT-24.** The attribution a request carries to a gateway is passed
-  with the request. No process-wide variable holds it. Its fields are
-  listed in the records crate, are bounded, and hold no prompt text, no
-  tool content, no identifier of a person, and no secret. Each field says
-  whether the caller supplied it or the harness inferred it
-  (AH-DIAG-4).
+- **AGENT-24.** The attribution a request carries to a gateway is passed with
+  the request. No process-wide variable holds it. Its fields are listed in the
+  records crate, are bounded, and hold no prompt text, no tool content, no
+  identifier of a person, and no secret. Each field says whether the caller
+  supplied it or the harness inferred it (AH-DIAG-4). A gateway's entry says
+  whether its requests carry attribution, and a service that is not the
+  deployment's own gateway carries none unless its entry says so.
 - **AGENT-25.** The parts of a response in progress are sent to the
   callers that follow the run as they arrive. The store receives the
   complete message once.
@@ -379,10 +399,13 @@ model never sees an address.
   The store's directory is readable and writable by the harness's user alone,
   the harness creates it so, and it refuses to open one that another user can
   read or write.
-- **AGENT-38.** A handle may name a value the session holds and its model
-  may not be shown, with the value's label: a withheld result, or a
-  child's return. Passing such a handle to a tool sends the value under
-  the tool's own checks, with that label (AH-CFC-18).
+- **AGENT-38.** A handle may name a value the session holds and its model may
+  not be shown, with the value's label: a withheld result, or a child's return.
+  Passing such a handle to a tool sends the value under the tool's own checks,
+  with that label (AH-CFC-18). The outcome of a call that was passed a value by
+  handle carries that value's label too, unless the provider is a mediator,
+  which states the label itself (TOOL-8): a tool that repeats what it was given
+  does not lower its label.
 
 ### Child runs
 
@@ -416,10 +439,12 @@ model never sees an address.
 - **AGENT-42.** What a child returns is an outcome of the `delegate` call. It is
   within a bound on size, it is checked against the schema of the result the
   child's profile says its run owes (AGENT-15), and a return that fails the
-  check fails the call (AH-DEL-4). It carries the child's conversation label,
-  and it passes the substitution of AGENT-32 and the parent's check of AGENT-27
-  as any outcome does (AH-CFC-13). The child's transcript, its tools' outputs,
-  and its failures' detail stay in the child's records (AH-DEL-3).
+  check fails the call (AH-DEL-4). A child that failed or was canceled gives the
+  `delegate` call a failure made by the loop. A return and a failure alike carry
+  the child's conversation label, and it passes the substitution of AGENT-32 and
+  the parent's check of AGENT-27 as any outcome does (AH-CFC-13). The child's
+  transcript, its tools' outputs, and its failures' detail stay in the child's
+  records (AH-DEL-3).
 - **AGENT-43.** A child runs as a task of its parent's process, with
   records of its own. Canceling the parent cancels it. The parent's record
   names each child's identifier, profile, terminal state, and records
