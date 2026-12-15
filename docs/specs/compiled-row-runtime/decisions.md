@@ -60,6 +60,7 @@ These decisions govern the modules listed here.
 | A guest frame is granted pointer lock, a gamepad, and media that plays with no gesture only where its declaration asks for each, and never fullscreen | The owner | LANG-133, PLAN-104, CLIENT-74 |
 | A presence entry is released to whoever may read its field, under a label the client derived and the server checked. A guest frame's label starts empty and is the label of what the frame sends | The owner | LABEL-106, LABEL-107 |
 | A derived position causes a change only by issuing an event once for a key, which runs as the principal whose write caused it. `agent` is issued this way, is run by the harness the requester delegated to in their home, and may change only what the prompt's authored parts command | The owner | LANG-136, LANG-137, VIEW-90, LABEL-108, EFFECT-61, EFFECT-62. D14 stands as written |
+| A request to an agent harness is announced by a notice in its requester's home space, which is what a harness follows. The request, its inputs, and its result stay in the space that asked | The owner | EFFECT-62, EFFECT-64, RUN-15 |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions

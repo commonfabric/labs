@@ -273,21 +273,21 @@ leaves from a handler's commit.
   ceiling, and the requester, which is the firing's acting principal. The
   connector writes it as a row of the `HarnessRequests` instance of the space
   the call is in (EFFECT-55). The request, what the run reads through its
-  inputs, the progress, and the result are all rows of that space, and nothing
-  of a request is written to the requester's home space. A harness takes a
-  request only of a person whose chain it holds
-  ([RUN-15](28-harness-runs-and-records.md#the-worker)), so a run is done by a
-  harness to which the requester issued an `acts-for` delegation, which the
-  requester's home space records
+  inputs, the progress, and the result are all rows of that space. The
+  requester's home space holds a notice that points at the request, and
+  nothing else of it (EFFECT-64). A harness takes a request only of a person
+  whose chain it holds ([RUN-15](28-harness-runs-and-records.md#the-worker)),
+  so a run is done by a harness to which the requester issued an `acts-for`
+  delegation, which the requester's home space records
   ([IDENT-19](22-identity-and-delegation.md#acting-for-a-principal)). That
-  record is all the home holds about agents: it is where a person names the
-  harness that runs theirs, and with it the tools those runs have. The harness
-  follows the request view of each space it is started for. The run reads and
-  calls as the requester, within that delegation (IDENT-14). The run's ceiling
-  is the one the call states ([LANG-137](02-pattern-language.md)), and it is
-  the response confidentiality of the request's row (EFFECT-55). The harness
-  opens the run's engine sessions with it as their bound on reads (IDENT-17),
-  takes the narrower of it and its profile's ceiling as the session's
+  delegation is how a person names the harness that runs their agents, and
+  with it the tools those runs have. The harness follows the notices in the
+  home space of each person it serves (EFFECT-64). The run reads and calls as
+  the requester, within that delegation (IDENT-14). The run's ceiling is the
+  one the call states ([LANG-137](02-pattern-language.md)), and it is the
+  response confidentiality of the request's row (EFFECT-55). The harness opens
+  the run's engine sessions with it as their bound on reads (IDENT-17), takes
+  the narrower of it and its profile's ceiling as the session's
   ([AGENT-26](26-agent-harness.md)), and refuses a run whose prompt holds a
   part above it. Everything the run writes to the request carries at least
   that confidentiality and no more than the ceiling admits (IDENT-26), so a
@@ -314,6 +314,23 @@ leaves from a handler's commit.
   and a reader who may not read the result is shown no progress. It is text to
   show: it has the sink's integrity, it is no command, and a pattern that
   passes it into another run's prompt passes context.
+- **EFFECT-64.** Each request to the harness's sink is announced in its
+  requester's home space. In the commit that writes a request's row, the
+  connector writes an event for the `HarnessRequests` instance of the
+  requester's home space ([XSPACE-10](12-across-spaces-and-servers.md)), with
+  the requester as its acting principal. The event adds a _notice_: the
+  request's identifier and a reference to the request's row (DATA-16). A
+  notice holds no part of the prompt, no input, and no result. A person's home
+  space is found from their principal alone (DATA-90), so a harness that
+  serves a person follows one view, the notices in that person's home, and
+  learns of a request in any space with nothing that names the space to it. It
+  reaches the request through the notice's reference, as the requester, and
+  claims, renews, and records there
+  ([RUN-15](28-harness-runs-and-records.md#the-worker)). The connector removes
+  the notice, by a second event, when the request's row has a result or is
+  canceled. A notice is a row of the requester's home and is read by nobody
+  else. Where the requester has no home space, no notice is written and the
+  request waits.
 
 ### Streaming
 
@@ -650,7 +667,12 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   gives a run that is refused the note and a result every reader of the space
   may read. The same call with `MaxConfidentiality` that admits the note gives
   a run that reads it and a result only that person may read. A prompt part
-  above the ceiling fails the run with no model request.
+  above the ceiling fails the run with no model request. A request made in a
+  space that nothing named to the harness is claimed, through the notice in
+  the requester's home. That home holds the request's identifier and a
+  reference to its row, and no prompt, input, or result, and the notice is
+  gone once the result is recorded. A requester with no home space has a
+  request that waits.
 - **T-EFFECT-17. End to end.** For each connector the product ships, one
   request goes from a pattern's source through the compiler, the commit, the
   dispatcher, the connector's process, and back to a hole on a screen in a

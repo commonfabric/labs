@@ -192,11 +192,13 @@ that view is a row of
 [What this asks of the engine](26-agent-harness.md#what-this-asks-of-the-engine),
 and this section is built on its proposal.
 
-- **RUN-15.** With `serve --requests ADDRESS`, the harness holds a chain of
-  delegations for each person it serves, opens an engine session for each,
-  and follows the view that lists that person's requests
-  ([READ-14](19-interface-and-reads.md)). It takes no request of a person
-  it holds no chain for. For each request it takes:
+- **RUN-15.** With `serve --requests`, the harness holds a chain of
+  delegations for each person it serves, opens an engine session for each, and
+  follows the notices in that person's home space
+  ([EFFECT-64](10-effects-and-agents.md)), which it finds from the person's
+  principal. It reaches each request through its notice's reference
+  ([READ-14](19-interface-and-reads.md)). It takes no request of a person it
+  holds no chain for. For each request it takes:
 
   1. It claims the request by a verb whose guard on the row's version
      admits one claimant ([STORE-22](06-store-and-commit.md)). The claim
@@ -442,8 +444,3 @@ Each test runs through
 - **One store for several harness processes.** RUN-16 gives one process
   the store. Two harnesses on one machine use two work roots. Whether they
   should share one is open, and RUN-27 would change with it.
-- **Which spaces a worker follows.** A request is a row of the space that
-  asked ([EFFECT-62](10-effects-and-agents.md)), and `serve --requests`
-  names the view of one space. Whoever starts a harness names the spaces
-  it follows. How a harness that serves a person learns of a space that
-  person starts to use is not specified.
