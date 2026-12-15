@@ -110,7 +110,7 @@ pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool
         // File admission and release share the directory's authenticated
         // turn and subscription image, including on a configured root.
         && (plan.plan.types.iter().any(|ty| matches!(ty, commonfabric_core_ir::plan::TypeDef::Blob))
-        || plan.plan.reads_viewer_role()
+        || plan.plan.reads_membership()
         || plan.plan.templates.values().any(|t| proposes_space_act(&t.root))
         || install::configured(live.core.store(), plan.plan.header.lineage)
             .is_ok_and(|configured| configured.is_none_or(|c| c.id.as_bytes() != &instance))

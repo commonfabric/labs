@@ -183,6 +183,9 @@ impl Machine<'_, '_, '_> {
         let value = match &instruction.operation {
             ArrayLen { array } => {
                 let value = self.branch_arg(frame, *array)?;
+                if let Value::Reason(reason) = *value.value {
+                    return self.immutable_result(Value::Reason(reason));
+                }
                 let len = array_length(&value.value)?;
                 self.charge(1)?;
                 self.size(instruction.result, len)

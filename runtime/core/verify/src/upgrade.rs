@@ -701,6 +701,8 @@ fn executable_sites(plan: &ExecutablePlan) -> BTreeSet<SiteId> {
     for query in plan.queries.values() {
         for node in &query.nodes {
             match &node.operator {
+                // A member scan preserves the source entry ID and mints no derived key.
+                op if plan.member_scan(op).is_some() => {}
                 Operator::Join { site, .. }
                 | Operator::Group { site, .. }
                 | Operator::Distinct { site, .. }
@@ -792,6 +794,10 @@ impl MigrationFunction<'_> {
                         | Operation::Context { .. }
                         | Operation::RequireIntegrity { .. }
                         | Operation::PrincipalOf { .. }
+                        | Operation::Library {
+                            op: LibraryOpId::SPACE_MEMBERS | LibraryOpId::VIEWER_MEMBERS,
+                            ..
+                        }
                         | Operation::MyRole { .. }
                         | Operation::LabelMeets { .. }
                         | Operation::PatternRef { .. }

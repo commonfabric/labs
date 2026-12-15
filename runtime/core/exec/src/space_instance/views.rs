@@ -126,9 +126,8 @@ impl SpaceInstance {
     }
 
     /// Returns all live entries ordered by their most recent change.
-    /// RULING-PENDING(SPACE-16).
     pub fn members(&self, actor: PrincipalId) -> Result<Vec<Member>, ReasonClass> {
-        self.owner(actor)?;
+        self.space(actor)?;
         let mut entries = self
             .subjects
             .iter()
@@ -151,6 +150,20 @@ impl SpaceInstance {
 }
 
 impl SpaceInstance {
+    /// Monotone position of the member relation within the authority log.
+    pub fn membership_position(&self) -> u64 {
+        self.position
+    }
+
+    /// Returns the new entry only when the space turn inserted a subject.
+    pub fn inserted_member(&self, previous: u64) -> Option<crate::runtime::SpaceMember> {
+        let change = self.changes.last()?;
+        if change.at <= previous || change.before.is_some() {
+            return None;
+        }
+        self.store.members().entry(change.subject).map(Into::into)
+    }
+
     /// Supplies a membership snapshot solely for pre-admission queue selection.
     pub fn queue_roles(&self) -> impl Iterator<Item = (Subject, Role)> + '_ {
         self.subjects

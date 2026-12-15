@@ -252,6 +252,7 @@ impl ListingOmission {
 /// A read-only projection scoped to one reader and one invocation snapshot.
 #[derive(Clone)]
 pub struct ReferenceRead {
+    pub(crate) members: Option<super::MemberSnapshot>,
     pub(crate) role: Option<commonfabric_core_store::schema::Role>,
     reader: Text,
     outcome: crate::availability::Outcome<Row>,
@@ -263,6 +264,7 @@ impl ReferenceRead {
             reader,
             outcome,
             role: None,
+            members: None,
         }
     }
 
@@ -291,6 +293,8 @@ impl ReferenceRead {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// Foreign instance projections authenticated for a single reader.
+    pub instance_members: PlanTable<Id, (Text, super::MemberSnapshot)>,
     /// Instance handles resolved by the host in this viewer's snapshot.
     pub instance_roles: PlanTable<Id, (Text, commonfabric_core_store::schema::Role)>,
     pub references: RowTable<ReferenceRead>,

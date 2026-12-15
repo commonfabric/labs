@@ -4,6 +4,85 @@
 use super::*;
 
 impl Lower<'_, '_> {
+    pub(super) fn member_scan(
+        &mut self,
+        file: &str,
+        element: TypeId,
+        reference: Option<(QueryArgument, TypeId)>,
+    ) -> Result<Operator> {
+        let mut f = self.frame(file, true);
+        let ty = self.ty(TypeDef::Array { element });
+        let mut arguments = vec![];
+        let mut args = vec![];
+        if let Some((arg, target)) = reference {
+            arguments.push(arg);
+            args.push(f.param(target).id);
+        }
+        let value = f.push(
+            ty,
+            Operation::Library {
+                op: LibraryOpId::SPACE_MEMBERS,
+                arguments: args,
+                regex: None,
+            },
+            Trace::new(),
+        );
+        f.block.exit = Exit::Return {
+            value: Some(value.id),
+        };
+        let function = self.finish(f, ty, false)?;
+        Ok(Operator::ApplyWithArguments {
+            sources: vec![],
+            function,
+            arguments,
+            site: SiteId([0; 32]),
+        })
+    }
+
+    /// A member insertion passes the same two columns as a list projection.
+    pub(super) fn member_rule(&mut self, frame: &Frame, handler: HandlerId) -> Result<()> {
+        let row_type = self.plan.handlers[&handler].argument_row_type;
+        let id = u32::MAX - handler.0;
+        let query = QueryId(id);
+        if self.plan.rules.contains_key(&RuleId(id)) || self.plan.queries.contains_key(&query) {
+            return Err(frame.fail("declare a member handler only once"));
+        }
+        let operator = self.member_scan(&frame.file, row_type, None)?;
+        self.plan.queries.insert(
+            query,
+            QueryDef {
+                nodes: vec![QueryNode { row_type, operator }],
+                output: QueryEdge {
+                    node: NodeId(0),
+                    row_type,
+                },
+                parameters: vec![],
+                guards: vec![],
+                viewer_dependent: true,
+                inputs: [ViewInput::Viewer].into(),
+                identity: ElementIdentity::Input { from: NodeId(0) },
+                row_set_mode: RowSetMode::Strict,
+                evaluation: Evaluation::Recompute,
+            },
+        );
+        self.plan.rules.insert(
+            RuleId(id),
+            RuleDef {
+                query,
+                handler,
+                trigger: RuleTrigger::Change,
+                principal: RulePrincipal::InstanceOwner,
+                mode: RuleMode::EveryOccurrence,
+                budget: RuleBudget {
+                    fuel: 1_000_000,
+                    effects: 0,
+                    interval_seconds: 1,
+                },
+            },
+        );
+        Ok(())
+    }
+
     pub(super) fn derived_request(
         &mut self,
         frame: &Frame,

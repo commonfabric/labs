@@ -5,6 +5,7 @@ import type { Integrity } from "@commonfabric/api/cfc-authoring";
 
 import {
   checkPlainEvalIntegrity,
+  readPlainMembers,
   readPlainPrincipal,
   readPlainRole,
 } from "./plain-eval.ts";
@@ -184,6 +185,20 @@ export type Verb<Event> = IsStoredType<Event> extends true
 export function myRole(ref?: object): "sender" | "reader" | "writer" | "owner" {
   return readPlainRole(ref);
 }
+
+/** Reads the current entries in the space containing the reference or this instance. */
+export function members(ref?: object): readonly {
+  readonly subject: Principal | undefined;
+  readonly role: ReturnType<typeof myRole>;
+}[] {
+  return readPlainMembers(ref);
+}
+
+/** Runs a bound handler once for each new entry in the current space. */
+export declare function onInsert(
+  rows: ReturnType<typeof members>,
+  handler: Verb<ReturnType<typeof members>[number]>,
+): void;
 
 /** Reads the one subject attested by the projected label. */
 export function principalOf(

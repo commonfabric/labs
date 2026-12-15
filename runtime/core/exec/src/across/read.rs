@@ -244,6 +244,11 @@ impl Binding<'_> {
                 crate::space_instance::PrincipalId(principal),
                 true,
             );
+            if read.role.is_some_and(|r| r.can_read()) {
+                read.members =
+                    crate::runtime::MemberSnapshot::project(space.store(), viewer.user, labels)
+                        .ok();
+            }
         }
         world.references.insert(local, read);
         Ok(())
