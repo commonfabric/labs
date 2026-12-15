@@ -66,6 +66,7 @@ async fn editors_receive_version_steps_and_only_live_authenticated_siblings() {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     })

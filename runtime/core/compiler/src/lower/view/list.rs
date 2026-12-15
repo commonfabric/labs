@@ -78,6 +78,38 @@ impl Frame {
 }
 
 impl<'a> Lower<'a, '_> {
+    pub(in crate::lower) fn private_scan(
+        &mut self,
+        relation: RelationId,
+        element: TypeId,
+    ) -> QueryId {
+        let query = QueryId(relation.0);
+        if !self.plan.queries.contains_key(&query) {
+            let mut pipe = Pipeline::default();
+            let output = pipe.scan(relation, element);
+            self.pipeline_labels(query, &mut pipe);
+            self.plan.queries.insert(
+                query,
+                QueryDef {
+                    parameters: vec![],
+                    nodes: pipe.nodes,
+                    output,
+                    viewer_dependent: false,
+                    inputs: pipe.inputs,
+                    identity: ElementIdentity::Input { from: NodeId(0) },
+                    row_set_mode: RowSetMode::Strict,
+                    evaluation: Evaluation::Recompute,
+                    guards: vec![],
+                },
+            );
+            self.plan
+                .interface
+                .relation_work
+                .insert(relation, work([relation].into()));
+        }
+        query
+    }
+
     fn list_argument(
         &mut self,
         pipe: &mut Pipeline,

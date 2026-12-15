@@ -132,6 +132,12 @@ describe("codec", () => {
     expect(frames[4]).toMatchObject({
       report: { refusal: "guard", changes: ["field π"] },
     });
+    expect(frames[5]).toMatchObject({
+      edits: [
+        { section: "fields/42", name: "profile", renameTo: "principal" },
+        { section: "exports", name: "output:π" },
+      ],
+    });
     for (const hex of v.invalid) {
       expect(() => decodeMessage(Uint8Array.fromHex(hex))).toThrow();
     }

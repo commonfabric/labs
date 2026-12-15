@@ -18,6 +18,7 @@ fn request(source: &str) -> CompileRequest {
         entry: "main.tsx".into(),
         modules: BTreeMap::from([("main.tsx".into(), source.into())]),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Limits::default(),
     }
@@ -68,7 +69,7 @@ fn survey(name: &str, entry: &str, source: &str, json: &str) {
         policies: lock.policies.active.keys().cloned().collect(),
     };
     let (fresh, _) = LockMode::Init
-        .reconcile(None, &lock.lineage, &declarations, BTreeMap::new())
+        .reconcile(None, &lock.lineage, &declarations, &BTreeMap::new())
         .unwrap();
     assert_eq!(fresh, lock);
     let mut req = request(source);
@@ -418,12 +419,12 @@ fn strict_check_reports_changes_and_renames_keep_site_and_field_ids() {
         ..Default::default()
     };
     let (first, _) = LockMode::Init
-        .reconcile(None, &lineage, &decl, BTreeMap::new())
+        .reconcile(None, &lineage, &decl, &BTreeMap::new())
         .unwrap();
     let id = first.relations.active["r"];
     let field = first.fields[&id].active["field"];
     let reconcile =
-        |mode: LockMode, d: &Declarations, edits| mode.reconcile(Some(&first), &lineage, d, edits);
+        |mode: LockMode, d: &Declarations, edits| mode.reconcile(Some(&first), &lineage, d, &edits);
     assert_eq!(
         reconcile(LockMode::Check, &decl, BTreeMap::new())
             .unwrap()
@@ -438,7 +439,7 @@ fn strict_check_reports_changes_and_renames_keep_site_and_field_ids() {
     ));
     assert!(matches!(
         reconcile(LockMode::Update, &decl, BTreeMap::new()),
-        Err(LockError::Ambiguous(_))
+        Err(LockError::Ambiguous { .. })
     ));
     let rename = |from: &str, to: &str| Edits {
         renames: vec![(from.into(), to.into())],
@@ -461,7 +462,7 @@ fn strict_check_reports_changes_and_renames_keep_site_and_field_ids() {
         retired
     );
     let (third, _) = LockMode::Update
-        .reconcile(Some(&retired), &lineage, &decl, BTreeMap::new())
+        .reconcile(Some(&retired), &lineage, &decl, &BTreeMap::new())
         .unwrap();
     assert_ne!(third.relations.active["r"], id);
     assert_eq!(third.fields[&id].retired, [field]);
@@ -553,6 +554,33 @@ fn changes_to_limits_and_modes_leave_source_identity_alone() {
 }
 
 #[test]
+fn interface_labels_cannot_supply_an_export_id() {
+    let lineage = "a".repeat(64);
+    let label = r#"event:["verb:entry#List.add","title"]"#;
+    let exports = |name: &str| Declarations {
+        exports: vec![name.into()],
+        ..Default::default()
+    };
+    let (lock, _) = LockMode::Init
+        .reconcile(None, &lineage, &exports(label), &BTreeMap::new())
+        .unwrap();
+    let output = "output:entry#List.count";
+    let edits = Edits {
+        renames: vec![(label.into(), output.into())],
+        ..Default::default()
+    };
+    assert!(matches!(
+        LockMode::Update.reconcile(
+            Some(&lock),
+            &lineage,
+            &exports(output),
+            &BTreeMap::from([("exports".into(), edits)])
+        ),
+        Err(LockError::Invalid(_))
+    ));
+}
+
+#[test]
 fn explicit_retirement_probes_past_a_reservation_in_another_namespace() {
     let lineage = "f".repeat(64);
     let decl = Declarations {
@@ -560,7 +588,7 @@ fn explicit_retirement_probes_past_a_reservation_in_another_namespace() {
         ..Default::default()
     };
     let (mut lock, _) = LockMode::Init
-        .reconcile(None, &lineage, &decl, BTreeMap::new())
+        .reconcile(None, &lineage, &decl, &BTreeMap::new())
         .unwrap();
     let candidate = lock.handlers.active.remove("h").unwrap();
     lock.exports.retired.push(candidate);
@@ -573,7 +601,7 @@ fn explicit_retirement_probes_past_a_reservation_in_another_namespace() {
         },
     )]);
     let (lock, _) = LockMode::Update
-        .reconcile(Some(&lock), &lineage, &decl, edits)
+        .reconcile(Some(&lock), &lineage, &decl, &edits)
         .unwrap();
     assert_eq!(lock.handlers.active["h"], candidate + 1);
     assert_eq!(lock.handlers.retired, [42]);

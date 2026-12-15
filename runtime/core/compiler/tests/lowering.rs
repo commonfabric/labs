@@ -29,6 +29,7 @@ fn request(src: &str) -> CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), src.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Limits::default(),
     }

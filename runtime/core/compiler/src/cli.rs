@@ -155,6 +155,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         entry: name.into(),
         modules,
         lock: previous,
+        edits: Default::default(),
         lock_mode,
         limits: Default::default(),
     };

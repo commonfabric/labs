@@ -21,6 +21,7 @@ fn request(name: &str, entry: &str) -> CompileRequest {
         entry: entry.into(),
         modules,
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     }

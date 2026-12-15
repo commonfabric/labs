@@ -130,6 +130,7 @@ async fn exercise() {
         )]
         .into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     };

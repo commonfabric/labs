@@ -286,6 +286,7 @@ fn request() -> CompileRequest {
         modules: bundle.modules,
         entry: bundle.entry,
         lock: bundle.lock,
+        edits: Default::default(),
         lock_mode: LockMode::Check,
         limits: Default::default(),
     }
@@ -734,6 +735,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), text.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     };
@@ -835,6 +837,7 @@ async fn survey(survey: Survey) {
         entry: entry.into(),
         modules: [(entry.into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     };
@@ -842,6 +845,7 @@ async fn survey(survey: Survey) {
     let saved = service.save(owner, &frame).await.unwrap();
     let checked = CompileRequest {
         lock: Some(saved.lock.clone()),
+        edits: Default::default(),
         lock_mode: LockMode::Check,
         ..request.clone()
     };
@@ -1785,6 +1789,7 @@ export const Label = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), label.replace("title", field))].into(),
             lock: None,
+            edits: Default::default(),
             lock_mode: LockMode::Init,
             limits: Default::default(),
         };
@@ -1994,6 +1999,7 @@ export const Footer = pattern((s:PatternState<{item:Item}>) => ({
         ]
         .into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     };
@@ -2123,6 +2129,7 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     };

@@ -355,6 +355,18 @@ export function writeAdministration(m: SourceFrame, fields: [number, Bytes][]) {
       fields.push([9, id]);
     }
   }
+  if (m.kind === "save" && m.edits?.length) {
+    if (m.lockMode !== "update") throw new TypeError("Expected lock update");
+    const edits = m.edits;
+    add(14, (w) => {
+      w.list(edits, ({ section, name, renameTo }) => {
+        w.text(text(section));
+        w.text(text(name));
+        w.bool(renameTo !== undefined);
+        if (renameTo !== undefined) w.text(text(renameTo));
+      });
+    });
+  }
   if (m.kind !== "save" && m.revision !== undefined) {
     fields.push([10, branchField(m.revision)[1]]);
   }
@@ -379,6 +391,7 @@ export function readAdministration(
 ): SourceFrame {
   const seen = new Set<number>();
   let branch: bigint | undefined, revision: bigint | undefined;
+  let edits: SavePattern["edits"];
   let condition: SaveCondition | undefined, report: SaveReport | undefined;
   let check = false,
     clientEventId: string | undefined,
@@ -388,7 +401,7 @@ export function readAdministration(
       m.kind === "bundle"
         ? tag !== 10
         : m.kind === "save"
-        ? tag < 6 || tag > 9
+        ? tag !== 14 && (tag < 6 || tag > 9)
         : tag < 8 || tag > 12
     ) return;
     if (seen.has(tag)) throw new TypeError("Duplicate administration field");
@@ -429,6 +442,17 @@ export function readAdministration(
       case 11:
         bundleId = f.bytes(32).toHex();
         break;
+      case 14:
+        if (m.kind !== "save" || m.lockMode !== "update") {
+          throw new TypeError("Expected lock update");
+        }
+        edits = f.list(() => ({
+          section: text(f.text()),
+          name: text(f.text()),
+          ...(f.bool() && { renameTo: text(f.text()) }),
+        }));
+        if (!edits.length) throw new TypeError("Empty lock edits");
+        break;
       case 12: {
         const planHash = f.bool() ? f.bytes(32).toHex() : undefined;
         const refusal = f.text();
@@ -447,6 +471,7 @@ export function readAdministration(
     ...(branch !== undefined && { branch }),
     ...(revision !== undefined && { revision }),
     ...(condition && { condition }),
+    ...(edits && { edits }),
     ...(check ? { check } : {}),
     ...(clientEventId && { clientEventId }),
     ...(bundleId && { bundleId }),

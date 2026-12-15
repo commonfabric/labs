@@ -11,7 +11,7 @@ use commonfabric_core_protocol::session::{
     self, ClientKind, Control, Further, Limits, Open, Routing,
 };
 use commonfabric_core_protocol::{
-    lifecycle::{PROTOCOL, WRITE_BOUND},
+    lifecycle::{LOCK_EDITS, PROTOCOL, WRITE_BOUND},
     lifecycle::{description_bytes, open_bytes, renew_bytes, welcome_bytes},
     protocol::{Refusal, ServerMessage},
 };
@@ -61,6 +61,7 @@ pub struct Client {
     reads_for: Option<ReadDelegation>,
     /// Session count bound advertised by the deployment.
     pub max_sessions: Option<u32>,
+    pub(crate) lock_edits: bool,
     pub(crate) credentials: Arc<Credentials>,
     pub(crate) endpoint: String,
     pub(crate) journal: Journal,
@@ -400,6 +401,7 @@ impl Client {
             retry_window_ms: ready.retry_window_ms,
             limits: ready.limits,
             max_sessions: ready.max_sessions,
+            lock_edits: ready.lock_edits,
         }
     }
 
@@ -527,6 +529,7 @@ fn disconnected() -> std::io::Error {
 mod tests;
 
 struct Ready {
+    lock_edits: bool,
     session: u32,
     principal: MlDsa65Did,
     inbox: mpsc::Receiver<Result<Vec<u8>>>,
@@ -597,7 +600,7 @@ impl Opening {
         let client_nonce = random()?;
         let open = Control::Open(Open {
             kind: ClientKind::Row,
-            understands: vec!["base".into(), WRITE_BOUND.into()],
+            understands: vec!["base".into(), WRITE_BOUND.into(), LOCK_EDITS.into()],
             requires: if actor.acts_for && actor.scope.reads.is_some() {
                 vec!["base".into(), WRITE_BOUND.into()]
             } else {
@@ -835,7 +838,7 @@ impl Connection {
                 limits,
                 token,
                 server_signature,
-                ..
+                offers,
             })) => {
                 let opening = self.opening.as_mut().ok_or("Unexpected welcome")?;
                 let proof = opening.proof.take().ok_or("Missing challenge")?;
@@ -853,6 +856,7 @@ impl Connection {
                 self.limit = route.max_sessions.or(self.limit);
                 let (deliveries, inbox) = mpsc::channel(32);
                 let ready = Ready {
+                    lock_edits: offers.iter().any(|name| name == LOCK_EDITS),
                     session: id,
                     principal: proof.principal.clone(),
                     inbox,

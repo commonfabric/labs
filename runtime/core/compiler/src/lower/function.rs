@@ -45,6 +45,7 @@ pub(super) struct Frame {
     pub pure: bool,
     pub returns: Option<TypeId>,
     pub inline_callback: bool,
+    pub in_loop: bool,
     pub assigned: Set<LocalId>,
     pub ready: Set<InputId>,
 }
@@ -64,6 +65,7 @@ impl Frame {
             pure,
             returns: None,
             inline_callback: false,
+            in_loop: false,
             ready: Set::new(),
             assigned: Set::new(),
             env: Map::new(),
@@ -596,6 +598,28 @@ impl<'a> Lower<'a, '_> {
                     .slots
                     .get(name)
                     .ok_or_else(|| f.fail("missing collection binding"))?;
+                // A projection source runs before its guard. Keep private membership
+                // reads in the selected arm so other viewers never scan the rows.
+                // Loops share the projection snapshot across all iterations.
+                if !f.path.is_empty()
+                    && !f.in_loop
+                    && rel.policies.existence.is_some()
+                    && matches!(rel.source, RelationSource::Stored)
+                    && self.plan.inputs[&slot.input].wish.is_none()
+                    && let TypeDef::Array { element } = self.plan.types[v.ty.0 as usize]
+                {
+                    let ty = v.ty;
+                    let query = self.private_scan(slot.relation, element);
+                    return Ok(f.push(
+                        ty,
+                        Operation::Query {
+                            query,
+                            arguments: vec![],
+                            cardinality: Cardinality::Many,
+                        },
+                        trace,
+                    ));
+                }
                 return Ok(Value { trace, ..v.clone() });
             }
             f.branch.extend(trace.iter().cloned());
@@ -1313,6 +1337,7 @@ impl<'a> Lower<'a, '_> {
             pure: f.pure,
             returns: f.returns,
             inline_callback: f.inline_callback,
+            in_loop: f.in_loop,
             ready: f.ready.clone(),
             assigned: Set::new(),
         };

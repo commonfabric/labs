@@ -2,6 +2,7 @@
 use crate::session::{Control, Nonce};
 use serde_json::Value;
 pub const PROTOCOL: &str = "cf-row-v1";
+pub const LOCK_EDITS: &str = "lock-edits";
 pub const WRITE_BOUND: &str = "acts-for-write-bound";
 /// A deployment can change its feature requirements while clients are connected.
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -35,7 +36,7 @@ impl Features {
 impl Default for Features {
     fn default() -> Self {
         Self {
-            offers: vec!["base".into(), WRITE_BOUND.into()],
+            offers: vec!["base".into(), WRITE_BOUND.into(), LOCK_EDITS.into()],
             requires: vec!["base".into()],
         }
     }

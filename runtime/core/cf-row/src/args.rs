@@ -3,12 +3,14 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use commonfabric_core_client::LockEdit;
 use serde_json::Value;
 
 #[derive(Parser)]
 #[command(
     name = "cf-row",
-    about = "Run a row server, manage spaces and test patterns."
+    about = "Run a row server, manage spaces and test patterns.",
+    after_help = "For save and check, use --lock FILE --update-lock with repeatable --rename SECTION:OLD=NEW or --retire SECTION:NAME to confirm PLAN-11 changes."
 )]
 pub struct Cli {
     /// Deployment WebSocket origin
@@ -66,9 +68,38 @@ pub struct Install {
     /// Allow the compiler to update the supplied lock
     #[arg(long, requires = "lock")]
     pub update_lock: bool,
+    /// Keep a declaration ID under a new name (repeatable)
+    #[arg(long, value_name = "SECTION:OLD=NEW", value_parser = parse_rename, requires = "update_lock", conflicts_with = "watch")]
+    pub rename: Vec<LockEdit>,
+    /// Reserve a removed declaration ID permanently (repeatable)
+    #[arg(long, value_name = "SECTION:NAME", value_parser = parse_retirement, requires = "update_lock", conflicts_with = "watch")]
+    pub retire: Vec<LockEdit>,
     /// Save again when a source module changes
     #[arg(long, conflicts_with = "event_id")]
     pub watch: bool,
+}
+
+fn parse_retirement(value: &str) -> Result<LockEdit, String> {
+    let (section, name) = value
+        .split_once(':')
+        .filter(|(section, name)| !section.is_empty() && !name.is_empty())
+        .ok_or("Expected SECTION:NAME")?;
+    Ok(LockEdit {
+        section: section.into(),
+        name: name.into(),
+        rename_to: None,
+    })
+}
+
+fn parse_rename(value: &str) -> Result<LockEdit, String> {
+    let (from, to) = value
+        .split_once('=')
+        .filter(|(_, to)| !to.is_empty())
+        .ok_or("Expected SECTION:OLD=NEW")?;
+    Ok(LockEdit {
+        rename_to: Some(to.into()),
+        ..parse_retirement(from)?
+    })
 }
 
 #[derive(Args)]
@@ -233,7 +264,7 @@ pub enum Command {
     Home(Home),
     /// Compile and run local pattern tests in isolated spaces
     Test {
-        /// One or more .test.ts or .test.tsx modules
+        /// Test directories or individual .test.ts and .test.tsx modules
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<PathBuf>,
         /// Reproduce principal keys and batch logs

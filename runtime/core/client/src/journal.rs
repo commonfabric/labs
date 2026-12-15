@@ -349,12 +349,17 @@ impl Client {
         let create = Create::decode(&bytes).is_some_and(|c| {
             c.genesis.space_id == space_id && c.genesis.first_owner == self.principal.digest()
         });
+        let mut needs_edits = false;
         if event.is_none() && !create && !designation {
             let Some((SourceMessage::SavePattern { space, .. }, options)) =
                 SourceMessage::decode_with(&bytes)
             else {
                 return Err("Invalid journal request".into());
             };
+            needs_edits = !options.edits.is_empty();
+            if needs_edits && !self.lock_edits {
+                return Err("Server does not offer lock-edits".into());
+            }
             if options.client_event_id.as_deref() != Some(&id)
                 || space != space_id
                 || options.branch != entry.branch
@@ -371,7 +376,8 @@ impl Client {
                     || e.is::<tokio::time::error::Elapsed>() =>
             {
                 let mut next = self.reconnect().await?;
-                if next.deployment != self.deployment
+                if (needs_edits && !next.lock_edits)
+                    || next.deployment != self.deployment
                     || next.principal != self.principal
                     || now().saturating_sub(entry.timestamp) >= next.retry_window_ms
                 {

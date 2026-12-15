@@ -18,6 +18,7 @@ fn request(text: String) -> CompileRequest {
         ]
         .into(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     }

@@ -40,6 +40,7 @@ fn main() {
             .map(|&path| (path.to_owned(), fs::read_to_string(path).unwrap()))
             .collect(),
         lock: None,
+        edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Default::default(),
     };
