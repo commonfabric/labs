@@ -270,8 +270,10 @@ pub struct SessionOpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_owner: Option<String>,
     /// The attribution the caller supplies (AGENT-24).
+    // Boxed, so that a call of the control protocol stays small whichever
+    // method it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attribution: Option<SuppliedAttribution>,
+    pub attribution: Option<Box<SuppliedAttribution>>,
     /// The caller's record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<CallerRecord>,

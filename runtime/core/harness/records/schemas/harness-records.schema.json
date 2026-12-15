@@ -3426,7 +3426,7 @@
         },
         {
           "const": "ended",
-          "description": "Prompt parts arrived for a run whose terminal state is stored (AGENT-11).",
+          "description": "Prompt parts or a request to cancel arrived for a session with no run in flight: the run's terminal state is stored (AGENT-11, AGENT-18).",
           "type": "string"
         },
         {
@@ -3456,7 +3456,7 @@
         },
         {
           "const": "not-run",
-          "description": "A call of a response was not run, because its run ended first.",
+          "description": "A call of a response was not run: its run ended first, or the call was to end the turn and a caller's message that no request had held arrived before it (AGENT-11).",
           "type": "string"
         },
         {

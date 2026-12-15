@@ -229,8 +229,9 @@ loop_classes!(
     /// Every attempt of a model request returned a response with no text
     /// and no tool call (AGENT-17).
     EmptyResponse = "empty-response",
-    /// Prompt parts arrived for a run whose terminal state is stored
-    /// (AGENT-11).
+    /// Prompt parts or a request to cancel arrived for a session with no
+    /// run in flight: the run's terminal state is stored (AGENT-11,
+    /// AGENT-18).
     Ended = "ended",
     /// A label is above the ceiling it was tested against (AGENT-27,
     /// AGENT-39, AGENT-50).
@@ -245,7 +246,9 @@ loop_classes!(
     Destination = "destination",
     /// A call was canceled with its run (AGENT-18).
     Cancelled = "cancelled",
-    /// A call of a response was not run, because its run ended first.
+    /// A call of a response was not run: its run ended first, or the call
+    /// was to end the turn and a caller's message that no request had held
+    /// arrived before it (AGENT-11).
     NotRun = "not-run",
     /// A child run did not complete (AGENT-42).
     Child = "child",

@@ -373,6 +373,58 @@ pub struct ShownView {
     pub cut: Option<Cut>,
 }
 
+/// The fixed text of a withheld outcome's view (AGENT-27).
+pub const WITHHELD_TEXT: &str = "The outcome is withheld from this conversation.";
+
+/// What a withheld outcome's view holds after [`WITHHELD_TEXT`] where the
+/// session holds the value: the text before the value's handle, and the text
+/// after it.
+const HELD_TEXT: (&str, &str) = (
+    " The session holds it as ",
+    ", which a tool may be given where it takes a reference.",
+);
+
+impl ShownView {
+    /// The view of a withheld outcome: the fixed text, and the handle that
+    /// names the value the session holds, where it holds one (AGENT-27).
+    pub fn withheld(held: Option<&Handle>) -> Self {
+        let mut text = String::from(WITHHELD_TEXT);
+        if let Some(handle) = held {
+            text.push_str(HELD_TEXT.0);
+            text.push_str(handle.as_str());
+            text.push_str(HELD_TEXT.1);
+        }
+        Self {
+            text,
+            fields: None,
+            attachments: Vec::new(),
+            cut: None,
+        }
+    }
+
+    /// The handle a view of a withheld outcome names, where the view is one
+    /// and names one.
+    pub fn held(&self) -> Option<Handle> {
+        let rest = self.text.strip_prefix(WITHHELD_TEXT)?;
+        let handle = rest.strip_prefix(HELD_TEXT.0)?.strip_suffix(HELD_TEXT.1)?;
+        (self.fields.is_none() && self.attachments.is_empty() && self.cut.is_none())
+            .then(|| Handle(handle.into()))
+    }
+}
+
+/// The kind of the referent that names a value a session holds and its model
+/// may not be shown (AGENT-38).
+pub const HELD_KIND: &str = "held-value";
+
+impl HeldValue {
+    /// The identity of the value held for the withheld outcome of `call`. It
+    /// is derived from the call and not from the value, so the handle the
+    /// model is shown says nothing of the value (AGENT-27).
+    pub fn identity(call: &CallId) -> String {
+        format!("held:{call}")
+    }
+}
+
 /// An outcome as the model was shown it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ShownOutcome {
