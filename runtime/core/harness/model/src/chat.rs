@@ -18,6 +18,9 @@ use crate::{
 /// The controls a profile may state for this format.
 pub(crate) const CONTROLS: [&str; 2] = ["max_output_tokens", "reasoning_effort"];
 
+/// What is wrong with a response whose message is not the model's.
+const OTHER_ROLE: &str = "the message of the response states a role other than `assistant`";
+
 /// The identifiers and the arguments a continuation holds for the calls of
 /// one response, in the order of the calls.
 fn continuation_of<'a>(continuation: Option<&'a Value>, model: &str) -> &'a [Value] {
@@ -316,6 +319,9 @@ pub(crate) fn read_whole(response: &Value, model: &str, wait: u64) -> Result<Rea
     if let Some(failure) = stopped_early(reason) {
         return Err(failed(failure));
     }
+    if !failure::of_the_model(message) {
+        return Err(failed(failure::unreadable(OTHER_ROLE)));
+    }
     let mut text = content_text(message.get("content"));
     if let Some(refusal) = message.get("refusal").and_then(Value::as_str) {
         text.push_str(refusal);
@@ -410,6 +416,9 @@ impl Stream {
         let Some(delta) = choice.get("delta") else {
             return Ok(());
         };
+        if !failure::of_the_model(delta) {
+            return Err(failure::unreadable(OTHER_ROLE).into());
+        }
         self.evidence.annotations(delta.get("annotations"));
         for name in ["content", "refusal"] {
             let written = content_text(delta.get(name));

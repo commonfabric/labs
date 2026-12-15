@@ -69,18 +69,136 @@ struct Input<'a> {
     items: Vec<Value>,
     /// The identifier the service knows each call by.
     call_ids: HashMap<&'a CallId, String>,
+    /// The messages among the items, which a compaction may retain.
+    messages: Vec<Sent>,
+}
+
+/// A message of a request, as a compaction of the request is checked
+/// against it.
+pub(crate) struct Sent {
+    said: Said,
+    /// What a continuation keeps of the message, for [`Input::retained`].
+    kept: Value,
+}
+
+/// What a message says: its role, and each of its parts by what it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Said {
+    role: String,
+    parts: Vec<(&'static str, String)>,
+}
+
+impl Said {
+    /// Reads a message item. An item with a part of a kind no request of
+    /// the adapter holds says nothing it could be compared with.
+    fn of(item: &Value) -> Option<Self> {
+        let role = item.get("role")?.as_str()?.to_owned();
+        let mut parts = Vec::new();
+        match item.get("content")? {
+            Value::String(text) => parts.push(("text", text.clone())),
+            Value::Array(content) => {
+                for part in content {
+                    let (kind, member) = match part.get("type")?.as_str()? {
+                        "input_text" | "output_text" => ("text", "text"),
+                        "refusal" => ("refusal", "refusal"),
+                        "input_image" => ("image", "image_url"),
+                        "input_file" => ("file", "file_data"),
+                        _ => return None,
+                    };
+                    parts.push((kind, part.get(member)?.as_str()?.to_owned()));
+                }
+            }
+            _ => return None,
+        }
+        Some(Self { role, parts })
+    }
 }
 
 impl<'a> Input<'a> {
+    /// Adds a message. `kept` is what a continuation keeps of it.
+    fn add(&mut self, item: Value, kept: Value) {
+        if let Some(said) = Said::of(&item) {
+            self.messages.push(Sent { said, kept });
+        }
+        self.items.push(item);
+    }
+
     fn message(&mut self, text: &str) {
         let index = self.items.len();
-        self.items.push(json!({
+        let item = json!({
             "type": "message",
             "id": format!("msg_cf_{index}"),
             "role": "assistant",
             "status": "completed",
             "content": [{ "type": "output_text", "text": text, "annotations": [] }],
-        }));
+        });
+        self.add(item, json!({ "kept": "message", "text": text }));
+    }
+
+    /// Writes the items a compaction left in the place of the context. They
+    /// are the whole window the service returned, in its order. A part of
+    /// the prompt the loop still sends is before them in the context, and
+    /// where the window holds it too, it stands in the window's place alone.
+    fn retained(&mut self, window: &[Value]) -> Result<(), GatewayFailure> {
+        let before = std::mem::take(&mut self.items);
+        let mut messages = std::mem::take(&mut self.messages);
+        for item in window {
+            let text = || item.get("text").and_then(Value::as_str).unwrap_or_default();
+            match item.get("kept").and_then(Value::as_str) {
+                Some("prompt") => {
+                    let read = |name: &str| item.get(name).cloned().unwrap_or_default();
+                    let role = serde_json::from_value(read("role"));
+                    let attachments = serde_json::from_value(read("attachments"));
+                    let (Ok(role), Ok(attachments)) = (role, attachments) else {
+                        return Err(failure::fails(
+                            "The compacted context could not be read.",
+                            Some("a retained part of a prompt has another form".into()),
+                        ));
+                    };
+                    let attachments: Vec<Attachment> = attachments;
+                    self.prompt(role, text(), &attachments)?;
+                }
+                Some("summary") => self.summary(text()),
+                Some("message") => self.message(text()),
+                Some("cited") => {
+                    let message = item.get("item").cloned().unwrap_or_default();
+                    self.cited(&message);
+                }
+                _ => self.items.push(item.clone()),
+            }
+        }
+        let window = std::mem::replace(&mut self.items, before);
+        for item in &window {
+            let Some(said) = Said::of(item) else {
+                continue;
+            };
+            let same = |earlier: &Value| Said::of(earlier).as_ref() == Some(&said);
+            if let Some(place) = self.items.iter().position(same) {
+                self.items.remove(place);
+                if let Some(place) = messages.iter().position(|sent| sent.said == said) {
+                    messages.remove(place);
+                }
+            }
+        }
+        self.items.extend(window);
+        messages.append(&mut self.messages);
+        self.messages = messages;
+        Ok(())
+    }
+
+    fn summary(&mut self, text: &str) {
+        self.add(
+            user(render::summary(text)),
+            json!({ "kept": "summary", "text": text }),
+        );
+    }
+
+    /// Writes a message of the model with the sources its text cites. It is
+    /// the model's, whatever role a stored copy of it states.
+    fn cited(&mut self, message: &Value) {
+        let mut item = message.clone();
+        item["role"] = "assistant".into();
+        self.add(item.clone(), json!({ "kept": "cited", "item": item }));
     }
 
     fn call(&mut self, call: &'a harness_loop::ContextCall, marker: Option<&Value>) {
@@ -109,10 +227,15 @@ impl<'a> Input<'a> {
         text: Option<&'a str>,
         calls: &'a [harness_loop::ContextCall],
         continuation: Option<&'a Value>,
-    ) {
+    ) -> Result<(), GatewayFailure> {
         let mut text = text.filter(|text| !text.is_empty());
         let mut calls = calls.iter();
         let model = self.request.model.model.as_str();
+        if continuation.is_some_and(|continuation| continuation.get(COMPACTED).is_some())
+            && let Some(window) = continuation_of(continuation, self.dialect, model)
+        {
+            return self.retained(window);
+        }
         for item in continuation_of(continuation, self.dialect, model)
             .into_iter()
             .flatten()
@@ -125,7 +248,7 @@ impl<'a> Input<'a> {
                         // still the text of the response, and is written
                         // anew without them where the text was changed.
                         if message_text(item) == text && item.get("content").is_some() {
-                            self.items.push(item.clone());
+                            self.cited(item);
                         } else {
                             self.message(text);
                         }
@@ -146,6 +269,7 @@ impl<'a> Input<'a> {
         for call in calls {
             self.call(call, None);
         }
+        Ok(())
     }
 
     /// A file as a part of a message or of an output.
@@ -181,7 +305,13 @@ impl<'a> Input<'a> {
         } else {
             user(text)
         };
-        self.items.push(item);
+        let kept = json!({
+            "kept": "prompt",
+            "role": role,
+            "text": text,
+            "attachments": attachments,
+        });
+        self.add(item, kept);
         Ok(())
     }
 
@@ -217,12 +347,13 @@ impl<'a> Input<'a> {
 }
 
 /// The `input` of a request: the context, item by item.
-fn input(request: &ModelRequest<'_>, dialect: Dialect) -> Result<Vec<Value>, GatewayFailure> {
+fn input<'a>(request: &'a ModelRequest<'a>, dialect: Dialect) -> Result<Input<'a>, GatewayFailure> {
     let mut input = Input {
         request,
         dialect,
         items: Vec::new(),
         call_ids: HashMap::new(),
+        messages: Vec::new(),
     };
     for item in request.context {
         match item {
@@ -231,12 +362,12 @@ fn input(request: &ModelRequest<'_>, dialect: Dialect) -> Result<Vec<Value>, Gat
                 text,
                 attachments,
             } => input.prompt(*role, text, attachments)?,
-            ContextItem::Summary { text } => input.items.push(user(render::summary(text))),
+            ContextItem::Summary { text } => input.summary(text),
             ContextItem::Model {
                 text,
                 calls,
                 continuation,
-            } => input.model(text.as_deref(), calls, continuation.as_ref()),
+            } => input.model(text.as_deref(), calls, continuation.as_ref())?,
             ContextItem::Outcome {
                 call,
                 tool,
@@ -244,7 +375,7 @@ fn input(request: &ModelRequest<'_>, dialect: Dialect) -> Result<Vec<Value>, Gat
             } => input.outcome(call, tool, outcome)?,
         }
     }
-    Ok(input.items)
+    Ok(input)
 }
 
 fn control<'a>(request: &'a ModelRequest<'_>, name: &str) -> Option<&'a Value> {
@@ -259,7 +390,7 @@ pub(crate) fn body(
     entry: &ModelEntry,
     stream: bool,
 ) -> Result<Value, GatewayFailure> {
-    let mut input = input(request, dialect)?;
+    let mut input = input(request, dialect)?.items;
     if request.purpose == Purpose::Summary {
         input.push(json!({
             "role": "developer",
@@ -336,16 +467,23 @@ pub(crate) fn body(
 }
 
 /// The body of a request that asks the service to compact the context
-/// (AGENT-19).
-pub(crate) fn compaction_body(request: &ModelRequest<'_>) -> Result<Value, GatewayFailure> {
+/// (AGENT-19), and the messages it holds.
+pub(crate) fn compaction_body(
+    request: &ModelRequest<'_>,
+) -> Result<(Value, Vec<Sent>), GatewayFailure> {
+    let input = input(request, Dialect::Gateway)?;
     let mut body = Map::new();
     body.insert("model".into(), request.model.model.clone().into());
     if let Some(instructions) = request.instructions {
         body.insert("instructions".into(), instructions.into());
     }
-    body.insert("input".into(), input(request, Dialect::Gateway)?.into());
-    Ok(Value::Object(body))
+    body.insert("input".into(), input.items.into());
+    Ok((Value::Object(body), input.messages))
 }
+
+/// The member of a continuation that says its items are the whole context
+/// a compaction left, and not the items of one response.
+const COMPACTED: &str = "compacted";
 
 /// What a response holds, before its usage is read.
 #[derive(Debug, Default, PartialEq)]
@@ -421,6 +559,13 @@ pub(crate) fn read_output(
     for item in items {
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
+                // A response is the model's. A message of another role would
+                // go back with the next request as words of that role.
+                if !failure::of_the_model(item) {
+                    return Err(failure::unreadable(
+                        "a message of the response states a role other than `assistant`",
+                    ));
+                }
                 text.push_str(&message_text(item));
                 let parts = item.get("content").and_then(Value::as_array);
                 for part in parts.into_iter().flatten() {
@@ -550,6 +695,22 @@ fn settled(response: &Value, wait: u64) -> Result<Vec<Value>, GatewayFailure> {
         .ok_or_else(|| failure::unreadable("the response has no list of output items"))
 }
 
+/// The output items of a response that arrived whole, with the checks of
+/// its status and of the error it may state.
+fn whole_output(response: &Value, wait: u64) -> Result<Vec<Value>, GatewayFailure> {
+    if !response.is_object() {
+        return Err(failure::unreadable("the response is not a JSON object"));
+    }
+    // A response that states an error and no output is a failure the
+    // service wrote with a status of success.
+    if response.get("output").is_none()
+        && let Some(stated) = response.get("error").and_then(Stated::of)
+    {
+        return Err(failure::stated(&stated, wait));
+    }
+    settled(response, wait)
+}
+
 /// Reads a response that arrived whole, as one JSON object.
 pub(crate) fn read_whole(
     response: &Value,
@@ -568,19 +729,7 @@ pub(crate) fn read_whole(
             model: reported_model(response),
         }),
     };
-    if !response.is_object() {
-        return Err(failed(failure::unreadable(
-            "the response is not a JSON object",
-        )));
-    }
-    // A response that states an error and no output is a failure the
-    // service wrote with a status of success.
-    if response.get("output").is_none()
-        && let Some(stated) = response.get("error").and_then(Stated::of)
-    {
-        return Err(failed(failure::stated(&stated, wait)));
-    }
-    let output = settled(response, wait).map_err(failed)?;
+    let output = whole_output(response, wait).map_err(failed)?;
     let mut read = read_output(&output, dialect, model).map_err(failed)?;
     read.usage = usage.clone();
     read.reported_model = reported_model(response);
@@ -800,29 +949,66 @@ impl Stream {
 }
 
 /// Reads the response of a compaction request: the items that replace the
-/// context, which go back to the service as they are (AGENT-19).
-pub(crate) fn read_compaction(response: &Value, model: &str) -> Result<Read, FailedRead> {
+/// context, in the order the service gave them (AGENT-19).
+///
+/// The service returns messages it retained beside the compaction. Each is
+/// one of those that were `sent`, with its role, and is kept as the adapter
+/// wrote it. Any other message fails the attempt, because the next request
+/// would carry it as words of the person or of the model.
+pub(crate) fn read_compaction(
+    response: &Value,
+    model: &str,
+    sent: &[Sent],
+    wait: u64,
+) -> Result<Read, FailedRead> {
     let usage = response
         .get("usage")
         .filter(|usage| usage.is_object())
         .cloned();
-    let failed = |what: &str| FailedRead {
-        failure: failure::unreadable(what),
+    let failed = |failure| FailedRead {
+        failure,
         reported: Box::new(ServiceReport {
             usage: usage.clone(),
             model: reported_model(response),
         }),
     };
-    let Some(output) = response.get("output").and_then(Value::as_array) else {
-        return Err(failed("the compaction has no list of output items"));
-    };
-    let kept: Vec<Value> = output
-        .iter()
-        .filter(|item| replayable(item))
-        .cloned()
-        .collect();
-    if kept.is_empty() {
-        return Err(failed(
+    let unreadable = |what: &str| failed(failure::unreadable(what));
+    let output = whole_output(response, wait).map_err(failed)?;
+    let mut left: Vec<&Sent> = sent.iter().collect();
+    let mut window = Vec::new();
+    let mut compacted = false;
+    for item in &output {
+        match item.get("type").and_then(Value::as_str) {
+            Some("compaction") if replayable(item) => {
+                compacted = true;
+                window.push(item.clone());
+            }
+            Some("reasoning") => {
+                // Reasoning the service did not encrypt cannot go back.
+                if replayable(item) {
+                    window.push(item.clone());
+                }
+            }
+            Some("message") => {
+                // Each message that was sent is retained once at most.
+                let said = Said::of(item);
+                let place = left
+                    .iter()
+                    .position(|sent| Some(&sent.said) == said.as_ref())
+                    .ok_or_else(|| {
+                        unreadable("the compaction holds a message that was not sent to it")
+                    })?;
+                window.push(left.remove(place).kept.clone());
+            }
+            _ => {
+                return Err(unreadable(
+                    "the compaction holds an item that cannot go back to the service",
+                ));
+            }
+        }
+    }
+    if !compacted {
+        return Err(unreadable(
             "the compaction holds no item that can replace the context",
         ));
     }
@@ -832,7 +1018,8 @@ pub(crate) fn read_compaction(response: &Value, model: &str) -> Result<Read, Fai
         continuation: Some(json!({
             "format": WireFormat::Responses.name(),
             "model": model,
-            "output": kept,
+            COMPACTED: true,
+            "output": window,
         })),
         usage,
         reported_model: reported_model(response),

@@ -26,7 +26,7 @@ use crate::{
     http::{self, Client, Header, HttpError},
     recording::{Exchange, SHOWN_RESPONSE_HEADERS, Tap},
     render,
-    responses::{self, Dialect, FailedRead, Read, ServiceReport},
+    responses::{self, Dialect, FailedRead, Read, Sent, ServiceReport},
     secret::{Redactor, Secret},
     sign_in::{ORIGINATOR, SignIn, SignInError},
     sse::Events,
@@ -340,11 +340,11 @@ pub(crate) struct ModelGateway {
 }
 
 /// How a response is read.
-#[derive(Clone, Copy)]
 enum Reading {
     Responses(Dialect),
     Chat,
-    Compaction,
+    /// As the compaction of a request that held these messages.
+    Compaction(Vec<Sent>),
 }
 
 /// The request of an attempt, as it is written to the gateway.
@@ -660,13 +660,15 @@ impl ModelGateway {
                     responses::read_whole(&response, dialect, model, wait)
                 }
                 Reading::Chat => chat::read_whole(&response, model, wait),
-                Reading::Compaction => responses::read_compaction(&response, model),
+                Reading::Compaction(sent) => {
+                    responses::read_compaction(&response, model, &sent, wait)
+                }
             }?);
         }
         let mut reader = match reading {
             Reading::Responses(dialect) => Reader::Responses(responses::Stream::new(dialect)),
             Reading::Chat => Reader::Chat(chat::Stream::default()),
-            Reading::Compaction => {
+            Reading::Compaction(_) => {
                 return Err(failure::unreadable("the compaction arrived as a stream").into());
             }
         };
@@ -778,11 +780,10 @@ impl ModelGateway {
         let compaction = request.purpose == Purpose::Summary && self.model.compaction;
         let stream = !compaction && self.streams();
         let (path, body, reading) = match (format, compaction) {
-            (_, true) => (
-                COMPACTION_PATH,
-                responses::compaction_body(&request)?,
-                Reading::Compaction,
-            ),
+            (_, true) => {
+                let (body, sent) = responses::compaction_body(&request)?;
+                (COMPACTION_PATH, body, Reading::Compaction(sent))
+            }
             (WireFormat::Responses, _) => (
                 format.path(),
                 responses::body(&request, Dialect::Gateway, &self.model, stream)?,

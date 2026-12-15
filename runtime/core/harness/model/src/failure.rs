@@ -280,6 +280,14 @@ pub(crate) fn cut_short(what: impl AsRef<str>, wait: u64) -> GatewayFailure {
     )
 }
 
+/// Whether a message of a response is the model's own, which is what every
+/// format defines: its role is `assistant`, or it states none.
+pub(crate) fn of_the_model(message: &Value) -> bool {
+    message
+        .get("role")
+        .is_none_or(|role| role.is_null() || role == "assistant")
+}
+
 /// A fault of a part of the harness that an attempt read, such as a file
 /// of an attachment, as the failure of the attempt.
 pub(crate) fn of_fault(fault: Fault) -> GatewayFailure {
