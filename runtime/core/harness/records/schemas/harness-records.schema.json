@@ -458,7 +458,7 @@
         },
         {
           "const": "run",
-          "description": "The run itself: it ended at a limit, it ended while it owed something, or its model said the work cannot be done (AGENT-10, AGENT-15, AGENT-16).",
+          "description": "The run itself: it ended at a limit, it ended while it owed something, or every attempt of a model request came back empty (AGENT-10, AGENT-15, AGENT-17).",
           "type": "string"
         }
       ]
@@ -612,6 +612,10 @@
     },
     "CallerRecord": {
       "description": "A caller's record: one JSON object of at most 16 KiB that the harness stores with the snapshot and never reads (RUN-11).",
+      "type": "object"
+    },
+    "CancelRequested": {
+      "description": "The body of the event that a caller asked that a run be canceled. The event names the turn and the run. It is stored when the request arrives and before the request is answered, so a run whose process ended after that is canceled when it is resumed, and is not continued (AGENT-18).",
       "type": "object"
     },
     "CapabilityDescription": {
@@ -1180,6 +1184,13 @@
     "CredentialBinding": {
       "description": "The credential a session uses for its model service (AGENT-22). The credential itself never appears in a record (RUN-21).",
       "properties": {
+        "account": {
+          "description": "A mark the gateway adapter derives from the account the credential belongs to, where it knows the account. The mark tells two accounts apart and is never the account's identifier itself (RUN-21).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "owner": {
           "description": "The credential's owner.",
           "type": "string"
@@ -1749,7 +1760,7 @@
         },
         {
           "const": "gave-up",
-          "description": "The model could not do what the turn asked.",
+          "description": "The model could not do what the turn asked. The run completes: a model that gives up has not failed the harness.",
           "type": "string"
         }
       ]
@@ -1921,6 +1932,23 @@
             },
             "kind": {
               "const": "turn-message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A caller asked that a run be canceled.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/CancelRequested"
+            },
+            "kind": {
+              "const": "cancel-requested",
               "type": "string"
             }
           },
@@ -2276,6 +2304,11 @@
         {
           "const": "turn-message",
           "description": "Prompt parts were added to a run in flight.",
+          "type": "string"
+        },
+        {
+          "const": "cancel-requested",
+          "description": "A caller asked that a run be canceled.",
           "type": "string"
         },
         {
@@ -3387,8 +3420,13 @@
           "type": "string"
         },
         {
-          "const": "gave-up",
-          "description": "The model ended the turn and said it could not do the work (AGENT-16).",
+          "const": "empty-response",
+          "description": "Every attempt of a model request returned a response with no text and no tool call (AGENT-17).",
+          "type": "string"
+        },
+        {
+          "const": "ended",
+          "description": "Prompt parts arrived for a run whose terminal state is stored (AGENT-11).",
           "type": "string"
         },
         {
@@ -3670,6 +3708,17 @@
             "$ref": "#/$defs/Content"
           },
           "type": "array"
+        },
+        "native_evidence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Content"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the native tools the model service ran for this message returned as evidence, in the adapter's own form: for a search, its sources. No model request holds it, and no caller is sent it."
         },
         "through": {
           "description": "The position after the last `turn.message` event of a caller whose parts were in the request this message answers. A part that arrived later enters the context after this message, so a context read from the log is the context the model was sent (RUN-7, AGENT-47). Absent where the request held no such part that an earlier request did not hold.",
@@ -4487,6 +4536,32 @@
     },
     "PromptPart": {
       "description": "One part of a prompt, as a caller sends it with `turn.start` and `turn.message` (RUN-7, AGENT-50).",
+      "oneOf": [
+        {
+          "description": "Text. Its bytes are the text's UTF-8 encoding, and their type is plain text.",
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An image: a file of the session named by the digest of its bytes, with its media type and its size. It is an attachment, and is tested against the profile's bounds before a model is shown it (AGENT-48).",
+          "properties": {
+            "image": {
+              "$ref": "#/$defs/Attachment"
+            }
+          },
+          "required": [
+            "image"
+          ],
+          "type": "object"
+        }
+      ],
       "properties": {
         "evidence": {
           "anyOf": [
@@ -4513,15 +4588,10 @@
         "role": {
           "$ref": "#/$defs/PromptRole",
           "description": "The role the sender states. The loop gives a part with no accepted evidence the role `context`, whatever is stated here."
-        },
-        "text": {
-          "description": "The part's text. Its bytes are the text's UTF-8 encoding, and the evidence's digest is of those bytes.",
-          "type": "string"
         }
       },
       "required": [
-        "role",
-        "text"
+        "role"
       ],
       "type": "object"
     },
@@ -4848,6 +4918,32 @@
     },
     "RecordedPart": {
       "description": "One part of a prompt as the harness recorded it.",
+      "oneOf": [
+        {
+          "description": "Text. Its bytes are the text's UTF-8 encoding, and their type is plain text.",
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An image: a file of the session named by the digest of its bytes, with its media type and its size. It is an attachment, and is tested against the profile's bounds before a model is shown it (AGENT-48).",
+          "properties": {
+            "image": {
+              "$ref": "#/$defs/Attachment"
+            }
+          },
+          "required": [
+            "image"
+          ],
+          "type": "object"
+        }
+      ],
       "properties": {
         "raw": {
           "anyOf": [
@@ -4863,15 +4959,10 @@
         "role": {
           "$ref": "#/$defs/PromptRole",
           "description": "The role the loop gave the part."
-        },
-        "text": {
-          "description": "The part's text.",
-          "type": "string"
         }
       },
       "required": [
-        "role",
-        "text"
+        "role"
       ],
       "type": "object"
     },
@@ -5872,20 +5963,41 @@
       "type": "object"
     },
     "SentPart": {
-      "description": "One part of a prompt as a caller is sent it: the role the loop gave it, and its text.",
+      "description": "One part of a prompt as a caller is sent it: the role the loop gave it, and its text or its image.",
+      "oneOf": [
+        {
+          "description": "Text. Its bytes are the text's UTF-8 encoding, and their type is plain text.",
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An image: a file of the session named by the digest of its bytes, with its media type and its size. It is an attachment, and is tested against the profile's bounds before a model is shown it (AGENT-48).",
+          "properties": {
+            "image": {
+              "$ref": "#/$defs/Attachment"
+            }
+          },
+          "required": [
+            "image"
+          ],
+          "type": "object"
+        }
+      ],
       "properties": {
         "role": {
           "$ref": "#/$defs/PromptRole",
           "description": "The role the loop gave the part."
-        },
-        "text": {
-          "description": "The part's text.",
-          "type": "string"
         }
       },
       "required": [
-        "role",
-        "text"
+        "role"
       ],
       "type": "object"
     },
@@ -6268,6 +6380,13 @@
           ],
           "description": "The caller's record."
         },
+        "child_profiles": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Profile"
+          },
+          "description": "Where the profile is sent with the request: every child profile it names that the configuration's profiles do not hold, by name (RUN-13).",
+          "type": "object"
+        },
         "credential_owner": {
           "description": "The owner of the model credential the session uses (RUN-11).",
           "type": [
@@ -6602,6 +6721,23 @@
             },
             "kind": {
               "const": "turn-message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A caller asked that a run be canceled.",
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/CancelRequested"
+            },
+            "kind": {
+              "const": "cancel-requested",
               "type": "string"
             }
           },
@@ -8609,8 +8745,15 @@
           "description": "The cost the harness estimated."
         },
         "model": {
-          "description": "The model that was called.",
+          "description": "The model that was called: the one the session selected.",
           "type": "string"
+        },
+        "observed_model": {
+          "description": "The model the service says answered, where it says so. A service often reports a more specific name than the one selected, and a name that differs is not a failure.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "reported_cost": {
           "anyOf": [

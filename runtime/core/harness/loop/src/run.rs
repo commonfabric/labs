@@ -170,7 +170,7 @@ impl RunState {
                 }
                 MessageSource::Loop => {
                     for note in &message.parts {
-                        if note.text == LIMIT_NOTE {
+                        if note.content.as_text() == Some(LIMIT_NOTE) {
                             self.warned = true;
                         } else {
                             self.reminders += 1;
@@ -666,21 +666,14 @@ impl Run {
     fn after_step(&mut self) -> Step<Option<RunOutcome>> {
         if let Some(finish) = &self.state.finish {
             return match finish.how {
-                ending @ (Ending::Completed | Ending::Question) => {
-                    Ok(Some(RunOutcome::Completed {
-                        result: self.state.result.clone(),
-                        message: Some(finish.message.clone()),
-                        ending,
-                    }))
-                }
-                // A model that says the work cannot be done has not done
-                // it, so the run fails, with the model's message as the
-                // failure's.
-                Ending::GaveUp => Err(Stop::Fail(failure::failure(
-                    LoopClass::GaveUp.into(),
-                    harness_records::Boundary::Run,
-                    finish.message.clone(),
-                ))),
+                // Each ending completes the run, and the report says which.
+                // A model that gives up has not failed the harness
+                // (AGENT-16).
+                ending => Ok(Some(RunOutcome::Completed {
+                    result: self.state.result.clone(),
+                    message: Some(finish.message.clone()),
+                    ending,
+                })),
             };
         }
         let Some(response) = &self.state.response else {
@@ -721,7 +714,7 @@ impl Run {
                 source: MessageSource::Loop,
                 parts: vec![RecordedPart {
                     role: PromptRole::Context,
-                    text,
+                    content: text.into(),
                     raw: None,
                 }],
             }),
@@ -870,7 +863,16 @@ impl Run {
         })
     }
 
-    fn usage_of(&self, attempt: &AttemptId, usage: Usage) -> EventBody {
+    /// The usage record of an attempt. `observed` is the model the service
+    /// says answered, which the record holds beside the selected one unless
+    /// the adapter stated one in the usage itself.
+    fn usage_of(
+        &self,
+        attempt: &AttemptId,
+        mut usage: Usage,
+        observed: Option<String>,
+    ) -> EventBody {
+        usage.observed_model = usage.observed_model.or(observed);
         EventBody::Usage(UsageRecord {
             source: UsageSource::Attempt {
                 attempt: attempt.clone(),
@@ -997,17 +999,23 @@ impl Run {
             {
                 (Some(response), None)
             }
-            Ok(response) => (None, Some((Class::invalid(), response.usage))),
-            Err(failed) => (None, Some((failed.class, failed.usage))),
+            Ok(response) => (
+                None,
+                Some((Class::invalid(), response.usage, response.model)),
+            ),
+            Err(failed) => (
+                None,
+                Some((failed.class, failed.usage.map(|usage| *usage), None)),
+            ),
         };
-        if let Some((class, usage)) = failed {
+        if let Some((class, usage, observed)) = failed {
             let failed = AttemptResult::Failed {
                 class,
                 retried: false,
             };
             self.push(self.model_attempt(&attempt, number, started, failed), None);
             if let Some(usage) = usage {
-                self.push(self.usage_of(&attempt, usage), None);
+                self.push(self.usage_of(&attempt, usage, observed), None);
             }
             return self.flush();
         }
@@ -1023,7 +1031,7 @@ impl Run {
             None,
         );
         if let Some(usage) = response.usage {
-            self.push(self.usage_of(&attempt, usage), None);
+            self.push(self.usage_of(&attempt, usage, response.model), None);
         }
         // The summary carries the conversation's label (AGENT-19).
         let conversation = self.conversation();
@@ -1067,6 +1075,29 @@ impl Run {
             self.model_destination(&attempt)?;
             let started = self.now();
             let failed = match self.send(&attempt, number, Purpose::Step).await? {
+                Ok(response) if blank(&response) => {
+                    // A response with no text and no tool call is a failed
+                    // attempt, and the request is sent again under the same
+                    // bound (AGENT-17).
+                    let retried = number < allowed;
+                    let result = AttemptResult::Failed {
+                        class: LoopClass::EmptyResponse.into(),
+                        retried,
+                    };
+                    self.push(self.model_attempt(&attempt, number, started, result), None);
+                    if let Some(usage) = response.usage {
+                        self.push(self.usage_of(&attempt, usage, response.model), None);
+                    }
+                    self.flush()?;
+                    if retried {
+                        continue;
+                    }
+                    return Err(Stop::Fail(failure::failure(
+                        LoopClass::EmptyResponse.into(),
+                        harness_records::Boundary::Run,
+                        "The model's response held no text and no tool call.",
+                    )));
+                }
                 Ok(response) => return Ok((attempt, number, started, response)),
                 Err(failed) => failed,
             };
@@ -1077,7 +1108,7 @@ impl Run {
             };
             self.push(self.model_attempt(&attempt, number, started, result), None);
             if let Some(usage) = failed.usage {
-                self.push(self.usage_of(&attempt, usage), None);
+                self.push(self.usage_of(&attempt, *usage, None), None);
             }
             self.flush()?;
             let Some(wait) = wait else {
@@ -1124,8 +1155,12 @@ impl Run {
             None,
         );
         if let Some(usage) = response.usage {
-            self.push(self.usage_of(&attempt, usage), None);
+            self.push(self.usage_of(&attempt, usage, response.model), None);
         }
+        let native_evidence = match &response.native_evidence {
+            Some(evidence) => Some(self.content(evidence).await?),
+            None => None,
+        };
         // What a model writes follows from everything in its context, so
         // its message has the conversation's label.
         let conversation = self.conversation();
@@ -1139,6 +1174,7 @@ impl Run {
                 raw: Some(ModelMessageRaw {
                     inputs,
                     continuation: response.continuation,
+                    native_evidence,
                     through,
                 }),
             }),
@@ -1294,6 +1330,15 @@ impl SessionFiles {
             }
         }
     }
+}
+
+/// Whether a response holds no text and no tool call (AGENT-17).
+fn blank(response: &ModelResponse) -> bool {
+    response.calls.is_empty()
+        && response
+            .text
+            .as_ref()
+            .is_none_or(|text| text.trim().is_empty())
 }
 
 /// The terminal report of a session's last run, where the session's last

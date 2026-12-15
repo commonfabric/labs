@@ -1,0 +1,17 @@
+{
+  "session": "ses_b20c",
+  "parts": [
+    {
+      "role": "context",
+      "text": "Say which breads are left."
+    },
+    {
+      "role": "context",
+      "image": {
+        "digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "media_type": "image/png",
+        "bytes": 20480
+      }
+    }
+  ]
+}

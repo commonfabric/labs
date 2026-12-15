@@ -327,6 +327,7 @@ impl Writer {
                                     no,
                                     next: 1,
                                     handles: 0,
+                                    turn: None,
                                     durable: watch::channel(1).0,
                                 },
                             );

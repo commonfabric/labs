@@ -388,9 +388,10 @@ fn messages(world: &World, session: &SessionId) -> Vec<(u64, String)> {
         .events(session)
         .into_iter()
         .filter_map(|event| match event.body {
-            EventBody::TurnMessage(message) if message.source == MessageSource::Caller => {
-                Some((event.position, message.parts[0].text.clone()))
-            }
+            EventBody::TurnMessage(message) if message.source == MessageSource::Caller => Some((
+                event.position,
+                message.parts[0].content.as_text().unwrap().to_owned(),
+            )),
             _ => None,
         })
         .collect()

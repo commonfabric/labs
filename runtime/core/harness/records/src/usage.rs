@@ -52,8 +52,13 @@ pub struct CostEstimate {
 /// What one model call consumed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
-    /// The model that was called.
+    /// The model that was called: the one the session selected.
     pub model: String,
+    /// The model the service says answered, where it says so. A service
+    /// often reports a more specific name than the one selected, and a name
+    /// that differs is not a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_model: Option<String>,
     /// The counters the service reported.
     pub tokens: TokenCounts,
     /// The cost the service reported.

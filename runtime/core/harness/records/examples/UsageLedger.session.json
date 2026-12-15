@@ -82,6 +82,7 @@
           },
           "usage": {
             "model": "example-large",
+            "observed_model": "example-large-2026-11-02",
             "tokens": {
               "input": 2600,
               "output": 120

@@ -4,7 +4,7 @@
 //! A message is one JSON object: a request, a response, an event, or a
 //! notice. A reader skips a field it does not know.
 
-use std::{borrow::Cow, fmt, num::NonZeroU32};
+use std::{borrow::Cow, collections::BTreeMap, fmt, num::NonZeroU32};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _, de::IgnoredAny};
@@ -17,7 +17,9 @@ use crate::{
         ToolName, TurnId,
     },
     label::Label,
-    profile::{ContextReplacement, EnforcementMode, Limits, NetworkPosture, ProfileChoice, Share},
+    profile::{
+        ContextReplacement, EnforcementMode, Limits, NetworkPosture, Profile, ProfileChoice, Share,
+    },
     prompt::PromptPart,
     raw::{CallerRecord, RawJson},
     run::{Boundary, InputSummary, RunStatus},
@@ -255,6 +257,11 @@ pub struct CapabilityDescription {
 pub struct SessionOpenParams {
     /// The profile's name, or the profile.
     pub profile: ProfileChoice,
+    /// Where the profile is sent with the request: every child profile it
+    /// names that the configuration's profiles do not hold, by name
+    /// (RUN-13).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_profiles: BTreeMap<ProfileName, Profile>,
     /// A key under which a second opening returns the first session and
     /// starts nothing (RUN-4).
     #[serde(default, skip_serializing_if = "Option::is_none")]

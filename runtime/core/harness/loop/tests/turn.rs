@@ -50,7 +50,7 @@ fn prompts(context: &[ContextItem]) -> Vec<(PromptRole, String)> {
     context
         .iter()
         .filter_map(|item| match item {
-            ContextItem::Prompt { role, text } => Some((*role, text.clone())),
+            ContextItem::Prompt { role, text, .. } => Some((*role, text.clone())),
             _ => None,
         })
         .collect()
@@ -572,11 +572,20 @@ async fn agent_16_finish_states_how_the_turn_ended() {
         serde_json::to_value(harness_records::SentRunOutcome::from(&question.outcome)).unwrap(),
         json!({ "state": "completed", "message": "which file?", "ending": "question" })
     );
-    let failure = failure_of(&gave_up.outcome);
-    assert_eq!(failure.class, LoopClass::GaveUp);
-    assert_eq!(failure.boundary, Boundary::Run);
-    assert_eq!(failure.class.as_str(), "gave-up");
-    assert_eq!(failure.message, "it cannot be done");
+    // A model that gives up has not failed the harness: the run completes,
+    // and its report says how.
+    assert_eq!(
+        gave_up.outcome,
+        RunOutcome::Completed {
+            result: None,
+            message: Some("it cannot be done".into()),
+            ending: Ending::GaveUp,
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(harness_records::SentRunOutcome::from(&gave_up.outcome)).unwrap(),
+        json!({ "state": "completed", "message": "it cannot be done", "ending": "gave-up" })
+    );
     // A value of `how` outside the three is an input that does not match.
     assert!(matches!(invalid.outcome, RunOutcome::Completed { .. }));
     assert_eq!(
@@ -668,6 +677,123 @@ async fn t_agent_16_a_gateway_that_keeps_failing_ends_the_run_after_the_configur
     assert_eq!(failure.class, Class::gateway());
     assert_eq!(failure.boundary, Boundary::Gateway);
     assert_eq!(world.script.seen().len(), 3);
+}
+
+/// The attempts of a session's model requests: each one's number, the class
+/// it failed with, and whether the request was sent again.
+fn attempts(world: &World, session: &SessionId) -> Vec<(u32, Option<String>, bool)> {
+    world
+        .events(session)
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::ModelAttempt(attempt) => Some(match &attempt.result {
+                harness_records::AttemptResult::Responded { .. } => {
+                    (attempt.number.get(), None, false)
+                }
+                harness_records::AttemptResult::Failed { class, retried } => {
+                    (attempt.number.get(), Some(class.to_string()), *retried)
+                }
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A response with no text and no tool call.
+fn blank() -> Reply {
+    Reply::Respond(ModelResponse::default())
+}
+
+#[tokio::test]
+async fn agent_17_a_blank_response_is_a_failed_attempt_and_the_request_is_sent_again() {
+    let world = World::new(profile(), vec![]);
+    world.script.push([blank(), says("done")]);
+    let session = world.open("one").await;
+
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(
+        report.outcome,
+        RunOutcome::Completed {
+            result: None,
+            message: Some("done".into()),
+            ending: Ending::Completed,
+        }
+    );
+    assert_eq!(
+        attempts(&world, &session),
+        [(1, Some("empty-response".into()), true), (2, None, false)]
+    );
+    // The second attempt was sent the context of the first, and the blank
+    // response is no message of the model.
+    let seen = world.script.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].context, seen[1].context);
+    let messages = world
+        .events(&session)
+        .iter()
+        .filter(|event| event.body.kind() == EventKind::ModelMessage)
+        .count();
+    assert_eq!(messages, 1);
+}
+
+#[tokio::test]
+async fn agent_17_a_run_whose_last_attempt_is_blank_fails_with_a_class_of_its_own() {
+    // The profile allows three attempts of a request. A response of white
+    // space is blank, and a blank response after a tool outcome is the same
+    // case. A failure of the gateway and a blank response count against the
+    // one bound.
+    let whitespace = || {
+        Reply::Respond(ModelResponse {
+            text: Some(" \n".into()),
+            ..ModelResponse::default()
+        })
+    };
+    let cases = [
+        (vec![blank(), blank(), blank()], 3, "empty-response"),
+        (
+            vec![
+                calls(&[("look", json!({}))]),
+                blank(),
+                whitespace(),
+                blank(),
+            ],
+            4,
+            "empty-response",
+        ),
+        (
+            vec![fails(Class::gateway(), true), blank(), blank()],
+            3,
+            "empty-response",
+        ),
+        (
+            vec![blank(), blank(), fails(Class::gateway(), true)],
+            3,
+            "gateway",
+        ),
+    ];
+    for (replies, sent, class) in cases {
+        let world = World::new(profile(), vec![look()]);
+        world.script.push(replies);
+        world.script.push([says("never sent")]);
+        let session = world.open("one").await;
+
+        let report = world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+
+        let failure = failure_of(&report.outcome);
+        assert_eq!(failure.class.as_str(), class);
+        assert_eq!(world.script.seen().len(), sent);
+        if class == "empty-response" {
+            assert_eq!(failure.class, LoopClass::EmptyResponse);
+            assert_eq!(failure.boundary, Boundary::Run);
+            let last = attempts(&world, &session).pop().unwrap();
+            assert_eq!(last, (3, Some("empty-response".into()), false));
+        }
+    }
 }
 
 #[tokio::test]
@@ -768,6 +894,7 @@ async fn agent_10_a_run_that_reaches_a_limit_fails_with_the_limits_name() {
                     }),
                     estimated_cost: None,
                     estimate_gap: None,
+                    observed_model: None,
                 }),
                 ..ModelResponse::default()
             })
@@ -2141,6 +2268,7 @@ async fn t_agent_20_usage_is_recorded_for_each_attempt_as_the_service_reported_i
             price_table_version: "3".into(),
         }),
         estimate_gap: None,
+        observed_model: None,
     };
     world.script.push([
         Reply::Respond(ModelResponse {

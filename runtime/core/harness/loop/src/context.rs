@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use harness_records::{Content, Event, EventBody, MessageSource, RecordedPart};
+use harness_records::{Content, Event, EventBody, MessageSource, PartContent, RecordedPart};
 use serde_json::Value;
 
 use crate::gateway::{ContextCall, ContextItem};
@@ -38,6 +38,9 @@ pub(crate) struct Context {
 fn size(item: &ContextItem) -> u64 {
     let json = |value: &Value| serde_json::to_vec(value).map_or(0, |bytes| bytes.len());
     (match item {
+        // The bytes of an image are not text, and no share of them is a
+        // count of tokens. Like an outcome's attachments they are counted
+        // by the model service alone, with its next response.
         ContextItem::Prompt { text, .. } | ContextItem::Summary { text } => text.len(),
         ContextItem::Model {
             text,
@@ -57,6 +60,22 @@ fn size(item: &ContextItem) -> u64 {
     }) as u64
 }
 
+/// A recorded prompt part as an item of the context.
+fn part_item(part: &RecordedPart) -> ContextItem {
+    match &part.content {
+        PartContent::Text(text) => ContextItem::Prompt {
+            role: part.role,
+            text: text.clone(),
+            attachments: Vec::new(),
+        },
+        PartContent::Image(image) => ContextItem::Prompt {
+            role: part.role,
+            text: String::new(),
+            attachments: vec![image.clone()],
+        },
+    }
+}
+
 impl Context {
     fn push(&mut self, item: ContextItem) {
         let size = size(&item);
@@ -67,10 +86,7 @@ impl Context {
 
     fn prompt(&mut self, parts: &[RecordedPart]) {
         for part in parts {
-            let item = ContextItem::Prompt {
-                role: part.role,
-                text: part.text.clone(),
-            };
+            let item = part_item(part);
             self.parts.push(item.clone());
             self.push(item);
         }
@@ -129,13 +145,7 @@ impl Context {
                 MessageSource::Loop => self.prompt(&message.parts),
                 MessageSource::Caller => {
                     for part in &message.parts {
-                        self.queued.push((
-                            event.position,
-                            ContextItem::Prompt {
-                                role: part.role,
-                                text: part.text.clone(),
-                            },
-                        ));
+                        self.queued.push((event.position, part_item(part)));
                     }
                 }
             },

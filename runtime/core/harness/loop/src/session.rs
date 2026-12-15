@@ -19,9 +19,7 @@ use harness_records::{
     SnapshotProfile, Stamp, Subject, TerminalReport, ToolDescriptor, ToolEffect, TrustKind, TurnId,
     TurnMessage, TurnStarted, Verdict, run::ComparedLabel,
 };
-use harness_store::{
-    Created, NewEvent, NewSession, StoreError, StoredSession, digest, digest_bytes,
-};
+use harness_store::{Created, NewEvent, NewSession, StoreError, StoredSession, digest};
 
 use crate::{
     config::Setup,
@@ -810,6 +808,38 @@ impl Harness {
         Some(view)
     }
 
+    /// Tests the images among the parts of a prompt: an image is an
+    /// attachment, so its type and its size are within the profile's bounds,
+    /// and the session holds a file of its digest and its size. A part that
+    /// fails refuses the turn or the message that carried it, so no model
+    /// is shown an image outside the bounds (AGENT-48, AGENT-50).
+    fn images(&self, live: &Live, parts: &[PromptPart]) -> Result<(), Failure> {
+        let bounds = live.profile().attachments.as_ref();
+        for image in parts.iter().filter_map(|part| part.content.as_image()) {
+            let allowed = bounds.is_some_and(|bounds| {
+                bounds.media_types.contains(&image.media_type) && image.bytes <= bounds.max_bytes
+            });
+            if !allowed {
+                return Err(caller(
+                    Class::invalid(),
+                    "An image of the prompt has a type or a size outside the profile's bounds.",
+                ));
+            }
+            let held = self
+                .setup()
+                .store
+                .file_bytes(&live.id, &image.digest)
+                .map_err(failure::store)?;
+            if held != Some(image.bytes) {
+                return Err(caller(
+                    Class::invalid(),
+                    "The session holds no file of an image of the prompt.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Tests the parts of a prompt against the session's ceiling and its
     /// surfaces (AGENT-50). `used` are captures that another turn was
     /// started with: a part that presents one is context. The error holds
@@ -877,7 +907,7 @@ impl Harness {
                             labels::accepts(
                                 evidence,
                                 &capture,
-                                digest_bytes(part.text.as_bytes()),
+                                part.content.digest().to_bytes(),
                                 ceiling,
                             )
                         })
@@ -885,7 +915,7 @@ impl Harness {
             accepted.push(Accepted {
                 recorded: RecordedPart {
                     role: labels::role(part.role, evidence.is_some()),
-                    text: part.text,
+                    content: part.content,
                     raw: Some(RecordedPartRaw {
                         stated_role: part.role,
                         stated_label: part.label,
@@ -955,6 +985,7 @@ impl Harness {
                 existing: true,
             });
         }
+        self.images(&live, &turn.parts)?;
         // A capture authorizes one turn. The store tests the captures the
         // parts present when it records the turn's start, and a part that
         // presents one another turn was started with is evaluated again as
@@ -1095,6 +1126,7 @@ impl Harness {
             .clone()
             .ok_or_else(|| caller(Class::not_found(), "The session has no run in flight."))?;
         let store = &self.setup().store;
+        self.images(&live, &parts)?;
         let mut used: Vec<String> = Vec::new();
         let decisions = loop {
             let (parts, decisions) = match self.evaluate(&live, parts.clone(), default_label, &used)

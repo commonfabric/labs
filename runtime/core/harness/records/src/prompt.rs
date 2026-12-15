@@ -2,11 +2,12 @@
 
 use commonfabric_core_kernel as kernel;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::{
     ids::Digest,
     label::{Label, PromptInfluence},
+    tool::Attachment,
 };
 
 /// The role of a part of a prompt (AGENT-8). The values are those of the
@@ -108,6 +109,86 @@ impl From<PromptEvidence> for kernel::PromptSlotBound {
     }
 }
 
+/// What a part of a prompt holds: text, or an image (AGENT-50). The
+/// alternative is a member of the part itself, `text` or `image`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PartContent {
+    /// Text. Its bytes are the text's UTF-8 encoding, and their type is
+    /// plain text.
+    Text(String),
+    /// An image: a file of the session named by the digest of its bytes,
+    /// with its media type and its size. It is an attachment, and is tested
+    /// against the profile's bounds before a model is shown it (AGENT-48).
+    Image(Attachment),
+}
+
+impl PartContent {
+    /// The text, where the part is text.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Image(_) => None,
+        }
+    }
+
+    /// The image, where the part is one.
+    pub fn as_image(&self) -> Option<&Attachment> {
+        match self {
+            Self::Text(_) => None,
+            Self::Image(image) => Some(image),
+        }
+    }
+
+    /// The SHA-256 digest of the part's bytes, which is what the evidence
+    /// of a direct command is over (AGENT-50).
+    pub fn digest(&self) -> Digest {
+        match self {
+            Self::Text(text) => Digest::of(text.as_bytes()),
+            Self::Image(image) => image.digest.clone(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PartContent {
+    /// Reads the one of `text` and `image` that a part holds. A part with
+    /// both, or with neither, is refused, as the schema refuses it.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Members {
+            #[serde(default)]
+            text: Option<String>,
+            #[serde(default)]
+            image: Option<Attachment>,
+        }
+        match Members::deserialize(deserializer)? {
+            Members {
+                text: Some(text),
+                image: None,
+            } => Ok(Self::Text(text)),
+            Members {
+                text: None,
+                image: Some(image),
+            } => Ok(Self::Image(image)),
+            _ => Err(D::Error::custom(
+                "a prompt part holds one of `text` and `image`",
+            )),
+        }
+    }
+}
+
+impl From<&str> for PartContent {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
+impl From<String> for PartContent {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
 /// One part of a prompt, as a caller sends it with `turn.start` and
 /// `turn.message` (RUN-7, AGENT-50).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -115,9 +196,10 @@ pub struct PromptPart {
     /// The role the sender states. The loop gives a part with no accepted
     /// evidence the role `context`, whatever is stated here.
     pub role: PromptRole,
-    /// The part's text. Its bytes are the text's UTF-8 encoding, and the
-    /// evidence's digest is of those bytes.
-    pub text: String,
+    /// The part's text or its image. The evidence's digest is of the bytes
+    /// of either.
+    #[serde(flatten)]
+    pub content: PartContent,
     /// The label the sender states for the part. The harness joins it with
     /// the default label of the connection (RUN-26).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,8 +214,9 @@ pub struct PromptPart {
 pub struct RecordedPart {
     /// The role the loop gave the part.
     pub role: PromptRole,
-    /// The part's text.
-    pub text: String,
+    /// The part's text or its image.
+    #[serde(flatten)]
+    pub content: PartContent,
     /// What the part was accepted on. It is in the store and in an export,
     /// and is never sent to a caller (RUN-10).
     #[serde(default, skip_serializing_if = "Option::is_none")]

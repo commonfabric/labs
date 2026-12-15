@@ -8,8 +8,8 @@
 use std::{num::NonZeroU32, sync::Arc};
 
 use harness_records::{
-    AttemptId, Attribution, CallId, Class, CredentialBinding, Digest, Label, ModelChoice,
-    PromptRole, RunId, SessionId, ShownOutcome, ToolName, Usage, WireFormat,
+    Attachment, AttemptId, Attribution, CallId, Class, CredentialBinding, Digest, Label,
+    ModelChoice, PromptRole, RunId, SessionId, ShownOutcome, ToolName, Usage, WireFormat,
 };
 use serde_json::Value;
 
@@ -98,12 +98,18 @@ pub struct ContextCall {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContextItem {
     /// A part of a prompt, with the role the loop gave it (AGENT-8,
-    /// AGENT-50). The adapter keeps the roles apart in the request.
+    /// AGENT-50). The adapter keeps the roles apart in the request. A part
+    /// is text or an image: a part that is text has no attachment, and a
+    /// part that is an image has an empty text and one attachment.
     Prompt {
         /// The role.
         role: PromptRole,
         /// The text.
         text: String,
+        /// The part's image. The adapter reads its bytes from the request's
+        /// attachments by its digest, as it reads an outcome's. Its type
+        /// and its size are within the profile's bounds (AGENT-48).
+        attachments: Vec<Attachment>,
     },
     /// A message of the model.
     Model {
@@ -194,6 +200,17 @@ pub struct ModelResponse {
     /// request, in its own form. The loop stores it and returns it in the
     /// context.
     pub continuation: Option<Value>,
+    /// The model the service says answered, where it says so. A service
+    /// often reports a more specific name than the one the profile selects,
+    /// and a name that differs is not a failure. The loop records it in the
+    /// attempt's usage record beside the selected model.
+    pub model: Option<String>,
+    /// What the native tools the service ran for this response returned as
+    /// evidence, in the adapter's own form: for a search, its sources. The
+    /// loop stores it with the message's raw record and returns it in no
+    /// context; what the service needs in a later request is in
+    /// `continuation`.
+    pub native_evidence: Option<Value>,
     /// The usage the model service reported, with a counter it did not
     /// report absent, and with the cost the adapter estimated from the
     /// configured price table (AGENT-23).
@@ -220,8 +237,9 @@ pub struct GatewayFailure {
     /// answered with status 408, 429, or 500 or above. Any other failure
     /// states `None` and fails the run at once (AGENT-17).
     pub retry_after_ms: Option<u64>,
-    /// The usage the model service reported before the attempt failed.
-    pub usage: Option<Usage>,
+    /// The usage the model service reported before the attempt failed. It
+    /// is boxed so that a result with this failure stays small.
+    pub usage: Option<Box<Usage>>,
 }
 
 /// Receives the parts of a response in progress, which the callers that

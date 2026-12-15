@@ -16,8 +16,9 @@ use serde_json::Value;
 
 use crate::{
     event::{
-        ChildCompleted, ChildStarted, ContextReplaced, Event, EventBody, EventKind, MessageSource,
-        ReplacementMethod, RunEnded, SessionClosed, SessionOpened, StatusChanged, ToolDescribed,
+        CancelRequested, ChildCompleted, ChildStarted, ContextReplaced, Event, EventBody,
+        EventKind, MessageSource, ReplacementMethod, RunEnded, SessionClosed, SessionOpened,
+        StatusChanged, ToolDescribed,
     },
     ids::{
         AttemptId, CallId, Class, EventId, ProviderName, ResponseId, RunId, SessionId, Timestamp,
@@ -25,7 +26,7 @@ use crate::{
     },
     loop_tools::Ending,
     profile::{EnforcementMode, LimitName},
-    prompt::{PromptRole, RecordedPart},
+    prompt::{PartContent, PromptRole, RecordedPart},
     run::{
         Boundary, CallResource, Check, ChildRecord, Decision, Failure, InputSummary, ModelAttempt,
         ModelCall, ModelMessage, RunOutcome, ShownOutcome, Subject, TerminalReport, ToolCallRecord,
@@ -41,20 +42,21 @@ use crate::{
 //
 
 /// One part of a prompt as a caller is sent it: the role the loop gave it,
-/// and its text.
+/// and its text or its image.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SentPart {
     /// The role the loop gave the part.
     pub role: PromptRole,
-    /// The part's text.
-    pub text: String,
+    /// The part's text or its image.
+    #[serde(flatten)]
+    pub content: PartContent,
 }
 
 impl From<&RecordedPart> for SentPart {
     fn from(part: &RecordedPart) -> Self {
         Self {
             role: part.role,
-            text: part.text.clone(),
+            content: part.content.clone(),
         }
     }
 }
@@ -431,6 +433,8 @@ pub enum SentEventBody {
     TurnStarted(SentTurnStarted),
     /// Prompt parts were added to a run in flight.
     TurnMessage(SentTurnMessage),
+    /// A caller asked that a run be canceled.
+    CancelRequested(CancelRequested),
     /// A run completed.
     RunCompleted(Box<SentRunEnded>),
     /// A run failed.
@@ -475,6 +479,7 @@ impl From<&EventBody> for SentEventBody {
                 source: body.source,
                 parts: parts(&body.parts),
             }),
+            EventBody::CancelRequested(body) => Self::CancelRequested(body.clone()),
             EventBody::RunCompleted(body) => Self::RunCompleted(ended(body)),
             EventBody::RunFailed(body) => Self::RunFailed(ended(body)),
             EventBody::RunCancelled(body) => Self::RunCancelled(ended(body)),

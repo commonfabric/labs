@@ -71,6 +71,13 @@ pub struct TurnMessage {
     pub parts: Vec<RecordedPart>,
 }
 
+/// The body of the event that a caller asked that a run be canceled. The
+/// event names the turn and the run. It is stored when the request arrives
+/// and before the request is answered, so a run whose process ended after
+/// that is canceled when it is resumed, and is not continued (AGENT-18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CancelRequested {}
+
 /// The body of the event that a run reached a terminal state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunEnded {
@@ -173,6 +180,8 @@ pub enum EventKind {
     TurnStarted,
     /// Prompt parts were added to a run in flight.
     TurnMessage,
+    /// A caller asked that a run be canceled.
+    CancelRequested,
     /// A run completed.
     RunCompleted,
     /// A run failed.
@@ -213,6 +222,8 @@ pub enum EventBody {
     TurnStarted(TurnStarted),
     /// Prompt parts were added to a run in flight.
     TurnMessage(TurnMessage),
+    /// A caller asked that a run be canceled.
+    CancelRequested(CancelRequested),
     /// A run completed.
     RunCompleted(Box<RunEnded>),
     /// A run failed.
@@ -249,6 +260,7 @@ impl EventBody {
             Self::SessionClosed(_) => EventKind::SessionClosed,
             Self::TurnStarted(_) => EventKind::TurnStarted,
             Self::TurnMessage(_) => EventKind::TurnMessage,
+            Self::CancelRequested(_) => EventKind::CancelRequested,
             Self::RunCompleted(_) => EventKind::RunCompleted,
             Self::RunFailed(_) => EventKind::RunFailed,
             Self::RunCancelled(_) => EventKind::RunCancelled,

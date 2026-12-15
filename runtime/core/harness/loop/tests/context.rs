@@ -88,7 +88,7 @@ async fn t_agent_18_a_context_that_passes_the_threshold_is_replaced_once_as_an_e
     assert_eq!(seen[2].context.len(), 2);
     assert!(matches!(
         &seen[2].context[0],
-        ContextItem::Prompt { role: PromptRole::DirectCommand, text } if text == "delete the draft"
+        ContextItem::Prompt { role: PromptRole::DirectCommand, text, .. } if text == "delete the draft"
     ));
     assert!(matches!(
         &seen[2].context[1],

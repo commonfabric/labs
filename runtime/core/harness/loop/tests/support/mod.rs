@@ -123,6 +123,7 @@ impl Script {
                 credential: CredentialBinding {
                     owner: "owner".into(),
                     source: "configuration".into(),
+                    account: None,
                 },
             }),
             on_request: Mutex::new(None),
@@ -713,7 +714,7 @@ pub fn entry(name: &str, trust: TrustKind) -> ProviderEntry {
 pub fn part(role: PromptRole, text: &str) -> PromptPart {
     PromptPart {
         role,
-        text: text.into(),
+        content: text.into(),
         label: None,
         evidence: None,
     }
@@ -747,7 +748,7 @@ pub fn captured(surface: &str, text: &str, capture: &str) -> PromptEvidence {
 pub fn command(text: &str) -> PromptPart {
     PromptPart {
         role: PromptRole::DirectCommand,
-        text: text.into(),
+        content: text.into(),
         label: None,
         evidence: Some(evidence("console", text)),
     }

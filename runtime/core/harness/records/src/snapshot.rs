@@ -62,6 +62,11 @@ pub struct CredentialBinding {
     pub owner: String,
     /// Where the credential came from.
     pub source: String,
+    /// A mark the gateway adapter derives from the account the credential
+    /// belongs to, where it knows the account. The mark tells two accounts
+    /// apart and is never the account's identifier itself (RUN-21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// What became of a provider when the session was accepted (RUN-14).

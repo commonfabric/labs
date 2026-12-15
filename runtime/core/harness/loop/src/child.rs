@@ -341,7 +341,7 @@ impl Run {
             // the parent's conversation label (AGENT-55).
             let mut parts = vec![PromptPart {
                 role: PromptRole::Context,
-                text: goal,
+                content: goal.into(),
                 label: Some(head.conversation.clone()),
                 evidence: None,
             }];
@@ -350,7 +350,7 @@ impl Run {
                 // list is quoted material.
                 parts.push(PromptPart {
                     role: PromptRole::Quote,
-                    text: format!("The handles this run holds:{held}"),
+                    content: format!("The handles this run holds:{held}").into(),
                     label: Some(head.conversation.clone()),
                     evidence: None,
                 });

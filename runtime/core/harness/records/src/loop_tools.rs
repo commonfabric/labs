@@ -20,7 +20,8 @@ pub enum Ending {
     Completed,
     /// The model asks the caller a question and waits for the next turn.
     Question,
-    /// The model could not do what the turn asked.
+    /// The model could not do what the turn asked. The run completes: a
+    /// model that gives up has not failed the harness.
     GaveUp,
 }
 
@@ -225,9 +226,12 @@ loop_classes!(
     Limit = "limit",
     /// A run ended while it owed something (AGENT-15).
     Owed = "owed",
-    /// The model ended the turn and said it could not do the work
-    /// (AGENT-16).
-    GaveUp = "gave-up",
+    /// Every attempt of a model request returned a response with no text
+    /// and no tool call (AGENT-17).
+    EmptyResponse = "empty-response",
+    /// Prompt parts arrived for a run whose terminal state is stored
+    /// (AGENT-11).
+    Ended = "ended",
     /// A label is above the ceiling it was tested against (AGENT-27,
     /// AGENT-39, AGENT-50).
     Ceiling = "ceiling",

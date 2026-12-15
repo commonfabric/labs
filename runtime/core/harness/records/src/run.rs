@@ -93,8 +93,8 @@ pub enum Boundary {
     /// The caller.
     Caller,
     /// The run itself: it ended at a limit, it ended while it owed
-    /// something, or its model said the work cannot be done (AGENT-10,
-    /// AGENT-15, AGENT-16).
+    /// something, or every attempt of a model request came back empty
+    /// (AGENT-10, AGENT-15, AGENT-17).
     Run,
 }
 
@@ -305,6 +305,11 @@ pub struct ModelMessageRaw {
         skip_serializing_if = "Option::is_none"
     )]
     pub continuation: Option<Value>,
+    /// What the native tools the model service ran for this message
+    /// returned as evidence, in the adapter's own form: for a search, its
+    /// sources. No model request holds it, and no caller is sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_evidence: Option<Content>,
     /// The position after the last `turn.message` event of a caller whose
     /// parts were in the request this message answers. A part that arrived
     /// later enters the context after this message, so a context read from

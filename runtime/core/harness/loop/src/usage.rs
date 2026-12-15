@@ -188,6 +188,7 @@ mod tests {
                 }),
                 estimated_cost: None,
                 estimate_gap: None,
+                observed_model: None,
             },
         }
     }

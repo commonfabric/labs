@@ -8,6 +8,6 @@
 {"id":"req_3","method":"turn.cancel","params":{"session":"ses_b20c"}}
 {"id":"req_3","result":{"turn":"turn_x2","run":"run_x2"}}
 {"follow":"req_1","event":{"id":"evo_0009","session":"ses_b20c","position":9,"time":1797242409000,"turn":"turn_x2","run":"run_x2","kind":"turn-started","body":{"turn":"turn_x2","run":"run_x2","parts":[{"role":"context","text":"Say which breads are left."}]}}}
-{"follow":"req_1","event":{"id":"evo_0010","session":"ses_b20c","position":10,"time":1797242410000,"turn":"turn_x2","run":"run_x2","kind":"status-changed","body":{"status":{"status":"cancelled"}}}}
+{"follow":"req_1","event":{"id":"evo_0010","session":"ses_b20c","position":10,"time":1797242410000,"turn":"turn_x2","run":"run_x2","kind":"cancel-requested","body":{}}}
 {"id":"req_4","method":"events.stop","params":{"follow":"req_1"}}
 {"id":"req_4","result":{"next":11}}

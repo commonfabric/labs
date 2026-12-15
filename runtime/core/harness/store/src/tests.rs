@@ -68,6 +68,7 @@ fn snapshot(id: &str, key: Option<&str>) -> Snapshot {
         credential: CredentialBinding {
             owner: "owner".into(),
             source: "source".into(),
+            account: None,
         },
         workspace: "/workspace".into(),
         providers: Vec::new(),
@@ -823,6 +824,59 @@ async fn agent_50_a_capture_authorizes_one_turn_for_the_whole_store() {
             None,
             &captures(&["e"]),
         )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn agent_11_parts_for_a_turn_whose_run_is_not_in_flight_are_refused() {
+    let root = work_root();
+    {
+        let store = open(root.path());
+        let one = opened(&store, "one").await;
+        let send = |turn: &str, capture: &str| {
+            store.record_message(&one, &turn.into(), vec![message(10)], &captures(&[capture]))
+        };
+
+        // No turn was started.
+        assert_eq!(send("turn-1", "a"), Err(StoreError::RunEnded));
+        store
+            .record_turn(&one, turn_started("turn-1", "run-1"), None, &[])
+            .unwrap();
+        // The turn in flight takes parts, and another turn does not.
+        assert_eq!(send("turn-1", "b").unwrap()[0].position, 2);
+        assert_eq!(send("turn-0", "c"), Err(StoreError::RunEnded));
+        // The run's terminal event has its position, durable or not, and
+        // parts that arrive after it are refused.
+        store
+            .record(&one, vec![run_ended("one", "turn-1", "run-1")])
+            .unwrap();
+        assert_eq!(send("turn-1", "d"), Err(StoreError::RunEnded));
+        store.sync().await.unwrap();
+        assert_eq!(store.events(&one, 0, 100).unwrap().len(), 4);
+        // A capture that was presented with refused parts is not used.
+        assert_eq!(store.capture_turn("b").unwrap(), Some("turn-1".into()));
+        for unused in ["a", "c", "d"] {
+            assert_eq!(store.capture_turn(unused).unwrap(), None, "{unused}");
+        }
+        store
+            .record_turn(
+                &one,
+                turn_started("turn-2", "run-2"),
+                None,
+                &captures(&["a", "c", "d"]),
+            )
+            .unwrap();
+        store.sync().await.unwrap();
+    }
+
+    // A process that opens the store later reads which run is in flight
+    // from the session's row.
+    let store = open(root.path());
+    let one: SessionId = "one".into();
+    let refused = store.record_message(&one, &"turn-1".into(), vec![message(10)], &[]);
+    assert_eq!(refused, Err(StoreError::RunEnded));
+    store
+        .record_message(&one, &"turn-2".into(), vec![message(10)], &[])
         .unwrap();
 }
 

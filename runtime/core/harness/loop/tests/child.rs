@@ -105,7 +105,7 @@ async fn t_agent_10_a_childs_first_request_holds_nothing_of_its_parents_context(
     assert_eq!(child[0].context.len(), 1);
     assert!(matches!(
         &child[0].context[0],
-        ContextItem::Prompt { role: PromptRole::Context, text } if text == "count the files"
+        ContextItem::Prompt { role: PromptRole::Context, text, .. } if text == "count the files"
     ));
     assert!(child[0].shown.contains("The instructions of the helper."));
     assert!(!child[0].shown.contains("the parent's"));
@@ -500,12 +500,12 @@ async fn t_agent_10_a_child_is_refused_the_handle_above_its_ceiling_and_holds_th
     assert_ne!(token, handles[0]);
     assert!(matches!(
         &first.context[0],
-        ContextItem::Prompt { role: PromptRole::Context, text }
+        ContextItem::Prompt { role: PromptRole::Context, text, .. }
             if *text == format!("compare {token} with the other")
     ));
     assert!(matches!(
         &first.context[1],
-        ContextItem::Prompt { role: PromptRole::Quote, text } if text.contains(token)
+        ContextItem::Prompt { role: PromptRole::Quote, text, .. } if text.contains(token)
     ));
     assert!(!first.shown.contains("of:"));
 }
@@ -551,7 +551,7 @@ async fn agent_39_a_child_runs_under_a_mode_at_least_as_strict_as_its_parents() 
 #[tokio::test]
 async fn t_agent_10_after_a_child_ends_its_parents_conversation_label_is_at_least_the_childs() {
     // A child that reads what only bob may read and then returns, returns
-    // what its schema refuses, or fails.
+    // what its schema refuses, gives up, or fails.
     let replies = [
         vec![calls(&[("peek", json!({}))]), says("counted")],
         vec![
@@ -564,6 +564,10 @@ async fn t_agent_10_after_a_child_ends_its_parents_conversation_label_is_at_leas
         vec![
             calls(&[("peek", json!({}))]),
             calls(&[("finish", json!({ "message": "no", "how": "gave-up" }))]),
+        ],
+        vec![
+            calls(&[("peek", json!({}))]),
+            fails(Class::gateway(), false),
         ],
     ];
     for (case, replies) in replies.into_iter().enumerate() {
@@ -616,7 +620,13 @@ async fn t_agent_10_after_a_child_ends_its_parents_conversation_label_is_at_leas
             .outcome
             .disposition
             .clone();
-        assert_eq!(disposition == Disposition::Ok, case == 0, "{case}");
+        // A child that gives up completes its run (AGENT-16), so the call
+        // has its message as a return.
+        assert_eq!(
+            disposition == Disposition::Ok,
+            [0, 2].contains(&case),
+            "{case}"
+        );
     }
 }
 
@@ -730,6 +740,7 @@ async fn t_agent_11_a_child_fails_at_its_own_limit_and_its_usage_is_counted_once
                 }),
                 estimated_cost: None,
                 estimate_gap: None,
+                observed_model: None,
             }),
             ..ModelResponse::default()
         })

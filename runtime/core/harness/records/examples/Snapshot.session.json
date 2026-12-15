@@ -195,7 +195,8 @@
   },
   "credential": {
     "owner": "bakery-operations",
-    "source": "the harness's home"
+    "source": "the harness's home",
+    "account": "acct-5d1c"
   },
   "workspace": "/srv/bakery/workspace",
   "providers": [

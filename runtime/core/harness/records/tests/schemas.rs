@@ -15,11 +15,11 @@ use commonfabric_core_address as address;
 use commonfabric_core_kernel as kernel;
 use harness_records::{
     BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, CapturedCommand, Class, Digest, EffectClass,
-    Ending, Event, INDEX_FILE, Label, LoopClass, LoopTool, METHODS, Message, Profile,
-    PromptEvidence, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS, Request, RunOutcome,
-    SecretDigest, SentEvent, SentReport, SentRunOutcome, ShownEvent, Snapshot, TerminalReport,
-    ToolEffect, ToolOutcome, WithheldEvent, WorkerResult, bundle, index, label::KERNEL_FORMS,
-    reencode, schema_revisions,
+    Ending, Event, INDEX_FILE, Label, LoopClass, LoopTool, METHODS, Message, PartContent, Profile,
+    PromptEvidence, PromptPart, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS, Request,
+    RunOutcome, SecretDigest, SentEvent, SentReport, SentRunOutcome, ShownEvent, Snapshot,
+    TerminalReport, ToolEffect, ToolOutcome, WithheldEvent, WorkerResult, bundle, index,
+    label::KERNEL_FORMS, reencode, schema_revisions,
 };
 use serde_json::{Value, json};
 use support::{Marks, Validator};
@@ -824,7 +824,7 @@ fn t_run_6_a_sent_event_is_the_stored_event_without_what_a_caller_is_never_sent(
     }
     assert_eq!(
         kinds.len(),
-        17,
+        18,
         "the examples hold a stored event of every kind"
     );
 }
@@ -2148,7 +2148,8 @@ fn the_loops_classes_are_the_alternatives_of_their_schema() {
         [
             "limit",
             "owed",
-            "gave-up",
+            "empty-response",
+            "ended",
             "ceiling",
             "unlabeled",
             "handle",
@@ -2201,6 +2202,45 @@ fn the_public_label_is_the_one_with_no_clause_and_no_atom() {
         integrity: [integrity_atoms().remove(0)].into_iter().collect(),
     };
     assert!(!Label::from(vouched).is_public());
+}
+
+#[test]
+fn agent_50_a_prompt_part_is_text_or_an_image_and_not_both() {
+    let image = json!({ "digest": "e".repeat(64), "media_type": "image/png", "bytes": 20480 });
+    let text: PromptPart =
+        serde_json::from_value(json!({ "role": "context", "text": "a" })).unwrap();
+    let pictured: PromptPart =
+        serde_json::from_value(json!({ "role": "context", "image": image })).unwrap();
+
+    assert_eq!(text.content, PartContent::Text("a".into()));
+    assert_eq!(text.content.digest(), Digest::of(b"a"));
+    // An image's bytes are its file's, which its digest names.
+    assert_eq!(pictured.content.as_text(), None);
+    assert_eq!(
+        serde_json::to_value(pictured.content.digest()).unwrap(),
+        image["digest"]
+    );
+    assert_eq!(
+        serde_json::to_value(&pictured).unwrap(),
+        json!({ "role": "context", "image": image })
+    );
+    // A part with neither, and a part with both, is refused by the schema
+    // and by the decoder alike.
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
+    for refused in [
+        json!({ "role": "context" }),
+        json!({ "role": "context", "text": "a", "image": image }),
+    ] {
+        assert!(
+            validator.check("PromptPart", &refused).is_err(),
+            "{refused}"
+        );
+        assert!(
+            serde_json::from_value::<PromptPart>(refused.clone()).is_err(),
+            "{refused}"
+        );
+    }
 }
 
 #[test]
