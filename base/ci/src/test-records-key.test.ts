@@ -368,17 +368,19 @@ describe("test-records-key", () => {
     });
 
     it("says why Google could not be asked while it waits", async () => {
-      const world = withWorld({ propagation: 3 });
+      const world = withWorld({ propagation: 6 });
       let answers = 0;
       const inner = deps.fetchImpl;
       deps.fetchImpl = (input, init) =>
         String(input) === "https://oauth2.googleapis.com/token" &&
-          answers++ === 2
+          [3, 4, 5].includes(answers++)
           ? Promise.reject(new TypeError("no route to the oven"))
           : inner(input, init);
       const said = await printed(() => setupCommand(deps));
 
-      expect(said).toContain("Google could not be asked: no route to the oven");
+      // Said once, however many times in a row it could not be asked.
+      expect(said.match(/Google could not be asked: no route to the oven/g))
+        .toHaveLength(1);
       expect(said).not.toContain("No such oven");
       expect(world.keys.has((await read(keyFile())).private_key_id!))
         .toBe(true);
@@ -793,6 +795,8 @@ describe("test-records-key", () => {
             DELIVERED,
             JSON.stringify(unasked),
             JSON.stringify({ ...unasked, revoke: "some" }),
+            // A key that cannot sign would be waited for forever.
+            JSON.stringify({ ...JSON.parse(whole), private_key: "pem" }),
           ]
         ) {
           await Deno.writeTextFile(pendingFile(), text);

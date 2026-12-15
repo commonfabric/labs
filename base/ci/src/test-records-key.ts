@@ -40,6 +40,7 @@ import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
   defaultSpoolRoot,
   type Environment,
+  importRsaSigningKey,
   readEnv,
   RECORDS_KEY_FILE_VARIABLE,
   saAssertion,
@@ -288,7 +289,11 @@ async function pendingKey(deps: KeyToolDeps): Promise<PendingKey | undefined> {
   const text = await readIfThere(path);
   if (text === undefined) return undefined;
   const key = parsePersonalKeyFile(text);
-  if (key?.certificate === undefined || key.revoke === undefined) {
+  // A key that cannot sign is never accepted, so waiting for it would never
+  // end.
+  const signs = key === undefined ||
+    await importRsaSigningKey(key.private_key).then(() => true, () => false);
+  if (key?.certificate === undefined || key.revoke === undefined || !signs) {
     throw new KeyToolError(
       `${path} holds no key made here; remove it and run ` +
         `\`${deps.broker.command} setup\` again`,
@@ -810,30 +815,22 @@ async function awaitAcceptance(
           `for. Run \`${deps.broker.command} setup\` to see what is here now.`,
       );
     }
-    // Until a key is registered, and for a while after, Google refuses it
-    // as it would any key it does not know, which says nothing new. The
-    // clock is checked on its own, so only an answer Google could not give
-    // is worth passing on.
-    if (works === undefined) say(`Google could not be asked: ${reason}`);
+    let line: string;
     if (run === undefined) {
-      say(
-        "Waiting for the key to be registered. If the run fails, its page " +
-          "says why; then start it again with the same three values.",
-      );
+      line = "Waiting for the key to be registered. If the run fails, its " +
+        "page says why; then start it again with the same three values.";
     } else if (registered) {
-      say(
-        "Waiting for Google to accept the key, which can take a few " +
-          "minutes. One revoked from another machine since is never " +
-          `accepted; \`${deps.broker.command} setup\` asks for it again.`,
-      );
+      line = "Waiting for Google to accept the key, which can take a few " +
+        "minutes. One revoked from another machine since is never " +
+        `accepted; \`${deps.broker.command} setup\` asks for it again.`;
     } else {
       const { status, conclusion } = await readRun(deps, tokens, run);
       const url = mintRunUrl(deps.broker, run);
       if (status !== "completed") {
-        say(`Minting run ${status.replace("_", " ")}: ${url}`);
+        line = `Minting run ${status.replace("_", " ")}: ${url}`;
       } else if (conclusion === "success") {
         registered = true;
-        say(`Minting run succeeded: ${url}`);
+        line = `Minting run succeeded: ${url}`;
       } else {
         throw new KeyToolError(
           `The minting run finished as ${conclusion}: ${url}\n` +
@@ -842,6 +839,15 @@ async function awaitAcceptance(
         );
       }
     }
+    // Until a key is registered, and for a while after, Google refuses it
+    // as it would any key it does not know, which says nothing new. The
+    // clock is checked on its own, so only an answer Google could not give
+    // is worth passing on.
+    say(
+      works === undefined
+        ? `${line}\nGoogle could not be asked: ${reason}`
+        : line,
+    );
     await deps.pause();
   }
 }
