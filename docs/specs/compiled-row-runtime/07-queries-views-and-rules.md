@@ -281,6 +281,32 @@ declares one only where the author asks.
   every group, and the build is counted and reported. For an aggregate
   that is not monotone the totals are combined over all groups, and
   VIEW-11 names the query in the plan's interface.
+- **VIEW-87.** A _first-row_ aggregate gives, for each group, the row that
+  an order puts first among the group's rows, with that row's fields. It
+  is answered as VIEW-29 answers a minimum, by one seek for each class the
+  viewer may read in the index on the grouping field and the order keys
+  (PLAN-100), and it stores nothing. Its rows contribute as an
+  aggregate's do, so VIEW-28 decides what a strict read and a `skip` read
+  are given.
+- **VIEW-88.** A window over the first rows of the groups of one field, in
+  the order that chose them, where the groups are the distinct values of
+  that field in the same relation, is answered by walking the relation's
+  index on the order keys, in the classes the viewer may read (VIEW-14). A
+  row the walk reaches is the first of its group exactly when a seek in
+  the index on the grouping field and the order keys finds no row of its
+  group before it, so the walk keeps those rows and stops at the window's
+  count. Each group is non-empty, so no group is missed, and VIEW-87
+  gives each kept row. A maintained window of this form is brought
+  current, at a commit that writes a row in the range it walked, by
+  walking again. The walk stores nothing, and its work is the rows it
+  passes: the window's count where each group's rows are few, and more
+  where one group holds many of the rows the order puts first. It
+  therefore has the budget of VIEW-30, a stated multiple of the window. A
+  walk that spends it stops, and the engine then keeps a grouped derived
+  relation with each group's first row and an index in the window's
+  order, maintained at each commit that changes a group's first row, held
+  by demand, and dropped when no viewer reads it. VIEW-11 names the query
+  in the plan's interface as one whose first read may build that relation.
 
 ### A view's inputs
 
@@ -653,6 +679,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 
 | Failure | Prevented by | Found by | Evidence |
 | --- | --- | --- | --- |
+| A window over the rows that hold one value of a field reads every row with that value and sorts them, so its time grows with the rows of that value | PLAN-100, STORE-6, VIEW-14 | T-VIEW-25 | [Floors for a mirrored store](../../history/development/performance/2026-12-14-mirrored-store-floors/README.md) |
+| The newest row of each group is computed by grouping every row of the relation at each read | VIEW-87, VIEW-88, LANG-119 | T-VIEW-25 | [Floors for a mirrored store](../../history/development/performance/2026-12-14-mirrored-store-floors/README.md) |
 | The compiler accepts an aggregate that feeds a window, the aggregate publishes nothing downstream, and the view returns no rows | VIEW-9, VIEW-30 | T-VIEW-4 | B-089 |
 | A window keeps a capped set of candidates. After the candidates are lowered or removed, the view reports a wrong winner or nothing, and a viewer who cannot read the first candidates gets a wrong answer. | VIEW-14, VIEW-15, VIEW-60 | T-VIEW-2 | B-090, C-130, A-009, A-136 |
 | A per-user view reads a relation through a helper or a second branch, a write to that relation does not invalidate it, and it stays stale until a restart | VIEW-5, VIEW-31, VIEW-32, VIEW-35 | T-VIEW-3, T-VIEW-13 | B-091 |
@@ -824,6 +852,17 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   changes the outer rows it affects and scans no relation. A latest-state rule
   whose handler reads a field it writes fails to compile.
 
+- **T-VIEW-25. Windows by a key, and first rows.** A 50-row window of the
+  rows that hold one value of a field, in an order on another field, reads
+  one key range of 50 entries where 100,000 of 1,000,000 rows hold the
+  value, and reads the same entries where 100 of 1,000 do. A window of
+  the first rows of 50 groups reads the rows VIEW-88 states and gives the
+  rows the recomputing evaluator gives, for groups of one row, for one
+  group that holds the 10,000 rows the order puts first, where the walk
+  spends its budget and the derived relation is built, and for rows of
+  three classes of which the viewer reads two. After a commit that gives
+  a group a new first row, the next read holds it.
+
 ## Interfaces to other modules
 
 - [Compiler and plan](03-compiler-and-plan.md) emits the operator tree,
@@ -858,6 +897,11 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   from declaring a grouped or per-row derived relation, to save its storage
   at the cost of computing the view at each read. Whether one may, and how
   that is written, is not decided.
+- **A direct form for groups.** LANG-118 and LANG-119 write the newest row
+  of each group with a `Set` and a `map`, which are forms the language
+  already has. Whether a collection also gets a method that groups by a
+  field is not decided. A method would be shorter and would be a name the
+  language adds.
 - **Windows ordered by an aggregate over mixed classes.** VIEW-30 is exact
   and costs the number of groups per viewer class. Whether any workload has
   many groups with mixed classes is not known.
