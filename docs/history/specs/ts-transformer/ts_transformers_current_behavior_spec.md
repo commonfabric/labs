@@ -2024,7 +2024,8 @@ Primary behaviors:
   (`hasStaticKeyType()`) when it is a literal; a well-known Common Fabric
   key, the set `COMMON_FABRIC_KEY_NAMES` in
   `base/schema-generator/src/typescript/property-name.ts` defines (as of
-  this writing `NAME`, `UI`, `SELF`, `FS`, `VIEWS`, `SUGGESTIONS`); or an
+  this writing `NAME`, `UI`, `SELF`, `FS`, `VIEWS`, `SUGGESTIONS`,
+  `ACTIVITY`); or an
   expression whose type is a single string or number literal, such as a
   reference to `const KEY = "k"`. What is emitted follows the kind of key
   (`getStaticKeySegment()`): a literal as its string, a numeric one under its
@@ -3862,10 +3863,6 @@ contract, analogous to §11.4's `__cfReg` pairing:
   machinery reaches the module compartment's global surface
   (`runtime/runner/test/security.test.ts`, "does not expose loader machinery on
   the module compartment globals").
-- **Tooling consumer** — `cf view` classifies the three names as "module
-  scaffolding" for syntax coloring via its own hard-coded copy of the list
-  (`runtime/cli/lib/view/languages/typescript/vocab.ts`, `SCAFFOLDING_NAMES`), which can drift from
-  `SHADOWED_FACTORY_BINDINGS` since it does not import it.
 
 Net: on current `main` the emission is a one-directional contract — the
 transformer must keep emitting statements the verifier *accepts* (primitive
@@ -4851,8 +4848,7 @@ The stage-26 slot (after everything, and specifically after
   run no stage follows it; for analysis code that may encounter hardened
   output, call-kind resolution can see through `__cfHardenFn*(…)` wrappers
   via `unwrapHardenedCallbackExpression` (`src/ast/call-kind.ts`,
-  `FUNCTION_HARDENING_HELPER_PREFIX`), and `cf view` classifies the helper
-  names for display (`runtime/cli/lib/view/languages/typescript/vocab.ts`).
+  `FUNCTION_HARDENING_HELPER_PREFIX`).
 
 ### 17.6 The verifier contract (cross-package, normative)
 
@@ -5090,7 +5086,7 @@ re-listing it. The enforced sources of truth:
 | Reserved keys the framework puts on a pattern result (§6.12) | `FRAMEWORK_RESULT_KEYS` (`base/pattern-contract/src/framework-result-keys.ts`) | imported by both readers rather than restated: this package cannot import the runner, which imports it, so the shared spelling sits below both and `runtime/runner/src/builder/types.ts` re-exports it onto the builder surface |
 | Diagnostic `type:` strings | the emitting transformer's `reportDiagnostic` calls | grep `type: "…"` per validator |
 | Auto-`.for()` cause triggers, cause-path grammar, and the `__patternResult` root (§13) | `shouldAddReactiveFor` / `createForCall` / `PATTERN_RESULT_CAUSE` (`src/transformers/reactive-variable-for.ts`) | emitted shapes pinned by the stable-cause tests in `test/transform.test.ts` |
-| Shadow-guard binding set + canonical guard text (§14) | `SHADOWED_FACTORY_BINDINGS` / `createFactoryShadowGuardSource()` (`base/pattern-contract/src/sandbox-contract.ts`); insertion point `findFactoryGuardInsertionIndex` (`src/transformers/module-scope-shadowing.ts`) | emission byte-pinned by ~all fixture expected outputs; verifier consumes the same constants via `RESERVED_FACTORY_BINDINGS` (`runtime/runner/src/sandbox/compiled-bundle-verifier.ts`); `cf view`'s `SCAFFOLDING_NAMES` (`runtime/cli/lib/view/languages/typescript/vocab.ts`) is an unimported copy — check for drift |
+| Shadow-guard binding set + canonical guard text (§14) | `SHADOWED_FACTORY_BINDINGS` / `createFactoryShadowGuardSource()` (`base/pattern-contract/src/sandbox-contract.ts`); insertion point `findFactoryGuardInsertionIndex` (`src/transformers/module-scope-shadowing.ts`) | emission byte-pinned by ~all fixture expected outputs; verifier consumes the same constants via `RESERVED_FACTORY_BINDINGS` (`runtime/runner/src/sandbox/compiled-bundle-verifier.ts`) |
 | Module-scope `__cf_data` wrap/exclusion name sets + verifier error strings (§15) | `TRUSTED_BUILDERS` / `TRUSTED_DATA_HELPERS` (`base/pattern-contract/src/sandbox-contract.ts`); `CF_DATA_CONSTRUCTOR_NAMES` (`src/transformers/module-scope-cf-data.ts`); `TOP_LEVEL_CALL_RESULT_ERROR` (`runtime/runner/src/sandbox/policy.ts`) | one module feeds both transformer and runner verifier — cross-package contract; runtime freezer semantics live in `runtime/runner/src/sandbox/plain-data.ts` |
 | Coverage instrumentation + span schema (§16) | `PatternCoverageTransformer` (`src/transformers/pattern-coverage.ts`); `PatternCoverageSpan` / `PatternCoverageOptions` / `PATTERN_COVERAGE_GLOBAL` (`src/core/transformers.ts`) | line remapping pins the one-line helper prelude: `HELPERS_STMT` (`src/core/cf-helpers.ts`) ↔ `patternCoverageOptionsForCompile` (`runtime/runner/src/harness/module-compile.ts`) — change them together |
 | Hardening/binding helper names, metadata field, canonical helper bodies (§17) | `FUNCTION_HARDENING_HELPER_NAME` / `BINDING_IDENTITY_HELPER_NAME` / `VERIFIED_BINDING_METADATA_FIELD` and `createFunctionHardeningHelperSource` / `createBindingIdentityHelperSource` (`base/pattern-contract/src/sandbox-contract.ts`) | the runner verifier recognizes helper declarations by trivia-stripped byte equality to these sources (`CANONICAL_HARDENING_HELPER` in `runtime/runner/src/sandbox/compiled-bundle-verifier.ts`); the transformer's AST-built twins (`createFunctionHardeningHelper` / `createBindingIdentityHelper` in `src/transformers/module-scope-function-hardening.ts`) must compile to exactly that text — drift fails every module load |

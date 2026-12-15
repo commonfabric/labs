@@ -406,7 +406,7 @@ fn sorted_load_preserves_sparse_columns_and_slot_identity_across_edits() {
         for chunk in rows.chunks(127) {
             image.append_sorted(&mut ids, chunk)?;
         }
-        image.finish_sorted(&ids);
+        image.finish_sorted(&ids)?;
         Ok(image)
     };
     let mut image = build(&rows).unwrap();
@@ -532,4 +532,54 @@ fn subscription_loads_cycles_and_publishes_whole_batches() {
     image.finish(true);
     assert_eq!(image.batch(), 1);
     assert_eq!(image.sequenced().follow_ref(RELATION, a, 7), None);
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[test]
+fn an_oversized_pass_is_refused_before_the_first_row_and_index_builds_roll_back() {
+    let image = MemoryImage::new(Positions::default());
+    let arena = image.accounting();
+    let baseline = arena.total_bytes();
+    let rows = (0..1_000_000).map(|_| panic!("Oversized relation reached the decoder"));
+    assert!(matches!(
+        arena.build_relation(RELATION, &RelationColumnSpec::default(), rows),
+        Err(Error::BUDGET_EXCEEDED)
+    ));
+    assert_eq!(arena.total_bytes(), baseline);
+    let mut small = MemoryImage::with_budget(Positions::default(), 64 * 1024).unwrap();
+    let arena = small.accounting();
+    let spec = RelationColumnSpec {
+        indexes: PlanTable::from([(
+            Index::Owner,
+            vec![OrderKey {
+                column: OrderColumn::Owner,
+                descending: false,
+            }],
+        )]),
+        ..Default::default()
+    };
+    let rows = (1..=200).map(|n| Row {
+        id: id(n),
+        visibility: PlanTable::from([(Index::Owner, 0)]),
+        ..Default::default()
+    });
+    let loaded = arena.build_relation(RELATION, &spec, rows).unwrap();
+    small
+        .install_relation(loaded, &Positions::default(), &[])
+        .unwrap();
+    let bytes = arena.total_bytes();
+    let relation = small.sequenced().relation(RELATION).unwrap();
+    assert_eq!(
+        relation.window(Window {
+            index: Index::Owner,
+            class: 0,
+            prefix: &[],
+            reverse: false,
+            limit: 1
+        }),
+        Err(Error::BUDGET_EXCEEDED)
+    );
+    assert_eq!(arena.total_bytes(), bytes);
+    assert!(relation.ordered_index(Index::Owner).is_none());
+    assert_eq!(relation.slot(&id(1)), Some(Slot(0)));
 }

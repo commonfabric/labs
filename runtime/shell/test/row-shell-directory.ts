@@ -110,8 +110,8 @@ export async function withDirectory(
     const path = dir + "/server.json";
     const args = ["--compile-mode", "in-process", path];
     const env = {
-      CF_ROW_SIGNING_SEED_FILE: dir + "/seed",
-      CF_ROW_DEV_RELOAD: String(devReload),
+      CF_SIGNING_SEED_FILE: dir + "/seed",
+      CF_DEV_RELOAD: String(devReload),
     };
     const start = async (
       visit: (url: string) => Promise<void>,
@@ -210,7 +210,7 @@ export async function invite(deployment: Installed, key: SigningKey) {
   const address = "cf://" + new URL(deployment.url).host + "/" +
     didFromDigest(Uint8Array.fromHex(space)) +
     "/~space";
-  const url = new URL("/row/join", deployment.url);
+  const url = new URL("/join", deployment.url);
   url.searchParams.set("address", address);
   url.searchParams.set("invite", id.toHex());
   url.searchParams.set("instance", instance);

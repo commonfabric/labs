@@ -48,7 +48,7 @@ pub(super) fn install(
     if live.core.running(LineageId(key.lineage)).is_some() {
         return Ok(None);
     }
-    let Some(remote) = Source::open(dir, key) else {
+    let Some(remote) = Source::open_for(dir, key, Some(live.core.space_id())) else {
         return Ok(None);
     };
     let Some(next) = History::read(&remote.records, key) else {

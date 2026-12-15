@@ -95,9 +95,9 @@ the client between attempts while keeping the writers alive and interleaves a
 rejoin before delivering stale cleanup.
 
 The shell test compiles the shipped
-[Home entry](../../../../patterns-row/system/home-protocols/main.tsx) against
-its checked lock. It starts two native servers, interrupts Home cleanup after
-the target commit, and restarts both from their durable stores. A newly linked
+[Home entry](../../../../patterns/system/home-protocols/main.tsx) against its
+checked lock. It starts two native servers, interrupts Home cleanup after the
+target commit, and restarts both from their durable stores. A newly linked
 device finishes Home cleanup through receipt replay with `Everyone` access or
 through confirmed absence for a private space. The test checks that an outsider
 gets identical replies for a private space and a missing space on resolution,

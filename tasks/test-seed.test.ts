@@ -1,84 +1,51 @@
 import { expect } from "@std/expect";
-import { main, requestedSeed } from "./test-seed.ts";
+import { fromFileUrl, join } from "@std/path";
+
+import {
+  readDenoConfig,
+  runDenoCommandWithTemporaryLock,
+} from "@commonfabric/test-support/isolated-deno";
 import { describe, it } from "@commonfabric/test-support/test";
 
-/** Runs `body` with the seed variable as `value`, restoring it after. */
-function withSeedVariable(value: string, body: () => void): void {
-  const previous = Deno.env.get("CF_TEST_SHUFFLE_SEED");
-  Deno.env.set("CF_TEST_SHUFFLE_SEED", value);
-  try {
-    body();
-  } finally {
-    if (previous === undefined) Deno.env.delete("CF_TEST_SHUFFLE_SEED");
-    else Deno.env.set("CF_TEST_SHUFFLE_SEED", previous);
-  }
-}
-
 describe("test-seed", () => {
-  it("gives the seed the environment names when given no argument", () => {
-    withSeedVariable("12345", () => {
-      expect(requestedSeed([], new Date("2026-09-23T11:00:00Z"))).toBe(12345);
-    });
-  });
+  describe("as the task every package's tests call", () => {
+    const root = fromFileUrl(new URL("..", import.meta.url));
 
-  it("gives the next Pacific day's seed when given --tomorrow", () => {
-    // 11:00 UTC on the 23rd is early on the 23rd in the Pacific zone, and
-    // the seed the environment names is for the runs of this day.
-    withSeedVariable("12345", () => {
-      expect(requestedSeed(["--tomorrow"], new Date("2026-09-23T11:00:00Z")))
-        .toBe(20260924);
-    });
-  });
-
-  it("gives the next Pacific day's seed at 11:17 UTC, summer and winter", () => {
-    // The scheduled run of the next day's order starts at 11:17 UTC, which
-    // is early on a Pacific day.
-    expect(requestedSeed(["--tomorrow"], new Date("2026-07-15T11:17:00Z")))
-      .toBe(20260716);
-    expect(requestedSeed(["--tomorrow"], new Date("2026-12-15T11:17:00Z")))
-      .toBe(20261216);
-  });
-
-  it("throws for an argument it does not know", () => {
-    for (const args of [["--today"], ["--tomorrow", "--tomorrow"], ["1"]]) {
-      expect(() => requestedSeed(args, new Date("2026-09-23T11:00:00Z")))
-        .toThrow("test-seed takes no argument, or --tomorrow");
+    /**
+     * Runs the command the root `test-seed` task names, with `args` and the
+     * seed variable, against a copy of the lock file.
+     */
+    async function task(args: string[], seed: string) {
+      const config = await readDenoConfig(join(root, "deno.jsonc"));
+      const [deno, run, ...rest] = String(config.tasks["test-seed"])
+        .split(" ");
+      expect([deno, run]).toEqual(["deno", "run"]);
+      return await runDenoCommandWithTemporaryLock({
+        root,
+        args: (lock) => ["run", `--lock=${lock}`, ...rest, ...args],
+        env: { CF_TEST_SHUFFLE_SEED: seed },
+      });
     }
-  });
 
-  describe("main()", () => {
-    // A task hands the seed on through a command substitution, which
-    // reads standard output whole, so the seed has to be alone there.
-
-    it("prints the seed alone, names it separately, and returns 0", () => {
-      const printed: string[] = [];
-      const announced: string[] = [];
-      expect(main(
-        ["--tomorrow"],
-        new Date("2026-09-23T11:00:00Z"),
-        (line) => printed.push(line),
-        (line) => announced.push(line),
-      )).toBe(0);
-      expect(printed).toEqual(["20260924"]);
-      expect(announced).toEqual([
-        "Test order shuffled with seed 20260924. " +
-        "Set CF_TEST_SHUFFLE_SEED=20260924 to run this order again.",
-      ]);
+    it("prints the seed alone, and the line naming it on the error stream", async () => {
+      // A package's test task reads the seed through a command
+      // substitution, which takes the standard output whole.
+      const { code, stdout, stderr } = await task([], "12345");
+      expect(code).toBe(0);
+      expect(new TextDecoder().decode(stdout)).toBe("12345\n");
+      expect(new TextDecoder().decode(stderr)).toBe(
+        "Test order shuffled with seed 12345. " +
+          "Set CF_TEST_SHUFFLE_SEED=12345 to run this order again.\n",
+      );
     });
 
-    it("prints nothing, says why, and returns 2 for an argument it does not know", () => {
-      const printed: string[] = [];
-      const announced: string[] = [];
-      expect(main(
-        ["--today"],
-        new Date("2026-09-23T11:00:00Z"),
-        (line) => printed.push(line),
-        (line) => announced.push(line),
-      )).toBe(2);
-      expect(printed).toEqual([]);
-      expect(announced).toEqual([
-        "test-seed takes no argument, or --tomorrow; it was given: --today",
-      ]);
+    it("prints nothing and exits 2 for an argument it does not know", async () => {
+      const { code, stdout, stderr } = await task(["--today"], "12345");
+      expect(code).toBe(2);
+      expect(new TextDecoder().decode(stdout)).toBe("");
+      expect(new TextDecoder().decode(stderr)).toContain(
+        "test-seed takes no argument, or --tomorrow",
+      );
     });
   });
 });

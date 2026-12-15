@@ -284,6 +284,42 @@ Whether such a value reaches the encoder at all depends on the `FabricValue`
 conversion gate (`1-fabric-values.md` Section 8.2). The encoding above is the
 encoder's contract however the value arrived.
 
+### `Message@1` — messages (reserved)
+
+A message is the name of a method and the arguments to call it with, as data
+(`2-hash-byte-format.md` Section 4.23). This implementation produces no
+message and registers no codec under `Message@1`. This section reserves the tag
+and fixes its state, so that neither is ever contradicted.
+
+State is `{ args: <any>[], keywords: { [keyword: string]: <any> }, name: string
+}`, with exactly those three fields:
+
+- `name` is the method's name, a string of at most 1,024 (2^10) code points,
+  counted as a `Symbol@1` key is. As there, this is a limit, and not only a
+  guarantee.
+- `args` is the positional arguments, in order, as an array with no holes.
+- `keywords` is the keyword arguments, as a plain object whose keys are the
+  keywords and whose values are their arguments, escaped with `/object` where
+  its keys need it (Section 6). A message with no keyword arguments has `{}`.
+
+On decoding, an implementation that supports messages refuses a state that is
+not an object, that lacks any of the three fields or holds any other, whose
+`name` is not a string or is past the limit, whose `args` is not an array or
+has a hole, or whose `keywords` is not a plain object.
+
+A message is not an instance. It hashes with a tag of its own
+(`2-hash-byte-format.md` Section 4.23), and it counts toward depth as that
+format's path counts it (Section 12): one for the message, and one more for
+`args` or `keywords`, with nothing for the state object that holds them. A
+message whose one positional argument is `[1]` has depth 3, counting the
+message, `args`, and `[1]`.
+
+An implementation that does not support messages, as this one does not, decodes
+the form under the general rule for a tag no codec claims (Section 8): as an
+`UnknownValue`, which re-encodes it unchanged. That value is an instance, not a
+message, so its hash and its depth are an instance's. Only an implementation
+that supports messages gives the form a message's hash and depth.
+
 ### `Problematic@1` — preserved failures
 
 State is `{ tag: string, state: <any>, error: string }`. `tag` is the tag the
@@ -842,8 +878,9 @@ measured here.
 
 **Depth.** A value's depth is the greatest number of containers enclosing any
 point in it, counted as `2-hash-byte-format.md` Section 4.19 counts the path:
-arrays, plain objects, and instances, with an instance and its state as two
-where the state is an array or a plain object. A value that is not a container
+arrays, plain objects, instances, and messages, with an instance and its state
+as two where the state is an array or a plain object, and a message and its
+`args` or `keywords` as two (Section 3). A value that is not a container
 has depth 0, `[]` has depth 1, `[[]]` has depth 2, and an `Error` whose state
 holds no container has depth 2. Depth is the value's, not the text's: an escape
 wrapper, `/object` or `/quote`, adds nothing, and nor does a `hole` entry; the
@@ -853,6 +890,8 @@ these are `Bytes@1`, `Hash@1`, the four temporal quantities, and the types
 that carry a JavaScript primitive (`BigInt@1`, `SpecialNumber@1`, `Symbol@1`
 and `Undefined@1`). Every other tagged value is an instance, `KeyPair@1` and
 `Unavailable@1` among them, so a key pair or an unavailable value has depth 2.
+The exception is `Message@1` in an implementation that supports messages,
+where it counts as a message (Section 3).
 
 **Bigints.** A bigint's size is the length of its minimal two's-complement
 representation in bytes, the bytes `BigInt@1` writes (Section 3): at least one

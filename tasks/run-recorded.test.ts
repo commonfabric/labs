@@ -9,11 +9,12 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
-import { runRecorded, type Spawn, spawnInherited } from "./run-recorded.ts";
+import type { Spawn, WrappedStatus } from "@commonfabric/ci/records-local";
+import { runRecorded } from "./run-recorded.ts";
 
 /** A spawner that records what it was asked to start and ends as told. */
 function fakeSpawn(
-  status: Deno.CommandStatus,
+  status: WrappedStatus,
   started: Parameters<Spawn>[] = [],
 ): Spawn {
   return (...call) => {
@@ -103,6 +104,21 @@ describe("run-recorded", () => {
       expect(spool.records.map((record) => record.outcome)).toEqual(["fail"]);
     });
 
+    it("records nothing for a command a signal sent to the wrapper cut short", async () => {
+      const code = await runRecorded(
+        ["gate", "repo", "probe-stopped", "--", "probe"],
+        joined(),
+        fakeSpawn({
+          success: false,
+          code: 143,
+          signal: "SIGTERM",
+          stopped: true,
+        }),
+      );
+      expect(code).toBe(143);
+      expect((await readSpool(spoolDir)).records).toEqual([]);
+    });
+
     it("returns 127 and records a fail for a command that cannot start", async () => {
       const code = await runRecorded(
         ["gate", "repo", "probe-missing", "--", "/no/such/binary"],
@@ -177,24 +193,6 @@ describe("run-recorded", () => {
       const spool = await readSpool(spoolDir);
       expect(spool.records.map((record) => [record.test, record.outcome]))
         .toEqual([[{ k: "gate", s: "repo", n: "probe-script" }, "fail"]]);
-    });
-  });
-
-  describe("spawnInherited()", () => {
-    it("resolves to the exit code of the command it started", async () => {
-      const status = await spawnInherited(
-        Deno.execPath(),
-        ["eval", "Deno.exit(Deno.env.get('PROBE') === 'set' ? 3 : 4)"],
-        dir,
-        { PROBE: "set" },
-      );
-      expect(status.code).toBe(3);
-      expect(status.signal).toBeNull();
-    });
-
-    it("rejects for a command that does not exist", async () => {
-      await expect(spawnInherited("/no/such/binary", [], dir, {})).rejects
-        .toThrow(Deno.errors.NotFound);
     });
   });
 });

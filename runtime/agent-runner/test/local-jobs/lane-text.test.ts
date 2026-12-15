@@ -9,8 +9,12 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
+import { runHarnessJob } from "../../src/harness-job.ts";
 import { createLocalJobApi } from "../../src/local-jobs/api.ts";
-import { LocalJobLane } from "../../src/local-jobs/lane.ts";
+import {
+  LocalJobLane,
+  type LocalJobLaneOptions,
+} from "../../src/local-jobs/lane.ts";
 import {
   LOCAL_JOB_TERMINAL_STATES,
   type LocalJob,
@@ -60,7 +64,10 @@ describe("local-jobs/lane text", () => {
     await Deno.remove(dir, { recursive: true });
   });
 
-  const start = (script: ReturnType<typeof scriptedJob>) => {
+  const start = (
+    script: ReturnType<typeof scriptedJob>,
+    runJob?: LocalJobLaneOptions["runJob"],
+  ) => {
     const profiles = new Map([["chat", {
       tools: ["write_file", "delegate_task"],
       taskRole: "direct-command" as const,
@@ -74,6 +81,7 @@ describe("local-jobs/lane text", () => {
       workRoot: join(dir, "runs"),
       harnessDeps: script.deps,
       maxConcurrent: 1,
+      ...(runJob !== undefined ? { runJob } : {}),
     });
     const api = createLocalJobApi({
       store,
@@ -81,6 +89,7 @@ describe("local-jobs/lane text", () => {
       token: "test",
       kick: () => lane.kick(),
       cancel: (id) => lane.cancel(id),
+      wantChanged: (change) => lane.wantChanged(change),
     });
     const call = (path: string, body?: unknown) =>
       api(
@@ -212,6 +221,45 @@ describe("local-jobs/lane text", () => {
         (event.body.usage as { totalTokens: number }).totalTokens
       ),
     ).toEqual([12, 24, 36]);
+  });
+
+  it("hands the lane a submitted result as the model gave it, a number shaped like a payment card number included, which the store holds described, and leaves no result file in the workspace", async () => {
+    // An IMEI passes the Luhn check a payment card number does, and the
+    // schema's `pattern` holds only for its digits as written.
+    const imei = "490154203237518";
+    const returned: unknown[] = [];
+    const { enqueue, finish } = start(
+      scriptedJob(() => toolReply("submit_result", { result: { imei } })),
+      async (spec, options) => {
+        const result = await runHarnessJob(spec, options);
+        if (result.outcome === "completed") {
+          returned.push(result.structuredResult);
+        }
+        return result;
+      },
+    );
+    const { job } = await finish(
+      (await enqueue({
+        type: "object",
+        properties: { imei: { type: "string", pattern: "^[0-9]{15}$" } },
+        required: ["imei"],
+      })).id,
+    );
+
+    expect(returned).toEqual([{ imei }]);
+    expect(job).toMatchObject({
+      state: "completed",
+      result: {
+        imei: "[the payment card number the person wrote, ending 7518]",
+      },
+    });
+    expect(
+      Array.from(
+        Deno.readDirSync(
+          join(dir, "runs", job.id, "workspace", ".job-results"),
+        ),
+      ),
+    ).toEqual([]);
   });
 
   it("completes a schema-less job with final text and offers no result contract", async () => {

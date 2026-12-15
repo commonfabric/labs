@@ -16,12 +16,14 @@ cargo run --offline -p commonfabric-core-compiler --bin commonfabric-compiler --
   --out-dir /tmp/tasting
 ```
 
-The entry's directory is the source root. The compiler follows static relative
-imports and re-exports within that directory, including extensionless paths and
-directory indexes. It writes `root.plan`, `root.debug`, `root.lock` and a plan
-and debug frame for each link. `manifest.json` lists the files, plan hashes,
-flow counts and links in installation order. Append a plan's debug frame to its
-executable to decode it with `decode_plan`.
+The entry's directory is the default source root. Pass `--root DIR` to include
+shared modules. The entry and each import must resolve inside that directory.
+The compiler follows static relative imports and re-exports within that
+directory, including extensionless paths and directory indexes. It writes
+`root.plan`, `root.debug`, `root.lock` and a plan and debug frame for each link.
+`manifest.json` lists the files, plan hashes, flow counts and links in
+installation order. Append a plan's debug frame to its executable to decode it
+with `decode_plan`.
 
 Choose one flag for a durable lock. Its path may be the output directory's
 `root.lock`.
@@ -105,15 +107,15 @@ Use the reference as `src` on `img`, `audio`, `video`, or a download control
 such as `<cf-file src={entry.file} name={entry.name}/>`. The host resolves each
 source through the field in the viewer’s current projection.
 
-For `cf-row test`, import `mockFile` from `@commonfabric/pattern-language/test`.
-The call `mockFile("text/plain", "glaze")` supplies a reference in the test
-space with the digest and byte length of the given UTF-8 text. It exercises the
+For `cf test`, import `mockFile` from `@commonfabric/pattern-language/test`. The
+call `mockFile("text/plain", "glaze")` supplies a reference in the test space
+with the digest and byte length of the given UTF-8 text. It exercises the
 pattern’s handlers and outputs without contacting an upload endpoint.
 
 ## Testing rendered controls
 
-A test in `patterns-row` can also import and re-export files in
-`patterns-row/system/cfc/trusted-surfaces/`. The test loader checks the resolved
+A test in `patterns` can also import and re-export files in
+`patterns/system/cfc/trusted-surfaces/`. The test loader checks the resolved
 paths and symlink destinations against the test directory and this shared
 directory.
 

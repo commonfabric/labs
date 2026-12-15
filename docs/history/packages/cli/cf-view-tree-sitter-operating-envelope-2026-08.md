@@ -9,7 +9,7 @@ reason: "Point-in-time measurements for the lazy cf view Tree-sitter path."
 
 This report records the measurement required before the first Tree-sitter
 implementation in the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md).
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md).
 It measures the lazy Python path selected by that plan. It also records the
 limits that will reopen the parser decision when an implementation exceeds
 them.

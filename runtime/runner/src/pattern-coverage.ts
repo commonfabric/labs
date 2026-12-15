@@ -3,6 +3,7 @@ import { fromFileUrl } from "@std/path/from-file-url";
 import { join } from "@std/path/join";
 import { relative } from "@std/path/relative";
 import { resolve } from "@std/path/resolve";
+import { isCheckoutFile } from "@commonfabric/ci/write-coverage-lcov";
 import type {
   PatternCoverageKind,
   PatternCoverageSpan,
@@ -72,9 +73,9 @@ export const PATTERN_COVERAGE_MULTI_RUNTIME_TEST_NAME =
 /**
  * A test name a pattern-coverage record carries on its own `TN:` line: the
  * default, or the default followed by a hyphen and the path that collected
- * it. The coverage readers in `tasks/lcov.ts` recognize the instrumentation's
- * records by it, and score them differently from the records Deno's coverage
- * writes.
+ * it. `isPatternCoverageTestName()` in `tasks/coverage-paths.ts` recognizes
+ * the instrumentation's records by it for the coverage readers, which score
+ * them differently from the records Deno's coverage writes.
  */
 export type PatternCoverageTestName =
   | typeof PATTERN_COVERAGE_TEST_NAME
@@ -192,22 +193,43 @@ declare module "./harness/types.ts" {
   }
 }
 
+/**
+ * Writes `collector`'s report to `outputPath` as LCOV naming only files of the
+ * checkout at `checkoutRoot`, as `isCheckoutFile()` says. A `cf-mount/` record
+ * has no file behind it and is left out silently; a record of any other file
+ * outside the checkout is left out with a warning naming it.
+ */
 export async function writePatternCoverageLcov(
   collector: PatternCoverageCollector,
   outputPath: string,
   options: PatternCoverageReportOptions & {
+    checkoutRoot: string;
     testName?: PatternCoverageTestName;
-  } = {},
+  },
 ): Promise<void> {
+  const files: PatternCoverageFileReport[] = [];
+  const dropped: string[] = [];
+  for (const file of collector.report(options).files) {
+    if (file.path.startsWith("cf-mount/")) continue;
+    if (await isCheckoutFile(file.path, options.checkoutRoot)) files.push(file);
+    else dropped.push(file.path);
+  }
+  if (dropped.length > 0) {
+    console.warn(
+      `[pattern-coverage] ${dropped.length} record(s) name no file of the ` +
+        `checkout at ${options.checkoutRoot}, so their coverage is left ` +
+        `out:\n` + dropped.map((path) => `  ${path}`).join("\n"),
+    );
+  }
   await Deno.mkdir(dirname(outputPath), { recursive: true });
   await Deno.writeTextFile(
     outputPath,
-    patternCoverageReportToLcov(collector.report(options), options.testName),
+    patternCoverageReportToLcov({ files }, options.testName),
   );
 }
 
 export function patternCoverageReportToLcov(
-  report: PatternCoverageReport,
+  report: Pick<PatternCoverageReport, "files">,
   testName: PatternCoverageTestName = PATTERN_COVERAGE_TEST_NAME,
 ): string {
   const lines: string[] = [];

@@ -608,3 +608,31 @@ export class RoutedPlane {
     this.#closing.add(closing);
   }
 }
+
+/**
+ * `scope` with every append, commit, access-list change and watch in a space
+ * for which `refusal` gives a reason refused with that reason, as a served
+ * refusal (`isServedRefusal()` with code `refused`), which the outbox and an
+ * access-list change treat as a deterministic one. A wave's commit refused
+ * here fails as any foreign commit does, and its event replays, so a caller
+ * whose refusal never lifts also refuses the write when the run seals.
+ */
+export function refusingSpaces(
+  scope: RoutedScope,
+  refusal: (space: MemorySpace) => string | undefined,
+): RoutedScope {
+  const refused = (space: MemorySpace): Promise<never> | undefined => {
+    const reason = refusal(space);
+    return reason === undefined
+      ? undefined
+      : Promise.reject(MemoryClient.servedRefusal("refused", reason));
+  };
+  return {
+    append: (space, entry) => refused(space) ?? scope.append(space, entry),
+    commit: (space, batch) => refused(space) ?? scope.commit(space, batch),
+    acl: (space, change) => refused(space) ?? scope.acl(space, change),
+    watchDocument: (space, id, onChange) =>
+      refused(space) ?? scope.watchDocument(space, id, onChange),
+    dispose: () => scope.dispose(),
+  };
+}

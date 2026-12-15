@@ -10,9 +10,13 @@
  * first heard, and GitHub does not promise to make every delivery, so the
  * jobs under way are read from GitHub's API afresh whenever the relay does
  * not vouch for what was last read: when a page opens, on a delivery, or on
- * the server's tick while a page is open, but at most every five minutes. The runners are read when a page opens, at most twice a minute,
- * and on the server's tick while a page is open, every five minutes, since
- * no delivery says when a runner comes, goes, or loses its connection.
+ * the server's tick while a page is open, but at most every five minutes.
+ * The runners are read when a page opens, at most twice a minute, and on the
+ * server's tick while a page is open, every five minutes, since no delivery
+ * says when a runner comes, goes, or loses its connection.
+ * The feed remembers the labels of its own each runner had, so that a runner
+ * whose labels are taken away, as a machine's are to take it out of service,
+ * is shown where it was, out of service.
  *
  * Pages are told how many requests to GitHub's API failed in the last
  * `FAILURE_WINDOW_MS` and whether the relay is silent, rather than each
@@ -21,9 +25,17 @@
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
-import { FAILURE_WINDOW_MS, type LargerRunner, type Runner, type RunnersMessage, type Trouble } from "./runner-board.ts";
-import { jobNewsOf, JobTracker, type News, newsOf, runNewsOf } from "./runner-jobs.ts";
+import {
+  FAILURE_WINDOW_MS,
+  isSystemLabel,
+  type LargerRunner,
+  type Runner,
+  type RunnersMessage,
+  type Trouble,
+} from "./runner-board.ts";
+import { jobNewsOf, JobTracker, type News, newsOf, type RecentKind, recentKindsOf, runNewsOf } from "./runner-jobs.ts";
 import { runById, type RunRequest, runsUnderWay } from "./github-runs.ts";
+import { CacheFile } from "./history-files.ts";
 import type { GitHubWebhooks, RelayStream } from "./github-webhooks.ts";
 import type { GitHubCredential } from "./github-auth.ts";
 import {
@@ -39,6 +51,9 @@ import {
   PROCESS_ENV,
 } from "./lib.ts";
 import { organizationRepos } from "./organization-repos.ts";
+
+/** A self-hosted runner as GitHub's API lists it, which says nothing of the labels it had. */
+export type ListedRunner = Omit<Runner, "outOfService">;
 
 /** What the feed reads from GitHub's API. */
 export interface RunnersGitHub {
@@ -58,7 +73,7 @@ export interface RunnersGitHub {
   jobs(repo: string, run: number): Promise<readonly unknown[]>;
 
   /** Returns the organization's self-hosted runners. */
-  runners(): Promise<readonly Runner[]>;
+  runners(): Promise<readonly ListedRunner[]>;
 
   /** Returns the organization's larger runners. */
   largerRunners(): Promise<readonly LargerRunner[]>;
@@ -185,6 +200,60 @@ function dashboardCredential(): GitHubCredential {
 }
 
 /**
+ * Returns the kinds of job that `text`, a file of them, holds, or none, and
+ * says so, when it is not JSON.
+ */
+function decodeKinds(text: string): RecentKind[] {
+  try {
+    return recentKindsOf(JSON.parse(text));
+  } catch (error) {
+    console.error("runners page: the file of kinds of job that ran lately is not JSON:", describeFailure(error));
+    return [];
+  }
+}
+
+/**
+ * The labels of its own each runner GitHub listed has, or last had, none
+ * when none are known, by its owner and name, and when the read of the
+ * runners that found them started, in milliseconds. A runner in `missed` is
+ * one the read did not list, as GitHub's list, read a page at a time, can
+ * leave out a runner while others come and go.
+ */
+interface RunnerLabels {
+  readonly at: number;
+  readonly labels: ReadonlyMap<string, readonly string[]>;
+  readonly missed: ReadonlySet<string>;
+}
+
+/**
+ * Returns the labels of its own each runner had that `text`, a file of them,
+ * holds, leaving out each entry that does not have that shape, or none, and
+ * says so, when it is not JSON.
+ */
+function decodeLabels(text: string): RunnerLabels {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    console.error("runners page: the file of the runners' labels is not JSON:", describeFailure(error));
+    return { at: -Infinity, labels: new Map(), missed: new Set() };
+  }
+  const { at, runners, missed } = isObjectNotArray(value) ? value : {};
+  const labels = new Map<string, readonly string[]>();
+  for (const entry of Array.isArray(runners) ? runners : []) {
+    const [key, names] = Array.isArray(entry) ? entry : [];
+    if (typeof key !== "string" || !Array.isArray(names)) continue;
+    if (!names.every((name): name is string => typeof name === "string")) continue;
+    labels.set(key, names.filter((name) => !isSystemLabel(name)));
+  }
+  return {
+    at: typeof at === "number" ? at : -Infinity,
+    labels,
+    missed: new Set(Array.isArray(missed) ? missed.filter((key) => labels.has(key)) : []),
+  };
+}
+
+/**
  * The jobs and runners the runners page shows, and the sockets of the pages
  * open.
  */
@@ -198,6 +267,9 @@ export class RunnersFeed {
   #hidden = new Set<RunnersSocket>();
   #opening = 0;
   #runners: readonly Runner[] = [];
+  /** The labels of its own each runner GitHub lists has, or last had, by its owner and name. */
+  #labels: RunnerLabels = { at: -Infinity, labels: new Map(), missed: new Set() };
+  #labelsFile: CacheFile<RunnerLabels> | undefined;
   #larger: readonly LargerRunner[] = [];
   #runnersReadAt = -Infinity;
   #readingRunners: Promise<void> | undefined;
@@ -211,16 +283,29 @@ export class RunnersFeed {
   #priming: Promise<void> | undefined;
   #held: News[] | undefined;
   #watching = 0;
+  #recentFile: CacheFile<RecentKind[]> | undefined;
+  #loading: Promise<void> | undefined;
+  #saving: Promise<void> | undefined;
+  #saved = "";
 
   /**
    * Constructs an instance that reads from `github`, takes in what `webhooks`
    * delivers, and tells each page it serves `version`, so that a page served
-   * by another version reloads.
+   * by another version reloads. It keeps the kinds of job that ran lately in
+   * `files.recent`, and the labels of the runners in `files.labels`, when
+   * given.
    */
-  constructor(github: RunnersGitHub, webhooks: GitHubWebhooks, version: string) {
+  constructor(
+    github: RunnersGitHub,
+    webhooks: GitHubWebhooks,
+    version: string,
+    files: { readonly recent?: string; readonly labels?: string } = {},
+  ) {
     this.#github = github;
     this.#webhooks = webhooks;
     this.#version = version;
+    this.#recentFile = files.recent === undefined ? undefined : new CacheFile(files.recent);
+    this.#labelsFile = files.labels === undefined ? undefined : new CacheFile(files.labels);
     webhooks.listen((delivery) => {
       this.#hear(newsOf(delivery.event, delivery.payload));
       // A delivery cannot arrive before it was made, so one that seems to,
@@ -235,8 +320,12 @@ export class RunnersFeed {
   }
 
   /** What tests read of the feed. */
-  get accessForTestingOnly(): { readonly tracker: JobTracker } {
-    return { tracker: this.#tracker };
+  get accessForTestingOnly(): {
+    readonly tracker: JobTracker;
+    readonly loaded: () => Promise<void>;
+    readonly saved: () => Promise<void>;
+  } {
+    return { tracker: this.#tracker, loaded: () => this.#load(), saved: () => this.#saving ?? Promise.resolve() };
   }
 
   /**
@@ -295,6 +384,7 @@ export class RunnersFeed {
     // The pages already open are told what is wrong, so that every page
     // knows the same as the new one's snapshot says.
     this.#tellTrouble();
+    void this.#load();
     this.#sockets.add(socket);
     this.#send(socket, JSON.stringify(this.#snapshot()));
     if (!this.#watched) return;
@@ -303,9 +393,10 @@ export class RunnersFeed {
 
   /**
    * Stops sending to `socket`, which has closed. Once no page is open, the
-   * feed forgets the jobs it holds and stops taking in deliveries, since no
-   * read keeps them current then, and the next page to open reads them
-   * afresh.
+   * feed forgets the jobs it holds and stops reading GitHub, since no read
+   * keeps them current then, and the next page to open reads them afresh;
+   * of the deliveries, it takes in only those that say a job ended, so that
+   * it knows which kinds of job ran lately.
    */
   forget(socket: RunnersSocket): void {
     this.#sockets.delete(socket);
@@ -314,7 +405,7 @@ export class RunnersFeed {
     this.#watching++;
     this.#priming = undefined;
     this.#held = undefined;
-    this.#tracker.replace([]);
+    this.#tracker.forget();
     this.#readUnder = undefined;
     this.#readAt = -Infinity;
     this.#triedAt = -Infinity;
@@ -366,9 +457,12 @@ export class RunnersFeed {
    * reader can see one, reads
    * again the jobs under way the relay no longer vouches for, and the
    * runners, each at most every `REREAD_MS`. Resolves once those reads are
-   * done. Does nothing while no page is open.
+   * done. Writes again the kinds of job that ran lately when writing them
+   * failed, and, while no page is open, does nothing else.
    */
   async tick(): Promise<void> {
+    // A write of the kinds of job that ran lately that failed is tried again.
+    this.#save();
     if (this.#sockets.size === 0) return;
     this.#broadcast({ type: "ping" });
     this.#tellTrouble();
@@ -410,10 +504,13 @@ export class RunnersFeed {
 
   /**
    * Helper for `prime()`, which reads the jobs under way, of the
-   * repositories `github` names and those of the jobs held, and starts afresh
-   * from them and `held`, what the relay delivered since the read started, keeping the jobs held of each repository or run that could not
-   * be read. A read that cannot list the repositories leaves the jobs held as
-   * they were.
+   * repositories `github` names and those of the jobs held, and takes in what
+   * it read and then `held`, what the relay delivered since the read started,
+   * over the jobs held. A job held of a run read as under way, or of a
+   * repository or run that could not be read, is kept; any other is of a run
+   * that ended or is gone, or of a repository that is gone, and is forgotten.
+   * A read that cannot list the repositories leaves the jobs held as they
+   * were.
    */
   async #primeOnce(held: readonly News[]): Promise<void> {
     const stream = this.#webhooks.stream;
@@ -496,7 +593,6 @@ export class RunnersFeed {
           } catch (error) {
             problems.push(`${repo}: ${describeFailure(error)}`);
             failed = true;
-            unreadRuns.add(read.id);
           }
         }),
       );
@@ -514,10 +610,12 @@ export class RunnersFeed {
       this.#tracker.take(read);
       this.#broadcast({ type: "news", news: read });
     }
-    this.#tracker.replace(
-      [...news, ...held],
-      (job) => unread.has(`${job.owner}/${job.repository}`) || unreadRuns.has(job.runId),
+    const underWay = new Set(news.flatMap((item) => item.kind === "run" ? [item.id] : []));
+    this.#tracker.forget((job) =>
+      !underWay.has(job.runId) && !unreadRuns.has(job.runId) && !unread.has(`${job.owner}/${job.repository}`)
     );
+    for (const item of [...news, ...held]) this.#tracker.take(item);
+    this.#save();
     this.#fail(problems);
     if (!failed) {
       this.#readUnder = stream;
@@ -559,7 +657,10 @@ export class RunnersFeed {
         }
       };
       const [runners, larger] = await Promise.all([
-        read("runners", () => this.#github.runners(), this.#runners),
+        read("runners", async () => {
+          const at = Date.now();
+          return await this.#mark(await this.#github.runners(), at);
+        }, this.#runners),
         read("larger runners", () => this.#github.largerRunners(), this.#larger),
       ]);
       this.#runners = runners;
@@ -575,16 +676,90 @@ export class RunnersFeed {
   }
 
   /**
+   * Helper for `#readRunners()`, which returns `listed`, the runners GitHub
+   * listed to a read that started at `at`, each marked whether it is out of
+   * service, having no labels of its own now but some before, and, when it
+   * is, given those it last had. Remembers the labels of its own each has,
+   * keeping those a runner had when it has none, and forgetting those of a
+   * runner once two reads in turn have not listed it. With a file of them,
+   * it holds the file's lock, and starts from what the file holds unless
+   * what it remembers itself was found later. Whichever was found by the
+   * read that started later stands, as one by another process sharing the
+   * file can be, but nothing found in the future does, as when the clock was
+   * set back, and nor does this read when the clock was set back during it;
+   * a runner that read listed with no labels known keeps those this read
+   * found. The file is written unless what stands is unchanged,
+   * so at nearly every read, since its time is what orders reads.
+   */
+  async #mark(listed: readonly ListedRunner[], at: number): Promise<Runner[]> {
+    const keyOf = (runner: ListedRunner) => `${runner.owner}/${runner.name}`;
+    const ownOf = (runner: ListedRunner) => runner.labels.filter((label) => !isSystemLabel(label));
+    // When what is held was found, with what was found in the future, as
+    // when the clock was set back, found before anything.
+    const when = (held: RunnerLabels) => held.at <= Date.now() ? held.at : -Infinity;
+    const update = (held: RunnerLabels): RunnerLabels => {
+      if (when(held) >= at || at > Date.now()) {
+        const found = listed.filter((runner) =>
+          held.labels.get(keyOf(runner))?.length === 0 && ownOf(runner).length > 0
+        );
+        if (found.length === 0) return held;
+        const labels = new Map(held.labels);
+        for (const runner of found) labels.set(keyOf(runner), ownOf(runner));
+        return { ...held, labels };
+      }
+      const labels = new Map<string, readonly string[]>();
+      for (const runner of listed) {
+        const own = ownOf(runner);
+        labels.set(keyOf(runner), own.length > 0 ? own : held.labels.get(keyOf(runner)) ?? []);
+      }
+      const missed = new Set<string>();
+      for (const [key, had] of held.labels) {
+        if (labels.has(key) || held.missed.has(key)) continue;
+        labels.set(key, had);
+        missed.add(key);
+      }
+      return { at, labels, missed };
+    };
+    const file = this.#labelsFile;
+    let updated = false;
+    try {
+      await file?.locked(async () => {
+        const stored = await file.read(decodeLabels);
+        const fromFile = stored !== undefined && when(stored) >= when(this.#labels);
+        const next = this.#labels = update(fromFile ? stored : this.#labels);
+        updated = true;
+        if (next !== stored) {
+          await file.write(JSON.stringify({ at: next.at, runners: [...next.labels], missed: [...next.missed] }), next);
+        }
+      });
+    } catch (error) {
+      console.error("runners page: remembering the runners' labels failed:", describeFailure(error));
+    }
+    if (!updated) this.#labels = update(this.#labels);
+    return listed.map((runner) => {
+      const had = this.#labels.labels.get(keyOf(runner)) ?? [];
+      const outOfService = ownOf(runner).length === 0 && had.length > 0;
+      return { ...runner, labels: outOfService ? [...runner.labels, ...had] : runner.labels, outOfService };
+    });
+  }
+
+  /**
    * Helper for the constructor's listener, which takes in what a delivery
-   * says about a job or a run and passes it to every page, while any is
-   * open. While a page is
+   * says about a job or a run and passes it to every page, while any is open,
+   * and while none is, only what it says of a job that ended. While a page is
    * open, it has the jobs under way read again when the relay does not vouch
    * for the last read that succeeded, as when the delivery came on a new
    * connection, since GitHub does not promise to make every delivery, unless
    * a read was tried within `REREAD_MS`.
    */
   #hear(news: News | undefined): void {
-    if (news === undefined || this.#sockets.size === 0) return;
+    if (news === undefined) return;
+    void this.#load();
+    if (this.#sockets.size === 0) {
+      if (news.kind === "job" && news.status === "completed") this.#tracker.take(news);
+      this.#save();
+      return;
+    }
     if (
       this.#watched && !this.#current && Date.now() - this.#triedAt >= REREAD_MS
     ) {
@@ -594,7 +769,57 @@ export class RunnersFeed {
     }
     this.#held?.push(news);
     this.#tracker.take(news);
+    this.#save();
     this.#broadcast({ type: "news", news });
+  }
+
+  /**
+   * Helper for the methods that serve pages and take in news, which takes in,
+   * the first time it is called, the kinds of job that `recentFile` remembers
+   * from before the server started, and then sends every open page a
+   * snapshot. Resolves once they are taken in.
+   */
+  #load(): Promise<void> {
+    const file = this.#recentFile;
+    this.#loading ??= (async () => {
+      if (file === undefined) return;
+      try {
+        this.#tracker.remember((await file.read(decodeKinds)) ?? []);
+      } catch (error) {
+        console.error("runners page: reading the kinds of job that ran lately failed:", describeFailure(error));
+      }
+      if (this.#sockets.size > 0) this.#broadcast(this.#snapshot());
+    })();
+    return this.#loading;
+  }
+
+  /**
+   * Helper for the methods that take in news, which writes the kinds of job
+   * that ran lately to `recentFile` once they have changed since last
+   * written, holding the file's lock, and taking in first what another
+   * process wrote there; one write at a time, and the last of what changes
+   * during a write after it.
+   */
+  #save(): void {
+    const file = this.#recentFile;
+    if (file === undefined || this.#saving) return;
+    this.#saving = (async () => {
+      try {
+        await this.#load();
+        while (JSON.stringify(this.#tracker.recent()) !== this.#saved) {
+          await file.locked(async () => {
+            this.#tracker.remember((await file.read(decodeKinds)) ?? []);
+            const text = JSON.stringify(this.#tracker.recent());
+            await file.write(text);
+            this.#saved = text;
+          });
+        }
+      } catch (error) {
+        console.error("runners page: writing the kinds of job that ran lately failed:", describeFailure(error));
+      } finally {
+        this.#saving = undefined;
+      }
+    })();
   }
 
   /**

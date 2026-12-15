@@ -21,12 +21,36 @@ pub struct MemoryAccounting(Arc<Arena>);
 struct Arena {
     bytes: AtomicUsize,
     tick: AtomicU64,
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    budget: Option<usize>,
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    blobs: std::sync::Mutex<std::sync::Weak<super::blobs::Blobs>>,
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    batch: AtomicU64,
 }
 
 impl MemoryAccounting {
     /// Bytes still owned by any image in this space.
     pub fn total_bytes(&self) -> usize {
         self.0.bytes.load(Relaxed)
+    }
+
+    /// Checks a prospective allocation including roots pinned by readers.
+    pub(super) fn check_room(&self, extra: usize) -> super::Result<()> {
+        #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+        if let Some(limit) = self.0.budget {
+            let available = Self::usable(limit);
+            if self.total_bytes().saturating_add(extra) > available {
+                if let Some(blobs) = self.blobs() {
+                    blobs.trim(self, available.saturating_sub(extra));
+                }
+                if self.total_bytes().saturating_add(extra) > available {
+                    return Err(super::Error::BUDGET_EXCEEDED);
+                }
+            }
+        }
+        let _ = extra;
+        Ok(())
     }
 
     pub(super) fn tick(&self) -> u64 {
@@ -74,19 +98,23 @@ impl<T> Allocation<T> {
         Self::arc_bytes() + self.buffers
     }
 
-    pub(super) fn resize(&mut self, buffers: usize) {
-        if buffers >= self.buffers {
+    pub(super) fn resize(&mut self, buffers: usize) -> super::Result<()> {
+        if buffers > self.buffers {
+            #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+            self.accounting.try_claim(buffers - self.buffers)?;
+            #[cfg(not(all(feature = "server", not(target_arch = "wasm32"))))]
             self.accounting
                 .0
                 .bytes
                 .fetch_add(buffers - self.buffers, Relaxed);
-        } else {
+        } else if buffers < self.buffers {
             self.accounting
                 .0
                 .bytes
                 .fetch_sub(self.buffers - buffers, Relaxed);
         }
         self.buffers = buffers;
+        Ok(())
     }
 }
 
@@ -326,29 +354,31 @@ impl<K, V> Clone for Map<K, V> {
 impl<K, V> Map<K, V> {
     /// Builds a balanced tree in one pass over strictly increasing keys.
     #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-    pub(super) fn from_sorted(arena: &MemoryAccounting, entries: &[(K, V)]) -> Self
+    pub(super) fn from_sorted(arena: &MemoryAccounting, entries: &[(K, V)]) -> super::Result<Self>
     where
         K: Copy,
         V: Copy,
     {
         if entries.is_empty() {
-            return Self::default();
+            return Ok(Self::default());
         }
         let mid = entries.len() / 2;
         let (key, value) = entries[mid];
-        let left = Self::from_sorted(arena, &entries[..mid]).0;
-        let right = Self::from_sorted(arena, &entries[mid + 1..]).0;
+        let left = Self::from_sorted(arena, &entries[..mid])?.0;
+        let right = Self::from_sorted(arena, &entries[mid + 1..])?.0;
         let height = 1 + height(&left).max(height(&right));
-        Self(Some(arena.allocate(
-            Node {
+        arena.try_claim(Self::node_bytes())?;
+        Ok(Self(Some(Arc::new(Allocation {
+            data: Node {
                 key,
                 value,
                 left,
                 right,
                 height,
             },
-            0,
-        )))
+            accounting: arena.clone(),
+            buffers: 0,
+        }))))
     }
 
     pub(super) fn shares_root(&self, other: &Self) -> bool {
@@ -671,5 +701,84 @@ impl<K: Clone + Ord> SlotIndex<K> {
     /// Visits mappings starting at the first key at or above the bound.
     pub fn range_from(&self, key: &K) -> Entries<'_, K, usize> {
         self.slots.range_from(key)
+    }
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+impl MemoryAccounting {
+    // Leave space for a publication and snapshot registrations.
+    pub(super) fn usable(limit: usize) -> usize {
+        limit - (limit / 16).min(4096)
+    }
+
+    /// Claims capacity atomically so concurrent scans and cache misses
+    /// cannot spend the same remaining bytes on their buffers.
+    fn try_claim(&self, bytes: usize) -> super::Result<()> {
+        let limit = Self::usable(self.budget_bytes());
+        self.0
+            .bytes
+            .fetch_update(Relaxed, Relaxed, |total| {
+                total.checked_add(bytes).filter(|&sum| sum <= limit)
+            })
+            .map(|_| ())
+            .map_err(|_| super::Error::BUDGET_EXCEEDED)
+    }
+
+    pub(super) fn try_charge(&self, bytes: usize) -> super::Result<Charge> {
+        self.try_claim(bytes)?;
+        Ok(Charge {
+            arena: self.clone(),
+            bytes,
+        })
+    }
+
+    pub(super) fn bounded(budget: usize) -> Self {
+        Self(Arc::new(Arena {
+            budget: Some(budget),
+            ..Default::default()
+        }))
+    }
+
+    /// Returns the configured image limit, in bytes.
+    pub fn budget_bytes(&self) -> usize {
+        self.0.budget.unwrap_or(usize::MAX)
+    }
+
+    pub(super) fn published(&self, batch: u64) {
+        self.0.batch.store(batch, Relaxed);
+    }
+
+    pub(super) fn batch(&self) -> u64 {
+        self.0.batch.load(Relaxed)
+    }
+
+    /// Returns cached payload bytes. The arena also counts the fixed entry directory.
+    pub fn blob_cache_bytes(&self) -> usize {
+        self.blobs().map_or(0, |blobs| blobs.bytes())
+    }
+
+    /// Releases the read-only WAL mapping before a lease becomes writable.
+    pub(crate) fn close_blob_reader(&self) {
+        if let Some(blobs) = self.blobs() {
+            blobs.close_reader();
+        }
+    }
+
+    fn blobs(&self) -> Option<Arc<super::blobs::Blobs>> {
+        self.0.blobs.lock().expect("Blob source").upgrade()
+    }
+
+    /// Relations own the cache so an external meter cannot keep it alive.
+    pub(super) fn blob_source(&self, path: &str) -> super::Result<Arc<super::blobs::Blobs>> {
+        let mut weak = self.0.blobs.lock().expect("Blob source");
+        if let Some(source) = weak.upgrade() {
+            if source.path != path {
+                return Err(super::Error::Format("Image belongs to another database"));
+            }
+            return Ok(source);
+        }
+        let source = Arc::new(super::blobs::Blobs::new(path, self));
+        *weak = Arc::downgrade(&source);
+        Ok(source)
     }
 }

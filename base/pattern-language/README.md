@@ -125,7 +125,7 @@ vectors hold the resulting scores and distances for the operation library.
 
 ## Pattern tests
 
-Run `cf-row test main.test.ts` from the pattern directory. See
+Run `cf test main.test.ts` from the pattern directory. See
 [Testing a compiled row pattern](../../docs/development/pattern-tests.md) for
 setup, examples, and failure reports.
 

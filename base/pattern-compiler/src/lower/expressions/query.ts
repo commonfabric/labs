@@ -830,7 +830,7 @@ class QueryBuilder {
         "PerRowRef",
       );
     }
-    const owner = this.#context.addQuery(this.#definition(from));
+    const owner = this.#definition(from);
     const site = this.#site(node, "per-row-ref");
     const instance = this.#context.addPerRowRef(node, owner, site, field);
     const output = this.#context.typeDef(instance.rowType);

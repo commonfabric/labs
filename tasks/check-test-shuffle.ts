@@ -81,7 +81,7 @@ const RUNNERS: readonly Runner[] = [
   {
     command: "cf test",
     kind: "shuffles",
-    implementation: "runtime/cli/lib/test-runner.ts",
+    implementation: "runtime/core/cf/src/tests_command.rs",
   },
 ];
 
@@ -98,26 +98,7 @@ interface Exemption {
  * is one scenario whose every step acts on the state the step before it
  * left, so a reordering does not find a bug, it invents one.
  */
-const EXEMPTIONS: readonly Exemption[] = [
-  {
-    path: "runtime/cli/integration/integration.sh",
-    reason:
-      "one scenario driven end to end: it creates a space, writes to it, " +
-      "and reads back what it wrote, so every step acts on what the step " +
-      "before it left",
-  },
-  {
-    path: "runtime/cli/integration/acl.sh",
-    reason: "one scenario driven end to end: each grant it checks is one an " +
-      "earlier step made",
-  },
-  {
-    path: "runtime/cli/integration/fuse-exec.sh",
-    reason:
-      "one scenario driven end to end, in phases that mount a filesystem " +
-      "and then act through the mount",
-  },
-];
+const EXEMPTIONS: readonly Exemption[] = [];
 
 /** Where a command that needs the flag and does not carry it was found. */
 export interface Violation {
@@ -213,8 +194,11 @@ function runnerOf(command: string): Runner | undefined {
  * what the two have in common; {@link staleRecords} is what holds a
  * recorded name to belonging to one file.
  */
-function exemptionOf(command: string): Exemption | undefined {
-  return EXEMPTIONS.find((entry) => command.includes(basename(entry.path)));
+function exemptionOf(
+  command: string,
+  exemptions: readonly Exemption[],
+): Exemption | undefined {
+  return exemptions.find((entry) => command.includes(basename(entry.path)));
 }
 
 /**
@@ -222,8 +206,11 @@ function exemptionOf(command: string): Exemption | undefined {
  * this does not recognize as starting a test runner is fine: the gate is
  * over the runners, not over every command written anywhere.
  */
-export function problemWith(command: string): string | undefined {
-  if (exemptionOf(command) !== undefined) return undefined;
+export function problemWith(
+  command: string,
+  exemptions = EXEMPTIONS,
+): string | undefined {
+  if (exemptionOf(command, exemptions) !== undefined) return undefined;
   if (startsDenoTest(command)) {
     return carriesShuffle(command)
       ? undefined
@@ -714,6 +701,7 @@ export async function staleRecordsIn(root: string): Promise<Violation[]> {
 export function staleRecords(
   trackedFiles: readonly string[],
   written: readonly string[],
+  exemptions = EXEMPTIONS,
 ): Violation[] {
   const violations: Violation[] = [];
   const tracked = new Set(trackedFiles);
@@ -734,7 +722,7 @@ export function staleRecords(
       );
     }
   }
-  for (const entry of EXEMPTIONS) {
+  for (const entry of exemptions) {
     if (!tracked.has(entry.path)) {
       named(
         entry.path,

@@ -1,113 +1,98 @@
-/**
- * Test Pattern: Event Detail
- *
- * Tests for the event-detail pattern as a flat piece:
- * - Initial state with provided values
- * - Edit title/date/time/notes via stream actions, verify updates
- *
- * Run: deno task cf test patterns/apps/calendar/event-detail.test.tsx --verbose
- */
-import { action, assert, NAME, pattern, TESTS } from "commonfabric";
+/** Exercises event edits through the public verbs and the form. */
+
+import { field, test } from "@commonfabric/pattern-language/test";
+
 import EventDetail from "./event-detail.tsx";
 
-export default pattern(() => {
-  const item = EventDetail({
-    title: "Team Meeting",
-    date: "2025-03-15",
-    time: "10:00",
-    notes: "Weekly sync",
+/** Each verb updates its own field and the event's description. */
+export const edits =
+  test("renames, reschedules and clears notes on an event", (t) => {
+    const owner = t.owner("Ada");
+    const item = EventDetail({
+      title: "Team Meeting",
+      date: "2025-03-15",
+      time: "10:00",
+      notes: "Weekly sync",
+    });
+    return [
+      owner.sees(item.name, "Event: Team Meeting"),
+      owner.sees(item.title, "Team Meeting"),
+      owner.sees(item.date, "2025-03-15"),
+      owner.sees(item.time, "10:00"),
+      owner.sees(item.notes, "Weekly sync"),
+      owner.sees(
+        item.summary,
+        "Team Meeting on 2025-03-15 at 10:00: Weekly sync",
+      ),
+      owner.sends(item.setTitle, { title: "Renamed Meeting" }),
+      owner.sees(item.title, "Renamed Meeting"),
+      owner.sees(item.name, "Event: Renamed Meeting"),
+      owner.sends(item.setDate, { date: "2025-04-01" }),
+      owner.sees(item.date, "2025-04-01"),
+      owner.sends(item.setTime, { time: "14:30" }),
+      owner.sees(item.time, "14:30"),
+      owner.sends(item.setNotes, { notes: "Updated agenda items" }),
+      owner.sees(item.notes, "Updated agenda items"),
+      owner.sees(
+        item.summary,
+        "Renamed Meeting on 2025-04-01 at 14:30: Updated agenda items",
+      ),
+      owner.sends(item.setNotes, { notes: "" }),
+      owner.sees(item.notes, ""),
+      owner.sees(item.summary, "Renamed Meeting on 2025-04-01 at 14:30"),
+    ];
   });
 
-  // ==========================================================================
-  // Actions
-  // ==========================================================================
-
-  const action_change_title = action(() => {
-    item.setTitle.send({ title: "Renamed Meeting" });
+/** A writer can fill the form and readers see each committed update. */
+export const form =
+  test("shares form edits and refuses a reader change", (t) => {
+    const owner = t.owner("Ada");
+    const writer = t.writer("Ben");
+    const reader = t.reader("Cam");
+    const item = EventDetail({});
+    return [
+      owner.sees(item.summary, ""),
+      owner.sees(item.name, "Event: "),
+      writer.fills(field("Title"), "Lunch"),
+      reader.sees(item.name, "Event: Lunch"),
+      writer.fills(field("Date"), "2025-04-02"),
+      owner.sees(item.summary, "Lunch on 2025-04-02"),
+      writer.fills(field("Time"), "12:00"),
+      reader.sees(item.time, "12:00"),
+      writer.fills(field("Notes"), "Garden"),
+      reader.sees(item.summary, "Lunch on 2025-04-02 at 12:00: Garden"),
+      reader.sends(item.setNotes, { notes: "" }).refused("policy"),
+      owner.sees(item.notes, "Garden"),
+      owner.fills(field("Notes"), ""),
+      owner.fills(field("Time"), ""),
+      owner.fills(field("Date"), ""),
+      reader.sees(item.summary, "Lunch"),
+    ];
   });
 
-  const action_change_date = action(() => {
-    item.setDate.send({ date: "2025-04-01" });
+/** A time can stand alone and truncation applies only to the summary. */
+export const excerpt =
+  test("keeps the full notes when the summary is cut short", (t) => {
+    const owner = t.owner("Ada");
+    const item = EventDetail({
+      title: "Call",
+      time: "09:30",
+      notes:
+        "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789!",
+    });
+    return [
+      owner.sees(
+        item.summary,
+        "Call at 09:30: 012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
+      ),
+      owner.sees(
+        item.notes,
+        "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789!",
+      ),
+      owner.sends(item.setTime, { time: "" }),
+      owner.sees(
+        item.summary,
+        "Call: 012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
+      ),
+    ];
   });
-
-  const action_change_time = action(() => {
-    item.setTime.send({ time: "14:30" });
-  });
-
-  const action_change_notes = action(() => {
-    item.setNotes.send({ notes: "Updated agenda items" });
-  });
-
-  const action_clear_notes = action(() => {
-    item.setNotes.send({ notes: "" });
-  });
-
-  // ==========================================================================
-  // Assertions - Initial State
-  // ==========================================================================
-
-  const assert_name = assert(
-    () => item[NAME] === "Event: Team Meeting",
-  );
-  const assert_initial_title = assert(
-    () => item.title === "Team Meeting",
-  );
-  const assert_initial_date = assert(
-    () => item.date === "2025-03-15",
-  );
-  const assert_initial_time = assert(() => item.time === "10:00");
-  const assert_initial_notes = assert(
-    () => item.notes === "Weekly sync",
-  );
-
-  // ==========================================================================
-  // Assertions - After Edits
-  // ==========================================================================
-
-  const assert_name_after_rename = assert(
-    () => item[NAME] === "Event: Renamed Meeting",
-  );
-  const assert_title_changed = assert(
-    () => item.title === "Renamed Meeting",
-  );
-  const assert_date_changed = assert(
-    () => item.date === "2025-04-01",
-  );
-  const assert_time_changed = assert(() => item.time === "14:30");
-  const assert_notes_changed = assert(
-    () => item.notes === "Updated agenda items",
-  );
-  const assert_notes_cleared = assert(() => item.notes === "");
-
-  // ==========================================================================
-  // Test Sequence
-  // ==========================================================================
-  return {
-    [TESTS]: [
-      // === Initial state ===
-      { assertion: assert_name },
-      { assertion: assert_initial_title },
-      { assertion: assert_initial_date },
-      { assertion: assert_initial_time },
-      { assertion: assert_initial_notes },
-
-      // === Edit fields ===
-      { action: action_change_title },
-      { assertion: assert_title_changed },
-      { assertion: assert_name_after_rename },
-
-      { action: action_change_date },
-      { assertion: assert_date_changed },
-
-      { action: action_change_time },
-      { assertion: assert_time_changed },
-
-      { action: action_change_notes },
-      { assertion: assert_notes_changed },
-
-      { action: action_clear_notes },
-      { assertion: assert_notes_cleared },
-    ],
-    item,
-  };
-});

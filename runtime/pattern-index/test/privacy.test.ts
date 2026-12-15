@@ -3,7 +3,9 @@ import type { PatternIndexGardenerPromptResponse } from "../src/client.ts";
 import {
   type GardenerInput,
   InvalidModelAnswer,
+  keepPrivateFor,
   type ObjectGenerator,
+  personalDataFiles,
   readPrivacyRewrite,
   readPrivacyVerdict,
   renderGardenerInput,
@@ -92,6 +94,33 @@ const recompileFrom = (bad?: string) => {
 };
 
 describe("privacy", () => {
+  describe("personalDataFiles()", () => {
+    it("returns the data files that are neither interface files nor media assets", () => {
+      expect(personalDataFiles({
+        dataFiles: [
+          "/guest.html",
+          "/guest.js",
+          "/assets/bin.png",
+          "/notes.json",
+        ],
+      })).toEqual(["/notes.json"]);
+    });
+
+    it("returns none for a program with no data files", () => {
+      expect(personalDataFiles({})).toEqual([]);
+    });
+  });
+
+  describe("keepPrivateFor()", () => {
+    it("returns the field for a program with a personal data file, and no field for any other", () => {
+      expect(keepPrivateFor({ dataFiles: ["/notes.json"] })).toEqual({
+        keepPrivate: true,
+      });
+      expect(keepPrivateFor({ dataFiles: ["/guest.html"] })).toEqual({});
+      expect(keepPrivateFor({})).toEqual({});
+    });
+  });
+
   describe("renderGardenerInput()", () => {
     it("returns one JSON document between pattern tags, every line numbered, as the index's gardener renders it", () => {
       expect(renderGardenerInput({

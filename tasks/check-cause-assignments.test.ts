@@ -38,7 +38,6 @@ import {
   ACCEPTED_MOVES,
   type AcceptedMove,
 } from "./cause-assignments-accepted-moves.ts";
-import { CONNECTOR_PATTERN_SOURCES } from "../connectors/pattern-sources.ts";
 
 const CHILD = "cell, computed, written by sub-pattern child#Child";
 const LIFT = "cell, computed, written by function";
@@ -1009,9 +1008,6 @@ describe("check-cause-assignments", () => {
         "patterns/room.tsx": "// a pattern\n",
         "patterns/added.tsx": "// a pattern the base lacks\n",
       });
-      for (const tree of CONNECTOR_PATTERN_SOURCES) {
-        await Deno.mkdir(join(head, tree.directory), { recursive: true });
-      }
       asked = [];
       baseTree = undefined;
       dumped = {};
@@ -1398,9 +1394,6 @@ describe("check-cause-assignments", () => {
         );
         await Deno.copyFile(join(ROOT, "deno.lock"), join(repo, "deno.lock"));
         await Deno.mkdir(join(repo, "patterns"), { recursive: true });
-        for (const tree of CONNECTOR_PATTERN_SOURCES) {
-          await Deno.mkdir(join(repo, tree.directory), { recursive: true });
-        }
         await git(repo, "init", "--quiet");
         await git(repo, "add", ".");
         await git(repo, "commit", "--quiet", "--no-verify", "-m", "base");

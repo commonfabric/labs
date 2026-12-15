@@ -1,0 +1,62 @@
+[
+  {
+    "id": "AGENT-1",
+    "check": "A reading of each crate's manifest against the table of layers",
+    "package": "H.5"
+  },
+  {
+    "id": "AGENT-2",
+    "check": "T-AGENT-1, a search of the loop crate's manifest and source",
+    "package": "H.3"
+  },
+  {
+    "id": "AGENT-3",
+    "check": "T-AGENT-2, a generated comparison with the kernel and a search of the harness's crates",
+    "package": "H.3"
+  },
+  {
+    "id": "AGENT-4",
+    "check": "T-TOOL-6, a check of the dependency graph of the harness's crates",
+    "package": "H.7"
+  },
+  {
+    "id": "AGENT-5",
+    "check": "A run of the first tier on a machine whose path holds no JavaScript runtime",
+    "package": "H.5"
+  },
+  {
+    "id": "TOOL-26",
+    "check": "The build of the sandbox provider on Linux and on macOS in continuous integration",
+    "package": "H.6"
+  },
+  {
+    "id": "TOOL-46",
+    "check": "T-AGENT-1, a search of the loop crate's manifest and source",
+    "package": "H.3"
+  },
+  {
+    "id": "RUN-17",
+    "check": "T-RUN-8, validation of every message and file against the committed schemas",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-21",
+    "check": "A reading of the files of the harness's home and of their modes",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-22",
+    "check": "T-RUN-10, a load of the console's pages and a search of their source",
+    "package": "H.14"
+  },
+  {
+    "id": "AH-DIAG-3",
+    "check": "A reading of the conformance statement",
+    "package": "H.15"
+  },
+  {
+    "id": "AH-CFC-1",
+    "check": "T-AGENT-2, a generated comparison with the kernel and a search of the harness's crates",
+    "package": "H.3"
+  }
+]

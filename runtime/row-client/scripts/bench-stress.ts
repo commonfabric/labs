@@ -1,5 +1,6 @@
 /** Seeds signed poll and room sessions and times concurrent durable receipts. */
 
+import { receive } from "../integration/directory.ts";
 import { browserSupport } from "../src/boot/manifest.ts";
 import { RowDriver } from "../src/driver/mod.ts";
 import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
@@ -13,6 +14,7 @@ import {
   type ResultValue,
   spaceArguments,
 } from "../src/protocol/mod.ts";
+import { reviewSend } from "./bench-chat.ts";
 import type { Demo } from "./bench-fixtures.ts";
 import type { Sample, Samples } from "./bench-stats.ts";
 
@@ -28,14 +30,6 @@ const args = (...values: ResultValue[]) =>
   spaceArguments(new Map(values.map((v, i) => [i, v])));
 const detail = (value: string) =>
   args({ kind: "record", fields: new Map([[0, text(value)]]) });
-const send = (member: number, body: string) =>
-  args(
-    { kind: "bool", value: false },
-    { kind: "bool", value: false },
-    text("Member " + (member + 1)),
-    text(body),
-  );
-
 /** The handler takes a color enum followed by a typed option row reference. */
 function vote(relation: number, option: string, color: number) {
   const writer = new FrameWriter();
@@ -61,15 +55,16 @@ export function tally(options: number, votes: number, extra = false) {
 
 type Space = Pick<
   Demo,
-  "space" | "signers" | "handlers" | "root" | "optionRelation"
+  "space" | "signers" | "handlers" | "root" | "optionRelation" | "chat"
 >;
 
-/** Connects an unsubscribed writer so its frames contain only its own outcomes. */
+/** Mounts a writer's reviewed surface before starting the concurrent sends. */
 async function writer(
   demo: Space,
   url: string,
   user: number,
   resources: AsyncDisposableStack,
+  sends = 0,
 ) {
   const { identity, keys } = demo.signers;
   const label = (demo.optionRelation ? "Voter " : "Member ") + (user + 1);
@@ -80,6 +75,29 @@ async function writer(
     key: keys[user],
     core: browserSupport,
   });
+  const actions: Awaited<ReturnType<typeof reviewSend>>[] = [];
+  if (sends) {
+    const response = receive(socket);
+    socket.send(encodeMessage({
+      kind: "subscribe",
+      requestId: 1,
+      subId: 1,
+      space: demo.space,
+      instance: demo.root.instanceId,
+      view: demo.root.rootViewId,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 50 },
+      heldPlanHashes: [],
+      includeChanges: false,
+    }));
+    const first = decodeServerMessage(await response);
+    if (first.kind !== "first") throw new Error("Expected room subscription");
+    for (let i = 0; i < sends; i++) {
+      actions.push(
+        await reviewSend(demo, socket, user, first.positions, 2 + i),
+      );
+    }
+  }
   const pending = new Map<
     string,
     {
@@ -130,19 +148,26 @@ async function writer(
       fail(error instanceof Error ? error : new Error(String(error)));
     }
   };
-  return (handler: string, values: Bytes) => {
-    const event: EventMessage = {
-      kind: "event",
-      handler: demo.handlers[handler],
-      arguments: values,
-      space: demo.space,
-      instance: demo.root.instanceId,
-      planHash: demo.root.planHash,
-      createdAtMs: Date.now(),
-      clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-      sessionValues: new Uint8Array(),
-      dependencies: [],
-    };
+  return (handler: string, values?: Bytes) => {
+    let event: EventMessage;
+    if (values === undefined) {
+      const send = actions.shift();
+      if (!send) throw new Error("Missing review for room send");
+      event = send(handler);
+    } else {
+      event = {
+        kind: "event",
+        handler: demo.handlers[handler],
+        arguments: values,
+        space: demo.space,
+        instance: demo.root.instanceId,
+        planHash: demo.root.planHash,
+        createdAtMs: Date.now(),
+        clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+        sessionValues: new Uint8Array(),
+        dependencies: [],
+      };
+    }
     if (!Number.isInteger(event.handler)) {
       throw new Error("Missing handler " + handler);
     }
@@ -237,7 +262,7 @@ export async function checkVotes(
   }
 }
 
-/** Measures actual room creation and membership through the room's own verbs. */
+/** Measures concurrent writes after each room member has sent a first message. */
 export async function burst(
   demo: Demo,
   url: string,
@@ -249,27 +274,11 @@ export async function burst(
   await using resources = new AsyncDisposableStack();
   const sessions: Awaited<ReturnType<typeof writer>>[] = [];
   for (let i = 0; i < users; i++) {
-    sessions.push(await writer(demo, url, i, resources));
+    sessions.push(await writer(demo, url, i, resources, poll ? 0 : rounds + 1));
   }
   const samples: Samples = {};
   if (!poll) {
-    if (!observe) {
-      const setup = await sessions[0](
-        "entry#createGroup",
-        detail("Bench group"),
-      );
-      samples["chat.setup"] = setup.sample;
-    }
-    await Promise.all(
-      sessions.map((submit) =>
-        submit("entry#switchRoom", args(text("Bench group")))
-      ),
-    );
-    await Promise.all(
-      sessions.map((submit, i) =>
-        submit("rows.tsx#submit", send(i, "Joined " + i))
-      ),
-    );
+    await Promise.all(sessions.map((submit, i) => submit("Joined " + i)));
   }
   const messages = Array.from(
     { length: users * rounds },
@@ -287,7 +296,7 @@ export async function burst(
         "entry#cast",
         vote(demo.optionRelation, demo.options[option], 0),
       )
-      : sessions[user]("rows.tsx#submit", send(user, message));
+      : sessions[user](message);
   }));
   const elapsed = performance.now() - start;
   const commits = results.map((r) => r.sample);

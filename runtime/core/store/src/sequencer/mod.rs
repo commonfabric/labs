@@ -122,6 +122,7 @@ pub struct RuleFiring {
 }
 
 /// An event's uncommitted writes and effects. All are discarded on refusal.
+#[derive(Clone)]
 pub struct EventOverlay {
     text: Vec<text::Operation>,
     pub upserts: Vec<(RelationKey, Row)>,
@@ -256,7 +257,8 @@ impl Default for BatchLimits {
     fn default() -> Self {
         Self {
             max_events: 100,
-            max_bytes: 1024 * 1024,
+            // Leave room for the admission envelope and labeled fields.
+            max_bytes: 9 * 1024 * 1024,
         }
     }
 }
@@ -516,7 +518,7 @@ impl<'a> Sequencer<'a> {
         mut options: BatchOptions<'_>,
         mode: BatchMode<'_>,
         mut image: Option<&mut MemoryImage>,
-        settlement: Option<crate::space::Settlement<'_>>,
+        mut settlement: Option<crate::space::Settlement<'_>>,
     ) -> Result<BatchReport> {
         if self.state.needs_reopen {
             return Err(Error::Format("Reopen the store after a failed batch write"));
@@ -529,9 +531,10 @@ impl<'a> Sequencer<'a> {
             });
         }
 
+        let mut prefix = Vec::new();
         let mut prepared = self.store.read(|snapshot| {
             verify_head(snapshot.db(), self.state.epoch, &self.state.durable)?;
-            self.prepare(snapshot, events, handler, &mut options)
+            self.prepare(snapshot, events, handler, &mut options, &mut prefix)
         })?;
         if let BatchMode::Replay(record, _) = mode {
             if !prepared
@@ -564,89 +567,158 @@ impl<'a> Sequencer<'a> {
         if settlement.is_some() && prepared.events[0].0.outcome.applied() {
             prepared.positions.space_position = next_version(&self.state.durable, 0)? as u64;
         }
-        let plane = prepared.plane_application(mode, options.write_plane)?;
-        if let Some(image) = image.as_deref_mut() {
-            let changes = prepared
-                .rows
-                .changes
-                .iter()
-                .filter_map(|(&(relation, id), change)| {
-                    image.sequenced().relation(relation)?;
-                    Some(match &change.after {
-                        Some(row) => image::RowChange::Upsert {
-                            relation,
-                            row: Box::new(row.clone().into()),
-                        },
-                        None => image::RowChange::Delete { relation, id },
+        let has_plane = options.write_plane.is_some();
+        loop {
+            let plane = prepared.plane_application(mode, &mut options.write_plane)?;
+            if let Some(image) = image.as_deref_mut() {
+                let changes = prepared
+                    .rows
+                    .changes
+                    .iter()
+                    .filter_map(|(&(relation, id), change)| {
+                        image.sequenced().relation(relation)?;
+                        Some(match &change.after {
+                            Some(row) => image::RowChange::Upsert {
+                                relation,
+                                row: Box::new(row.clone().into()),
+                            },
+                            None => image::RowChange::Delete { relation, id },
+                        })
                     })
-                })
-                .collect();
-            image
-                .sequence(image::DeltaBatch {
-                    positions: image::PositionDelta {
-                        generation: prepared.positions.generation,
-                        batch: prepared.positions.batch,
-                        space_position: prepared.positions.space_position,
-                        partitions: prepared
-                            .rows
-                            .touched
-                            .keys()
-                            .filter(|&&part| part != 0)
-                            .map(|&part| (part, prepared.positions.partition_positions[&part]))
-                            .collect(),
-                    },
-                    changes,
-                })
-                .map_err(image_error)?;
-        }
-        self.state.sequenced = prepared.positions.clone();
-        let through = self
-            .store
-            .retry_limits
-            .latest(prepared.events.iter().map(|(event, _)| event.ingress));
-        let outcome = self.store.write(|writer| {
-            verify_head(writer.db(), self.state.epoch, &self.state.durable)?;
-            if let BatchMode::Replay(_, plans) = mode {
-                writer.write_op(|db| {
-                    for (hash, plan) in plans {
-                        plan.persist(db, hash)?;
+                    .collect();
+                image
+                    .sequence(image::DeltaBatch {
+                        positions: image::PositionDelta {
+                            generation: prepared.positions.generation,
+                            batch: prepared.positions.batch,
+                            space_position: prepared.positions.space_position,
+                            partitions: prepared
+                                .rows
+                                .touched
+                                .keys()
+                                .filter(|&&part| part != 0)
+                                .map(|&part| (part, prepared.positions.partition_positions[&part]))
+                                .collect(),
+                        },
+                        changes,
+                    })
+                    .map_err(image_error)?;
+            }
+            self.state.sequenced = prepared.positions.clone();
+            let through = self
+                .store
+                .retry_limits
+                .latest(prepared.events.iter().map(|(event, _)| event.ingress));
+            let outcome = self.store.write_batch(|writer| {
+                verify_head(writer.db(), self.state.epoch, &self.state.durable)?;
+                if let BatchMode::Replay(_, plans) = mode {
+                    writer.write_op(|db| {
+                        for (hash, plan) in plans {
+                            plan.persist(db, hash)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                if let Some(through) = through {
+                    crate::events::record_limit(writer, prepared.positions.batch, through)?;
+                }
+                if let Some(settle) = settlement.take() {
+                    settle(writer, &mut prepared.events[0].0, &prepared.positions)?;
+                }
+                prepared.commit(writer, self.state.epoch, plane)
+            });
+            match outcome {
+                Ok(mut report) => {
+                    report.outcomes = prepared
+                        .events
+                        .into_iter()
+                        .map(|(event, _)| (event.ingress, event.outcome))
+                        .collect();
+                    #[cfg(all(test, unix))]
+                    crate::park::fault::crash("after batch sync");
+                    if let Some(image) = image {
+                        image.publish_durable();
                     }
-                    Ok(())
-                })?;
-            }
-            if let Some(through) = through {
-                crate::events::record_limit(writer, prepared.positions.batch, through)?;
-            }
-            if let Some(settle) = settlement {
-                settle(writer, &mut prepared.events[0].0, &prepared.positions)?;
-            }
-            prepared.commit(writer, self.state.epoch, plane)
-        });
-        match outcome {
-            Ok(report) => {
-                #[cfg(all(test, unix))]
-                crate::park::fault::crash("after batch sync");
-                if let Some(image) = image {
-                    image.publish_durable();
+                    if through.is_some() {
+                        self.store
+                            .retry_limits
+                            .release(report.outcomes.iter().map(|(id, _)| *id));
+                    }
+                    self.state.durable = self.state.sequenced.clone();
+                    self.state.coarse_time_ms = options.coarse_time_ms;
+                    #[cfg(all(test, unix))]
+                    crate::park::fault::crash("before subscriber deliveries");
+                    return Ok(report);
                 }
-                if through.is_some() {
-                    self.store
-                        .retry_limits
-                        .release(report.outcomes.iter().map(|(id, _)| *id));
+                Err(error) => {
+                    if let Some(image) = image.as_deref_mut() {
+                        image.abort_sequenced();
+                    }
+                    self.state.sequenced = self.state.durable.clone();
+                    // Only the WAL guard confirms that there is no commit marker.
+                    // Every other I/O error takes the ordinary reopen path.
+                    if !matches!(error, Error::WalBudgetExceeded)
+                        || !matches!(mode, BatchMode::Live)
+                    {
+                        self.state.needs_reopen = true;
+                        return Err(error);
+                    }
+                    let Some(last) = prepared
+                        .events
+                        .iter()
+                        .rposition(|(e, _)| e.outcome.applied())
+                    else {
+                        return Err(error);
+                    };
+                    // A one-shot transaction hook cannot be replayed with a
+                    // different set of accepted events.
+                    let keep_prefix = prepared.events[..last]
+                        .iter()
+                        .any(|(e, _)| e.outcome.applied());
+                    if keep_prefix && has_plane && options.write_plane.is_none() {
+                        return Err(error);
+                    }
+                    if !keep_prefix {
+                        options.write_plane = None;
+                        options.derive = None;
+                    }
+                    prepared.events[last]
+                        .0
+                        .outcome
+                        .refuse(RefusalReason::CommitPages);
+                    options.partition_principals = prepared.partition_principals;
+                    options.remote_basis = prepared.remote_basis;
+                    options.check = None;
+                    let mut cached = std::mem::take(&mut prefix).into_iter();
+                    let mut overlays = Vec::new();
+                    let mut inputs = Vec::new();
+                    for (event, retry) in prepared.events {
+                        let mut input = QueuedEvent::from_logged(&event);
+                        input.retry_key = retry;
+                        inputs.push(input);
+                        let previous = cached.next();
+                        overlays.push(if event.outcome.applied() {
+                            previous.ok_or(Error::Format("Missing accepted prefix"))?
+                        } else {
+                            EventOverlay::new(event.outcome)
+                        });
+                    }
+                    let mut overlays = overlays.into_iter();
+                    prepared = self.store.read(|snapshot| {
+                        verify_head(snapshot.db(), self.state.epoch, &self.state.durable)?;
+                        self.prepare(
+                            snapshot,
+                            inputs,
+                            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                                overlays
+                                    .next()
+                                    .ok_or(Error::Format("Missing checked overlay"))
+                            },
+                            &mut options,
+                            &mut prefix,
+                        )
+                    })?;
                 }
-                self.state.durable = self.state.sequenced.clone();
-                self.state.coarse_time_ms = options.coarse_time_ms;
-                #[cfg(all(test, unix))]
-                crate::park::fault::crash("before subscriber deliveries");
-                Ok(report)
-            }
-            Err(error) => {
-                if let Some(image) = image {
-                    image.abort_sequenced();
-                }
-                self.state.sequenced = self.state.durable.clone();
-                self.state.needs_reopen = true;
-                Err(error)
             }
         }
     }
@@ -688,6 +760,7 @@ impl<'a> Sequencer<'a> {
         events: Vec<QueuedEvent>,
         handler: &mut (impl BatchHandler + ?Sized),
         options: &mut BatchOptions<'_>,
+        prefix: &mut Vec<EventOverlay>,
     ) -> Result<PreparedBatch> {
         let mut pending = PreparedBatch {
             rows: BatchRows::default(),
@@ -699,6 +772,7 @@ impl<'a> Sequencer<'a> {
         };
         pending.positions.batch += 1;
         crate::log::sql_position(pending.positions.batch)?;
+        let count = events.len();
         for mut event in events {
             let mut view = OverlayView {
                 text: &pending.text,
@@ -719,7 +793,17 @@ impl<'a> Sequencer<'a> {
             let verdict = decide(&event, &view, &overlay, &mut options.check)?;
             if let Some(reason) = verdict {
                 overlay.commit_decision.refuse(reason);
-            } else if overlay.commit_decision.applied() {
+            }
+            // The last event is always discarded on overflow. A singleton
+            // bulk event therefore never copies its rows for recovery.
+            if pending.events.len() + 1 < count {
+                prefix.push(if overlay.commit_decision.applied() {
+                    overlay.clone()
+                } else {
+                    EventOverlay::new(overlay.commit_decision.clone())
+                });
+            }
+            if overlay.commit_decision.applied() {
                 pending.handler_row_writes += overlay.upserts.len() + overlay.deletes.len();
                 pending.rows.merge(
                     snapshot,

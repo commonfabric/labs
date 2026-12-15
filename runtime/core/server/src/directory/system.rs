@@ -10,9 +10,9 @@ use super::Surface;
 use crate::auth::hex;
 
 pub const PROPOSALS_SOURCE: &str =
-    include_str!("../../../../../patterns-row/system/proposals/main.tsx");
+    include_str!("../../../../../patterns/system/proposals/main.tsx");
 pub const REQUESTS_SOURCE: &str =
-    include_str!("../../../../../patterns-row/system/harness-requests/main.tsx");
+    include_str!("../../../../../patterns/system/harness-requests/main.tsx");
 
 pub struct Pattern {
     pub compiled: CompiledPlan,

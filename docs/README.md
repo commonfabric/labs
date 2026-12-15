@@ -43,11 +43,9 @@ cover it, and the absence is visible only to someone who already knows the
 command exists.
 
 For the surfaces a caller types that half is mechanical:
-`deno task check-command-docs` fails when a command the CLI accepts, or a verb
-shuttle accepts, is described in no live document, and takes a recorded reason
-instead where one genuinely needs none. Prose belongs with the code it
-describes — the README of the package that implements the command, or the
-feature document that owns the surface — which is where the gate looks.
+`deno task check-command-docs` checks public commands against the
+[CLI manual](development/cf.md) and Clap help. The completion gate checks
+the same argument tree for undecided value slots.
 
 ## Historical documentation
 

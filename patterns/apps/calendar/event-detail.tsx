@@ -1,131 +1,153 @@
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** A dated event with independently editable fields and a short summary. */
+
 import {
-  action,
-  computed,
-  Default,
-  NAME,
+  type Default,
+  handler,
   pattern,
-  Stream,
+  type PatternState,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+  type Verb,
+} from "@commonfabric/pattern-language";
 
-/** Input for creating a new event detail piece */
-interface EventDetailInput {
-  title?: Writable<string | Default<"">>;
-  date?: Writable<string | Default<"">>;
-  time?: Writable<string | Default<"">>;
-  notes?: Writable<string | Default<"">>;
-}
+/** Fields of one event, all optional at creation. */
+type EventInput = {
+  /** Heading shown in the calendar. */
+  title: Default<string, "">;
 
-/**
- * Output shape of the event piece - this is what gets stored in calendars
- * #event
- */
+  /** Calendar day in YYYY-MM-DD format. */
+  date: Default<string, "">;
+
+  /** Local time, empty for an untimed event. */
+  time: Default<string, "">;
+
+  /** Full text, including content beyond the summary. */
+  notes: Default<string, "">;
+};
+
+/** A calendar member that can be rescheduled and edited in place. */
 export interface EventDetailOutput {
-  [NAME]: string;
-  [UI]: VNode;
+  /** Display name derived from the title. */
+  name: string;
+
+  /** Heading entered by the author. */
   title: string;
+
+  /** Scheduled calendar day. */
   date: string;
+
+  /** Start time, empty for an untimed event. */
   time: string;
+
+  /** Unabridged event details. */
   notes: string;
+
+  /** Heading with schedule and up to 150 characters of notes. */
   summary: string;
-  setTitle: Stream<{ title: string }>;
-  setDate: Stream<{ date: string }>;
-  setTime: Stream<{ time: string }>;
-  setNotes: Stream<{ notes: string }>;
+
+  /** Renames the event. */
+  setTitle: Verb<{ title: string }>;
+
+  /** Moves the event to another day. */
+  setDate: Verb<{ date: string }>;
+
+  /** Sets or clears the start time. */
+  setTime: Verb<{ time: string }>;
+
+  /** Replaces the full notes. */
+  setNotes: Verb<{ notes: string }>;
 }
 
-// Re-export the Output type as EventPiece for use in collections
+/** Interface shared by events in a calendar collection. */
 export type EventPiece = EventDetailOutput;
 
-export default pattern<EventDetailInput, EventDetailOutput>(
-  ({ title, date, time, notes }) => {
-    const setTitle = action(({ title: newTitle }: { title: string }) => {
-      title.set(newTitle);
-    });
+const setTitle = handler<{ title: string }, EventInput>((e, s) => {
+  s.title = e.title;
+});
+const setDate = handler<{ date: string }, EventInput>((e, s) => {
+  s.date = e.date;
+});
+const setTime = handler<{ time: string }, EventInput>((e, s) => {
+  s.time = e.time;
+});
+const setNotes = handler<{ notes: string }, EventInput>((e, s) => {
+  s.notes = e.notes;
+});
 
-    const setDate = action(({ date: newDate }: { date: string }) => {
-      date.set(newDate);
-    });
+const editTitle = handler<{ value: string }, EventInput>((e, s) => {
+  s.title = e.value;
+});
+const editDate = handler<{ value: string }, EventInput>((e, s) => {
+  s.date = e.value;
+});
+const editTime = handler<{ value: string }, EventInput>((e, s) => {
+  s.time = e.value;
+});
+const editNotes = handler<{ value: string }, EventInput>((e, s) => {
+  s.notes = e.value;
+});
 
-    const setTime = action(({ time: newTime }: { time: string }) => {
-      time.set(newTime);
-    });
-
-    const setNotes = action(({ notes: newNotes }: { notes: string }) => {
-      notes.set(newNotes);
-    });
-
+/** Edits one event and summarizes the supplied fields in calendar order. */
+export const EventDetail = pattern<EventInput, EventDetailOutput>(
+  (s: PatternState<EventInput>) => {
+    const day = s.date === "" ? "" : ` on ${s.date}`;
+    const hour = s.time === "" ? "" : ` at ${s.time}`;
+    const excerpt = s.notes === "" ? "" : `: ${s.notes.slice(0, 150)}`;
     return {
-      [NAME]: computed(() => `Event: ${title.get()}`),
+      name: `Event: ${s.title}`,
+      title: s.title,
+      date: s.date,
+      time: s.time,
+      notes: s.notes,
+      summary: `${s.title}${day}${hour}${excerpt}`,
+      setTitle: setTitle(s),
+      setDate: setDate(s),
+      setTime: setTime(s),
+      setNotes: setNotes(s),
       [UI]: (
-        <cf-screen>
-          <cf-vstack slot="header">
-            <cf-heading level={4}>{title || "New Event"}</cf-heading>
-          </cf-vstack>
-
-          <cf-vscroll flex showScrollbar fadeEdges>
-            <cf-vstack gap="3" style="padding: 1rem;">
-              <cf-card>
-                <cf-vstack gap="2">
-                  <cf-vstack gap="1">
-                    <label style="font-size: 0.75rem; font-weight: 500; color: var(--cf-colors-gray-500);">
-                      Title
-                    </label>
-                    <cf-input $value={title} placeholder="Event title" />
-                  </cf-vstack>
-
-                  <cf-hstack gap="2">
-                    <cf-vstack gap="1" style="flex: 1;">
-                      <label style="font-size: 0.75rem; font-weight: 500; color: var(--cf-colors-gray-500);">
-                        Date
-                      </label>
-                      <cf-input $value={date} type="date" />
-                    </cf-vstack>
-
-                    <cf-vstack gap="1" style="flex: 1;">
-                      <label style="font-size: 0.75rem; font-weight: 500; color: var(--cf-colors-gray-500);">
-                        Time
-                      </label>
-                      <cf-input $value={time} type="time" />
-                    </cf-vstack>
-                  </cf-hstack>
-                </cf-vstack>
-              </cf-card>
-
-              <cf-card>
-                <cf-vstack gap="1">
-                  <label style="font-size: 0.75rem; font-weight: 500; color: var(--cf-colors-gray-500);">
-                    Notes
-                  </label>
-                  <cf-textarea
-                    $value={notes}
-                    placeholder="Add details about this event..."
-                    rows={6}
-                  />
-                </cf-vstack>
-              </cf-card>
-            </cf-vstack>
-          </cf-vscroll>
-        </cf-screen>
+        <section style="display:grid;gap:1rem;padding:1rem">
+          <h2>{s.title === "" ? "New Event" : s.title}</h2>
+          <label>
+            Title<input
+              aria-label="Title"
+              placeholder="Event title"
+              value={s.title}
+              onChange={editTitle(s)}
+            />
+          </label>
+          <div style="display:flex;gap:1rem;flex-wrap:wrap">
+            <label>
+              Date<input
+                type="date"
+                aria-label="Date"
+                value={s.date}
+                onChange={editDate(s)}
+              />
+            </label>
+            <label>
+              Time<input
+                type="time"
+                aria-label="Time"
+                value={s.time}
+                onChange={editTime(s)}
+              />
+            </label>
+          </div>
+          <label style="display:grid;gap:0.5rem">
+            Notes<textarea
+              aria-label="Notes"
+              placeholder="Add details about this event..."
+              rows={6}
+              value={s.notes}
+              onChange={editNotes(s)}
+            />
+          </label>
+        </section>
       ),
-      title,
-      date,
-      time,
-      notes,
-      summary: computed(() => {
-        const t = title.get();
-        const d = date.get();
-        const tm = time.get();
-        return `${t}${d ? ` on ${d}` : ""}${tm ? ` at ${tm}` : ""}${
-          notes.get() ? `: ${notes.get().slice(0, 150)}` : ""
-        }`;
-      }),
-      setTitle,
-      setDate,
-      setTime,
-      setNotes,
     };
   },
 );
+
+export default EventDetail;

@@ -19,6 +19,8 @@ pattern code.
 - `docs/common/concepts/types-and-schemas/default.md`
 - `docs/common/concepts/types-and-schemas/writable.md`
 - `docs/common/concepts/pattern.md` (Input/Output section)
+- `docs/common/ai/pattern-defaults.md` - what the Output type exposes when
+  nobody said otherwise; the schema is where most of it is decided
 
 ## Rules
 

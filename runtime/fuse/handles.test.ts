@@ -171,24 +171,6 @@ test("HandleMap stores stable write targets on open handles", () => {
   assertEquals(handles.get(fh)?.writeTarget, writeTarget);
 });
 
-test("HandleMap tracks CFC truncate and write authorization separately", () => {
-  const handles = new HandleMap();
-  const fh = handles.open(
-    1n,
-    O_RDWR,
-    encoder.encode("hello"),
-    { cfcAuthorizedOperations: ["truncate"] },
-  );
-
-  assertEquals(handles.hasCfcAuthorization(fh, "truncate"), true);
-  assertEquals(handles.hasCfcAuthorization(fh, "write"), false);
-
-  handles.authorizeCfcOperation(fh, "write");
-
-  assertEquals(handles.hasCfcAuthorization(fh, "truncate"), true);
-  assertEquals(handles.hasCfcAuthorization(fh, "write"), true);
-});
-
 test("HandleMap buffers a read-only handle from a read snapshot", () => {
   const handles = new HandleMap();
   const snapshot = encoder.encode("generated once");
@@ -231,26 +213,6 @@ test("HandleMap ignores a snapshot time without a snapshot", () => {
 
 describe("HandleMap", () => {
   describe("instance members", () => {
-    describe("authorizeCfcOperation()", () => {
-      it("returns `true` and records the operation for an open handle", () => {
-        const handles = new HandleMap();
-        const fh = handles.open(1n, O_RDWR, encoder.encode("hello"));
-
-        expect(handles.authorizeCfcOperation(fh, "write")).toBe(true);
-        expect(handles.hasCfcAuthorization(fh, "write")).toBe(true);
-      });
-
-      it("returns `false` for a closed handle, leaving it unauthorized", () => {
-        const handles = new HandleMap();
-        const fh = handles.open(1n, O_RDWR, encoder.encode("hello"));
-        handles.close(fh);
-
-        expect(handles.authorizeCfcOperation(fh, "write")).toBe(false);
-        expect(handles.hasCfcAuthorization(fh, "write")).toBe(false);
-        expect(handles.get(fh)).toBeUndefined();
-      });
-    });
-
     describe("write()", () => {
       it("throws for a closed handle without reopening it", () => {
         const handles = new HandleMap();

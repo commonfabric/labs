@@ -1,51 +1,38 @@
 // PATTERN TIER: fixture — scaffolding that pins a bug or drives the
-// runtime. Do not copy from this file. Tiers: patterns/index.md
-/**
- * Minimal reproduction: Does .length track reactively on arrays?
- *
- * Hypothesis: Direct .length access doesn't establish reactive tracking,
- * but .filter(() => true).length does (because it iterates).
- *
- * Run: deno task cf test patterns/dev/gideon-tests/array-length-repro.tsx --verbose
- */
+// runtime. Do not copy from this file. Tiers: patterns/README.md
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** Tracks list length directly and through array callbacks. */
+
 import {
-  action,
-  computed,
-  Default,
-  NAME,
+  type Default,
+  handler,
   pattern,
-  Stream,
+  type PatternState,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+} from "@commonfabric/pattern-language";
 
 interface Item {
   name: string;
 }
 
-interface Input {
-  items: Writable<Item[] | Default<[]>>;
-}
+type State = { items: Default<Item[], []> };
 
-export interface Output {
-  [NAME]: string;
-  [UI]: VNode;
-  items: Item[];
-  addItem: Stream<{ name: string }>;
-}
+const addItem = handler<{ name: string }, State>(({ name }, s) => {
+  s.items.push({ name });
+});
 
-export default pattern<Input, Output>(({ items }) => {
-  const addItem = action<{ name: string }>(({ name }) => {
-    items.push({ name });
-  });
-
-  const itemCount = computed(() => items.get().length);
-
+export default pattern((s: PatternState<State>) => {
+  const count = s.items.length;
   return {
-    [NAME]: "Array Length Repro",
-    [UI]: <div>Items: {itemCount}</div>,
-    items,
-    addItem,
+    name: "Array Length Repro",
+    items: s.items.map((i) => ({ name: i.name })),
+    count,
+    filtered: s.items.filter(() => true).length,
+    any: s.items.some(() => true),
+    label: `length: ${s.items.length}`,
+    addItem: addItem(s),
+    [UI]: <div role="status">{`Items: ${count}`}</div>,
   };
 });

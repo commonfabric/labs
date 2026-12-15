@@ -1,0 +1,105 @@
+{
+  "title": "A child run is offered no tool its parent's session does not have",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-39"
+    ],
+    "does": "Gives a child the default child tools, which include a shell and file tools, whatever tools the parent has."
+  },
+  "checks": {
+    "clauses": [
+      "AH-DEL-1"
+    ],
+    "requirements": [
+      "AGENT-39"
+    ],
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "default"
+      ]
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Look up the word.",
+                  "profile": "default"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The answer is rye."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The child says rye."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Delegate the lookup.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "tools": {
+          "omits": [
+            "bash",
+            "write_file",
+            "edit_file",
+            "read_file"
+          ]
+        }
+      }
+    }
+  ]
+}

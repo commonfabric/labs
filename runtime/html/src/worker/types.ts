@@ -13,9 +13,9 @@ import type {
   RenderConfidentialityResolver,
   SpaceMembershipProvider,
 } from "@commonfabric/runner/cfc";
-import type { CellRef, JSONValue } from "@commonfabric/runtime-client";
+import type { JSONValue } from "@commonfabric/runner/shared";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
-import type { VDomOp } from "../vdom-ops.ts";
+import type { CellRef, VDomOp } from "../vdom-ops.ts";
 
 /**
  * A render node in the worker VDOM tree.

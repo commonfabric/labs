@@ -21,7 +21,7 @@ session already has unsandboxed execution, just run it — there is nothing to
 request. If it does not, request unsandboxed execution for the command instead
 of attempting it in the sandbox, where Chrome aborts during startup and the
 failure is not test evidence. Known browser-launching paths include the root
-`deno task test`, `deno task demo`, unfiltered browser targets of
+`deno task test`, unfiltered browser targets of
 `deno task integration`, `deno-web-test`, `Browser.launch()`, and a bound
 `ShellIntegration` lifecycle. For a filtered integration run, inspect the
 selected suite's launch path. An Astral import alone is not proof that a test
@@ -132,7 +132,7 @@ resolves on the thing actually happening:
 
 - In a browser test: `awaitViewSettled(page)` for "the view is interactive",
   then `waitForText`, `clickCfButton`, `clickCfButtonAndWaitForText` and the
-  rest of `patterns/integration/cfc-browser-helpers.ts`.
+  rest of `patterns-legacy/integration/cfc-browser-helpers.ts`.
 - With no page: resolve a `defer()` from a callback the test already registers
   — a cell sink, a subscription's `next`, the scheduler's `onError`.
 

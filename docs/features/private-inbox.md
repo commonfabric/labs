@@ -673,7 +673,7 @@ takes no inbox, the refusal stays recorded, and no profile is re-pointed. The
 mark certifies that the event came from Home's rendered surface, so no pattern's
 code can replace the inbox. A principal holding the owner's key is trusted, and
 may issue the event headlessly, as "Policy record: trusted-mark threat model" in
-[`host-embedding.md`](host-embedding.md) says; keeping untrusted code from that
+[`host-embedding.md`](../history/features/host-embedding.md) says; keeping untrusted code from that
 key is the system's job. The second event can be sent without a click, but it
 only re-points profiles from the inbox the owner chose to replace.
 
@@ -990,9 +990,13 @@ anyone once it cannot; and one of another service than the shell's as
 `invite-foreign-host`.
 
 Join (`RuntimeClient.joinSpaceInvite()`) redeems the invitation on the open of
-a memory session on its space, unless the space's access list grants the user
-access already, through an entry of their own or the grant to every principal,
-in which case the dialog offers the space to open and redeems nothing. For a
+a memory session on its space, unless the user is a member of the space
+already, through an entry of their own in its access list, in which case the
+dialog offers the space to open and redeems nothing. The grant to every
+principal (`*`) admits a user without making them a member, so a user it
+admits alone is offered the invitation to join, and redeeming it gives them
+an entry of their own wherever that grant is no stronger than the invitation's
+access, as `runtime/toolshed/README.md` says of redemption. For a
 user with a Home it then joins the space by the path the share intake takes
 for an offered space of the kind the preview names, or as a Loom's where it
 names none (`joinSocialSpaceOf()` in
@@ -1178,12 +1182,17 @@ manager records the room as an acceptance from the room itself would.
 A direct room goes in its `direct` under the room's creator, unless `direct`
 already holds a room with that creator, which stays; either way, the owner's
 later start of a chat with that creator finds the room `direct` holds rather
-than creating another. The acceptance also adds the owner's profile to the
-room's participants. `keepArchived` leaves the entry archived if the owner has
-archived it since the registration, so an acceptance the owner didn't make never
-lists a room they forgot. An entry that was already there, archived or not, gets
-no acceptance (see
-[`ChatManagerOutput`](../specs/fabrichat/ChatManagerOutput.md)). A send to the
+than creating another. The acceptance writes nothing in the room's space: a
+sender who offered the room through one of the owner's profiles put that
+profile on the room's roster as they offered it, and a visit to the room lists
+the owner there where the roster misses them, as one offered the room by
+principal alone is missed, as
+[joining a space the user visits](#joining-a-space-the-user-visits) says.
+`keepArchived` leaves the entry archived if the owner has archived it since the
+registration, so an acceptance the owner didn't make never lists a room they
+forgot. An entry that was already there, archived or not, gets no acceptance
+(see
+[`ChatManagerOutput`](../history/specs/fabrichat/ChatManagerOutput.md)). A send to the
 manager that throws is logged under `piece.share-intake`.
 
 Each row of an inbox is decided by its whole content, so a row that names
@@ -1252,7 +1261,7 @@ on it sends the space's root to the manager's `joinRoom`, with the notice's
 `from`, `id` and `sharedAt` as `notice`. For a room the person's chats list as
 saved, the manager brings the title the catalog lists the room under up to the
 room's own, where the two differ, as it does the activity its membership holds
-([`ChatIndexEntry`](../specs/fabrichat/ChatIndexEntry.md)), and marks the
+([`ChatIndexEntry`](../history/specs/fabrichat/ChatIndexEntry.md)), and marks the
 notice acted on in the catalog's `notices`, under its sender and `id`, in the
 same transaction (see
 [`shared-space-catalog.md`](shared-space-catalog.md#notice-marks)). It does
@@ -1282,17 +1291,53 @@ member of the room costs the intake the read of the room's access list; one
 naming a member's DID costs one read of the room per row, as a forged offer
 costs one vetting of its space.
 
-## Joining a room the user visits
+## Joining a space the user visits
 
-The labs shell counts a visit to a FabriChat room's page as joining the room.
-Each time a runtime shows a piece of a space other than the last one it showed,
-the shell waits for Home's bring-up to answer and for the view to settle, and
-then asks the worker, through `RuntimeClient.joinVisitedRoom()`, to join the
-user to the room in that space. The worker does nothing for a user with no
-Home, and creates none. If Home has no `chatManager.joinRoom` stream, it
-returns `no-chat-manager` without vetting. Otherwise it requires write access
-to the visited space, through the user's own entry or the grant to every principal, and uses
-the space's declared kind to select its locator:
+The labs shell counts a visit to a social space's page, a FabriChat room's or
+a Loom's, as joining the space, and a visit to a page declaring a room as
+joining the room. Each time a runtime shows a piece of a space other than the
+last one it showed, the shell waits for Home's bring-up to answer and for the
+view to settle, and then asks the worker, through
+`RuntimeClient.joinVisitedRoom()`, to join the user to that space
+(`joinVisitedSpaceOf()` in `runtime/piece/src/ops/join-social-space.ts`). The
+worker does nothing for a user with no Home, and creates none. A visit takes
+two steps.
+
+First, where Home's shared-space catalog holds no entry for the visited space,
+saved, archived or otherwise, and Home has `registerSharedSpace`, the visit
+joins the space as joining it by an invitation does (`joinSocialSpaceOf()`,
+above), once it finds that the user can write to the space: by the kind the
+space declares, or as a Loom's where it declares none, with the profile Home's
+`#profile` puts first. So Home registers a room or a Loom, and has its chat
+manager accept a room, restoring an entry the person archived; where Home
+lists a profile, that profile goes onto the space's roster. A space of a kind
+the share intake does not admit, or one vetting refuses as that kind, is
+registered nowhere. Of Home's catalog, the worker reads only the entry for the
+visited space, which loads no other space the catalog lists.
+
+A space the catalog holds an entry for, archived included, is not joined again:
+Home registers nothing for it. Instead, once the space passes the same vetting,
+the visit lists the user on its roster where none of their profiles is there.
+It reads the participants the space's root offers (`participants`, a link to
+the roster the root stores) as links, and compares each with the profiles Home
+lists, so it loads none of the profiles the roster names, each in its owner's
+space, and nothing outside the visited space. Where the roster lists one of the
+user's profiles, which is every visit after the first that lists them, this
+step sends nothing and writes nothing in the space. Otherwise the profile
+Home's `#profile` puts first goes to the root's `addParticipant`, as it does
+when the space is joined, and that add, as every add to the roster does,
+loads each profile the roster lists to compare it; a Loom's declared
+conversation keeps no roster of its own, so visiting it lists the user on the
+Loom's. A user who can only read the space, or whose Home lists no profile, is
+listed nowhere. So a member the roster misses, such as one a room was offered
+to by principal alone, is listed the next time they open the space. What the
+second step writes is said below.
+
+Second, the visit tells Home's chat manager of the room the space declares. If
+Home has no `chatManager.joinRoom` stream, this step returns `no-chat-manager`
+without vetting. Otherwise it requires write access to the visited space,
+through the user's own entry or the grant to every principal, and uses the
+space's declared kind to select its locator:
 
 - A `fabrichat-room` uses the same strict vetting as a share offer
   (`vetSpace()` in `runtime/piece/src/ops/space-vetting.ts`): its root is a
@@ -1314,15 +1359,23 @@ room (`joinVisitedRoomOf()` in
 visiting its declared chat. A placement with no declaration is outside this
 locator contract. The share intake still requires a standalone room.
 
-The manager makes the room one of the user's chats, and, once the user's
-profile has resolved, adds them to its participants; a room their chats list
-already is left as it is, and nothing is recorded for it (see
-[`ChatManagerOutput`](../specs/fabrichat/ChatManagerOutput.md#joinroomrequestid-string-room-cellchatroomoutput)).
-A join restores an archived entry, so visiting a room the user forgot lists it
-again. So a person who opens a joinable group's link, or a room they were
-admitted to and offered nothing, finds it among their chats without a step of
-their own. Which visits count as joining is the shell's choice: another host
-makes its own, and the room pattern makes none.
+For a room the first step had the manager accept, or one the person's chats
+list already, the manager brings the title and activity it records up to
+date, writes nothing in the room's space, and records nothing for the join
+(see
+[`ChatManagerOutput`](../history/specs/fabrichat/ChatManagerOutput.md#joinroomrequestid-string-room-cellchatroomoutput)).
+Any other room it makes one of the user's chats, again writing nothing in the
+room's space: a Loom's declared conversation, which Home lists through the Loom
+unless the Loom's catalog entry is archived, a room the user forgot, which it
+lists again, and a direct room the user created, which accepting does not
+list. So a person who opens a joinable group's link, a Loom they were admitted
+to, or a room they were admitted to and offered nothing, finds it in Home
+without a step of their own. Which visits count as joining is the shell's
+choice: another host makes its own, and neither the room pattern nor the Loom
+makes any. Writing in a room lists it nowhere: the `joinRoom` a room sends
+for each message, reaction or retitle is marked `ifListed`, and only brings a
+room the user's chats list up to date: it adds no unlisted room to Home's list,
+and restores no forgotten one.
 
 ## What it does not protect
 

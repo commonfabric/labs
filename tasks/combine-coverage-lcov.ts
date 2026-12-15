@@ -1,7 +1,8 @@
 #!/usr/bin/env -S deno run --allow-read --allow-write
 import { walk } from "@std/fs/walk";
 import * as path from "@std/path";
-import { type LcovFileCoverage, parseLcovReports } from "./lcov.ts";
+import { type LcovFileCoverage, parseLcovReports } from "@commonfabric/ci/lcov";
+import { isPatternCoverageTestName } from "./coverage-paths.ts";
 
 /**
  * Merge one or more LCOV reports into a single report. A lane's reports name
@@ -18,12 +19,13 @@ import { type LcovFileCoverage, parseLcovReports } from "./lcov.ts";
 export function mergeLcovReports(
   reports: string[],
 ): { lcov: string; fileCount: number } {
-  const files = parseLcovReports(reports);
+  const files = parseLcovReports(reports, {
+    instrumented: isPatternCoverageTestName,
+  });
 
-  const paths = [...files.keys()].sort();
-  const blocks = paths.map((sourcePath) =>
-    serializeFileCoverage(sourcePath, files.get(sourcePath)!)
-  );
+  const blocks = [...files]
+    .sort(([a], [b]) => a < b ? -1 : 1)
+    .map(([sourcePath, file]) => serializeFileCoverage(sourcePath, file));
   const lcov = blocks.length === 0 ? "" : `${blocks.join("\n")}\n`;
   return { lcov, fileCount: files.size };
 }
@@ -39,14 +41,13 @@ function serializeFileCoverage(
   if (file.testName && !file.namedByDeno) lines.push(`TN:${file.testName}`);
   lines.push(`SF:${sourcePath}`);
 
-  const lineNumbers = [...file.lineHits.keys()].sort((a, b) => a - b);
+  const lineHits = [...file.lineHits].sort(([a], [b]) => a - b);
   let linesHit = 0;
-  for (const lineNumber of lineNumbers) {
-    const hits = file.lineHits.get(lineNumber)!;
+  for (const [lineNumber, hits] of lineHits) {
     if (hits > 0) linesHit++;
     lines.push(`DA:${lineNumber},${hits}`);
   }
-  lines.push(`LF:${lineNumbers.length}`);
+  lines.push(`LF:${lineHits.length}`);
   lines.push(`LH:${linesHit}`);
   lines.push("end_of_record");
   return lines.join("\n");

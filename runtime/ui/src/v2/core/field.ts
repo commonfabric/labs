@@ -6,18 +6,13 @@ import {
   InputTimingController,
   type InputTimingOptions,
 } from "./input-timing-controller.ts";
-import type { CellHandle } from "@commonfabric/runtime-client";
-
-/** The legacy renderer can supply an opaque binding instead of a scalar. */
-export type FieldValue<T> = T | CellHandle<T>;
+export type FieldValue<T> = T;
 
 /** The subset used by form buffering, edits and component timing. */
 interface Field<T> {
   bind(value: FieldValue<T>): void;
   getValue(): T;
   setValue(value: T): void;
-  getCell(): { setStrict(value: T): Promise<void> } | null;
-  toggle?(): Promise<void>;
   flush(): void;
   onBlur(): void;
   updateTimingOptions(options: InputTimingOptions): void;
@@ -54,10 +49,9 @@ export function rowField<T>(
   return {
     bind(value) {
       if (current !== value) invalidate();
-      current = value as T;
+      current = value;
     },
     getValue: () => current,
-    getCell: () => null,
     setValue(value) {
       const old = current;
       const edit = generation;

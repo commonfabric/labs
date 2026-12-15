@@ -1,57 +1,33 @@
-import {
-  action,
-  assert,
-  NAME,
-  pattern,
-  TESTS,
-  UI,
-  Writable,
-} from "commonfabric";
-import {
-  findElement,
-  propValue,
-} from "../../tools/test-support/vnode-helpers.ts";
+/** Exercises both directions of the shared index binding. */
+
+import { field, test } from "@commonfabric/pattern-language/test";
+
 import PatternIndexUrl from "./main.tsx";
 
-const inputValue = (view: unknown) =>
-  propValue(findElement(view, "cf-input"), "$value");
-
-const DEFAULT_URL = "/api/patterns/index.md";
-const INDEX_URL = "https://example.test/patterns/index.md";
-
-export default pattern(() => {
-  const url = Writable.of(DEFAULT_URL);
-  const subject = PatternIndexUrl({ url });
-
-  const action_change_url = action(() => {
-    url.set(INDEX_URL);
-  });
-
-  const assert_reports_default = assert(() =>
-    subject.url === DEFAULT_URL &&
-    subject[NAME] === `Pattern Index: ${DEFAULT_URL}`
-  );
-  // The input is bound to the url cell itself, so it shows what the pattern
-  // reports and edits it in place.
-  const assert_input_shows_default = assert(() =>
-    inputValue(subject[UI]) === DEFAULT_URL
-  );
-  const assert_reports_new_url = assert(() =>
-    subject.url === INDEX_URL &&
-    subject[NAME] === `Pattern Index: ${INDEX_URL}`
-  );
-  const assert_input_shows_new_url = assert(() =>
-    inputValue(subject[UI]) === INDEX_URL
-  );
-
-  return {
-    [TESTS]: [
-      { assertion: assert_reports_default },
-      { assertion: assert_input_shows_default },
-      { action: action_change_url },
-      { assertion: assert_reports_new_url },
-      { assertion: assert_input_shows_new_url },
-    ],
-    subject,
-  };
+/** External changes and typing both update the URL and piece name. */
+export const address = test("edits the default index address", (t) => {
+  const owner = t.owner("Ada");
+  const writer = t.writer("Ben");
+  const reader = t.reader("Cam");
+  const index = PatternIndexUrl({});
+  return [
+    owner.sees(index.url, "/api/patterns/index.md"),
+    owner.sees(index.name, "Pattern Index: /api/patterns/index.md"),
+    writer.sends(index.edit, {
+      value: "https://example.test/patterns/index.md",
+    }),
+    owner.sees(index.url, "https://example.test/patterns/index.md"),
+    owner.sees(
+      index.name,
+      "Pattern Index: https://example.test/patterns/index.md",
+    ),
+    owner.fills(field("Pattern index URL"), "/local"),
+    reader.sees(index.url, "/local"),
+    reader.sees(index.name, "Pattern Index: /local"),
+    reader.sends(index.edit, { value: "different" }).refused("policy"),
+    writer.sees(index.url, "/local"),
+    writer.fills(field("Pattern index URL"), ""),
+    owner.sees(index.url, ""),
+    owner.sees(index.name, "Pattern Index: "),
+  ];
 });

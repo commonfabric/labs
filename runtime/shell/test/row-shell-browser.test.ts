@@ -161,7 +161,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               ],
             ),
           )
-            .toEqual(["true", "", link.origin + "/row/join"]);
+            .toEqual(["true", "", link.origin + "/join"]);
           expect(prompts).toBe(0);
           await page.getByRole("button", { name: "Join", exact: true }).click();
           await page.getByText(/^(Joined|Invitation unavailable)$/).waitFor();

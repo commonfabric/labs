@@ -5,7 +5,6 @@ import { property, state } from "lit/decorators.js";
 import type { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import { BaseElement } from "../../core/base-element.ts";
 import { oneOf } from "../../core/property-guards.ts";
-import type { BlobReference } from "../../utils/blob-url.ts";
 
 export type AvatarSize = "xs" | "sm" | "md" | "lg" | "xl";
 export type AvatarShape = "circle" | "square";
@@ -160,11 +159,6 @@ export class RowCFAvatar extends BaseElement {
   @property({ attribute: false })
   accessor bytes: FabricBytes | undefined = undefined;
 
-  /** A blob holding the image, by its space and its id, shown ahead of any
-   * `bytes`. */
-  @property({ attribute: false })
-  accessor blob: BlobReference | undefined = undefined;
-
   @property({ type: String })
   accessor src: string | undefined = undefined;
 
@@ -186,7 +180,7 @@ export class RowCFAvatar extends BaseElement {
   protected override willUpdate(changed: PropertyValues): void {
     super.willUpdate(changed);
     // A new src gets a fresh chance to load before we fall back to initials.
-    if (changed.has("src") || changed.has("bytes") || changed.has("blob")) {
+    if (changed.has("src") || changed.has("bytes")) {
       this._imgError = false;
     }
     if (changed.has("size")) this.size = oneOf(this.size, avatarSizes, "md");
@@ -195,19 +189,11 @@ export class RowCFAvatar extends BaseElement {
     }
   }
 
-  /** Only a cell host resolves a space blob. */
-  protected get imageReference(): BlobReference | undefined {
-    return undefined;
-  }
-
   override render() {
     const src = (this.src ?? "").trim();
     const name = this.name;
-    const blob = this.imageReference;
-    const bytes = blob === undefined && (this.bytes?.length ?? 0) > 0
-      ? this.bytes
-      : undefined;
-    const showPicture = (blob !== undefined || bytes !== undefined) &&
+    const bytes = (this.bytes?.length ?? 0) > 0 ? this.bytes : undefined;
+    const showPicture = (bytes !== undefined) &&
       !this._imgError;
     const isImage = isAvatarImageUrl(src);
     const showImage = !showPicture && isImage && !this._imgError;
@@ -228,7 +214,6 @@ export class RowCFAvatar extends BaseElement {
           ? html`
             <cf-image
               .bytes="${bytes}"
-              .blob="${blob}"
               alt="${this.alt ?? name ?? ""}"
               @cf-error="${this._onImgError}"
             ></cf-image>

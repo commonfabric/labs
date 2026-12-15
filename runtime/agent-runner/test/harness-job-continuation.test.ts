@@ -9,8 +9,7 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 import type { HarnessJobOptions, HarnessJobSpec } from "../src/harness-job.ts";
-import { canContinueBrowsingRun, runHarnessJob } from "../src/harness-job.ts";
-import { LOCAL_JOB_BROWSING_TOOLS } from "../src/local-jobs/lane.ts";
+import { recordedRunBrowsed, runHarnessJob } from "../src/harness-job.ts";
 import {
   answerReply,
   scriptedJob,
@@ -160,7 +159,6 @@ describe("harness-job continuation", () => {
       expect(first.outcome).toBe("completed");
       const prior = await readHarnessRunArtifacts(first.report!.runRef!);
       const priorPath = prior.runState.structuredResult!.path;
-      const before = await Deno.readTextFile(priorPath);
       const script = scriptedJob(() => answerReply("next"));
       const next = await run(
         {
@@ -211,12 +209,13 @@ describe("harness-job continuation", () => {
         "second",
       );
       expect(system).not.toContain(basename(priorPath));
-      expect(await Deno.readTextFile(priorPath)).toBe(before);
       expect(next.report?.usage?.totalTokens).toBe(12);
-      expect(
-        await Deno.readTextFile(nextArtifacts.runState.structuredResult!.path),
-      )
-        .toBe(JSON.stringify({ answer: "next" }, null, 2) + "\n");
+      // Each job removes its result file once it has read it.
+      for (
+        const path of [priorPath, nextArtifacts.runState.structuredResult!.path]
+      ) {
+        await expect(Deno.stat(path)).rejects.toThrow(Deno.errors.NotFound);
+      }
     });
   }
 
@@ -272,6 +271,64 @@ describe("harness-job continuation", () => {
       },
     );
   }
+
+  it("writes no file that holds a card number the person wrote or the model repeated, while its model reads the instructions as written, and a follow-up goes on from the described record", async () => {
+    const card = "4111 1111 1111 1111";
+    const described = "[the payment card number the person wrote, ending 1111]";
+    const workspace = join(root, "conversation");
+    const job: HarnessJobSpec = {
+      ...spec,
+      task: `pay with ${card}`,
+      instructions: `the person's card is ${card}`,
+      taskDelivery: "file",
+    };
+    const filesHolding = async (text: string): Promise<string[]> => {
+      const found: string[] = [];
+      const visit = async (directory: string) => {
+        for await (const entry of Deno.readDir(directory)) {
+          const path = join(directory, entry.name);
+          if (entry.isDirectory) await visit(path);
+          else if ((await Deno.readTextFile(path)).includes(text)) {
+            found.push(path.slice(root.length + 1));
+          }
+        }
+      };
+      await visit(root);
+      return found.sort();
+    };
+    const firstScript = scriptedJob(() => answerReply(`paid with ${card}`));
+    const first = await run(job, firstScript, "first", { workspace });
+    const nextScript = scriptedJob(() => answerReply("done"));
+    const next = await run(
+      {
+        ...job,
+        task: "now pay",
+        instructions: undefined,
+        continueFrom: { runRoot: first.report!.runRef! },
+      },
+      nextScript,
+      "second",
+      { workspace },
+    );
+    const seenBy = (script: ReturnType<typeof scriptedJob>) =>
+      JSON.stringify(script.requests[0].transcript);
+
+    expect(first).toMatchObject({
+      outcome: "completed",
+      structuredResult: { answer: `paid with ${card}` },
+    });
+    expect(next.outcome).toBe("completed");
+    expect(seenBy(firstScript)).toContain(`the person's card is ${card}`);
+    expect(seenBy(nextScript)).toContain(`the person's card is ${described}`);
+    expect(seenBy(nextScript)).not.toContain(card);
+    expect(await Deno.readTextFile(join(workspace, ".job-task"))).toBe(
+      `pay with ${described}`,
+    );
+    expect(await filesHolding(card)).toEqual([]);
+    expect(await filesHolding(`paid with ${described}`)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/transcript\.json$/)]),
+    );
+  });
 
   it("reports a completed run as recorded", async () => {
     const result = await run(spec, scriptedJob(() => answerReply("done")));
@@ -359,33 +416,15 @@ describe("harness-job continuation", () => {
     });
   }
 
-  describe("canContinueBrowsingRun()", () => {
-    const task = { person: "did:key:zPerson", browsingScope: "want-1" };
-
-    /** Records a run that browsed, whose state `change` rewrites. */
+  describe("recordedRunBrowsed()", () => {
+    /** Records a run, whose state `change` rewrites. */
     const recorded = async (
       change: (state: HarnessRunState) => HarnessRunState = (state) => state,
-      script = scriptedJob(() => ({ role: "assistant", content: "Done." })),
     ): Promise<string> => {
       const result = await run(
-        {
-          task: "Buy me blue socks.",
-          taskRole: "direct-command",
-          tools: [...LOCAL_JOB_BROWSING_TOOLS],
-          commands: {
-            url: "http://127.0.0.1:8080",
-            actor: "agent:agent-runner",
-            runId: "job-1",
-          },
-          model: "scripted",
-          maxModelTurns: 4,
-        },
-        script,
+        spec,
+        scriptedJob(() => answerReply("first")),
         crypto.randomUUID(),
-        {
-          browserHost: { perform: () => Promise.reject(new Error("unused")) },
-          browsing: { authorizedBy: "intent_1", ...task },
-        },
       );
       const runRef = result.report!.runRef!;
       const { runState, runStatePath } = await readHarnessRunArtifacts(runRef);
@@ -393,47 +432,28 @@ describe("harness-job continuation", () => {
       return runRef;
     };
 
-    it("is asked of a run that the harness gave every browsing tool", async () => {
-      const script = scriptedJob(() => ({
-        role: "assistant",
-        content: "Done.",
-      }));
-      await recorded(undefined, script);
-
-      const offered = script.requests[0].tools.map((tool) => tool.toolId);
-      expect(offered).toEqual(
-        expect.arrayContaining([...LOCAL_JOB_BROWSING_TOOLS]),
-      );
-      expect(offered).not.toContain("submit_result");
-    });
-
-    it("returns `true` for a run that browsed for the same person in the same scope", async () => {
-      expect(await canContinueBrowsingRun(await recorded(), task)).toBe(true);
-    });
-
-    it("returns `false` for another person or scope, for one whose transcript is unlabeled, and for no run", async () => {
-      const runRef = await recorded();
-
+    it("returns `true` for a run that browsed in sessions as its job's own main agent", async () => {
       expect(
-        await canContinueBrowsingRun(runRef, {
-          ...task,
-          person: "did:key:zSomeoneElse",
-        }),
-      ).toBe(false);
-      expect(
-        await canContinueBrowsingRun(runRef, {
-          ...task,
-          browsingScope: "want-2",
-        }),
-      ).toBe(false);
-      expect(
-        await canContinueBrowsingRun(
-          await recorded(({ cfcModelContext: _, ...state }) => state),
-          task,
+        await recordedRunBrowsed(
+          await recorded((state) => ({
+            ...state,
+            browses: { person: "did:key:zPerson", browsingScope: "want-1" },
+          })),
         ),
-      ).toBe(false);
-      expect(await canContinueBrowsingRun(join(root, "none"), task))
-        .toBe(false);
+      ).toBe(true);
+    });
+
+    it("returns `false` for a run that did not, and for no run", async () => {
+      expect(await recordedRunBrowsed(await recorded())).toBe(false);
+      expect(await recordedRunBrowsed(join(root, "none"))).toBe(false);
+    });
+
+    it("throws for a run whose state cannot be read", async () => {
+      const runRef = await recorded();
+      const { runStatePath } = await readHarnessRunArtifacts(runRef);
+      await Deno.writeTextFile(runStatePath, "{");
+
+      await expect(recordedRunBrowsed(runRef)).rejects.toThrow(SyntaxError);
     });
   });
 });

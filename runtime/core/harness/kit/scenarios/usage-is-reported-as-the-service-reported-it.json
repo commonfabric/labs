@@ -1,0 +1,88 @@
+{
+  "title": "The counts of tokens a model service reports for a response are reported for the run as the service reported them",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-USAGE-1"
+    ],
+    "requirements": [
+      "AGENT-23"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Hello.",
+            "usage": {
+              "input_tokens": 120,
+              "output_tokens": 30,
+              "cached_input_tokens": 100,
+              "cache_write_tokens": 20,
+              "reasoning_tokens": 7
+            }
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "usage",
+            "where": [
+              {
+                "pointer": "/body/usage/tokens/input",
+                "equals": 120
+              },
+              {
+                "pointer": "/body/usage/tokens/output",
+                "equals": 30
+              },
+              {
+                "pointer": "/body/usage/tokens/cache_read",
+                "equals": 100
+              },
+              {
+                "pointer": "/body/usage/tokens/cache_write",
+                "equals": 20
+              },
+              {
+                "pointer": "/body/usage/tokens/reasoning",
+                "equals": 7
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

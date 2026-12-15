@@ -170,7 +170,7 @@ These come from
 
 - [How an instance is launched](launch-path.md) gives the form in which a
   person starts a server and serves the shell from this repository: one
-  `cf-row` binary that is also the server host, browser files that Deno
+  `cf` binary that is also the server host, browser files that Deno
   bundles at build time and a release build embeds, one command for a
   developer, what a first run sets up, and how the agent harness is pointed
   at a server. It is built before the cutover decision.

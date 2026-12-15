@@ -121,6 +121,14 @@ impl Recipient {
         Some(&self.subscriptions.get(&id)?.views)
     }
 
+    /// Checked child windows delivered with this subscription's current image.
+    pub fn mounts(&self, id: u32) -> &[views::Mount] {
+        self.subscriptions
+            .get(&id)
+            .and_then(|state| state.policy.mounts.as_deref())
+            .unwrap_or_default()
+    }
+
     pub fn support(&self, id: u32) -> impl Iterator<Item = &ConfirmedRow> {
         self.subscriptions
             .get(&id)

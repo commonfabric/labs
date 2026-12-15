@@ -18,8 +18,9 @@ describe("lane-measurement", () => {
   describe("isLaneMeasurement()", () => {
     it("returns `true` for every name a lane writes about itself", () => {
       // Spelled out rather than composed, so that what a reader recognizes
-      // is pinned against the names themselves. `tasks/lane-measurement.ts`
-      // composes them, and its own test holds it to these.
+      // is pinned against the names themselves.
+      // `base/ci/src/lane-measurement.ts` composes them, and its own test
+      // holds it to these.
 
       for (
         const name of [

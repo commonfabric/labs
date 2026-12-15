@@ -12,14 +12,13 @@ const native = [
   "runtime/state-inspector/row/",
   "runtime/fuse/row-mount/live.test.ts",
   "runtime/runner/bench/server-controls/",
-  "patterns/integration/controls/",
   "runtime/core/kernel/test-vectors/",
   "runtime/core/workloads/tests/",
 ];
 
 /** The native workflow runs Deno files, pattern modules and a Wasm driver. */
 export function compiledRowTest(path: string) {
-  if (path.startsWith("patterns-row/")) return /\.test\.tsx?$/.test(path);
+  if (path.startsWith("patterns/")) return /\.test\.tsx?$/.test(path);
   return path === "runtime/core/wasm/collaborative.test.mjs" ||
     /(?:^|[/._])test\.[cm]?[jt]sx?$/.test(path) &&
       native.some((entry) =>

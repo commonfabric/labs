@@ -1,8 +1,7 @@
 /**
  * The repository type check, run per package. Each owning scope's paths are
  * checked as their own `deno check` invocation, timed and recorded as that
- * scope's `typecheck`-kind test, the way cfcheck records each pattern it
- * checks; the invocations run concurrently and any failure fails the whole
+ * scope's `typecheck`-kind test. The invocations run concurrently and any failure fails the whole
  * task. tasks/check.sh owns the Deno version gate and delegates
  * here.
  *
@@ -40,13 +39,6 @@ const DIRS = [
   "runtime/agent-runner",
   "base/api",
   "runtime/cf-harness",
-  "runtime/cli",
-  "connectors/agents/connector",
-  "connectors/agents/debug-view",
-  "connectors/agents/host",
-  "connectors/github/activity-view",
-  "connectors/github/connector",
-  "connectors/github/host",
   "base/content-hash",
   "dashboard",
   "base/data-model",
@@ -74,108 +66,11 @@ const DIRS = [
   "base/pattern-language",
   "base/ui-handles",
   ROW_PATTERNS_DIR,
-  "patterns/apps/annotation",
-  "patterns/apps/annotation-manager",
-  "patterns/apps/bookmarks",
-  "patterns/apps/budget-tracker",
-  "patterns/apps/cheeseboard",
-  "patterns/apps/contacts",
-  "patterns/apps/deep-research",
-  "patterns/apps/image-analysis",
-  "patterns/apps/self-improving-classifier",
-  "patterns/apps/shopping-list",
-  "patterns/apps/store-mapper",
-  "patterns/apps/topics/tools",
-  "patterns/apps/weekly-calendar",
-  "patterns/dev/cell-link",
-  "patterns/dev/default-app-ben",
-  "patterns/dev/checks",
-  "patterns/dev/factory-outputs/vehicles.ts",
-  "patterns/dev/gideon-tests",
-  "patterns/dev/nested-map-ifelse-test",
-  "patterns/dev/render-test",
-  "patterns/dev/self-reference-test",
-  "patterns/dev/test",
-  "patterns/examples/arbitrary-wish-example",
-  "patterns/examples/array-in-cell-with-remove-editable",
-  "patterns/examples/aside",
-  "patterns/examples/cf-chart-demo",
-  "patterns/examples/cf-checkbox-cell",
-  "patterns/examples/cf-code-editor-cell",
-  "patterns/examples/cf-picker",
-  "patterns/examples/cf-render",
-  "patterns/examples/cf-render-subpath",
-  "patterns/examples/cf-tags",
-  "patterns/examples/clock",
-  "patterns/examples/compiler",
-  "patterns/examples/drag-drop-demo",
-  "patterns/examples/examples.test.tsx",
-  "patterns/examples/fetch-json",
-  "patterns/examples/fetch-program-test",
-  "patterns/examples/form-demo",
-  "patterns/examples/group-chat-lobby",
-  "patterns/examples/group-chat-room",
-  "patterns/examples/image",
-  "patterns/examples/instantiate-pattern",
-  "patterns/examples/link-preview",
-  "patterns/examples/llm",
-  "patterns/examples/map-demo",
-  "patterns/examples/mobile-app-demo",
-  "patterns/examples/multi-option-selection",
-  "patterns/examples/nested-counter",
-  "patterns/examples/nested-mentionables",
-  "patterns/examples/output_schema",
-  "patterns/examples/pattern-index",
-  "patterns/examples/phonetic-speller",
-  "patterns/examples/profile-aware-writer",
-  "patterns/examples/profile-roster-live-demo",
-  "patterns/examples/queue-test",
-  "patterns/examples/reactive-now",
-  "patterns/examples/suggestion-test",
-  "patterns/examples/summary-index-tester",
-  "patterns/examples/text-swapper",
-  "patterns/examples/ui-variants",
-  "patterns/examples/wish-note-example",
-  "patterns/examples/write-and-run",
-  "patterns/integration",
-  "patterns/showcase/battleship",
-  "patterns/showcase/dice",
-  "patterns/showcase/scrabble",
-  "patterns/system/agent-queue",
-  "patterns/system/agent-run",
-  "patterns/system/backlinks-index",
-  "patterns/system/chatbot",
-  "patterns/system/common-fabric",
-  "patterns/system/default-app",
-  "patterns/system/favorites-manager",
-  "patterns/system/home",
-  "patterns/system/journal",
-  "patterns/system/knowledge-graph",
-  "patterns/system/mentionables-inspector",
-  "patterns/system/notes",
-  "patterns/system/omnibox-fab",
-  "patterns/system/piece-grid",
-  "patterns/system/private-inbox",
-  "patterns/system/profile-create",
-  "patterns/system/profile-embed",
-  "patterns/system/profile-face",
-  "patterns/system/profile-home",
-  "patterns/system/profile-picker",
-  "patterns/system/quick-capture",
-  "patterns/system/self",
-  "patterns/system/shared-space",
-  "patterns/system/space-overview",
-  "patterns/system/suggestion",
-  "patterns/system/suggestion-history",
-  "patterns/system/summary-index",
-  "patterns/system/system-patterns.test.tsx",
-  "patterns/tools",
   "runtime/pattern-index",
   "runtime/piece",
   "base/platform",
   "runtime/row-client",
   "runtime/runner",
-  "runtime/runtime-client",
   "base/schema-generator/src",
   "runtime/shell",
   "base/spec-model",
@@ -183,9 +78,9 @@ const DIRS = [
   "runtime/transition",
   "base/static/scripts",
   "base/static/test",
+  "base/ci",
   "base/test-support",
   "base/text",
-  "runtime/toolshed",
   "base/ts-transformers/lint-plugins",
   "base/ts-transformers/src",
   "base/ts-transformers/test/diagnostics",
@@ -199,27 +94,8 @@ const DIRS = [
 
 // Paths reached by pattern rather than named outright.
 const GLOBS = [
-  "connectors/*.ts",
   "scripts/*.ts",
   "base/static/*.ts",
-  "patterns/*.ts",
-  // Iframe guests and the contracts they are written against compile as
-  // ordinary browser modules, and `isPatternSource()` excludes them for
-  // exactly that reason, so this task is what checks them. The patterns that
-  // host them remain under the classic JSX environment owned by
-  // `deno task cfcheck`. The depth is open because a guest sits wherever the
-  // pattern that hosts it puts it; the `iframe-` prefix is not, because that
-  // is the condition under which the exclusion applies. A file of the same
-  // name elsewhere is a pattern source cfcheck compiles, and checking it here
-  // as well would put one file through two incompatible JSX environments.
-  "patterns/*/iframe-*/**/guest.ts",
-  "patterns/*/iframe-*/**/guest.tsx",
-  "patterns/*/iframe-*/**/contract.ts",
-  // The tests of the pattern tree's plain modules. A `.test.ts` runs under
-  // `deno test --no-check`, and a `.browser.test.ts` reaches its browser
-  // through `deno bundle`, which transpiles rather than type-checks, so this
-  // task is the only thing that opens either.
-  "patterns/**/*.test.ts",
   // `deno check` takes no exclusion, so a tree holding a `test/fixtures`
   // subtree it must not open is reached by glob rather than as one directory
   // entry: per tree, a pattern for the test files at any depth and another
@@ -266,28 +142,6 @@ export interface UncheckedTree {
  * named by an entry here fails that test, naming the file.
  */
 export const UNCHECKED_TREES: readonly UncheckedTree[] = [
-  {
-    tree: "patterns",
-    matches: (file) => !isTestModule(file),
-    because:
-      "authored patterns compile under the classic-`h` JSX runtime rather " +
-      "than the automatic-JSX environment this task uses, and the two " +
-      "disagree on some pattern types, so `deno task cfcheck` type-checks " +
-      "them instead. `typecheck.test.ts` holds this entry to excusing only " +
-      "files the collector in `tasks/pattern-files.ts` hands that gate, so " +
-      "a claim that coverage lives elsewhere cannot drift from where it is.",
-  },
-  {
-    tree: "patterns",
-    matches: (file) => file.endsWith(".test.tsx"),
-    because: "a pattern test: a pattern driven through `action(...)` that " +
-      "`cf test` compiles through the runtime harness, as a pattern is " +
-      "compiled when it runs, and which fails as a test on a type error. " +
-      "That compile is the behavior the test exercises rather than a check " +
-      "done on the way to running it. `isPatternSource()` in " +
-      "`tasks/pattern-files.ts` turns a file away on the test suffix alone, " +
-      "so `deno task cfcheck` walks none of them.",
-  },
   {
     tree: "base/schema-generator/test/fixtures",
     because:
@@ -340,13 +194,6 @@ export const UNCHECKED_TREES: readonly UncheckedTree[] = [
 export function scopeOfPath(checkPath: string): string {
   const dir = packageDirOf(checkPath);
   if (dir === undefined) return checkPath.split("/")[0] || "repo";
-  // A connector's members sit two levels under `connectors`. A module directly
-  // under it belongs to no member, and all such modules share the `connectors`
-  // scope.
-  const parts = checkPath.split("/");
-  if (dir === "connectors" && parts.length >= 3) {
-    return parts.slice(0, 3).join("/");
-  }
   return withoutPackageParent(dir);
 }
 

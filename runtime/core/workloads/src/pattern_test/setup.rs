@@ -214,6 +214,17 @@ pub(super) fn open<'a>(
             let id =
                 InputId(source.names[&ScopeName::Export][&format!("input:{root_name}.{name}")]);
             let slot = &root.inputs[&id];
+            // DATA-43 allocates an empty member collection on the instance.
+            // There is no scalar reference to encode at creation time.
+            if matches!(
+                root.types[slot.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: commonfabric_core_ir::plan::RefKind::Members { .. }
+                }
+            ) && v.as_array().is_some_and(Vec::is_empty)
+            {
+                continue;
+            }
             if v.is_null() && matches!(input_shapes[name], Shape::Optional(_)) {
                 continue;
             }

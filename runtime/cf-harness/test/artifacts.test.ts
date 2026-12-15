@@ -24,10 +24,21 @@ import {
 } from "../src/artifacts.ts";
 import type { HarnessPolicyTrace } from "../src/contracts/policy-trace.ts";
 import { CFC_PROMPT_SLOT_BOUND_ATOM_TYPE } from "../src/contracts/prompt-slot.ts";
-import { createToolOutputId } from "../src/contracts/tool-result.ts";
+import {
+  createToolOutputId,
+  createToolResultRef,
+} from "../src/contracts/tool-result.ts";
+import {
+  type HarnessTranscriptMessage,
+  isResumableHarnessTranscript,
+} from "../src/contracts/transcript.ts";
 import { CAPABILITY_PROBE_SENTINEL } from "../src/diagnostics.ts";
 import { CfHarnessEngine } from "../src/engine.ts";
 import { CfHarnessPromptLoop } from "../src/prompt-loop.ts";
+import {
+  createHarnessRunState,
+  type HarnessRunState,
+} from "../src/run-state.ts";
 import type {
   SandboxCommandRequest,
   SandboxCommandResult,
@@ -2030,6 +2041,37 @@ describe("artifacts", () => {
         });
       });
 
+      describe("persistToolOutput()", () => {
+        it("writes each card number in the output's strings and field names described, and the output's own ids as they are", async () => {
+          const runId = "4242424242424242";
+          const store = createFileSystemHarnessArtifactStore({
+            artifactRoot,
+            runId,
+          });
+          const outputId = createToolOutputId(runId, "read_value", 1);
+
+          const path = await store.persistToolOutput("read_value", outputId, {
+            outputId,
+            value: {
+              "4111 1111 1111 1111": "spare",
+              id: "4111 1111 1111 1111",
+              note: "pay with 4111-1111-1111-1111, order 1234",
+            },
+          });
+
+          const described =
+            "[the payment card number the person wrote, ending 1111]";
+          expect(JSON.parse(await Deno.readTextFile(path))).toEqual({
+            outputId: "4242424242424242:read_value:1",
+            value: {
+              [described]: "spare",
+              id: described,
+              note: `pay with ${described}, order 1234`,
+            },
+          });
+        });
+      });
+
       describe("persistEmptyReply()", () => {
         it("returns the path of a file under the run root holding the artifact", async () => {
           const store = createFileSystemHarnessArtifactStore({
@@ -2157,6 +2199,90 @@ describe("artifacts", () => {
   });
 
   describe("readHarnessRunArtifacts()", () => {
+    it("returns the ids and paths of a run as they were written, though they are shaped like card numbers, and each card number in its words described", async () => {
+      const described =
+        "[the payment card number the person wrote, ending 1111]";
+      const runId = "4242424242424242";
+      const store = createFileSystemHarnessArtifactStore({
+        artifactRoot,
+        runId,
+      });
+      const outputId = createToolOutputId(runId, "bash", 1);
+      const state: HarnessRunState = {
+        ...createHarnessRunState({
+          runId,
+          cfcEnforcementMode: "observe",
+          currentDir: "/workspace/4242424242424242",
+          artifactRoot: store.runRoot,
+        }),
+        transcriptPath: join(store.runRoot, "transcript.json"),
+        browses: {
+          person: "did:key:zPerson",
+          browsingScope: "4242 4242 4242 4242",
+        },
+        browsingRun: join(store.runRoot, "subagents"),
+        toolOutputs: [createToolResultRef(outputId, "bash", runId)],
+        observedImageFrames: {
+          [outputId]: {
+            type: "cf-harness.image-attachment",
+            hostPath: join(store.runRoot, "frame.png"),
+            mediaType: "image/png",
+            bytes: 1,
+            digest: "sha256:0",
+          },
+        },
+      };
+      // The ids of the two calls end in the same four digits.
+      const transcript: HarnessTranscriptMessage[] = [
+        {
+          role: "assistant",
+          content: "",
+          toolCalls: ["4111111111111111", "4242424200041111"].map((id) => ({
+            id,
+            type: "function",
+            function: {
+              name: "bash",
+              arguments: '{"command":"echo 4111 1111 1111 1111"}',
+            },
+          })),
+        },
+        {
+          role: "tool",
+          toolCallId: "4111111111111111",
+          toolName: "bash",
+          content: "4111 1111 1111 1111",
+        },
+        {
+          role: "tool",
+          toolCallId: "4242424200041111",
+          toolName: "bash",
+          content: "done",
+        },
+      ];
+
+      await store.persistRunState({
+        ...state,
+        researchGoal: "pay with 4111 1111 1111 1111",
+      });
+      await store.persistTranscript(transcript);
+      const read = await readHarnessRunArtifacts(store.runRoot);
+
+      expect(read.runState).toEqual({
+        ...state,
+        researchGoal: `pay with ${described}`,
+      });
+      const [calls, first, second] = read.transcript ?? [];
+      expect(calls).toMatchObject({
+        toolCalls: ["4111111111111111", "4242424200041111"].map((id) => ({
+          id,
+          function: { arguments: `{"command":"echo ${described}"}` },
+        })),
+      });
+      expect(first).toEqual({ ...transcript[1], content: described });
+      expect(second).toEqual(transcript[2]);
+      expect(isResumableHarnessTranscript(read.transcript ?? [])).toBe(true);
+    });
+
     const writeRunState = async (runRoot: string): Promise<void> => {
       await Deno.mkdir(runRoot, { recursive: true });
       await Deno.writeTextFile(

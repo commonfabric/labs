@@ -34,7 +34,7 @@ import { median, pullRequestLinks, runDurationMs } from "./lib.ts";
 import { GREEN_STAR_RULES, greenStar, greenWords } from "./green-star.ts";
 import { type LivePageContent, livePageResponse } from "./live-page.ts";
 import { STATUS_EDGE, STATUS_WASH } from "./palette.ts";
-import { textureRules } from "./render.ts";
+import { textureRules } from "./texture.ts";
 import { repoPageHref, REPOS_PATH } from "./repo-page-href.ts";
 import { statusDotRules } from "./status-dot.ts";
 import { statusLayer } from "./theme.ts";
@@ -48,7 +48,11 @@ import {
   STATUS_DOT,
   worstStatus,
 } from "./tile-render-values.ts";
-import { commitGanttHref, runOutcome } from "./tiles/recent-commits.ts";
+import {
+  commitGanttHref,
+  RUN_OUTCOME_KEYS,
+  runOutcome,
+} from "./tiles/recent-commits.ts";
 import {
   type Route,
   type Run,
@@ -635,12 +639,7 @@ function runsChart(shown: readonly Run[], source: RunSource, now: number) {
     ((middle / top) * 100).toFixed(1)
   }%"><span>median<br>${escapeHtml(compactSpan(middle))}</span></div>`;
   const present = new Set(shown.map((run) => runOutcome(run).dot));
-  const keys = [
-    ["green", "passed"],
-    ["red", "failed"],
-    ["gray", "cancelled or retried"],
-    ["run", "running"],
-  ].filter(([key]) => present.has(key)).map(([key, words]) =>
+  const keys = RUN_OUTCOME_KEYS.filter(([key]) => present.has(key)).map(([key, words]) =>
     `<span><i class="key ${key}"></i>${words}</span>`
   ).join("");
   const age = (run: Run) =>

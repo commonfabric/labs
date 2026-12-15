@@ -117,7 +117,7 @@ impl Data {
         charge(VALUE_HEADER as u64)?;
         let data = match self {
             Self::Scalar(ScalarValue::String(units)) => {
-                let bytes = units.len().checked_mul(2).ok_or(Fault::Range)?;
+                let bytes = text_bytes(units)?;
                 charge(bytes as u64)?;
                 bytes
             }
@@ -130,7 +130,7 @@ impl Data {
             Self::Record(fields) => {
                 elements(fields.len())?;
                 fields.iter().try_fold(0, |bytes, (key, value)| {
-                    let key_bytes = key.len().checked_mul(2).ok_or(Fault::Range)?;
+                    let key_bytes = text_bytes(key)?;
                     charge(key_bytes as u64)?;
                     let with_key = bytes_add(bytes, key_bytes)?;
                     bytes_add(with_key, value.measure(depth + 1, charge)?)
@@ -211,6 +211,13 @@ fn checked<O>(
     let output = execute(op, args, fuel)?;
     output.weight()?;
     Ok(output)
+}
+
+fn text_bytes(units: &[u16]) -> Result<usize> {
+    if units.len() > crate::text::MAX_STRING_UNITS {
+        return Err(Fault::Range.into());
+    }
+    Ok(units.len() * 2)
 }
 
 fn bytes_add(left: usize, right: usize) -> Result<usize> {

@@ -40,12 +40,16 @@ import {
   type ManifestEntry,
   MANIFEST_SCHEMA_VERSION,
   objectUrl,
+  parseJsonStream,
   parseManifest,
-  SELECTION_AREA,
   testIdentityKey,
   type WithheldEntry,
   writtenAhead,
 } from "@commonfabric/test-support/records";
+import {
+  generatedAtOf,
+  manifestPrefix,
+} from "@commonfabric/ci/selection/store";
 
 import type { CiDataset } from "./config.ts";
 
@@ -56,14 +60,7 @@ import type { CiDataset } from "./config.ts";
  * listing inside the folder, since a bare "v1" prefix also matches "v10".
  */
 export function selectionPrefix(dataset: CiDataset): string {
-  return `${dataset.store.selection}/${SELECTION_AREA}/`;
-}
-
-/** The generation time in a manifest's object name, when it is one. */
-export function generatedAtOf(objectName: string): string | undefined {
-  return objectName.match(
-    /\/manifest-(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)-[^/]*\.json\.gz$/,
-  )?.[1];
+  return `${manifestPrefix(dataset.store)}/`;
 }
 
 /**
@@ -131,16 +128,11 @@ export async function readManifest(
   }
   // The store serves these with transcoding, so a plain fetch has
   // already decoded the gzip the object is stored under.
-  const text = await response.text();
+  //
   // A manifest holds every identity the store knows, so the body is
   // parsed once here and the one value answers both questions asked of
   // it.
-  let body: unknown;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    throw new Error(`manifest ${name}: not a manifest`);
-  }
+  const body = await parseJsonStream(response.body);
   const manifest = parseManifest(body);
   if (manifest !== undefined) {
     // A lane naming a test the corpus lacks leaves the share of the corpus

@@ -2,8 +2,10 @@
 
 use super::*;
 use commonfabric_core_exec::{
+    Refusal,
     cfc::Session,
     client::views,
+    eval::{OutputRow, QueryBindings},
     runtime::{
         Change, Destination, WritePolicy, apply_rows,
         collaborative::{Address, TextWrite, durable},
@@ -21,6 +23,63 @@ use commonfabric_core_store::{
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
 use commonfabric_core_store::{instances::Source, labels::LabelStore};
+
+/// DATA-43 test creation accepts an empty Members input. Keep its
+/// existence separate from the instance's ordinary scalar fields.
+struct EmptyMembers<'a> {
+    plan: &'a ExecutablePlan,
+    existence: TimedLabel,
+}
+
+impl EmptyMembers<'_> {
+    fn empty(&self) -> QueryOutput {
+        QueryOutput {
+            rows: vec![],
+            existence: self.existence.clone(),
+            cursors: Default::default(),
+        }
+    }
+}
+
+impl QueryBindings for EmptyMembers<'_> {
+    fn input(
+        &self,
+        id: InputId,
+        params: &PlanTable<ParameterId, Datum>,
+    ) -> std::result::Result<QueryOutput, Refusal> {
+        let slot = self.plan.inputs.get(&id).ok_or(Refusal::Missing)?;
+        if params.is_empty()
+            && matches!(
+                self.plan.types[slot.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Members { .. }
+                }
+            )
+        {
+            Ok(self.empty())
+        } else {
+            Err(Refusal::Missing)
+        }
+    }
+    fn collection_point(
+        &self,
+        _: &FieldUse,
+        _: &Datum,
+    ) -> std::result::Result<QueryOutput, Refusal> {
+        Err(Refusal::Missing)
+    }
+    fn project(
+        &self,
+        op: &Operator,
+        rows: &[OutputRow],
+    ) -> std::result::Result<QueryOutput, Refusal> {
+        if matches!(op, Operator::Members { .. }) && rows.is_empty() {
+            Ok(self.empty())
+        } else {
+            Err(Refusal::Missing)
+        }
+    }
+}
 
 pub(super) struct Snapshot {
     pub(super) world: World,
@@ -435,7 +494,7 @@ impl Runner<'_> {
         }
         let bindings = Default::default();
         let authority = Default::default();
-        let evaluator = Evaluator::new(
+        let mut evaluator = Evaluator::new(
             &plan,
             &snap.world,
             &snap.session,
@@ -443,6 +502,11 @@ impl Runner<'_> {
             &bindings,
             &authority,
         );
+        let members = EmptyMembers {
+            plan: &plan,
+            existence: self.labels.public(),
+        };
+        evaluator.query_bindings = Some(&members);
         let mut image = views::Image::new();
         let mut counters = Default::default();
         let mut read = |id: ViewId, window: Option<&Window>| {

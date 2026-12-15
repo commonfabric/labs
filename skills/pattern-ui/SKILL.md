@@ -15,8 +15,9 @@ theme, layout composition, and state scoping; do not write implementation code.
 - `docs/common/components/COMPONENTS.md` - Full component reference; consult on
   demand before assuming a component does or does not exist
 - one vignette story for the closest tone:
-  `patterns/dev/catalog/stories/vignette-recipe-story.tsx` (warm, editorial
-  light) or `patterns/dev/catalog/stories/vignette-finance-story.tsx` (dark,
+  `patterns-legacy/dev/catalog/stories/vignette-recipe-story.tsx` (warm,
+  editorial light) or
+  `patterns-legacy/dev/catalog/stories/vignette-finance-story.tsx` (dark,
   dashboard-style)
 - `docs/common/patterns/style.md` - for deeper rationale behind the theme-first
   guidance this skill already digests
@@ -211,8 +212,8 @@ const theme = {
 
 Prefer these before browsing arbitrary pattern code:
 
-- `patterns/dev/catalog/stories/vignette-recipe-story.tsx`
-- `patterns/dev/catalog/stories/vignette-finance-story.tsx`
+- `patterns-legacy/dev/catalog/stories/vignette-recipe-story.tsx`
+- `patterns-legacy/dev/catalog/stories/vignette-finance-story.tsx`
 - component stories in `patterns/dev/catalog/stories/`
 
 Use existing production patterns only when you specifically need to understand a

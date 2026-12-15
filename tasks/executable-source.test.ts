@@ -1,7 +1,8 @@
 import { expect } from "@std/expect";
 import * as path from "@std/path";
 import { hasExecutableCode } from "./executable-source.ts";
-import { parseLcov } from "./coverage-metrics.ts";
+import { parseLcov } from "@commonfabric/ci/coverage-metrics";
+import { isPatternCoverageTestName } from "./coverage-paths.ts";
 import {
   afterAll,
   beforeAll,
@@ -277,7 +278,11 @@ describe("executable-source", () => {
           `--output=${lcovPath}`,
           rawDir,
         ]);
-        coverage = parseLcov(await Deno.readTextFile(lcovPath), root);
+        coverage = parseLcov(
+          await Deno.readTextFile(lcovPath),
+          root,
+          isPatternCoverageTestName,
+        );
       });
 
       afterAll(async () => {

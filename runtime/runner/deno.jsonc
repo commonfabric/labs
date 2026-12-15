@@ -18,8 +18,7 @@
     "bench": {
       "description": "Run Cell benchmarks for performance analysis",
       "command": "deno bench --allow-read --allow-write --allow-net --allow-ffi --allow-env --v8-flags=--expose-gc --no-check test/*.bench.ts"
-    },
-    "integration": "LOG_LEVEL=warn deno test --shuffle=$(deno task -q test-seed) --no-check -A $INTEGRATION_TEST_FLAGS \"./integration/*.test.ts\""
+    }
   },
   "imports": {
     // Dependency guide: ../../docs/development/DEPENDENCIES.md
@@ -33,7 +32,7 @@
     "@node/vm": "node:vm",
     "@opentelemetry/api": "npm:@opentelemetry/api@^1.9.1",
     "@types/ws": "npm:@types/ws@^8.18.1",
-    "ses": "npm:ses@^2.2.0",
+    "ses": "npm:ses@2.2.0",
     "typescript": "npm:typescript@6.0.3",
     "ws": "npm:ws@^8.21.3"
   },
@@ -113,6 +112,8 @@
     "./executor/serving-memory-server.deno": "./src/executor/serving-memory-server.deno.ts",
     "./executor/serving-loop-diagnostics": "./src/executor/serving-loop-diagnostics.ts",
     "./executor/serving-runtime": "./src/executor/serving-runtime.ts",
+    "./executor/owner-space-hosts": "./src/executor/owner-space-hosts.ts",
+    "./executor/seeded-space-hosts": "./src/executor/seeded-space-hosts.ts",
     "./executor/space-server": "./src/executor/space-server.ts",
     "./executor/serving-worker-host": "./src/executor/serving-worker-host.ts",
     "./executor/serving-worker-main": "./src/executor/serving-worker-main.ts",

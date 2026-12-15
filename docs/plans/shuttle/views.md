@@ -12,9 +12,9 @@ disciplines it leans on are in
   `q` returns to the prompt exactly where it was. Moving is always an
   explicit act (a `cd` from inside the view's command line).
 - **Views are pure logic plus injected terminal deps**, the architecture
-  `runtime/cli/lib/view` already proves out: raw-mode terminal handling
-  sits in one module, and state and key handling are pure and testable
-  without a terminal.
+  `runtime/cli/lib/shuttle/terminal.ts` implements: raw-mode terminal
+  handling sits in one module, and state and key handling are pure and
+  testable without a terminal.
 - **Everything live obeys the settle discipline**: one repaint per quiet
   runtime (guard plus `idle()`), never a timer. A view's own sinks are
   canceled on exit; a watch's sink belongs to the watch, which outlives
@@ -147,27 +147,19 @@ and `:`. `e` there is the cell the view watches, opened through the `edit`
 verb. `enter` and `backspace` arrive with the list view, a value view
 having a scroll position rather than the cursor they drill from.
 
-## Reuse of the `cf view` substrate
+## Reuse of the TUI substrate
 
-`keys.ts` and `ansi.ts` are the terminal layer shuttle's views build on:
-key decoding, and the escape vocabulary a frame is drawn in. `session.ts`
-is the pattern to follow rather than import — shuttle views hold different
-state — and `mod.ts` and `loadinput.ts` own the rest of `cf view`'s stdio,
-probing whether stdout and stdin are terminals, writing plain output and
-reading a piped document, which is one-shot-command concern a shell drives
-for itself. Each is reached by a relative path: the shell is this package's
-own code, so calling one of them costs no export entry
+`keys.ts` and `ansi.ts` in `runtime/cli/lib/tui/` are the terminal layer
+shuttle's views build on: key decoding, and the escape vocabulary a frame is
+drawn in. Each is reached by a relative path: the shell is this package's own
+code, so calling one of them costs no export entry
 ([`build-sequence.md`](build-sequence.md)).
 
-`pager.ts` is not among them, and the reason is the keyboard rather than
-the drawing. Its loop takes a single blocking `await tty.read(buf)` and
-redraws from what that read returns, so it multiplexes nothing against the
-keys: what else redraws it is a timer or a window resize, and a settled
-runtime change is neither. Shuttle's prompt loop already multiplexes — it
-races the keys against the line in flight — and, decisively, it *owns* the
-key stream: one key it has asked for is one no view running beside it could
-read. So a view is a state of that loop rather than a program beside it,
-drawn through the terminal module the prompt already writes its lines
+Shuttle's prompt loop multiplexes — it races the keys against the line in
+flight — and, decisively, it *owns* the key stream: one key it has asked for is
+one no view running beside it could read. So a view is a state of that loop
+rather than a program beside it, drawn through the terminal module the prompt
+already writes its lines
 through. That holds for every view here, and for the list view when it
 arrives.
 

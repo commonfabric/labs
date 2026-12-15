@@ -71,4 +71,4 @@ When a failure names `raw:map`:
 - [Handler binding error: unknown property](quick.md#handler-binding-error-unknown-property)
 - [onClick inside computed()](quick.md#onclick-inside-computed)
 - [Reactivity Issues](../reactivity-issues.md)
-- [Non-Idempotent Detection](../non-idempotent-detection.md)
+- [Non-Idempotent Detection](../../../history/development/debugging/non-idempotent-detection.md)

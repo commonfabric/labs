@@ -16,12 +16,13 @@ export const root = new URL("../../../", import.meta.url);
 export async function chrome(
   run: (page: Page) => Promise<void>,
   args: string[] = [],
+  headless = true,
 ) {
   // deno-lint-ignore cf-imports/no-inline-module-import -- Playwright reads the process environment when imported, outside the unit runner’s grants.
   const { chromium } = await import("playwright-core");
   const browser = await chromium.launch({
     channel: "chrome",
-    headless: true,
+    headless,
     args: ["--use-mock-keychain", "--password-store=basic", ...args],
   });
   try {
@@ -32,6 +33,19 @@ export async function chrome(
   } finally {
     await browser.close();
   }
+}
+
+/** Gives this isolated tab one development key on the fixture's origin. */
+export async function bindFixture(
+  page: Page,
+  url: string,
+  credentials: string,
+) {
+  await page.addInitScript(({ origin, value }) => {
+    if (location.origin === origin) {
+      sessionStorage.setItem("row-fixture", value);
+    }
+  }, { origin: new URL(url).origin, value: credentials });
 }
 
 /** Runs one command, forwarding failures to the test. */

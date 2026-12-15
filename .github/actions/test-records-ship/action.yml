@@ -42,7 +42,7 @@ runs:
           args+=(--variant "$RESOLVED_VARIANT")
         fi
         deno run --allow-read --allow-write --allow-env --allow-run=git \
-          tasks/test-records-gather.ts "${args[@]}"
+          base/ci/src/test-records-gather.ts "${args[@]}"
 
     # The attempt is part of the artifact name: artifacts are scoped to
     # the run, not the attempt, so a re-run's jobs would otherwise collide

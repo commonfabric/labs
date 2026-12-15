@@ -214,3 +214,29 @@ fn rejects_invalid_imports_and_conflicting_lock_flags_before_publication() {
     assert!(String::from_utf8_lossy(&failure.stderr).contains("Usage"));
     assert!(!out.exists());
 }
+
+#[test]
+fn shared_imports_require_a_containing_source_root() {
+    let dir = Temp::new("shared");
+    let child = dir.0.join("child");
+    fs::create_dir(&child).unwrap();
+    let entry = child.join("main.ts");
+    fs::write(&entry, "import { pattern, type PatternState } from '@commonfabric/pattern-language'; import { double } from '../lib.ts'; export default pattern((s:PatternState<{n:number}>)=>({value:double(s.n)}));").unwrap();
+    fs::write(
+        dir.0.join("lib.ts"),
+        "export function double(n:number){return n+n;}",
+    )
+    .unwrap();
+    let out = dir.0.join("out");
+    assert!(!compile(&entry, &out, &[]).status.success());
+    let result = manifest(
+        &out,
+        compile(&entry, &out, &["--root", dir.0.to_str().unwrap()]),
+    );
+    assert_eq!(result["entry"], "child/main.ts");
+    assert!(
+        !compile(&entry, &out, &["--root", out.to_str().unwrap()])
+            .status
+            .success()
+    );
+}

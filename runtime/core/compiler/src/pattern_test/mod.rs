@@ -87,7 +87,7 @@ pub fn compile_test_bundle(
     })?
 }
 
-/// Reads a test's local sources and the shared trusted surfaces in patterns-row.
+/// Reads a test's local sources and shared system modules in patterns.
 pub fn compile_test_file(path: impl AsRef<Path>) -> std::result::Result<TestPlan, Vec<Diagnostic>> {
     let path = path.as_ref();
     let entry = path
@@ -101,11 +101,19 @@ pub fn compile_test_file(path: impl AsRef<Path>) -> std::result::Result<TestPlan
         .unwrap_or(Path::new("."))
         .canonicalize()
         .map_err(|e| Diagnostic::error(&entry, "PLAN-3", e.to_string()))?;
-    let workspace = local.ancestors().find(|p| p.ends_with("patterns-row"));
+    let workspace = local.ancestors().find(|p| p.ends_with("patterns"));
     let root = workspace.unwrap_or(&local);
-    let shared = workspace.map(|p| p.join("system/cfc/trusted-surfaces"));
+    let shared = workspace.map(|p| {
+        [
+            p.join("system/cfc/trusted-surfaces"),
+            p.join("system/fabrifile"),
+        ]
+    });
     let allowed = |path: &Path| {
-        path.starts_with(&local) || shared.as_ref().is_some_and(|dir| path.starts_with(dir))
+        path.starts_with(&local)
+            || shared
+                .as_ref()
+                .is_some_and(|dirs| dirs.iter().any(|dir| path.starts_with(dir)))
     };
     let prefix = local.strip_prefix(root).unwrap();
     let bundle_path = |path: &Path| {

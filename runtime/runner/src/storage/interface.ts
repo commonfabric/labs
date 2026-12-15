@@ -63,6 +63,7 @@ import type {
 } from "@commonfabric/memory/v2";
 import type {
   InviteAdministration,
+  PatternLifecycleRequirement,
   PresenceEvent,
   PresenceMembership,
 } from "@commonfabric/memory/v2/client";
@@ -110,7 +111,7 @@ import type {
 import type { EntityId } from "../create-ref.ts";
 import type { NormalizedFullLink } from "../link-types.ts";
 import { RAW_META_WRITE } from "../meta-seam.ts";
-import type { SpaceHostRegistration } from "../space-host.ts";
+import type { OwnerSpaceHosts, SpaceHostRegistration } from "../space-host.ts";
 import type { BaseMemoryAddress } from "../traverse.ts";
 import type { MergeableOpDelta } from "./mergeable-ops.ts";
 import type {
@@ -708,6 +709,14 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
   spaceAccessError?(space: MemorySpace): Error | undefined;
 
   /**
+   * The spaces this manager's `spaceHostMap` seeds, each with the host it
+   * reads that space at, fixed for the manager's life. A serving manager
+   * reads such a space there in an ordinary session signed by its own key
+   * (serving-loop.md §2, "A space at a host the launch names").
+   */
+  spaceHostSeeds?(): ReadonlyMap<MemorySpace, string>;
+
+  /**
    * Whether the memory server has answered for `space`: `true` once it has
    * admitted this manager's session there or refused it, `false` while it has
    * not, and `undefined` when no memory server answers for the space, as for
@@ -1050,6 +1059,13 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
   installForeignScopedReadGrant?(grant: ForeignScopedReadGrant): void;
 
   /**
+   * Installs the spaces the served space's owner's own toolshed hosts, each
+   * read there from then on (serving-loop.md §2, "A space hosted by the
+   * owner's own toolshed"). Optional: only a serving manager dials one.
+   */
+  installOwnerSpaceHosts?(hosts: OwnerSpaceHosts): void;
+
+  /**
    * Generation of the currently in-flight load for an entity key, or
    * `undefined` when the key is not loading. A new generation is allocated
    * after a prior load settles so event preflight can distinguish a genuinely
@@ -1091,13 +1107,14 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
    * manager's memory session there and as its principal, and returns the
    * verb's receipt. The memory server behind that session owns the space, so
    * the verb runs where the space is served. Absent from a manager with no
-   * memory sessions; errors are the memory client's
-   * `runPatternLifecycle()`'s.
+   * memory sessions; errors, and what `options.requires` does, are the
+   * memory client's `runPatternLifecycle()`'s.
    */
   runPatternLifecycle?(
     space: MemorySpace,
     verb: PatternLifecycleVerb,
     body: FabricPlainObject,
+    options?: { requires?: readonly PatternLifecycleRequirement[] },
   ): Promise<FabricPlainObject>;
 
   /**
@@ -4413,6 +4430,7 @@ export interface ISpaceReplica extends ISpace {
   runPatternLifecycle?(
     verb: PatternLifecycleVerb,
     body: FabricPlainObject,
+    options?: { requires?: readonly PatternLifecycleRequirement[] },
   ): Promise<FabricPlainObject>;
 
   /** Like `IStorageManager.administerInvites()`, for this replica's space. */

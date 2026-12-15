@@ -1153,7 +1153,12 @@ impl<'a> Lower<'a, '_> {
             let fields = projection
                 .values
                 .iter()
-                .map(|(id, v)| (*id, self.projection_field(v.ty)))
+                .map(|(id, v)| {
+                    (
+                        *id,
+                        self.projection_field(v.ty, projection.deferred.contains_key(id)),
+                    )
+                })
                 .collect();
             let ty = self.ty(TypeDef::Row { fields });
             self.resolve_captures(&f.file, view, ty, projection.deferred)?;

@@ -5,7 +5,7 @@
  * its own.
  *
  * Packages live in places that dependencies run between in one order: `base`,
- * then `runtime`, then `connectors`, `dashboard`, and `patterns` together
+ * then `runtime`, then `dashboard`, and `patterns` together
  * (`dependencyLayerOf` in `tasks/package-layout.ts`). A package imports from
  * packages in its own place or an earlier one. Patterns are sorted into categories that
  * dependencies run between in the same way (`PATTERN_CATEGORIES`): a pattern
@@ -55,7 +55,7 @@ export interface Violation {
 /** The category of a pattern file, or undefined for a path in none. */
 function categoryOf(path: string): number | undefined {
   const [top, category] = path.split("/");
-  if (top !== "patterns" && top !== ROW_PATTERNS_DIR) return undefined;
+  if (top !== ROW_PATTERNS_DIR) return undefined;
   const index = PATTERN_CATEGORIES.findIndex((name) => name === category);
   return index === -1 ? undefined : index;
 }
@@ -74,7 +74,7 @@ export async function findViolations(root: string): Promise<Violation[]> {
     const member = dirOf.get(name) ?? name;
     const top = member.split("/")[0];
     return dependencyLayerOf(
-      top === "connectors" || top === "patterns" ? top : member,
+      top === ROW_PATTERNS_DIR ? top : member,
     );
   };
 
@@ -83,10 +83,7 @@ export async function findViolations(root: string): Promise<Violation[]> {
     if (layerOf(edge.from) < layerOf(edge.to)) violations.push(edge);
   }
   for (
-    const path of await productionPaths(root, {
-      ...workspace,
-      members: [...workspace.members, ROW_PATTERNS_DIR],
-    })
+    const path of await productionPaths(root, workspace)
   ) {
     const from = categoryOf(path);
     if (from === undefined) continue;

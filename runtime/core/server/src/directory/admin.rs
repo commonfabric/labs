@@ -345,7 +345,9 @@ impl Live {
                     existence,
                     |store, instance| {
                         if initial.is_none()
-                            && (!resolved.derived.is_empty() || arguments::uses_roles(&plan))
+                            && (!resolved.derived.is_empty()
+                                || arguments::uses_roles(&plan)
+                                || *root && resolved.directory_members(&plan))
                         {
                             return resolved.prepare(store, instance, &plan, actor).map(Some);
                         }

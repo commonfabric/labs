@@ -11,7 +11,6 @@
 import { assertExists } from "@std/assert";
 import { expect } from "@std/expect";
 
-import { $conn, type CellRef } from "@commonfabric/runtime-client";
 import { getLogger } from "@commonfabric/logger";
 import { captureLogsForTestingOnly } from "@commonfabric/logger/for-testing-only";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
@@ -26,25 +25,7 @@ import { DomApplicator } from "../src/main/applicator.ts";
 import type { DomEventMessage } from "../src/main/events.ts";
 import { getPieceBoundary } from "../src/main/space-context.ts";
 import type { SetPropHandler } from "../src/render-utils.ts";
-import type { VDomBatch } from "../src/vdom-ops.ts";
-
-// Mock RuntimeClient for testing
-const createMockRuntimeClient = () => {
-  const conn = {
-    request: () => Promise.resolve({}),
-    subscribe: () => Promise.resolve(),
-    unsubscribe: () => Promise.resolve(),
-    peersOf: () => [],
-  };
-  return {
-    [$conn]: () => conn,
-    getConnection: () => ({
-      subscribe: () => Promise.resolve(),
-      unsubscribe: () => Promise.resolve(),
-      peersOf: () => [],
-    }),
-  } as any;
-};
+import type { CellRef, VDomBatch } from "../src/vdom-ops.ts";
 
 /** Stand-in for `MutationRecord`. */
 interface MockMutationRecord {
@@ -573,7 +554,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -593,7 +573,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -613,7 +592,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -638,7 +616,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -667,7 +644,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -691,7 +667,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -718,7 +693,6 @@ describe("DomApplicator", () => {
             const doc = createMockDocument();
             const applicator = new DomApplicator({
               document: doc,
-              runtimeClient: createMockRuntimeClient(),
               onEvent: () => {},
             });
 
@@ -745,7 +719,6 @@ describe("DomApplicator", () => {
             const doc = createMockDocument();
             const applicator = new DomApplicator({
               document: doc,
-              runtimeClient: createMockRuntimeClient(),
               onEvent: () => {},
             });
 
@@ -780,7 +753,6 @@ describe("DomApplicator", () => {
             const doc = createMockDocument();
             const applicator = new DomApplicator({
               document: doc,
-              runtimeClient: createMockRuntimeClient(),
               onEvent: () => {},
             });
 
@@ -815,7 +787,6 @@ describe("DomApplicator", () => {
             const doc = createMockDocument();
             const applicator = new DomApplicator({
               document: doc,
-              runtimeClient: createMockRuntimeClient(),
               onEvent: () => {},
             });
 
@@ -844,7 +815,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -880,7 +850,6 @@ describe("DomApplicator", () => {
             const doc = createMockDocument();
             const applicator = new DomApplicator({
               document: doc,
-              runtimeClient: createMockRuntimeClient(),
               onEvent: () => {},
             });
 
@@ -921,7 +890,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -960,7 +928,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -988,7 +955,6 @@ describe("DomApplicator", () => {
           const before = logger.getTimeStats("remove-node")?.count ?? 0;
           const applicator = new DomApplicator({
             document: createMockDocument(),
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
           const children = [2, 3, 4];
@@ -1028,7 +994,6 @@ describe("DomApplicator", () => {
           const events: DomEventMessage[] = [];
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: (msg) => events.push(msg),
           });
 
@@ -1086,7 +1051,6 @@ describe("DomApplicator", () => {
           const events: DomEventMessage[] = [];
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: (msg) => events.push(msg),
           });
 
@@ -1118,7 +1082,6 @@ describe("DomApplicator", () => {
           const events: DomEventMessage[] = [];
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: (msg) => events.push(msg),
             setProp: setDataKeysAsAttributes,
           });
@@ -1150,7 +1113,6 @@ describe("DomApplicator", () => {
           const events: DomEventMessage[] = [];
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: (msg) => events.push(msg),
             setProp: setDataKeysAsAttributes,
           });
@@ -1237,7 +1199,6 @@ describe("DomApplicator", () => {
             const events: DomEventMessage[] = [];
             const applicator = new DomApplicator({
               document: createMockDocument(),
-              runtimeClient: createMockRuntimeClient(),
               onEvent: (msg) => events.push(msg),
               setProp: setDataKeysAsAttributes,
             });
@@ -1446,7 +1407,6 @@ describe("DomApplicator", () => {
           const events: DomEventMessage[] = [];
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: (msg) => events.push(msg),
           });
 
@@ -1475,7 +1435,6 @@ describe("DomApplicator", () => {
           const events: DomEventMessage[] = [];
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: (msg) => events.push(msg),
           });
 
@@ -1519,7 +1478,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -1554,59 +1512,6 @@ describe("DomApplicator", () => {
 
           expect(node.cell).not.toBe(firstHandle);
         });
-
-        it(
-          "keeps a nested pattern binding out of authored properties",
-          () => {
-            const doc = createMockDocument();
-            const applicator = new DomApplicator({
-              document: doc,
-              runtimeClient: createMockRuntimeClient(),
-              onEvent: () => {},
-            });
-
-            applicator.applyBatch({
-              batchId: 1,
-              ops: [
-                { op: "create-element", nodeId: 1, tagName: "section" },
-                { op: "set-piece-boundary", nodeId: 1, cellRef },
-              ],
-            });
-
-            const node = applicator.getNode(1) as
-              & Element
-              & Record<string, unknown>;
-            assertExists(getPieceBoundary(node));
-
-            applicator.applyBatch({
-              batchId: 2,
-              ops: [{ op: "clear-piece-boundary", nodeId: 1 }],
-            });
-            expect(getPieceBoundary(node)).toBe(undefined);
-
-            applicator.applyBatch({
-              batchId: 3,
-              ops: [{
-                op: "set-binding",
-                nodeId: 1,
-                propName: "__commonFabricPieceBoundary",
-                cellRef,
-              }],
-            });
-            expect(getPieceBoundary(node)).toBe(undefined);
-
-            applicator.applyBatch({
-              batchId: 4,
-              ops: [{ op: "set-piece-boundary", nodeId: 1, cellRef }],
-            });
-            assertExists(getPieceBoundary(node));
-            applicator.applyBatch({
-              batchId: 5,
-              ops: [{ op: "remove-node", nodeId: 1 }],
-            });
-            expect(getPieceBoundary(node)).toBe(undefined);
-          },
-        );
       });
 
       describe("batch with rootId", () => {
@@ -1614,7 +1519,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -1633,7 +1537,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -1657,7 +1560,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -1677,7 +1579,6 @@ describe("DomApplicator", () => {
           const doc = createMockDocument();
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
           });
 
@@ -1712,7 +1613,6 @@ describe("DomApplicator", () => {
           const errors: Error[] = [];
           const applicator = new DomApplicator({
             document: doc,
-            runtimeClient: createMockRuntimeClient(),
             onEvent: () => {},
             onError: (err) => errors.push(err),
           });
@@ -1939,164 +1839,6 @@ describe("DomApplicator", () => {
           ).toEqual(["apply-batch", "remove-node", "apply-batch", "dispose"]);
         });
       });
-
-      describe("bindings", () => {
-        it(
-          "requests a custom element update after assigning a CellHandle",
-          async () => {
-            const customElementsDescriptor = Object.getOwnPropertyDescriptor(
-              globalThis,
-              "customElements",
-            );
-            Object.defineProperty(globalThis, "customElements", {
-              configurable: true,
-              value: {
-                whenDefined: () => Promise.resolve(undefined),
-              },
-            });
-
-            const doc = createMockDocument();
-            const applicator = new DomApplicator({
-              document: doc,
-              runtimeClient: createMockRuntimeClient(),
-              onEvent: () => {},
-            });
-
-            applicator.applyBatch({
-              batchId: 1,
-              ops: [{
-                op: "create-element",
-                nodeId: 1,
-                tagName: "cf-cfc-label",
-              }],
-            });
-
-            const node = applicator.getNode(1) as any;
-            const requested: PropertyKey[] = [];
-            node.localName = "cf-cfc-label";
-            node.requestUpdate = (name?: PropertyKey) => {
-              if (name !== undefined) {
-                requested.push(name);
-              }
-            };
-
-            try {
-              applicator.applyBatch({
-                batchId: 2,
-                ops: [{
-                  op: "set-binding",
-                  nodeId: 1,
-                  propName: "value",
-                  cellRef: {
-                    space: "did:key:test",
-                    scope: "space",
-                    id: "of:test",
-                    path: [],
-                  },
-                }],
-              });
-
-              await Promise.resolve();
-
-              expect(node.value.constructor.name).toBe("CellHandle");
-              expect(requested).toStrictEqual(["value"]);
-            } finally {
-              if (customElementsDescriptor) {
-                Object.defineProperty(
-                  globalThis,
-                  "customElements",
-                  customElementsDescriptor,
-                );
-              } else {
-                Reflect.deleteProperty(globalThis, "customElements");
-              }
-            }
-          },
-        );
-      });
-    });
-
-    describe("custom element upgrade", () => {
-      it("requests an update once a bound custom element is defined", async () => {
-        // Two custom elements are bound while neither is defined, and each is
-        // given its recorder at once, as an upgrade would, so that an update
-        // requested at any later point is seen. Defining the first and waiting
-        // for its update is the barrier: had the applicator not waited for the
-        // second's definition, its update would have arrived by then too.
-
-        const customElementsDescriptor = Object.getOwnPropertyDescriptor(
-          globalThis,
-          "customElements",
-        );
-        const tagNames = ["cf-early", "cf-later"];
-        const definitions = new Map(
-          tagNames.map((tagName) => [tagName, Promise.withResolvers<void>()]),
-        );
-        const updates = new Map(
-          tagNames.map((tagName) => [tagName, Promise.withResolvers<void>()]),
-        );
-        Object.defineProperty(globalThis, "customElements", {
-          configurable: true,
-          value: {
-            whenDefined: (tagName: string) => definitions.get(tagName)!.promise,
-          },
-        });
-        try {
-          const applicator = new DomApplicator({
-            document: createMockDocument(),
-            runtimeClient: createMockRuntimeClient(),
-            onEvent: () => {},
-          });
-          applicator.applyBatch({
-            batchId: 1,
-            ops: tagNames.flatMap((tagName, index) => [
-              { op: "create-element", nodeId: index + 1, tagName } as const,
-              {
-                op: "set-binding",
-                nodeId: index + 1,
-                propName: "value",
-                cellRef: {
-                  space: "did:key:test",
-                  scope: "space",
-                  id: `of:${tagName}`,
-                  path: [],
-                },
-              } as const,
-            ]),
-          });
-          const requested: [string, PropertyKey][] = [];
-          tagNames.forEach((tagName, index) => {
-            const node = applicator.getNode(index + 1) as any;
-            node.requestUpdate = (name: PropertyKey) => {
-              requested.push([tagName, name]);
-              updates.get(tagName)!.resolve();
-            };
-          });
-
-          definitions.get("cf-early")!.resolve();
-          await updates.get("cf-early")!.promise;
-
-          expect(requested).toEqual([["cf-early", "value"]]);
-
-          definitions.get("cf-later")!.resolve();
-          await updates.get("cf-later")!.promise;
-
-          expect(requested).toEqual([
-            ["cf-early", "value"],
-            ["cf-later", "value"],
-          ]);
-        } finally {
-          if (customElementsDescriptor) {
-            Object.defineProperty(
-              globalThis,
-              "customElements",
-              customElementsDescriptor,
-            );
-          } else {
-            Reflect.deleteProperty(globalThis, "customElements");
-          }
-        }
-      });
     });
 
     describe("setContainer()", () => {
@@ -2104,7 +1846,6 @@ describe("DomApplicator", () => {
         const doc = createMockDocument();
         const applicator = new DomApplicator({
           document: doc,
-          runtimeClient: createMockRuntimeClient(),
           onEvent: () => {},
         });
 
@@ -2121,7 +1862,6 @@ describe("DomApplicator", () => {
         const doc = createMockDocument();
         const applicator = new DomApplicator({
           document: doc,
-          runtimeClient: createMockRuntimeClient(),
           onEvent: () => {},
         });
 
@@ -2150,7 +1890,6 @@ describe("DomApplicator", () => {
         const events: DomEventMessage[] = [];
         const applicator = new DomApplicator({
           document: doc,
-          runtimeClient: createMockRuntimeClient(),
           onEvent: (msg) => events.push(msg),
         });
 
@@ -2177,7 +1916,6 @@ describe("DomApplicator", () => {
         const events: DomEventMessage[] = [];
         const applicator = new DomApplicator({
           document: doc,
-          runtimeClient: createMockRuntimeClient(),
           onEvent: (msg) => events.push(msg),
         });
         const host = doc.createElement("main") as any;

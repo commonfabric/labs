@@ -67,7 +67,7 @@ export async function serveNative<T>(
 ) {
   const child = new Deno.Command(binary, {
     args: ["--compile-mode", "in-process", config],
-    env: { CF_ROW_SIGNING_SEED_FILE: privateFile },
+    env: { CF_SIGNING_SEED_FILE: privateFile },
     stderr: "piped",
   }).spawn();
   const ready = Promise.withResolvers<string>();

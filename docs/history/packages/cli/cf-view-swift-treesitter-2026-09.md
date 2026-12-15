@@ -9,7 +9,7 @@ reason: "Point-in-time measurements of the shipped cf view Swift parser path."
 
 This report records what the shipped `cf view` Swift path costs, measured
 against the operating maximums in the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md).
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md).
 Swift is the second language on the shared Tree-sitter adapter, and the first
 whose grammar is neither an official Tree-sitter grammar nor distributed on npm
 by its own author. It also records how that grammar was chosen and how well it

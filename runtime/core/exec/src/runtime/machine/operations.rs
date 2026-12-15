@@ -106,7 +106,7 @@ impl Machine<'_, '_, '_> {
 
     fn payload(&mut self, frame: &Frame<'_>, source: ValueId) -> Step<Datum> {
         let data = self.frozen_arg(frame, source)?;
-        self.inspect(&data, true)?;
+        self.inspect(&data, false)?;
         Ok(data)
     }
 
@@ -255,7 +255,7 @@ impl Machine<'_, '_, '_> {
                 Value::Bool(**value == Value::Reason(*reason))
             }
             ToVector { .. } => {
-                self.inspect(&value, true)?;
+                self.inspect(&value, false)?;
                 let Value::Array(values) = &*value.value else {
                     return Err(Failure::invalid_value());
                 };
@@ -305,8 +305,8 @@ impl Machine<'_, '_, '_> {
             return Ok(Value::Bool(left.value == right.value));
         }
         if matches!(op, RefEq { .. } | Distance { .. }) {
-            self.inspect(&left, true)?;
-            self.inspect(&right, true)?;
+            self.inspect(&left, false)?;
+            self.inspect(&right, false)?;
             if let Distance { metric, .. } = op {
                 let left = self.vector(&left.value)?;
                 let right = self.vector(&right.value)?;
@@ -410,7 +410,7 @@ impl Machine<'_, '_, '_> {
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
                 for argument in &arguments {
-                    self.inspect(argument, true)?;
+                    self.inspect(argument, false)?;
                 }
                 if *op == LibraryOpId::UNAVAILABLE {
                     return self.immutable_result(Value::Bool(matches!(
@@ -1048,11 +1048,11 @@ impl Machine<'_, '_, '_> {
         let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
             return Err(Failure::invalid_value());
         };
-        self.inspect(reference, true)?;
+        self.inspect(reference, false)?;
         let mut bindings = bindings.clone();
         for (input, value) in additions {
             let value = self.arg(frame, *value)?;
-            self.inspect(&value, true)?;
+            self.inspect(&value, false)?;
             if bindings.insert(*input, value).is_some() {
                 return Err(Failure::invalid_value());
             }
@@ -1117,8 +1117,8 @@ impl Machine<'_, '_, '_> {
     /// Ranks authorized keys using the exact text or vector search library.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn search_ranks(&mut self, keys: &Datum, target: &Datum, spec: &SearchSpec) -> Step<Slot> {
-        self.inspect(keys, true)?;
-        self.inspect(target, true)?;
+        self.inspect(keys, false)?;
+        self.inspect(target, false)?;
         self.branch_on()?;
         let Value::Array(keys) = &*keys.value else {
             return Err(Failure::invalid_value());

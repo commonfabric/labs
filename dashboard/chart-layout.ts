@@ -1,3 +1,4 @@
+import { TILE_WIDTH } from "./board-fit.ts";
 import { TRUST_COLS } from "./ci-trust-layout.ts";
 import { statusDotRules } from "./status-dot.ts";
 
@@ -6,7 +7,7 @@ export const CHART_BOTTOM_INSET = 2;
 const CELL_GRID_GAP = 1;
 const CELL_GRID_MAX_SIZE = 7.5;
 export const DASHBOARD_GRID_RULE =
-  `.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;margin-bottom:12px}`;
+  `.grid{display:grid;grid-auto-columns:${TILE_WIDTH}px;grid-auto-rows:1fr;justify-content:center;gap:12px;margin-bottom:12px}`;
 export const TILE_BOX_RULE =
   `.tile{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:14px 16px;position:relative;isolation:isolate;overflow:hidden}`;
 export const BOTTOM_CHART_RULES =

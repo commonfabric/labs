@@ -9,7 +9,7 @@ counted. Review it with knowledge of the server and its deployment.
 ## Scope
 
 The server host runs in its own Rust process (D15). The `serve` entry
-point of `cf-row` starts the host in `runtime/core/server/` (D35).
+point of `cf` starts the host in `runtime/core/server/` (D35).
 It carries bytes and decides scheduling. It holds no
 meaning: it parses no row, evaluates no function, and makes no label
 decision. The compiler it runs is a function of bytes (PLAN-90), and the
@@ -188,7 +188,7 @@ what the server's own process relies on.
   return the same bytes (PLAN-3). For an isolated compile, the server
   starts the executable returned by `std::env::current_exe()` at its hidden
   `compile-worker` entry point. This keeps both entry points on one build
-  of `cf-row`. The child reads the bundle and options from its standard
+  of `cf`. The child reads the bundle and options from its standard
   input and writes the result to its standard output, each in the encoding
   the `abi` crate defines. It is started with an empty environment and
   with no open file or socket apart from those two, and on the platforms
@@ -329,18 +329,18 @@ relies on are taken outside the code they measure:
 
   | Setting | Environment override | Meaning |
   | --- | --- | --- |
-  | `listen`, `data_dir` | `CF_ROW_LISTEN`, `CF_ROW_DATA_DIR` | Listener (default `127.0.0.1:8090`) and private deployment directory |
-  | `signing_seed_file`, `server` | `CF_ROW_SIGNING_SEED_FILE`, `CF_ROW_SERVER_DID` | Path to the required signing seed and optional check on its DID |
-  | `static_dir` | `CF_ROW_STATIC_DIR` | Browser files, by default the deployment's `public` directory |
-  | `dev_origins`, `dev_reload` | `CF_ROW_DEV_ORIGINS`, `CF_ROW_DEV_RELOAD` | Additional origins for a loopback listener (default empty) and manifest reload (default off) |
-  | `authority` | `CF_ROW_AUTHORITY` | Public authority when a proxy terminates TLS, otherwise the authority clients reach directly |
-  | `features`, `features.offers`, `features.requires` | `CF_ROW_FEATURES`, `CF_ROW_OFFERS`, `CF_ROW_REQUIRES` | Feature policy and the two lists in the signed description |
-  | `creation`, `creation_file` | `CF_ROW_CREATION`, `CF_ROW_CREATION_FILE` | Inline creation policy or, if absent, its file (default `creation.json` under the data directory). It bounds creation without granting membership. |
+  | `listen`, `data_dir` | `CF_LISTEN`, `CF_DATA_DIR` | Listener (default `127.0.0.1:8090`) and private deployment directory |
+  | `signing_seed_file`, `server` | `CF_SIGNING_SEED_FILE`, `CF_SERVER_DID` | Path to the required signing seed and optional check on its DID |
+  | `static_dir` | `CF_STATIC_DIR` | Browser files, by default the deployment's `public` directory |
+  | `dev_origins`, `dev_reload` | `CF_DEV_ORIGINS`, `CF_DEV_RELOAD` | Additional origins for a loopback listener (default empty) and manifest reload (default off) |
+  | `authority` | `CF_AUTHORITY` | Public authority when a proxy terminates TLS, otherwise the authority clients reach directly |
+  | `features`, `features.offers`, `features.requires` | `CF_FEATURES`, `CF_OFFERS`, `CF_REQUIRES` | Feature policy and the two lists in the signed description |
+  | `creation`, `creation_file` | `CF_CREATION`, `CF_CREATION_FILE` | Inline creation policy or, if absent, its file (default `creation.json` under the data directory). It bounds creation without granting membership. |
 
   Lists and objects use JSON. Session limits, lifetimes, rates and compile
-  settings use `CF_ROW_` followed by the uppercase setting path with dots
-  replaced by underscores, such as `CF_ROW_MAX_SESSIONS`,
-  `CF_ROW_COMPILE_MODE` and `CF_ROW_COMPILE_LIMITS_MAX_MODULES`.
+  settings use `CF_` followed by the uppercase setting path with dots
+  replaced by underscores, such as `CF_MAX_SESSIONS`,
+  `CF_COMPILE_MODE` and `CF_COMPILE_LIMITS_MAX_MODULES`.
   An experimental setting is registered in
   [the registry of experimental options](../../development/EXPERIMENTAL_OPTIONS.md).
 - **SERVER-43.** On disk the server keeps the directory and one database

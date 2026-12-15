@@ -141,7 +141,7 @@ result.duration        // total wall-clock duration of the diagnosis
 
 High `busyTime` with empty `nonIdempotent`/`cycles` means broad fan-out, not a
 true loop — see [Debugging Settle Waves](settle-wave-investigation.md). Full
-guide: [Non-Idempotent Detection](non-idempotent-detection.md). The same call
+guide: [Non-Idempotent Detection](../../history/development/debugging/non-idempotent-detection.md). The same call
 is available via IPC: `await commonfabric.rt.detectNonIdempotent(5000)`.
 
 ### Handler does nothing?

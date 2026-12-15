@@ -121,6 +121,22 @@ impl Frame {
         }
     }
 
+    /// Effect-only instructions do not consume SSA IDs.
+    pub(super) fn definition(&self, value: ValueId) -> Option<&Operation> {
+        let index = value.0 as usize;
+        if index < self.block.parameters.len() {
+            return None;
+        }
+        let offset = self.types.len().checked_sub(index + 1)?;
+        self.block
+            .instructions
+            .iter()
+            .rev()
+            .filter(|i| i.result.is_some())
+            .nth(offset)
+            .map(|i| &i.operation)
+    }
+
     pub fn site(&self) -> InstructionSite {
         InstructionSite {
             function: self.id,
@@ -1343,7 +1359,9 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn branch_frame(&mut self, f: &Frame, index: u32) -> Result<Frame> {
         self.graph.budget.charge(
             &f.file,
-            64 * (f.env.len() + f.types.len() + f.branch.len() + 1),
+            64 * (f.env.len() + f.branch.len() + 1)
+                // Each forwarded value copies two type IDs and one arm argument.
+                + f.types.len() * (2 * size_of::<TypeId>() + size_of::<ValueId>()),
         )?;
         let mut inner = Frame {
             file: f.file.clone(),

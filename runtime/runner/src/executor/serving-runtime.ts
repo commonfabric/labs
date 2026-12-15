@@ -7,6 +7,10 @@
  * host with it serves its spaces the way a deployment does.
  */
 
+import {
+  parseSeededSpaceHosts,
+  type SeededSpaceHosts,
+} from "./seeded-space-hosts.ts";
 import type { MemorySpace, Signer } from "@commonfabric/memory/interface";
 import type { ClientBuild } from "@commonfabric/memory/v2/client-info";
 import {
@@ -50,6 +54,16 @@ export type ServingRuntimeFactoryOptions = {
 
   /** Signs the serving sessions' `session.open`; the host's service identity. */
   identity: Signer;
+
+  /**
+   * The spaces at a host the launch names, each with that host
+   * (`SERVER_EXECUTION_SPACE_HOSTS`), which every serving runtime's storage
+   * manager seeds its `spaceHostMap` with (serving-loop.md §2, "A space at a
+   * host the launch names"). The factory holds each entry to the setting's
+   * own rules (`parseSeededSpaceHosts()`), since the runtime signs its
+   * sessions there with its own key.
+   */
+  spaceHostMap?: SeededSpaceHosts;
 
   /** The patterns and compile base, the serving runtimes' `apiUrl`. */
   apiUrl: URL;
@@ -126,6 +140,16 @@ export function servingRuntimeFactory(
     moduleByteCache: options.moduleByteCache,
     compileTurns: options.compileClaims ?? new CompileTurns(),
   };
+  const seeded = parseSeededSpaceHosts(
+    Object.entries(options.spaceHostMap ?? {}).map(([space, host]) =>
+      `${space}=${host}`
+    ),
+  );
+  if (seeded !== undefined && "refused" in seeded) {
+    throw new Error(
+      `the serving runtimes' space hosts are refused: ${seeded.refused}`,
+    );
+  }
   return (space, context) => {
     const storageManager = LoopbackStorageManager.connect(options.server, {
       as: options.identity,
@@ -139,6 +163,7 @@ export function servingRuntimeFactory(
         ? {}
         : { foreignScopedReadGrant: context.foreignScopedReadGrant }),
       ...(context.route === undefined ? {} : { route: context.route }),
+      ...(seeded === undefined ? {} : { spaceHostMap: seeded.hosts }),
     });
     // Installed ahead of the runtime, so no read this factory could ever
     // perform reaches the session.

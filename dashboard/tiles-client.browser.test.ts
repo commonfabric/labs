@@ -4,10 +4,11 @@ import { reconcileTiles } from "./tiles-client.ts";
 import type { TileView } from "./types.ts";
 import { test } from "@commonfabric/test-support/test";
 
-function rendering(...tiles: [string, TileView][]): HTMLElement[] {
+function rendering(...tiles: [string, TileView, number?][]): HTMLElement[] {
   const template = document.createElement("template");
-  template.innerHTML = tiles.map(([label, view]) => renderTile(label, view))
-    .join("");
+  template.innerHTML = tiles.map(([label, view, copy]) =>
+    renderTile(label, view, copy)
+  ).join("");
   return [...template.content.children] as HTMLElement[];
 }
 
@@ -26,10 +27,10 @@ function withBoard(
   }
 }
 
-// Rows as the recent commits tile renders them, each titled with the same pull
-// request number, which its title and arrow both link to.
+// A scrolling list of rows like the recent commits tile's, each titled with the
+// same pull request number, which its title and arrow both link to.
 function runRows(titles: string[]): string {
-  return `<div class="evscroll" data-focus-key="commits" style="height:40px;overflow:auto">${
+  return `<div class="tile-detail-list" data-focus-key="commits" style="height:40px;overflow:auto">${
     titles.map((title) =>
       `<div class="ev" style="height:30px"><span class="evtxt"><a data-focus-key="title-${title}-0" href="https://example.com/${title}">${title} </a><a class="pr" data-focus-key="title-${title}-1" href="https://github.com/o/r/pull/1">(#1)</a></span><a class="evarrow" data-focus-key="pr-arrow-${title}" href="https://github.com/o/r/pull/1">↗</a></div>`
     ).join("")
@@ -59,6 +60,36 @@ test("an update keeps an unchanged tile's element and replaces a changed tile wh
     expect(nextLoom.querySelector(".big")?.textContent).toBe("failure");
     expect(nextDau).toBe(dau);
   });
+});
+
+test("an update keeps each copy of a tile as its own element", () => {
+  const copies = (value: string) =>
+    rendering(
+      ...[0, 1, 2].map((copy): [string, TileView, number] => [
+        "your metric here",
+        { status: "unknown", value },
+        copy,
+      ]),
+    );
+  const container = document.createElement("div");
+  container.append(...copies("—"));
+  document.body.append(container);
+  try {
+    const before = [...container.children];
+    reconcileTiles(container, copies("—"));
+    expect([...container.children]).toEqual(before);
+    reconcileTiles(container, copies("42"));
+    expect(container.children).toHaveLength(3);
+    for (const [index, tile] of [...container.children].entries()) {
+      expect(tile).not.toBe(before[index]);
+      expect(tile.querySelector(".big")?.textContent).toBe("42");
+    }
+    reconcileTiles(container, copies("42").slice(0, 1));
+    expect(container.children).toHaveLength(1);
+    expect(container.children[0].hasAttribute("data-tile-copy")).toBe(false);
+  } finally {
+    container.remove();
+  }
 });
 
 test("an update adds, removes and reorders tiles by label, keeping the elements of tiles it keeps", () => {
@@ -91,7 +122,7 @@ test("an update keeps focus and scroll position in a tile when a tile before it 
   ], (container) => {
     container.querySelector<HTMLElement>('[data-focus-key="pr-arrow-a"]')
       ?.focus({ preventScroll: true });
-    container.querySelector(".evscroll")!.scrollTop = 25;
+    container.querySelector(".tile-detail-list")!.scrollTop = 25;
     reconcileTiles(
       container,
       rendering([
@@ -101,7 +132,7 @@ test("an update keeps focus and scroll position in a tile when a tile before it 
     );
     expect(container.children).toHaveLength(1);
     expect(container.children[0].className).toBe("tile warn");
-    expect(container.querySelector(".evscroll")?.scrollTop).toBe(25);
+    expect(container.querySelector(".tile-detail-list")?.scrollTop).toBe(25);
     expect(document.activeElement).toBe(
       container.querySelector('[data-focus-key="pr-arrow-a"]'),
     );
@@ -234,7 +265,7 @@ test("an update keeps the scroll position of a replaced tile's list", () => {
     "recent commits",
     { status: "good", extra: runRows(["c", "b", "a"]) },
   ]], (container) => {
-    container.querySelector(".evscroll")!.scrollTop = 25;
+    container.querySelector(".tile-detail-list")!.scrollTop = 25;
     reconcileTiles(
       container,
       rendering([
@@ -243,6 +274,6 @@ test("an update keeps the scroll position of a replaced tile's list", () => {
       ]),
     );
     expect(container.children[0].className).toBe("tile warn");
-    expect(container.querySelector(".evscroll")?.scrollTop).toBe(25);
+    expect(container.querySelector(".tile-detail-list")?.scrollTop).toBe(25);
   });
 });

@@ -425,7 +425,7 @@ pub(crate) fn string(r: &mut Reader) -> Result<String> {
 }
 
 pub(crate) fn write_string(w: &mut Writer, value: &str) -> Result<()> {
-    if value.is_empty() || value.len() > 4 * 32_768 {
+    if value.is_empty() || value.len() > 3 * crate::MAX_STRING_UNITS {
         return Err(Error::Arguments);
     }
     w.text(&value.encode_utf16().collect::<Vec<_>>())

@@ -8,7 +8,6 @@ use crate::{Fault, Fuel, value::ScalarValue};
 use super::{Data, Result, text};
 
 const MAX_INPUT_UNITS: usize = 4096;
-const MAX_OUTPUT_UNITS: usize = 32768;
 
 enum Form {
     Nfc,
@@ -61,7 +60,7 @@ impl Form {
 }
 
 fn append(output: &mut Vec<u16>, units: &[u16], fuel: &mut Fuel) -> Result<()> {
-    if output.len() + units.len() > MAX_OUTPUT_UNITS {
+    if output.len() + units.len() > crate::text::MAX_STRING_UNITS {
         return Err(Fault::Range.into());
     }
     fuel.charge((units.len() * 2) as u64)?;

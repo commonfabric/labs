@@ -393,7 +393,7 @@ const processed = computed(() => items.map(expensive));
 ```
 
 If the UI churns or never settles, that's not a tuning problem — see
-[non-idempotent-detection](../non-idempotent-detection.md).
+[non-idempotent-detection](../../../history/development/debugging/non-idempotent-detection.md).
 
 ## See Also
 

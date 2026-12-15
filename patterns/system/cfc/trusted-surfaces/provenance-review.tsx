@@ -1,45 +1,39 @@
+// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
+
+/** Trusted Provenance Review Surface with a signed action for each protected write. */
+
 import {
-  computed,
+  type Default,
   handler,
-  NAME,
   pattern,
-  Stream,
+  type PatternState,
   type TrustedActionWriteWithIntegrity,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+  type Verb,
+} from "@commonfabric/pattern-language";
 
+import type { Click } from "./click.ts";
+
+/** Identity of the reviewed surface. */
 export const TRUSTED_PROVENANCE_REVIEW_SURFACE =
   "TrustedProvenanceReviewSurface";
+
+/** Evidence that the disclosure was rendered. */
 export const TRUSTED_PROVENANCE_RENDERED_EVIDENCE =
   "TrustedProvenanceRenderedEvidence";
 
+/** Action signed for `reviewProvenance`. */
 const REVIEW_PROVENANCE_ACTION = "TrustedReviewProvenance";
 
-export const reviewTrustedProvenance = handler<
-  void,
-  {
-    provenanceText: Writable<string>;
-    reviewedProvenance: Writable<string>;
-  }
->((_, { provenanceText, reviewedProvenance }) => {
-  const provenance = provenanceText.get().trim();
-  reviewedProvenance.set(
-    provenance ? `Reviewed provenance: ${provenance}` : "",
-  );
-});
+/** Inputs and stored results for Trusted Provenance Review Surface. */
+export type TrustedProvenanceReviewSurfaceInput = {
+  /** Provenance text shown for review. */
+  provenanceText: Default<string, "">;
 
-export interface TrustedProvenanceReviewSurfaceInput {
-  provenanceText: Writable<string>;
-  reviewedProvenance: Writable<string>;
-}
-
-export interface TrustedProvenanceReviewSurfaceOutput {
-  [NAME]: string;
-  [UI]: VNode;
+  /** Snapshot committed by `reviewProvenance`. */
   reviewedProvenance: TrustedActionWriteWithIntegrity<
-    string,
+    Default<string, "">,
     typeof reviewTrustedProvenance,
     typeof REVIEW_PROVENANCE_ACTION,
     typeof TRUSTED_PROVENANCE_REVIEW_SURFACE,
@@ -48,57 +42,54 @@ export interface TrustedProvenanceReviewSurfaceOutput {
       typeof TRUSTED_PROVENANCE_RENDERED_EVIDENCE,
     ]
   >;
-  reviewProvenance: Stream<void>;
-}
+};
 
-export const TrustedProvenanceReviewSurface = pattern<
-  TrustedProvenanceReviewSurfaceInput,
-  TrustedProvenanceReviewSurfaceOutput
->(({ provenanceText, reviewedProvenance }) => {
-  const reviewProvenance = reviewTrustedProvenance({
-    provenanceText,
-    reviewedProvenance,
-  });
+/** Records the provenance shown to the reviewer. */
+export const reviewTrustedProvenance: (
+  state: TrustedProvenanceReviewSurfaceInput,
+) => Verb<Click> = handler<Click, TrustedProvenanceReviewSurfaceInput>(
+  (_, s) => {
+    const provenance = s.provenanceText.trim();
+    s.reviewedProvenance = provenance !== ""
+      ? `Reviewed provenance: ${provenance}`
+      : "";
+  },
+);
 
-  return {
-    [NAME]: computed(() => "Trusted Provenance Review Surface"),
-    [UI]: (
-      <cf-card
-        id="trusted-provenance-review-surface"
-        data-ui-pattern={TRUSTED_PROVENANCE_REVIEW_SURFACE}
-        data-ui-event-integrity={`${TRUSTED_PROVENANCE_REVIEW_SURFACE} ${TRUSTED_PROVENANCE_RENDERED_EVIDENCE}`}
-      >
-        <cf-vstack slot="content" gap="3">
-          <cf-heading level={3}>Trusted provenance review</cf-heading>
-          <cf-card data-ui-disclosure-kind="trusted-provenance-review-disclosure">
-            <cf-vstack slot="content" gap="1">
-              <cf-label>
-                Review the provenance disclosure before reusing the content.
-              </cf-label>
-            </cf-vstack>
-          </cf-card>
-          <cf-label id="trusted-provenance-rendered">
-            {TRUSTED_PROVENANCE_RENDERED_EVIDENCE}
-          </cf-label>
-          <cf-label>{provenanceText}</cf-label>
-          <cf-button
-            data-ui-action={REVIEW_PROVENANCE_ACTION}
-            onClick={reviewProvenance}
-          >
-            Accept provenance
-          </cf-button>
-          <cf-card>
-            <cf-vstack slot="content" gap="2">
-              <cf-label>Reviewed provenance result</cf-label>
-              <div id="trusted-provenance-reviewed">
-                {reviewedProvenance}
-              </div>
-            </cf-vstack>
-          </cf-card>
-        </cf-vstack>
-      </cf-card>
-    ),
-    reviewedProvenance,
-    reviewProvenance,
-  };
-});
+/** Renders the disclosure and controls for Trusted Provenance Review Surface. */
+export const TrustedProvenanceReviewSurface = pattern((
+  s: PatternState<TrustedProvenanceReviewSurfaceInput>,
+) => ({
+  name: "Trusted Provenance Review Surface",
+  reviewProvenance: reviewTrustedProvenance(s),
+  reviewedProvenance: s.reviewedProvenance,
+  [UI]: (
+    <cf-card id="trusted-provenance-review-surface">
+      <cf-vstack slot="content" gap="3">
+        <h3>Trusted provenance review</h3>
+        <cf-card className="trusted-provenance-review-disclosure">
+          <cf-vstack slot="content" gap="1">
+            <span>
+              Review the provenance disclosure before reusing the content.
+            </span>
+          </cf-vstack>
+        </cf-card>
+        <span id="trusted-provenance-rendered">
+          {TRUSTED_PROVENANCE_RENDERED_EVIDENCE}
+        </span>
+        <span>{s.provenanceText}</span>
+        <cf-button onClick={reviewTrustedProvenance(s)}>
+          Accept provenance
+        </cf-button>
+        <cf-card>
+          <cf-vstack slot="content" gap="2">
+            <span>Reviewed provenance result</span>
+            <div id="trusted-provenance-reviewed">
+              {s.reviewedProvenance}
+            </div>
+          </cf-vstack>
+        </cf-card>
+      </cf-vstack>
+    </cf-card>
+  ),
+}));

@@ -144,8 +144,9 @@ export const assignSlugToolDescriptor: HarnessToolDescriptor = {
  * reading it: the slug's document is absent, holds no usable redirect, or
  * redirects to something that is not a piece, and a name only ever competes
  * with a piece. `in-use` is equally positive the other way — the name
- * resolves to a collection, which is a thing a person opens, so assigning
- * over it would take the address away from whoever holds it.
+ * resolves to a collection, or to a piece in another space, either of which
+ * is a thing a person opens, so assigning over it would take the address
+ * away from whoever holds it.
  *
  * `unknown` is a failure to establish anything: a storage error, a sync that
  * never landed, a lost connection. `invalid` sits there too — the slug was
@@ -170,6 +171,7 @@ const SLUG_CODE_STATES: Readonly<
   "not-piece": "free",
   "inside-piece": "in-use",
   "missing-member": "in-use",
+  "other-space": "in-use",
 };
 
 /**

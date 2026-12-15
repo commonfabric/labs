@@ -66,19 +66,7 @@ const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
 // Aliases that are declared without any in-scope import on purpose. Each key is
 // `${configPath}\t${alias}` (configPath repo-relative, forward slashes); the
 // value is the reason, surfaced when the allowlist is reported.
-export const ALLOWLIST: ReadonlyMap<string, string> = new Map([
-  // Declared to pin one version of a package that only reaches the tree
-  // transitively (through @arizeai/openinference-vercel). tasks/
-  // check-single-copy-deps.ts requires it to resolve to a single copy, because
-  // that copy defines the span attribute names the OpenInference processor
-  // writes and reads back; the direct declaration is how the version is held to
-  // one. No toolshed source imports it by name.
-  [
-    "runtime/toolshed/deno.jsonc\t@arizeai/openinference-semantic-conventions",
-    "pinned for check-single-copy-deps; reaches the tree only via " +
-    "@arizeai/openinference-vercel",
-  ],
-]);
+export const ALLOWLIST: ReadonlyMap<string, string> = new Map();
 
 // Directories the walk fallback skips. This list is only reached off a git
 // working tree, where there are no tracked paths to read; it names the trees

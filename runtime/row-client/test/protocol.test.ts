@@ -232,7 +232,7 @@ describe("protocol", () => {
       tag: 255,
     });
     expect(() => decodeMessage(corrupt(22, 255))).toThrow("Truncated frame");
-    expect(() => decodeMessage(corrupt(27, 255))).toThrow(
+    expect(() => decodeMessage(corrupt(28, 255))).toThrow(
       "Oversized text field",
     );
     expect(() => decodeClientMessage(stream)).toThrow("Expected a client");
