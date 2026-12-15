@@ -354,6 +354,10 @@ impl Harness {
         if let Some(refusal) = unlabeled_entry(&profile) {
             return Err(configuration(refusal));
         }
+        // A profile that names a child profile wider than itself is refused
+        // here, before a provider opens, and not at the `delegate` call
+        // (AGENT-39).
+        crate::child::check_profiles(setup.profiles.as_ref(), &profile).map_err(configuration)?;
         let digests = digests(&profile);
         let assembled = self
             .assemble(

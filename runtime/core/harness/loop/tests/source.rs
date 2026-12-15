@@ -160,10 +160,13 @@ fn t_agent_1_the_source_holds_no_tool_name() {
         "number",
         "integer",
     ];
+    // The fields of a profile that the refusal of a child profile wider
+    // than its parent names (AGENT-39).
+    const PROFILE_FIELDS: &[&str] = &["mounts", "enforcement"];
     // The members of a value the session holds for a withheld outcome, and
     // the target the crate is empty on.
     const OTHER: &[&str] = &["view", "referents", "wasm32"];
-    let lists = [INPUT_MEMBERS, SCHEMA_WORDS, OTHER];
+    let lists = [INPUT_MEMBERS, SCHEMA_WORDS, PROFILE_FIELDS, OTHER];
 
     let mut found: Vec<String> = Vec::new();
     for (_, text) in sources("loop") {

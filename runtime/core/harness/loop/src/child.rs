@@ -1,13 +1,13 @@
 //! Child runs: the one turn of a session of its own, started by a
 //! `delegate` call (AGENT-39 to AGENT-43, AGENT-55).
 
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 use harness_records::{
     Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode, EventBody,
-    HandleSource, LoopClass, ModelView, ParentRef, ProfileChoice, ProfileName, ProfileOwed,
-    PromptPart, PromptRole, RunOutcome, SessionId, SnapshotProfile, Span, Subject, ToolDescriptor,
-    ToolOutcome, Verdict,
+    HandleSource, LoopClass, ModelView, ParentRef, Profile, ProfileChoice, ProfileName,
+    ProfileOwed, PromptPart, PromptRole, RunOutcome, SessionId, SnapshotProfile, Span, Subject,
+    ToolDescriptor, ToolOutcome, Verdict,
     event::{ChildCompleted, ChildStarted},
     run::ChildRecord,
 };
@@ -15,6 +15,7 @@ use harness_store::digest_bytes;
 
 use crate::{
     calls::{Head, Performed, Prepared, Shown},
+    config::Profiles,
     failure::{self, Step, Stop},
     handles::Handles,
     labels,
@@ -67,38 +68,119 @@ fn rank(mode: EnforcementMode) -> u8 {
     }
 }
 
-/// Whether a child's limits, mounts, and mode are no wider than its
-/// parent's, and its working directory is inside its own mounts (AGENT-39).
-fn no_wider(child: &SnapshotProfile, parent: &SnapshotProfile) -> bool {
+/// The field of a child's profile at which its limits, its mounts, or its
+/// enforcement mode are wider than its parent's, or `None` where none is
+/// (AGENT-39).
+fn wider<S, T>(child: &Profile<S>, parent: &Profile<T>) -> Option<&'static str> {
     let (limits, bound) = (&child.limits, &parent.limits);
-    let context = bound
+    let counted = [
+        (
+            "limits.model_requests",
+            limits.model_requests,
+            bound.model_requests,
+        ),
+        ("limits.tool_calls", limits.tool_calls, bound.tool_calls),
+        ("limits.elapsed_ms", limits.elapsed_ms, bound.elapsed_ms),
+        (
+            "limits.output_bytes",
+            limits.output_bytes,
+            bound.output_bytes,
+        ),
+    ];
+    if let Some((field, ..)) = counted.iter().find(|(_, limit, bound)| limit > bound) {
+        return Some(field);
+    }
+    // A limit the parent states and the child does not is wider: the child
+    // would run without it.
+    if bound
         .context_tokens
-        .is_none_or(|bound| limits.context_tokens.is_some_and(|limit| limit <= bound));
-    let cost = bound.cost.as_ref().is_none_or(|bound| {
+        .is_some_and(|bound| limits.context_tokens.is_none_or(|limit| limit > bound))
+    {
+        return Some("limits.context_tokens");
+    }
+    if bound.cost.as_ref().is_some_and(|bound| {
         limits
             .cost
             .as_ref()
-            .is_some_and(|limit| limit.currency == bound.currency && limit.amount <= bound.amount)
-    });
-    let mounts = child.mounts.iter().all(|mount| {
+            .is_none_or(|limit| limit.currency != bound.currency || limit.amount > bound.amount)
+    }) {
+        return Some("limits.cost");
+    }
+    // Each of the child's mounts is a part of one of its parent's, and is
+    // writable only where that one is.
+    let mounted = child.mounts.iter().all(|mount| {
         parent.mounts.iter().any(|held| {
             Path::new(&mount.source).starts_with(&held.source) && (held.writable || !mount.writable)
         })
     });
-    let directory = child.mounts.is_empty()
-        || child
+    if !mounted {
+        return Some("mounts");
+    }
+    if rank(child.enforcement) < rank(parent.enforcement) {
+        return Some("enforcement");
+    }
+    None
+}
+
+/// Whether a profile's working directory is inside its own mounts. A
+/// profile with no mount has no root to be outside of (RUN-14, AH-CONT-6).
+fn inside_mounts<S>(profile: &Profile<S>) -> bool {
+    profile.mounts.is_empty()
+        || profile
             .mounts
             .iter()
-            .any(|mount| Path::new(&child.working_directory).starts_with(&mount.target));
-    limits.model_requests <= bound.model_requests
-        && limits.tool_calls <= bound.tool_calls
-        && limits.elapsed_ms <= bound.elapsed_ms
-        && limits.output_bytes <= bound.output_bytes
-        && context
-        && cost
-        && mounts
-        && directory
-        && rank(child.enforcement) >= rank(parent.enforcement)
+            .any(|mount| Path::new(&profile.working_directory).starts_with(&mount.target))
+}
+
+/// Checks a profile that a session is opened from, and every child profile
+/// it names and those name in turn: each working directory is inside its
+/// profile's mounts, and no child profile is wider than the profile that
+/// names it (AGENT-39, RUN-14). The error states the field at fault. A name
+/// the configuration does not hold is left to the `delegate` call that names
+/// it.
+pub(crate) fn check_profiles(profiles: &dyn Profiles, profile: &Profile) -> Result<(), String> {
+    if !inside_mounts(profile) {
+        return Err(
+            "The profile's working directory is outside its mounts, at `working_directory`.".into(),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    let mut next = Vec::new();
+    check_children(profiles, profile, &mut seen, &mut next)?;
+    while let Some(parent) = next.pop() {
+        check_children(profiles, &parent, &mut seen, &mut next)?;
+    }
+    Ok(())
+}
+
+/// Checks the child profiles `parent` names against it, and adds to `next`
+/// each that `seen` does not hold.
+fn check_children(
+    profiles: &dyn Profiles,
+    parent: &Profile,
+    seen: &mut BTreeSet<ProfileName>,
+    next: &mut Vec<Profile>,
+) -> Result<(), String> {
+    for name in &parent.child_profiles {
+        let Some(child) = profiles.profile(name) else {
+            continue;
+        };
+        if let Some(field) = wider(&child, parent) {
+            return Err(format!(
+                "The child profile `{name}` is wider than the profile that names it, at `{field}`."
+            ));
+        }
+        if !inside_mounts(&child) {
+            return Err(format!(
+                "The child profile `{name}` has its working directory outside its mounts, at \
+                 `working_directory`."
+            ));
+        }
+        if seen.insert(name.clone()) {
+            next.push(child);
+        }
+    }
+    Ok(())
 }
 
 impl Run {
@@ -180,16 +262,6 @@ impl Run {
                 if !allowed && enforcing(mode) {
                     return Ok(Err(Shown::refused(LoopClass::Ceiling.into(), NOT_WITHIN)));
                 }
-            }
-            if !no_wider(&child, &parent) && enforcing(mode) {
-                prepared.decisions.push(Decision {
-                    check: harness_records::Check::Ceiling,
-                    subject: subject(),
-                    verdict: Verdict::Refused,
-                    class: Some(Class::configuration()),
-                    raw: None,
-                });
-                return Ok(Err(Shown::refused(Class::configuration(), NOT_WITHIN)));
             }
             // A handle whose referent is above the child's ceiling is
             // refused, and the child holds the others.
@@ -423,8 +495,9 @@ impl Run {
             return Err(Stop::Cancel);
         }
 
-        // The return is checked against the schema the child's profile
-        // states for it, whatever the child's own run checked (AGENT-42).
+        // The return is checked against the schema of the result the
+        // child's profile says its run owes (AGENT-15), whatever the child's
+        // own run checked (AGENT-42).
         let schema = stored
             .snapshot
             .profile

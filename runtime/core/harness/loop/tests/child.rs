@@ -8,12 +8,14 @@ mod support;
 use commonfabric_core_kernel as kernel;
 use harness_loop::{ContextItem, ModelResponse, RequestedCall, TurnStart};
 use harness_records::{
-    Check, Class, Disposition, EnforcementMode, EventBody, EventKind, FieldReferent, HandleSource,
-    Label, LimitName, LoopTool, Profile, ProfileOwed, PromptRole, Referent, RunOutcome, SessionId,
-    Span, Subject, TerminalState, ToolEffect, ToolName, Usage, Verdict,
+    Boundary, Check, Class, CostLimit, Disposition, EnforcementMode, EventBody, EventKind,
+    FieldReferent, HandleSource, Label, LimitName, LoopTool, Mount, Profile, ProfileOwed,
+    PromptRole, Referent, RunOutcome, SessionId, Span, Subject, TerminalState, ToolEffect,
+    ToolName, Usage, Verdict,
     usage::{CostTotal, Money, TokenCounts},
 };
 use serde_json::json;
+use std::sync::atomic::Ordering;
 use support::*;
 
 /// The parent's profile: it may delegate to the profile `helper`.
@@ -161,13 +163,7 @@ async fn agent_39_a_child_shares_no_provider_instance_and_works_in_its_profiles_
         .await;
 
     // The factory was asked for a provider for each session.
-    assert_eq!(
-        world
-            .kit
-            .instances
-            .load(std::sync::atomic::Ordering::SeqCst),
-        2
-    );
+    assert_eq!(world.kit.instances.load(Ordering::SeqCst), 2);
     let openings = world.kit.openings.lock().unwrap().clone();
     assert_eq!(openings.len(), 2);
     assert_eq!(
@@ -333,91 +329,194 @@ async fn t_agent_10_a_child_whose_ceiling_is_not_within_its_parents_is_not_start
         }
     );
     assert!(child_requests(&world).is_empty());
-    assert_eq!(
-        world
-            .kit
-            .instances
-            .load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+    assert_eq!(world.kit.instances.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn agent_39_a_child_is_not_started_from_a_profile_its_parent_does_not_name_or_a_wider_one() {
-    // A profile the configuration holds and the parent's profile does not
-    // name.
+async fn agent_39_a_child_is_not_started_from_a_profile_its_parent_does_not_name() {
+    // The configuration holds `helper`, and the parent's profile does not
+    // name it.
     let mut unnamed = parent();
     unnamed.child_profiles = Vec::new();
-    // A profile whose limit is wider than its parent's.
-    let mut wider = helper(&["peek"]);
-    wider.limits.tool_calls = 51;
-    // A profile whose working directory is outside its own mounts.
-    let mut outside = helper(&["peek"]);
-    outside.mounts = vec![harness_records::profile::Mount {
-        source: "/data".into(),
-        target: "/mnt".into(),
-        writable: false,
+    let world = world(unnamed, helper(&["peek"]), kit_tools());
+    world
+        .script
+        .push([delegate("count the files"), says("done")]);
+    let session = world.open("one").await;
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(
+        world.outcomes(&session)[0].record.outcome.disposition,
+        Disposition::Failed {
+            class: Class::not_found(),
+            correctable: true,
+        }
+    );
+    assert!(child_requests(&world).is_empty());
+}
+
+/// A mount of `source` at `target`.
+fn mount(source: &str, target: &str, writable: bool) -> Mount {
+    Mount {
+        source: source.into(),
+        target: target.into(),
+        writable,
         label: None,
-    }];
-    let mut mounted = parent();
-    mounted.mounts = vec![harness_records::profile::Mount {
-        source: "/data".into(),
-        target: "/data".into(),
-        writable: false,
-        label: None,
-    }];
-    mounted.working_directory = "/data".into();
-    // A profile whose enforcement mode is weaker than its parent's.
-    let mut weaker = helper(&["peek"]);
-    weaker.enforcement = EnforcementMode::Observe;
+    }
+}
+
+/// Opens the session `one` and returns its refusal.
+async fn refused(world: &World) -> harness_records::Failure {
+    world
+        .harness
+        .open(world.request("one"))
+        .await
+        .expect_err("the session opened")
+}
+
+#[tokio::test]
+async fn agent_39_a_profile_that_names_a_child_profile_wider_than_itself_refuses_the_session() {
+    // A parent with a mount and with limits on context and cost, and a child
+    // within each of its bounds.
+    let mut bounded = parent();
+    bounded.mounts = vec![mount("/data", "/data", false)];
+    bounded.working_directory = "/data".into();
+    bounded.limits.context_tokens = Some(1000);
+    bounded.limits.cost = Some(CostLimit {
+        amount: 1.0,
+        currency: "USD".into(),
+    });
+    let within = || {
+        let mut helper = helper(&["peek"]);
+        helper.mounts = vec![mount("/data/helper", "/helper", false)];
+        helper.limits.context_tokens = Some(1000);
+        helper.limits.cost = Some(CostLimit {
+            amount: 0.5,
+            currency: "USD".into(),
+        });
+        helper
+    };
+    let wider = |change: &dyn Fn(&mut Profile)| {
+        let mut helper = within();
+        change(&mut helper);
+        helper
+    };
     let cases = [
+        // Limits.
         (
-            unnamed,
-            helper(&["peek"]),
-            Disposition::Failed {
-                class: Class::not_found(),
-                correctable: true,
-            },
+            "limits.model_requests",
+            wider(&|child| child.limits.model_requests = 51),
         ),
         (
-            parent(),
-            weaker,
-            Disposition::Refused {
-                class: Class::configuration(),
-            },
+            "limits.tool_calls",
+            wider(&|child| child.limits.tool_calls = 51),
         ),
         (
-            parent(),
-            wider,
-            Disposition::Refused {
-                class: Class::configuration(),
-            },
+            "limits.elapsed_ms",
+            wider(&|child| child.limits.elapsed_ms += 1),
         ),
         (
-            mounted,
-            outside,
-            Disposition::Refused {
-                class: Class::configuration(),
-            },
+            "limits.output_bytes",
+            wider(&|child| child.limits.output_bytes += 1),
+        ),
+        (
+            "limits.context_tokens",
+            wider(&|child| child.limits.context_tokens = None),
+        ),
+        (
+            "limits.context_tokens",
+            wider(&|child| child.limits.context_tokens = Some(1001)),
+        ),
+        ("limits.cost", wider(&|child| child.limits.cost = None)),
+        (
+            "limits.cost",
+            wider(&|child| child.limits.cost.as_mut().unwrap().amount = 2.0),
+        ),
+        (
+            "limits.cost",
+            wider(&|child| child.limits.cost.as_mut().unwrap().currency = "EUR".into()),
+        ),
+        // Mounts: one outside the parent's, and one writable inside a
+        // mount the parent may only read.
+        (
+            "mounts",
+            wider(&|child| child.mounts = vec![mount("/other", "/helper", false)]),
+        ),
+        (
+            "mounts",
+            wider(&|child| child.mounts = vec![mount("/data/helper", "/helper", true)]),
+        ),
+        // The enforcement mode.
+        (
+            "enforcement",
+            wider(&|child| child.enforcement = EnforcementMode::Observe),
+        ),
+        // A working directory outside the child's own mounts.
+        (
+            "working_directory",
+            wider(&|child| child.mounts = vec![mount("/data/helper", "/mnt", false)]),
         ),
     ];
-    for (parent, helper, expected) in cases {
-        let world = world(parent, helper, kit_tools());
-        world
-            .script
-            .push([delegate("count the files"), says("done")]);
-        let session = world.open("one").await;
+    for (field, child) in cases {
+        let world = world(bounded.clone(), child, kit_tools());
 
-        world
-            .turn(&session, vec![part(PromptRole::Context, "go")])
-            .await;
+        let refused = refused(&world).await;
 
-        assert_eq!(
-            world.outcomes(&session)[0].record.outcome.disposition,
-            expected
+        assert_eq!(refused.class, Class::configuration(), "{field}");
+        assert_eq!(refused.boundary, Boundary::Configuration, "{field}");
+        assert!(
+            refused.message.contains(&format!("`{field}`")),
+            "{field}: {}",
+            refused.message
         );
-        assert!(child_requests(&world).is_empty());
+        // The refusal came before any provider was opened, and nothing was
+        // stored.
+        assert_eq!(world.kit.instances.load(Ordering::SeqCst), 0, "{field}");
+        assert!(world.store.sessions().unwrap().is_empty(), "{field}");
     }
+
+    // A child within the bounds opens, and starts.
+    let fits = world(bounded.clone(), within(), kit_tools());
+    fits.script
+        .push([delegate("count the files"), says("counted"), says("done")]);
+    let session = fits.open("one").await;
+    fits.turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+    assert_eq!(child_requests(&fits).len(), 1);
+
+    // A profile whose own working directory is outside its mounts is
+    // refused too.
+    let mut outside = bounded.clone();
+    outside.working_directory = "/elsewhere".into();
+    let outside = world(outside, within(), kit_tools());
+    assert!(
+        refused(&outside)
+            .await
+            .message
+            .contains("`working_directory`")
+    );
+
+    // The profiles the child profiles name are checked when the session
+    // opens, each against the profile that names it.
+    let mut middle = within();
+    middle.loop_tools.push(LoopTool::Delegate);
+    middle.child_profiles = vec!["deep".into()];
+    middle.limits.tool_calls = 10;
+    let mut deep = within();
+    deep.limits.tool_calls = 11;
+    let nested = World::with(bounded, kit_tools(), |config| {
+        config.profiles.insert("helper".into(), middle);
+        config.profiles.insert("deep".into(), deep);
+    });
+    let refused = refused(&nested).await;
+    assert!(
+        refused.message.contains("`deep`") && refused.message.contains("`limits.tool_calls`"),
+        "{}",
+        refused.message
+    );
 }
 
 #[tokio::test]
@@ -512,8 +611,8 @@ async fn t_agent_10_a_child_is_refused_the_handle_above_its_ceiling_and_holds_th
 
 #[tokio::test]
 async fn agent_39_a_child_runs_under_a_mode_at_least_as_strict_as_its_parents() {
-    // Whether a child of the mode `child` is started by a parent of the
-    // mode `parent`.
+    // Whether a session of the mode `parent` whose child profile has the
+    // mode `child` opens, and where it does, whether the child starts.
     let started = async |parent_mode: EnforcementMode, child_mode: EnforcementMode| {
         let mut parent = parent();
         parent.enforcement = parent_mode;
@@ -523,11 +622,18 @@ async fn agent_39_a_child_runs_under_a_mode_at_least_as_strict_as_its_parents() 
         world
             .script
             .push([delegate("count the files"), says("counted"), says("done")]);
-        let session = world.open("one").await;
+        let session = match world.harness.open(world.request("one")).await {
+            Ok(opened) => opened.session,
+            Err(refused) => {
+                assert_eq!(refused.class, Class::configuration());
+                assert!(refused.message.contains("`enforcement`"));
+                return None;
+            }
+        };
         world
             .turn(&session, vec![part(PromptRole::Context, "go")])
             .await;
-        !child_requests(&world).is_empty()
+        Some(!child_requests(&world).is_empty())
     };
     let modes = [
         EnforcementMode::Disabled,
@@ -537,11 +643,9 @@ async fn agent_39_a_child_runs_under_a_mode_at_least_as_strict_as_its_parents() 
     ];
     for (parent, parent_mode) in modes.into_iter().enumerate() {
         for (child, child_mode) in modes.into_iter().enumerate() {
-            // A parent that enforces nothing starts a child of any mode.
-            let expected = child >= parent || parent <= 1;
             assert_eq!(
                 started(parent_mode, child_mode).await,
-                expected,
+                (child >= parent).then_some(true),
                 "{parent_mode:?} {child_mode:?}"
             );
         }
