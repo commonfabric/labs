@@ -2,7 +2,11 @@ import { expect } from "@std/expect";
 import { fromFileUrl, join } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 
-import { type KeyToolDeps, requestCommand } from "@commonfabric/ci/records-key";
+import {
+  type KeyToolDeps,
+  MINT_RUN_TITLE,
+  requestCommand,
+} from "@commonfabric/ci/records-key";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import {
   afterEach,
@@ -90,6 +94,10 @@ describe("test-records-key", () => {
           `MINT_${input.toUpperCase()}: \${{ inputs.${input} }}`,
         );
       }
+      // The key tool finds a run started in a browser by its name.
+      expect(text).toContain(
+        `\nrun-name: ${MINT_RUN_TITLE}\${{ inputs.username }}\n`,
+      );
     });
   });
 

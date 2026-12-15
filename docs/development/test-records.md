@@ -211,7 +211,7 @@ command runs in and names another file, the command says so, since test
 runs use what the variable names. Rerun the command, with `--rotate` or
 without, and it takes up the key it already made rather than making a
 second one, which is what makes an interrupted setup resume. Asking
-again for a key that is already registered changes nothing.
+again for a key that is already registered does not add it twice.
 
 The command signs in to GitHub with the first token that works of
 those in `GH_TOKEN`, in `GITHUB_TOKEN`, and stored by the `gh` command
@@ -220,20 +220,24 @@ a working `gh` sign-in. When none works, it names each token GitHub
 refused and the status it answered with.
 
 The workflow the command dispatches belongs to the key broker its
-repository names, which for labs and every repository that reports is labs'
-own `test-records-mint.yml` (`LABS_KEY_BROKER` in
-`tasks/test-records-config.ts`), so the command and the key it installs are
-the same from any of their checkouts. The dispatch is the authorization
-check, which is why it takes write access to labs.
-With a token that can only read, the command prints the workflow page to
-open in a browser, and the three values to fill in there, then keeps
-watching for the key to be accepted. The wait has no bound, since a run
-takes as long as it takes; Ctrl-C stops watching, and `deno task
-test-records-key setup` picks up where it left off. Run it on a
-workstation that already holds a working key and it says which key test
-runs use rather than making a second one, unless a key it made is still
-waiting to be accepted, or the one installed was made somewhere else and
-delivered, which it replaces.
+repository names, which for labs and every repository that reports is
+labs' own `test-records-mint.yml` (`LABS_KEY_BROKER` in
+`tasks/test-records-config.ts`), so the command and the key it installs
+are the same from any of their checkouts. The dispatch is the
+authorization check, which is why it takes write access to labs. With a
+token that can only read, the command prints the workflow page to open
+in a browser, and the three values to fill in there, then follows the
+newest run of the workflow since the key was made whose title is
+"Register reporting key for" and the login. A run that fails is reported
+with a link, and the command goes on waiting for the person to start it
+again; a run another of their machines asked for at the same time would
+be followed as readily. The wait has no bound, since a run takes as long
+as it takes; Ctrl-C stops watching, and `deno task test-records-key
+setup` picks up where it left off. Run it on a workstation that already
+holds a working key and it says which key test runs use rather than
+making a second one, unless a key it made is still waiting to be
+accepted, or the one installed was made somewhere else and delivered,
+which it replaces.
 
 The key file lives in `~/.config/commonfabric/` (or
 `$XDG_CONFIG_HOME/commonfabric/` when that variable is set), and a key
@@ -265,8 +269,8 @@ names the login too, which catches a value copied wrongly, but whoever
 made the certificate chose the name. A revoke value of `all` revokes
 every key that login had when the certificate was made, so the team
 member also checks that the person meant it. The person's waiting
-command installs the key once Google accepts it. The dispatch log
-records who started the workflow for whom.
+command installs the key once it is registered. The dispatch log records
+who started the workflow for whom.
 
 `request` and `collect` are the same path in two invocations, for
 somewhere a watching command is unwanted — a shell without a terminal to
@@ -281,12 +285,13 @@ deno task test-records-key collect
 The private half of the key never leaves the machine that made it, so
 nothing secret is sent, published or logged on the way. The machine
 writes its whole key file before it asks for anything: it knows which
-account its login reports as, and the id Google gives a key is the SHA-1
-of its certificate. The workflow takes the certificate, checks that it
-is of an RSA key of at least 2,048 bits and names the login, and uploads
-it to the person's service account. If Google gave the key any other id
-the workflow would take the upload back and fail. The certificate does
-not expire; a key ends when it is revoked.
+account its login reports as, and the id Google gives an uploaded key is
+the SHA-1 of the text it was uploaded as, which is the certificate in
+PEM. The workflow takes the certificate, checks that it is of an RSA key
+of at least 2,048 bits and names the login, and uploads it to the
+person's service account. If Google gave the key any other id the
+workflow would take the upload back and fail. The certificate does not
+expire; a key ends when it is revoked.
 
 Keys stay valid while you stay active: a daily janitor disables the
 accounts of people with no pull-request activity for a month, in any
@@ -299,48 +304,52 @@ key registered before a repository joined cannot write there; `deno task
 test-records-key setup --rotate` makes one that can.
 
 Each machine holds a key of its own, so a second machine runs setup the
-same way the first did. Before the workflow registers a new key it
-revokes the one it replaces: the key installed on the machine that asked
-for it, which `deno task test-records-key setup --rotate` replaces, and
-none on a machine with no key yet. The keys of the person's other
-machines go on working. After a leak, `deno task test-records-key setup
+same way the first did. The workflow revokes the key a new one replaces:
+the key installed on the machine that asked for it, which `deno task
+test-records-key setup --rotate` replaces, and none on a machine with no
+key yet. It adds the new key first and then revokes the old one, and the
+machine, which holds the old key, installs the new one once Google
+accepts it and refuses the old. The keys of the person's other machines
+go on working. After a leak, `deno task test-records-key setup
 --everywhere`, run on the machine the key leaked from, makes that
-machine a new key and revokes every key of that login made before it. To
-run it on another machine instead, first run `deno task test-records-key
-uninstall` on the one the key leaked from, which also drops a key still
-waiting there. Each other machine then runs setup again to get a new
-key. A request left unfinished spares the keys made after it when it is
-taken up again. A key waiting to be accepted is kept with what was to be
-revoked for it, so any of the commands takes up the same request, except
-a rotation everywhere, which always makes a new key. The workflow runs
-one login's registrations one at a time, so a revocation of every key
-never runs while another registration is going. They start in the order
-they began to wait, though GitHub does not guarantee that order. A
-leaked key that nobody knows about lives until its machine rotates, a
-rotation everywhere, or the ten-key limit; a team member can register a
-key for someone without revoking theirs, which only the dispatch log
-records. A key file copied from another machine is that machine's key,
-so a rotation on either one revokes it on both, and setup on the other
-then makes it a key of its own. An account holds at most ten keys, so
-registering one with a full account also revokes the oldest, by when it
-was made: usually a machine no longer in use, and otherwise one whose
-next setup notices and makes another. A key file that does not say which
-key it is cannot be told apart from the others, so replacing it revokes
-them all. A file in the key's place that holds no key at all is left
-alone, and setup says how to replace it. A registration that fails after
-the revocation leaves the machine with no working key; running setup
-again asks for the same one.
+machine a new key and revokes every key of that login made before it.
+Then the keys go first, so that Google accepting the new key shows they
+have gone. To run it on another machine instead, first run `deno task
+test-records-key uninstall` on the one the key leaked from, which also
+drops a key still waiting there. Each other machine then runs setup
+again to get a new key. A request left unfinished spares the keys made
+after it when it is taken up again. A key waiting to be accepted is kept
+with what was to be revoked for it, so any of the commands takes up the
+same request, except a rotation everywhere, which always makes a new
+key. The workflow runs one login's registrations one at a time, so a
+revocation of every key never runs while another registration is going.
+They start in the order they began to wait, though GitHub does not
+guarantee that order. A leaked key that nobody knows about lives until
+its machine rotates, a rotation everywhere, or the ten-key limit; a team
+member can register a key for someone without revoking theirs, which
+only the dispatch log records. A key file copied from another machine is
+that machine's key, so a rotation on either one revokes it on both, and
+setup on the other then makes it a key of its own. An account holds at
+most ten keys, so registering one with a full account first revokes the
+keys that are to go anyway and then the oldest, by when it was made:
+usually a machine no longer in use, and otherwise one whose next setup
+notices and makes another. A key file that does not say which key it is
+cannot be told apart from the others, so replacing it revokes them all.
+A file in the key's place that holds no key at all is left alone, and
+setup says how to replace it. A registration that fails leaves the
+machine with the key it had, except after a leak or in a full account,
+where keys go first; running setup again asks for the same key, and a
+workflow that finds it added already does not add it again.
 
 A key file on disk is not the same thing as a key that works, so setup
 asks whether the one installed here is still accepted before it stands
-down. A key that has been revoked — by a rotation everywhere, by the
-ten-key limit, or by a registration that failed after revoking the key it
-was replacing — is replaced rather than mistaken for a working one, and no
-flag is needed to recover. Where the question cannot be put at all, setup
-says so and leaves the key alone. Google refuses a good key when the
-machine's clock is wrong, so the key tool compares the clock with the time
-in each answer it gets, and stops when they are more than five minutes
-apart.
+down. A key that has been revoked — by a rotation everywhere, or by the
+ten-key limit — is replaced rather than mistaken for a working one, and
+no flag is needed to recover. Where the question cannot be put at all,
+setup says so and leaves the key alone. Google refuses a good key when
+the machine's clock is wrong, so the key tool compares the clock with
+the time in each answer it gets, and stops when they are more than five
+minutes apart.
 
 ## Taking it off a workstation
 

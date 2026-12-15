@@ -8,6 +8,7 @@
  * module writes the certificate's DER encoding (RFC 5280, section 4.1).
  */
 
+import { encodeBase64 } from "@std/encoding/base64";
 import { decodeHex } from "@std/encoding/hex";
 // deno-lint-ignore no-external-import
 import { Buffer } from "node:buffer";
@@ -88,7 +89,17 @@ export function makeMachineKey(name: string, now = new Date()): MachineKey {
   };
 }
 
-/** The id Google gives a key: the SHA-1 of its certificate, in hex. */
+/** A certificate in PEM, lines of 64 characters, as the workflow uploads it. */
+export function pemOf(certificate: Uint8Array): string {
+  const lines = encodeBase64(certificate).match(/.{1,64}/g) ?? [];
+  return `-----BEGIN CERTIFICATE-----\n${lines.join("\n")}\n` +
+    "-----END CERTIFICATE-----\n";
+}
+
+/**
+ * The id Google gives a key uploaded as `pemOf(certificate)`: the SHA-1 of
+ * that text, in hex.
+ */
 export function keyIdOf(certificate: Uint8Array): string {
-  return createHash("sha1").update(certificate).digest("hex");
+  return createHash("sha1").update(pemOf(certificate)).digest("hex");
 }

@@ -20,7 +20,7 @@ import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { X509Certificate } from "node:crypto";
 import { toLongQuotedDebugString } from "@commonfabric/data-model";
 import { type Environment, readEnv } from "@commonfabric/test-support/records";
-import { keyIdOf } from "@commonfabric/ci/records-certificate";
+import { keyIdOf, pemOf } from "@commonfabric/ci/records-certificate";
 import { accountEmailFor, isRevocation } from "@commonfabric/ci/personal-key";
 import {
   DATASET_PREFIXES,
@@ -229,17 +229,18 @@ export const KEYS_PER_ACCOUNT = 10;
 
 /**
  * Gives the account at `email` the key `certificate` certifies, and returns
- * the key's id. Each machine holds a key of its own, so before the new key
- * is added this revokes what `revoke` names: the key this machine is
- * replacing, every key made before it (the response to a leak), or none (a
- * machine with no key yet). An account at IAM's limit also loses its oldest
- * keys, by when they were made.
+ * the key's id. Each machine holds a key of its own, so this also revokes
+ * what `revoke` names: the key this machine is replacing, every key made
+ * before it (the response to a leak), or none (a machine with no key yet).
  *
- * Revoking comes first, so that a key the account holds, or that Google
- * accepts, is proof that what it was to revoke is gone. Asking again for
- * such a key therefore does nothing at all, and spares keys made since. A
- * failure after revoking leaves the machine with no working key, which
- * running the setup command again fixes with the same key.
+ * A key the machine is replacing goes once the new one is added, so a
+ * request that fails before that costs the machine nothing; the machine
+ * still holds the old key, and installs the new one once Google refuses
+ * the old. After a leak every key goes first, so that Google accepting the
+ * new key shows they are gone. Asking again for a key the account already
+ * holds revokes again what it names, sparing keys made since. An account holds at
+ * most `KEYS_PER_ACCOUNT` keys, so a full one first loses keys that are
+ * going anyway, and then its oldest.
  */
 export async function registerKey(
   client: GcpClient,
@@ -255,61 +256,86 @@ export async function registerKey(
   ) as { keys?: { name: string; validAfterTime: string }[] };
   const isKey = (id: string) => ({ name }: { name: string }) =>
     name.endsWith(`/keys/${id}`);
-  if (keys.some(isKey(keyId))) {
-    console.log(`${email} already holds key ${keyId}`);
-    return keyId;
-  }
+  const held = keys.some(isKey(keyId));
+  const everywhere = revoke === "all";
+  const others = keys.filter((key) => !isKey(keyId)(key));
   // A request left waiting is not to take a key made since with it.
-  const parsed = new X509Certificate(certificate);
-  const made = new Date(parsed.validFrom);
-  const named = keys.filter(
-    revoke === "all"
+  const made = new Date(new X509Certificate(certificate).validFrom);
+  const named = others.filter(
+    everywhere
       ? ({ validAfterTime }) => new Date(validAfterTime) <= made
       : isKey(revoke),
   );
-  const kept = keys.filter((key) => !named.includes(key)).sort((a, b) =>
+  const kept = others.filter((key) => !named.includes(key)).sort((a, b) =>
     a.validAfterTime.localeCompare(b.validAfterTime)
   );
-  const excess = Math.max(kept.length - (KEYS_PER_ACCOUNT - 1), 0);
+  const room = held ? 0 : Math.max(keys.length - (KEYS_PER_ACCOUNT - 1), 0);
+  const first = everywhere
+    ? [...named, ...kept.slice(0, Math.max(room - named.length, 0))]
+    : [...named, ...kept].slice(0, room);
+  for (const { name } of first) await revokeKey(client, name);
 
-  for (const { name } of [...named, ...kept.slice(0, excess)]) {
-    const deleted = await gcp(client, "DELETE", `${IAM}/${name}`);
-    if (deleted.status !== 200) {
-      throw new Error(
-        `revoking the superseded key ${name} failed: HTTP ${deleted.status}` +
-          (deleted.status === 403
-            ? "; the broker's role is missing " +
-              "iam.serviceAccountKeys.delete, without which no key can be " +
-              "rotated (infra: tofu/test-records)"
-            : ""),
-      );
+  if (held) {
+    console.log(`${email} already holds key ${keyId}`);
+  } else {
+    await uploadKey(client, email, certificate, keyId, made);
+  }
+  for (const { name } of named.filter((key) => !first.includes(key))) {
+    await revokeKey(client, name);
+  }
+  for (const { name, validAfterTime } of kept) {
+    if (!first.some((key) => key.name === name)) {
+      console.log(`kept: ${name}, made ${validAfterTime}`);
     }
-    console.log(`revoked: ${name}`);
   }
-  for (const { name, validAfterTime } of kept.slice(excess)) {
-    console.log(`kept: ${name}, made ${validAfterTime}`);
-  }
+  return keyId;
+}
 
+/** Revokes the key IAM names `name`. */
+async function revokeKey(client: GcpClient, name: string): Promise<void> {
+  const deleted = await gcp(client, "DELETE", `${IAM}/${name}`);
+  if (deleted.status !== 200) {
+    throw new Error(
+      `revoking the superseded key ${name} failed: HTTP ${deleted.status}` +
+        (deleted.status === 403
+          ? "; the broker's role is missing " +
+            "iam.serviceAccountKeys.delete, without which no key can be " +
+            "rotated (infra: tofu/test-records)"
+          : ""),
+    );
+  }
+  console.log(`revoked: ${name}`);
+}
+
+/**
+ * Uploads `certificate` to the account at `email`, and takes it back when
+ * IAM names it other than `keyId`, which the machine holding it revokes it
+ * by.
+ */
+async function uploadKey(
+  client: GcpClient,
+  email: string,
+  certificate: Uint8Array,
+  keyId: string,
+  made: Date,
+): Promise<void> {
   const { name } = await onceVisible(
     client,
     email,
     "IAM key upload",
     `uploading a key to ${email}`,
     () =>
-      gcp(client, "POST", `${account}/keys:upload`, {
-        publicKeyData: encodeBase64(parsed.toString()),
+      gcp(client, "POST", `${ACCOUNTS}/${email}/keys:upload`, {
+        publicKeyData: encodeBase64(pemOf(certificate)),
       }),
   ) as { name?: string };
-
   if (name === undefined) {
     throw new Error(
       `IAM took the upload without naming the key; look in the keys of ${email} ` +
         `for one made ${made.toISOString()}, and delete it by hand`,
     );
   }
-  // The machine named the key by this id before asking, and revokes it by
-  // the same id when it replaces it.
-  if (!isKey(keyId)({ name })) {
+  if (!name.endsWith(`/keys/${keyId}`)) {
     const undone = await gcp(client, "DELETE", `${IAM}/${name}`);
     throw new Error(
       `IAM named the key ${name}, not ${keyId}, so the machine holding it ` +
@@ -319,7 +345,6 @@ export async function registerKey(
           : "taking the upload back failed, so delete that key by hand"),
     );
   }
-  return keyId;
 }
 
 /** The smallest RSA key, in bits, this registers. */
@@ -344,7 +369,7 @@ export function readCertificate(text: string, username: string): Uint8Array {
   } catch {
     throw new Error(damaged);
   }
-  // The key's id is a digest of these bytes, so they are to be the
+  // The key's id is a digest of these bytes in PEM, so they are to be the
   // certificate and nothing else: a DER sequence of the length it gives.
   // Four bytes of tag and length open one of any size a certificate has.
   const opening = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0);
