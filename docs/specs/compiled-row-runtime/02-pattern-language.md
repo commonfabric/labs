@@ -204,9 +204,9 @@ State is declared by TypeScript types, and by nothing else.
   `Writable` field declares no relation, because no row holds either, so
   no record is added to a collection of it.
 - **LANG-12.** A scope is a type wrapped around a field's type:
-  `PerSpace<T>`, `PerUser<T>`, or `PerSession<T>`. A field with no scope
-  type is in the space scope. Scope is carried from the type through
-  storage, queries, and rendering
+  `PerSpace<T>`, `PerUser<T>`, `PerSession<T>`, or `Presence<T>`
+  (LANG-130). A field with no scope type is in the space scope. Scope is
+  carried from the type through storage, queries, and rendering
   ([Data model](05-data-model.md#scopes)).
 - **LANG-13.** A scope says where a value is stored and who addresses it.
   It is not a policy, and it adds no label to a value (DATA-67). A handler
@@ -215,6 +215,82 @@ State is declared by TypeScript types, and by nothing else.
   as a bookmark or a per-row flag: in both, the value keeps the label it
   had. An author who wants a per-user or per-session field to be private
   declares a policy type on it, as on any field.
+- **LANG-130.** `Presence<T>` is the fourth scope type. A field typed with it
+  is a _presence field_. Each session has its own value of it, as with
+  `PerSession`, and every session that may read the field is shown the values
+  of the others for as long as they are connected (DATA-96). Nothing of it is
+  stored and it has no history. It is for what people show each other while
+  something is happening, such as a pointer or a drag, and it is used beside
+  stored state: the drag is presence, and the drop is an event that writes the
+  final position. `T` is a scalar, a literal union, or a record of those, and
+  it may hold references to rows. It holds no collection, text field, blob
+  reference, pattern reference, or vector. The field takes a default (LANG-14)
+  and policy types as any field does. Its confidentiality decides who is
+  shown its entries, and its integrity requirements decide whose entries
+  are relayed (LABEL-106). A requirement that names a handler is never met,
+  because an entry is written in a client and carries no handler's
+  integrity, and it is a compile error (PLAN-80). It is a field of a
+  pattern's state or of a row type, and each instance or row that owns it
+  has one room. A presence field in the state of a sub-pattern applied to
+  each row therefore has a room for each row (DATA-77). The spelling is a
+  placeholder.
+- **LANG-131.** A handler reads and writes its own session's value of a
+  presence field as it does a `PerSession` field, and assigning `undefined`
+  clears it. No expression writes the value of another session. An event
+  attribute bound to the field's reference (LANG-56) sets it with no handler.
+  A handler that writes only presence and session-scope fields runs in the
+  client and sends no event (CLIENT-52), so a gesture that fires on every move
+  of a pointer costs no transaction. A handler that also writes a stored field
+  is an event like any other, and its presence write reaches the other
+  sessions when the event commits (CLIENT-95). One handler therefore writes
+  where an item was dropped and clears the drag, and nobody is shown the item
+  at its earlier place between the two. A field with a default gives a session
+  a value from the moment it reads the room, with no gesture, which is how a
+  view shows who has it open.
+- **LANG-132.** `present(field)` gives the entries of the field's room as a
+  collection that a pattern reads and never writes. Each row has `principal`,
+  the principal of the session that holds the entry, which the server states
+  and no client supplies; `own`, which is `true` for the entry of the reader's
+  own session; and `value`, of type `T`. A row's identity is the entry
+  (CLIENT-94), so a list keyed by it keeps a row's state for as long as that
+  session stays. One person with two tabs has two sessions and two entries
+  with one `principal`, and a view that wants one mark for each person groups
+  by `principal`. The reader's own entry holds the value its session last
+  wrote and waits for no round trip. A view reads `present` in the stage that
+  the client evaluates (CLIENT-55), where it joins it with stored rows, as a
+  list of items joined with whoever drags each. A handler that writes only
+  presence and session-scope fields reads it too. In a handler that writes a
+  stored field, in a rule, and in an export it is a compile error: what
+  another session shows reaches a stored write only as an argument of the
+  event, which the view computes and the client supplies (LANG-112). For a
+  reader who may not read the field it is unavailable as `refused`. The
+  spelling is a placeholder.
+
+  An invented example, in which the element names are invented too:
+
+  ```text
+  interface Pointer { x: number; y: number; dragging?: Item }
+
+  interface BoardState {
+    items: Item[];
+    pointer: Presence<Pointer>;
+  }
+
+  const drop = handler<{ item: Item; x: number; y: number }, BoardState>(
+    ({ item, x, y }, state) => {
+      item.x = x;
+      item.y = y;
+      state.pointer = { x, y };
+    },
+  );
+
+  <cf-board onPointerMove={state.pointer}>
+    {present(state.pointer).map((entry) => (
+      <cf-pointer x={entry.value.x} y={entry.value.y} />
+    ))}
+  </cf-board>
+  ```
+
 - **LANG-14.** A default is a type wrapped around a field's type,
   `Default<T, V>`. A row that was never written reads as its defaults.
 - **LANG-15.** A _statement_ is a row type that extends `Statement`. The
@@ -931,10 +1007,124 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   compile error. What a principal may send is the role its verb declares
   ([SHARE-14, SHARE-23](23-sharing-and-invitations.md#sending-without-reading)),
   and what a handler decides about a person it decides from `issuer` and
-  the pattern's own rows (LANG-30). No expression reads another
-  principal's role, the list of members, or whether a space was deleted
-  (SPACE-21, SPACE-23), and none makes a space or changes its members
+  the pattern's own rows (LANG-30). The list of members is read with
+  `members()` (LANG-129). No expression reads whether a space was
+  deleted (SPACE-23), and none makes a space or changes its members
   (CLIENT-93). The spelling is a placeholder.
+- **LANG-129.** `members()` gives the list of members of the space the
+  instance is in, and `members(ref)` gives that of the space that holds
+  the instance or the row `ref` names. It is a collection that a pattern
+  reads and never writes: each row has `subject`, a `Principal`, or
+  `undefined` in the `everyone` entry, and `role`, typed as `myRole` is.
+  A row's identity is the entry's identifier
+  ([SPACE-9](21-spaces-and-membership.md#members-and-roles)), so a list
+  keyed by it keeps a row's state while the entry's role changes. A
+  view, a derived value, a handler, and a rule read it as they read any
+  collection, each as its reader: the viewer in a view, and the acting
+  principal in a handler and in a rule. A commit that changes the member
+  relation is a change to it for every view, derived value, and rule
+  that reads it. For a reader whose role in that space is below `reader`
+  it is unavailable as `refused` (XSPACE-56), and a handler that reads
+  it is then not run (VIEW-84). Every value read from it is labeled with
+  the space
+  ([SPACE-21](21-spaces-and-membership.md#the-space-instance)). It gives
+  no cause of an entry and no record of a change, which owners read from
+  the space instance. The spelling is a placeholder.
+- **LANG-133.** A guest frame is declared with `guest<Contract>(files)`, which
+  gives a component. `files` names the guest's `document`, its `script`, and
+  optionally a directory of `assets`, each by a specifier relative to the
+  declaring module, and each is a file of the bundle
+  ([PLAN-104](03-compiler-and-plan.md)). It may also state `grants`, a list of
+  what the frame is allowed to ask the browser for beyond drawing: any of
+  `"pointer-lock"`, `"gamepad"`, and `"autoplay"`, and no other entry
+  (CLIENT-74). A guest whose declaration states none is granted none.
+  `Contract` is an interface with up to five members, each optional: `inputs`,
+  a record of the values and collections the guest is given; `verbs`, a record
+  of the event types it may send; `presence`, a record of presence value
+  types; and `self` and `participants`, each a record type of the fields of a
+  profile record it asks for (LANG-135). The contract is an ordinary module
+  that the pattern and the guest's own source both import, so one declaration
+  types both sides. A template places the component as an element. No template
+  writes `cf-iframe` itself, which is a compile error: a frame with no
+  contract is given nothing and can send nothing. The spelling is a
+  placeholder.
+- **LANG-134.** The element has one attribute for each member of `inputs`,
+  `verbs`, and `presence`, and the compiler checks each against the contract
+  as it checks a component's attributes. An input is bound to an expression of
+  the view: a field, a derived value, a row, or a collection. A collection is
+  given to the guest as rows through a window
+  ([CLIENT-100](09-client-and-rendering.md#guest-frames)). A verb named `add`
+  is bound by the attribute `onAdd`, to whatever an event attribute is bound
+  to (LANG-56): a verb reference, the arrow form, or a field reference, which
+  sets the field. What a guest sets for its own session, such as a viewport or
+  a search text, is therefore an event bound to a `PerSession` field, and a
+  view that reads that field is how a guest pages or filters what it is given.
+  A presence member is bound to a presence field of the same type (LANG-130).
+  An attribute the contract does not name, a required member that no attribute
+  binds, and a type that differs are compile errors. The guest is given
+  nothing else: no state, no field, and no verb that no attribute names. The
+  compiler asks the kernel whether what the element binds in may flow to each
+  field that the bound handlers write and to each bound presence field
+  (PLAN-79). A destination that the join of the inputs' declared labels can
+  never flow to is a compile error that names the input and the destination
+  (PLAN-80), because everything a frame sends carries the label of everything
+  it was given (CLIENT-75). The usual correction is two guests, or one input
+  fewer.
+- **LANG-135.** A _profile record_ is a record or a row with `principal:
+  Principal` and `displayName: string`, and whatever further fields its type
+  has. The authoring module exports that type as `Profile`. It describes a
+  principal, which is a person or a profile of
+  [IDENT-11](22-identity-and-delegation.md), and a pattern keeps such records
+  as it keeps any rows. The contract members `self` and `participants` each
+  state the further fields the guest asks for, and `{}` asks for none. The
+  element has the attribute `self` where the contract has the member, and
+  `participants` likewise, and has neither otherwise. A guest is therefore
+  told who is looking, and who is in the space, only where the pattern's
+  source says so, and each apart from the other. `self` with no value gives
+  the guest a handle for the viewer and nothing more. `self={record}`, with
+  a profile record of the contract's fields, adds the record's fields where
+  its `principal` is the viewer. `participants` with no value gives a handle
+  and the role of each member (LANG-129). `participants={records}`, with a
+  collection of profile records, adds to each member the fields of the
+  record whose `principal` is that member. A guest is given a principal as
+  an opaque handle
+  ([CLIENT-103](09-client-and-rendering.md#guest-frames)), so that it keys
+  what it keeps about a person by that and never by a name. A principal's
+  identifier is text to a guest's code no more than to a pattern's
+  (LANG-81). The spellings are placeholders.
+
+  An invented example:
+
+  ```text
+  // contract.ts, imported by the pattern and by the guest's source
+  export interface BoardGuest {
+    inputs: { title: string; items: Item[] };
+    verbs: {
+      add: { text: string };
+      move: { item: Item; x: number; y: number };
+    };
+    presence: { pointer: { x: number; y: number } };
+    self: { color: string };
+    participants: {};
+  }
+
+  const Board = guest<BoardGuest>({
+    document: "./board.html",
+    script: "./board.js",
+    assets: "./assets",
+  });
+
+  <Board
+    title={state.title}
+    items={state.items}
+    onAdd={add(state)}
+    onMove={move(state)}
+    pointer={state.pointer}
+    self={state.taster}
+    participants={state.tasters}
+  />
+  ```
+
 - **LANG-64.** A pattern that returns a record built from its inputs, its
   stored fields, and its derived values exports each as an output. A reader
   of an output does not declare whether the field behind it is stored,
@@ -1461,6 +1651,32 @@ implementation plan sets out.
   viewer has no role reads as `refused`, in equal bytes with a room whose
   space was deleted. A call in a handler and one in a rule fail to
   compile. In plain evaluation the harness states the viewer's role.
+- **T-LANG-28. Presence in the language.** A board declares a pointer typed
+  `Presence`. With two tabs of one person and a second person, a view over
+  `present` shows three entries, two with one principal, and each tab's own
+  entry is marked `own`. A handler that writes only the pointer compiles to a
+  handler that sends no event. A drop handler that writes an item's position
+  and the pointer compiles to one event. A field with a default gives each
+  session an entry with no handler. Each of these fails to compile: a write to
+  another session's value, a collection or a blob reference in the record, a
+  write policy that names a handler, and a read of `present` in a rule, in
+  an export,
+  and in a handler that writes a stored field. In plain evaluation the harness
+  holds one room for each field and owner, and gives the engine's results.
+- **T-LANG-29. A guest declared.** A board declares a guest with two inputs,
+  two verbs, one presence member, `self`, `participants`, and the grant
+  `"gamepad"`, and places it once. The plan holds one guest node with those
+  bindings, that grant, and the hash of each file. Each of these fails to
+  compile: an attribute the contract does not name, a required input with no
+  attribute, a verb bound to a handler of another event type, a presence
+  member bound to a field of another type, `self` on an element whose contract
+  has none, a `self` value with no `principal`, a file the bundle does not
+  hold, a grant other than the three, a `cf-iframe` element in a template, and
+  a guest whose input is a note confidential to its viewer and whose one verb
+  writes a field of the space, where the diagnostic names the note and the
+  field. With the contract's `self` removed and nothing else changed, the
+  guest node states no `self`. The guest's source, compiled against the same
+  contract, fails to type-check where it reads an input the contract lacks.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored

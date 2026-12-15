@@ -471,6 +471,39 @@ timing the engine reports, and an audit record.
   argument the client supplied and is labeled as any argument is. This
   requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
+- **LABEL-106.** A presence field is governed as any field is. Its declared
+  confidentiality, or its space's where it declares none (D38), decides who is
+  sent a room's entries and who learns whether a room has any. Publishing an
+  entry is a write to the field. It is admitted to a principal whose role
+  admits a write ([SPACE-10](21-spaces-and-membership.md#members-and-roles)),
+  and it is decided by integrity against every requirement that applies to the
+  field, as any write is (LABEL-46, LABEL-47). With no declaration, a `writer`
+  publishes and a `reader` does not, and a pattern that wants the entries of
+  some members only states that requirement on the field. An entry has the
+  integrity of its acting principal, which the server states from the session,
+  and of the values that flowed into it. It has no handler's integrity,
+  because the write is made in a client. An entry is released whole: its
+  value, its principal, and the fact that the session is connected go to every
+  session that may read the field. The value a session publishes carries the
+  label that the kernel in the browser derived for it, as for any value
+  computed from session-scope rows (CLIENT-55). The publication states that
+  label, and the server relays the value only where the label flows to the
+  field's. A value read from `present` carries the field's label.
+- **LABEL-107.** A guest frame's label
+  ([CLIENT-75](09-client-and-rendering.md#guest-frames)) is empty when the
+  frame is made, because a frame has no storage and no network and so holds
+  nothing from before. The label of each thing delivered to the frame joins
+  it: an input, a row, a field, an entry of a room, a field of a profile
+  record, and the member list, which is labeled with its space
+  ([SPACE-21](21-spaces-and-membership.md#the-space-instance)). The files of
+  the guest carry no label (LABEL-96). The handle of the viewer's own
+  principal, given as `self`, joins nothing: a session's principal is what
+  every event of that session states (LABEL-24), and a guest can do nothing
+  but send events and publish presence as that session. An event from the
+  frame carries the frame's label as the label of each argument, and a
+  presence value from it carries the frame's label as its label
+  (LABEL-106). The commit and the relay check those flows as they check
+  any.
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
@@ -635,7 +668,9 @@ sequence numbers.
   gestures have limited precision, so they make a poor reference clock, and
   the risk that remains is accepted.
 - **LABEL-58.** Input that a machine paces stays capped: key autorepeat, a
-  stream of pointer positions, and events from a guest frame.
+  stream of pointer positions, events from a guest frame, and
+  publications of presence
+  ([SERVER-59](11-server-host.md#presence)).
 - **LABEL-59.** The server bounds how many events one principal sends to one
   pattern per second, at a rate a person can reach, and holds what exceeds
   the bound. A server cannot tell a gesture from an event a modified client
@@ -907,6 +942,19 @@ requirements are changed to say so when this engine implements D13.
   bytes in a field the viewer may not read, the viewer's upload, event,
   and fetch observe nothing different. A migration tightens the field's
   label, and a fetch by a principal the new label excludes is refused.
+- **T-LABEL-41. Presence and labels.** A presence field is readable by two
+  tasters. A third member who holds a subscription to the same view is sent no
+  entry and no message when a taster joins or leaves the room, in equal bytes
+  with a room that stays empty. A handler that copies a field confidential to
+  its viewer into a presence field that the space may read is refused in the
+  browser. A modified client that publishes that value with its label is
+  refused by the server, and nothing is relayed. A session whose read of the
+  field is revoked is told so in the frame of that batch, its entry is removed
+  for the others, and its later publications are dropped. A `reader` is sent
+  the entries of a field with no declared policy, and its own publication is
+  not relayed. A field that requires an entry to be a taster's relays no entry
+  of another writer. A principal whose role is `sender` publishes nothing and
+  is sent nothing.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is
@@ -1048,6 +1096,9 @@ correspondence procedure, which is where its text and its proof belong.
 | The installer of a rule that a release adds | The follow stands in the place of whoever installed it at the check of VIEW-67, and the owner who withdraws the follow becomes its installer (FOLLOW-34). |
 | The setting `successor_trust` | It is removed when LABEL-97 is ruled, and the rule then holds in every deployment. Until then it stays, and is off unless set. |
 | A profile that reads with its person's access | A person's key may delegate the person's reads to a profile of the person. A read on the profile's session is admitted where the person may make it within the delegation's scope, what is read keeps the person's label, and nothing is written as the person ([IDENT-24](22-identity-and-delegation.md#representing-a-principal)). It holds with no setting. A scope finer than IDENT-6 states is left open. |
+| Who reads the member list | A principal whose role is `reader` or higher reads the list of a space's members, and a pattern reads it as its reader, labeled with the space (SPACE-16, SPACE-21, LANG-125, LANG-129). The record of membership changes stays with owners. The list is to move under a label of its own, which module 21 lists as an open question. |
+| The label of a presence entry | An entry, with its principal and the fact that its session is connected, is released to every session that may read the presence field. A published value is relayed under the label that the client's kernel derived, where the server finds that the label flows to the field's (LABEL-106). |
+| What a guest frame's label starts from, and who is looking | A frame's label is empty when the frame is made and grows with each thing delivered. The handle of the viewer's own principal adds nothing to it. The frame's label is the label of each argument a guest sends and of each presence value it publishes (LABEL-107). |
 
 ### Parked
 
@@ -1099,7 +1150,6 @@ proposed.
 | Evidence for a verb with no template | [SPACE-25](21-spaces-and-membership.md#the-space-instance) defines evidence for the reviewed verbs of the space instance as a signature over the verb, its arguments, and a nonce, and counts the command line's prompt on a terminal as a surface. §6 defines a reviewed surface as a rendered tree with a disclosure set, and has no surface for an act that no pattern draws. Whether a terminal's prompt gives the assurance a policy asks for is not stated. The record states the kind of surface, so a policy can refuse `terminal`. |
 | Adding a member as a release | [SPACE-18](21-spaces-and-membership.md#the-space-instance) admits a `grant` only with a gesture that showed what the member will read, and treats a grant to `everyone` the same way. §3.6.5 says a new member reads existing data, and §5.3.1 says a wider audience is a new release judgment. |
 | Removing a member | SPACE-15 applies a removal at the next check and rewrites no label. Not stated in the specification. |
-| Who reads the member list | SPACE-16 gives the list and the record of its changes to owners, and gives each member its own role. LANG-125 lets a pattern's view read the viewer's own role, confidential to that viewer, and nothing else of the relation. Not stated. |
 | The surface a trusted-action write names | LANG-121 and LABEL-103 name the handler and no surface: the surface is any endorsed template of the handler's own plan that binds the handler, and the action is that binding. §8.15.9 has a contract that names the trusted surface and the action. |
 | The arguments of a reviewed action | LANG-122 lets an argument read the rows of the lists the action sits in, disclosed values, and what the person entered, and nothing else. §3.8.4 requires integrity of the parameters of an intent and does not say which rendered values a parameter may be computed from. |
 | A principal read from a label | LANG-123 and LABEL-104 let a pattern read the subject of an `authored-by` or a `represents-principal` atom as a value, which carries the confidentiality of the labeled value and no integrity. §4.6.4.1 permits a bounded inspection of confidentiality labels and says nothing of reading an integrity atom's subject. |
