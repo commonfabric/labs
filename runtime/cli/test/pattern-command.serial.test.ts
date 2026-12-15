@@ -5,6 +5,7 @@
  * answered from the LLM client's process-wide mock catalog.
  */
 
+import { ValidationError } from "@cliffy/command";
 import { expect } from "@std/expect";
 import { join } from "@std/path";
 import { stub } from "@std/testing/mock";
@@ -33,6 +34,7 @@ import {
 } from "@commonfabric/test-support/test";
 import { delegationsCause } from "../../runner/src/runtime.ts";
 import {
+  deleteVersions,
   history,
   link,
   type PublishCommandDeps,
@@ -225,6 +227,19 @@ class FakeLineages {
         return () => ({ patternId: "pat-1", created: true, seq: 3 });
       case "unshareLineage":
         return () => ({ lineageId: "lin-1", unshared: true, changed: true });
+      case "deleteVersion":
+        return ({ versionId }) => ({
+          versionId,
+          deleted: true,
+          lineageDeleted: false,
+          droppedShare: false,
+        });
+      case "deleteLineage":
+        return ({ lineageId }) => ({
+          lineageId,
+          deleted: true,
+          droppedShares: 0,
+        });
       case "unpublishLineage":
         return () => ({
           lineageId: "lin-1",
@@ -770,6 +785,85 @@ describe("pattern", () => {
       expect(lineages.calls.some((call) => call.fn === "unshareLineage"))
         .toBe(false);
       expect(rendered).toEqual([]);
+      expect(Deno.exitCode).toBe(1);
+    });
+  });
+
+  describe("deleteVersions()", () => {
+    const deletions = () =>
+      lineages.calls.filter((call) => call.fn.startsWith("delete"));
+
+    it("deletes the one version named, and every version only under --all", async () => {
+      lineages.keep(await entrysSlot());
+
+      await deleteVersions(options(), entry, "1", ownerDeps());
+      await deleteVersions(options({ all: true }), entry, undefined, {
+        ...ownerDeps(),
+      });
+
+      expect(deletions().map(({ fn, body }) => [fn, body])).toEqual([
+        ["deleteVersion", { versionId: "ver-1" }],
+        ["deleteLineage", { lineageId: "lin-1" }],
+      ]);
+      expect(String(rendered[0].value)).toContain("Deleted v1 from the index.");
+    });
+
+    it("deletes by id with no entry file", async () => {
+      lineages.keep(await entrysSlot());
+
+      await deleteVersions(
+        options({ versionId: "ver-2", json: true }),
+        undefined,
+        undefined,
+        ownerDeps(),
+      );
+      await deleteVersions(
+        options({ lineage: "lin-1" }),
+        undefined,
+        undefined,
+        ownerDeps(),
+      );
+
+      expect(deletions().map(({ fn, body }) => [fn, body])).toEqual([
+        ["deleteVersion", { versionId: "ver-2" }],
+        ["deleteLineage", { lineageId: "lin-1" }],
+      ]);
+      expect(rendered[0]).toEqual({
+        value: {
+          deleted: "version",
+          versionId: "ver-2",
+          lineageDeleted: false,
+          droppedShare: false,
+        },
+        json: true,
+      });
+    });
+
+    it("refuses, deleting nothing, a command line that does not name exactly one thing to delete", async () => {
+      lineages.keep(await entrysSlot());
+      const refused = (
+        extra: Record<string, unknown>,
+        file?: string,
+        version?: string,
+      ) =>
+        expect(deleteVersions(options(extra), file, version, ownerDeps()))
+          .rejects.toThrow(ValidationError);
+
+      await refused({}, entry);
+      await refused({ all: true }, entry, "1");
+      await refused({});
+      await refused({ all: true });
+      await refused({ lineage: "lin-1" }, entry);
+      await refused({ lineage: "lin-1", versionId: "ver-1" });
+      await refused({ versionId: "ver-1", all: true });
+
+      expect(deletions()).toEqual([]);
+    });
+
+    it("exits 1 deleting nothing for an entry the index keeps no versions of", async () => {
+      await deleteVersions(options(), entry, "1", ownerDeps());
+
+      expect(deletions()).toEqual([]);
       expect(Deno.exitCode).toBe(1);
     });
   });

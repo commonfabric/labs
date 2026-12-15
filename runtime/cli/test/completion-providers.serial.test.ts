@@ -304,6 +304,7 @@ const DIRECTIVE_CASES: Array<[string, string, string | undefined]> = [
   ["cf pattern checkpoint ", "files", "*.tsx"],
   ["cf pattern history ", "files", "*.tsx"],
   ["cf pattern rollback ", "files", "*.tsx"],
+  ["cf pattern delete ", "files", "*.tsx"],
   ["cf pattern unpublish ", "files", "*.tsx"],
   ["cf pattern stable ", "files", "*.tsx"],
   ["cf pattern link ", "files", "*.tsx"],

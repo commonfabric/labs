@@ -24,6 +24,9 @@ import {
 } from "@commonfabric/pattern-index/store";
 import { mineLines, mineRows } from "../lib/pattern-mine.ts";
 import {
+  deleteKept,
+  deleteLines,
+  type DeleteRequest,
   entryHistory,
   historyLines,
   lineageLines,
@@ -521,6 +524,77 @@ export async function rollback(
   });
 }
 
+/** What `cf pattern delete` takes beyond the index options. */
+export interface DeleteCLIOptions extends IndexCLIOptions {
+  all?: boolean;
+  lineage?: string;
+  versionId?: string;
+}
+
+/**
+ * What a `cf pattern delete` command line names, which is exactly one of: a
+ * version of an entry, an entry's whole history (`--all`), a history by its
+ * id (`--lineage`), or a version by its id (`--version-id`).
+ *
+ * @throws ValidationError when it names none of them, or more than one.
+ */
+function deleteRequestOf(
+  options: DeleteCLIOptions,
+  entry: string | undefined,
+  version: string | undefined,
+): DeleteRequest {
+  const refuse = (message: string): never => {
+    throw new ValidationError(message, { exitCode: 1 });
+  };
+  const byId =
+    "--lineage and --version-id each name what to delete by its id; give one of them, with no entry file and no --all.";
+  const { lineage, versionId } = options;
+  if (lineage !== undefined) {
+    if (versionId !== undefined || entry !== undefined || options.all) {
+      refuse(byId);
+    }
+    return { lineageId: lineage };
+  }
+  if (versionId !== undefined) {
+    if (entry !== undefined || options.all) refuse(byId);
+    return { versionId };
+  }
+  if (entry === undefined) {
+    return refuse(
+      "Name the entry file whose versions to delete, or a history or a version by its id (--lineage, --version-id).",
+    );
+  }
+  if ((version === undefined) === (options.all !== true)) {
+    refuse(
+      "Name the one version to delete (cf pattern history lists them), or pass --all to delete every version of the pattern; not both.",
+    );
+  }
+  return version === undefined
+    ? { entry: absPath(entry), all: true }
+    : { entry: absPath(entry), version };
+}
+
+/**
+ * `cf pattern delete`: deletes kept versions from the index for good. It
+ * asks for no confirmation, since nothing it could ask would bring a version
+ * back; deleting every version of a pattern takes `--all` or the history's
+ * id, so a missing version number never does it.
+ */
+export async function deleteVersions(
+  options: DeleteCLIOptions,
+  entry?: string,
+  version?: string,
+  { render: out = render, ...access }: IndexDeps = {},
+): Promise<void> {
+  const request = deleteRequestOf(options, entry, version);
+  await ownerOnly(async () => {
+    const report = await deleteKept(request, await indexFor(options, access));
+    out(options.json ? report : deleteLines(report).join("\n"), {
+      json: options.json,
+    });
+  });
+}
+
 /** What `cf pattern checkpoint` reaches; the real piece and index by default. */
 export interface CheckpointDeps {
   readRunning?: typeof readRunningPattern;
@@ -871,6 +945,37 @@ export const pattern = new Command()
           "Restore version 3 of ./bins.tsx.",
         ),
     ).action(rollback),
+  )
+  /* pattern delete */
+  .command(
+    "delete",
+    indexAccessOptions(
+      new Command()
+        .description(
+          "Delete versions the index keeps of a pattern of yours, for good: " +
+            "one version, or with --all every version of the pattern. Your " +
+            "files and running pieces are left as they are. A version " +
+            "already shared stays readable by anyone holding its id.",
+        )
+        .arguments("[entry:string] [version:string]")
+        .option("--all", "Delete every version of the pattern.")
+        .option(
+          "--lineage <lineageId:string>",
+          "Delete every version of the pattern with this id, as cf pattern history --json lists it, in place of an entry file.",
+        )
+        .option(
+          "--version-id <versionId:string>",
+          "Delete the version with this id, in place of an entry file and a version number.",
+        )
+        .example(
+          cliText("cf pattern delete ./bins.tsx 3"),
+          "Delete version 3 of ./bins.tsx.",
+        )
+        .example(
+          cliText("cf pattern delete ./bins.tsx --all"),
+          "Delete every version the index keeps of ./bins.tsx.",
+        ),
+    ).action(deleteVersions),
   )
   /* pattern checkpoint */
   .command(

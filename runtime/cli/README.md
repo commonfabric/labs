@@ -4137,6 +4137,17 @@ them goes with `--no-index-version`, `setsrc --origin` or `new --from-index`
 (none of which keeps a version), and `--version-origin` does not go with
 `--version-entry`.
 
+`cf pattern delete <entry> <version>` deletes one kept version from the index
+for good, and `cf pattern delete <entry> --all` every version of the pattern;
+with neither a version nor `--all` it deletes nothing. `--lineage <lineageId>`
+and `--version-id <versionId>` name what to delete by the id
+`cf pattern history
+--json` lists, in place of an entry file, for a pattern with
+no file on this machine, such as one an agent made. It asks for no confirmation.
+The files on disk and running pieces are left as they are, and the next deploy
+keeps a new version. A version that was already shared stays readable by anyone
+holding its id, and the command says so; a share still being checked is dropped.
+
 `cf pattern checkpoint <entry> --cell <piece>` keeps what a piece runs now as a
 private version of the entry's lineage, without deploying: the pattern the piece
 points at, with its source, so it is exactly what was deployed. It is shared as

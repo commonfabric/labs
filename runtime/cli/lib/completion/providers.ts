@@ -1284,6 +1284,7 @@ const ARGUMENT_PROVIDERS: Readonly<Record<string, Provider>> = {
   "pattern checkpoint:entry": patternFiles,
   "pattern history:entry": patternFiles,
   "pattern rollback:entry": patternFiles,
+  "pattern delete:entry": patternFiles,
   "pattern unpublish:entry": patternFiles,
   "pattern stable:entry": patternFiles,
   "pattern link:entry": patternFiles,
