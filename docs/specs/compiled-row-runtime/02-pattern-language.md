@@ -1169,20 +1169,36 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   reads as a generation reads (LANG-65): pending, then a value of `Result`, or
   an error. It differs from `generateObject` in where the work is done. A
   generation is one request to a model. A run is done by the harness of the
-  person it runs for, with the tools that harness is configured with, and it
-  reads and calls what that person's delegation to the harness covers
-  ([EFFECT-62](10-effects-and-agents.md)). `request` holds `prompt`, a string
-  or an array of strings that are its parts; optionally `profile`, the name of
-  a profile the harness holds; and optionally `key`. Starting a run is not
-  repeatable, so a call in a derived position is issued as `once` issues an
-  event (LANG-136): once for each instance, call site, row, user, and key,
+  person it runs for, with the tools that harness offers, and it reads and
+  calls what that person's delegation to the harness covers
+  ([EFFECT-62](10-effects-and-agents.md)). `request` holds these fields, and
+  only `prompt` is required:
+
+  | Field | Holds |
+  | --- | --- |
+  | `prompt` | A string, or an array of strings that are its parts |
+  | `inputs` | A record of references the run may read, under the names the model sees them by: rows, collections, and instances. Each reaches the harness as a reference and never as a value |
+  | `tools` | The names of tools the run may use, from those the requester's harness offers |
+  | `profile` | The name of a profile the harness holds |
+  | `progress` | `true` where the run is to report milestones |
+  | `key` | As for `once` (LANG-136) |
+
+  What a run reads through `inputs` it reads as the requester, at the time it
+  reads, and the labels of those rows do not join the request's label. Data
+  written into the prompt does join it, so an author passes what the run
+  should look at through `inputs` and says what to do with it in the prompt.
+  While it is pending and afterwards, the call's value has `progress` where
+  the request asked for it: the latest milestone the run reported, with
+  `message`, a `sequence` number, and the time (EFFECT-63). Starting a run is
+  not repeatable, so a call in a derived position is issued as `once` issues
+  an event (LANG-136): once for each instance, call site, row, user, and key,
   when the request first has a value, as the principal whose write caused it.
-  The request is evaluated then, and a later change of the prompt under the
-  same key starts no second run. What a run may change follows the integrity
-  of the prompt. A part that is a value a person authored, passed on
-  unchanged, is that person's command to the run. A part the pattern composed
-  is context, whatever it says, so an author who wants a person's words to be
-  a command keeps them a part of their own. The spelling is a placeholder.
+  The request is evaluated then, and a later change of it under the same key
+  starts no second run. What a run may change follows the integrity of the
+  prompt. A part that is a value a person authored, passed on unchanged, is
+  that person's command to the run. A part the pattern composed is context,
+  whatever it says, so an author who wants a person's words to be a command
+  keeps them a part of their own. The spelling is a placeholder.
 
   An invented example:
 
@@ -1195,10 +1211,20 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   tasks.map((task) => {
     const run = agent<Summary>(
       task.ready
-        ? { prompt: [task.text, `Loaves on the list: ${loaves.length}`] }
+        ? {
+          prompt: [task.text, "Summarize what is still to bake."],
+          inputs: { loaves },
+          progress: true,
+        }
         : undefined,
     );
-    return <li>{run.pending ? "Working" : run.result?.text}</li>;
+    return (
+      <li>
+        {run.pending
+          ? run.progress?.message ?? "Working"
+          : run.result?.text}
+      </li>
+    );
   });
   ```
 

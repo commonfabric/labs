@@ -268,22 +268,44 @@ leaves from a handler's commit.
   to an event issued once, sent to a handler the compiler emits, and to a
   response relation as a generation has. That handler enqueues one request to
   the harness's sink (EFFECT-48). The request holds the prompt's parts, each
-  with its label, the profile's name, the result's type, and the requester,
-  which is the firing's acting principal. The connector writes it as a row of
-  `HarnessRequests` (EFFECT-55). A harness takes a request only of a person
-  whose chain it holds ([RUN-15](28-harness-runs-and-records.md#the-worker)),
-  so a run is done by a harness to which the requester issued an `acts-for`
-  delegation, which the requester's home space records
-  ([IDENT-19](22-identity-and-delegation.md#acting-for-a-principal)). That is
-  where a person chooses the harness that runs their agents, and with it the
-  tools those runs have. The run reads and calls as the requester, within that
-  delegation (IDENT-14). A part of the prompt is the requester's direct
-  command only where its value carries the requester's authorship unchanged
-  (LABEL-108); every other part is context, and a run with no direct command
-  changes nothing ([AGENT-8](26-agent-harness.md)). The result the run
-  supplies is checked against the result's type and becomes the response row,
-  and a run that fails or is canceled gives an error. While no harness holds
-  the requester's chain, the request waits and the call reads as pending.
+  with its label, the inputs as references, the names of the tools, the
+  profile's name, whether progress is asked for, the result's type, and the
+  requester, which is the firing's acting principal. The connector writes it
+  as a row of the `HarnessRequests` instance of the space the call is in
+  (EFFECT-55). The request, what the run reads through its inputs, the
+  progress, and the result are all rows of that space, and nothing of a
+  request is written to the requester's home space. A harness takes a request
+  only of a person whose chain it holds
+  ([RUN-15](28-harness-runs-and-records.md#the-worker)), so a run is done by a
+  harness to which the requester issued an `acts-for` delegation, which the
+  requester's home space records
+  ([IDENT-19](22-identity-and-delegation.md#acting-for-a-principal)). That
+  record is all the home holds about agents: it is where a person names the
+  harness that runs theirs, and with it the tools those runs have. The harness
+  follows the request view of each space it is started for. The run reads and
+  calls as the requester, within that delegation (IDENT-14). An input reaches
+  the run as a handle ([AGENT-37](26-agent-harness.md)), and the run reads
+  through it as the requester does. A tool the request names that the harness
+  does not offer fails the run before its first model request. A part of the
+  prompt is the requester's direct command only where its value carries the
+  requester's authorship unchanged (LABEL-108); every other part is context,
+  and a run with no direct command changes nothing
+  ([AGENT-8](26-agent-harness.md)). The result the run supplies is checked
+  against the result's type and becomes the response row, and a run that fails
+  or is canceled gives an error. While no harness holds the requester's chain,
+  the request waits and the call reads as pending.
+- **EFFECT-63.** Where a request asks for progress, the run is offered
+  `report_progress` ([AGENT-16](26-agent-harness.md)), and the harness writes
+  each message it reports to the request's row by the verb `recordProgress`,
+  which only the current claimant may send (RUN-28). The row holds the latest
+  milestone and no earlier one: its message, a sequence number that counts the
+  reports of that run from one, and the time the server committed it. It is
+  kept when the run ends. A milestone is what a model wrote after reading, so
+  it carries the confidentiality that bounds every write of the run to the
+  request ([IDENT-26](22-identity-and-delegation.md#acting-for-a-principal)),
+  and a reader who may not read the result is shown no progress. It is text to
+  show: it has the sink's integrity, it is no command, and a pattern that
+  passes it into another run's prompt passes context.
 
 ### Streaming
 
@@ -608,7 +630,14 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   changing the key starts one. With no harness holding the requester's chain,
   the call reads as pending, and a harness that is given the chain later
   claims the request. The plan holds no request to the harness's sink in a
-  derived value.
+  derived value. A run given a list through `inputs` reads its rows as the
+  requester, a row the requester may not read is refused to it, and the
+  request's label holds nothing of the list. A request that names a tool the
+  harness does not offer reads as an error, with no model request sent. A run
+  that reports three milestones leaves the third on the row with the sequence
+  number three, the call's value shows each in turn while it is pending and
+  the third after the result, and a reader who may not read the result is
+  shown none. A harness that has lost its claim cannot record progress.
 - **T-EFFECT-17. End to end.** For each connector the product ships, one
   request goes from a pattern's source through the compiler, the commit, the
   dispatcher, the connector's process, and back to a hole on a screen in a

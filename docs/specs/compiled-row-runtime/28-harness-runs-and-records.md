@@ -232,6 +232,14 @@ and this section is built on its proposal.
   one's log. The effects of the interrupted run stand, the request's row records
   each claimant, and the new run's first prompt says, as context, that an
   earlier run may have acted.
+- **RUN-28.** Where a request asks for progress
+  ([EFFECT-63](10-effects-and-agents.md)), the worker writes each message
+  that the run reports with `report_progress` to the request's row, by a
+  verb whose guard admits only the claimant the row names. It sends at
+  most one such event in each interval its configuration states, always
+  with the latest message, so a run that reports often writes few rows.
+  A write of progress that is refused cancels nothing: the run goes on,
+  and the next renewal decides whether the claim still holds.
 
 ### Records
 
@@ -434,7 +442,8 @@ Each test runs through
 - **One store for several harness processes.** RUN-16 gives one process
   the store. Two harnesses on one machine use two work roots. Whether they
   should share one is open, and RUN-27 would change with it.
-- **Requests across spaces.** A person's requests in several spaces are
-  listed through their home space
-  ([XSPACE-9](12-across-spaces-and-servers.md)). Whether a worker follows
-  one view there or one view in each space is open.
+- **Which spaces a worker follows.** A request is a row of the space that
+  asked ([EFFECT-62](10-effects-and-agents.md)), and `serve --requests`
+  names the view of one space. Whoever starts a harness names the spaces
+  it follows. How a harness that serves a person learns of a space that
+  person starts to use is not specified.
