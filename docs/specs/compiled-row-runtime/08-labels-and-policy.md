@@ -452,20 +452,27 @@ timing the engine reports, and an audit record.
   argument the client supplied and is labeled as any argument is. This
   requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
-- **LABEL-106.** A presence field declares its confidentiality as any field
-  does, and with no declaration it is governed by its space (D38). A session
-  is sent a room's entries, and learns whether a room has any, only while it
-  may read the field at that label. Publishing needs no more than that, so a
-  principal whose role is `reader` publishes. An entry is released whole: its
+- **LABEL-106.** A presence field is governed as any field is. Its declared
+  confidentiality, or its space's where it declares none (D38), decides who is
+  sent a room's entries and who learns whether a room has any. Publishing an
+  entry is a write to the field. It is admitted to a principal whose role
+  admits a write ([SPACE-10](21-spaces-and-membership.md#members-and-roles)),
+  and it is decided by integrity against every requirement that applies to the
+  field, as any write is (LABEL-46, LABEL-47). With no declaration, a `writer`
+  publishes and a `reader` does not, and a pattern that wants the entries of
+  some members only states that requirement on the field. An entry has the
+  integrity of its acting principal, which the server states from the session,
+  and of the values that flowed into it. It has no handler's integrity,
+  because the write is made in a client. An entry is released whole: its
   value, its principal, and the fact that the session is connected go to every
   session that may read the field. The value a session publishes carries the
   label that the kernel in the browser derived for it, as for any value
   computed from session-scope rows (CLIENT-55). The publication states that
   label, and the server relays the value only where the label flows to the
-  field's. An entry has the integrity of a value its principal supplied and no
-  more, so no write is admitted on the strength of one. A value read from
-  `present` carries the field's label. This requirement is proposed, and is a
-  row of [Rulings needed](#rulings-needed).
+  field's. A value read from `present` carries the field's label. What is
+  proposed here is the release of an entry and the relay of a value under a
+  label a client derived, and that part is a row of [Rulings
+  needed](#rulings-needed).
 - **LABEL-107.** A guest frame's label
   ([CLIENT-75](09-client-and-rendering.md#guest-frames)) is empty when the
   frame is made, because a frame has no storage and no network and so holds
@@ -928,8 +935,11 @@ requirements are changed to say so when this engine implements D13.
   browser. A modified client that publishes that value with its label is
   refused by the server, and nothing is relayed. A session whose read of the
   field is revoked is told so in the frame of that batch, its entry is removed
-  for the others, and its later publications are dropped. A principal whose
-  role is `sender` publishes nothing and is sent nothing.
+  for the others, and its later publications are dropped. A `reader` is sent
+  the entries of a field with no declared policy, and its own publication is
+  not relayed. A field that requires an entry to be a taster's relays no entry
+  of another writer. A principal whose role is `sender` publishes nothing and
+  is sent nothing.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is
@@ -1114,7 +1124,7 @@ proposed.
 | The arguments of a reviewed action | LANG-122 lets an argument read the rows of the lists the action sits in, disclosed values, and what the person entered, and nothing else. §3.8.4 requires integrity of the parameters of an intent and does not say which rendered values a parameter may be computed from. |
 | A principal read from a label | LANG-123 and LABEL-104 let a pattern read the subject of an `authored-by` or a `represents-principal` atom as a value, which carries the confidentiality of the labeled value and no integrity. §4.6.4.1 permits a bounded inspection of confidentiality labels and says nothing of reading an integrity atom's subject. |
 | The label and the integrity of bytes a person uploads | LABEL-105 gives the bytes no label apart from the field that holds their reference, and mints `ExternalIngest` at the upload, bound to the bytes' digest. The registry binds that atom to bytes a trusted host boundary admitted and does not name a member's upload as such a boundary, and nothing states that one stored copy may serve two fields with different labels. |
-| The label of a presence entry, and who publishes one | LABEL-106 releases an entry, with its principal and the fact that its session is connected, to every session that may read the field, lets any such session publish, and relays a value under a label that the client's kernel derived and the server checked for flow. The specification defines no state that is shared and never stored, and its rule for a value a client computes covers display and not a relay to other principals. |
+| The label of a presence entry | LABEL-106 releases an entry, with its principal and the fact that its session is connected, to every session that may read the field, and relays a value under a label that the client's kernel derived and the server checked for flow. The specification defines no state that is shared and never stored, and its rule for a value a client computes covers display and not a relay to other principals. |
 | What a guest frame's label starts from, and who is looking | LABEL-107 starts a frame's label empty, joins into it the label of each thing delivered, gives the handle of the viewer's own principal no label, and makes the frame's label the label of each argument a guest sends and of each presence value it publishes. The ruling on guest frames as opaque functions fixes the output label and says nothing of where it starts or of who is looking. |
 | The members of a home space | SPACE-13 fixes a home space's owner and admits no `reader` or `writer`. §3.6.4 says a personal space has fixed membership and also that it can be converted. |
 | The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |

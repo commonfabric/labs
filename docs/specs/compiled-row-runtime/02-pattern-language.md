@@ -225,12 +225,15 @@ State is declared by TypeScript types, and by nothing else.
   final position. `T` is a scalar, a literal union, or a record of those, and
   it may hold references to rows. It holds no collection, text field, blob
   reference, pattern reference, or vector. The field takes a default (LANG-14)
-  and a policy type that states its confidentiality. A write policy or an
-  integrity requirement on it is a compile error, because no transaction
-  admits its writes (LABEL-106). It is a field of a pattern's state or of a
-  row type, and each instance or row that owns it has one room. A presence
-  field in the state of a sub-pattern applied to each row therefore has a room
-  for each row (DATA-77). The spelling is a placeholder.
+  and policy types as any field does. Its confidentiality decides who is
+  shown its entries, and its integrity requirements decide whose entries
+  are relayed (LABEL-106). A requirement that names a handler is never met,
+  because an entry is written in a client and carries no handler's
+  integrity, and it is a compile error (PLAN-80). It is a field of a
+  pattern's state or of a row type, and each instance or row that owns it
+  has one room. A presence field in the state of a sub-pattern applied to
+  each row therefore has a room for each row (DATA-77). The spelling is a
+  placeholder.
 - **LANG-131.** A handler reads and writes its own session's value of a
   presence field as it does a `PerSession` field, and assigning `undefined`
   clears it. No expression writes the value of another session. An event
@@ -1030,16 +1033,20 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   gives a component. `files` names the guest's `document`, its `script`, and
   optionally a directory of `assets`, each by a specifier relative to the
   declaring module, and each is a file of the bundle
-  ([PLAN-104](03-compiler-and-plan.md)). `Contract` is an interface with up to
-  five members, each optional: `inputs`, a record of the values and
-  collections the guest is given; `verbs`, a record of the event types it may
-  send; `presence`, a record of presence value types; and `self` and
-  `participants`, each a record type of the fields of a profile record it asks
-  for (LANG-135). The contract is an ordinary module that the pattern and the
-  guest's own source both import, so one declaration types both sides. A
-  template places the component as an element. No template writes `cf-iframe`
-  itself, which is a compile error: a frame with no contract is given nothing
-  and can send nothing. The spelling is a placeholder.
+  ([PLAN-104](03-compiler-and-plan.md)). It may also state `grants`, a list of
+  what the frame is allowed to ask the browser for beyond drawing: any of
+  `"pointer-lock"`, `"gamepad"`, and `"autoplay"`, and no other entry
+  (CLIENT-74). A guest whose declaration states none is granted none.
+  `Contract` is an interface with up to five members, each optional: `inputs`,
+  a record of the values and collections the guest is given; `verbs`, a record
+  of the event types it may send; `presence`, a record of presence value
+  types; and `self` and `participants`, each a record type of the fields of a
+  profile record it asks for (LANG-135). The contract is an ordinary module
+  that the pattern and the guest's own source both import, so one declaration
+  types both sides. A template places the component as an element. No template
+  writes `cf-iframe` itself, which is a compile error: a frame with no
+  contract is given nothing and can send nothing. The spelling is a
+  placeholder.
 - **LANG-134.** The element has one attribute for each member of `inputs`,
   `verbs`, and `presence`, and the compiler checks each against the contract
   as it checks a component's attributes. An input is bound to an expression of
@@ -1651,23 +1658,24 @@ implementation plan sets out.
   and the pointer compiles to one event. A field with a default gives each
   session an entry with no handler. Each of these fails to compile: a write to
   another session's value, a collection or a blob reference in the record, a
-  write policy on the field, and a read of `present` in a rule, in an export,
+  write policy that names a handler, and a read of `present` in a rule, in
+  an export,
   and in a handler that writes a stored field. In plain evaluation the harness
   holds one room for each field and owner, and gives the engine's results.
 - **T-LANG-29. A guest declared.** A board declares a guest with two inputs,
-  two verbs, one presence member, `self`, and `participants`, and places it
-  once. The plan holds one guest node with those bindings and the hash of each
-  file. Each of these fails to compile: an attribute the contract does not
-  name, a required input with no attribute, a verb bound to a handler of
-  another event type, a presence member bound to a field of another type,
-  `self` on an element whose contract has none, a `self` value with no
-  `principal`, a file the bundle does not hold, a `cf-iframe` element in a
-  template, and a guest whose input is a note confidential to its viewer and
-  whose one verb writes a field of the space, where the diagnostic names the
-  note and the field. With the contract's `self` removed and nothing else
-  changed, the guest node states no `self`. The guest's source, compiled
-  against the same contract, fails to type-check where it reads an input the
-  contract lacks.
+  two verbs, one presence member, `self`, `participants`, and the grant
+  `"gamepad"`, and places it once. The plan holds one guest node with those
+  bindings, that grant, and the hash of each file. Each of these fails to
+  compile: an attribute the contract does not name, a required input with no
+  attribute, a verb bound to a handler of another event type, a presence
+  member bound to a field of another type, `self` on an element whose contract
+  has none, a `self` value with no `principal`, a file the bundle does not
+  hold, a grant other than the three, a `cf-iframe` element in a template, and
+  a guest whose input is a note confidential to its viewer and whose one verb
+  writes a field of the space, where the diagnostic names the note and the
+  field. With the contract's `self` removed and nothing else changed, the
+  guest node states no `self`. The guest's source, compiled against the same
+  contract, fails to type-check where it reads an input the contract lacks.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored

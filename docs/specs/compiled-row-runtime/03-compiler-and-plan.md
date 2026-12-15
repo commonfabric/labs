@@ -750,8 +750,8 @@ know about a plan without reading its body.
   view marks the stage that reads a room's entries, which is its last
   (CLIENT-55). The verifier rejects a plan in which a rule, a stage that the
   server evaluates, an export, an index, or a handler that writes a stored
-  field reads a room's entries. It rejects a presence field that has a write
-  policy, an integrity requirement, or a type LANG-130 excludes, and an
+  field reads a room's entries. It rejects a presence field whose
+  requirement names a handler or whose type LANG-130 excludes, and an
   instruction that writes an entry other than the session's own.
 - **PLAN-104.** A guest declaration (LANG-133) adds its files to the bundle:
   the document, the script, and every file under the assets directory, each
@@ -764,16 +764,18 @@ know about a plan without reading its body.
   place a guest is placed. A guest node states each input with its type, each
   verb with its event type and the bound handler or field reference its
   attribute names (PLAN-97), each presence member with its field, whether
-  `self` and `participants` are given and with which fields, the version of
-  the bridge ([CLIENT-98](09-client-and-rendering.md#guest-frames)), and each
-  file with its specifier, its SHA-256 hash, its size, and its media type,
-  which a fixed table gives from the specifier's extension. A plan's hash
-  therefore covers a guest's code, and so do an endorsement of its template
+  `self` and `participants` are given and with which fields, the grants the
+  declaration states, the version of the bridge
+  ([CLIENT-98](09-client-and-rendering.md#guest-frames)), and each file with
+  its specifier, its SHA-256 hash, its size, and its media type, which a fixed
+  table gives from the specifier's extension. A plan's hash therefore covers a
+  guest's code and its grants, and so do an endorsement of its template
   (CLIENT-70) and a trust statement over the plan (PLAN-59). The verifier
   rejects a guest node whose bindings do not have the types the node states,
-  whose verb binding is neither a bound handler nor a field reference, or
-  whose list names a file twice. The check of a pattern prints, for each guest
-  node, everything the guest is given and may send.
+  whose verb binding is neither a bound handler nor a field reference, whose
+  list names a file twice, or whose grants hold a name LANG-133 does not list.
+  The check of a pattern prints, for each guest node, everything the guest is
+  given, may send, and is granted.
 - **PLAN-102.** An exported output whose value is a collection of rows is
   a view of those rows whether or not its expression ends in a `map`. An
   export of `rows.toSorted(compare).slice(a, b)`, or of a filter of a

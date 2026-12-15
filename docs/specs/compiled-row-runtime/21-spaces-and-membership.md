@@ -121,7 +121,7 @@ enum CreateResult {
   | --- | --- |
   | `sender` | Opening a session with the space, describing the verbs of an instance it holds an address for, and sending events. It reads its own outcomes and rows whose label names it, and nothing else |
   | `reader` | Subscriptions and reads, each decided by labels. A label clause that names the space is satisfied by `reader` or higher |
-  | `writer` | Events whose writes are decided by integrity as any write is ([LABEL-46](08-labels-and-policy.md)), including the write that makes an instance ([DATA-72](05-data-model.md)) |
+  | `writer` | Events whose writes are decided by integrity as any write is ([LABEL-46](08-labels-and-policy.md)), including the write that makes an instance ([DATA-72](05-data-model.md)), and publications of presence, which are writes of the same kind ([LABEL-106](08-labels-and-policy.md)) |
   | `owner` | Every act this specification gives to the space's owner (SPACE-12), and the verbs of SPACE-17 |
 
   A role admits a message. It never decides a read or a write that labels

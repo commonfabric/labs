@@ -179,11 +179,12 @@ no second way to write.
   each, when the subscription is made, when its window moves, and when the
   space's policy position or grant position advances (CLIENT-21). It asks the
   core once, for each label and field, whether a published value's label flows
-  to the field's (LABEL-5), and it decides nothing about a label itself. It
-  removes a session's entries when the session unsubscribes, when the session
-  ends, and when its connection ends, which is when the transport reports
-  a close or its own keepalive fails. Presence adds no timer to that. A room
-  belongs to the space that holds its field and is held by that space's
+  to the field's (LABEL-5), and in the same way whether a session's principal
+  may write the field. It decides nothing about a label or a requirement
+  itself. It removes a session's entries when the session unsubscribes, when
+  the session ends, and when its connection ends, which is when the transport
+  reports a close or its own keepalive fails. Presence adds no timer to that.
+  A room belongs to the space that holds its field and is held by that space's
   server, and no server relays a room to another. A room with no session is
   dropped. A process that restarts holds no room, and each client publishes
   again when it reconnects

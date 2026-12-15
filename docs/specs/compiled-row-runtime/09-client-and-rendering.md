@@ -118,7 +118,7 @@ that a reader can skip
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20) |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
 | `present` | Client to server | A room, named by a subscription that reads it, the field, and the owning row. The label of the value. The session's value for the room, or none to clear it (CLIENT-95) |
-| `presence` | Server to client | A room, and each entry that changed since the last such message to the session: its number, its principal, and its value, or its removal. Or that the session may not read the room, or that its entry is over a bound (CLIENT-96) |
+| `presence` | Server to client | A room, and each entry that changed since the last such message to the session: its number, its principal, and its value, or its removal. Or that the session may not read the room, or that its entry is not relayed (LABEL-106, SERVER-59) |
 | `save` | Client to server | A request identifier, the space, a bundle, the compile's options, and optionally the hash of the plan the client expects ([LIFE-54](13-lifecycle-and-migration.md#saving-a-pattern)) |
 | `saved` | Server to client | The response to a `save`: the diagnostics, and where the compile reported no error, the hash of each plan, the lock as the compile changed it, and the outcome of the event that installed them |
 | `source` | Client to server | A request identifier, the space, and the hash of a plan |
@@ -735,19 +735,23 @@ presence.
 - **CLIENT-74.** The host makes a guest's frame through the `cf-iframe`
   component, from the files its guest node names
   ([PLAN-104](03-compiler-and-plan.md), CLIENT-105). The frame is a `srcdoc`
-  document whose `sandbox` attribute holds `allow-scripts` and no other token,
-  so its origin is opaque: it has no storage, no cookie, and no access to the
-  page that holds it. The host builds the document from the guest's document,
-  places the guest's script in it, and replaces each `cf-asset:` reference in
-  the document with a `data:` location of that asset. The content security
-  policy is written into the document by the host and enforced by the browser.
-  It starts from `default-src 'none'`. It admits the one script by its hash,
-  the compilation of WebAssembly, inline styles, a worker made from a `blob:`
+  document whose `sandbox` attribute holds `allow-scripts`, so its origin is
+  opaque: it has no storage, no cookie, and no access to the page that holds
+  it. The host builds the document from the guest's document, places the
+  guest's script in it, and replaces each `cf-asset:` reference in the
+  document with a `data:` location of that asset. The content security policy
+  is written into the document by the host and enforced by the browser. It
+  starts from `default-src 'none'`. It admits the one script by its hash, the
+  compilation of WebAssembly, inline styles, a worker made from a `blob:`
   location, and images, fonts, and media from `data:` and `blob:` locations.
   It admits no connection, no frame, and no form target. A guest has no
-  network access. The frame is granted no permission of the page: no
-  fullscreen, which would let a guest cover a surface the shell draws
-  (CLIENT-73), and no camera, microphone, location, or clipboard read.
+  network access. Beyond that the frame is given only what its guest node's
+  grants state (LANG-133), each a thing a game asks for: `pointer-lock` adds
+  the `sandbox` token that allows it, `gamepad` lets the frame read
+  controllers, and `autoplay` lets media start with no gesture. A frame whose
+  node states none has none of them. No declaration grants fullscreen, which
+  would let a guest cover a surface the shell draws (CLIENT-73), or a camera,
+  a microphone, a location, or a read of the clipboard.
 - **CLIENT-75.** To the engine a guest is an opaque function. The host keeps
   one label per frame, which is the join of the labels of everything delivered
   to the frame since it was made and only grows
@@ -1085,7 +1089,9 @@ process, with the registered `cf-*` components.
   and commits. A guest that sends events faster than the cap is held to the
   cap, and a call beyond the held number is answered `busy`. A guest's event
   that names a `TrustedActionWrite` field's handler is refused for want of
-  evidence. A request for fullscreen is refused.
+  evidence. A guest whose declaration grants pointer lock, a gamepad, and
+  autoplay uses each, and the same guest with no grants is refused each. A
+  request for fullscreen is refused whatever the declaration states.
 - **T-CLIENT-17. Entries.** Applying a frame with 50 row deltas, and one with
   one, each enter the core once.
 - **T-CLIENT-18. Local feedback.** The author's screen shows a vote within
@@ -1286,11 +1292,6 @@ One further item is open. It is also in that table:
   publication, the interval of the relay, and the entries of a room are
   configuration with no default. No target states how soon a write is on
   another session's screen.
-- **What more a guest frame may be granted.** CLIENT-74 grants a frame
-  no permission of the page. Pointer lock, a gamepad, and audio that
-  starts with no gesture are what games ask for. Whether the engine
-  grants any of them to any guest, and how a pattern's guest declaration
-  would ask for one, is not decided.
 - **A guest's own text for other readers.** A guest draws pixels, and
   nothing states what a reader that draws no frame is given in its
   place: a screen reader, a search index, or a tool that lists a space's
