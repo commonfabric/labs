@@ -1020,6 +1020,70 @@ async fn text_that_is_almost_the_key_is_passed_on_whole_and_in_order() {
 }
 
 #[tokio::test]
+async fn the_end_of_a_text_that_could_have_become_the_key_is_passed_on_with_the_response() {
+    for format in FORMATS {
+        let text = format!("It starts with {}", &KEY[..9]);
+        let pieces = match format {
+            WireFormat::ChatCompletions => vec![
+                event(
+                    &json!({ "choices": [{ "index": 0, "delta": { "content": text },
+                    "finish_reason": "stop" }] }),
+                ),
+                Act::Write(b"data: [DONE]\n\n".to_vec()),
+            ],
+            _ => vec![
+                event(
+                    &json!({ "type": "response.output_text.delta", "output_index": 0,
+                    "delta": text }),
+                ),
+                event(&json!({ "type": "response.completed", "response": {
+                    "status": "completed", "output": [{ "type": "message", "content": [
+                        { "type": "output_text", "text": text }] }] } })),
+            ],
+        };
+        let mut acts = vec![stream_head()];
+        acts.extend(pieces);
+        let acts = std::sync::Mutex::new(Some(acts));
+        let server = Server::start(move |_, _| acts.lock().unwrap().take().unwrap());
+        let gateway = select(format, &server.url(), json!({}));
+        let ask = Ask::default();
+        let response = ask.send(&*gateway).await.unwrap();
+        assert_eq!(response.text.as_deref(), Some(text.as_str()));
+        assert_eq!(ask.heard.parts(), ["It starts with ", &KEY[..9]]);
+    }
+}
+
+#[tokio::test]
+async fn a_stream_that_repeats_the_key_is_left_at_once() {
+    for format in FORMATS {
+        let server = Server::start(move |_, _| {
+            let mut acts = vec![stream_head()];
+            for piece in [&KEY[..9], &KEY[9..], "more"] {
+                acts.push(event(&match format {
+                    WireFormat::ChatCompletions => {
+                        json!({ "choices": [{ "index": 0, "delta": { "content": piece } }] })
+                    }
+                    _ => json!({ "type": "response.output_text.delta", "output_index": 0,
+                        "delta": piece }),
+                }));
+            }
+            // The stream has no last event, which alone would let the
+            // request be sent again.
+            acts.push(Act::UntilClosed);
+            acts
+        });
+        let gateway = select(format, &server.url(), json!({}));
+        let ask = Ask::default();
+        let sent = tokio::time::timeout(Duration::from_secs(5), ask.send(&*gateway)).await;
+        let failure = sent.expect("the stream is not waited on").unwrap_err();
+        assert_eq!(failure.class.as_str(), "credential-repeated");
+        assert_eq!(failure.retry_after_ms, None);
+        assert!(ask.heard.parts().is_empty());
+        assert!(server.wait_for_close(0, Duration::from_secs(5)));
+    }
+}
+
+#[tokio::test]
 async fn a_short_key_is_left_alone_in_a_response_and_removed_from_a_failure() {
     for format in FORMATS {
         for stream in [false, true] {
