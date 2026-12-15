@@ -21,16 +21,24 @@ The program is [floors.rs](floors.rs), with the generator
 its own. `fill` writes the store, 1,000 messages to a transaction. `read`
 takes the read and search figures in a process that has done nothing else.
 `write` takes the write figures and leaves the store larger than it found
-it, so it runs last. The files `results-*.jsonl` hold every line the
-program printed, and the tables below are those lines as
-[render.py](render.py) prints them:
+it, so it runs last. [run.sh](run.sh) runs the three for one size, and is
+the script that was used with its paths made arguments. The files
+`results-*.jsonl` hold every line the program printed, and after each mode
+one line that the script adds, `mode.seconds`, with the mode's wall time
+and the machine's load averages when it ended. The tables below are those
+lines as [render.py](render.py) prints them:
 
 ```text
-mail-floors fill  --work DIR --messages 215000 --body-bytes 7300
-mail-floors read  --work DIR --messages 215000 --body-bytes 7300
-mail-floors write --work DIR --messages 215000 --body-bytes 7300
+run.sh mail-floors DIR 1000 7300 > results-1000.jsonl
+run.sh mail-floors DIR 10000 7300 > results-10000.jsonl
+run.sh mail-floors DIR 100000 7300 > results-100000.jsonl
+run.sh mail-floors DIR 215000 7300 > results-215000.jsonl
+run.sh mail-floors DIR 1000000 10000 > results-1000000.jsonl
 python3 render.py results-*.jsonl
 ```
+
+The last argument is the mean length of a body in bytes, which is 7,300 to
+215,000 messages and 10,000 at 1,000,000, as the workload states.
 
 The store is laid out as the specification lays out a space:
 
@@ -74,6 +82,22 @@ so the most frequent sender holds about one message in nine.
   sittings on one day. Every write ends in a sync that reaches stable media
   (`fullfsync`), which takes about 4 ms on this machine and is most of
   each small write.
+- The `write` mode adds about 56,000 messages as it runs, in the order of
+  the write table's rows: 300 for the single message, 26,400 for the rates
+  by transaction size, 24,000 for the three rows that compare what is kept,
+  and 5,000 for the transactions of 1,000 records. Every line it prints
+  carries the size the store had when the mode started. The rates in the
+  columns for 1,000 and 10,000 messages are therefore those of a store that
+  grows to several times that size while they are taken.
+- The messages the `write` mode adds come from a second generator, which
+  numbers its conversations and its rare tokens from one. A message it adds
+  therefore joins a stored conversation, so its kept row is changed and
+  not created, and the token at the end of its body is one that a stored
+  message holds. The reads run before the `write` mode and see neither.
+- The counts of matching rows beside the searches for a subject's words
+  are those of the first 20 of the 100 queries that are timed.
+- A store of 1,000 messages is written in one transaction, so it has no
+  tenths.
 - The text is synthetic. Every body shares its paragraphs with others, so
   a search for frequent words matches most of the store. Real mail has a
   longer tail, and a search of it for frequent words matches fewer
@@ -175,9 +199,9 @@ or the megabytes of text divided by the time inside the transactions.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Messages a second, whole store | 903 | 2,235 | 1,807 | 639 | 494 |
 | MB of text a second, whole store | 7.150 | 17.1 | 13.8 | 4.889 | 5.113 |
-| Messages a second, first tenth | 903 | 2,243 | 1,906 | 918 | 624 |
+| Messages a second, first tenth |  | 2,243 | 1,906 | 918 | 624 |
 | Messages a second, last tenth |  | 1,249 | 1,434 | 1,182 | 619 |
-| Messages a second, slowest tenth | 903 | 1,249 | 1,371 | 376 | 350 |
+| Messages a second, slowest tenth |  | 1,249 | 1,371 | 376 | 350 |
 
 ### Disk and memory
 
@@ -258,9 +282,11 @@ reads each word's whole list to count its rows before it scores the first
 one. A search whose cost is to be flat needs those counts kept.
 
 **The memory of a process that searches is not bounded by the page cache.**
-After the windows and lookups, the process holds its 64 MiB page cache and
-little else, at every size. A pass that groups every row adds nothing,
-because SQLite streams it through the same cache. After the searches the
+The page cache is capped at 64 MiB. After the windows and lookups the
+process's resident memory is 7, 12, 50, 88, and 88 MB at the five sizes,
+which is the part of the cache it has filled and little else. A pass that
+groups every row adds nothing, because SQLite streams it through the same
+cache. After the searches the
 process holds 850 MB to 1.1 GB from 100,000 messages on.
 
 **The file is about 1.6 times the text.** The bodies are the text once, the
