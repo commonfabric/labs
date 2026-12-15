@@ -1,3 +1,7 @@
+# Wakes infra's Roll watershed (.github/workflows/watershed.yml there) when a
+# Compiled row publish run on compiled-row/v2 succeeds. GitHub starts a
+# workflow_run workflow only from the default branch, so this file has to be
+# on main even though the builds it reports come from compiled-row/v2.
 name: Notify Watershed
 
 on:
@@ -28,7 +32,7 @@ jobs:
           repositories: infra
           permission-actions: write
 
-      - name: 🚀 Roll watershed
+      - name: 📤 Roll watershed
         env:
           PRODUCER_RUN: ${{ github.event.workflow_run.id }}
           GH_TOKEN: ${{ steps.token.outputs.token }}

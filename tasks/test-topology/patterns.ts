@@ -1,6 +1,6 @@
 /** Generated-pattern integration tests. */
 import * as path from "@std/path";
-import { fileSuite, type Suite } from "./suite.ts";
+import { fileSuite, type Suite } from "@commonfabric/ci/suite";
 
 /** Test files directly inside a directory, repository-relative and sorted. */
 async function filesIn(

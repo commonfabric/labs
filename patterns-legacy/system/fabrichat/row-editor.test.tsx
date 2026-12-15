@@ -3,7 +3,8 @@
  * reader has one open at a time: opening the editor of one message closes the
  * one open in another row, a second row of the same message included, and an
  * edit of a message closes its editor, whether the edit arrives on the row's
- * own stream or on the room's.
+ * own stream or on the room's. An edit of another message on a row's stream
+ * leaves the row's editor open.
  */
 import { action, assert, pattern, TESTS, UI, Writable } from "commonfabric";
 import {
@@ -181,6 +182,36 @@ export default pattern(() => {
       {
         assertion: assert(() =>
           editorDisplay(onThird[UI], "Third, edited") === "none"
+        ),
+      },
+      // An edit of another message on a row's stream edits that message and
+      // leaves the row's editor open; one naming the row's message closes it.
+      { action: action(() => clickInRow(onThird[UI], "Third", "Edit")) },
+      {
+        action: onThird.editMessage,
+        event: {
+          message: messageOf(messages.key(1)),
+          target: { value: "Second, edited again" },
+        },
+        trustedUi: editGesture,
+      },
+      {
+        assertion: assert(() =>
+          editorDisplay(room[UI], "Second, edited again") === "none" &&
+          editorDisplay(onThird[UI], "Third, edited") === "block"
+        ),
+      },
+      {
+        action: onThird.editMessage,
+        event: {
+          message: messageOf(messages.key(2)),
+          target: { value: "Third, edited twice" },
+        },
+        trustedUi: editGesture,
+      },
+      {
+        assertion: assert(() =>
+          editorDisplay(onThird[UI], "Third, edited twice") === "none"
         ),
       },
       // Cancel closes an open editor and changes nothing.

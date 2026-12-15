@@ -15,7 +15,7 @@ import {
   runPackageIntegration,
   selectIntegrationTestFiles,
 } from "./integration.ts";
-import type { RunRecording } from "./test-records.ts";
+import type { RunRecording } from "@commonfabric/ci/records-local";
 test("selectIntegrationTestFiles keeps .test.ts files matching the filter", () => {
   const files = [
     "home-profile.test.ts",

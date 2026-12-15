@@ -16,6 +16,7 @@ import type {
 import { debugStr } from "@/value-debug";
 import { BaseCodecAct } from "./BaseCodecAct.ts";
 import { SELF_REP } from "./CodecRegistry.ts";
+import { UnencodableValueError } from "./UnencodableValueError.ts";
 
 /**
  * One act of encoding: what {@link BaseCodecAct} holds, the walk that turns a
@@ -91,14 +92,17 @@ export abstract class BaseEncodeAct<Encoded, SerializedForm = Encoded>
   /**
    * Enters a value, refusing a repeat visit.
    *
-   * @throws If `value` is already being encoded. A cycle has no encoding at
-   *   all, so this refuses rather than reporting, unlike its decode-side
-   *   counterpart: what is being refused is a local caller's own value, not
-   *   data off a channel.
+   * @throws `UnencodableValueError` if `value` is already being encoded. A
+   *   cycle has no encoding at all, so this refuses rather than reporting,
+   *   unlike its decode-side counterpart: what is being refused is a local
+   *   caller's own value, not data off a channel.
    */
   enter(value: object): void {
     if (!this.tryEnter(value)) {
-      throw new Error("Circular reference detected during encoding");
+      throw new UnencodableValueError(
+        "cycle",
+        "Circular reference detected during encoding",
+      );
     }
   }
 
@@ -106,9 +110,10 @@ export abstract class BaseEncodeAct<Encoded, SerializedForm = Encoded>
    * Encodes a `FabricValue` into the transport tree, dispatching on what the
    * registry says about it and handing a container to this format's own arms.
    *
-   * @throws If `value` holds something the format cannot carry: a
-   *   `FabricSpecialObject` whose class no codec in the registry claims, a
-   *   cycle, or an object that is no kind of `FabricValue` at all.
+   * @throws `UnencodableValueError` if `value` holds something the format
+   *   cannot carry: a `FabricSpecialObject` whose class no codec in the
+   *   registry claims, a cycle, or an object that is no kind of `FabricValue`
+   *   at all.
    */
   encodeValue(value: FabricValue): Encoded {
     const matched = this.registry.codecFromValue(value);
@@ -133,7 +138,8 @@ export abstract class BaseEncodeAct<Encoded, SerializedForm = Encoded>
     // out the right error message.
 
     if (isFabricSpecialObject(value)) {
-      throw new Error(
+      throw new UnencodableValueError(
+        "no-codec",
         `No codec registered for \`FabricSpecialObject\` subclass ${
           backtickQuote(value.constructor.name)
         }.`,
@@ -154,7 +160,8 @@ export abstract class BaseEncodeAct<Encoded, SerializedForm = Encoded>
         : (Object.getPrototypeOf(value) === null)
         ? "null-prototype object"
         : "instance";
-      throw new Error(
+      throw new UnencodableValueError(
+        "no-codec",
         debugStr`Cannot encode ${label} $quote${value}: no applicable codec.`,
       );
     }
@@ -166,7 +173,8 @@ export abstract class BaseEncodeAct<Encoded, SerializedForm = Encoded>
    * of everything it writes. The default requires nothing beyond what the
    * codec already ensured.
    *
-   * @throws If `state` holds something this format does not write.
+   * @throws `UnencodableValueError` if `state` holds something this format
+   *   does not write.
    */
   protected checkTerminalState(_state: Encoded): void {
     // Nothing to check for a format that holds a state to nothing further.
@@ -236,7 +244,7 @@ export abstract class BaseEncodeAct<Encoded, SerializedForm = Encoded>
    * readable. Both are worse than a refusal, and the caller is local code
    * whose value this is, rather than a channel handing over data.
    *
-   * @throws If `key` is one this runtime reserves.
+   * @throws `UnencodableValueError` if `key` is one this runtime reserves.
    */
   protected static assertEncodableKey(key: string): void {
     // TODO(danfuzz): Encode such a key, the format letting a record carry
@@ -247,7 +255,8 @@ export abstract class BaseEncodeAct<Encoded, SerializedForm = Encoded>
     // `record with key __proto__` and `record with key constructor` in
     // `base/data-model/test/fixtures/fvj1-conformance.json` record both.
     if (isUnsafeObjectKey(key)) {
-      throw new Error(
+      throw new UnencodableValueError(
+        "reserved-record-key",
         `Cannot encode an object with a key this runtime reserves: ${
           backtickQuote(key)
         }`,

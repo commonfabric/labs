@@ -249,7 +249,10 @@ export class RoomListServer {
     await controller.synced();
   }
 
-  /** Has `member` create a group with `members`, and returns its space. */
+  /**
+   * Has `member` create a group, and grant each of `members` OWNER of its
+   * space, as offering them the space does, and returns its space.
+   */
   async createGroup(
     member: MemberSession,
     requestId: string,
@@ -260,7 +263,7 @@ export class RoomListServer {
     await sendTrusted(member.controller, manager.key("createGroup"), {
       requestId,
       title,
-      members,
+      members: [],
     }, CHAT_START);
     const outcome = await member.waits.until(
       `the creation of ${title}`,
@@ -275,6 +278,11 @@ export class RoomListServer {
     await this.settle(member.controller);
     const room = await manager.key("requests").key(requestId).key("entry")
       .key("room").asSchema<Cell<unknown>>(HANDLE).pull();
+    if (members.length > 0) {
+      const acl = new ACLManager(member.controller.runtime, room.space as DID);
+      for (const other of members) await acl.set(other, "OWNER");
+      await this.settle(member.controller);
+    }
     return room.space as DID;
   }
 

@@ -78,6 +78,7 @@ const DIRS = [
   "runtime/transition",
   "base/static/scripts",
   "base/static/test",
+  "base/ci",
   "base/test-support",
   "base/text",
   "base/ts-transformers/lint-plugins",

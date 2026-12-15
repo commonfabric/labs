@@ -24,6 +24,7 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { addCounterpart } from "./counterpart-fixture.ts";
 import {
   MultiRuntimeHarness,
   type MultiRuntimeSession,
@@ -120,17 +121,35 @@ describe("fabrichat repeated creates across runtimes", () => {
   });
 
   it("creates groups after finding a direct room again", async () => {
+    const cy = await addCounterpart(harness, ada, "cy");
     await ada.send("openDirect", {
       requestId: "d-first",
-      counterpart: CY,
+      counterpart: cy.did,
+      profile: cy.profile,
     }, START_ACTION);
     await harness.settle();
     await ada.send("openDirect", {
       requestId: "d-again",
-      counterpart: CY,
+      counterpart: cy.did,
+      profile: cy.profile,
     }, START_ACTION);
     await harness.settle();
     expect(await ada.read(["requests", "d-again", "status"])).toBe("done");
+    const room = await ada.link(["requests", "d-first", "entry", "room"]);
+    expect(await ada.link(["requests", "d-again", "entry", "room"]))
+      .toEqual(room);
+    expect(
+      await ada.read([
+        "requests",
+        "d-first",
+        "entry",
+        "counterpartProfile",
+        "name",
+      ]),
+    ).toBe("cy");
+    await harness.settleUntil(async () =>
+      (await ada.read(["participants", "length"], { piece: room })) === 2
+    );
 
     expect(await createGroup("g-1", "One")).toBe("done");
     expect(await createGroup("g-2", "Two")).toBe("done");

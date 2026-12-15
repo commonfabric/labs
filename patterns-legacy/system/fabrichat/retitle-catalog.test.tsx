@@ -6,11 +6,10 @@
  * reaction: here, when they open it, and their host tells their manager they
  * joined it. Their next message leaves the title as it is. A retitle moves
  * the entry's title and nothing else, so its revision and membership stay as
- * they were. A retitle is a write in the room, and writing in a room is
- * joining it, so a member who forgot the room and retitles it has it back among
- * their chats, as a message or a reaction would. An entry that names the
- * room's space as something other than a room, as a container's does, keeps
- * its own title.
+ * they were. A retitle brings along only a catalog that lists the room, so a
+ * member who forgot the room and retitles it keeps it forgotten, under the
+ * title it had. An entry that names the room's space as something other than
+ * a room, as a container's does, keeps its own title.
  */
 import {
   action,
@@ -35,15 +34,12 @@ import {
 } from "../shared-space/shared-space-catalog.ts";
 import { FabriChatManagerCore, type ManagerStreamEvent } from "./manager.tsx";
 import {
+  type JoiningManager,
   type MessagesValue,
   type RoomStreamEvent,
   type SetTitleEvent,
 } from "./room-records.tsx";
-import {
-  type ChatRoomOutput,
-  FabriChatRoomCore,
-  type RoomManager,
-} from "./room.tsx";
+import { type ChatRoomOutput, FabriChatRoomCore } from "./room.tsx";
 import {
   CHAT_RETITLE_ACTION,
   CHAT_RETITLE_SURFACE,
@@ -215,7 +211,6 @@ const Viewer = pattern<ViewerInput, ViewerOutput>((input) => {
     offers: {},
   });
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -231,11 +226,8 @@ const Viewer = pattern<ViewerInput, ViewerOutput>((input) => {
     roster: setup.roster,
     self,
     manager: {
-      offerRoom: manager.offerRoom,
-      requests: manager.requests,
-      people: manager.people,
       joinRoom: manager.joinRoom,
-    } as RoomManager,
+    } as JoiningManager,
   } as RoomArg);
   const entry = computed(() =>
     readSharedSpaceCatalog(catalog).entries[spaceOf(self) ?? ""]
@@ -333,8 +325,8 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
           viewer.entryState === "saved"
         ),
       },
-      // Once he forgets the room, retitling it puts it back among his chats,
-      // under the new title.
+      // Once he forgets the room, retitling it leaves it forgotten, under the
+      // title it had.
       { action: viewer.forget, event: {} },
       { assertion: assert(() => viewer.entryState === "archived") },
       {
@@ -344,8 +336,9 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       },
       {
         assertion: assert(() =>
-          viewer.entryState === "saved" &&
-          viewer.entryTitle === "Weekend plans, take two"
+          viewer.about.title === "Weekend plans, take two" &&
+          viewer.entryState === "archived" &&
+          viewer.entryTitle === "Weekend plans"
         ),
       },
       { label: "bob-done" },

@@ -19,8 +19,6 @@ import {
   type AddIntegrity,
   assert,
   type Cell,
-  currentPrincipal,
-  type DID,
   handler,
   multiUserTest,
   pattern,
@@ -30,13 +28,20 @@ import {
 } from "commonfabric";
 import type { SharedSpaceCatalogStorage } from "../shared-space/shared-space-catalog.ts";
 import { FabriChatManagerCore, type ManagerStreamEvent } from "./manager.tsx";
-import { profileGesture, testRoomProfile } from "./room-test-fixture.ts";
+import {
+  introduce,
+  type MaybeDID,
+  namesProfile,
+  profileGesture,
+  type ProfileHolder,
+  profileOf,
+  testRoomProfile,
+} from "./room-test-fixture.ts";
 import {
   CHAT_START_ACTION,
   CHAT_START_SURFACE,
   type ChatIndexEntry,
   type ChatManagerNotice,
-  type ChatManagerProfile,
   type ChatProfile,
   type ChatRequestOutcome,
   type ChatRoomLink,
@@ -55,12 +60,6 @@ type UnattestedProfile = AddIntegrity<
   ChatProfile,
   readonly ["fabrichat-test-profile"]
 >;
-
-/** A DID a participant has written, or `""` before it has. */
-type MaybeDID = DID | "";
-
-/** A record linking a person's profile, once they have written it. */
-type ProfileHolder = { profile?: Cell<ChatManagerProfile> };
 
 /** What every session receives from the setup. */
 interface Setup {
@@ -96,39 +95,9 @@ export const setup = pattern(() => ({
   heldFromDave: Writable.of<{ room?: Cell<ChatRoomLink> }>({}),
 }));
 
-/** What `introduce` is bound to. */
-interface IntroduceState {
-  /** Where the actor's principal goes. */
-  me: Writable<MaybeDID>;
-}
-
-/** Records the actor's principal in `me`. */
-const introduce = handler<unknown, IntroduceState>((_event, { me }) => {
-  me.set(currentPrincipal() ?? "");
-});
-
 /** An empty shared-space catalog, as a manager lists its rooms from. */
 const emptyCatalog = () =>
   Writable.of<SharedSpaceCatalogStorage>({ entries: {}, offers: {} });
-
-/** A person's own profile, as the profile an event names. */
-function profileOf(profile: unknown): Cell<ChatManagerProfile>;
-function profileOf(profile: unknown): unknown {
-  return profile;
-}
-
-/**
- * Whether `entry` names the profile `holder` links, by the profile's own
- * link, not by a link that reaches it through `holder`.
- */
-const namesProfile = (
-  entry: ChatIndexEntry | undefined,
-  holder: Cell<ProfileHolder>,
-): boolean => {
-  const profile = holder.key("profile").resolveAsCell();
-  return entry?.counterpartProfile !== undefined &&
-    Writable.equalLinks(entry.counterpartProfile, profile);
-};
 
 /** The entry a request's outcome holds, if it holds one. */
 const entryOf = (
@@ -184,7 +153,6 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
     )
   );
   const manager = FabriChatManagerCore({
-    myProfile: own.profile,
     sessionProfile: own.profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct,
@@ -274,7 +242,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const direct = Writable.of<Record<string, ChatIndexEntry>>({});
   const manager = FabriChatManagerCore({
-    myProfile: own.profile,
     sessionProfile: own.profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct,
@@ -358,7 +325,6 @@ export const dave = pattern<{ setup: Setup }>(({ setup }) => {
   const profile = Writable.of<UnattestedProfile>({ name: "Dave" });
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -377,14 +343,19 @@ export const dave = pattern<{ setup: Setup }>(({ setup }) => {
       { await: "alice-accepted" },
       {
         action: manager.openDirect,
-        event: { requestId: "d-alice", counterpart: setup.aliceDid },
+        event: {
+          requestId: "d-alice",
+          counterpart: setup.aliceDid,
+          profile: profileOf(setup.aliceProfile.key("profile")),
+        },
         trustedUi: startGesture,
       },
       { action: action_hand_over },
       {
         assertion: assert(() =>
           manager.rooms.length === 1 &&
-          manager.rooms[0]?.counterpart === setup.aliceDid.get()
+          manager.rooms[0]?.counterpart === setup.aliceDid.get() &&
+          namesProfile(manager.rooms[0], setup.aliceProfile)
         ),
       },
       { label: "dave-done" },

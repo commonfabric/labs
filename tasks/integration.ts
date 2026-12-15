@@ -19,7 +19,7 @@ import {
   finishRunRecording,
   type RunRecording,
   startRunRecording,
-} from "./test-records.ts";
+} from "@commonfabric/ci/records-local";
 import {
   type FailedCommand,
   passed,
@@ -27,7 +27,8 @@ import {
   shellQuote,
   type TestResult,
   testResults,
-} from "./test-summary.ts";
+} from "@commonfabric/ci/test-summary";
+import { LABS_LOCAL } from "./local-recording.ts";
 
 export const ALL_PACKAGES = [
   "shell",
@@ -96,7 +97,7 @@ const DENO_HOST: IntegrationHost = {
   env: Deno.env,
   run: runCommand,
   pinShuffleSeed,
-  startRecording: startRunRecording,
+  startRecording: (env) => startRunRecording(LABS_LOCAL, env),
   finishRecording: finishRunRecording,
 };
 
@@ -233,7 +234,11 @@ export interface PackageOutcome {
 }
 
 /** Reproduces a file or a package with the local runner. */
-export function integrationRerun(pkg: string, file?: string): string {
+export function integrationRerun(
+  pkg: string,
+  file?: string,
+  _variant?: string,
+): string {
   const command = `deno task integration ${pkg}`;
   if (file === undefined) return command;
   const name = pkg === "pattern-tests"
@@ -320,8 +325,11 @@ export async function runPackageIntegration(
     );
   }
   const report = await readResults(spool, {
-    kind: "integration",
-    scope: pkg,
+    place: (_file, variant) => ({
+      kind: "integration",
+      scope: pkg,
+      ...(variant === undefined ? {} : { variant }),
+    }),
     ignoring: earlier,
   });
   for (const warning of report.warnings) {

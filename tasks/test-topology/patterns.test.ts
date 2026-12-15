@@ -3,7 +3,7 @@ import { dirname, fromFileUrl } from "@std/path";
 import { describe, it } from "@commonfabric/test-support/test";
 import { loadPatternSuites } from "./patterns.ts";
 import { loadPackageIntegrationSuites } from "./package-integration.ts";
-import type { Suite } from "./suite.ts";
+import type { Suite } from "@commonfabric/ci/suite";
 
 const root = dirname(dirname(dirname(fromFileUrl(import.meta.url))));
 const suites = [

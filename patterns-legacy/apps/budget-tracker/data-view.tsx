@@ -20,21 +20,26 @@ export default pattern<Input>(({ expenses, budgets }) => {
     return expenses.reduce((sum, e) => sum + (e.amount || 0), 0);
   });
 
+  // One entry per category, in the order its first expense appears. A category
+  // is free text, and storage holds a record key to 1,024 code points, so a
+  // category is a value in its entry and never a key.
   const spentByCategory = computed(() => {
-    if (!Array.isArray(expenses)) return {};
-    const result: Record<string, number> = {};
+    if (!Array.isArray(expenses)) return [];
+    const totals = new Map<string, number>();
     for (const expense of expenses) {
       const cat = expense.category || "Other";
-      result[cat] = (result[cat] || 0) + (expense.amount || 0);
+      totals.set(cat, (totals.get(cat) || 0) + (expense.amount || 0));
     }
-    return result;
+    return Array.from(totals, ([category, spent]) => ({ category, spent }));
   });
 
   const budgetStatus = computed(() => {
-    const spent = spentByCategory;
-    if (!spent || typeof spent !== "object") return [];
+    if (!Array.isArray(spentByCategory)) return [];
+    const spent = new Map<string, number>(
+      spentByCategory.map((entry) => [entry.category, entry.spent]),
+    );
 
-    const allCategories = new Set<string>(Object.keys(spent));
+    const allCategories = new Set<string>(spent.keys());
     if (Array.isArray(budgets)) {
       for (const b of budgets) {
         allCategories.add(b.category);
@@ -51,7 +56,7 @@ export default pattern<Input>(({ expenses, budgets }) => {
     return Array.from(allCategories)
       .sort()
       .map((category) => {
-        const categorySpent = spent[category] || 0;
+        const categorySpent = spent.get(category) || 0;
         const limit = budgetMap.get(category) ?? null;
         const remaining = limit !== null ? limit - categorySpent : null;
         const percentUsed = limit !== null && limit > 0
@@ -81,9 +86,9 @@ export default pattern<Input>(({ expenses, budgets }) => {
         <h4 style={{ margin: "0 0 0.5rem 0" }}>By Category</h4>
         <div style={{ marginBottom: "1rem" }}>
           {computed(() =>
-            Object.entries(spentByCategory).map(([cat, amount]) => (
+            spentByCategory.map((entry) => (
               <div>
-                {cat}: ${(amount as number).toFixed(2)}
+                {entry.category}: ${entry.spent.toFixed(2)}
               </div>
             ))
           )}

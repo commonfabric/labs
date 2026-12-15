@@ -6,16 +6,19 @@
  *
  * The profiles are what makes this different from a room seeded under a
  * stand-in. A profile Home creates is the root of a space of its own, so every
- * participant chip and every author badge a room renders reads a document in
+ * member chip and every author badge a room renders reads a document in
  * another space, and each carries the `represents-principal` label a message's
  * authorship is verified against. A room of twelve members opens thirteen
  * spaces besides its own.
  *
- * Writing joins a member to the room: the room tells the writer's manager,
- * which lists the room and puts the member on its roster. A member left with
- * nothing to write, in a room of fewer messages than members, joins the way a
- * visit to the room joins them in the shell, through their manager's
- * `joinRoom`. So every member is on the roster whatever the room's size.
+ * The starter is on the room's roster from its creation, which admits no one
+ * else; the starter then grants each other member OWNER of its space, as
+ * offering them the space does. Every other member
+ * joins the room the way the shell joins them when they open its page, by a
+ * visit (`joinVisitedSpaceOf()`), which lists the room in their Home and puts
+ * them on its roster; a member left with nothing to write, in a room of fewer
+ * messages than members, only visits. So every member is on the roster
+ * whatever the room's size.
  *
  * The members write in turn, each a block of consecutive messages, and a
  * member's runtime runs only while they write their block. Every runtime that
@@ -41,8 +44,8 @@
 
 import type { DID } from "@commonfabric/identity";
 import { Identity } from "@commonfabric/identity";
-import { joinVisitedRoomOf } from "@commonfabric/piece/ops";
-import type { Cell } from "@commonfabric/runner";
+import { joinVisitedSpaceOf } from "@commonfabric/piece/ops";
+import { ACLManager, type Cell } from "@commonfabric/runner";
 import {
   markRendererTrustedEvent,
   reviewedActionProvenance,
@@ -469,8 +472,9 @@ async function profileSpaceOf(member: MemberSession): Promise<DID> {
 }
 
 /**
- * Has the starter create the room from their manager, naming every other
- * member by address, and returns the room as the starter's runtime holds it.
+ * Has the starter create the room from their manager, and grant every other
+ * member OWNER of its space, and returns the room as the starter's runtime
+ * holds it.
  */
 export async function createRoom(
   starter: MemberSession,
@@ -481,7 +485,7 @@ export async function createRoom(
   await sendTrusted(starter.controller, manager.key("createGroup"), {
     requestId,
     title: ROOM_TITLE,
-    members: others.map((identity) => identity.did()),
+    members: [],
   }, CHAT_START);
   const outcome = await starter.waits.until(
     `${memberName(starter.index)}'s creation of the room`,
@@ -495,15 +499,18 @@ export async function createRoom(
       `The starter's manager refused the room: ${outcome.reason ?? "?"}`,
     );
   }
-  // The room's space and its grants exist on the server only once the
-  // starter's runtime has sent them there, and until then the other members
-  // may not read it.
+  // The room's space exists on the server only once the starter's runtime
+  // has sent it there, and until then no grant can be written to it.
   await starter.controller.runtime.idle();
   await starter.controller.synced();
   // The entry holds a link to the room, which only a schema marking the
   // position as a cell reads as one rather than as the room's value.
-  return await manager.key("requests").key(requestId).key("entry").key("room")
-    .asSchema<Cell<unknown>>({ asCell: ["cell"] }).pull();
+  const room = await manager.key("requests").key(requestId).key("entry")
+    .key("room").asSchema<Cell<unknown>>({ asCell: ["cell"] }).pull();
+  const acl = new ACLManager(starter.controller.runtime, room.space as DID);
+  for (const identity of others) await acl.set(identity.did(), "OWNER");
+  await starter.controller.synced();
+  return room;
 }
 
 /** Starts the room in `member`'s runtime, beside their Home. */
@@ -673,6 +680,27 @@ export async function seedFabrichatRoom(
       acted.set(member.index, await describeMember(member));
     }
   };
+  // Starts the room beside `member`'s Home, and joins them to it as opening
+  // its page in the shell does.
+  const visit = async (
+    member: MemberSession,
+    room: Cell<unknown>,
+  ): Promise<void> => {
+    await enterRoom(member, room);
+    const { decision } = await joinVisitedSpaceOf(
+      member.controller.runtime,
+      member.home,
+      member.identity.did(),
+      room.space as DID,
+    );
+    if (decision !== "sent") {
+      throw new Error(
+        `${
+          memberName(member.index)
+        }'s visit did not join the room: ${decision}`,
+      );
+    }
+  };
 
   try {
     const starter = await openRoomMember(0);
@@ -682,7 +710,7 @@ export async function seedFabrichatRoom(
     // The member who reacts, and replies beside the last writer, open from
     // the start: the second member, or the starter in a room of one.
     const helper = memberCount > 1 ? await openRoomMember(1) : starter;
-    if (helper !== starter) await enterRoom(helper, room);
+    if (helper !== starter) await visit(helper, room);
 
     let written = 0;
     let last = starter;
@@ -692,7 +720,7 @@ export async function seedFabrichatRoom(
         : writer === helper.index
         ? helper
         : await openRoomMember(writer);
-      if (author.room === undefined) await enterRoom(author, room);
+      if (author.room === undefined) await visit(author, room);
       for (const index of block) {
         // The author's copy has every earlier message before they write, so
         // their write reads the room as it stands rather than conflicting
@@ -730,33 +758,24 @@ export async function seedFabrichatRoom(
       }
     }
 
-    // A member with nothing to write joins as a visit joins them.
+    // A member with nothing to write only visits.
     for (let index = 0; index < memberCount; index++) {
       if (acted.has(index)) continue;
       const visitor = await openRoomMember(index);
-      await enterRoom(visitor, room);
-      const decision = await joinVisitedRoomOf(
-        visitor.controller.runtime,
-        visitor.home,
-        visitor.identity.did(),
-        room.space as DID,
-      );
-      if (decision !== "sent") {
-        throw new Error(
-          `${memberName(index)}'s visit did not join the room: ${decision}`,
-        );
-      }
+      await visit(visitor, room);
       const joined = acted.size + 1;
       await visitor.waits.until(
         `${memberName(index)}'s join by visit`,
-        visitor.room!.key("roster") as Cell<unknown[] | undefined>,
+        visitor.room!.key("participants") as Cell<unknown[] | undefined>,
         (list) => (list ?? []).length >= joined,
       );
       await record(visitor);
       await release(visitor);
     }
 
-    const roster = helper.room!.key("roster") as Cell<unknown[] | undefined>;
+    const roster = helper.room!.key("participants") as Cell<
+      unknown[] | undefined
+    >;
     await helper.waits.until(
       `${memberName(helper.index)}'s view of the full roster`,
       roster,

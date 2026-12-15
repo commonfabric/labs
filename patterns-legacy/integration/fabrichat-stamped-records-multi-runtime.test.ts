@@ -4,16 +4,18 @@
  * labeled data records its outcome. The manager's records share one document,
  * as a Home's manager's arguments do. Ada's Home stand-in lives in her home
  * space, and a refused request recorded from her labeled share inbox carries
- * her label. A group naming a member by principal alone, and a direct room
- * with someone named by principal alone, still land, each in a space of its
- * own that admits no such label, and the manager queues a notice for the
- * member it couldn't offer the room to.
+ * her label. A direct room with someone named by principal alone still
+ * lands, in a space of its own that admits no such label, and the manager
+ * queues a notice for the counterpart it couldn't offer the room to; a group
+ * naming a member is refused, and its refusal is recorded beside the labeled
+ * one.
  *
  * No toolshed or browser required (Deno workers + in-process storage server).
  */
 
 import { expect } from "@std/expect";
 import { join } from "@std/path";
+import { FabricEpochNsec } from "@commonfabric/data-model/fabric-primitives";
 import { Identity } from "@commonfabric/identity";
 import {
   afterEach,
@@ -75,7 +77,7 @@ describe("fabrichat stamped records across runtimes", () => {
     await harness.settle();
     await ada.send("recordOffers", {});
     await harness.settle();
-    expect(await ada.read(["requests", "offer-1"])).toEqual({
+    expect(await ada.read(["requests", "offer-1"])).toMatchObject({
       status: "refused",
       reason: "Labeled",
     });
@@ -85,18 +87,19 @@ describe("fabrichat stamped records across runtimes", () => {
     await harness?.dispose();
   });
 
-  it("creates a group naming a member by principal, and queues a notice for them", async () => {
+  it("refuses a group naming a member by principal, and queues no notice", async () => {
     await ada.send("createGroup", {
       requestId: "g-team",
       title: "Team",
       members: [CY],
     }, START_ACTION);
     await harness.settle();
-    expect(await ada.read(["requests", "g-team", "status"])).toBe("done");
-
-    const room = await ada.link(["requests", "g-team", "entry", "room"]);
-    expect(await ada.read(["about", "kind"], { piece: room })).toBe("group");
-    expect(await ada.read(["outgoingNotices", 0, "recipient"])).toBe(CY);
+    expect(await ada.read(["requests", "g-team"])).toMatchObject({
+      status: "refused",
+      reason:
+        "This app can't start a group this way. Update the app, then create the group and add people to it.",
+    });
+    expect(await ada.read(["outgoingNotices", "length"])).toBe(0);
   });
 
   it("creates a direct room with a counterpart named by principal, and records it", async () => {
@@ -110,5 +113,53 @@ describe("fabrichat stamped records across runtimes", () => {
     const room = await ada.link(["requests", "d-cy", "entry", "room"]);
     expect(await ada.read(["about", "kind"], { piece: room })).toBe("direct");
     expect(await ada.read(["outgoingNotices", 0, "recipient"])).toBe(CY);
+  });
+
+  it("creates a group under the id of an outcome the manager discarded", async () => {
+    // An outcome dated long past the retention period, which the next record
+    // has discarded by an event that also read the labeled outcome.
+    await ada.set(["requests", "g-again"], {
+      status: "refused",
+      reason: "Seeded.",
+      at: new FabricEpochNsec(1_000_000_000n),
+    });
+    expect(await ada.read(["requests", "g-again", "status"])).toBe("refused");
+    await ada.send("createGroup", {
+      requestId: "g-first",
+      title: "First",
+      members: [],
+    }, START_ACTION);
+    await harness.settle();
+    expect(await ada.read(["requests", "g-first", "status"])).toBe("done");
+    expect(await ada.read(["requests", "g-again"])).toBeUndefined();
+
+    await ada.send("createGroup", {
+      requestId: "g-again",
+      title: "Again",
+      members: [],
+    }, START_ACTION);
+    await harness.settle();
+    expect(await ada.read(["requests", "g-again", "status"])).toBe("done");
+  });
+
+  it("creates a group after a start sent again under a labeled outcome's id", async () => {
+    // A start sent under the id of the labeled outcome is decided already,
+    // and lists that outcome in the session's `startOutcomes`.
+    await ada.send("openDirect", {
+      requestId: "offer-1",
+      counterpart: CY,
+    }, START_ACTION);
+    await harness.settleUntil(async () =>
+      (await ada.read(["startOutcomes", 0, "requestId"])) === "offer-1"
+    );
+
+    await ada.send("createGroup", {
+      requestId: "g-after",
+      title: "After",
+      members: [],
+    }, START_ACTION);
+    await harness.settle();
+    expect(await ada.read(["requests", "g-after", "status"])).toBe("done");
+    expect(await ada.read(["startOutcomes", 0, "requestId"])).toBe("g-after");
   });
 });

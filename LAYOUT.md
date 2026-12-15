@@ -34,8 +34,10 @@ the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
   compiler that turns a pattern's TypeScript into code the runtime can run
   (`js-compiler`, `ts-transformers`, and `schema-generator`), the client for
   language-model services (`llm`), the reader of the GitHub webhook relay
-  (`github-webhooks`), a front-end build tool (`felt`), and the code that
-  records test results (`test-support`).
+  (`github-webhooks`), a front-end build tool (`felt`), the code that records
+  test results (`test-support`), and the continuous-integration machinery that
+  plans, runs, and judges test runs (`ci`), which this repository and others run
+  over their own suites.
 - `runtime/core/` holds the compiled row engine, server, compiler and `cf`
   command. The browser shell and FUSE mount use `runtime/row-client/`. The Deno
   agent harness in `runtime/cf-harness/` depends on the Cell packages, including

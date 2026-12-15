@@ -23,6 +23,7 @@ import {
   type CfcConfClause,
   type CfcObservedConfidentiality,
   clauseAlternatives,
+  clausesEqual,
   type IFCLabel,
 } from "@commonfabric/runner/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
@@ -52,6 +53,12 @@ export const URL_ADDRESS_CLASS = "url-address";
  * sessions of one browsing scope contact, for the task the words state.
  */
 export const BROWSER_TASK_CLASS = "browser-task";
+
+/**
+ * The resource class of a payment card number the person wrote, scoped to the
+ * consent whose words hold it, which no agent's ceiling admits.
+ */
+export const CARD_NUMBER_CLASS = "card-number";
 
 /** Whose browsing a run does, and in which browsing scope. */
 export interface BrowsingTask {
@@ -132,6 +139,23 @@ export const browsingPromptConfidentiality = (
   task: BrowsingTask,
 ): CfcConfClause => ({
   anyOf: [cfcAtom.user(task.person), browserTaskAtom(task)],
+});
+
+/**
+ * The confidentiality of a payment card number in `person`'s words: theirs,
+ * or, for each consent of `intentIds` whose words hold it, a card number under
+ * that consent.
+ */
+export const cardNumberConfidentiality = (
+  person: string,
+  intentIds: readonly string[],
+): CfcConfClause => ({
+  anyOf: [
+    cfcAtom.user(person),
+    ...intentIds.map((intentId) =>
+      cfcAtom.resource(CARD_NUMBER_CLASS, person, { intentId })
+    ),
+  ],
 });
 
 /**
@@ -328,7 +352,8 @@ export const browsingCeilingOf = (
  * agent's observation policy rather than to its ceiling. Every other clause
  * needs an alternative that is `task` itself, or its person's account data or
  * a value released to them at a site of the ceiling's, or, for a ceiling with
- * `person`, the finder's, the person's own `User` atom.
+ * `person`, the finder's, the person's own `User` atom, unless the clause is a
+ * payment card number's, which no agent observes (CFC §13.13.19.15).
  */
 export const browsingCeilingAdmits = (
   confidentiality: CfcObservedConfidentiality,
@@ -343,16 +368,19 @@ export const browsingCeilingAdmits = (
     isResourceOf(atom, resourceClass) && atom.subject === task.person &&
     (sites === "every" ||
       sites.some((site) => isPersonsAtSite(atom, task.person, site)));
-  return confidentiality.every((clause) =>
-    isCaveatClause(clause) ||
-    clauseAlternatives(clause).some((atom) =>
-      isBrowserTask(atom, task) ||
-      (ceiling.person === true && isObjectNotArray(atom) &&
-        atom.type === CFC_ATOM_TYPE.User && atom.subject === task.person) ||
-      admits(atom, WEB_ACCOUNT_DATA_CLASS, ceiling.accountData) ||
-      admits(atom, RELEASED_TO_SITE_CLASS, ceiling.released)
-    )
-  );
+  return confidentiality.every((clause) => {
+    const alternatives = clauseAlternatives(clause);
+    const person = ceiling.person === true &&
+      !alternatives.some((atom) => isResourceOf(atom, CARD_NUMBER_CLASS));
+    return isCaveatClause(clause) ||
+      alternatives.some((atom) =>
+        isBrowserTask(atom, task) ||
+        (person && isObjectNotArray(atom) &&
+          atom.type === CFC_ATOM_TYPE.User && atom.subject === task.person) ||
+        admits(atom, WEB_ACCOUNT_DATA_CLASS, ceiling.accountData) ||
+        admits(atom, RELEASED_TO_SITE_CLASS, ceiling.released)
+      );
+  });
 };
 
 /** Whether page caveats are all that `clause` is made up of. */
@@ -361,8 +389,18 @@ const isCaveatClause = (clause: CfcConfClause): boolean => {
   return alternatives.length > 0 && alternatives.every(isPageCaveat);
 };
 
+/** Adds to `into` each of `clauses` it does not already hold. */
+export const joinClauses = (
+  into: CfcConfClause[],
+  clauses: readonly CfcConfClause[],
+): void => {
+  for (const clause of clauses) {
+    if (!into.some((held) => clausesEqual(held, clause))) into.push(clause);
+  }
+};
+
 /** Whether `atom` is a resource of class `resourceClass`. */
-const isResourceOf = (
+export const isResourceOf = (
   atom: unknown,
   resourceClass: string,
 ): atom is Record<string, unknown> =>

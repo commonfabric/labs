@@ -591,8 +591,18 @@ export function applyInvite(
       ) return failure("invite-unavailable");
       if (addressedElsewhere(row)) return failure("not-addressee");
       const current = capability();
+      // An entry of the principal's own is what makes it a member, and the
+      // grant to every principal admits it without one, so a redemption
+      // writes the invitation's entry where that grant is at the
+      // invitation's level too. Where the grant is stronger it writes none:
+      // an entry of the principal's own overrides the grant, so one at the
+      // invitation's level would take the stronger access away, and one at
+      // the grant's would outlast the grant with more than the invitation
+      // gives.
+      const joins = !request.implicitOwner && current === row.access &&
+        acl[principal as keyof ACL] === undefined;
       let commit: AppliedCommit | undefined;
-      if (current === null || !isCapable(current, row.access)) {
+      if (current === null || !isCapable(current, row.access) || joins) {
         const updated = { ...acl, [principal]: row.access };
         commit = apply({
           sessionId: "invite-service",

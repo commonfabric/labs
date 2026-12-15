@@ -23,6 +23,12 @@
 
 import { STATUS_RANK, worstStatus } from "../lib.ts";
 import { type DetailRow, detailList } from "../detail-list.ts";
+import {
+  isSocks5,
+  optionsForProxy,
+  type ProxyFetchInit,
+  proxyUrl,
+} from "../tailnet-proxy.ts";
 import type { Status, Tile, TileView } from "../types.ts";
 
 const HEALTH_PATH = "/_health";
@@ -44,8 +50,6 @@ const SOCKS5_SUCCEEDED = 0;
 const SOCKS5_DEFAULT_PORT = 1080;
 
 type CreateHttpClient = typeof Deno.createHttpClient;
-type HttpClientOptions = Parameters<CreateHttpClient>[0];
-type ProxyFetchInit = RequestInit & { client?: Deno.HttpClient };
 type ResolveDns = (
   query: string,
   recordType: "A" | "AAAA",
@@ -157,33 +161,6 @@ export function setProdUptimeProxyStreamOpenerForTest(
     openProxyStream = previous;
     reachedAt.clear();
   };
-}
-
-function proxyUrl(proxy: string): URL {
-  let url: URL;
-  try {
-    url = new URL(proxy);
-  } catch (cause) {
-    throw new TypeError(`invalid PROD_PROXY URL: ${proxy}`, { cause });
-  }
-
-  if (url.username !== "" || url.password !== "") {
-    throw new TypeError("PROD_PROXY URL must not contain credentials");
-  }
-  if (!isSocks5(url) && url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new TypeError(`unsupported PROD_PROXY URL scheme: ${url.protocol}`);
-  }
-  return url;
-}
-
-function optionsForProxy(url: URL, proxy: string): HttpClientOptions {
-  return isSocks5(url)
-    ? { proxy: { transport: "socks5", url: proxy } }
-    : { proxy: { url: proxy } };
-}
-
-function isSocks5(url: URL): boolean {
-  return url.protocol === "socks5:" || url.protocol === "socks5h:";
 }
 
 function isTailnetName(hostname: string): boolean {
@@ -587,7 +564,7 @@ export const prodUptime: Tile = {
     try {
       if (proxy !== undefined) {
         parsedProxy = proxyUrl(proxy);
-        client = createHttpClient(optionsForProxy(parsedProxy, proxy));
+        client = createHttpClient(optionsForProxy(proxy));
       }
     } catch {
       parsedProxy = undefined;

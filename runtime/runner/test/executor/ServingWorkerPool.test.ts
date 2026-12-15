@@ -31,6 +31,7 @@ import {
   type FakeServingWorker,
   fakeServingWorkers,
 } from "../support/fake-serving-workers.ts";
+import { parseSpaceHostOrigins } from "../../src/executor/owner-space-hosts.ts";
 
 const identity = await Identity.fromPassphrase("serving-worker-pool");
 const alpha = "did:key:z6MkServingWorkerPoolAlpha" as MemorySpace;
@@ -80,6 +81,29 @@ describe("ServingWorkerPool", () => {
 
     it("throws for a `spareWorkers` that is not a whole number", () => {
       expect(() => start({ spareWorkers: 0.5 })).toThrow("spareWorkers");
+    });
+
+    it("throws for `spaceHostOrigins` given without a route", () => {
+      const parsed = parseSpaceHostOrigins("https://alice.toolshed.example");
+      if (parsed === undefined || "refused" in parsed) {
+        throw new Error("the origin parses");
+      }
+
+      expect(() => start({ spaceHostOrigins: parsed.origins })).toThrow(
+        "needs a route",
+      );
+    });
+
+    it("starts each worker's host with the spaces at a host the launch names", async () => {
+      const started = start({
+        spareWorkers: 1,
+        route: new URL("http://localhost:8000"),
+        spaceHostMap: { [alpha]: "https://estuary.example" },
+      });
+      await started.ready;
+      expect(workers()[0].spaceHostMap).toEqual({
+        [alpha]: "https://estuary.example",
+      });
     });
 
     it("starts no worker while no space has anything to serve", async () => {

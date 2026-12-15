@@ -15,7 +15,7 @@ type PartialCallback = (text: string) => void;
 /**
  * Returns the headers a request to the LLM service is sent with, given the
  * headers it would otherwise carry: those headers and a proof of which key
- * sent the request, which the service's model routes verify.
+ * sent the request, which the service's model routes require.
  */
 export type LLMRequestSigner = (request: {
   url: URL;
@@ -34,7 +34,10 @@ export interface LLMCallOptions {
    */
   endpoint?: string | URL;
 
-  /** Signs the request. Without it, the request carries no proof. */
+  /**
+   * Signs the request. Without it, the request carries no proof, and the
+   * toolshed's model routes refuse it.
+   */
   sign?: LLMRequestSigner;
 }
 

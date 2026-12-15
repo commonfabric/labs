@@ -6,7 +6,7 @@ import {
   type Location,
   type Suite,
   type Unit,
-} from "./suite.ts";
+} from "@commonfabric/ci/suite";
 
 /** What a unit's record is named for. */
 const PREFIX = "build-binary";

@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { type Board, buildBoard, type Runner, type RunnersMessage, type Trouble } from "../runner-board.ts";
 import { RUN_PALETTES, RunColors } from "../run-colors.ts";
-import type { ActiveJob, JobNews, Outcome } from "../runner-jobs.ts";
+import { type ActiveJob, type JobNews, JobTracker, type Outcome, type RecentKind, type TrackerSnapshot } from "../runner-jobs.ts";
 import { RUNNER_MAXIMUMS } from "../runner-maximums.ts";
 import {
   BOARD_WIDTH,
@@ -153,7 +153,7 @@ function hostedJob(id: number, runId: number): ActiveJob {
 
 // A runner of machine `ci-mac-01`, which takes the jobs labeled `labs`.
 function runner(name: string, online = true): Runner {
-  return { owner: "acme", name, labels: ["self-hosted", "macOS", "ci-mac-01", "labs"], online };
+  return { owner: "acme", name, labels: ["self-hosted", "macOS", "ci-mac-01", "labs"], online, outOfService: false };
 }
 
 const RUNNERS = [runner("ci-mac-01-1"), runner("ci-mac-01-2")];
@@ -164,13 +164,18 @@ const MANY_RUNNERS = Array.from({ length: 600 }, (_, i) => runner(`ci-mac-01-${i
 // The board of `jobs` on `runners`, with the pull requests `pulls` names.
 function boardOf(
   jobs: readonly ActiveJob[],
-  { pulls = new Map(), runners = RUNNERS }: {
+  { pulls = new Map(), runners = RUNNERS, recent = [] }: {
     pulls?: ReadonlyMap<number, number>;
     runners?: readonly Runner[];
+    recent?: readonly RecentKind[];
   } = {},
 ): Board {
-  return buildBoard(jobs, runners, [], {}, (runId) => pulls.get(runId));
+  return buildBoard(jobs, runners, [], {}, (runId) => pulls.get(runId), recent);
 }
+
+// The kind of the jobs on GitHub's runners that `hostedJob()` makes, as it is
+// remembered once the last of them has left.
+const HOSTED_KIND: RecentKind = { owner: "acme", labels: ["ubuntu-latest"], runnerGroup: "GitHub Actions", at: 0 };
 
 const noOutcome = (): Outcome | undefined => undefined;
 
@@ -314,18 +319,19 @@ function checkedClock(): {
 // ends `outcomes`, and `trouble`.
 function snapshot(
   jobs: readonly ActiveJob[],
-  { trouble = CALM, runners = RUNNERS, outcomes = [], version = "v1", runs = [] }: {
+  { trouble = CALM, runners = RUNNERS, outcomes = [], version = "v1", runs = [], recent = [] }: {
     trouble?: Trouble;
     runners?: readonly Runner[];
     outcomes?: readonly (readonly [number, Outcome])[];
     version?: string;
     runs?: readonly (readonly [number, number, number])[];
+    recent?: TrackerSnapshot["recent"];
   } = {},
 ): RunnersMessage {
   return {
     type: "snapshot",
     version,
-    tracker: { jobs, runs, pullRequests: [[4, 12]], outcomes },
+    tracker: { jobs, runs, pullRequests: [[4, 12]], outcomes, recent },
     runners,
     larger: [],
     trouble,
@@ -542,7 +548,7 @@ describe("runner-view", () => {
             const { view } = viewOf(elements);
             view.show(boardOf([hostedJob(1, 7)], { runners: [] }), noOutcome, true);
             expect(outlines(elements.chrome)).toEqual([]);
-            view.show(boardOf([], { runners: [] }), noOutcome, false);
+            view.show(boardOf([], { runners: [], recent: [HOSTED_KIND] }), noOutcome, false);
             browser.frame();
             expect(outlines(elements.chrome)).toHaveLength(1);
           });
@@ -558,6 +564,46 @@ describe("runner-view", () => {
             );
             expect(cross).toHaveLength(1);
             expect(texts(elements.chrome).map(({ text }) => text)).not.toContain("1");
+          });
+
+          it("stripes the box of a machine whose runners are all out of service, and no other", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+            const out = (name: string) => ({ ...runner(name), outOfService: true });
+            const stripes = () =>
+              context2dOf(elements.chrome).marks.filter((mark) =>
+                mark.kind === "stroke" && mark.clip?.[0]?.kind === "box" &&
+                mark.shapes.length > 0 && mark.shapes.every((shape) => shape.kind === "line")
+              );
+            view.show(boardOf([], { runners: [out("ci-mac-01-1"), out("ci-mac-01-2")] }), noOutcome, true);
+            expect(stripes()).toHaveLength(1);
+            view.show(boardOf([], { runners: [out("ci-mac-01-1"), runner("ci-mac-01-2")] }), noOutcome, true);
+            expect(stripes()).toEqual([]);
+          });
+
+          it("outlines the slot of a runner out of service in dashes, crossed out or red only while in service and offline", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+            const out = (name: string, online: boolean) => ({ ...runner(name, online), outOfService: true });
+            view.show(
+              boardOf([], {
+                runners: [out("ci-mac-01-1", true), out("ci-mac-01-2", false), runner("ci-mac-01-3"), runner("ci-mac-01-4", false)],
+              }),
+              noOutcome,
+              true,
+            );
+            const slots = context2dOf(elements.chrome).marks.flatMap((mark) =>
+              mark.kind === "stroke" && mark.shapes.length === 1 && mark.shapes[0].kind === "circle"
+                ? [[mark.dashed, mark.color === OUTCOME_COLORS.failed]]
+                : []
+            );
+            expect(slots).toEqual([[true, false], [true, false], [false, false], [false, true]]);
+            const crosses = context2dOf(elements.chrome).marks.filter((mark) =>
+              mark.kind === "stroke" && mark.shapes.some((shape) => shape.kind === "line")
+            );
+            expect(crosses).toHaveLength(1);
+            expect(texts(elements.chrome).map(({ text }) => text)).toEqual(expect.arrayContaining(["1", "2", "3"]));
+            expect(texts(elements.chrome).map(({ text }) => text)).not.toContain("4");
           });
 
           it("labels no slot once the slots are too small to hold a label", () => {
@@ -586,7 +632,7 @@ describe("runner-view", () => {
             expect(size()).toBe(roomy);
           });
 
-          it("keeps a pool that has gone empty while it fits, and forgets it once keeping it would make the circles smaller", () => {
+          it("shows a pool only while the board has it", () => {
             const elements = mount();
             const { view } = viewOf(elements);
             const headings = () =>
@@ -596,9 +642,22 @@ describe("runner-view", () => {
             view.show(boardOf([], { runners: [runner("ci-mac-01-1"), other] }), noOutcome, true);
             expect(headings()).toEqual(["ci-mac"]);
             view.show(boardOf([], { runners: [runner("ci-mac-01-1")] }), noOutcome, false);
-            expect(headings()).toEqual(["ci-mac", "ci-mac-01"]);
-            view.show(boardOf([], { runners: MANY_RUNNERS }), noOutcome, false);
             expect(headings()).toEqual(["ci-mac-01"]);
+          });
+
+          it("leaves off the pools with no jobs before a pool with jobs when not every pool fits", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+            const runners = Array.from({ length: 80 }, (_, n) => {
+              const label = `idle-${String(n).padStart(2, "0")}`;
+              return { owner: "acme", name: `${label}-x7k2`, labels: ["self-hosted", label], online: true, outOfService: false };
+            });
+            view.show(boardOf([job(1, 7, { labels: ["self-hosted", "zz"], runner: "zz-1" })], { runners }), noOutcome, true);
+            browser.frame();
+
+            expect(shown(elements)).toHaveLength(1);
+            view.show(boardOf([], { runners }), noOutcome, false);
+            expect(texts(elements.chrome).map(({ text }) => text)).toContain("idle-00");
           });
         });
 
@@ -963,6 +1022,7 @@ describe("runner-view", () => {
               name: `pool${i}-1`,
               labels: ["self-hosted", "Linux", `pool${i}`],
               online: true,
+              outOfService: false,
             }));
             view.show(
               boardOf(runners.map((pool, i) => job(i + 1, 7, { runner: pool.name, labels: ["self-hosted", `pool${i}`] })), {
@@ -998,7 +1058,11 @@ describe("runner-view", () => {
               noOutcome,
               true,
             );
-            view.show(boardOf([], { runners: [runner("ci-mac-01-1"), runner("ci-mac-01-2", false)] }), noOutcome, false);
+            view.show(
+              boardOf([], { runners: [runner("ci-mac-01-1"), runner("ci-mac-01-2", false)], recent: [HOSTED_KIND] }),
+              noOutcome,
+              false,
+            );
             const names = outlines(elements.chrome).map(({ x, y }) => {
               pointAt(elements.board, x, y);
               return [named(elements), elements.board.style.cursor];
@@ -1008,6 +1072,20 @@ describe("runner-view", () => {
               ["ci-mac-01-2: offline", ""],
               [expect.stringMatching(/: free$/), ""],
             ]);
+          });
+
+          it("names the slot of a runner out of service, idle, offline, or finishing a job", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+            const runners = [runner("ci-mac-01-1"), runner("ci-mac-01-2", false)].map((one) => ({ ...one, outOfService: true }));
+            view.show(boardOf([job(1, 7, { runner: "ci-mac-01-1" })], { runners }), noOutcome, true);
+            browser.frame();
+            const names = outlines(elements.chrome).map(({ x, y, r }) => {
+              // The slot's edge, outside the ball it may hold.
+              pointAt(elements.board, x - r * 0.8, y - r * 0.8);
+              return named(elements);
+            });
+            expect(names).toEqual(["ci-mac-01-1: out of service, finishing a job", "ci-mac-01-2: out of service, offline"]);
           });
 
           it("hides the tooltip, and clears the cursor, once the pointer moves off a ball to empty board, or off the board", () => {
@@ -1425,6 +1503,26 @@ describe("runner-view", () => {
       socket.deliver(snapshot([job(1, 3, { runner: "ci-mac-01-1" })]));
       expect(view.counts.shown).toBe(1);
       expect(badgeOf(elements)).toEqual(LIVE);
+    });
+
+    it("keeps a box of GitHub's runners for a kind of job that ran on them lately, until a ping comes a day after it left", async () => {
+      const elements = mount();
+      const clock = checkedClock();
+      const { opened } = await follow(elements, clock.every, clock.now);
+      const socket = opened[0][1];
+      const titles = () => texts(elements.chrome).map(({ text }) => text);
+      const kind = { owner: "acme", labels: ["ubuntu-latest"], runnerGroup: "GitHub Actions", age: JobTracker.recently - 1 };
+      socket.deliver(snapshot([], { recent: [kind] }));
+      expect(titles()).toContain("ubuntu-latest");
+
+      socket.deliver({ type: "ping" });
+      browser.frame();
+      expect(titles()).toContain("ubuntu-latest");
+      clock.advance(1);
+      expect(titles()).toContain("ubuntu-latest");
+      socket.deliver({ type: "ping" });
+      browser.frame();
+      expect(titles()).not.toContain("ubuntu-latest");
     });
 
     it("takes a ping as hearing from the server, and opens another socket at once only after a socket it heard from closes", async () => {

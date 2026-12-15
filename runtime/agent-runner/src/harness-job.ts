@@ -26,7 +26,7 @@ import {
   selectCfHarnessCliSandboxRuntime,
 } from "@commonfabric/cf-harness/cli";
 import type { MainBrowsingInputs } from "@commonfabric/cf-harness/browsing/access";
-import type { BrowsingTask } from "@commonfabric/cf-harness/cfc-browsing";
+import { describeCardNumbers } from "@commonfabric/cf-harness/browsing/card-numbers";
 import type { HarnessModelProviderId } from "@commonfabric/cf-harness/config";
 import type { HarnessBrowserHost } from "@commonfabric/cf-harness/contracts/browser-host";
 import { harnessCfcModelContextReads } from "@commonfabric/cf-harness/contracts/cfc-model-context";
@@ -71,8 +71,8 @@ import {
   type CfcObservationMaxConfidentiality,
   CfcReadCeilingError,
   type IFCLabel,
+  joinCfcObservedConfidentiality,
 } from "@commonfabric/runner/cfc";
-import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
 import type { AgentRunReport } from "./agent-runner.ts";
@@ -301,6 +301,10 @@ export const HARNESS_JOB_GRANT_ENV_KEYS = [
  */
 export const HARNESS_JOB_CFC_ENFORCEMENT_MODE = "enforce-explicit";
 
+/** The prompt of a job whose task is given by file. */
+const TASK_FILE_PROMPT =
+  "Your task is in .job-task in the workspace. Follow the job instructions to use it.";
+
 /** What a job runs with besides its spec. */
 export interface HarnessJobOptions {
   /**
@@ -324,7 +328,11 @@ export interface HarnessJobOptions {
   /** Aborts the job. */
   signal: AbortSignal;
 
-  /** Called on each transcript event the harness persists, before it is passed on. */
+  /**
+   * Called on each transcript event the harness persists, before it is passed
+   * on, with the label of the model context its message was written in when
+   * the run tracks one: the root loop's, or a child's.
+   */
   onEvent?: (event: HarnessTranscriptEvent) => Promise<void> | void;
 
   /** Records the artifact root before this job starts its model loop. */
@@ -346,14 +354,28 @@ export interface HarnessJobOptions {
   browserHost?: HarnessBrowserHost;
 
   /**
-   * What the job knows about the person for its main agent's browsing: its
-   * consent, the person's DID, and where receipts go. Read only with
-   * {@link browserHost}.
+   * What the job knows about the person for the browsing runs its agent
+   * starts: its consent, the person's DID, and where receipts go. Read only
+   * with {@link browserHost}. Each receipt reaches `onReceipt` with its label
+   * joined with that of the model context of the agent that recorded it, a
+   * run's main agent or the job's own, when it was recorded.
    */
   browsing?: MainBrowsingInputs;
 
   /** Operator-facing lines the harness prints. */
   report?: (message: string) => void;
+}
+
+/**
+ * A passage a job's result cites (CFC BD34): its reference as the result
+ * writes it, `[[<ref>]]`, the site of the page it was selected from, its text,
+ * and the label of what its subagent had read.
+ */
+export interface HarnessJobPassage {
+  ref: string;
+  site: string;
+  text: string;
+  label: IFCLabel;
 }
 
 /** How a job ended. */
@@ -374,6 +396,12 @@ export type HarnessJobResult =
       /** The label of all the run read, and so of its result. */
       label?: IFCLabel;
 
+      /**
+       * The passages the result cites, in the order first cited, for the
+       * person's display alone (CFC BD34).
+       */
+      passages?: HarnessJobPassage[];
+
       /** The handles the job held, for resolving those the result names. */
       handleTable: ReturnType<typeof createHarnessHandleTable>;
     }
@@ -392,6 +420,39 @@ export type HarnessJobResult =
     }
     | { outcome: "cancelled" }
   );
+
+/**
+ * `browsing` with each receipt it records labeled before it reaches its
+ * `onReceipt`: the receipt's own label, what decided it, joined with that of
+ * the model context of the agent that recorded it, which `modelLabel` reads
+ * when the receipt is recorded. What that agent wrote, a question, a goal or
+ * a task text, carries the second.
+ */
+const labelingReceipts = (
+  browsing: MainBrowsingInputs,
+  modelLabel: () => IFCLabel | undefined,
+): MainBrowsingInputs => {
+  const { onReceipt } = browsing;
+  return onReceipt === undefined ? browsing : {
+    ...browsing,
+    onReceipt: (receipt) => {
+      const model = modelLabel();
+      return onReceipt(
+        receipt.label === undefined && model === undefined ? receipt : {
+          ...receipt,
+          label: {
+            confidentiality: [
+              ...joinCfcObservedConfidentiality([
+                receipt.label?.confidentiality,
+                model?.confidentiality,
+              ]),
+            ],
+          },
+        },
+      );
+    },
+  };
+};
 
 /** Helper for the job, which reports the tool calls and artifacts of a run. */
 const runStateReport = (
@@ -594,18 +655,21 @@ export const canContinueRecordedRun = async (
 };
 
 /**
- * Whether a run that browses as `task` says may go on from the one recorded at
- * `runRoot`: that one browsed for the same person in the same scope, and its
- * whole transcript is labeled.
+ * Whether the run recorded at `runRoot` browsed in sessions as its job's own
+ * main agent, as a run of a runner that decided before a job started whether
+ * it browsed did. No job goes on from such a run.
  *
  * @throws Error when the run's artifacts are there but cannot be read.
  */
-export const canContinueBrowsingRun = async (
-  runRoot: string,
-  task: BrowsingTask,
-): Promise<boolean> =>
-  await canContinueRecordedRun(runRoot) &&
-  deepEqual((await readHarnessRunArtifacts(runRoot)).runState.browses, task);
+export const recordedRunBrowsed = async (runRoot: string): Promise<boolean> => {
+  try {
+    return (await readHarnessRunArtifacts(runRoot)).runState.browses !==
+      undefined;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+};
 
 /**
  * Runs one job. It ends `completed` with the submitted value or final text and
@@ -629,23 +693,27 @@ export const runHarnessJob = async (
   await Deno.mkdir(workspace, { recursive: true });
   const resultDir = join(workspace, ".job-results");
   const resultPath = join(resultDir, `${basename(options.runRoot)}.json`);
-  if (spec.resultSchema !== undefined) {
-    await Deno.mkdir(resultDir, { recursive: true });
+  // The result file sits in the conversation's workspace, where the model of
+  // a later job could read it, so it lasts only while this job runs.
+  const removeResultFile = async () => {
     try {
       await Deno.remove(resultPath);
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
+  };
+  if (spec.resultSchema !== undefined) {
+    await Deno.mkdir(resultDir, { recursive: true });
+    await removeResultFile();
   }
-  let filePrompt: string | undefined;
-  if (spec.taskDelivery === "file" && spec.continueFrom === undefined) {
-    await Deno.writeTextFile(join(workspace, ".job-task"), spec.task, {
-      createNew: true,
-      mode: 0o400,
-    });
-    filePrompt =
-      "Your task is in .job-task in the workspace. Follow the job instructions to use it.";
-  }
+  // The task file holds the task as the harness gives it to the model, with
+  // each payment card number described: one the person wrote in a job that
+  // may browse is already its reference, and the workspace outlives the job.
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+  const taskFile =
+    spec.taskDelivery === "file" && spec.continueFrom === undefined
+      ? join(workspace, ".job-task")
+      : undefined;
   const argv = argvOf(
     spec,
     workspace,
@@ -687,6 +755,10 @@ export const runHarnessJob = async (
   let readRunState:
     | (() => HarnessPromptLoopResult["runState"] | undefined)
     | undefined;
+  let readReceiptLabel: (() => IFCLabel | undefined) | undefined;
+  let readPassages:
+    | ((text: string) => HarnessJobPassage[])
+    | undefined;
   let resultValidation: CfHarnessStructuredResultValidation | undefined;
   let refusalDetail: string | undefined;
   const createInnerLoop = options.harnessDeps?.createPromptLoop ??
@@ -710,7 +782,12 @@ export const runHarnessJob = async (
       ? {
         browserHost: options.browserHost,
         ...(options.browsing !== undefined
-          ? { browsing: options.browsing }
+          ? {
+            browsing: labelingReceipts(
+              options.browsing,
+              () => readReceiptLabel?.(),
+            ),
+          }
           : {}),
       }
       : {}),
@@ -730,6 +807,22 @@ export const runHarnessJob = async (
     },
     createPromptLoop: (loopOptions) => {
       readRunState = () => loopOptions.engine?.getRunState();
+      // A receipt a browsing run records carries the context of its main
+      // agent; one the job's agent records, its own.
+      readReceiptLabel = () =>
+        loopOptions.engine?.browsingStarter?.mainLabel ??
+          readRunState?.()?.cfcModelContext?.label;
+      readPassages = (text) => {
+        const sessions = loopOptions.engine?.browsingStarter?.sessions;
+        return sessions !== undefined
+          ? sessions.passagesIn(text).map((passage) => ({
+            ref: passage.ref,
+            site: passage.site,
+            text: passage.text,
+            label: { confidentiality: [...passage.confidentiality] },
+          }))
+          : [];
+      };
       const runRoot = readRunState()?.artifactRoot;
       if (runRoot !== undefined) options.onStart?.(runRoot);
       const loop = createInnerLoop({
@@ -763,13 +856,17 @@ export const runHarnessJob = async (
               await runOptions.onModelUsage?.(update);
             },
             onTranscriptEvent: async (event) => {
+              const label = event.subagent === undefined
+                ? readRunState?.()?.cfcModelContext?.label
+                : event.label;
+              const labeled = label === undefined ? event : { ...event, label };
               if (!replaying || event.subagent !== undefined) {
-                await options.onEvent?.(event);
+                await options.onEvent?.(labeled);
               } else if (event.seed === true) {
                 seedEnd = event.transcript.length;
               } else {
                 await options.onEvent?.({
-                  ...event,
+                  ...labeled,
                   transcript: event.transcript.slice(seedEnd),
                 });
               }
@@ -787,11 +884,15 @@ export const runHarnessJob = async (
           run(
             promptOptions,
             (wrapped) =>
-              loop.runPrompt(
-                filePrompt === undefined
-                  ? wrapped
-                  : { ...wrapped, prompt: filePrompt },
-              ),
+              taskFile === undefined
+                ? loop.runPrompt(wrapped)
+                : Deno.writeTextFile(
+                  taskFile,
+                  describeCardNumbers(wrapped.prompt),
+                  { createNew: true, mode: 0o400 },
+                ).then(() =>
+                  loop.runPrompt({ ...wrapped, prompt: TASK_FILE_PROMPT })
+                ),
           ),
         runTranscript: (transcriptOptions) =>
           run(transcriptOptions, (wrapped) => loop.runTranscript(wrapped)),
@@ -805,7 +906,20 @@ export const runHarnessJob = async (
     },
   };
 
-  const exitCode = await runCfHarnessCli(argv, deps);
+  let exitCode: number;
+  // The result as the model submitted it, or `undefined` when the job takes
+  // none or the file did not read back as JSON.
+  let submitted: { value: unknown } | undefined;
+  try {
+    exitCode = await runCfHarnessCli(argv, deps);
+    if (spec.resultSchema !== undefined) {
+      submitted = await Deno.readTextFile(resultPath)
+        .then((text): { value: unknown } => ({ value: JSON.parse(text) }))
+        .catch(() => undefined);
+    }
+  } finally {
+    if (spec.resultSchema !== undefined) await removeResultFile();
+  }
   const failedTurns = promptLoopModelTurnsFromError(loopError);
   const failedState = readRunState?.();
   // These are partial measurements, not a completeness claim. A failed
@@ -874,12 +988,7 @@ export const runHarnessJob = async (
       : { outcome: "failed", errorCode: PROVIDER_FAILURE, report, recordedRun };
   }
 
-  let structuredResult: unknown = loopResult.finalAssistantText;
-  try {
-    if (spec.resultSchema !== undefined) {
-      structuredResult = JSON.parse(await Deno.readTextFile(resultPath));
-    }
-  } catch {
+  if (spec.resultSchema !== undefined && submitted === undefined) {
     // A result the harness validated became unreadable before it was read.
     return {
       outcome: "failed",
@@ -888,6 +997,12 @@ export const runHarnessJob = async (
       recordedRun,
     };
   }
+  const structuredResult = submitted === undefined
+    ? loopResult.finalAssistantText
+    : submitted.value;
+  const passages = typeof structuredResult === "string"
+    ? readPassages?.(structuredResult) ?? []
+    : [];
   return {
     outcome: "completed",
     recordedRun,
@@ -895,6 +1010,7 @@ export const runHarnessJob = async (
     ...(loopResult.runState.cfcModelContext !== undefined
       ? { label: loopResult.runState.cfcModelContext.label }
       : {}),
+    ...(passages.length > 0 ? { passages } : {}),
     handleTable: loopResult.runState.handleTable ??
       createHarnessHandleTable(loopResult.runState.runId),
     report,

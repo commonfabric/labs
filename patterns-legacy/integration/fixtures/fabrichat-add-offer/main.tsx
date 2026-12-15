@@ -4,7 +4,7 @@
  * own steps that give the profiles the inbox, and their FabriChat manager,
  * whose profile is their first. A session links its home space's root here,
  * so that a room's `#chatManager` wish resolves to this manager. Fixture for
- * `fabrichat-add-offer-multi-runtime.test.ts` and
+ * `fabrichat-direct-offer-multi-runtime.test.ts` and
  * `fabrichat-manager-sessions-multi-runtime.test.ts`.
  */
 
@@ -131,7 +131,6 @@ export default pattern<MainInput, MainOutput>((
   });
   const profile = firstProfileOf(profiles);
   const chats = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog,
     direct,

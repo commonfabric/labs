@@ -292,16 +292,17 @@ export function watchReactiveActionCommit(state: {
       error,
     );
 
-    // Permanent (precondition) and terminal (deterministic commit-rule refusal)
-    // rejections end the retry sequence even when its registration is retired,
-    // and so does a refusal for lack of a grant of a write the replica
+    // Permanent (precondition) and terminal (deterministic refusal of the
+    // data) rejections end the retry sequence even when its registration is
+    // retired, and so does a refusal for lack of a grant of a write the replica
     // reverted. A later input-triggered run gets a fresh budget for transient
     // failures. A terminal refusal is a verdict on the action's output and
     // reaches the error channel (§7.6); a permanent lost idempotency race
     // stays quiet, and so does a grant refusal, which is a verdict on the
     // principal rather than on what it computed: the replica reports the
-    // refused write, and the run comes back when an input it did not write
-    // changes. A grant refusal of a transaction marked `derivedWrites` is one
+    // refused write. After a terminal or grant refusal the run comes back when
+    // an input it did not write changes, since the revert of its own refused
+    // write does not trigger it (`processStorageNotification()`). A grant refusal of a transaction marked `derivedWrites` is one
     // the replica kept as a local fold (03-commit-model.md §3.8.3), and it
     // takes the bounded retry below: the re-run reads what was kept, has
     // nothing to write, and re-creates what the list coordinators' rollback

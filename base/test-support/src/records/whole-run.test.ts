@@ -97,6 +97,30 @@ describe("whole-run", () => {
       }
     });
 
+    it("qualifies each name by its file where the declaration says names are", async () => {
+      // Read beside the results of the same process, a mark has to name a
+      // test as `readRegistered()` does, or a name two files share would
+      // be one identity again.
+      const spool = await Deno.makeTempDir();
+      try {
+        markWholeRun(RUN, spoolAt(spool));
+        expect(await readWholeRuns(spool, { qualifiedByFile: true }))
+          .toEqual([{
+            ...RUN,
+            tests: {
+              "runtime/ui/a.test.ts": [
+                "runtime/ui/a.test.ts::renders",
+                "runtime/ui/a.test.ts::clicks",
+              ],
+            },
+          }]);
+        expect(await readWholeRuns(spool, { qualifiedByFile: false }))
+          .toEqual([RUN]);
+      } finally {
+        await Deno.remove(spool, { recursive: true });
+      }
+    });
+
     it("returns nothing for a spool that does not exist", async () => {
       const parent = await Deno.makeTempDir();
       try {

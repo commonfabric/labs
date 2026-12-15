@@ -11,6 +11,8 @@
 
 import { expect } from "@std/expect";
 import { join } from "@std/path";
+import type { FabricValue } from "@commonfabric/data-model";
+import { addCounterpart } from "./counterpart-fixture.ts";
 import {
   MultiRuntimeHarness,
   type MultiRuntimeSession,
@@ -28,9 +30,6 @@ const ROOT_PATH = join(import.meta.dirname!, "..");
 // The reviewed action a start is admitted from, as
 // `../system/fabrichat/schemas.tsx` names it.
 const START_ACTION = { surface: "ChatStartSurface", action: "ChatStart" };
-
-// A stand-in for a principal, a base58btc key as a principal's is.
-const BOB = "did:key:z6MkBob";
 
 /** Where a stored link points. */
 interface Address {
@@ -86,7 +85,7 @@ describe("fabrichat created room across runtimes", () => {
   const startRoom = async (
     starter: MultiRuntimeSession,
     stream: "openDirect" | "createGroup",
-    event: Record<string, string | string[]> & { requestId: string },
+    event: Record<string, FabricValue> & { requestId: string },
   ): Promise<Address> => {
     await starter.send(stream, event, START_ACTION);
     await harness!.settle();
@@ -134,16 +133,24 @@ describe("fabrichat created room across runtimes", () => {
 
       it("reports a new direct room as the room `rooms` lists, with its counterpart", async () => {
         const starter = await start(serverExecution);
+        const bob = await addCounterpart(harness!, starter, "bob", {
+          experimental: { serverExecution },
+        });
 
         const reported = await startRoom(starter, "openDirect", {
           requestId: "d-1",
-          counterpart: BOB,
+          counterpart: bob.did,
+          profile: bob.profile,
         });
         expect(await listedAddresses(starter)).toEqual([reported]);
-        expect(await starter.read(["rooms", 0, "counterpart"])).toBe(BOB);
+        expect(await starter.read(["rooms", 0, "counterpart"]))
+          .toBe(bob.did);
+        const { id, space } = addressOf(bob.profile);
+        expect(await starter.link(["rooms", 0, "counterpartProfile"]))
+          .toMatchObject({ id, space });
         expect(
           addressOf(
-            ((await starter.readRaw(["direct", BOB])) as { room: unknown })
+            ((await starter.readRaw(["direct", bob.did])) as { room: unknown })
               .room,
           ),
         ).toEqual(reported);

@@ -26,6 +26,7 @@ import {
   handler,
   NAME,
   pattern,
+  type PerSession,
   type PerUser,
   type Stream,
   UI,
@@ -42,6 +43,7 @@ import {
   type ChatIndexEntry,
   type ChatManagerNotice,
   type ChatRequestOutcome,
+  type ChatStartOutcome,
   type ManagerProfileCell,
 } from "../../../system/fabrichat/schemas.tsx";
 import {
@@ -227,14 +229,14 @@ export interface MainOutput {
   /** Creates a group room from the person's manager. */
   createGroup: Stream<ManagerStreamEvent>;
 
-  /** Offers a room of the person's to a member added to it. */
-  offerRoom: Stream<ManagerStreamEvent>;
-
   /** Joins a room, listing it in the person's catalog. */
   joinRoom: Stream<ManagerStreamEvent>;
 
   /** The outcome of each of the manager's requests. */
   requests: Record<string, ChatRequestOutcome>;
+
+  /** The outcomes of the session's latest starts. */
+  startOutcomes: PerSession<ChatStartOutcome[]>;
 
   /** The notices the manager holds for a client to deliver. */
   outgoingNotices: PerUser<ChatManagerNotice[]>;
@@ -271,7 +273,6 @@ export default pattern<MainInput, MainOutput>((
   const inbox = new Writable<InboxOffers>([]).for("inbox");
   const profile = firstProfileOf(profiles);
   const chats = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: catalog,
     direct,
@@ -313,9 +314,9 @@ export default pattern<MainInput, MainOutput>((
     recordOffers: recordOffers({ inbox, requests }),
     openDirect: chats.openDirect,
     createGroup: chats.createGroup,
-    offerRoom: chats.offerRoom,
     joinRoom: chats.joinRoom,
     requests: chats.requests,
+    startOutcomes: chats.startOutcomes,
     outgoingNotices: chats.outgoingNotices,
     rooms: chats.rooms,
     sharedSpaceCatalog: chats.sharedSpaceCatalog,

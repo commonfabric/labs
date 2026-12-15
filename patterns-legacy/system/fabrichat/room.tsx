@@ -8,13 +8,14 @@
  * decides. A room a manager creates is its space's root, and keeps the space's
  * participants itself: the profiles of those who joined, each added through
  * `addParticipant`, the roster's one writer (`../loom/participants.tsx`). A
- * room in some other social space, which isn't its space's root, lists that
- * space's participants as the root lists them (`wish("#default")`), then those
- * who joined the room itself. The room shows every author alongside them.
+ * room in some other social space, which isn't its space's root, keeps none:
+ * its participants are that space's, as its container, the root, offers them
+ * (`FabriChatRoom` finds the container with `wish("#default")`), and someone
+ * joining the room joins the space, through the root's own `addParticipant`.
  * Its members are its space's: each principal the space's access list names,
  * with the participants whose profiles are theirs (`memberSet()`, in
  * `../social-space/member-set.ts`), read the way every social space reads
- * them.
+ * them. The room shows its members, not its participants.
  *
  * `FabriChatRoomCore` takes the viewer's profile as an input, so a test can
  * supply a stand-in. The default export, `FabriChatRoom`, resolves the real
@@ -26,9 +27,7 @@ import {
   computed,
   type Default,
   equals,
-  eventKey,
   type FabricEpochNsec,
-  grantSpaceAccess,
   handler,
   NAME,
   pattern,
@@ -40,7 +39,6 @@ import {
   spaceAccess,
   type SpaceAccessLevel,
   spaceMembers,
-  spaceOf,
   Stream,
   UI,
   VIEWS,
@@ -60,12 +58,15 @@ import {
 import { FileStoreView } from "../fabrifile/view.tsx";
 import {
   addParticipant,
+  type ParticipantProfile,
   type ParticipantRosterCell,
   rosterProfiles,
 } from "../loom/participants.tsx";
+import { joinAsViewer } from "../social-space/join-as-viewer.ts";
 import { memberSet, type SpaceMember } from "../social-space/member-set.ts";
+import { participantsLink } from "../social-space/participants.ts";
+import { shortDid } from "../social-space/short-did.ts";
 import {
-  sameNameMarks,
   type ShownIn,
   threadExcerpt,
   type ViewPlace,
@@ -128,12 +129,6 @@ import {
 } from "./message-row.tsx";
 import {
   type AboutRecord,
-  type AddMemberDelivery,
-  addMemberOfferId,
-  type AddMemberOutcome,
-  type AddMemberRefusalCode,
-  CHAT_ADD_MEMBER_ACTION,
-  CHAT_ADD_MEMBER_SURFACE,
   CHAT_REPLY_SHAPE,
   CHAT_RETITLE_ACTION,
   CHAT_RETITLE_SURFACE,
@@ -145,37 +140,15 @@ import {
   type ChatDisplay,
   type ChatProfile,
   type ChatReplyShape,
-  type ChatRequestOutcome,
   type ChatRoomAbout,
   type ChatRoomKind,
   type ChatRoomLink,
   type ChatRoomPolicy,
   epochNsec,
-  isPrincipalDID,
   type ProfileCell,
   type SetThreadTitleOutcome,
   type SetTitleOutcome,
 } from "./schemas.tsx";
-
-/**
- * The room's participants: those listed, then every author not among them,
- * each once, in the order each first appears. Two are the same person when
- * their profiles are the same cell. `authors` holds each author once already,
- * so what is compared here is the listed profiles against each other and
- * against the authors, which is as many comparisons as the room has people,
- * however many messages it holds.
- */
-export const participantsOf = (
-  listed: readonly ProfileCell[],
-  authors: readonly ProfileCell[],
-): ProfileCell[] =>
-  [...listed, ...authors].reduce<ProfileCell[]>(
-    (found, profile) =>
-      found.some((known) => equals(known, profile))
-        ? found
-        : [...found, profile],
-    [],
-  );
 
 /** What joining a room asks: the profile to add to its participants. */
 export interface JoinRoomEvent {
@@ -198,10 +171,10 @@ export interface StartDirectEvent {
   };
 }
 
-/** What a participant's chip needs. */
-export interface ParticipantChipInput {
-  /** The participant's profile. */
-  participant: ProfileCell;
+/** What a member's chip needs. */
+export interface MemberChipInput {
+  /** The member, as the room's `members` lists them. */
+  member: SpaceMember;
 
   /** The viewer's profile, which holds no value while it is unknown. */
   myProfile: ProfileCell | undefined;
@@ -213,870 +186,94 @@ export interface ParticipantChipInput {
   startDirect?: Stream<StartDirectEvent>;
 }
 
-/** What a participant's chip provides. */
-export interface ParticipantChipOutput {
-  /** The participant's badge, and the control that starts a chat with them. */
+/** What a member's chip provides. */
+export interface MemberChipOutput {
+  /** The member's badge, and the control that starts a chat with them. */
   [UI]: VNode;
 }
 
 /**
- * One participant, shown by their profile, with a control that starts a direct
- * chat with them. The control shows for someone other than the viewer, whose
- * profile attests a principal, to a viewer with a profile. Whether the viewer
- * has a manager is not read here. The chip's display is a computed cell in the
- * room's space, and the viewer's manager lives in their Home's space: a
- * computed that reads labeled data from another space is held to what the
- * room's space admits, which a manager carrying its person's `PersonalSpace`
- * label does not fit, so a display that read the manager would be refused. So
- * the control shows while the viewer's `#chatManager` wish has yet to find a
- * manager, and to a viewer whose Home has none, and a click then reaches no
- * one. It names the participant to the manager by their profile, bound as the
- * control's `name`, which crosses into the click's event as the profile's own
- * cell; the manager reads whom it names as the principal whose own profile it
- * is (`profileOwnerOf()`), and offers the room through the share inbox the
- * profile points at.
+ * One member of the room's space, shown by the first of their profiles, or by
+ * their principal, shortened (`shortDid()`), while they have none, with a
+ * control that starts a direct chat with them. The control shows for a member
+ * other than the viewer, who has a profile, to a viewer whose profile is
+ * known to be their own (`profileOwnerOf()`). Whether the viewer has a
+ * manager is not read here. The chip's display is a computed cell in the
+ * room's space, and the viewer's manager lives in their Home's space: a computed that reads labeled data from another space is held
+ * to what the room's space admits, which a manager carrying its person's
+ * `PersonalSpace` label does not fit, so a display that read the manager
+ * would be refused. So the control shows while the viewer's `#chatManager`
+ * wish has yet to find a manager, and to a viewer whose Home has none, and a
+ * click then reaches no one. It names the member to the manager by their
+ * profile, bound as the control's `name`, which crosses into the click's
+ * event as the profile's own cell; the manager reads whom it names as the
+ * principal whose own profile it is (`profileOwnerOf()`), and offers the room
+ * through the share inbox the profile points at.
  */
-export const ParticipantChip = pattern<
-  ParticipantChipInput,
-  ParticipantChipOutput
->(({ participant, myProfile, startDirect }) => {
-  const counterpart = computed(() => profileOwnerOf(participant) ?? "");
-  // Who may start a chat differs by viewer, so the control is hidden by a
-  // prop rather than built as a different tree (see `FabriChatMessageRow`),
-  // and the prop is derived once for each user. The binding's name is its
-  // cause, the identity of the document that stores it, so renaming it moves
-  // its data.
-  const chatDisplayForUser = computed((): PerUser<ChatDisplay> =>
-    myProfile?.get() !== undefined && !equals(participant, myProfile) &&
-      counterpart !== ""
-      ? "inline-flex"
-      : "none"
-  );
-
-  return {
-    [UI]: (
-      <span style={{ display: "inline-flex", gap: "0.25rem" }}>
-        <cf-profile-badge variant="chip" $profile={participant} />
-        <span
-          data-ui-pattern={CHAT_START_SURFACE}
-          data-ui-event-integrity={CHAT_START_SURFACE}
-          hidden
-          style={{ display: chatDisplayForUser }}
-        >
-          <cf-button
-            data-ui-action={CHAT_START_ACTION}
-            $name={participant}
-            size="sm"
-            variant="ghost"
-            onClick={startDirect}
-          >
-            Chat
-          </cf-button>
-        </span>
-      </span>
-    ),
-  };
-});
-
-/**
- * What adding a member asks of a room: the person to admit, by their chat
- * address, by their profile, or by both.
- */
-export interface AddMemberEvent {
-  /**
-   * Chosen by the sender, and unique among its adds. The outcome is recorded
-   * under it, and sending the same event again with it changes nothing. A
-   * rendered control's click carries none, and is given one of its own.
-   */
-  readonly requestId?: string;
-
-  /**
-   * The new member's own profile (`profileOwnerOf()` names them), through
-   * whose share inbox the viewer's manager offers them the room.
-   */
-  // `Cell<…>` is written out rather than reached through an alias: the
-  // event's schema marks a reference position only where the wrapper is
-  // written in the event type.
-  readonly profile?: Cell<ChatProfile>;
-
-  /** The control, holding the new member's chat address. */
-  readonly target?: { readonly value?: string };
-}
-
-/**
- * What a room asks of its viewer's manager when the viewer adds someone: the
- * event of the manager's `offerRoom`.
- */
-export interface OfferRoomRequest {
-  /**
-   * Keys the request among the manager's, as `addMemberOfferId()` composes it
-   * from the room's space and the add's own `requestId`.
-   */
-  requestId: string;
-
-  /** The room. */
-  // `Cell<…>` is written out rather than reached through an alias: the
-  // event's schema marks a reference position only where the wrapper is
-  // written in the event type.
-  room: Cell<ChatRoomLink>;
-
-  /** The new member's DID. */
-  member: string;
-
-  /** The new member's profile, when the add named one. */
-  // `Cell<…>` is written out rather than reached through an alias, as for
-  // `room`.
-  profile?: Cell<ChatProfile>;
-}
-
-/**
- * The part of the viewer's manager a room reaches: what it tells a member it
- * admits through, and what it tells of the viewer joining it.
- */
-export interface RoomManager extends JoiningManager {
-  /** Offers the room to a member, and records how it told them. */
-  offerRoom: Stream<OfferRoomRequest>;
-
-  /** The outcome of each of the manager's requests, by its `requestId`. */
-  requests: Record<string, ChatRequestOutcome>;
-
-  /**
-   * The people the viewer's rooms list, other than the viewer: by principal,
-   * the profiles attesting it. A manager with `askedPeople` lists them only
-   * for a session that has asked for them; one from before lists them
-   * without being asked, and reading them reads every listed room's roster.
-   */
-  people: PerSession<Record<string, ProfileCell[]>>;
-
-  /**
-   * `people`, for a session that has asked for them, and no one before; what
-   * the room's picker reads.
-   */
-  askedPeople?: PerSession<Record<string, ProfileCell[]>>;
-
-  /** Asks for `askedPeople`, for the session, as a picker of them opens. */
-  askForPeople?: Stream<unknown>;
-}
-
-/** Each of the viewer's adds' outcomes, by its `requestId`. */
-export type AddRequestsCell = Writable<
-  Record<string, AddMemberOutcome> | Default<Record<PropertyKey, never>>
->;
-
-/**
- * `outcomes`, where each add that is done with no `delivery` of its own takes
- * the one the viewer's manager decided for it, which `requests` records under
- * `addMemberOfferId()`: its `delivery`, or, where the manager refused to tell
- * the member, `access-only`, with the manager's reason as
- * `deliveryRefusal`. An add whose verdict hasn't landed keeps none.
- *
- * Every outcome is a copy of the viewer's record, never the record itself,
- * which would be stored as a link into the viewer's records. CFC derives a
- * link's label from its source's stored label metadata, and those records,
- * which no write labels, carry none, so a link into them is refused wherever
- * the manager's data labels what reads them.
- */
-export const withDeliveries = (
-  outcomes: Readonly<Record<string, AddMemberOutcome>>,
-  space: string | undefined,
-  requests: Readonly<Record<string, ChatRequestOutcome>> | undefined,
-): Record<string, AddMemberOutcome> =>
-  Object.fromEntries(
-    Object.entries(outcomes).map(([id, outcome]) => {
-      if (
-        outcome?.status !== "done" || outcome.delivery !== undefined ||
-        space === undefined
-      ) {
-        return [id, outcome === undefined ? outcome : { ...outcome }];
-      }
-      const verdict = requests?.[addMemberOfferId(space, id)];
-      if (verdict?.status === "refused") {
-        return [id, {
-          ...outcome,
-          delivery: "access-only",
-          deliveryRefusal: verdict.reason,
-        }];
-      }
-      const delivery = verdict?.status === "done"
-        ? verdict.delivery
-        : undefined;
-      return [id, {
-        ...outcome,
-        ...(delivery === undefined ? {} : { delivery }),
-      }];
-    }),
-  );
-
-/** What the reader's latest add came to, which the control shows. */
-interface LatestAdd {
-  /** The add's `requestId`. */
-  requestId: string;
-
-  /** Whom it admitted, when it did. */
-  member?: string;
-
-  /** How they were told of the room, where the add itself decided it. */
-  delivery?: AddMemberDelivery;
-
-  /** Why it was refused, when it was. */
-  refusal?: string;
-}
-
-/**
- * What an add asks of the viewer's manager once it has admitted someone: the
- * event of `offerAddedMember`.
- */
-interface AddedMemberEvent {
-  /** The add's `requestId`. */
-  requestId: string;
-
-  /** The DID of the person the add admitted. */
-  member: string;
-
-  /** The person's profile, when the add named one. */
-  // `Cell<…>` is written out rather than reached through an alias: the
-  // event's schema marks a reference position only where the wrapper is
-  // written in the event type.
-  profile?: Cell<ChatProfile>;
-}
-
-/** What adding a member is bound to. */
-interface AddMemberState {
-  /** One of the room's records, which names the room's space. */
-  room: MessagesCell;
-
-  /** Whether the room is one a manager created in a space of its own. */
-  ownSpace: boolean;
-
-  /** The room's kind, which a direct room's space keeps to its two members. */
-  kind: ChatRoomKind;
-
-  /** The viewer's adds' outcomes; absent where they aren't remembered. */
-  requests?: AddRequestsCell;
-
-  /** What the reader's latest add came to, which the control shows. */
-  latest: Writable<LatestAdd | undefined>;
-
-  /**
-   * Has the viewer's manager tell the person admitted of the room, as
-   * `offerAddedMember` does, in an event of its own. The add's own
-   * transaction reads nothing of the manager, which can carry a label the
-   * room's space doesn't admit.
-   */
-  offer: Stream<AddedMemberEvent>;
-
-  /**
-   * A rendered picker's person, by their profile, which an event's own
-   * outranks.
-   */
-  picked?: Cell<ChatProfile>;
-}
-
-/** The part of the viewer's manager `offerAddedMember` reaches. */
-interface OfferingManager {
-  /** Offers the room to a member, and records how it told them. */
-  offerRoom: Stream<OfferRoomRequest>;
-}
-
-/** What `offerAddedMember` is bound to. */
-interface OfferAddedMemberState {
-  /** One of the room's records, which names the room's space. */
-  room: MessagesCell;
-
-  /** The viewer's adds' outcomes; absent where they aren't remembered. */
-  requests?: AddRequestsCell;
-
-  /** What the reader's latest add came to, which the control shows. */
-  latest: Writable<LatestAdd | undefined>;
-
-  /**
-   * The room itself, as the viewer's manager links it; absent for a core used
-   * on its own, which can't name itself to a manager.
-   */
-  self?: Cell<ChatRoomLink>;
-
-  /**
-   * The viewer's manager; absent while the viewer has none, or theirs hasn't
-   * resolved.
-   */
-  manager?: OfferingManager;
-}
-
-/**
- * Has the viewer's manager offer the room to the person an add admitted, and
- * decide how they were told, which it records and the room's `addRequests`
- * then reads. With no manager to ask, because the viewer has none or theirs
- * hasn't resolved, or a room that can't name itself, it records that the
- * person was told nothing.
- *
- * The manager is read here, as a value, rather than by what the room stores,
- * and an offer writes nothing in the room's space. A declared stream reads as
- * present whether or not the data holds one, so the manager's own value is
- * what says whether there is a manager to ask, and its `offerRoom` is taken as
- * given, as `RoomManager` declares it.
- */
-const offerAddedMember = handler<AddedMemberEvent, OfferAddedMemberState>(
-  (event, state) => {
-    const { requestId, member, profile } = event;
-    const { self } = state;
-    const space = spaceOf(state.room);
-    // The room decides first, so a room that can't name itself reads nothing
-    // of the manager.
-    if (self !== undefined && space !== undefined) {
-      const { manager } = state;
-      if (manager !== undefined) {
-        manager.offerRoom.send({
-          requestId: addMemberOfferId(space, requestId),
-          room: self,
-          member,
-          ...(profile === undefined ? {} : { profile }),
-        });
-        return;
-      }
-    }
-    state.requests?.key(requestId).set({
-      status: "done",
-      delivery: "access-only",
-    });
-    if (state.latest.get()?.requestId === requestId) {
-      state.latest.set({ requestId, member, delivery: "access-only" });
-    }
-  },
-);
-
-/**
- * Admits a person to the room's space, with OWNER, so that they too may add
- * others, from a trusted gesture on `ChatAddMemberSurface`, and has the
- * viewer's manager tell them of the room. Only an OWNER of the space may admit
- * someone, only to a group room, and the reader is shown what came of it.
- *
- * The person is named by chat address, or by a profile whose label names them,
- * or by both, which then have to agree. Once they are admitted and the add is
- * recorded, `offer` has the viewer's manager offer them the room through the
- * profile's share inbox, or, given only their address, through the profiles
- * its people list for them, and decide how they were told.
- */
-const commitAddMember = handler<AddMemberEvent, AddMemberState>(
-  (
-    event,
-    {
-      room,
-      ownSpace,
-      kind,
-      requests,
-      latest,
-      offer,
-      picked,
-    },
-  ) => {
-    const requestId = event?.requestId ?? eventKey();
-    if (requests?.key(requestId).get() !== undefined) return;
-    const refuse = (reason: string, code?: AddMemberRefusalCode): void => {
-      requests?.key(requestId).set({
-        status: "refused",
-        reason,
-        ...(code === undefined ? {} : { code }),
-      });
-      latest.set({ requestId, refusal: reason });
-    };
-    // A space's own chat shares its space, whose members are its own
-    // business, whatever a rendering shows.
-    if (!ownSpace) {
-      refuse("Members of this chat are added by its space.");
-      return;
-    }
-    // A direct room is a conversation between two people, whatever reaches
-    // its stream.
-    if (kind === "direct") {
-      refuse("A direct chat keeps its two members.", "direct-room");
-      return;
-    }
-    // A profile names the person whose own profile it is (`profileOwnerOf()`),
-    // so one that is no one's names no one.
-    const profile = event?.profile ?? picked;
-    const attested = profile === undefined
-      ? undefined
-      : profileOwnerOf(profile);
-    if (profile !== undefined && !isPrincipalDID(attested)) {
-      refuse("That profile doesn't say whose it is.");
-      return;
-    }
-    const typed = event?.target?.value?.trim() ?? "";
-    const member = typed === "" ? attested ?? "" : typed;
-    if (!isPrincipalDID(member)) {
-      refuse("That isn't a chat address.");
-      return;
-    }
-    if (attested !== undefined && attested !== member) {
-      refuse("That profile isn't theirs.");
-      return;
-    }
-    try {
-      grantSpaceAccess(room, member, "OWNER");
-    } catch (error) {
-      // A refusal the call can see throws before anything is staged, so the
-      // reader is told, and nothing else changes.
-      refuse(
-        `They couldn't be added: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return;
-    }
-    requests?.key(requestId).set({ status: "done" });
-    latest.set({ requestId, member });
-    offer.send({
-      requestId,
-      member,
-      ...(profile === undefined ? {} : { profile }),
-    });
-  },
-);
-
-/** What the control adding a member to a room needs. */
-export interface AddMemberInput {
-  /** One of the room's records, which names the room's space. */
-  room: MessagesCell;
-
-  /** The viewer's profile, which holds no value while it is unknown. */
-  myProfile: ProfileCell | undefined;
-
-  /**
-   * Whether the room is one a manager created in a space of its own. A
-   * space's own chat shares its space, whose members are its own business.
-   */
-  ownSpace: boolean;
-
-  /** The room's kind; a direct room's space keeps to its two members. */
-  kind: ChatRoomKind;
-
-  /** The viewer's adds' outcomes; absent where they aren't remembered. */
-  requests?: AddRequestsCell;
-
-  /**
-   * The room itself, as the viewer's manager links it; absent for a core used
-   * on its own, which can't name itself to a manager.
-   */
-  self?: Cell<ChatRoomLink>;
-
-  /**
-   * The viewer's manager; absent while the viewer has none, or theirs hasn't
-   * resolved.
-   */
-  manager?: RoomManager;
-
-  /**
-   * The room's space's members, whom the picker leaves out; absent while the
-   * viewer can't read its access list.
-   */
-  members?: PerUser<SpaceMember[]>;
-}
-
-/** What the control adding a member to a room provides. */
-export interface AddMemberOutput {
-  /**
-   * The control, shown only to an OWNER of a group room in a space of its own
-   * whose profile has resolved, as the room's other controls are.
-   */
-  [UI]: VNode;
-
-  /** Admits the person the event names, from a trusted gesture. */
-  add: Stream<AddMemberEvent>;
-
-  /**
-   * The outcome of each of the viewer's adds, with how the person was told of
-   * the room once that is decided.
-   */
-  outcomes: Record<string, AddMemberOutcome>;
-
-  /**
-   * Whether the viewer can add someone: an OWNER of a group room in a space of
-   * its own.
-   */
-  canAdd: PerSession<boolean>;
-}
-
-/** A person the room's picker offers to add. */
-interface AddCandidate {
-  /** The first profile attesting them, which the add names them by. */
-  profile: ProfileCell;
-
-  /**
-   * What tells them apart from another person offered under the same name
-   * (`sameNameMarks()`); empty where no one else shows their name.
-   */
-  mark: string;
-}
-
-/** What `openPeoplePicker` is bound to. */
-interface OpenPeoplePickerState {
-  /** Whether the reader has the picker open. */
-  picking: Writable<boolean>;
-
-  /**
-   * Has the reader's manager list its people for the session, as
-   * `askManagerForPeople` does, in an event of its own. This event's
-   * transaction reads nothing of the manager, which can carry a label the
-   * room's space doesn't admit.
-   */
-  ask: Stream<unknown>;
-}
-
-/**
- * Opens the reader's picker of people, and has their manager list its people
- * for the session.
- */
-const openPeoplePicker = handler<unknown, OpenPeoplePickerState>(
-  (_, { picking, ask }) => {
-    picking.set(true);
-    ask.send({});
-  },
-);
-
-/** The part of the viewer's manager `askManagerForPeople` reaches. */
-interface AskedManager {
-  /** Asks for the manager's people, for the session. */
-  askForPeople?: Stream<unknown>;
-}
-
-/**
- * Asks the viewer's manager for its people, for the session. The manager is
- * read here, as a value: a declared stream reads as present whether or not
- * the manager holds one, so only the manager's own value says whether it has
- * an `askForPeople`. A viewer with no manager, or one from before it could be
- * asked, asks no one.
- */
-const askManagerForPeople = handler<unknown, { manager?: AskedManager }>(
-  (_, { manager }) => {
-    manager?.askForPeople?.send({});
-  },
-);
-
-/** What the picker of people to add to a room needs. */
-interface PeoplePickerInput {
-  /** One of the room's records, which names the room's space. */
-  room: MessagesCell;
-
-  /** Whether the room is one a manager created in a space of its own. */
-  ownSpace: boolean;
-
-  /** The room's kind. */
-  kind: ChatRoomKind;
-
-  /** The viewer's adds' outcomes; absent where they aren't remembered. */
-  requests?: AddRequestsCell;
-
-  /** What the reader's latest add came to, which the control shows. */
-  latest: Writable<LatestAdd | undefined>;
-
-  /** Has the viewer's manager tell the person admitted of the room. */
-  offer: Stream<AddedMemberEvent>;
-
-  /**
-   * The viewer's manager, whose people the picker offers; absent while the
-   * viewer has none, or theirs hasn't resolved.
-   */
-  manager?: RoomManager;
-
-  /**
-   * The room's space's members, whom the picker leaves out; absent while the
-   * viewer can't read its access list.
-   */
-  members?: PerUser<SpaceMember[]>;
-
-  /** Closes the picker. */
-  close: Stream<unknown>;
-}
-
-/**
- * The people the viewer's manager lists who aren't in the room yet, each
- * with a control that adds them. The manager lists its people for each
- * session that asks for them, so everything the picker derives is the
- * session's own, and a room instantiates it only while its reader has it
- * open.
- */
-const PeoplePicker = pattern<PeoplePickerInput, { [UI]: VNode }>(
-  (
-    { room, ownSpace, kind, requests, latest, offer, manager, members, close },
-  ) => {
-    const bindings = { room, ownSpace, kind, requests, latest, offer };
-    // Each person the manager lists who isn't a member of the room's space, by
-    // the first profile attesting them, with what tells them apart from
-    // another of them under the same name, per session, as the manager's
-    // `askedPeople` are, and no one while the space's members aren't known.
-    // `askedPeople` lists no one until the session asks for them
-    // (`askForPeople`), so the room reads no other room until then. A manager
-    // with no `askedPeople`, one from before it had them, is read through its
-    // `people` instead, which it lists without being asked. The binding's
-    // name is the value's cause, the identity of the document that stores it,
-    // so renaming it moves its data.
-    const candidatesForSession = computed((): PerSession<AddCandidate[]> => {
-      if (members === undefined) return [];
-      const people = manager?.askedPeople ?? manager?.people ?? {};
-      const listed = Object.entries(people).flatMap(
-        ([principal, profiles]) => {
-          const profile = profiles[0];
-          return members.some((member) => member.principal === principal) ||
-              profile === undefined
-            ? []
-            : [{ principal, profile }];
-        },
-      );
-      const marks = sameNameMarks(listed.map(({ principal, profile }) => ({
-        principal,
-        name: profile.key("name").get(),
-      })));
-      return listed.map(({ principal, profile }) => ({
-        profile,
-        mark: marks[principal] ?? "",
-      }));
-    });
-    const candidatesDisplay = computed((): ChatDisplay =>
-      candidatesForSession.length === 0 ? "none" : "block"
+export const MemberChip = pattern<MemberChipInput, MemberChipOutput>(
+  ({ member, myProfile, startDirect }) => {
+    // `cf-profile-badge` resolves the cell bound to its `$profile` once, when
+    // it is bound, and follows no link that appears there later; and a member
+    // is listed before the owner of a profile of theirs is known. So the
+    // badge that shows a profile is mapped from a list that holds the profile
+    // only once it is known, and is bound to it from the start; the one that
+    // shows the principal is mapped from a list that holds it only while there
+    // is no profile.
+    // TODO(profile-badge): Bind `member.profiles[0]` directly once the badge
+    // resolves its profile again when the link at its bound cell changes.
+    const faces = computed((): ParticipantProfile[] =>
+      member.profiles.slice(0, 1)
     );
-    // The control asking for the people shows while the picker offers no one,
-    // to a reader whose manager can be asked: one with `askedPeople`, which
-    // `askForPeople` comes with. A session the reader's earlier one opened
-    // the picker for hasn't asked yet, and asks here. A declared stream reads
-    // as present whether or not the manager holds one, so it is the people
-    // that say so.
-    const askDisplay = computed((): ChatDisplay =>
-      manager?.askedPeople !== undefined && candidatesForSession.length === 0
-        ? "block"
-        : "none"
+    const faceless = computed((): string[] =>
+      member.profiles.length === 0 ? [shortDid(member.principal)] : []
     );
-    // A reader with no manager, or with one that can't be asked and lists
-    // no one, has no one to offer and no control to ask with, so the picker
-    // says so.
-    const noPeopleDisplay = computed((): ChatDisplay =>
-      manager?.askedPeople === undefined && candidatesForSession.length === 0
-        ? "block"
-        : "none"
-    );
-
-    return {
-      [UI]: (
-        <cf-vstack gap="1">
-          <div
-            id="fabrichat-add-member-ask-again"
-            hidden
-            style={{ display: askDisplay }}
-          >
-            <cf-button
-              size="sm"
-              variant="ghost"
-              onClick={manager?.askForPeople}
-            >
-              List people from your chats
-            </cf-button>
-          </div>
-          <div
-            id="fabrichat-add-member-people"
-            hidden
-            style={{ display: candidatesDisplay }}
-          >
-            <cf-vstack gap="1">
-              <cf-text variant="caption">
-                Or add people from your chats:
-              </cf-text>
-              {candidatesForSession.map((candidate) => (
-                <cf-hstack
-                  gap="2"
-                  align="center"
-                  data-ui-pattern={CHAT_ADD_MEMBER_SURFACE}
-                  data-ui-event-integrity={CHAT_ADD_MEMBER_SURFACE}
-                >
-                  <cf-profile-badge
-                    variant="chip"
-                    $profile={candidate.profile}
-                  />
-                  <cf-text variant="caption">{candidate.mark}</cf-text>
-                  <cf-button
-                    data-ui-action={CHAT_ADD_MEMBER_ACTION}
-                    size="sm"
-                    variant="ghost"
-                    onClick={commitAddMember({
-                      ...bindings,
-                      picked: candidate.profile,
-                    })}
-                  >
-                    Add
-                  </cf-button>
-                </cf-hstack>
-              ))}
-            </cf-vstack>
-          </div>
-          <div
-            id="fabrichat-add-member-no-people"
-            hidden
-            style={{ display: noPeopleDisplay }}
-          >
-            <cf-text variant="caption">
-              There is no one from your chats to add.
-            </cf-text>
-          </div>
-          <div id="fabrichat-add-member-close-people">
-            <cf-button size="sm" variant="ghost" onClick={close}>
-              Done adding from your chats
-            </cf-button>
-          </div>
-        </cf-vstack>
-      ),
-    };
-  },
-);
-
-/**
- * Offers an OWNER of a group room's space a way to admit someone else to it,
- * by their chat address, or by picking them from the people the viewer's
- * manager lists who aren't in the room yet, in a picker the reader opens.
- */
-export const AddMember = pattern<AddMemberInput, AddMemberOutput>(
-  (
-    {
-      room,
-      myProfile,
-      ownSpace,
-      kind,
-      requests,
-      self,
-      manager,
-      members,
-    },
-  ) => {
-    // What the reader's latest add came to follows them across their
-    // sessions, as everything the control shows a reader does: a page load is
-    // a new session, and what is derived for each user is derived once for
-    // all of a returning reader's loads. Each such binding's name is its
-    // cause, the identity of the document that stores it, so renaming one
+    // Who may start a chat differs by viewer, so the control is hidden by a
+    // prop rather than built as a different tree (see `FabriChatMessageRow`),
+    // and the prop is derived once for each user. The binding's name is its
+    // cause, the identity of the document that stores it, so renaming it
     // moves its data.
-    const latestForUser = new Writable.perUser<LatestAdd | undefined>(
-      undefined,
-    );
-    const offer = offerAddedMember({
-      room,
-      requests,
-      latest: latestForUser,
-      self,
-      manager,
+    const chatDisplayForUser = computed((): PerUser<ChatDisplay> => {
+      const viewer = viewerProfileOf(myProfile);
+      const principal = viewer === undefined
+        ? undefined
+        : profileOwnerOf(viewer);
+      return principal !== undefined && principal !== member.principal
+        ? "inline-flex"
+        : "none";
     });
-    const bindings = {
-      room,
-      ownSpace,
-      kind,
-      requests,
-      latest: latestForUser,
-      offer,
-    };
-    const add = commitAddMember(bindings);
-    // What the room says of whether its reader can add someone is each
-    // session's own, as the room's `canSend` is. Its binding's name is its
-    // cause. It defaults to `false`, which a reader reads until this session
-    // has derived it.
-    const canAddForSession = computed(
-      (): PerSession<boolean | Default<false>> =>
-        ownSpace && kind !== "direct" && spaceAccess(room) === "OWNER",
-    );
-    // Who may add differs by viewer, so the control is hidden by a prop
-    // rather than built as a different tree (see `FabriChatMessageRow`).
-    const addDisplayForUser = computed((): PerUser<ChatDisplay> =>
-      ownSpace && kind !== "direct" && spaceAccess(room) === "OWNER" &&
-        myProfile?.get() !== undefined
-        ? "flex"
-        : "none"
-    );
-    const outcomes = computed((): Record<string, AddMemberOutcome> =>
-      withDeliveries(requests?.get() ?? {}, spaceOf(room), manager?.requests)
-    );
-    // What the reader's latest add came to: how the person was told of the
-    // room, once that is decided, and what to do where they weren't.
-    const shownForUser = computed((): PerUser<string> => {
-      const add = latestForUser.get();
-      if (add === undefined) return "";
-      if (add.refusal !== undefined) return add.refusal;
-      const recorded = outcomes[add.requestId];
-      const done = recorded?.status === "done" ? recorded : undefined;
-      const delivery = done?.delivery ?? add.delivery;
-      return delivery === undefined
-        ? `Added ${add.member}.`
-        : delivery === "offered"
-        ? `Added ${add.member}, and offered them this chat.`
-        : delivery === "noticed"
-        ? `Added ${add.member}. Your chats remind you to send them this chat's link.`
-        : done?.deliveryRefusal !== undefined
-        ? `Added ${add.member}, who couldn't be told of this chat: ${done.deliveryRefusal} Send them its link.`
-        : `Added ${add.member}. Send them this chat's link.`;
-    });
-    const outcomeDisplayForUser = computed((): PerUser<ChatDisplay> =>
-      shownForUser === "" ? "none" : "block"
-    );
-    // Whether the reader has the picker of people open. The picker reads the
-    // people the reader's manager lists for the session, so it is a pattern
-    // of its own, mapped from a list of the user's own that holds an entry
-    // only while the picker is open: a reader who hasn't opened it holds no
-    // picker, and nothing reads their manager's people for them.
-    const pickingForUser = new Writable.perUser(false);
-    const openPicker = openPeoplePicker({
-      picking: pickingForUser,
-      ask: askManagerForPeople({ manager }),
-    });
-    const closePicker = action(() => pickingForUser.set(false));
-    const pickersForUser = computed((): PerUser<boolean[]> =>
-      pickingForUser.get() ? [true] : []
-    );
-    const pickers = pickersForUser.map(() =>
-      PeoplePicker({ ...bindings, manager, members, close: closePicker })
-    );
-    const pickerViewsForUser = computed((): PerUser<VNode[]> =>
-      pickers.map((picker) => picker[UI])
-    );
-    // The control that opens the picker shows while it is closed.
-    const askDisplayForUser = computed((): PerUser<ChatDisplay> =>
-      pickingForUser.get() ? "none" : "block"
-    );
 
     return {
       [UI]: (
-        <cf-vstack
-          id="fabrichat-add-member"
-          gap="1"
-          hidden
-          style={{ display: addDisplayForUser }}
+        <span
+          style={{ display: "inline-flex", gap: "0.25rem" }}
+          title={member.principal}
         >
-          <div
-            data-ui-pattern={CHAT_ADD_MEMBER_SURFACE}
-            data-ui-event-integrity={CHAT_ADD_MEMBER_SURFACE}
-          >
-            <cf-submit-input
-              data-ui-action={CHAT_ADD_MEMBER_ACTION}
-              inputId="fabrichat-add-member-address"
-              placeholder="Their chat address (did:key:…)"
-              buttonText="Add"
-              onClick={add}
-            />
-          </div>
-          <div
-            id="fabrichat-add-member-ask-people"
-            hidden
-            style={{ display: askDisplayForUser }}
-          >
-            <cf-button size="sm" variant="ghost" onClick={openPicker}>
-              Add people from your chats
-            </cf-button>
-          </div>
-          <div id="fabrichat-add-member-picker">{pickerViewsForUser}</div>
-          <div
-            id="fabrichat-add-member-outcome"
-            hidden
-            style={{ display: outcomeDisplayForUser }}
-          >
-            <cf-text variant="caption">{shownForUser}</cf-text>
-          </div>
-        </cf-vstack>
+          {faces.map((face) => (
+            <span style={{ display: "inline-flex", gap: "0.25rem" }}>
+              <cf-profile-badge variant="chip" $profile={face} />
+              <span
+                data-ui-pattern={CHAT_START_SURFACE}
+                data-ui-event-integrity={CHAT_START_SURFACE}
+                hidden
+                style={{ display: chatDisplayForUser }}
+              >
+                <cf-button
+                  data-ui-action={CHAT_START_ACTION}
+                  $name={face}
+                  size="sm"
+                  variant="ghost"
+                  onClick={startDirect}
+                >
+                  Chat
+                </cf-button>
+              </span>
+            </span>
+          ))}
+          {faceless.map((shown) => (
+            <cf-profile-badge variant="chip" fallbackName={shown} />
+          ))}
+        </span>
       ),
-      add,
-      outcomes,
-      canAdd: canAddForSession,
     };
   },
 );
@@ -1084,12 +281,12 @@ export const AddMember = pattern<AddMemberInput, AddMemberOutput>(
 /**
  * What the room derives from its messages, in one walk of the list. Each
  * derivation over the whole list — the entries, their places, the main
- * conversation, the authors, and the message facts the view offers — re-runs
- * when the list changes, so they are one computation rather than several that
- * each read the entries again: the list's records are read once, into
- * `entries`, and everything else is derived from those plain values in the
- * same run. A view that needs one of these reads that one, and a row reads its
- * own message's place by key.
+ * conversation, and the message facts the view offers — re-runs when the
+ * list changes, so they are one computation rather than several that each
+ * read the entries again: the list's records are read once, into `entries`,
+ * and everything else is derived from those plain values in the same run. A
+ * view that needs one of these reads that one, and a row reads its own
+ * message's place by key.
  */
 export interface MessageFacts {
   /**
@@ -1111,12 +308,6 @@ export interface MessageFacts {
    * message outside the main conversation has no row there.
    */
   main: MessageCell[];
-
-  /**
-   * Every author, each once, in the order each first appears, as
-   * `messageEntries()` finds them.
-   */
-  authors: ProfileCell[];
 
   /** What the view offers of the room's messages, besides its windows. */
   list: ChatMessageListFacts;
@@ -1189,9 +380,7 @@ export const messageFacts = (
   messages: Cell<MessagesValue>,
   titles: Readonly<Record<string, string>> = {},
 ): MessageFacts => {
-  const { entries, authors, records, legacyReplies } = messageEntries(
-    messages,
-  );
+  const { entries, records, legacyReplies } = messageEntries(messages);
   const places = viewPlaces(entries);
   const mainEntries = entries.filter((entry) => entry.inMain);
   const main = mainEntries.map((entry) => entry.cell);
@@ -1211,7 +400,6 @@ export const messageFacts = (
     entries,
     places,
     main,
-    authors,
     list: {
       count: entries.length,
       ...(first === undefined ? {} : { oldestAt: epochNsec(first.sentAt) }),
@@ -1377,41 +565,45 @@ export interface ChatRoomView {
   replyShape: ChatReplyShape;
 
   /**
-   * The room's participants: for a room that is its space's root, those who
-   * joined it; for any other, its space's participants as the space's root
-   * lists them, then those who joined the room itself; and then any author
-   * neither lists.
+   * The room's space's participants, in the order they were added: for a room
+   * that is its space's root, those who joined it, and for any other, its
+   * space's participants as the space's root offers them. Absent until someone
+   * joins, and in a room nobody can join. It is a link to the roster the
+   * space's root stores (`participantsLink()`), so a reader reads what is
+   * stored, whether or not any runtime has derived anything of the room since.
+   * Any participant may add any profile, so an entry is a claim, not proof of
+   * access.
    */
-  participants: ProfileCell[];
-
-  /**
-   * Those who joined the room itself, each added once through
-   * `addParticipant`, in the order they were added; absent until someone
-   * joins, and in a room nobody can join. Unlike `participants`, it lists no
-   * author it doesn't hold, and no participant of another space: it is a link
-   * to the roster the room stores, so a reader reads what is stored, whether
-   * or not any runtime has derived anything of the room since. Like
-   * `participants`, it is a claim, not proof of access.
-   */
-  roster?: ProfileCell[];
+  participants?: ProfileCell[];
 
   /**
    * The members of the room's space (`memberSet()`): one for each principal
    * its access list names, sorted by DID, with the level the list grants
-   * them, and those of the profiles `participants` lists ahead of the authors
-   * that are their own, in that order. The list's `"*"` entry adds no member,
-   * and a profile that is no one's, or whose owner the list doesn't name,
-   * counts toward no one. So does a profile the reader can't read, so it is
-   * derived for each reader. Absent while the reader can't read the list.
+   * them, and those of the profiles `participants` lists that are their own,
+   * in that order. The list's `"*"` entry adds no member, and a profile that
+   * is no one's, or whose owner the list doesn't name, counts toward no one.
+   * So does a profile the reader can't read, so it is derived for each
+   * reader. Absent while the reader can't read the list.
    */
   members?: PerUser<SpaceMember[]>;
 
   /**
-   * Adds a profile to those who joined the room, once. Any participant may add
-   * any profile, so an entry is a claim: it does not say that the profile's
-   * principal holds access to the room's space.
+   * Adds a profile to the room's space's participants, once: to the room's own
+   * roster, for a room that is its space's root, and otherwise through the
+   * root's `addParticipant`, for a root that offers one. Any participant may
+   * add any profile, so an entry is a claim: it does not say that the
+   * profile's principal holds access to the room's space.
    */
   addParticipant: Stream<JoinRoomEvent>;
+
+  /**
+   * Lists the sender among the room's space's participants: adds the sender's
+   * own profile through `addParticipant`. Nothing is listed while that profile is
+   * unresolved, so a host that admits its user to the room sends it when they
+   * join, on each open, and again while `members` shows them with no profile
+   * of theirs.
+   */
+  joinAsViewer: Stream<void>;
 
   /** The room's messages. */
   messages: ChatMessageList;
@@ -1451,25 +643,10 @@ export interface ChatRoomView {
   deleteReaction: Stream<RoomStreamEvent>;
 
   /**
-   * Admits someone to the room's space, with OWNER, from a trusted gesture on
-   * the rendering's `ChatAddMemberSurface`, or from a client's own control
-   * through the sanctioned issuing path, and has the viewer's manager tell
-   * them of the room. Only an OWNER of a group room in a space of its own may
-   * admit someone.
-   */
-  addMember: Stream<AddMemberEvent>;
-
-  /**
-   * Whether this reader can add someone: an OWNER of a group room in a space
-   * of its own.
+   * Whether this reader may offer the room's space to someone: an OWNER of a
+   * group room in a space of its own.
    */
   canAdd: PerSession<boolean>;
-
-  /**
-   * The outcome of each of this reader's adds, by its `requestId`, with how
-   * the member was told of the room once that is decided.
-   */
-  addRequests: Record<string, AddMemberOutcome>;
 
   /**
    * Sets the room's title, which every member shares, from a trusted gesture
@@ -1550,9 +727,30 @@ const ensureSpaceFileStore = handler<
   else if (rootKeeps) root.send();
 });
 
+/**
+ * Adds the event's profile to the room's space's participants: through `own`,
+ * the room's own roster's writer, for a room that is its space's root, and
+ * otherwise through `root`, the root's `addParticipant`, which a root that
+ * keeps no roster doesn't offer, and then the profile is added to nothing.
+ */
+const joinSpace = handler<
+  JoinRoomEvent,
+  {
+    ownSpace: boolean;
+    own: Stream<JoinRoomEvent>;
+    root: Stream<JoinRoomEvent> | undefined;
+  }
+>(({ profile }, { ownSpace, own, root }) => {
+  if (ownSpace) own.send({ profile });
+  else root?.send({ profile });
+});
+
 /** What a room stores, and who is looking at it. */
 export interface FabriChatRoomCoreInput {
-  /** The space's root, which may explicitly declare this conversation. */
+  /**
+   * The space's root, which may explicitly declare this conversation, and
+   * whose participants a room that isn't that root lists and joins.
+   */
   container?: Cell<ChatContainer>;
 
   /**
@@ -1597,7 +795,11 @@ export interface FabriChatRoomCoreInput {
    */
   threadInfo?: ThreadInfoCell;
 
-  /** Those who joined the room; absent for a room nobody can join. */
+  /**
+   * Those who joined the room, for a room that is its space's root; absent for
+   * a room nobody can join. A room that isn't its space's root neither reads
+   * nor writes its own.
+   */
   roster?: ParticipantRosterCell;
 
   /**
@@ -1606,23 +808,20 @@ export interface FabriChatRoomCoreInput {
    */
   fileStore?: FileStoreRecordCell;
 
-  /** The viewer's adds' outcomes; absent where they aren't remembered. */
-  addRequests?: AddRequestsCell;
-
   /** The viewer's manager's `openDirect`. */
   startDirect?: Stream<StartDirectEvent>;
 
   /**
    * The room itself, as the viewer's manager links it; absent, the room can't
-   * name itself to a manager, and an add tells the person added nothing.
+   * name itself to a manager.
    */
   self?: Cell<ChatRoomLink>;
 
   /**
-   * The viewer's manager, which tells someone they add of the room; absent
-   * while the viewer has none, or theirs hasn't resolved.
+   * The viewer's manager, which the viewer's writes in the room bring up to
+   * date; absent while the viewer has none, or theirs hasn't resolved.
    */
-  manager?: RoomManager;
+  manager?: JoiningManager;
 
   /**
    * Whether the room's policy lets an OWNER of its space obliterate its
@@ -1804,7 +1003,6 @@ export const FabriChatRoomCore = pattern<
     threadInfo,
     roster,
     fileStore,
-    addRequests,
     startDirect,
     self,
     manager,
@@ -1879,17 +1077,20 @@ export const FabriChatRoomCore = pattern<
     messageFacts(messages, threadTitles(threadInfo))
   );
   const places = facts.places;
-  // The space's participants as its root lists them, for a room that isn't
-  // that root. A root room's `#default` is the room itself, so it reads only
-  // its own; a space whose root isn't there yet lists none.
-  const space = wish<{ participants?: ProfileCell[] }>({ query: "#default" });
-  const joined = computed(() =>
-    roster === undefined ? [] : rosterProfiles(roster)
-  );
+  // A room that is its space's root lists its own roster; any other lists
+  // the space's participants as its root offers them, and a space whose root
+  // isn't there yet lists none.
   const listed = computed((): ProfileCell[] =>
-    ownSpace ? [...joined] : [...(space.result?.participants ?? []), ...joined]
+    ownSpace
+      ? (roster === undefined ? [] : rosterProfiles(roster))
+      : [...(container?.key("participants").get() ?? [])]
   );
-  const participants = computed(() => participantsOf(listed, facts.authors));
+  // A link to the roster the space's root stores, never a copy: the manager
+  // reads the participants of every room it lists, and a copy would be current
+  // only as of the last runtime that derived the room.
+  const participants = ownSpace
+    ? participantsLink(roster)
+    : container?.key("participants");
   // Only a member may read the space's access list, and a profile lives in
   // its owner's own space, which may refuse a reader. Both are the reader's
   // principal's, so the members are derived per user: one instance for every
@@ -1899,7 +1100,24 @@ export const FabriChatRoomCore = pattern<
   const membersForUser = computed((): PerUser<SpaceMember[]> | undefined =>
     memberSet(listed, spaceMembers(messages))
   );
-  const join = addParticipant({ roster });
+  // The room shows its members, each by a chip of their own. The members are
+  // the user's own, so the chips, and the view they make, are too; while the
+  // reader can't read the access list, they show none.
+  const chipMembersForUser = computed((): PerUser<SpaceMember[]> =>
+    membersForUser ?? []
+  );
+  const chipsForUser = chipMembersForUser.map((member) =>
+    MemberChip({ member, myProfile, startDirect })
+  );
+  const chipViewsForUser = computed((): PerUser<VNode[]> =>
+    chipsForUser.map((chip) => chip[UI])
+  );
+  const join = joinSpace({
+    ownSpace,
+    own: addParticipant({ roster }),
+    root: container?.key("addParticipant"),
+  });
+  const joinViewer = joinAsViewer({ join, profile: myProfile });
   // What the room says about its reader, `canSend`, `viewer` and
   // `messageRights`, is each session's own, derived from the profile the
   // session finds for itself. A session's profile can resolve later than
@@ -1918,16 +1136,14 @@ export const FabriChatRoomCore = pattern<
         hasSessionProfile === true ? sessionProfile : myProfile,
       ),
   );
-  const addMember = AddMember({
-    room: messages,
-    myProfile,
-    ownSpace,
-    kind,
-    requests: addRequests,
-    self,
-    manager,
-    members: membersForUser,
-  });
+  // Whether the reader may offer the room's space to someone is each
+  // session's own, as `canSend` is. Its binding's name is its cause. It
+  // defaults to `false`, which a reader reads until this session has derived
+  // it.
+  const canAddForSession = computed(
+    (): PerSession<boolean | Default<false>> =>
+      ownSpace && kind !== "direct" && spaceAccess(messages) === "OWNER",
+  );
   // It defaults to `false`, which a reader reads until this session has
   // derived it.
   const isOwnerForSession = computed(
@@ -2280,9 +1496,9 @@ export const FabriChatRoomCore = pattern<
     about: aboutView,
     replyShape: CHAT_REPLY_SHAPE,
     participants,
-    roster: roster.key("items"),
     members: membersForUser,
     addParticipant: join,
+    joinAsViewer: joinViewer,
     messages: {
       count: facts.list.count,
       oldestAt: facts.list.oldestAt,
@@ -2298,9 +1514,7 @@ export const FabriChatRoomCore = pattern<
     viewer: viewerForSession,
     messageRights: messageRightsForSession,
     ...streams,
-    addMember: addMember.add,
-    canAdd: addMember.canAdd,
-    addRequests: addMember.outcomes,
+    canAdd: canAddForSession,
     setTitle,
     titleRequests,
     setThreadTitle,
@@ -2369,6 +1583,7 @@ export const FabriChatRoomCore = pattern<
             and would cut off the badges' verified glow. */
         }
         <div
+          id="fabrichat-members"
           style={{
             display: "flex",
             gap: "0.5rem",
@@ -2376,15 +1591,8 @@ export const FabriChatRoomCore = pattern<
             flexWrap: "wrap",
           }}
         >
-          {participants.map((participant) => (
-            <ParticipantChip
-              participant={participant}
-              myProfile={myProfile}
-              startDirect={startDirect}
-            />
-          ))}
+          {chipViewsForUser}
         </div>
-        {addMember[UI]}
 
         <cf-vstack
           id="fabrichat-messages"
@@ -2614,8 +1822,9 @@ export interface FabriChatRoomInput {
   threadInfo?: ThreadInfoCell;
 
   /**
-   * Those who joined the room. It changes only through `addParticipant`, the
-   * one writer its write contract admits.
+   * Those who joined the room, for a room that is its space's root; a room
+   * that isn't neither reads nor writes it. It changes only through
+   * `addParticipant`, the one writer its write contract admits.
    */
   participants?: ParticipantRosterCell;
 
@@ -2654,16 +1863,10 @@ const FabriChatRoom = pattern<FabriChatRoomInput, ChatRoomOutput>(
       query: "#profile",
     });
     const containerWish = wish<Cell<ChatContainer>>({ query: "#default" });
-    // The viewer's adds' outcomes, which follow them, and only them, across
-    // sessions.
-    const addRequests = new Writable.perUser<
-      Record<string, AddMemberOutcome>
-    >({});
-    // The viewer's manager, which starts a direct chat with a participant,
-    // makes this room one of the viewer's chats once they join it, and tells
-    // someone the viewer adds of it.
+    // The viewer's manager, which starts a direct chat with a member, and
+    // which the viewer's writes in the room bring up to date.
     const managerWish = wish<
-      RoomManager & { openDirect: Stream<StartDirectEvent> }
+      JoiningManager & { openDirect: Stream<StartDirectEvent> }
     >({ query: "#chatManager" });
     const room = FabriChatRoomCore(
       {
@@ -2677,7 +1880,6 @@ const FabriChatRoom = pattern<FabriChatRoomInput, ChatRoomOutput>(
         threadInfo,
         roster: participants,
         fileStore,
-        addRequests,
         startDirect: managerWish.result?.openDirect,
         self,
         manager: managerWish.result,
@@ -2689,9 +1891,9 @@ const FabriChatRoom = pattern<FabriChatRoomInput, ChatRoomOutput>(
       about: room.about,
       replyShape: room.replyShape,
       participants: room.participants,
-      roster: room.roster,
       members: room.members,
       addParticipant: room.addParticipant,
+      joinAsViewer: room.joinAsViewer,
       messages: room.messages,
       canSend: room.canSend,
       viewer: room.viewer,
@@ -2702,9 +1904,7 @@ const FabriChatRoom = pattern<FabriChatRoomInput, ChatRoomOutput>(
       obliterateMessage: room.obliterateMessage,
       sendReaction: room.sendReaction,
       deleteReaction: room.deleteReaction,
-      addMember: room.addMember,
       canAdd: room.canAdd,
-      addRequests: room.addRequests,
       setTitle: room.setTitle,
       titleRequests: room.titleRequests,
       setThreadTitle: room.setThreadTitle,

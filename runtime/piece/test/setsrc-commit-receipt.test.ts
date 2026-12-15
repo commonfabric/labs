@@ -5,6 +5,7 @@ import {
   getPatternIdentityRef,
   getPieceSourceRevisions,
   parseLink,
+  PIECE_SOURCE_MOVED,
   Runtime,
   type RuntimeProgram,
 } from "@commonfabric/runner";
@@ -23,6 +24,7 @@ import {
   interceptPieceStartCommit,
 } from "../../runner/test/support/intercept-piece-start-commit.ts";
 import { watchMetaReads } from "../../runner/test/support/watch-meta-reads.ts";
+import { PieceSourceChangedError } from "../src/ops/piece-controller.ts";
 import { PiecesController } from "../src/ops/pieces-controller.ts";
 
 const signer = await Identity.fromPassphrase("setsrc commit receipt");
@@ -421,6 +423,35 @@ describe("setsrc commit receipt", () => {
     } finally {
       runtime.runner.accessForTestingOnly.dependencySyncer = undefined;
     }
+  });
+
+  it("fails a pinned update with its own error, not `PieceSourceChangedError`, when that error quotes the moved-source text", async () => {
+    // A candidate the compiler refuses, with the pin matching and the source
+    // unchanged: its diagnostic quotes the text the runner's moved-source
+    // refusal carries, which says nothing about whether the source moved.
+    const piece = await pieces.create(markedProgram("v1"), { input: {} });
+    await runtime.idle();
+    const pinned = getPatternIdentityRef(piece.getCell())!;
+    const quoting: RuntimeProgram = {
+      main: "/main.tsx",
+      files: [{
+        name: "/main.tsx",
+        contents: [
+          "import { pattern } from 'commonfabric';",
+          `const note: number = '${PIECE_SOURCE_MOVED}';`,
+          "export default pattern<{ n?: number }>(({ n }) => ({ n, note }));",
+          "",
+        ].join("\n"),
+      }],
+    };
+
+    const failure = await piece.setPattern(quoting, {
+      expectedPattern: pinned,
+    }).then(() => undefined, (error) => error);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).not.toBeInstanceOf(PieceSourceChangedError);
+    expect(getPatternIdentityRef(piece.getCell())).toEqual(pinned);
   });
 
   it("throws when the compiled candidate has no pattern identity", async () => {

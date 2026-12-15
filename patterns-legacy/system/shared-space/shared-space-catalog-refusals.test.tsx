@@ -9,6 +9,7 @@ import {
 
 import {
   changeSharedSpaceMembershipIn,
+  isSharedSpaceCatalog,
   markSharedSpaceDeletedIn,
   markSharedSpaceNoticeIn,
   registerSharedSpaceIn,
@@ -29,7 +30,6 @@ const HOST = "https://room.example";
 // so no next revision fits.
 const EXHAUSTED_REVISION =
   "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999:evk:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-
 /** Which catalog operation an attempt runs. */
 type Operation =
   | "register"
@@ -52,8 +52,10 @@ interface Outcome {
  * `input` is
  * whatever the caller sent, well formed or not, since what is under test is
  * how each operation refuses what it cannot accept. `broken` runs it against
- * a catalog that holds a malformed entry, and `profiles` hands a registration
- * a recorder whose records are malformed.
+ * a catalog that holds a malformed entry, `stored` against one holding a
+ * receipt whose key is longer in code units than in code points, and
+ * `profiles` hands a
+ * registration a recorder whose records are malformed.
  */
 const attempt = handler<
   {
@@ -62,21 +64,24 @@ const attempt = handler<
     // deno-lint-ignore no-explicit-any
     input: any;
     broken?: boolean;
+    stored?: boolean;
     profiles?: boolean;
   },
   {
     catalog: Writable<SharedSpaceCatalogStorage>;
     malformed: Writable<SharedSpaceCatalogStorage>;
+    storedCatalog: Writable<SharedSpaceCatalogStorage>;
     records: Writable<SharedSpaceProfileStorage>;
     outcomes: Writable<Record<string, Outcome>>;
   }
->(({ label, op, input, broken, profiles }, {
+>(({ label, op, input, broken, stored, profiles }, {
   catalog,
   malformed,
+  storedCatalog,
   records,
   outcomes,
 }) => {
-  const target = broken ? malformed : catalog;
+  const target = broken ? malformed : stored ? storedCatalog : catalog;
   try {
     if (op === "notice") {
       markSharedSpaceNoticeIn(target, input);
@@ -115,6 +120,18 @@ const outcomeOf = (
 ): Outcome | undefined => outcomes.get()[label];
 
 export default pattern(() => {
+  // Offer IDs well within their own 320-character bound, each control character
+  // of which escapes to six characters in the key `[SENDER, id]` makes. The
+  // first makes a key of 1,024 code points, the most a receipt or notice mark
+  // is filed under, and the second one of 1,025.
+  const idAtKeyBound = "\u0001".repeat(165) + "abcd";
+  const idPastKeyBound = "\u0001".repeat(165) + "abcde";
+  // An ID whose key is 1,026 UTF-16 code units but 978 code points, since each
+  // emoji is two units, so it is within the bound, which counts code points as
+  // storage does.
+  const idWideKey = "\u0001".repeat(150) +
+    "\u{1F600}".repeat(48);
+
   const catalog = new Writable<SharedSpaceCatalogStorage>({
     entries: {
       [ROOM]: {
@@ -170,10 +187,36 @@ export default pattern(() => {
     },
     offers: {},
   });
+  const stored = new Writable<SharedSpaceCatalogStorage>({
+    entries: {
+      [ROOM]: {
+        space: ROOM,
+        host: HOST,
+        kind: "loom",
+        state: "saved",
+        revision: "1:room",
+      },
+    },
+    offers: {
+      [JSON.stringify([SENDER, idWideKey])]: {
+        from: SENDER,
+        id: idWideKey,
+        space: ROOM,
+        host: HOST,
+        kind: "loom",
+      },
+    },
+  });
   // Records keyed by space are an object; a list is not.
   const records = new Writable<SharedSpaceProfileStorage>([]);
   const outcomes = new Writable<Record<string, Outcome>>({});
-  const run = attempt({ catalog, malformed, records, outcomes });
+  const run = attempt({
+    catalog,
+    malformed,
+    storedCatalog: stored,
+    records,
+    outcomes,
+  });
 
   const registration = { space: ROOM, host: HOST, kind: "loom" };
   const notAnOffer = "not an offer";
@@ -346,6 +389,87 @@ export default pattern(() => {
       Object.keys(notices).length === 1;
   });
 
+  // A registration or a notice mark whose key has more code points than the
+  // bound is refused before anything is written, and one whose key is at it,
+  // or within it in code points while past it in code units, is filed.
+  const action_offer_key_bound = action(() => {
+    run.send({
+      label: "offer-key-past-bound",
+      op: "register",
+      input: {
+        ...registration,
+        offer: { from: SENDER, id: idPastKeyBound },
+      },
+    });
+    run.send({
+      label: "offer-key-at-bound",
+      op: "register",
+      input: { ...registration, offer: { from: SENDER, id: idAtKeyBound } },
+    });
+    run.send({
+      label: "notice-key-past-bound",
+      op: "notice",
+      input: { from: SENDER, id: idPastKeyBound, sharedAt: 7 },
+    });
+    run.send({
+      label: "notice-key-at-bound",
+      op: "notice",
+      input: { from: SENDER, id: idAtKeyBound, sharedAt: 7 },
+    });
+    run.send({
+      label: "offer-key-wide",
+      op: "register",
+      input: { ...registration, offer: { from: SENDER, id: idWideKey } },
+    });
+    run.send({
+      label: "notice-key-wide",
+      op: "notice",
+      input: { from: SENDER, id: idWideKey, sharedAt: 7 },
+    });
+  });
+  const assert_offer_key_bound = assert(() => {
+    const atBound = JSON.stringify([SENDER, idAtKeyBound]);
+    const pastBound = JSON.stringify([SENDER, idPastKeyBound]);
+    const wide = JSON.stringify([SENDER, idWideKey]);
+    const { offers, notices } = catalog.get();
+    return [...atBound].length === 1024 && [...pastBound].length === 1025 &&
+      wide.length === 1026 && [...wide].length === 978 &&
+      outcomeOf(outcomes, "offer-key-past-bound")?.error ===
+        "Catalog offer key exceeds 1024 code points." &&
+      outcomeOf(outcomes, "offer-key-at-bound")?.status === "existing" &&
+      outcomeOf(outcomes, "notice-key-past-bound")?.error ===
+        "Invalid shared-space notice mark." &&
+      outcomeOf(outcomes, "notice-key-at-bound")?.status === "marked" &&
+      outcomeOf(outcomes, "offer-key-wide")?.status === "existing" &&
+      outcomeOf(outcomes, "notice-key-wide")?.status === "marked" &&
+      offers[atBound]?.id === idAtKeyBound && offers[wide]?.id === idWideKey &&
+      Object.keys(offers).length === 2 &&
+      notices?.[atBound] === 7 && notices?.[wide] === 7 &&
+      notices?.[pastBound] === undefined;
+  });
+
+  // A stored receipt whose key is longer in code units than in code points
+  // reads, and its offer registered again is found there.
+  const action_replay_stored_wide_key = action(() => {
+    run.send({
+      label: "offer-key-wide-replayed",
+      op: "register",
+      input: {
+        ...registration,
+        offer: { from: SENDER, id: idWideKey },
+      },
+      stored: true,
+    });
+  });
+  const assert_stored_wide_key = assert(() => {
+    const key = JSON.stringify([SENDER, idWideKey]);
+    return key.length === 1026 && [...key].length === 978 &&
+      isSharedSpaceCatalog(stored.get()) &&
+      stored.get().offers[key]?.id === idWideKey &&
+      outcomeOf(outcomes, "offer-key-wide-replayed")?.status ===
+        "existing";
+  });
+
   // None of the refusals wrote anything.
   const assert_catalog_unchanged = assert(() => {
     const entries = catalog.get().entries;
@@ -370,6 +494,10 @@ export default pattern(() => {
       { assertion: assert_catalog_unchanged },
       { action: action_notice_marks },
       { assertion: assert_notice_marks },
+      { action: action_offer_key_bound },
+      { assertion: assert_offer_key_bound },
+      { action: action_replay_stored_wide_key },
+      { assertion: assert_stored_wide_key },
     ],
   };
 });

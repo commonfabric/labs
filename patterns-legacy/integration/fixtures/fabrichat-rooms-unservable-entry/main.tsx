@@ -14,7 +14,6 @@ import {
   handler,
   NAME,
   pattern,
-  type PerSession,
   type PerUser,
   type Stream,
   UI,
@@ -150,15 +149,6 @@ export interface MainOutput {
 
   /** The rooms the manager lists for the person. */
   rooms: PerUser<ChatIndexEntry[]>;
-
-  /**
-   * The people the person's rooms list, by principal, for a session that has
-   * asked for them.
-   */
-  people: PerSession<Record<string, ManagerProfileCell[]>>;
-
-  /** Asks for `people`, for the session. */
-  askForPeople: Stream<unknown>;
 }
 
 export default pattern<MainInput, MainOutput>((
@@ -170,7 +160,6 @@ export default pattern<MainInput, MainOutput>((
   }).for("sharedSpaceCatalog");
   const profile = firstProfileOf(profiles);
   const chats = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: catalog,
     direct,
@@ -188,7 +177,5 @@ export default pattern<MainInput, MainOutput>((
     requests: chats.requests,
     sharedSpaceCatalog: chats.sharedSpaceCatalog,
     rooms: chats.rooms,
-    people: chats.people,
-    askForPeople: chats.askForPeople,
   };
 });

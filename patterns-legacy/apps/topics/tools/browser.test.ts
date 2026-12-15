@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
-import { stripAnsi } from "@commonfabric/cli/view/ansi";
-import { palette as C, ui } from "@commonfabric/cli/view/theme";
+import { stripAnsi } from "@commonfabric/cli/tui/ansi";
+import { palette as C, ui } from "@commonfabric/cli/tui/theme";
 import type { CfcConfClause } from "@commonfabric/runner/cfc";
 import { beforeEach, describe, it } from "@commonfabric/test-support/test";
 

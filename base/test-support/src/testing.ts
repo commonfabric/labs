@@ -26,6 +26,10 @@
  * - It runs whatever a test package installs with `wrapSuites()` around
  *   each suite, which is how a package gives its tests a fake clock.
  *
+ * The first two name the test file relative to the root of the working tree
+ * the run tests, which whoever runs the tests names in `CF_TEST_ROOT`; a run
+ * that asks for either without one is refused.
+ *
  * Deno gives each test file a realm of its own, so the state below is one
  * file's.
  *
@@ -34,8 +38,13 @@
  * `Deno.test`, and `test` hands its test to that unchanged.
  */
 
-import { fromFileUrl, isAbsolute, relative } from "@std/path";
-import { readEnv, recordsDir } from "./records/paths.ts";
+import { fromFileUrl } from "@std/path";
+import {
+  readEnv,
+  recordsDir,
+  rootRelativePath,
+  testRoot,
+} from "./records/paths.ts";
 import { ResultsWriter } from "./records/results.ts";
 import { NAME_SEPARATOR } from "./records/schema.ts";
 import { parseSkipList, SKIP_LIST_VARIABLE } from "./records/skip-list.ts";
@@ -116,43 +125,20 @@ const now = performance.now.bind(performance);
 const inDeno = typeof Deno.mainModule === "string";
 
 /**
- * The repository-relative test file this realm runs. Undefined where the
- * file is outside the repository this module belongs to, such as a fixture
- * a test wrote to a temporary directory, which is no test of the repository
- * and records nothing.
+ * The test file this realm runs, relative to the root of the working tree
+ * the run tests, which whoever runs the tests names in `CF_TEST_ROOT`.
+ * Undefined where the run neither records nor skips, so that which file it
+ * runs makes no difference. A run that does either and names no root, or a
+ * root that does not hold the file, is refused: the file would have no
+ * identity to record or skip under.
  */
 const file: string | undefined = (() => {
-  if (!inDeno || !Deno.mainModule.startsWith("file:")) return undefined;
-  const root = fromFileUrl(new URL("../../../", import.meta.url));
-  const main = fromFileUrl(Deno.mainModule);
-  const inside = (from: string, to: string) => {
-    const path = relative(from, to).replaceAll("\\", "/");
-    return isAbsolute(path) || path === ".." || path.startsWith("../")
-      ? undefined
-      : path;
-  };
-  // The two can reach the checkout by different paths, one through a
-  // symbolic link, where only resolving both says whether one holds the
-  // other.
-  return inside(root, main) ?? inside(...canonical(root, main));
+  if (!inDeno) return undefined;
+  if (
+    recordsDir() === undefined && (readEnv(SKIP_LIST_VARIABLE) ?? "") === ""
+  ) return undefined;
+  return rootRelativePath(fromFileUrl(Deno.mainModule), testRoot());
 })();
-
-/**
- * Both paths with every symbolic link resolved, or both as given where this
- * process may not resolve them and has no records to write or skip list to
- * apply, so that which file it runs makes no difference.
- */
-function canonical(...paths: [string, string]): [string, string] {
-  try {
-    return [Deno.realPathSync(paths[0]), Deno.realPathSync(paths[1])];
-  } catch (error) {
-    if (
-      !(error instanceof Deno.errors.NotCapable) ||
-      recordsDir() !== undefined || (readEnv(SKIP_LIST_VARIABLE) ?? "") !== ""
-    ) throw error;
-    return paths;
-  }
-}
 
 /**
  * The names this file is not to run, joined. A skip list that names a file
@@ -272,6 +258,13 @@ function arrive(event: Event, thrown: unknown): void {
     thrown,
     culprit: [...finishing].at(-1) ?? [...running].at(-1),
   });
+  // An error while the file loads may stop it loading, after which nothing
+  // of it runs, so the file's own group is written failed at once, and
+  // again as it stands should the file go on.
+  if (!started) {
+    writer ??= ResultsWriter.openForRun();
+    reportFileGroup({ thrown });
+  }
 }
 
 /** Whether the name `outer` is a group's that `inner` lies inside. */
@@ -296,7 +289,15 @@ const fileGroup: {
   failure: Thrown | undefined;
   /** When the file's hooks now running started, while they run. */
   since: number | undefined;
-} = { ran: false, spent: 0, failure: undefined, since: undefined };
+  /** Whether it has been written, so that a later line says how it stands. */
+  written: boolean;
+} = {
+  ran: false,
+  spent: 0,
+  failure: undefined,
+  since: undefined,
+  written: false,
+};
 
 /**
  * Adds the file's hooks now running to its group, as having failed with
@@ -351,11 +352,15 @@ function settleArrivals(): void {
   arrivals = [];
 }
 
-/** Reports the file's own group, where it ran or failed. */
+/**
+ * Reports the file's own group, where it ran or failed, or was written
+ * before as it stood then.
+ */
 function reportFileGroup(provisional?: Thrown): void {
-  const { ran, spent } = fileGroup;
+  const { ran, spent, written } = fileGroup;
   const failure = fileGroup.failure ?? provisional;
-  if (!ran && failure === undefined) return;
+  if (!ran && failure === undefined && !written) return;
+  fileGroup.written = true;
   report([file ?? ""], failure === undefined ? "pass" : "fail", spent, {
     container: true,
     ...(failure === undefined ? {} : { failure }),
@@ -617,7 +622,7 @@ function arrange(): void {
   Deno.test.beforeAll(async () => {
     started = true;
     if (file !== undefined) {
-      writer = ResultsWriter.openForRun();
+      writer ??= ResultsWriter.openForRun();
       // An error that reached the file as it loaded may have stopped it part
       // way, and then what it registered is not what it holds.
       settleArrivals();

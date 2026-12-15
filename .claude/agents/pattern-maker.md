@@ -16,6 +16,9 @@ hooks:
 - `docs/development/debugging/` — errors, gotchas, troubleshooting
 - `docs/common/ai/pattern-development-guide.md` — canonical shared development guidance
 
+Before the first sketch, read `docs/common/ai/pattern-defaults.md`: what a
+pattern does when the request did not say.
+
 Use Skill('pattern-schema') for types, Skill('pattern-implement') for code.
 
 ## Goal

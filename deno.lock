@@ -93,7 +93,7 @@
     "npm:playwright-core@1.56.1": "1.56.1",
     "npm:react-dom@19.2.8": "19.2.8_react@19.2.8",
     "npm:react@19.2.8": "19.2.8",
-    "npm:ses@^2.2.0": "2.2.0",
+    "npm:ses@2.2.0": "2.2.0",
     "npm:source-map-js@^1.2.1": "1.2.1",
     "npm:turndown@^7.2.4": "7.2.4",
     "npm:typescript@6.0.3": "6.0.3",
@@ -1265,7 +1265,7 @@
           "jsr:@db/sqlite@0.13.0",
           "npm:@opentelemetry/api@^1.9.1",
           "npm:@types/ws@^8.18.1",
-          "npm:ses@^2.2.0",
+          "npm:ses@2.2.0",
           "npm:typescript@6.0.3",
           "npm:ws@^8.21.3"
         ]

@@ -18,12 +18,12 @@ import {
   Writable,
 } from "commonfabric";
 import type { ParticipantRoster } from "../loom/participants.tsx";
-import { type JoinRoomRequest, type MessagesValue } from "./room-records.tsx";
 import {
-  FabriChatRoomCore,
-  type OfferRoomRequest,
-  type RoomManager,
-} from "./room.tsx";
+  type JoiningManager,
+  type JoinRoomRequest,
+  type MessagesValue,
+} from "./room-records.tsx";
+import { FabriChatRoomCore } from "./room.tsx";
 import {
   CHAT_SEND_ACTION,
   CHAT_SEND_SURFACE,
@@ -48,7 +48,10 @@ const HOME_LABEL = {
 } as const;
 
 /** The part of a manager a room reaches, carrying `HOME_LABEL`. */
-type LabeledManager = Confidential<RoomManager, readonly [typeof HOME_LABEL]>;
+type LabeledManager = Confidential<
+  JoiningManager,
+  readonly [typeof HOME_LABEL]
+>;
 
 const sendGesture = { surface: CHAT_SEND_SURFACE, action: CHAT_SEND_ACTION };
 
@@ -61,23 +64,15 @@ const countJoins = handler<JoinRoomRequest, { joins: Writable<number> }>(
   },
 );
 
-/** Takes an offer and does nothing with it. */
-const ignoreOffer = handler<OfferRoomRequest, Record<PropertyKey, never>>(
-  () => {},
-);
-
 /** A manager's room-facing part, whose `joinRoom` counts into `joins`. */
-const StubManager = pattern<{ joins: Writable<number> }, RoomManager>(
+const StubManager = pattern<{ joins: Writable<number> }, JoiningManager>(
   ({ joins }) => ({
-    offerRoom: ignoreOffer({}),
-    requests: {},
-    people: {},
     joinRoom: countJoins({ joins }),
-  } as RoomManager),
+  } as JoiningManager),
 );
 
 /** A manager's room-facing part, as a document carrying `HOME_LABEL`. */
-const LabelManager = pattern<{ manager: RoomManager }, LabeledManager>(
+const LabelManager = pattern<{ manager: JoiningManager }, LabeledManager>(
   ({ manager }) => manager as LabeledManager,
 );
 

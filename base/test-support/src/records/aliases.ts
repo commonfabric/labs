@@ -18,10 +18,6 @@
 import { join } from "@std/path";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 import type { TestIdentity } from "./schema.ts";
-import { repositoryRoot } from "./paths.ts";
-
-/** Repository-root-relative path of the alias directory. */
-export const ALIAS_DIRECTORY = "tasks/test-identity-aliases";
 
 /** Suffix of every alias file in the alias directory. */
 export const ALIAS_FILE_SUFFIX = ".jsonl";
@@ -381,22 +377,26 @@ export class AliasResolver {
 }
 
 /**
- * Loads an alias directory into a resolver. With no path given, the
- * directory is found at its fixed place under the enclosing repository's
- * root; a missing directory, or a run outside any repository, resolves every
- * identity to itself. Unparsable lines are skipped — the check-test-aliases
- * gate is where they fail, not every reader.
+ * Loads the alias directory at `directory`, which each repository names for
+ * itself, into a resolver. Unparsable lines are skipped — the
+ * check-test-aliases gate is where they fail, not every reader.
+ *
+ * @throws where `directory` is not a directory, since every identity
+ * resolving to itself would quietly part each renamed test from its
+ * history.
  */
-export async function loadAliasResolver(path?: string): Promise<AliasResolver> {
-  const directory = path ??
-    (() => {
-      const root = repositoryRoot();
-      return root === undefined ? undefined : join(root, ALIAS_DIRECTORY);
-    })();
+export async function loadAliasResolver(
+  directory: string,
+): Promise<AliasResolver> {
+  const found = await Deno.stat(directory).catch((error) => {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw error;
+  });
+  if (found?.isDirectory !== true) {
+    throw new Error(`\`${directory}\` is not an alias directory`);
+  }
   const aliases: AliasLine[] = [];
-  const files = directory === undefined
-    ? []
-    : (await readAliasDirectory(directory)).files;
+  const files = (await readAliasDirectory(directory)).files;
   for (const { text } of files) {
     for (const line of text.split("\n")) {
       if (line.length === 0) continue;

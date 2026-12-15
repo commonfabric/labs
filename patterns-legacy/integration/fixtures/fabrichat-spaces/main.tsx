@@ -27,7 +27,6 @@ export default pattern<FabriChatManagerInput, FabriChatManagerOutput>(
   ({ sharedSpaceCatalog, direct, requests, outgoingNotices }) => {
     const profile = Writable.of<StandInProfile>({ name: "Starter" });
     return FabriChatManagerCore({
-      myProfile: profile,
       sessionProfile: profile,
       sharedSpaceCatalog,
       direct,

@@ -390,7 +390,6 @@ export default pattern<MainInput, MainOutput>((
   });
   const senderProfile = Writable.of<StandInProfile>({ name: "Sender" });
   const chats = FabriChatManagerCore({
-    myProfile: senderProfile,
     sessionProfile: senderProfile,
     // The sender's own catalog, apart from the one the intake registers in.
     sharedSpaceCatalog: Writable.of<SharedSpaceCatalogStorage>({
@@ -407,7 +406,6 @@ export default pattern<MainInput, MainOutput>((
   }).for("sharedSpaceCatalog");
   const ownerProfile = firstProfileOf(profiles);
   const ownerChats = FabriChatManagerCore({
-    myProfile: ownerProfile,
     sessionProfile: ownerProfile,
     sharedSpaceCatalog: catalog,
     direct: new Writable<Record<string, ChatIndexEntry>>({}).for(

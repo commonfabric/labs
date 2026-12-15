@@ -1,6 +1,6 @@
 /**
  * Draws the live view of a Topics board: a full-screen frame, in the dark
- * palette and double-line frames of `cf view`, of the board's most recently
+ * palette and double-line frames of the CLI TUI theme, of the board's most recently
  * active Topics beside a feed of what is happening to them. A frame is a pure
  * function of the state, the terminal's size, and the time, so an animation is
  * a series of frames drawn at different times: a new event's card types its
@@ -8,8 +8,8 @@
  * the top of the list with a highlight that fades.
  */
 
-import type { Rgb, Style } from "@commonfabric/cli/view/ansi";
-import { palette as C } from "@commonfabric/cli/view/theme";
+import type { Rgb, Style } from "@commonfabric/cli/tui/ansi";
+import { palette as C } from "@commonfabric/cli/tui/theme";
 
 import type { Topic } from "./mirror.ts";
 import type { TopicEvent } from "./events.ts";

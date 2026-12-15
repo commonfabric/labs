@@ -49,12 +49,6 @@ env:
   # Empty unless a caller names a seed, and an empty value leaves every runner
   # on the seed of the commit under test.
   CF_TEST_SHUFFLE_SEED: ${{ inputs.shuffle-seed }}
-  # Where the record store and the selection manifests are, as every
-  # workflow reading or writing them names it. An unset variable leaves the
-  # default in place.
-  TEST_RECORDS_BUCKET: ${{ vars.TEST_RECORDS_BUCKET }}
-  TEST_RECORDS_PREFIX: ${{ vars.TEST_RECORDS_PREFIX }}
-  TEST_SELECTION_PREFIX: ${{ vars.TEST_SELECTION_PREFIX }}
   # The image every job here runs on. GitHub moves the label to each later
   # Ubuntu release, and the jobs of one run can have different releases while
   # it does. A binary that one job builds runs on the release of any other:
@@ -66,7 +60,8 @@ env:
   WORK_TIMEOUT_MINUTES: &work-timeout 30
   JOB_TIMEOUT_MINUTES: &job-timeout 40
   # A lane of the full run is packed to finish inside FULL_LANE_BOUND_SECONDS
-  # in tasks/test-selection/policy.ts, so the lanes' bounds sit above that.
+  # in LABS_DIALS (tasks/ci-repository.ts), so the lanes' bounds sit above
+  # that.
   LANE_WORK_TIMEOUT_MINUTES: &lane-work-timeout 60
   LANE_JOB_TIMEOUT_MINUTES: &lane-job-timeout 70
 
@@ -89,7 +84,7 @@ jobs:
   # ---------------------------------------------------------------------------
   # The tests. Every test the repository has is declared in the test topology
   # (tasks/test-topology.ts), and a lane runs its share of them through
-  # tasks/ci-lane.ts. Nothing here names a suite: adding a test, a kind of
+  # `tasks/ci.ts lane`. Nothing here names a suite: adding a test, a kind of
   # test, or a configuration of existing tests is a change to the topology and
   # never to this file. docs/development/test-selection.md is the guide.
   #
@@ -107,6 +102,7 @@ jobs:
       of: ${{ steps.count.outputs.of }}
       lanes: ${{ steps.count.outputs.lanes }}
       args: ${{ steps.count.outputs.args }}
+      count: ${{ steps.count.outputs.count }}
     steps:
       # A pull request's plan reads what the change touched, which is the
       # diff against the merge base, so it needs real history.
@@ -127,13 +123,20 @@ jobs:
       # the same manifest and packs the same plan for itself, so there is no
       # second planner to disagree with the lanes. A pull request's labels
       # decide whether it runs everything and how much it chooses by score,
-      # and a label the count cannot read fails this step.
+      # and a label the count cannot read fails this step. The count names
+      # each platform's lanes, and every suite here runs on `linux`; Status
+      # is handed the whole of it. A push names the commit before it, which a
+      # platform run whole only nightly would measure its change against.
+      # This checkout of a push is one commit deep and does not hold it, so
+      # such a platform would run whole; every suite here runs whole on every
+      # push anyway.
       - name: 🗺️ Count the lanes the run needs
         id: count
         timeout-minutes: *work-timeout
         env:
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           if [ "$EVENT" = pull_request ]; then
@@ -142,28 +145,32 @@ jobs:
             while IFS= read -r label; do
               if [ -n "$label" ]; then set -- "$@" --label "$label"; fi
             done <<< "$labels"
+          elif [ "$EVENT" = push ]; then
+            set -- --push --base "$BEFORE"
           else
             set -- --full
           fi
-          run=$(deno run -A tasks/ci-lane.ts --lane-count "$@")
-          of=$(jq -er '.of | numbers' <<< "$run")
-          args=$(jq -er '.args | join(" ")' <<< "$run")
+          count=$(deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts lane --lane-count "$@")
+          of=$(jq -er '.linux.of | numbers' <<< "$count")
+          args=$(jq -er '.linux.args | join(" ")' <<< "$count")
           lanes=$(jq -cn --argjson of "$of" '[range(1; $of + 1)]')
           {
             echo "of=$of"
             echo "lanes=$lanes"
             echo "args=$args"
+            echo "count=$(jq -c . <<< "$count")"
           } >> "$GITHUB_OUTPUT"
 
+  # A run with nothing to run counts no lane, and starts none.
   tests:
     name: "Tests (${{ matrix.lane }}/${{ needs.plan.outputs.of }})"
     needs: plan
+    if: needs.plan.outputs.of != '0'
     runs-on: *runner
     timeout-minutes: *lane-job-timeout
     permissions:
       contents: read
     env:
-      CF_TEST_RECORDS_DIR: ${{ github.workspace }}/test-records-spool
       LANE_ARGS: >-
         --lane ${{ matrix.lane }} --of ${{ needs.plan.outputs.of }}
         ${{ needs.plan.outputs.args }}
@@ -185,6 +192,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # Whoever names a spool names the root its tests are named relative to,
+      # with every symbolic link resolved, which no expression can do, so one
+      # step names both for every step after it. The lane hands each command
+      # it runs a spool and a root of its own, the root being the view of the
+      # checkout it runs from.
+      - name: 📥 Name the spool and the root
+        run: |
+          {
+            echo "CF_TEST_RECORDS_DIR=$GITHUB_WORKSPACE/test-records-spool"
+            echo "CF_TEST_ROOT=$(pwd -P)"
+          } >> "$GITHUB_ENV"
 
       # The lane's steps run from a second view of the checkout whose path
       # holds a space and an emoji, so a test that turns a file URL into a
@@ -208,17 +227,21 @@ jobs:
       # finds it: GitHub folds away the top of a step thousands of lines
       # long, which is what the lane's step becomes. The lane's step packs
       # the same plan again from the same tree and manifest, and names it in
-      # one line. The arguments are a list of words, and splitting them is
-      # the point.
+      # one line. It also names, as its `capabilities` output, every
+      # capability the lane will open, and each cache step below runs only in
+      # a lane opening the capability that reads what it restores. The
+      # arguments are a list of words, and splitting them is the point.
       - name: 🗺️ Plan the lane
+        id: plan
         timeout-minutes: *work-timeout
         working-directory: ${{ env.CHECKOUT }}
         run: |
           # shellcheck disable=SC2086
-          deno run -A tasks/ci-lane.ts $LANE_ARGS --dry-run
+          deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts lane $LANE_ARGS --dry-run
 
       - name: 🧮 Resolve the compiler fingerprint
         id: compile-cache-key
+        if: contains(fromJSON(steps.plan.outputs.capabilities), 'compile-cache')
         uses: ./.github/actions/compile-cache-key
 
       # A compiled pattern is reused only where its source is unchanged, so a
@@ -227,6 +250,7 @@ jobs:
       # lane restoring an older entry saves a fresher one; an entry an exact
       # key hits is never saved again.
       - name: ♻️ Restore/save the lanes' pattern compile byte cache
+        if: contains(fromJSON(steps.plan.outputs.capabilities), 'compile-cache')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci-cache/compile
@@ -256,7 +280,7 @@ jobs:
           ulimit -c unlimited
           sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/ci-lane-cores/core.%e.%p"
           # shellcheck disable=SC2086
-          exec deno run -A tasks/ci-lane.ts $LANE_ARGS --described
+          exec deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts lane $LANE_ARGS --described
 
       # A lane that failed, or that excused a failure too flaky to fail the
       # run for, keeps its directory. One that excused a failure passes, so
@@ -274,11 +298,11 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-      # The whole of what the lane converted, rather than its reports alone:
-      # a measured set the lane saw fail is marked by a file beside its
-      # report, and the file saying whether the compile cache was restored
-      # sits beside the reports. A re-run of the lane replaces what the
-      # attempt before it uploaded, so Status reads each lane once.
+      # The whole of what the lane converted, rather than its reports alone: a
+      # measured set the lane saw fail is marked by a file beside its report,
+      # and the file saying which capability made the lane's coverage
+      # incomparable sits beside the reports. A re-run of the lane replaces what
+      # the attempt before it uploaded, so Status reads each lane once.
       #
       # An artifact is rooted at the directory its path names, and the
       # readers find a set's report by the layout under the coverage
@@ -328,11 +352,6 @@ jobs:
       actions: read
       contents: read
       pull-requests: read
-    # The coverage gates write the record of each gate they judge into this
-    # spool, and the coverage report writes the run's coverage figures into it
-    # as measurements. The shipping step sends both to the record store.
-    env:
-      CF_TEST_RECORDS_DIR: ${{ github.workspace }}/test-records-spool
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -342,6 +361,19 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # The coverage gates write the record of each gate they judge into the
+      # spool, and the coverage report writes the run's coverage figures into
+      # it as measurements. The shipping step sends both to the record store.
+      # Whoever names a spool names the root its tests are named relative to,
+      # with every symbolic link resolved, which no expression can do, so one
+      # step names both for every step after it.
+      - name: 📥 Name the spool and the root
+        run: |
+          {
+            echo "CF_TEST_RECORDS_DIR=$GITHUB_WORKSPACE/test-records-spool"
+            echo "CF_TEST_ROOT=$(pwd -P)"
+          } >> "$GITHUB_ENV"
 
       - name: 🦕 Setup Deno
         uses: ./.github/actions/deno-setup
@@ -376,13 +408,19 @@ jobs:
       # directory rather than a list of files, so a run whose records it cannot
       # find fails rather than checking nothing. The download holds every
       # attempt's artifacts, and it reads only each job's latest attempt, so a
-      # lane re-run after it was stopped part way is judged by the re-run.
+      # lane re-run after it was stopped part way is judged by the re-run. A
+      # run that counted no lane started none, and has no records to judge.
       - name: 🔎 Check the topology against this run's records
         if: ${{ !cancelled() }}
         timeout-minutes: *work-timeout
-        run: >-
-          deno task check-test-topology --commit "$GITHUB_SHA"
-          --records test-records-artifacts
+        env:
+          OF: ${{ needs.plan.outputs.of }}
+        run: |
+          if [[ "$OF" == 0 ]]; then
+            echo "No lane ran, so there are no records to check."
+          else
+            deno task check-test-topology --commit "$GITHUB_SHA" --records test-records-artifacts
+          fi
 
       # Each coverage gate the lanes' plan chose is judged and recorded, on
       # every run: the records are what score the gates. Only a pull request
@@ -394,16 +432,15 @@ jobs:
       # acceptance written after the push is what a re-run is for. A push
       # reads the description of the pull request it merged, so that a rise
       # that pull request accepted is not recorded as a failure. The gate
-      # packs the lanes' plan from the count and the arguments `plan` handed
-      # them. The arguments are a list of words, and splitting them is the
-      # point.
+      # packs each platform's plan from the count `plan` printed, which it is
+      # handed whole.
       - name: 🔎 Hold the measured sets to their baselines
         if: ${{ !cancelled() }}
         timeout-minutes: *work-timeout
         env:
           EVENT: ${{ github.event_name }}
+          COUNT: ${{ needs.plan.outputs.count }}
           OF: ${{ needs.plan.outputs.of }}
-          PLAN_ARGS: ${{ needs.plan.outputs.args }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           JOB_RESULTS: ${{ toJSON(needs) }}
@@ -423,12 +460,12 @@ jobs:
             fi
             args=(--default-branch --body "$body")
           fi
-          # shellcheck disable=SC2206
-          args+=(--of "$OF" $PLAN_ARGS --reports lane-coverage)
-          if [[ "$(jq -r '.tests.result' <<< "$JOB_RESULTS")" != success ]]; then
+          args+=(--count "$COUNT" --reports lane-coverage)
+          tests=$(jq -r '.tests.result' <<< "$JOB_RESULTS")
+          if [[ "$tests" != success && ! ( "$tests" == skipped && "$OF" == 0 ) ]]; then
             args+=(--tests-failed)
           fi
-          deno run -A tasks/coverage-gate.ts "${args[@]}"
+          deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts coverage-gate "${args[@]}"
 
       # A fork's pull request gets a read-only token here, so the gate writes
       # the comment it wants posted to an artifact, and the Pull Request
@@ -449,7 +486,9 @@ jobs:
       - name: 📊 Report the run's coverage
         if: ${{ !cancelled() && github.event_name == 'push' }}
         timeout-minutes: *work-timeout
-        run: deno run -A tasks/coverage-report.ts --reports lane-coverage
+        run: >-
+          deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts coverage-report
+          --reports lane-coverage
 
       # The record of each coverage gate this run judged, for the
       # test-selection publisher, which scores them, and for the run report,
@@ -466,12 +505,14 @@ jobs:
 
       # Skipped is success for every job but the lanes: a run whose lanes
       # were skipped would otherwise pass having run no test at all, so that
-      # is asserted rather than left to the conditions on the lanes.
+      # is asserted rather than left to the conditions on the lanes. Only a
+      # run the count found nothing to run in skips them.
       - name: 🔎 Verify the run's jobs
         if: always()
         timeout-minutes: *work-timeout
         env:
           JOB_RESULTS: ${{ toJSON(needs) }}
+          OF: ${{ needs.plan.outputs.of }}
         run: |
           failures=$(jq -r '
             to_entries[]
@@ -482,7 +523,8 @@ jobs:
             printf 'Unsuccessful jobs:\n%s\n' "$failures"
             exit 1
           fi
-          if [[ "$(jq -r '.tests.result' <<< "$JOB_RESULTS")" != success ]]; then
+          tests=$(jq -r '.tests.result' <<< "$JOB_RESULTS")
+          if [[ "$tests" != success && ! ( "$tests" == skipped && "$OF" == 0 ) ]]; then
             echo "The lanes did not pass."
             exit 1
           fi

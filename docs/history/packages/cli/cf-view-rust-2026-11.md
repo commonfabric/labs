@@ -9,7 +9,7 @@ reason: "Point-in-time measurements of the shipped cf view Rust path, and of its
 
 This report records what the `cf view` Rust language costs, measured against the
 operating maximums in the [`cf view` language coverage
-plan](../../../plans/cf-view-language-coverage.md), and how well it covers the
+plan](../../plans/cf-view-language-coverage.md), and how well it covers the
 Rust files in the organization's repositories. Rust runs on the shared
 Tree-sitter adapter with the official Rust grammar from `tree-sitter-rust`
 0.24.0.

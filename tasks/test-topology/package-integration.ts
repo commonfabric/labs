@@ -1,5 +1,5 @@
 /** Harness integration against a deployment supplied through API_URL. */
-import { fileSuite, type Suite } from "./suite.ts";
+import { fileSuite, type Suite } from "@commonfabric/ci/suite";
 /** Test files directly inside a package's integration directory. */
 async function integrationFiles(
   root: string,

@@ -679,9 +679,13 @@ The labels and release rules of agent browsing in separate sessions
 (`runtime/cf-harness/src/cfc-browsing.ts`, `runtime/cf-harness/src/browsing/`,
 and the agent runner's `runtime/agent-runner/src/local-jobs/`) implement
 §13.13.19 as [specs#113](https://github.com/commonfabric/specs/pull/113) merged
-it, at `ce9ff248`. Where specs#118 and specs#125 have since changed it, the code
-does not yet follow, and those points are departures too. The sites where the code departs from it carry the
-`SPEC-PENDING` marker naming specs#113, and the conformance statement's §12 and
+it, at `ce9ff248`, and as
+[specs#118](https://github.com/commonfabric/specs/pull/118) changed it. Where
+[specs#125](https://github.com/commonfabric/specs/pull/125) has since changed
+it, the code does not yet follow, and those points are departures too. The sites
+where the code departs from it carry the `SPEC-PENDING` marker naming
+[specs#126](https://github.com/commonfabric/specs/pull/126), the pending change
+to §13.13.19 that takes these points up, and the conformance statement's §12 and
 the design document list each departure. One of them admits more than
 §13.13.19: an input that enters a value into a field of a form with a card field
 is judged by checkers where step 3 of §13.13.19.9 has code refuse it. That
@@ -703,18 +707,30 @@ a value are held by reference, brings a value to the need's level with
 the rule on the person's `User` atom (§13.13.19.8). The two release functions,
 `releaseNeedToTask()` and `releaseNeedToSite()`, refuse unless every condition
 the section names holds, and read the need's own schema again to do so, so each
-is fail-closed at the strict default. The other functions are helpers that
+is fail-closed at the strict default. As the pending
+[specs#126](https://github.com/commonfabric/specs/pull/126) has it, each also
+refuses a value read in a signed-in session at any site but the one its need
+names with `at`, and `releaseNeedToTask()` one that holds a payment card number, which
+the tool replaces with words before it binds the value to its evidence; every
+need to the task that comes to an outcome, `none` included, is counted before
+its search; and `none` is released with the same evidence as a value, bound to
+the digest of `null`, under a label that carries the stating agent's context
+unchanged. The other functions are helpers that
 decide nothing by themselves. A string's `pattern` is checked by
 `need-pattern.ts` in time linear in the string, and a schema whose patterns
 would cost more than a fixed amount of work to check is refused when the need is
 stated. Two parts are stricter than the
 section. `needBasisOf()` gives no basis to a context that holds any caveat,
 where the section exempts the caveats of text that R-prompt covers; such a need
-goes to the consent checker. Both release functions refuse a need that gives
-`from` or `at`, since the rules for a value the starter holds (BD33) and for one
-read at a site (BD36) are not built. The `state_need` tool
-(`runtime/cf-harness/src/tools/state-need.ts`) is the only caller of the two
-release functions; `answer` and the prompt loop use the module's schema helpers
+goes to the consent checker. The
+`state_need` tool (`runtime/cf-harness/src/tools/state-need.ts`) and the
+`start_browsing` tool (`runtime/cf-harness/src/tools/start-browsing.ts`), for
+the values a starter supplies by `from` (BD33) and those a need names a site
+for with `at` (BD36), are the callers of the two release functions; a reading
+run (`runtime/cf-harness/src/browsing/reading.ts`, run by the prompt loop)
+supplies the candidate of a need with `at`, and its two points that
+specs#126 settles, a reader that scrolls and a need's text held by
+reference, carry that request's marker; `answer` and the prompt loop use the module's schema helpers
 for the finder. The ceiling of its finder subagent
 (`browsingCeilingOf("finder")` in `cfc-browsing.ts`) admits the person's `User`
 atom, which the section requires of the agent that reads what search returns;
@@ -722,7 +738,7 @@ that agent holds only `answer`. CFS searches only the person's own connector
 sources for a browsing run (§13.13.19.8). The tool does not rest on that: it
 refuses a need whose search answered with a hit that is not the person's alone,
 and the refusal keeps that hit's clauses.
-The count of releases to the task, the released values and their references are
+The count of needs to the task, the released values and their references are
 held in memory by the run's `BrowsingSessions`; a run resumed in a new process
 starts a new count, so the limit of eight holds for each process of a run and
 not across a resumption. That admission carries no `SPEC-PENDING` marker
@@ -732,22 +748,35 @@ strict default, with no default-off dial, so it does not satisfy step 4 above: a
 browsing run with a command host may release the person's data to its task or to
 one site. The ruling it follows has merged (specs#125, `603cc13a`), and the
 owner ruled on 2026-12-08 that the tool ships with no flag, as the browsing
-rules did under the direction recorded above. A need that ends with nothing
-found carries no evidence and is not counted toward the eight; the section does
-not say whether it should be, and the owner ruled on the same day that it is not
-counted for now. `none` is answered only where the search read every source it
-asked; otherwise nothing found is `failed`. The section has two outcomes and
-does not say what a search that read less than it asked answers; the owner ruled
-on 2026-12-08 for the "stricter reading", and which `source_status` rows count
-as read (`sourceReading` in `state-need.ts`, listed in the harness README) is
-this implementation's reading of it. The owner ruled on 2026-12-09 that a
-source the person switched off or never connected is "Not asked", so it does not
-prevent `none`; the `none` answer and its receipt name those sources
+rules did under the direction recorded above. `none` is answered only where
+the search read every source it asked; otherwise nothing found is `failed`. The
+section has two outcomes and does not say what a search that read less than it
+asked answers; the owner ruled on 2026-12-08 for the "stricter reading", and
+which `source_status` rows count as read (`sourceReading` in `state-need.ts`,
+listed in the harness README) is this implementation's reading of it. The owner
+ruled on 2026-12-09 that a source the person switched off or never connected
+is "Not asked", so it does not prevent `none`; the `none` answer and its receipt name those sources
 (`leftOut`), which the section does not have and which is the coordinating
 session's addition, under the label an outcome has. The tool sees only the sources that have a
 row, so that `none` rests on CFS sending a row for every source it asked. No
 ruling here makes the snapshot current: the conformance statement's §12 records the gap until the snapshot is
 regenerated at a commit that holds the section.
+
+Two later parts of the same work also admit more than the snapshot's pin, which
+predates §13.13.19, at the strict default with no default-off dial. Neither
+satisfies step 4 above. The first is the reading run. With `at`, a need releases
+to another site or to the task what a signed-in session at the named site
+showed. specs#125 rules it (BD36), as an exception to S1 of §13.13.19.11. That
+the run's reader scrolls, and that the run holds by reference a need's text that
+a page influenced, are specs#126's, which is pending. A reading run starts only
+for a browser host that declares that it keeps the scopes these runs work in.
+That declaration says what the host can do, and is no dial. The second is the
+consent checker's answer. The checker names the one consent of the run that
+covers an action, a need or a start, as specs#126 has it, where specs#125 has it
+answer true or false. An action, need or start that it finds one of the person's
+requests covers therefore goes on when the job's standing grant ends. The
+deciding sites of both carry the marker naming specs#126. The gap closes when
+the snapshot is regenerated at a commit that holds the rulings.
 
 The labels and provenance of `web_fetch` in runs that do not browse
 (`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in

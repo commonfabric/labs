@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { fromFileUrl, join } from "@std/path";
 import type { FabricPlainObject } from "@commonfabric/api";
-import { stripAnsi } from "@commonfabric/cli/view/ansi";
+import { stripAnsi } from "@commonfabric/cli/tui/ansi";
 import { taggedHashStringOf } from "@commonfabric/data-model";
 import { legacySpaceDid } from "@commonfabric/identity";
 import { isObjectNotArray } from "@commonfabric/js-values/types";

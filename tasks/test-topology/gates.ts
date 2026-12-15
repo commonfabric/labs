@@ -33,15 +33,13 @@ import {
 } from "../pattern-files.ts";
 import {
   claimsIdentity,
+  commandSuite,
   type Invocation,
   type Location,
   type ReachedBy,
-  reachedByChange,
-  type RecordSurface,
   type Suite,
   type UnitRequest,
-} from "./suite.ts";
-import type { CapabilityId } from "../ci-capabilities.ts";
+} from "@commonfabric/ci/suite";
 import {
   collectVintages,
   VINTAGE_GATE,
@@ -57,7 +55,10 @@ export interface Gate {
   /** The record kind, which is `gate` for all but formatting and linting. */
   kind: string;
 
-  /** What runs it, as the arguments Deno takes beyond its own path. */
+  /**
+   * What runs it: Deno and its arguments, written out so that
+   * `check-test-shuffle` reads which subcommand each gate runs.
+   */
   run: readonly string[];
 
   /**
@@ -92,26 +93,46 @@ export interface Gate {
   reachedBy: ReachedBy;
 }
 
+/** The command running the task `name` of the configuration it runs in. */
+function denoTask(name: string): string[] {
+  return [Deno.execPath(), "task", name];
+}
+
+/** The iframe patterns whose directories hold a guest bundle. */
+export const IFRAME_BUNDLE_PATTERNS: readonly string[] = [];
+
+/** The workspace packages whose sources the guest bundles inline. */
+const IFRAME_BUNDLE_PACKAGES: readonly string[] = [
+  "base/bytes",
+  "base/collections",
+  "base/content-hash",
+  "base/data-model",
+  "base/iframe-sandbox",
+  "base/js-values",
+  "base/platform",
+  "base/text",
+];
+
 /** The gates that read nothing but the working tree. */
 export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "deno-fmt",
     kind: "format",
-    run: ["fmt", "--check"],
+    run: [Deno.execPath(), "fmt", "--check"],
     // Reads every file the root configuration does not exclude.
     reachedBy: [],
   },
   {
     name: "deno-lint",
     kind: "lint",
-    run: ["lint"],
+    run: [Deno.execPath(), "lint"],
     // The same, over the extensions the linter opens.
     reachedBy: [],
   },
   {
     name: "check-test-topology",
     kind: "gate",
-    run: ["task", "check-test-topology"],
+    run: denoTask("check-test-topology"),
     // Reads every file the repository holds for anything that looks
     // like a test, and holds the topology to what it finds. A set stated
     // here would name every directory holding code and come to all but
@@ -121,7 +142,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-skill-facts",
     kind: "gate",
-    run: ["task", "check-skill-facts"],
+    run: denoTask("check-skill-facts"),
     // Holds every path a skill, an `AGENTS.md`, a rule or a hook script
     // cites to resolving against the tree, so a file moved or removed
     // anywhere can fail it.
@@ -130,7 +151,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-address-examples",
     kind: "gate",
-    run: ["task", "check-address-examples"],
+    run: denoTask("check-address-examples"),
     // Reads every Markdown document and the comments of every TypeScript
     // file, so a comment added anywhere can fail it.
     reachedBy: [],
@@ -138,7 +159,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-ruling-markers",
     kind: "gate",
-    run: ["task", "check-ruling-markers"],
+    run: denoTask("check-ruling-markers"),
     reachedBy: [
       "tasks/check-ruling-markers.ts",
       "runtime/core/",
@@ -152,35 +173,30 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-cfc-correspondence",
     kind: "gate",
-    run: ["task", "check-cfc-correspondence"],
+    run: denoTask("check-cfc-correspondence"),
     // The CFC sources whose citations and kernel headers it reads, the
     // snapshot and the runner kernel manifest, the other files
     // the CFC rule governs, which its `SPEC-PENDING` scan reads, the task
     // holding the exemptions, and the two modules it reads the tree and
-    // the snapshot's shape through. The runner's top-level `cfc*.test.ts`
-    // files are governed too, and this vocabulary has no file glob to name
-    // them by, so a marker added to one reaches the gate on what it is
-    // worth.
+    // the snapshot's shape through.
     reachedBy: [
       "runtime/core/",
       "runtime/row-client/src/",
       "base/pattern-compiler/src/",
-      "runtime/cf-harness/src/cfc-label-disclosure.ts",
-      "runtime/cf-harness/src/cfc-label-shape.ts",
-      "runtime/cf-harness/src/cfc-posture.ts",
+      "runtime/cf-harness/console/display-ceiling.ts",
+      "runtime/cf-harness/src/cfc-*.ts",
       "runtime/cf-harness/src/contracts/",
       "runtime/cf-harness/src/sandbox/runsc-cfc-result.ts",
       "runtime/html/src/worker/display-fit.ts",
       "runtime/html/src/worker/display-fit-atoms.ts",
       "runtime/html/src/worker/reconciler.ts",
-      "runtime/memory/test/v2-cfc-label-fields.test.ts",
-      "runtime/memory/test/v2-cfc-release-authority.test.ts",
+      "runtime/memory/test/v2-cfc-*.test.ts",
       "runtime/memory/test/v2-envelope-admission.test.ts",
-      "runtime/memory/v2/cfc-label-fields.ts",
-      "runtime/memory/v2/cfc-release-authority.ts",
+      "runtime/memory/v2/cfc-*.ts",
       "runtime/memory/v2/envelope-admission.ts",
       "runtime/runner/src/cfc.ts",
       "runtime/runner/src/cfc/",
+      "runtime/runner/test/cfc*.test.ts",
       "runtime/runner/test/cfc/",
       "tasks/cfc-spec-snapshot.ts",
       "tasks/check-cfc-correspondence.ts",
@@ -191,7 +207,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-docs",
     kind: "gate",
-    run: ["task", "check-docs"],
+    run: denoTask("check-docs"),
     // The documents holding the blocks, and the import map they
     // compile through. The historical tree is walked past: those blocks
     // reflect the API of their era. A block also compiles against this
@@ -202,7 +218,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-bench-workflow",
     kind: "gate",
-    run: ["task", "check-bench-workflow"],
+    run: denoTask("check-bench-workflow"),
     // The workflow holding the `deno bench` list, the module holding the
     // names, and each file named. `gates.test.ts` compares the last of
     // those against the names themselves, so a name added here without a
@@ -219,13 +235,13 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-docs-history-index",
     kind: "gate",
-    run: ["task", "check-docs-history-index"],
+    run: denoTask("check-docs-history-index"),
     reachedBy: ["docs/history/", "tasks/check-docs-history-index.ts"],
   },
   {
     name: "check-no-waitfor",
     kind: "gate",
-    run: ["task", "check-no-waitfor"],
+    run: denoTask("check-no-waitfor"),
     // Every `integration` directory, which holds those of the packages, less
     // the package declaring the polling helper, which is out of the check's
     // scope.
@@ -238,7 +254,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-conflict-markers",
     kind: "gate",
-    run: ["task", "check-conflict-markers"],
+    run: denoTask("check-conflict-markers"),
     // Reads every tracked file: a marker left behind is a mistake
     // wherever it lands.
     reachedBy: [],
@@ -246,7 +262,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-test-shuffle",
     kind: "gate",
-    run: ["task", "check-test-shuffle"],
+    run: denoTask("check-test-shuffle"),
     // Reads every manifest, workflow and shell script in the tree, and
     // the `deno` commands TypeScript sources write as array literals.
     reachedBy: [],
@@ -254,7 +270,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-control-characters",
     kind: "gate",
-    run: ["task", "check-control-characters"],
+    run: denoTask("check-control-characters"),
     // The same, over every tracked file the extension list does not
     // call binary.
     reachedBy: [],
@@ -262,7 +278,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-pattern-tiers",
     kind: "gate",
-    run: ["task", "check-pattern-tiers"],
+    run: denoTask("check-pattern-tiers"),
     // The pattern sources, the tier tables, and the collector deciding
     // which files take a marker at all. The baselines are data beside
     // the patterns and carry no marker.
@@ -275,9 +291,34 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     ],
   },
   {
+    name: "check-iframe-bundles",
+    kind: "gate",
+    run: denoTask("check-iframe-bundles"),
+    // What a guest bundle inlines: the iframe patterns holding one, the
+    // module of another pattern one of them imports, the sources of the
+    // workspace packages the bundles draw on, and the lockfile pinning
+    // the rest. The manifests decide what each import resolves to, and
+    // the bundler is Deno's own, so the pin on Deno's version reaches the
+    // gate too. `gates.test.ts` holds the patterns listed here to the
+    // directories holding a bundle.
+    reachedBy: [
+      ...IFRAME_BUNDLE_PATTERNS,
+      ...IFRAME_BUNDLE_PACKAGES.flatMap((member) => [
+        `${member}/deno.jsonc`,
+        `${member}/src/`,
+      ]),
+      "deno.jsonc",
+      "deno.lock",
+      "mise.toml",
+      "tasks/check-iframe-bundles.ts",
+      "tasks/iframe-guest-bundles.ts",
+      "tasks/pattern-files.ts",
+    ],
+  },
+  {
     name: "check-unused-deps",
     kind: "gate",
-    run: ["task", "check-unused-deps"],
+    run: denoTask("check-unused-deps"),
     // Reads every tracked code file, since the import that justifies a
     // declared dependency can sit in any of them.
     reachedBy: [],
@@ -285,7 +326,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-deno-pins",
     kind: "gate",
-    run: ["task", "check-deno-pins"],
+    run: denoTask("check-deno-pins"),
     reachedBy: [
       ".github/actions/deno-setup/action.yml",
       "dashboard/Dockerfile",
@@ -297,19 +338,19 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-action-pins",
     kind: "gate",
-    run: ["task", "check-action-pins"],
+    run: denoTask("check-action-pins"),
     reachedBy: [".github/", "tasks/check-action-pins.ts"],
   },
   {
     name: "check-single-copy-deps",
     kind: "gate",
-    run: ["task", "check-single-copy-deps"],
+    run: denoTask("check-single-copy-deps"),
     reachedBy: ["deno.lock", "tasks/check-single-copy-deps.ts"],
   },
   {
     name: "check-package-cycles",
     kind: "gate",
-    run: ["task", "check-package-cycles"],
+    run: denoTask("check-package-cycles"),
     // Reads every production module of every package for its imports,
     // which is most of the repository, and no smaller part of it
     // decides the verdict.
@@ -318,7 +359,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-dependency-direction",
     kind: "gate",
-    run: ["task", "check-dependency-direction"],
+    run: denoTask("check-dependency-direction"),
     // Reads the same imports `check-package-cycles` reads, and every
     // production pattern module besides.
     reachedBy: [],
@@ -326,7 +367,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-local-program",
     kind: "gate",
-    run: ["task", "check-local-program"],
+    run: denoTask("check-local-program"),
     // Reads every tracked TypeScript file, since the resolver it looks
     // for can be named from any of them.
     reachedBy: [],
@@ -334,19 +375,19 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-completion-slots",
     kind: "gate",
-    run: ["task", "check-completion-slots"],
+    run: denoTask("check-completion-slots"),
     reachedBy: ["runtime/core/cf/"],
   },
   {
     name: "check-command-docs",
     kind: "gate",
-    run: ["task", "check-command-docs"],
+    run: denoTask("check-command-docs"),
     reachedBy: ["runtime/core/cf/", "docs/development/cf.md"],
   },
   {
     name: "check-cfc-types",
     kind: "gate",
-    run: ["task", "check-cfc-types"],
+    run: denoTask("check-cfc-types"),
     cwd: "base/static",
     reachedBy: [
       "base/api/",
@@ -357,7 +398,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-commonfabric-types",
     kind: "gate",
-    run: ["task", "check-commonfabric-types"],
+    run: denoTask("check-commonfabric-types"),
     cwd: "base/static",
     // The pattern API and the workspace modules it re-exports, whose
     // text this one inlines.
@@ -371,7 +412,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
   {
     name: "check-withheld-globals",
     kind: "gate",
-    run: ["task", "check-withheld-globals"],
+    run: denoTask("check-withheld-globals"),
     cwd: "base/static",
     // The type libraries, and the sandbox contract naming the globals
     // to be stripped from them.
@@ -414,7 +455,7 @@ export const HISTORY_GATES: readonly Gate[] = [
   ...Array.from({ length: CAUSE_ASSIGNMENT_PARTS }, (_, at): Gate => ({
     name: `check-cause-assignments ${at + 1} of ${CAUSE_ASSIGNMENT_PARTS}`,
     kind: "gate",
-    run: ["task", "check-cause-assignments"],
+    run: denoTask("check-cause-assignments"),
     args: ({ base }) => [
       ...base,
       "--part",
@@ -428,14 +469,14 @@ export const HISTORY_GATES: readonly Gate[] = [
   {
     name: "check-baselines-append-only",
     kind: "gate",
-    run: ["task", "check-baselines-append-only"],
+    run: denoTask("check-baselines-append-only"),
     args: ({ base }) => [...base],
     // The baselines. A deleted pattern file is what excuses deleting
     // the baselines beside it, so it can turn this gate's verdict from
     // a failure into a pass but never the other way, and reaches the
     // gate by nothing on its own.
     reachedBy: [
-      "patterns/baselines/",
+      "patterns-legacy/baselines/",
       "tasks/check-baselines-append-only.ts",
       "tasks/command-output.ts",
       "tasks/pattern-files.ts",
@@ -445,7 +486,7 @@ export const HISTORY_GATES: readonly Gate[] = [
   {
     name: "check-test-aliases",
     kind: "gate",
-    run: ["task", "check-test-aliases"],
+    run: denoTask("check-test-aliases"),
     args: ({ base }) => [...base],
     // The alias files, and the module holding the line format the task
     // parses and the graph rules it applies; the task itself is a
@@ -463,69 +504,31 @@ export const HISTORY_GATES: readonly Gate[] = [
 ];
 
 /**
- * A suite of repository gates. Each gate is one unit holding one
- * identity, and running it is the whole of what a lane does with it, so
- * there is nothing finer to reach.
+ * A suite of repository gates, each one unit holding one identity, which a
+ * lane records from the gate's exit status.
  */
 function gateSuite(
   id: string,
   gates: readonly Gate[],
-  needs: readonly CapabilityId[],
+  needs: readonly string[],
 ): Suite {
-  const byName = new Map(gates.map((gate) => [gate.name, gate]));
-  const recordSurfaces: RecordSurface[] = [
-    ...new Set(gates.map((gate) => gate.kind)),
-  ].map((kind) => ({ kind, scope: "repo" }));
-  return {
+  return commandSuite({
     id,
-    recordSurfaces,
     needs,
-    units: gates.map((gate) => gate.name),
-    unavailable: [],
-    // Each gate is one identity, so a unit holds nothing to leave out.
-    whole: gates.map((gate) => gate.name),
-    // A gate's unit is the name of a gate rather than a path, so what a
-    // change reaches is what each gate declares it reads. A gate that
-    // declares nothing reads the whole tree, and reaches a lane on what
-    // it is worth or because nothing has a record of it.
-    unitsForChange(changed) {
-      return gates
-        .filter((gate) => reachedByChange(gate.reachedBy, changed))
-        .map((gate) => gate.name);
-    },
-    locate(record): Location | undefined {
-      if (!claimsIdentity({ recordSurfaces }, record.test)) return undefined;
-      return byName.has(record.test.n)
-        ? { level: "unit", unit: record.test.n }
-        : undefined;
-    },
-    command(requests, context): Promise<Invocation[]> {
-      const base = context.baseRef === undefined ? [] : [context.baseRef];
-      const invocations: Invocation[] = [];
-      for (const request of requests) {
-        const gate = byName.get(request.unit);
-        if (gate === undefined) continue;
-        invocations.push({
-          command: [
-            Deno.execPath(),
-            "task",
-            "run-recorded",
-            gate.kind,
-            "repo",
-            gate.name,
-            "--",
-            Deno.execPath(),
-            ...gate.run,
-            ...gate.args?.({ base }) ?? [],
-          ],
-          cwd: gate.cwd === undefined
-            ? context.root
-            : `${context.root}/${gate.cwd}`,
-        });
-      }
-      return Promise.resolve(invocations);
-    },
-  };
+    scope: "repo",
+    checks: gates.map((gate) => ({
+      name: gate.name,
+      kind: gate.kind,
+      reachedBy: gate.reachedBy,
+      ...(gate.cwd === undefined ? {} : { cwd: gate.cwd }),
+      command: (context) => [
+        ...gate.run,
+        ...gate.args?.({
+          base: context.baseRef === undefined ? [] : [context.baseRef],
+        }) ?? [],
+      ],
+    })),
+  });
 }
 
 /**
@@ -566,9 +569,7 @@ async function typecheckSuite(root: string): Promise<Suite> {
       if (named.length === 0) return Promise.resolve([]);
       return Promise.resolve([{
         command: [
-          Deno.execPath(),
-          "task",
-          "check",
+          ...denoTask("check"),
           ...named.map((scope) => `--scope=${scope}`),
         ],
         cwd: context.root,
@@ -639,22 +640,11 @@ async function patternCompatSuite(root: string): Promise<Suite> {
       const whole = keys.length === units.length;
       return Promise.resolve([{
         command: [
-          Deno.execPath(),
-          "task",
-          "run-recorded",
-          "gate",
-          "repo",
-          name,
-          "--",
-          Deno.execPath(),
-          "task",
-          name,
-          ...onlyArguments(
-            keys.map((key) => byKey.get(key)!),
-            whole,
-          ),
+          ...denoTask(name),
+          ...onlyArguments(keys.map((key) => byKey.get(key)!), whole),
         ],
         cwd: context.root,
+        exitStatus: { k: "gate", s: "repo", n: name },
       }]);
     },
   };
@@ -766,19 +756,11 @@ async function patternVintageSuite(root: string): Promise<Suite> {
       if (chosen.length === 0) return Promise.resolve([]);
       return Promise.resolve([{
         command: [
-          Deno.execPath(),
-          "task",
-          "run-recorded",
-          "gate",
-          "repo",
-          VINTAGE_GATE,
-          "--",
-          Deno.execPath(),
-          "task",
-          VINTAGE_GATE,
+          ...denoTask(VINTAGE_GATE),
           ...onlyArguments(chosen, chosen.length === units.length),
         ],
         cwd: context.root,
+        exitStatus: { k: "gate", s: "repo", n: VINTAGE_GATE },
       }]);
     },
   };

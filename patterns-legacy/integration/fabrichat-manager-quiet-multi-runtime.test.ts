@@ -3,8 +3,8 @@
  * things: once a room is created and every runtime has caught up with it, none
  * of them commits anything more. Four sessions share the harness's space,
  * where the manager lives: the starter, who creates a group room, and a second
- * session of the starter's, as a second tab is; a member, named in it; and a
- * stranger, named in none, whose reads of the room's space are refused. The
+ * session of the starter's, as a second tab is; a member, whom the starter
+ * grants its space; and a stranger, granted nothing, whose reads of the room's space are refused. The
  * manager lists rooms from its own records, which every reader reads alike,
  * so the stranger's list holds the room too, and the room refuses the
  * stranger when they read it. A value the manager derives from what the
@@ -97,12 +97,13 @@ describe("fabrichat manager across runtimes", () => {
       await starter.send("createGroup", {
         requestId: "g-quiet",
         title: "Team",
-        members: [member.identity.did()],
+        members: [],
       }, START_ACTION);
       await harness.settle();
       expect(await starter.read(["requests", "g-quiet", "status"]))
         .toBe("done");
       room = await starter.link(["requests", "g-quiet", "entry", "room"]);
+      await starter.grantOwner(room.space, member.identity.did());
       // Under server execution the starter's join is an event the served
       // start emits, which commits in a later wave than the start's own, so
       // the wait is for the room to list anyone.

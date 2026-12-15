@@ -3,24 +3,26 @@
  * links the record its creator's manager wrote, labeled `authored-by` the
  * creator, and the accepting manager takes the counterpart from that label: it
  * refuses an event naming someone else, and with no counterpart named, records
- * the creator. Accepting the room lists it, and lists its other member among
- * its participants, while a manager whose user's profile hasn't
- * resolved accepts it without joining them. A room a host registered and
- * accepted on the user's behalf, as its share intake does, is found by a start
- * with its creator, again once it is forgotten, and an acceptance that keeps
- * an archived entry archived leaves it so. A later room accepted with the same
- * creator leaves the one `direct` holds in place. Joining a room the user's
- * chats list changes nothing, and records nothing unless it names a request;
- * joining a direct room the user created, which they can't accept, lists it
- * again once they forget it, even when the join asks to keep it archived.
+ * the creator. Accepting the room lists it and leaves its participants as
+ * they are, whether or not the user's profile has resolved. A room a host
+ * registered and accepted on the user's behalf, as its share intake does, is
+ * found by a start with its creator, again once it is forgotten, and an
+ * acceptance that keeps an archived entry archived leaves it so. A later room
+ * accepted with the same creator leaves the one `direct` holds in place.
+ * Joining a room the user's chats list changes nothing, and records nothing
+ * unless it names a request; joining a direct room the user created, which
+ * they can't accept, lists it again once they forget it, even when the join
+ * asks to keep it archived. Each names the other, to start a chat, by a
+ * profile written here, whose label names its writer, as a Fabric profile's
+ * does. The profile Alice names for Bob, which her start lists among the room's
+ * participants, is another than the one he accepts the room as, so that an
+ * acceptance that listed him would show there.
  */
 import {
   action,
   type AddIntegrity,
   assert,
   type Cell,
-  currentPrincipal,
-  type DID,
   equals,
   handler,
   multiUserTest,
@@ -37,6 +39,14 @@ import {
   type SharedSpaceCatalogStorage,
 } from "../shared-space/shared-space-catalog.ts";
 import { FabriChatManagerCore, type ManagerStreamEvent } from "./manager.tsx";
+import {
+  introduce,
+  type MaybeDID,
+  profileGesture,
+  type ProfileHolder,
+  profileOf,
+  testRoomProfile,
+} from "./room-test-fixture.ts";
 import {
   CHAT_ROOM_OFFER_KIND,
   CHAT_START_ACTION,
@@ -63,9 +73,6 @@ const startGesture = { surface: CHAT_START_SURFACE, action: CHAT_START_ACTION };
 
 const CAROL = "did:key:z6MkiT3dKXX5dqUcbnpf1Ejp8hFVuMM9MN9eftydT9T4uurE";
 
-/** A DID a participant has written, or `""` before it has. */
-type MaybeDID = DID | "";
-
 /** The room Alice created, as the test reads it: a link, and its participants. */
 type HeldRoom = ChatRoomLink & { participants?: ProfileCell[] };
 
@@ -76,6 +83,12 @@ interface Setup {
 
   /** Bob's principal, as his own run of a handler finds it. */
   bobDid: Writable<MaybeDID>;
+
+  /** Alice's own profile, once she has written it. */
+  aliceProfile: Writable<ProfileHolder>;
+
+  /** A profile of Bob's own, once he has written it. */
+  bobProfile: Writable<ProfileHolder>;
 
   /** The direct room Alice created, once she has. */
   held: Writable<{ room?: Cell<HeldRoom> }>;
@@ -90,20 +103,11 @@ interface Setup {
 export const setup = pattern(() => ({
   aliceDid: Writable.of<MaybeDID>(""),
   bobDid: Writable.of<MaybeDID>(""),
+  aliceProfile: Writable.of<ProfileHolder>({}),
+  bobProfile: Writable.of<ProfileHolder>({}),
   held: Writable.of<{ room?: Cell<HeldRoom> }>({}),
   heldAgain: Writable.of<{ room?: Cell<HeldRoom> }>({}),
 }));
-
-/** What `introduce` is bound to. */
-interface IntroduceState {
-  /** Where the actor's principal goes. */
-  me: Writable<MaybeDID>;
-}
-
-/** Records the actor's principal in `me`. */
-const introduce = handler<unknown, IntroduceState>((_event, { me }) => {
-  me.set(currentPrincipal() ?? "");
-});
 
 /** An empty shared-space catalog, as a manager lists its rooms from. */
 const emptyCatalog = () =>
@@ -213,16 +217,31 @@ const stateOf = (
   readSharedSpaceCatalog(catalog).entries[spaceOf(held.key("room")) ?? ""]
     ?.state;
 
+/** Whether the held room's roster lists `one` and `other`, and no one else. */
+const listsBoth = (
+  held: Cell<{ room?: Cell<HeldRoom> }>,
+  one: object,
+  other: object,
+): boolean => {
+  const participants = held.key("room").get()?.get()?.participants ?? [];
+  return participants.length === 2 &&
+    participants.some((known) => equals(known, one)) &&
+    participants.some((known) => equals(known, other));
+};
+
 // Creates a direct room with Bob, and hands it to him through the setup, and
 // then a second one, from another manager. Joins her own room, which can't be
 // accepted, and which a join lists again once she forgets it.
 export const alice = pattern<{ setup: Setup }>(({ setup }) => {
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const catalog = emptyCatalog();
-  const aliceProfile = Writable.of<TestProfile>({ name: "Alice" });
+  const own = testRoomProfile({});
+  const action_hand_profile = action(() =>
+    setup.aliceProfile.key("profile").set(profileOf(own.profile))
+  );
+  const bobProfile = profileOf(setup.bobProfile.key("profile"));
   const manager = FabriChatManagerCore({
-    myProfile: aliceProfile,
-    sessionProfile: aliceProfile,
+    sessionProfile: own.profile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
     requests,
@@ -236,7 +255,6 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
   const againRequests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const againProfile = Writable.of<TestProfile>({ name: "Alice, again" });
   const again = FabriChatManagerCore({
-    myProfile: againProfile,
     sessionProfile: againProfile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -287,24 +305,44 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
 
   return {
     [TESTS]: [
+      { action: own.initialize, event: {}, trustedUi: profileGesture },
       { action: introduce({ me: setup.aliceDid }), event: {} },
+      { action: action_hand_profile },
       { await: "bob-introduced" },
       {
         action: manager.openDirect,
-        event: { requestId: "d-1", counterpart: setup.bobDid },
+        event: {
+          requestId: "d-1",
+          counterpart: setup.bobDid,
+          profile: bobProfile,
+        },
         trustedUi: startGesture,
       },
       { action: action_hand_over },
       {
         assertion: assert(() => manager.rooms[0]?.counterpart !== undefined),
       },
+      // Her start, which names a profile of Bob's, lists it on the room's
+      // roster beside hers.
+      {
+        assertion: assert(() => listsBoth(setup.held, bobProfile, own.profile)),
+      },
       {
         action: again.openDirect,
-        event: { requestId: "d-2", counterpart: setup.bobDid },
+        event: {
+          requestId: "d-2",
+          counterpart: setup.bobDid,
+          profile: bobProfile,
+        },
         trustedUi: startGesture,
       },
       { action: action_hand_over_again },
-      { assertion: assert(() => again.rooms.length === 1) },
+      {
+        assertion: assert(() =>
+          again.rooms.length === 1 &&
+          listsBoth(setup.heldAgain, bobProfile, againProfile)
+        ),
+      },
       // Joining a room her chats list already changes nothing, and, naming no
       // request, records nothing; naming one, it records the room's entry.
       { action: action_join_unnamed },
@@ -361,10 +399,15 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
 // and starts chats with Alice that find rooms listed as hers.
 export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
+  // The profile he accepts rooms as, which no start of Alice's names.
   const bobProfile = Writable.of<TestProfile>({ name: "Bob" });
+  const own = testRoomProfile({});
+  const action_hand_profile = action(() =>
+    setup.bobProfile.key("profile").set(profileOf(own.profile))
+  );
+  const aliceProfile = profileOf(setup.aliceProfile.key("profile"));
   const catalog = emptyCatalog();
   const manager = FabriChatManagerCore({
-    myProfile: bobProfile,
     sessionProfile: bobProfile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -393,7 +436,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   );
   const unresolvedProfile = Writable.of<TestProfile>();
   const profileless = FabriChatManagerCore({
-    myProfile: unresolvedProfile,
     sessionProfile: unresolvedProfile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: profilelessDirect,
@@ -421,7 +463,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const offeredRequests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const offeredProfile = Writable.of<TestProfile>({ name: "Bob, offered" });
   const offered = FabriChatManagerCore({
-    myProfile: offeredProfile,
     sessionProfile: offeredProfile,
     sharedSpaceCatalog: offeredCatalog,
     direct: offeredDirect,
@@ -498,7 +539,9 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
 
   return {
     [TESTS]: [
+      { action: own.initialize, event: {}, trustedUi: profileGesture },
       { action: introduce({ me: setup.bobDid }), event: {} },
+      { action: action_hand_profile },
       { label: "bob-introduced" },
       { await: "alice-created" },
       // The room's record names Alice as its creator.
@@ -521,6 +564,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
         ),
       },
       // With no counterpart named, the acceptance records the room's creator.
+      { action: action_note_roster },
       { action: action_accept },
       {
         assertion: assert(() =>
@@ -541,18 +585,20 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
             entries[0]?.state === "saved";
         }),
       },
-      // Accepting the room lists Bob among its participants, without a step
-      // of his own.
+      // Accepting the room leaves its participants as they are: Bob is listed
+      // there by whoever offers him the room, or by his own visit to it.
       {
-        assertion: assert(() =>
-          (setup.held.key("room").get()?.get()?.participants ?? []).some((
-            known,
-          ) => equals(known, bobProfile))
-        ),
+        assertion: assert(() => {
+          const participants =
+            setup.held.key("room").get()?.get()?.participants ?? [];
+          return rosterBefore.get() > 0 &&
+            participants.length === rosterBefore.get() &&
+            !participants.some((known) => equals(known, bobProfile));
+        }),
       },
       // A manager whose user's profile hasn't resolved accepts the room all
       // the same, recording it in `direct`, and adds no one to the room's
-      // participants.
+      // participants either.
       { action: action_note_roster },
       { action: action_accept_profileless },
       {
@@ -586,7 +632,11 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       },
       {
         action: offered.openDirect,
-        event: { requestId: "found", counterpart: setup.aliceDid },
+        event: {
+          requestId: "found",
+          counterpart: setup.aliceDid,
+          profile: aliceProfile,
+        },
         trustedUi: startGesture,
       },
       {
@@ -611,7 +661,11 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       },
       {
         action: offered.openDirect,
-        event: { requestId: "found-again", counterpart: setup.aliceDid },
+        event: {
+          requestId: "found-again",
+          counterpart: setup.aliceDid,
+          profile: aliceProfile,
+        },
         trustedUi: startGesture,
       },
       {
@@ -669,7 +723,11 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       },
       {
         action: manager.openDirect,
-        event: { requestId: "direct-wins", counterpart: setup.aliceDid },
+        event: {
+          requestId: "direct-wins",
+          counterpart: setup.aliceDid,
+          profile: aliceProfile,
+        },
         trustedUi: startGesture,
       },
       {

@@ -5,12 +5,11 @@
  * lives in her home space, and her share inbox's offers carry her label; an
  * offer naming her group's space, with a title, retitles the group's entry.
  * Grace has a stand-in of her own, with a profile pointing at her private
- * inbox, in a space of its own. Ada's manager then offers Grace the group,
- * finds a direct room with her again and offers it to her, and joins the
- * group, each in an act that reads the whole catalog beside data from another
- * space and sends an event.
+ * inbox, in a space of its own. Ada's manager then finds a direct room with
+ * her again and offers it to her, and joins the group, each in an act that
+ * reads the whole catalog beside data from another space and sends an event.
  *
- * With handlers run by each session's own runtime, every act lands, and each
+ * With handlers run by each session's own runtime, every act lands, and the
  * offer reaches Grace's inbox, a space that admits no such label. The same
  * acts and deliveries succeed under server execution.
  *
@@ -135,20 +134,6 @@ describe("fabrichat stamped title offers across runtimes", () => {
 
   afterEach(async () => {
     await harness?.dispose();
-  });
-
-  it("offers a group to a member added to it, through their profile's inbox", async () => {
-    await ada.send("offerRoom", {
-      requestId: "add-grace",
-      room: linkTo(group),
-      profile: linkTo(graceProfile),
-    });
-    await harness.settle();
-    expect(await ada.read(["requests", "add-grace"])).toEqual({
-      status: "done",
-      delivery: "offered",
-    });
-    await harness.settleUntil(() => graceHolds("add-grace"));
   });
 
   it("offers a direct room found again to its counterpart, through their profile's inbox", async () => {
