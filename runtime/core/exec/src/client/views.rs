@@ -81,23 +81,9 @@ pub struct Mount {
     pub changes: Changes,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Edit {
-    Existence(Label),
-    Remove(Id),
-    Place {
-        id: Id,
-        at: u32,
-    },
-    Update {
-        support: Option<RelationId>,
-        id: Id,
-        label: Option<Label>,
-        fields: PlanTable<u32, Option<Field>>,
-    },
-}
+pub type Edit = commonfabric_core_store::schema::projection::Edit<Field>;
 
-fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<Label, Refusal> {
+pub(super) fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<Label, Refusal> {
     let shape = labels.resolve(label).map_err(|_| Refusal::Refused)?;
     if !shape.exchange_units().is_empty() {
         return Err(Refusal::Refused);
@@ -250,9 +236,20 @@ fn pack_output(
 ) -> Result<Output, Refusal> {
     let plan = evaluator.plan();
     let types = columns(plan, id)?;
+    // Direct delivery must apply the declared export floor even when
+    // the query reads only public arguments or returns a constant.
+    let view = plan.views.get(&id).ok_or(Refusal::InvalidInput)?;
+    let existence = if let LabelExpr::Declared { .. } = &view.label {
+        let floor = evaluator.view_label(&view.label, view.query, &[], labels)?;
+        labels
+            .join_ids(&output.existence, &floor)
+            .map_err(|_| Refusal::Refused)?
+    } else {
+        output.existence.clone()
+    };
     for clearance in [evaluator.session.clearance(), display] {
         if !labels
-            .can_access_id(clearance, &output.existence)
+            .can_access_id(clearance, &existence)
             .map_err(|_| Refusal::Refused)?
         {
             return Err(crate::cfc::Cause::Clearance.refused());
@@ -335,7 +332,7 @@ fn pack_output(
         .collect::<Result<_, Refusal>>()?;
     let packed = Output {
         support: Default::default(),
-        existence: portable(labels, &output.existence)?,
+        existence: portable(labels, &existence)?,
         rows,
         members: Default::default(),
     };
@@ -1373,6 +1370,17 @@ fn replace(
         _ => {}
     }
     Ok(())
+}
+
+impl From<commonfabric_core_store::schema::projection::Field> for Field {
+    fn from(f: commonfabric_core_store::schema::projection::Field) -> Self {
+        Self {
+            wrapped: f.wrapped,
+            value: f.value,
+            labels: f.labels,
+            references: f.references,
+        }
+    }
 }
 
 #[cfg(test)]

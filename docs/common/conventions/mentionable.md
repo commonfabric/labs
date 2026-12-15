@@ -92,7 +92,7 @@ shows no name, whatever it publishes.
 
 The name is never written into any document. A citation's spelling is computed
 where it is read, which is the rule
-[Naming in collections](../../specs/collection-naming.md) states.
+[Naming in collections](../../history/specs/collection-naming.md) states.
 
 ## Wishing for Mentionables
 

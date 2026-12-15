@@ -2302,6 +2302,8 @@ impl Drop for Binary {
 
 #[path = "support/multiplex.rs"]
 mod multiplex;
+#[path = "support/observations.rs"]
+mod observations;
 
 impl Binary {
     fn launch(data: &Path, settings: serde_json::Value) -> Self {
@@ -2546,6 +2548,7 @@ async fn binary_names_rows_sender_admission_and_delivery() {
     assert!(matches!(
         settled.state,
         SettledState::Found(call::Outcome {
+            observation: None,
             disposition: Disposition::Committed {
                 result: Shown::Withheld,
                 ..

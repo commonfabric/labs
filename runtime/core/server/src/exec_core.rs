@@ -518,6 +518,7 @@ fn policy_time(seq: &Sequencer) -> HostResult<i64> {
 
 fn receipt(request: &AdmittedRequest, generation: u64, disposition: Disposition) -> call::Outcome {
     call::Outcome {
+        observation: None,
         event: Some(request.message.client_event_id.clone()),
         request: None,
         generation,
@@ -918,11 +919,16 @@ impl BrowserBindings {
                 Err(_) => return decline(ReasonClass::NotFound),
             }
         }
-        let (mut run, mut disposition) =
-            match evaluator.invoke(handler, args, request.ingress(), dictionary, fuel, &viewer) {
-                Ok(execution) => execution,
-                Err(disposition) => return finish(disposition),
-            };
+        let (execution, observation) =
+            evaluator.invoke_labeled(handler, args, request.ingress(), dictionary, fuel, &viewer);
+        let (mut run, mut disposition) = match execution {
+            Ok(execution) => execution,
+            Err(disposition) => {
+                let mut result = finish(disposition)?;
+                result.commit_decision.record_observation(observation);
+                return Ok(result);
+            }
+        };
         if run.observations.fields.keys().any(|key| {
             plan.relations[&key.0.relation].scope == Scope::PerSession && !values.contains_key(key)
         }) {
@@ -1026,6 +1032,7 @@ impl BrowserBindings {
             receipt: Box::new(receipt(request, head.generation, disposition)),
             applied: true,
         };
+        result.commit_decision.record_observation(observation);
         Ok(result)
     }
 
@@ -1236,6 +1243,7 @@ impl BrowserBindings {
         id: SessionId,
         seq: &Sequencer,
         labels: &LabelStore,
+        delivery_time: i64,
         request: Option<&WindowMessage>,
         settlements: Vec<client::Settlement>,
         changed: &[commonfabric_core_store::sequencer::RowKey],
@@ -1339,7 +1347,7 @@ impl BrowserBindings {
                         }
                     }
                 }
-                let mut policy = self.policy(plan, labels, peer.actor, policy_time(seq)?)?;
+                let mut policy = self.policy(plan, labels, peer.actor, delivery_time)?;
                 if let Some(w) = request {
                     demand.subscription.window = window(&w.window)?;
                     demand.cache.park();
@@ -1563,10 +1571,12 @@ impl Bindings for BrowserBindings {
         }) {
             return Ok(delivery);
         }
+        let delivery_time = policy_time(read.sequencer)?;
         match self.refresh(
             id,
             read.sequencer,
             read.labels,
+            delivery_time,
             None,
             vec![],
             &[],
@@ -1965,10 +1975,14 @@ impl Bindings for BrowserBindings {
         let Ok(value) = window(&request.window) else {
             return Ok(ViewReply::Refusal(Refusal::Refused));
         };
+        let Ok(delivery_time) = policy_time(read.sequencer) else {
+            return Ok(ViewReply::Refusal(Refusal::Refused));
+        };
         let Ok(delivery) = self.refresh(
             actor.id,
             read.sequencer,
             read.labels,
+            delivery_time,
             Some(&request),
             vec![],
             &[],
@@ -2103,6 +2117,7 @@ impl Bindings for BrowserBindings {
             }
             delivery.outcomes.push(outcome);
         }
+        let delivery_time = policy_time(resources.sequencer)?;
         for id in self.peers.keys().copied().collect::<Vec<_>>() {
             // A session-only write has no effects on another viewer.
             if report.changed.is_empty()
@@ -2115,6 +2130,7 @@ impl Bindings for BrowserBindings {
                 id,
                 resources.sequencer,
                 resources.labels,
+                delivery_time,
                 None,
                 replies.remove(&id).unwrap_or_default(),
                 &report.changed,
@@ -2247,6 +2263,7 @@ pub trait Bindings {
             EventOutcome::Refused(reason) => reason.disposition(),
         };
         Ok(Outcome::Receipt(Box::new(call::Outcome {
+            observation: None,
             event: None,
             request: None,
             generation: 0,
@@ -2875,6 +2892,7 @@ fn check_delivery(
     receipt: &mut call::Outcome,
 ) -> HostResult<()> {
     use commonfabric_core_store::labels::LabelPosition;
+    let observation = receipt.observation.take();
     let actor = authority.access_principal();
     let mut labels = LabelStore::load(snapshot)?;
     let now = crate::lifecycle::now() / 1000;
@@ -2935,7 +2953,28 @@ fn check_delivery(
         receipt.disposition = Disposition::Undisclosed;
         return Ok(());
     }
-    let show_detail = permits(requirements.detail);
+    let mut label = observation.map(|o| o.label).unwrap_or_default();
+    if let Some(id) = requirements.detail.policy
+        && let Some(def) = labels.policies().get(&(installed.lineage, id))
+        && let Ok(policy) = confidentiality(def, &subject(actor))
+    {
+        label.confidentiality = commonfabric_core_kernel::join_confidentiality(
+            &label.confidentiality,
+            &policy.confidentiality,
+        );
+    }
+    // A handler can use the person's private home input through a
+    // reads-for grant. Require the live grant again on every delivery.
+    // It confers no additional access to local rows or outcome policies.
+    let show_detail = permits(requirements.detail)
+        && FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
+            allows(&shape)
+                || (authority.admits_label(&label)
+                    && authority.admits_read_label(&label)
+                    && authority.read_home().is_some_and(|person| {
+                        crate::describe::clearance(person, &labels).allows(&shape)
+                    }))
+        });
     let mut visible = |id: &[u8; 32]| -> HostResult<bool> {
         for key in snapshot.relations() {
             let Some(row) = snapshot.get(key, id)? else {
@@ -2980,6 +3019,7 @@ fn check_delivery(
         }
         _ => {}
     }
+    authority.bind_observation(receipt, label);
     Ok(())
 }
 

@@ -255,7 +255,7 @@ only one part of verification. For every relevant migration batch:
 1. Before changing stateful patterns or the compiler behavior they use, ensure
    pinned vintage fixtures capture their existing durable state. Add missing
    representative coverage against the pre-migration source, following
-   [pattern update testing](../specs/pattern-update-testing.md). Capture linked
+   [pattern update testing](../history/specs/pattern-update-testing.md). Capture linked
    and scoped state where the change can affect it.
 2. Run `cf check` on affected entries and the full `deno task cfcheck` before
    completion. Use the actual pattern compiler rather than treating the root

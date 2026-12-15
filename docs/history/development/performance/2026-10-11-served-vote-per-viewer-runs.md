@@ -88,7 +88,7 @@ whatever the option count:
 | 5 × 3 | 72.7 | 24.9 | 5 (179), or 1 (195) |
 
 That is the fan-out the specification states
-([`docs/specs/server-side-execution/scopes.md`](../../../specs/server-side-execution/scopes.md)
+([`docs/specs/server-side-execution/scopes.md`](../../specs/server-side-execution/v2/scopes.md)
 §2): a derivation that reads a per-user value has one instance per demanding
 user, one that reads a per-session value has one per demanding session, the
 serving loop computes everyone's, and the scheduler's fan-out loop runs each

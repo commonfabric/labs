@@ -151,8 +151,10 @@ held to the same standard.
   policies that govern continuous integration
 - [`features/`](features/README.md) — one document per feature, or per aspect
   of the runtime: how it behaves and what to know before changing it
-- [`specs/`](specs/README.md) — technical specifications of current and
-  intended behavior
+- [`specs/`](specs/README.md) — the [compiled row runtime](specs/compiled-row-runtime/README.md),
+  CFC, agent and product contracts, the filesystem and test infrastructure.
+  The [cutover archive](history/INDEX.md#runtime-specifications-superseded-at-cutover)
+  lists superseded runtime specifications
 - [`plans/`](plans/README.md) — pending implementation plans
 - [`tutorial/`](tutorial/README.md) — the two-part system tutorial
 - [`history/`](history/README.md) — archived point-in-time records (see

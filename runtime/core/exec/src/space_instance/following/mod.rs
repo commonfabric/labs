@@ -32,59 +32,7 @@ use crate::upgrade::follow::Installer;
 
 type Hash = [u8; 32];
 
-/// Permanent handler numbers extend the reserved interface independently
-/// of the exhaustive reviewed-verb and administration dispatch tables.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum Verb {
-    Publish = 21,
-    Retract,
-    Deprecate,
-    HandOver,
-    Follow,
-    Unfollow,
-    Apply,
-}
-
-/// Field order determines ABI field numbers, starting at one.
-pub type Columns = &'static [(&'static str, &'static str)];
-
-const STATEMENT: Columns = &[("statement", "bytes")];
-
-pub const VERBS: &[(&str, Verb, Columns)] = &[
-    (
-        "publish",
-        Verb::Publish,
-        &[("statement", "bytes"), ("audience?", "enum")],
-    ),
-    ("retract", Verb::Retract, STATEMENT),
-    ("deprecate", Verb::Deprecate, STATEMENT),
-    ("hand-over", Verb::HandOver, STATEMENT),
-    (
-        "follow",
-        Verb::Follow,
-        &[
-            ("lineage?", "bytes"),
-            ("sourceSpace?", "bytes"),
-            ("publisher?", "bytes"),
-            ("mode", "enum"),
-            ("holdMs", "bytes"),
-            ("keepsSource", "bool"),
-            ("sourceAddress?", "text"),
-            ("viewerProof?", "bytes"),
-        ],
-    ),
-    ("unfollow", Verb::Unfollow, &[("lineage?", "bytes")]),
-    (
-        "apply",
-        Verb::Apply,
-        &[
-            ("lineage", "bytes"),
-            ("number?", "bytes"),
-            ("deprecation?", "bytes"),
-        ],
-    ),
-];
+pub use commonfabric_core_store::schema::admin::{Columns, VERBS, Verb};
 
 /// Authenticated host input. The scope check includes both the owner
 /// role and this exact verb. The call carries the delegate for IDENT-16.
@@ -108,12 +56,7 @@ pub enum Selection<'a> {
     },
 }
 
-/// An explicit apply selects a release or a signed deprecation by digest.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Apply {
-    Release(u64),
-    Replacement(Hash),
-}
+pub use commonfabric_core_store::schema::admin::Apply;
 
 /// Inputs for the host's staged upgrade, evaluated on the owner's event.
 pub struct Upgrade {

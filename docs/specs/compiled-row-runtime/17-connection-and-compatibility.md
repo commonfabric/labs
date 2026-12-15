@@ -142,6 +142,10 @@ after `open`, and the server reads them only after it has sent `welcome`.
   from an engine client, the plan formats and execution profiles its core
   runs. It may carry a name and a build of the client, which the server
   records for diagnosis and which decide nothing.
+  The server advertises `acts-for-write-bound` in its description,
+  challenge and the optional offers field of `welcome` (tag 9). A
+  client can require it in `open` to ensure the server applies
+  [IDENT-26](22-identity-and-delegation.md#acting-for-a-principal).
 - **CONN-9.** `welcome` carries the session's principal, the session's
   expiry, a nonce for renewal, the retry window
   ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again)), the
@@ -428,6 +432,10 @@ struct Welcome {
   configured bound is refused. In two worlds that differ only in whether the
   two sessions share a connection, every frame, row, and outcome sent to any
   other principal is equal bytes.
+- **T-CONN-15. Independent Rust client.** Resolve the native client and
+  the shared wire protocol on their own. Neither depends directly or
+  transitively on the server, executor, compiler or SQLite. The command
+  line links source preparation separately.
 
 ## Interfaces to other modules
 

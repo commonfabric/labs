@@ -4,6 +4,9 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[dependencies]
+commonfabric-core-protocol = { path = "../protocol", features = ["tooling"] }
+
 [features]
 embed-assets = []
 
@@ -36,6 +39,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tower-http = { version = "0.6", features = ["fs"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+commonfabric-core-client = { path = "../client" }
 futures-util = "0.3"
 hex = "0.4"
 tokio-tungstenite = "0.29"

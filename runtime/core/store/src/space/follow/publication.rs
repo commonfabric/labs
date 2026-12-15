@@ -9,11 +9,7 @@ use commonfabric_core_ir::{
     plan::{EffectId, ExecutablePlan, PlanHash, VerbId, decode_executable},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Audience {
-    Everyone,
-    Members,
-}
+pub use crate::schema::admin::Audience;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Publication {

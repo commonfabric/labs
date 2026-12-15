@@ -187,7 +187,7 @@ DOM). A host embeds by listening for:
   the tab at its own URL, since the gesture was spent on the reservation; a
   host that cancels without claiming leaves the tab to be closed. The
   conceptual browser form is described by
-  [Common Fabric URLs](../specs/fabric-urls.md). No deployment is planned; the
+  [Common Fabric URLs](../history/specs/fabric-urls.md). No deployment is planned; the
   current event behavior remains authoritative.
 
 **Test.** `runtime/navigation/test/navigate-contract.test.ts` (event
@@ -323,7 +323,7 @@ click on a text entry, a click held with Shift, and a `cf-render` bound to a
 value inside a piece rather than to a whole piece. The innermost rendered piece
 announces, so a right-click on a tile inside a piece names the tile.
 
-See [docs/specs/piece-source-lifecycle.md](../specs/piece-source-lifecycle.md)
+See [docs/history/specs/piece-source-lifecycle.md](../history/specs/piece-source-lifecycle.md)
 for what an origin means.
 
 **Test.** `runtime/ui/src/v2/components/cf-render/cf-render.test.ts`,
@@ -509,7 +509,7 @@ written out or left out do not refuse an attach. Absent a trust configuration,
 no concept guard is satisfied and every custody seal is refused.
 
 `RuntimeClient.prepareCustodySeal({ draft, terms, policy, allowedSources })`
-prepares a [custody seal](../specs/cfc-custody-seal.md). Each field is a cell
+prepares a [custody seal](../history/specs/cfc-custody-seal.md). Each field is a cell
 reference: the actor's draft, the room's terms document, a cell holding the
 room's policy reference or declaring the policy in its label, and the actor's
 source policy, which must be in the actor's home space. The worker reads each and returns an opaque `id`, the actor,
@@ -574,7 +574,7 @@ read, which fails its run and rejects the send. Under server execution the run i
 consequence the serving loop recorded for the event. A served run that read
 data its stream's space doesn't admit has its outcome withheld, the same
 whether it committed or not
-([events.md §5](../specs/server-side-execution/events.md#5-failure-semantics)):
+([events.md §5](../history/specs/server-side-execution/v2/events.md#5-failure-semantics)):
 the response to `cell:send-reviewed` is then `{ handling: "withheld" }` in
 place of an empty one, and the send resolves with it and never rejects, so a
 native client can say the action was sent and that its outcome is private. A
@@ -586,7 +586,7 @@ The runtime's ordinary checks still apply: the writer the contract names, the
 surface and action, the actor, and the space's access list. The mark reaches a
 served handler the way a DOM event's does, through the attestation the firing
 runtime writes on the stream entry
-([events, §2](../specs/server-side-execution/events.md#2-lifecycle-end-to-end)).
+([events, §2](../history/specs/server-side-execution/v2/events.md#2-lifecycle-end-to-end)).
 A native event is a trusted gesture, as a DOM event on a rendered surface is:
 `isTrustedGesture()` admits a marked event of either origin, so a native
 control's event meets any requirement for a trusted gesture, such as the one

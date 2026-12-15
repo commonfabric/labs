@@ -24,6 +24,31 @@ use commonfabric_core_ir::function::{
     Arm, Block, Exit, Function, FunctionId, Operation, Program, Type, Value, ValueId,
 };
 
+/// Checks the positional schema before a reader can be resolved by a host.
+/// An unrecognized policy reference cannot stand in for a dynamic principal.
+pub fn reader_parameters(atom: &commonfabric_core_ir::plan::PolicyAtom) -> bool {
+    use commonfabric_core_ir::plan::{AtomParameter as P, ContextValue, atom_kind};
+    match (atom.kind, atom.parameters.as_slice()) {
+        (
+            atom_kind::USER | atom_kind::SERVICE | atom_kind::DISPLAYABLE_TO_USER,
+            [P::Principal { value }],
+        ) => !value.index_key().is_empty(),
+        (atom_kind::USER, [P::Input { .. }])
+        | (
+            atom_kind::USER | atom_kind::SERVICE | atom_kind::DISPLAYABLE_TO_USER,
+            [
+                P::Context {
+                    value: ContextValue::Principal,
+                },
+            ],
+        ) => true,
+        (atom_kind::EXPIRES, [P::Time { ticks }]) => *ticks >= 0,
+        (atom_kind::TTL, [P::Int { value }]) => *value >= 0,
+        (atom_kind::MODULE_POLICY, _) => atom.module_reference().is_some(),
+        _ => false,
+    }
+}
+
 const MAX_DEPTH: usize = 32;
 const MAX_FUNCTIONS: usize = 1_024;
 const MAX_SLOTS: usize = 1_024;

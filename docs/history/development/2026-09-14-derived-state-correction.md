@@ -92,4 +92,4 @@ retire the lazy-materialization flag, or exempt derived values generally.
 
 The selected approach keeps the evidence immutable and makes its narrow
 exception visible and testable. The current gate contract belongs in
-[pattern update testing](../../specs/pattern-update-testing.md).
+[pattern update testing](../specs/pattern-update-testing.md).

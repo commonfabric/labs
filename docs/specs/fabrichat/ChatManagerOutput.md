@@ -112,7 +112,7 @@ with `wish<ChatManagerOutput>({ query: "#chatManager" })` and uses the wish's
 `result`. `#chatManager` is a home target, like `#agent_queue` and `#profile`,
 and names the role rather than the pattern that fills it. On a serving runtime,
 it resolves against the demanding identity's home space and never the service's
-([server-side builtins](../server-side-execution/builtins.md)). A home whose
+([server-side builtins](../../history/specs/server-side-execution/v2/builtins.md)). A home whose
 system pattern was set up before it held a manager holds none until the home
 space is next opened, and a custom home pattern holds one only if it says so;
 until then the wish reports an error naming both remedies, with no `result`.
@@ -153,7 +153,7 @@ drives the manager through that group as it drives a room through the room's
 ## Scopes
 
 Everything a manager stores is `PerSpace` in the user's home space (see
-[scopes](../scoped-cell-instances.md#summary)). A home space admits only its
+[scopes](../scoped-cell-instances.md)). A home space admits only its
 user, so `PerSpace` there means one instance for that user, which is why nothing
 it stores needs to be `PerUser` or `PerSession`.
 
@@ -208,7 +208,7 @@ session that has none is refused.
   conversation listed through its container's membership is left out while
   the catalog's entry for its container is `archived`
   ([`FabriChatManager`](FabriChatManager.md#state)). A room whose
-  space is [deleted](../random-space-identities.md#deleting-a-space) is left out
+  space is [deleted](../compiled-row-runtime/21-spaces-and-membership.md#the-end-of-a-space) is left out
   once its catalog entry is in the `deleted` state, which the runtime that hears
   of the deletion records; until then it is listed, and opening it is how a
   runtime hears of it. A room whose space no longer admits this user is listed
@@ -218,7 +218,7 @@ session that has none is refused.
   rejoining the other has since moved its membership after the later room's.
 - **`deletedRooms`** lists, newest first with ties broken as in `rooms`, every
   room this user holds a membership for, saved or archived, whose space is
-  [deleted](../random-space-identities.md#deleting-a-space): its catalog entry
+  [deleted](../compiled-row-runtime/21-spaces-and-membership.md#the-end-of-a-space): its catalog entry
   is in the `deleted` state. It is
   apart from the rooms this user can still use, as the catalog lists a deleted
   entry apart from saved and archived ones. The manager records a membership
@@ -282,7 +282,7 @@ session that has none is refused.
 - **`outgoingNotices`** holds each notice this user's requests have produced,
   until a client reports it delivered, the room's roster lists a profile
   attesting its recipient, who then needs no telling, or the room is
-  [deleted](../random-space-identities.md#deleting-a-space), as `rooms` tells
+  [deleted](../compiled-row-runtime/21-spaces-and-membership.md#the-end-of-a-space), as `rooms` tells
   it, which leaves nothing to tell them of. A notice whose recipient has
   joined is also dropped from what the manager stores, once the manager finds
   them on the room's roster: as `openDirect` finds them there before offering

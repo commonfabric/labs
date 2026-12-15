@@ -351,6 +351,9 @@ pub(crate) fn same_visibility(
 
 /// Resolves portable static atoms for flow checking and execution.
 pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
+    if !commonfabric_core_verify::reader_parameters(&atom) {
+        return Err(Cause::Policy.refused());
+    }
     if !atom.guards.is_empty() || !atom.evidence.is_empty() {
         return Ok(None);
     }
@@ -468,33 +471,38 @@ pub(crate) fn resolve(
     world: &mut World,
 ) -> Result<(), Refusal> {
     use crate::runtime::{Destination, WritePolicy};
+    let records = exchange::records(plan, policy.policy_space)?;
+    labels.install_exchange(records);
     for (&id, def) in &plan.policies {
-        let static_clauses = 'lower: {
-            let mut clauses = Vec::with_capacity(def.confidentiality.clauses.len());
-            for clause in &def.confidentiality.clauses {
-                let mut alternatives = Vec::with_capacity(clause.alternatives.len());
-                for atom in &clause.alternatives {
-                    let Some(atom) = lower_atom(atom.clone())? else {
-                        break 'lower None;
-                    };
+        // A dynamic binding supplies its own clause. Independent module
+        // clauses still need to be present in the resolved conjunction.
+        let mut clauses = Vec::with_capacity(def.confidentiality.clauses.len());
+        'clause: for clause in &def.confidentiality.clauses {
+            let mut alternatives = Vec::with_capacity(clause.alternatives.len());
+            for atom in &clause.alternatives {
+                if atom.kind == atom_kind::MODULE_POLICY {
+                    alternatives.push(exchange::reference(plan, atom, policy.policy_space)?);
+                } else if let Some(atom) = lower_atom(atom.clone())? {
                     alternatives.push(atom);
+                } else if policy.bindings.contains_key(&id)
+                    && !clause
+                        .alternatives
+                        .iter()
+                        .any(|a| a.kind == atom_kind::MODULE_POLICY)
+                {
+                    continue 'clause;
+                } else {
+                    return Err(Cause::Policy.refused());
                 }
-                clauses.push(alternatives);
             }
-            Some(clauses)
-        };
-        let mut label = if let Some(clauses) = static_clauses {
-            labels
-                .intern(commonfabric_core_kernel::Label {
-                    confidentiality: clauses,
-                    integrity: vec![],
-                })
-                .map_err(|_| Refusal::Refused)?
-        } else if policy.bindings.contains_key(&id) {
-            labels.public()
-        } else {
-            return Err(Cause::Policy.refused());
-        };
+            clauses.push(alternatives);
+        }
+        let mut label = labels
+            .intern(commonfabric_core_kernel::Label {
+                confidentiality: clauses,
+                integrity: vec![],
+            })
+            .map_err(|_| Refusal::Refused)?;
         if let Some(class) = policy.bindings.get(&id) {
             if *class != 0 {
                 label = join(labels, &label, classes.get(class).ok_or(Refusal::Refused)?)?;
@@ -585,6 +593,49 @@ mod diagnostics;
 pub use diagnostics::{Cause, SinkKind, diagnose};
 
 mod css;
+mod exchange;
 mod sinks;
 pub use sinks::sink_allowed;
 pub(crate) use sinks::sink_at;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_reader_resolution_refuses_unknown_policy_references() {
+        let mut reader = ir::PolicyAtom {
+            kind: atom_kind::USER,
+            parameters: vec![AtomParameter::Context {
+                value: ContextValue::Principal,
+            }],
+            guards: Default::default(),
+            evidence: Default::default(),
+        };
+        assert_eq!(lower_atom(reader.clone()), Ok(None));
+        let resolve = |atom| {
+            resolve_readers(
+                &ir::Confidentiality {
+                    clauses: [ir::PolicyClause {
+                        alternatives: [atom].into(),
+                    }]
+                    .into(),
+                },
+                "alice",
+                &Default::default(),
+            )
+        };
+        assert_eq!(
+            resolve(reader.clone()).unwrap(),
+            [vec![Atom::User("alice".into())]]
+        );
+        reader
+            .parameters
+            .push(AtomParameter::Digest { bytes: [7; 32] });
+        assert_eq!(lower_atom(reader.clone()), Err(Refusal::Refused));
+        reader.kind = u32::MAX;
+        reader.parameters.remove(0);
+        assert_eq!(lower_atom(reader.clone()), Err(Refusal::Refused));
+        assert_eq!(resolve(reader), Err(Refusal::Refused));
+    }
+}

@@ -89,6 +89,7 @@ impl Live {
             };
             controls.lock().expect("branch controls").extend(edits);
             let outcome = Outcome::Receipt(Box::new(call::Outcome {
+                observation: peer.verified.entry(Default::default()).map(Box::new),
                 generation: self.generation,
                 event: Some(message.client_event_id.clone()),
                 request: None,
@@ -167,7 +168,10 @@ impl Live {
                 .as_ref()
                 .is_some_and(|w| w.source == WishSource::Home)
         });
-        if branch.is_none() && (home || !certificates.is_empty()) {
+        let bound = peer.verified.write_bound();
+        let mut argument_class = self.application.public;
+        let mut capture_class = None;
+        if branch.is_none() && (home || !certificates.is_empty() || bound.is_some()) {
             let mut store = self.core.into_store()?;
             if home {
                 self.application.homes.prepare_labels(
@@ -177,8 +181,16 @@ impl Live {
                     &mut store,
                 )?;
             }
-            if !certificates.is_empty() {
+            if !certificates.is_empty() || bound.is_some() {
                 LabelStore::open(&store)?.write(&mut store, |tx| {
+                    if let Some(floor) = bound {
+                        argument_class = tx.intern_class(floor.clone())?;
+                        if ui.is_some() {
+                            let mut capture = authored(actor);
+                            capture.confidentiality = floor.confidentiality;
+                            capture_class = Some(tx.intern_class(capture)?);
+                        }
+                    }
                     for label in certificates {
                         tx.intern_class(label)?;
                     }
@@ -243,7 +255,7 @@ impl Live {
                 };
                 let mut arguments = vec![LoggedArgument {
                     value: message.arguments.clone(),
-                    label: self.application.public,
+                    label: argument_class,
                 }];
                 // A browser invocation retains its session captures for replay.
                 // The last argument in either form holds overlay candidate keys.
@@ -254,7 +266,7 @@ impl Live {
                     };
                     arguments.push(LoggedArgument {
                         value: message.session_values.clone(),
-                        label,
+                        label: capture_class.unwrap_or(label),
                     });
                 }
                 // The log holds an event's inputs whole, so an event over the
@@ -779,6 +791,16 @@ impl Execution<'_> {
             &query_bindings,
             &authority,
         );
+        // Replay takes the original labels from admission, even when the
+        // signing session has since closed or changed its read bound.
+        let logged_label = |index: usize| {
+            event
+                .arguments
+                .get(index)
+                .and_then(|a| classes.class_shape(a.label))
+                .and_then(super::ui::portable)
+                .ok_or(ReasonClass::Policy)
+        };
         let mut values = BTreeMap::new();
         let allocations = Default::default();
         if installed.ui.is_some()
@@ -791,7 +813,7 @@ impl Execution<'_> {
                 return Err(ReasonClass::NotFound);
             }
             let supplied = labels
-                .intern(authored(actor))
+                .intern(logged_label(1)?)
                 .map_err(|_| ReasonClass::Policy)?;
             values = commonfabric_core_abi::Core::session_inputs(
                 &m.session_values,
@@ -832,9 +854,13 @@ impl Execution<'_> {
                 activation.argument(self, viewer, &mut labels, &mut fuel)?
             }
             Input::Verb(_, m, ..) => {
-                let argument =
-                    commonfabric_core_abi::event_arguments(&m.arguments, &labels.public())
-                        .ok_or(ReasonClass::Invalid)?;
+                let argument = commonfabric_core_abi::event_arguments(
+                    &m.arguments,
+                    &labels
+                        .intern(logged_label(0)?)
+                        .map_err(|_| ReasonClass::Policy)?,
+                )
+                .ok_or(ReasonClass::Invalid)?;
                 client::event_relations(plan, definition.argument_row_type, &argument)
                     .ok_or(ReasonClass::Invalid)?;
                 argument
@@ -886,11 +912,16 @@ impl Execution<'_> {
                 None => evaluator.input(input, &mut labels)?,
             })
         }
-        let (mut run, mut disposition) =
-            match evaluator.invoke(handler, args, event.ingress, &mut labels, fuel, &display) {
-                Ok(run) => run,
-                Err(d) => return declined(d),
-            };
+        let (execution, observation) =
+            evaluator.invoke_labeled(handler, args, event.ingress, &mut labels, fuel, &display);
+        let (mut run, mut disposition) = match execution {
+            Ok(run) => run,
+            Err(d) => {
+                let mut prepared = declined(d)?;
+                prepared.0.commit_decision.record_observation(observation);
+                return Ok(prepared);
+            }
+        };
         if let Some(ui) = &installed.ui {
             if run.observations.fields.keys().any(|key| {
                 plan.relations[&key.0.relation].scope == Scope::PerSession
@@ -1392,6 +1423,7 @@ impl Execution<'_> {
                     .push(PlaneRecord::ConsumedClaim { claim });
             }
             overlay.commit_decision = invocation(self.generation, m, disposition, true);
+            overlay.commit_decision.record_observation(observation);
         }
         if installed.branch.is_some() {
             for request in requests.drain(..) {
@@ -1573,6 +1605,7 @@ fn installation(
         .and_then(|b| b.files)
         .map(|f| f.lock);
     Ok(Some(InstancePlan {
+        existence: Default::default(),
         plan,
         ui: None,
         hash,
@@ -1703,6 +1736,7 @@ fn invocation(
 ) -> EventOutcome {
     EventOutcome::Invocation {
         receipt: Box::new(call::Outcome {
+            observation: None,
             event: Some(m.client_event_id.clone()),
             request: None,
             generation,
@@ -1792,7 +1826,12 @@ fn commit(
                     writer.record_provenance(ingress, &proof)?;
                 }
                 if let Some((peer, _, _)) = caller {
-                    effects.commit(writer, ingress, peer.session.principal)?;
+                    effects.commit(
+                        writer,
+                        ingress,
+                        peer.session.principal,
+                        peer.creator_delegate(),
+                    )?;
                 }
                 text.write(writer, compact)
             })),

@@ -430,9 +430,12 @@ variants!(RuntimeEnvironment,
     2 => Server { operator, image_hash, attestation }
 );
 
+// RULING-PENDING(LABEL-102)
 variants!(ExternalIngest,
     0 => Channel { channel, audience, received_at, value_digest },
-    1 => Fetch { kind, pinned_source, received_at, value_digest }
+    1 => Fetch { kind, pinned_source, received_at, value_digest },
+    2 => UrlFetch { url, final_url, received_at, value_digest },
+    3 => Tool { skill, endpoint, audience, received_at, value_digest }
 );
 
 impl Wire for IngestKind {
@@ -452,6 +455,10 @@ impl Wire for IngestKind {
 impl Wire for Atom {
     fn write(&self, w: &mut Writer) -> Outcome<()> {
         match self {
+            Self::Redacted { .. }
+            | Self::ModulePolicy(_)
+            | Self::SpaceReader { .. }
+            | Self::CustodySeal => Err(Refusal),
             Self::User(x) => {
                 w.put(&[0])?;
                 x.write(w)
@@ -496,6 +503,8 @@ impl Wire for Atom {
 impl Wire for IntegrityAtom {
     fn write(&self, w: &mut Writer) -> Outcome<()> {
         match self {
+            // RULING-PENDING(LABEL-101) Local invocation evidence stays local.
+            Self::PromptSlotInfluence(_) | Self::TransformedBy(_) => Err(Refusal),
             Self::PolicyCertified {
                 policy_id,
                 enforcer,

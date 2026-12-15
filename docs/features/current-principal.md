@@ -110,7 +110,7 @@ They part in two places.
   which it does while the `pieceCreatorRecord` experimental option is on,
   such a value at a placeholder owner binds the recorded creator, a claim the
   record vouches for rather than the run's snapshot
-  ([`cfc-protected-initialization.md`](../specs/cfc-protected-initialization.md),
+  ([`cfc-protected-initialization.md`](../history/specs/cfc-protected-initialization.md),
   "Attribution of an initialized value"). A reference the runtime stages at
   an owner position, the result document's binding to an argument field,
   writes nothing of the value and is admitted the same way. A run of the serving loop's own that it attaches a principal's

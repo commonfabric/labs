@@ -30,17 +30,7 @@ pub type IngressId = u64;
 /// A space-local batch identifier.
 pub type BatchId = u64;
 
-/// The acting principal assigned by the server from the client's session.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct PrincipalId(pub [u8; 32]);
-
-/// The invocation site, including the owner of a sub-pattern's state.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct EventTarget {
-    pub instance: [u8; 32],
-    pub handler: u32,
-    pub owning_row: Option<[u8; 32]>,
-}
+pub use crate::schema::admin::{EventTarget, PrincipalId};
 
 /// Admission limits for the space's active sequencer.
 #[derive(Clone, Copy, Debug)]

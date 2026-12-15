@@ -20,7 +20,7 @@ from the URL bar (`/<spaceName>/<pieceId>`). Override any default by passing an
 options object. If you already have a full trigger-trace entity id such as
 `of:baedrei...`, pass it as `id`.
 
-[Common Fabric URLs](../../specs/fabric-urls.md) describes a possible future
+[Common Fabric URLs](../../history/specs/fabric-urls.md) describes a possible future
 browser route. No deployment is planned. These defaults continue to use the
 space and piece selected by the current shell route.
 
@@ -79,7 +79,7 @@ node's output spot twice, from the same cause, so both mints share a hash:
 
 Whether those are one entity or two therefore depends on the descriptor. The
 URI scheme carries the kind, and the kind is part of the identity (see
-[computed cell identity](../../specs/computed-cell-identity.md)):
+[computed cell identity](../../history/specs/computed-cell-identity.md)):
 
 - **descriptor classified `kind: "computed"`** — the value bind mints
   `computed:fid1:<hash>`, a **distinct entity from `of:fid1:<hash>`, differing

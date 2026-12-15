@@ -295,11 +295,11 @@ failed load runs again as it does after an admission.
 ## A deleted space
 
 A deleted space
-([random space identities](../specs/random-space-identities.md#deleting-a-space))
+([random space identities](../history/specs/random-space-identities.md#deleting-a-space))
 has a deletion tombstone where its access list was. The memory server refuses it
 to every principal for good, with a refusal marked `deleted`, in every mode,
 `off` included
-([INV-15](../specs/memory-v2/09-invariants.md#inv-15--space-deletion)). To the
+([INV-15](../history/specs/memory-v2/09-invariants.md#inv-15--space-deletion)). To the
 access calls that is a refusal like any other permanent one, on a serving
 runtime as on a client, and for any principal:
 `spaceAccess(target)` and `spaceAccessOf(target, principal)` return `"none"`,
@@ -369,7 +369,7 @@ from the revocation of a session it held on the space when the deletion
 committed. So an event whose handler reads a document it has to load from a
 deleted space runs, rather than failing or waiting on the load, and reads the
 document as absent, and `spaceDeleted()` on the document tells the handler why
-([events.md §5](../specs/server-side-execution/events.md#5-failure-semantics)).
+([events.md §5](../history/specs/server-side-execution/v2/events.md#5-failure-semantics)).
 
 A runtime with no memory server it can ask about the space returns `undefined`
 from both, and a handler is not run again: there is no answer to wait for. Such
@@ -461,7 +461,7 @@ allocation record yet is a speculative echo of the serving runtime's run, and
 withdraws instead of running again; a client's reactive computation is run
 again a bounded number of times. So on a client, `spaceOf(target)` returns the
 new space's DID only once the record has arrived. See
-[client speculation](../specs/server-side-execution/speculation.md).
+[client speculation](../history/specs/server-side-execution/v2/speculation.md).
 
 The DID carries no label. A space's DID is an address rather than a principal,
 and a stored reference to a cell in another space already records that space's
@@ -491,6 +491,6 @@ not enforce the list.
 
 A `{ deleteSpace: cell }` step deletes the space `cell`'s value lives in, so
 that `spaceDeleted(target)` returns `true` for it in the steps after
-([the step format](../specs/PATTERN_TESTING_SPEC.md#test-step-format-discriminated-union)).
+([the step format](../history/specs/PATTERN_TESTING_SPEC.md#test-step-format-discriminated-union)).
 [The test's space and its access list](../common/workflows/pattern-testing.md#the-tests-space-and-its-access-list)
 says how a participant declares its level.

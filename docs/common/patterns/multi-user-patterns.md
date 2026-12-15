@@ -225,7 +225,7 @@ without a label, so a picture copied another way may be someone else's.
 The copy itself carries no claim: only a live `<cf-profile-badge>` checks the
 face it draws.
 See
-the [shared-profile roster guide](../../specs/shared-profile-rosters.md);
+the [shared-profile roster guide](../../history/specs/shared-profile-rosters.md);
 canonical live-link demo:
 `patterns/examples/profile-roster-live-demo/profile-roster-live-demo.tsx`;
 worked examples: `patterns/examples/profile-group-chat/main.tsx`,
@@ -999,7 +999,7 @@ Under server execution one runtime derives for every viewer. A computed that
 reads user-scoped state, such as the viewer's profile, runs once for each user
 who demands it, one that reads session-scoped state runs once for each such
 session, and so does everything downstream of either
-([cell scopes](../../specs/server-side-execution/scopes.md), §2). Two sessions
+([cell scopes](../../history/specs/server-side-execution/v2/scopes.md), §2). Two sessions
 of one user share that user's instance and have separate session instances. The
 runtime learns what a node reads by running it, so nothing in the source says
 which derivations fan out, and a client runtime, which derives only its own

@@ -152,14 +152,14 @@ provide, the document says so, under the heading "Prerequisites".
   the shell, or a separate application embedding the runtime.
 - **Reviewed surface.** The part of a rendering whose gestures the runtime
   admits as the person's own act (`TrustedActionWrite`, in [the CFC authoring
-  contract](../ts-transformer/cfc_authoring_contract.md)).
+  contract](../../history/specs/ts-transformer/cfc_authoring_contract.md)).
 
 ## Decisions
 
 1. **A conversation lives in a social space**, as that space's chat (decision
    7). A container shows a room by linking to it, never by copying it. A link
    carries its target's label across the space boundary, and copied bytes do not
-   ([cross-space integrity](../cfc-cross-space-integrity.md), §1).
+   ([cross-space integrity](../../history/specs/cfc-cross-space-integrity.md), §1).
 2. **Membership is the room space's.** Its access list decides who can read and
    write, and its root lists the profiles its participants contributed, which
    for a room in a space of its own is the room itself. The room keeps no
@@ -211,7 +211,7 @@ offers two halves of that:
 - **Its participants**, the profiles its root lists (`participants`, which a
   pattern in the space reads through `wish({ query: "#default" })`), name
   people, but each entry is a claim: any participant can add any profile, by
-  joining the space ([shared-profile rosters](../shared-profile-rosters.md)). A
+  joining the space ([shared-profile rosters](../../history/specs/shared-profile-rosters.md)). A
   room in a space of its own is that root, and keeps them itself.
 
 A **member set**, each principal the access list names with the participants
@@ -260,7 +260,7 @@ names the ones it needs, and they are gathered here:
 - **Creating a private space from a pattern.** `Factory.inSpace()` creates a
   space with a random DID whose genesis document grants only its creator
   (`{ [creator]: "OWNER" }`), or the grants `inSpace(name, { grants })` names
-  as well ([random space identities](../random-space-identities.md)).
+  as well ([random space identities](../../history/specs/random-space-identities.md)).
 - **Delivering a notice.** A room is offered to its recipient through the share
   inbox their profile points at when the request that creates it names their
   profile, as a group picked from the manager's people does. A member whose

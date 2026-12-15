@@ -52,7 +52,7 @@ header, and a piece renderer around the runtime:
   `/{spaceName}/{pieceIdOrSlug}` a specific piece; `/.embed/...` the same
   without shell chrome. Navigation is an event (`cf-navigate`) kept in sync
   with browser history, and `navigateTo()` from Chapter 5 bottoms out here.
-  [Common Fabric URLs](../specs/fabric-urls.md) describes a possible future ASP,
+  [Common Fabric URLs](../history/specs/fabric-urls.md) describes a possible future ASP,
   namespace, registered-name, DID, and presentation contract. No deployment is
   planned; this route behavior remains authoritative.
 - **Rendering.** To show a piece, the shell asks the runtime for the

@@ -46,7 +46,7 @@ at most `maxOpenWindows` windows; it states `keepsHistory`,
 `proposedTimeMaxAgeNsec`, `proposedTimeMaxLeadNsec`, and
 `recentActivityWindowNsec` for the policy's shape, and reads none of them. Each
 duration is a
-[`FabricDurationNsec`](../space-model-formal-spec/1-fabric-values.md): an exact
+[`FabricDurationNsec`](../../history/specs/space-model-formal-spec/1-fabric-values.md): an exact
 count of nanoseconds, held as a `bigint`.
 
 ## Stated correctly

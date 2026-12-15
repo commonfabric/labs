@@ -5,9 +5,10 @@
 # CLAUDE.md), which requires a workflow on the branch to build and publish
 # what it runs. A run is deployable when it succeeds: `build` made the
 # binary, `test` ran the shell and harness against the native server, and
-# `publish` attested the binary's provenance. infra's
-# releases/watershed.json selects one run and the binary's SHA-256, and
-# ansible/playbooks/compiled_row_release.yml there installs it.
+# `publish` attested the binary's provenance. `notify` then wakes infra's
+# .github/workflows/watershed.yml, which selects the run in
+# releases/watershed.json and installs it with
+# ansible/playbooks/compiled_row_release.yml.
 name: Compiled row publish
 
 on:
@@ -146,3 +147,27 @@ jobs:
               '{labs: {repository: "https://github.com/commonfabric/labs", ref: "refs/heads/compiled-row/v2", sha: $sha, run_id: ($run | tonumber), binary_sha256: $sha256}}'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Wakes infra's Roll watershed with this run, which it checks again before
+  # selecting and installing the build.
+  notify:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Create an infra-only dispatch token
+        id: token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RAPIDS_APP_ID }}
+          private-key: ${{ secrets.RAPIDS_APP_PRIVATE_KEY }}
+          owner: commonfabric
+          repositories: infra
+          permission-actions: write
+
+      - name: Roll watershed
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          gh api --method POST repos/commonfabric/infra/actions/workflows/watershed.yml/dispatches \
+            -f ref=main -f "inputs[run_id]=$GITHUB_RUN_ID"

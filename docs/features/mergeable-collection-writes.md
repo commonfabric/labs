@@ -192,7 +192,7 @@ The same machinery carries three mergeable ops. `append` is described below;
   still conflict-and-retry (see "Danger" below). This is narrower than the
   earlier path-level exclusion, which dropped any read overlapping the array path
   including the handler's. This drop sits alongside the conflict-granularity work
-  (`docs/specs/memory-v2/08-conflict-granularity.md`), which separately keeps a
+  (`docs/history/specs/memory-v2/08-conflict-granularity.md`), which separately keeps a
   read marked `excludeReadFromConflict` (an `asCell` reference resolution) and a
   runtime-internal read of a document's `["cfc"]` envelope out of the conflict
   set; the three exclusions are independent `continue`s in the same loop. The
@@ -438,7 +438,7 @@ first, since the op carries only the delta.
   Two marks reach this. The client speculation overlay's seal takes it because
   an entry's operations are layered above a confirmed value that moves under
   them, and its read set is what the entry's retirement floor is built from
-  (`docs/specs/server-side-execution/speculation.md` §1). Effect-completion
+  (`docs/history/specs/server-side-execution/v2/speculation.md` §1). Effect-completion
   writebacks under the serving posture take it through
   `markAuthoritativeWrites`, and they can hold an intent — llm-dialog's marked
   update pushes onto the message list. Their commit carries `basisSeq` of NOW

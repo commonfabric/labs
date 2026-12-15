@@ -9,9 +9,10 @@ This document is the contract for that: how a client sends a verb, the
 authority it needs, where the verb runs, what comes back, and what still happens
 on the client.
 
-A source update carries module-update authority, which
-[`module-loading.md`](../specs/module-loading.md) requires to be published from
-an owned setup transaction that commits to storage itself. A serving wave's
+A source update publishes module-update authority from an owned setup
+transaction that commits to storage itself. See the
+[archived module design](../history/specs/module-loading.md) for background.
+A serving wave's
 acceptance is withdrawable until the wave commits, so the served `setsrc` verb
 does not seal its setup transaction into the wave: the transaction commits
 directly to the store, as one of the serving loop's own commits made outside the
@@ -21,7 +22,7 @@ registers from that verdict. `cf piece setsrc` requests the verb;
 setsrc --check` stays in the client's process, since it issues no
 storage writes. Its normal storage reads can still demand materialization by the
 serving runtime, and a check does not freeze the space
-([`module-loading.md`](../specs/module-loading.md)).
+([`module-loading.md`](../history/specs/module-loading.md)).
 
 The verbs run only when `EXPERIMENTAL_SERVER_EXECUTION` selects the ON arm
 ([`EXPERIMENTAL_OPTIONS.md`](../development/EXPERIMENTAL_OPTIONS.md#serverexecution)).
@@ -33,7 +34,7 @@ advertise `patternLifecycle`, and `cf` performs each verb in its own process.
 
 A client sends a verb as a `pattern.lifecycle` request on its memory session on
 the space
-([`04-protocol.md` §4.3.10](../specs/memory-v2/04-protocol.md#4310-patternlifecycle--run-a-pattern-lifecycle-verb)),
+([`04-protocol.md` §4.3.10](../history/specs/memory-v2/04-protocol.md#4310-patternlifecycle--run-a-pattern-lifecycle-verb)),
 which a memory server takes while it advertises the `patternLifecycle` hello
 flag. The session reaches the process that serves the space: a deployment that
 runs several toolshed processes routes each space's memory WebSocket, by its
@@ -355,7 +356,7 @@ The served `follow` verb makes the `repoint` that `cf piece follow` makes off
 the flag (`PieceController.changeSource`): it points the piece at the origin,
 adopts what the origin serves now, and records the origin with the revision, so
 the piece follows each later release from then on
-([`piece-source-lifecycle.md`](../specs/piece-source-lifecycle.md)). It runs
+([`piece-source-lifecycle.md`](../history/specs/piece-source-lifecycle.md)). It runs
 over two cycles of the serving loop, as `setsrc` runs an upload ahead of its
 update. In the first, the handler's `follow-prepare` verb resolves the origin
 against the host serving the space, compiles the candidate into the space, and

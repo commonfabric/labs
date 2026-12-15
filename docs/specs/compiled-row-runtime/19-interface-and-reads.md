@@ -59,6 +59,9 @@ else.
   effects, its declared requirements, and its counts of work. A bound
   handler ([CORE-108](04-core-execution.md)) is not an export and is not
   described.
+  Under [LABEL-100](08-labels-and-policy.md#rulings-needed), tagged
+  field 5 carries the session identifier and dictionary entry for the
+  instance's existence label, in the format of CALL-28.
 - **READ-5.** `described` also carries, for each export, the description
   its author wrote, which the compiler takes from the comment on the
   declaration and stores in the plan's `debug` section
@@ -196,7 +199,7 @@ struct Export {
   ([LABEL-34](08-labels-and-policy.md#observations)). A session that may
   be shown every row the evaluation was given receives a `refusal` that
   names the bound and states its value, with the names of
-  [CALL-28](20-invocation-and-outcomes.md#what-an-outcome-holds). Any
+  [CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds). Any
   other session receives the uniform refusal.
 
 ## Failure modes this design rules out

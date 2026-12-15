@@ -127,6 +127,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("createdBy", "bytes"),
             ("createdAt", "int"),
             ("root", "bool"),
+            ("delegate?", "bytes"),
         ],
         10 => &[("position", "int"), ("timeMs", "int")],
         11 => &[
@@ -334,6 +335,7 @@ pub(super) fn describe(
         }
     }
     Described {
+        existence: None,
         seq: 1,
         request_id,
         lineage: LINEAGE,
@@ -353,6 +355,7 @@ pub(super) fn required_role(verb: SpaceVerbId) -> Role {
 }
 
 pub(super) struct InstancePlan {
+    pub existence: commonfabric_core_kernel::Label,
     pub ui: Option<super::application::Ui>,
     pub hash: PlanHash,
     pub plan: commonfabric_core_ir::plan::ExecutablePlan,
@@ -401,14 +404,17 @@ impl Live {
         peer: &super::Peer,
         id: Id,
         branch: Option<u64>,
-    ) -> Option<commonfabric_core_store::instances::Instance> {
+    ) -> Option<(
+        commonfabric_core_store::instances::Instance,
+        commonfabric_core_kernel::Label,
+    )> {
         peer.read_access(self)?;
         if !self.core.live_instance(id) {
             return None;
         }
         let mut reader = self.reader.borrow_mut();
         let row = reader.read(|s| s.instance(id)).ok()??;
-        if let Some(class) = reader.read(|s| s.instance_label(id)).ok()? {
+        let existence = if let Some(class) = reader.read(|s| s.instance_label(id)).ok()? {
             let labels = reader
                 .read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))
                 .ok()?
@@ -431,10 +437,11 @@ impl Live {
             {
                 return None;
             }
-        } else if !peer.verified.admits_label(&Default::default()) {
-            return None;
-        }
-        Some(row)
+            label
+        } else {
+            Default::default()
+        };
+        Some((row, existence))
     }
 
     /// Inspects the current executable for routing. Reuse a verified engine plan
@@ -445,7 +452,7 @@ impl Live {
         id: [u8; 32],
         inspect: impl FnOnce(PlanHash, &ExecutablePlan) -> T,
     ) -> Option<T> {
-        let row = self.visible_instance(peer, Id::from_bytes(id), None)?;
+        let (row, _) = self.visible_instance(peer, Id::from_bytes(id), None)?;
         let bytes = self.core.executable_bytes(row.plan).ok()??;
         let decoded;
         let plan = if let Some(plan) = self
@@ -471,7 +478,7 @@ impl Live {
         branch: Option<u64>,
     ) -> Option<InstancePlan> {
         let id = Id::from_bytes(id);
-        let row = self.visible_instance(peer, id, branch)?;
+        let (row, existence) = self.visible_instance(peer, id, branch)?;
         let mut hash = row.plan;
         let mut lock = None;
         let mut bytes = None;
@@ -506,6 +513,7 @@ impl Live {
             lock = self.core.lineage_lock(row.lineage).ok().flatten();
         }
         Some(InstancePlan {
+            existence,
             ui: None,
             hash,
             plan,
@@ -1111,6 +1119,12 @@ impl Demand {
             }
             9 => {
                 for v in live.core.instances(actor).ok()? {
+                    if live
+                        .visible_instance(peer, v.instance_id, self.branch)
+                        .is_none()
+                    {
+                        continue;
+                    }
                     if branch
                         .as_ref()
                         .is_some_and(|b| v.created_at_position > b.base_batch)
@@ -1130,6 +1144,9 @@ impl Demand {
                             bytes(v.created_by.0),
                             int(v.created_at_position),
                             Some(Value::Bool(v.is_root)),
+                            v.delegate
+                                .filter(|_| v.created_by == actor)
+                                .and_then(|p| bytes(p.0)),
                         ],
                     );
                 }

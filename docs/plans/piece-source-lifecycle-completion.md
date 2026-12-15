@@ -1,7 +1,7 @@
 # Finishing the piece source lifecycle
 
 **Status:** proposed. Nothing here is built. This is a comparison of
-[`../specs/piece-source-lifecycle.md`](../specs/piece-source-lifecycle.md)
+[`../history/specs/piece-source-lifecycle.md`](../history/specs/piece-source-lifecycle.md)
 against the repository as of `8991acc2a8` (2026-08-28), and a build order for
 the remainder.
 
@@ -212,7 +212,7 @@ Track B   B1                    how a learned route persists
 Everything additive, so that A2 has somewhere to put the manifest.
 
 - Implement `getExecutableRuntimeFingerprint()` as
-  [`module-loading.md`](../specs/module-loading.md) defines it, and make
+  [`module-loading.md`](../history/specs/module-loading.md) defines it, and make
   an unavailable production fingerprint an error rather than a fall back
   to the empty value. The empty fingerprint stays only as the canonical
   interpretation of source documents published before this.
@@ -387,7 +387,7 @@ host-qualified fabric origin.
 **Asking for a change in words** — a menu item on a piece that takes a
 description, runs an agent session to author the update, and publishes it
 — is specified in full by
-[hosted pattern authoring](../specs/hosted-pattern-authoring.md), with its
+[hosted pattern authoring](../history/specs/hosted-pattern-authoring.md), with its
 own build order in [the matching plan](hosted-pattern-authoring.md). That
 spec owns the **Request a change** menu item, the `cf piece change` and
 `cf space create` commands, the server-hosted session, and a publication
@@ -402,16 +402,16 @@ else in this plan blocks it.
 
 ## Related
 
-- [`../specs/piece-source-lifecycle.md`](../specs/piece-source-lifecycle.md)
-  — the design of record.
-- [`../specs/module-loading.md`](../specs/module-loading.md) — the
+- [`../history/specs/piece-source-lifecycle.md`](../history/specs/piece-source-lifecycle.md)
+  — the archived design.
+- [`../history/specs/module-loading.md`](../history/specs/module-loading.md) — the
   fingerprint and digest definitions A1 implements.
-- [`../specs/pattern-update-testing.md`](../specs/pattern-update-testing.md)
+- [`../history/specs/pattern-update-testing.md`](../history/specs/pattern-update-testing.md)
   — the release gate whose existence is why a `system:` candidate is
   adopted as it stands.
-- [`../specs/pattern-imports/pattern-updates.md`](../specs/pattern-imports/pattern-updates.md)
+- [`../history/specs/pattern-imports/pattern-updates.md`](../history/specs/pattern-imports/pattern-updates.md)
   — the narrower same-toolshed mechanism this lifecycle absorbed.
-- [`../specs/hosted-pattern-authoring.md`](../specs/hosted-pattern-authoring.md)
+- [`../history/specs/hosted-pattern-authoring.md`](../history/specs/hosted-pattern-authoring.md)
   and [`hosted-pattern-authoring.md`](hosted-pattern-authoring.md) — asking
   for a change in words, and publishing what an agent authors through this
   lifecycle. A2 gates it.

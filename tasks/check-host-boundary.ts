@@ -18,6 +18,7 @@ const crates = [
   "store",
   "exec",
   "abi",
+  "protocol",
   "wasm",
   "server",
 ];
@@ -47,7 +48,7 @@ const commonRules = [
 // The verifier, evaluator and scalar ABI projection work with instructions
 // directly. Hosts receive handles and must leave function bodies to the core.
 const host =
-  /^runtime\/(?:row-client|(?:lib-)?shell\/src\/row|core\/(?:server|wasm|abi\/src\/browser))\//;
+  /^runtime\/(?:row-client|(?:lib-)?shell\/src\/row|core\/(?:server|wasm|protocol|abi\/src\/browser))\//;
 const hostRules = [
   ...commonRules,
   /(?:interpret|evaluate|execute)_?plan\b|\bssa\b/i,

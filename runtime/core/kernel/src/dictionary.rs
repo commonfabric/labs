@@ -106,6 +106,7 @@ pub struct LabelDictionary {
     labels: Vec<Arc<LabelClass>>,
     ids: DictionaryMap<Arc<LabelClass>, LabelId>,
     exchange_units: ExchangeUnits,
+    policies: Vec<crate::ModulePolicy>,
     position: MemoPosition,
     joins: DictionaryMap<(LabelId, LabelId), LabelId>,
     writes: DictionaryMap<(LabelId, LabelId), bool>,
@@ -137,6 +138,7 @@ impl LabelDictionary {
                 },
             )]),
             exchange_units: ExchangeUnits::new(),
+            policies: Vec::new(),
             position: MemoPosition::default(),
             joins: DictionaryMap::new(),
             writes: DictionaryMap::new(),
@@ -244,6 +246,56 @@ impl LabelDictionary {
         Ok(joined)
     }
 
+    /// Replaces the authenticated policy snapshot and invalidates its dependent decisions.
+    pub fn install_exchange(&mut self, records: Vec<crate::ModulePolicy>) {
+        if self.policies != records {
+            self.policies = records;
+            self.writes.clear();
+            self.access.clear();
+        }
+    }
+
+    /// Adds a value-bound record to a stored result without persisting any exchange.
+    pub fn stamp(
+        &mut self,
+        value: &TimedLabel,
+        inputs: &[TimedLabel],
+        operation: &crate::Operation,
+    ) -> Result<TimedLabel, KernelFault> {
+        let value = self.resolve(value)?;
+        let inputs = inputs
+            .iter()
+            .map(|input| self.resolve(input))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.intern(value.transformed(&inputs, operation))
+    }
+
+    /// Resolves intrinsic releases on the exact result before any further derivation.
+    pub fn transformed(
+        &mut self,
+        value: &TimedLabel,
+        inputs: &[TimedLabel],
+        operation: &crate::Operation,
+    ) -> Result<TimedLabel, KernelFault> {
+        let stamped = self.stamp(value, inputs, operation)?;
+        match self.resolve(&stamped)?.exchange(&self.policies, &[]) {
+            Some(std::borrow::Cow::Owned(label)) => self.intern(label),
+            _ => Ok(stamped),
+        }
+    }
+
+    fn writer_fit(
+        &self,
+        source: &TimedLabel,
+        destination: &TimedLabel,
+    ) -> Result<bool, KernelFault> {
+        let target = self.resolve(destination)?;
+        Ok(self
+            .resolve(source)?
+            .exchange(&self.policies, &[])
+            .is_some_and(|s| s.fits(target)))
+    }
+
     /// Computes the pinned confidentiality writer-fit decision.
     pub fn can_write_ids(
         &mut self,
@@ -251,13 +303,13 @@ impl LabelDictionary {
         destination: &TimedLabel,
     ) -> Result<bool, KernelFault> {
         if source.resolved.is_some() || destination.resolved.is_some() {
-            return Ok(self.resolve(source)?.fits(self.resolve(destination)?));
+            return self.writer_fit(source, destination);
         }
         let key = (source.class_id, destination.class_id);
         if let Some(&fits) = self.writes.get(&key) {
             return Ok(fits);
         }
-        let fits = self.resolve(source)?.fits(self.resolve(destination)?);
+        let fits = self.writer_fit(source, destination)?;
         self.writes.insert(key, fits);
         Ok(fits)
     }
@@ -268,12 +320,9 @@ impl LabelDictionary {
         left: &TimedLabel,
         right: &TimedLabel,
     ) -> Result<bool, KernelFault> {
-        let same_integrity = self.resolve(left)?.integrity() == self.resolve(right)?.integrity();
-        Ok(
-            same_integrity
-                && self.can_write_ids(left, right)?
-                && self.can_write_ids(right, left)?,
-        )
+        let left = self.resolve(left)?;
+        let right = self.resolve(right)?;
+        Ok(left.integrity() == right.integrity() && left.confidentiality_equivalent(right))
     }
 
     /// Checks a write's integrity floor at the current policy and grant position.
@@ -306,6 +355,12 @@ impl LabelDictionary {
     ) -> Result<bool, KernelFault> {
         let class = self.get(label.class_id)?;
         self.check_clearance_position(clearance)?;
+        let resolved = label.resolved.as_deref().unwrap_or(&class.0);
+        if resolved.has_module_policy() {
+            return Ok(resolved
+                .exchange(&self.policies, &clearance.requirements.facts)
+                .is_some_and(|v| clearance.allows_with_value_digest(&v, value_digest)));
+        }
         // The same label ID can describe values with different digests.
         if label.resolved.is_some() || clearance.uses_trust_closure() || value_digest.is_some() {
             return Ok(clearance.allows_with_value_digest(

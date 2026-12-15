@@ -8,9 +8,9 @@ absent costs 263 ms with it present, and a client that waits on nothing the
 server computes is still paced by the server through the latency of each
 message
 ([the 2026-10-11 record](../history/development/performance/2026-10-11-server-execution-send-wait-and-session-fan-out.md)).
-[`serving-loop.md`](../specs/server-side-execution/serving-loop.md) §1 draws
+[`serving-loop.md`](../history/specs/server-side-execution/v2/serving-loop.md) §1 draws
 the `ExecutorHost` inside the toolshed process and leaves its thread unsaid;
-[the README](../specs/server-side-execution/README.md) §3.8 asks for per-space
+[the README](../history/specs/server-side-execution/v2/README.md) §3.8 asks for per-space
 budgets, and the one that exists is the 100 ms flush deadline, a timer that
 cannot cut a synchronous action.
 
@@ -79,7 +79,7 @@ sink is handed that number. The served-ACL-change commit crosses the same way,
 as the list of changes it applies; the main thread rebuilds the function from
 the list. A foreign batch and a change to another space's list leave the worker
 for that space's owner over the worker's own routed session
-([owner routing](../specs/server-side-execution/serving-loop.md#2-the-lease-single-deriver-operationally), on by default), and only the
+([owner routing](../history/specs/server-side-execution/v2/serving-loop.md#2-the-lease-single-deriver-operationally), on by default), and only the
 home batch and the home's changes cross the port; a host given no route sends
 them across the port with the home's.
 
@@ -277,7 +277,7 @@ the store connections the thread recorded and left open (`serving-loop.md` §2,
 
 `ServingWorkerPool` (`serving-worker-host.ts`) is the main thread's side of
 all of the above for several workers, and
-[`serving-loop.md`](../specs/server-side-execution/serving-loop.md) §1,
+[`serving-loop.md`](../history/specs/server-side-execution/v2/serving-loop.md) §1,
 "Workers", is its normative statement. What it adds to one worker's
 crossings:
 

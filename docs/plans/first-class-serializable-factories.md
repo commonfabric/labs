@@ -2,11 +2,9 @@
 
 Status: Not started
 
-This plan implements
-[First-Class Serializable Factories](../specs/pattern-construction/node-factory-shipping.md).
-Read that specification first: it defines the behavior and invariants; this
-document defines the implementation sequence. If the two disagree, update the
-plan or stop for a design decision rather than changing the contract implicitly.
+This plan sequences the work proposed in
+[First-Class Serializable Factories](../history/specs/pattern-construction/node-factory-shipping.md).
+The archived design records the assumptions behind the plan.
 
 The work is independent of graph snapshots and the reactive-interpreter
 migration. In particular, Stage 0 copies or reimplements only the generic
@@ -374,13 +372,10 @@ Expected files and tests:
 
 ### WP1.8 — Update the live Fabric protocol documentation
 
-- [ ] Update `docs/specs/space-model-formal-spec/1-fabric-values.md` when the
-  callable Fabric arm lands.
-- [ ] Update `docs/specs/space-model-formal-spec/3-json-encoding.md` with the
-  exact `Factory@1` tag, validated state, and inert context-free decode.
-- [ ] Pin `Factory@1` to the existing codec-instance byte arm in
-  `docs/specs/space-model-formal-spec/2-hash-byte-format.md`; do not invent a
-  factory-specific hash encoding.
+- [ ] Document the callable Fabric arm in the data model package, including
+  the exact `Factory@1` tag, validated state and inert context-free decode.
+- [ ] Pin `Factory@1` to the existing codec-instance byte arm described in
+  the [archived hash format](../history/specs/space-model-formal-spec/2-hash-byte-format.md).
 - [ ] Keep the proposal's status accurate for the still-unimplemented dynamic
   invocation and closure stages.
 
@@ -993,10 +988,7 @@ alone authorizes deleting readers for durable values.
 - [ ] Update live transformer behavior/inventory docs and
   `base/ts-transformers/docs/array-method-callback-pipeline.md` so they show
   bound factories rather than sibling params.
-- [ ] Reconcile `docs/specs/sandboxing/SES_SANDBOXING_SPEC.md`,
-  `docs/specs/ts-transformer/ts_transformers_current_behavior_spec.md`,
-  `docs/specs/ts-transformer/ts_transformers_type_driven_behavior_inventory.md`,
-  `docs/specs/ts-transformer/ts_transformers_design_deltas.md`, and
+- [ ] Reconcile `docs/specs/sandboxing/SES_SANDBOXING_SPEC.md` and
   `base/ts-transformers/docs/derive-to-lift-design.md` with the shipped
   closure and factory-call behavior.
 - [ ] Update `docs/specs/fuse-filesystem/2-path-scheme.md` and
@@ -1007,10 +999,9 @@ alone authorizes deleting readers for durable values.
 - [ ] Document that `.curry` is not public API and that closure params never
   merge with public input.
 - [ ] Update component/pattern examples whose tool construction changed.
-- [ ] Reconcile the high-level checklist in
-  `docs/specs/pattern-construction/rollout-plan.md`.
-- [ ] Mark the source specification implemented if all completion criteria are
-  met.
+- [ ] Record completion against this plan's criteria, using the
+  [archived rollout checklist](../history/specs/pattern-construction/rollout-plan.md)
+  for context.
 - [ ] Move this completed plan to `docs/history/plans/` with the required
   historical metadata in the final implementation change.
 

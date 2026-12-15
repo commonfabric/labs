@@ -644,6 +644,9 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));`;
           "init",
         );
         expect(saved.value.result.kind).toBe("refused");
+        // IDENT-26: an acts-for session with a non-public read bound cannot
+        // write space-visible ~space/instances entries (unbounded acts-for
+        // instantiation is verified in the first step above).
         expect(
           (await client.callTool(
             "instantiate",
@@ -655,7 +658,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));`;
             "create",
             1,
           )).status,
-        ).toBe("committed");
+        ).toBe("rejected");
         await expect(client.callTool("delete", {}, "create", 2)).rejects
           .toThrow(
             "Unknown row verb",

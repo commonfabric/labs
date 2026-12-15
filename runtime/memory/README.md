@@ -4,9 +4,10 @@ The durable store and wire protocol behind Common Fabric spaces. A space is a
 data repository named by a DID; the runtime reads and writes it through this
 package, and the server that owns the SQLite file on disk lives here too.
 
-The behavior below is specified in full in
-[`docs/specs/memory-v2/`](../../docs/specs/memory-v2/README.md). This document
-is a map of the package, not a substitute for the specification.
+This document maps the Memory v2 package. The
+[archived design](../../docs/history/specs/memory-v2/README.md) records its
+protocol. For the compiled row store see
+[Store and commit](../../docs/specs/compiled-row-runtime/06-store-and-commit.md).
 
 ## Data model
 
@@ -19,7 +20,7 @@ convention.
 
 A document's payload is a `FabricValue`, which crosses this package's boundary
 as `fvj1:` text
-([`3-json-encoding.md`](../../docs/specs/space-model-formal-spec/3-json-encoding.md)):
+([`3-json-encoding.md`](../../docs/history/specs/space-model-formal-spec/3-json-encoding.md)):
 `encodeMemoryBoundary()` in `v2.ts` writes one through `jsonFromFabricValue()`,
 and `decodeMemoryBoundary()` reads one back with a `NullLiveEnvironment`, so no
 cell is decoded at this boundary.
@@ -57,7 +58,7 @@ against the space's current state. If a document the transaction read has moved
 on, the commit is rejected as a conflict and the client retries against the
 newer state. Conflict granularity is refined for patches, so two writers
 touching disjoint parts of one document do not conflict — see
-[`08-conflict-granularity.md`](../../docs/specs/memory-v2/08-conflict-granularity.md).
+[`08-conflict-granularity.md`](../../docs/history/specs/memory-v2/08-conflict-granularity.md).
 
 Preconditions cover what the read set cannot express on its own: that an earlier
 commit from the same session has landed, that an entity is absent, or that an
@@ -71,7 +72,7 @@ server refuses session admission without it, and the client refuses a server
 that does not enforce it. Existing incompatible tabs need a reload and CLI
 checkouts need an update. Backend replacement must disconnect existing sockets
 so they pass through admission again; document contents do not need migration.
-The [protocol specification](../../docs/specs/memory-v2/04-protocol.md)
+The [protocol specification](../../docs/history/specs/memory-v2/04-protocol.md)
 describes the terminal refusal and its reconnect behavior.
 
 ## Client authentication and reconnect
@@ -109,7 +110,7 @@ assembles forwarded application bodies at the endpoint, validates their routing
 headers against decoded content, and sends responses through a callback-driven
 bounded queue. The router forwards private responses without parsing their
 application bodies. The
-[Mode A specification](../../docs/specs/memory-v2/routed-mode-a.md#private-transport-version-and-streaming-records)
+[Mode A specification](../../docs/history/specs/memory-v2/routed-mode-a.md#private-transport-version-and-streaming-records)
 defines framing, public streaming negotiation and compatibility. Public upload
 credits bound browser sends by router-accepted record bytes. The router
 assembles admission controls before validating them; ordinary application bodies
@@ -183,7 +184,7 @@ server compacts acknowledgment revision documents at the connection's send
 boundary, including replay results, and the client expands them before resolving
 the commit. Each message has its own 16 MiB referenced-metadata expansion
 budget. The
-[commit encoding contract](../../docs/specs/memory-v2/04-protocol.md#negotiated-commit-metadata-encoding)
+[commit encoding contract](../../docs/history/specs/memory-v2/04-protocol.md#negotiated-commit-metadata-encoding)
 defines the positions and expansion budget.
 
 The toolshed bounds request-driven output with a high mark and a low mark on
@@ -216,7 +217,7 @@ clients apply to sends and receives until the connection changes. An omitted
 hello field retains the 150,000 default. Disabling quotas retains byte and depth
 bounds, unambiguous JSON validation, authorization, ownership fencing and replay
 checks. The
-[Mode A specification](../../docs/specs/memory-v2/routed-mode-a.md#toolshed-deployment-inputs)
+[Mode A specification](../../docs/history/specs/memory-v2/routed-mode-a.md#toolshed-deployment-inputs)
 describes deployment configuration and validation.
 
 The host's `context-closed` audit retains the first socket failure. An

@@ -554,10 +554,13 @@ deno task run -- --model-provider openai-codex --prompt "List the available view
 ```
 
 - `--fabric-space` (`CF_HARNESS_FABRIC_SPACE`) takes
-  `cf://AUTHORITY/SPACE_DID/TARGET`, where the target is a permanent instance
-  ID, a bound name, `~root`, or `~space`. The authority supplies the server.
-  Omit `--fabric-api-url` and unset `CF_HARNESS_FABRIC_API_URL`. The transport
-  uses HTTPS, or HTTP on loopback with an explicit development port.
+  [a row address](../../docs/specs/compiled-row-runtime/18-addresses.md#the-form)
+  such as
+  `cf://bakery.example/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/~root`.
+  The authority names the server. The path gives the space DID and a target,
+  which can be a permanent instance ID, a bound name, `~root`, or `~space`. Omit
+  `--fabric-api-url` and unset `CF_HARNESS_FABRIC_API_URL`. The transport uses
+  HTTPS, or HTTP on loopback with an explicit development port.
 - `--fabric-deployment` (`CF_HARNESS_FABRIC_DEPLOYMENT`) pins the DID that signs
   the server description at `/.well-known/cf-server`. Failure to verify that
   description ends the run before the model starts.

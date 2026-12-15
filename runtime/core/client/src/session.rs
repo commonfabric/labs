@@ -2,14 +2,16 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use commonfabric_core_abi::session::{self, ClientKind, Control, Further, Limits, Open, Routing};
 use commonfabric_core_address::Authority;
 use commonfabric_core_identity::{
     Delegation, MlDsa65Did, ReadDelegation, Scope, SigningKey, verify_chain,
     verify_principal_signature,
 };
-use commonfabric_core_server::{
-    auth::PROTOCOL,
+use commonfabric_core_protocol::session::{
+    self, ClientKind, Control, Further, Limits, Open, Routing,
+};
+use commonfabric_core_protocol::{
+    lifecycle::{PROTOCOL, WRITE_BOUND},
     lifecycle::{description_bytes, open_bytes, renew_bytes, welcome_bytes},
     protocol::{Refusal, ServerMessage},
 };
@@ -509,7 +511,7 @@ impl Client {
                 Refusal::Limit { limit, value } => json!({
                     "status":"refused",
                     "class":"budget",
-                    "detail":commonfabric_core_server::protocol::call::Detail::Limit { limit, value },
+                    "detail":commonfabric_core_protocol::outcome::Detail::Limit { limit, value },
                 }),
                 Refusal::Refused => json!({"status":"refused"}),
             };
@@ -597,8 +599,12 @@ impl Opening {
         let client_nonce = random()?;
         let open = Control::Open(Open {
             kind: ClientKind::Row,
-            understands: vec!["base".into()],
-            requires: vec!["base".into()],
+            understands: vec!["base".into(), WRITE_BOUND.into()],
+            requires: if actor.acts_for && actor.scope.reads.is_some() {
+                vec!["base".into(), WRITE_BOUND.into()]
+            } else {
+                vec!["base".into()]
+            },
             client_nonce,
             signing_key: key.did().to_string(),
             signature: key.try_sign(&open_bytes(&nonce, identity, host))?.to_vec(),
@@ -831,6 +837,7 @@ impl Connection {
                 limits,
                 token,
                 server_signature,
+                ..
             })) => {
                 let opening = self.opening.as_mut().ok_or("Unexpected welcome")?;
                 let proof = opening.proof.take().ok_or("Missing challenge")?;

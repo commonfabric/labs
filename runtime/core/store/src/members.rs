@@ -16,12 +16,7 @@ use crate::{
     space::Surface,
 };
 
-/// The empty key names everyone. Every principal key has exactly 32 bytes.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub enum Subject {
-    Principal(PrincipalId),
-    Everyone,
-}
+pub use crate::schema::admin::Subject;
 
 impl Subject {
     fn key(&self) -> &[u8] {
@@ -42,16 +37,7 @@ impl Subject {
     }
 }
 
-/// Durable codes in increasing order of authority (SPACE-10).
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum Role {
-    /// RULING-PENDING(SPACE-10). Admission as a sender requires `sender_role`.
-    Sender = 0,
-    Reader = 1,
-    Writer = 2,
-    Owner = 3,
-}
+pub use crate::schema::admin::Role;
 
 impl Role {
     pub(crate) fn decode(value: u8) -> Result<Self> {

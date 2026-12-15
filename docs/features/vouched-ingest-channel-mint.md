@@ -91,7 +91,7 @@ the ingest path adds an **explicit carve-out**: the step also proceeds when the
 tx carries an ingest stamp ("run prepare to mint provenance even when
 enforcement is disabled"). The step runs inside `commit()` as well as at
 `Runtime.prepareTxForCommit` (see
-[CFC commit preparation](../specs/cfc-commit-preparation.md)), so the mint
+[CFC commit preparation](../history/specs/cfc-commit-preparation.md)), so the mint
 reaches an ingest commit either way. Documented and pinned with a test that
 breaks if the early-return moves.
 

@@ -3,14 +3,9 @@ import { assertEquals } from "@std/assert";
 import { CFC_TRANSFORMER_STAGE_NAMES } from "../src/cf-pipeline.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
-// The current-behavior spec (descriptive: code wins on conflict) restates a
-// small number of enumerable facts whose canonical source is a constant in
-// this package. Those restatements are the highest-rot content in the spec
-// (see docs/development/skill-authoring.md: "make load-bearing facts
-// testable"). This suite pins the restatements to their sources so drift
-// fails CI instead of misleading the next reader.
+// The archived stage list pins the pipeline order of the CTS transformer.
 const BEHAVIOR_SPEC_URL = new URL(
-  "../../../docs/specs/ts-transformer/ts_transformers_current_behavior_spec.md",
+  "../../../docs/history/specs/ts-transformer/ts_transformers_current_behavior_spec.md",
   import.meta.url,
 );
 const ARRAY_METHOD_PIPELINE_URL = new URL(
@@ -53,11 +48,9 @@ describe("current-behavior spec stays in sync with canonical constants", () => {
       specStages,
       [...CFC_TRANSFORMER_STAGE_NAMES],
       [
-        "docs/specs/ts-transformer/ts_transformers_current_behavior_spec.md §3",
+        "docs/history/specs/ts-transformer/ts_transformers_current_behavior_spec.md §3",
         "no longer matches CFC_TRANSFORMER_STAGES (src/cf-pipeline.ts).",
-        "The spec is descriptive: update its §3 ordered list to the constant's",
-        "current names and order, and describe the behavioral reason for the",
-        "change in the surrounding prose.",
+        "Check the stage order against the archived CTS pipeline.",
       ].join("\n"),
     );
   });

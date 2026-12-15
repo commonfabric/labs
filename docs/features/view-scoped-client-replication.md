@@ -61,7 +61,7 @@ when it has answered. `pullFromServer()` in `runtime/runner/src/served-read.ts`
 does that with a view of mode `read`. Its roots hold execution demand as any
 view's do. The planner walks nothing for it and selects nothing, and sends one
 plan marked `settled` once the serving loop owes nothing it knows of
-([protocol.md §3](../specs/server-side-execution/protocol.md#3-subscription-and-push)).
+([protocol.md §3](../history/specs/server-side-execution/v2/protocol.md#3-subscription-and-push)).
 A `read` view needs a server that accepts that mode, and no matching component
 contract, and it holds no handler observations. `pullFromServer()` returns
 `settled` once that plan arrives, and `unasked` from a server that refuses the
@@ -70,7 +70,7 @@ mode or has no view protocol.
 A space can be left with no serving loop that will start for the view, as one
 whose serving worker reached its heap limit is. The server then marks every
 plan of a view on the space `unserved`, with the reason
-([protocol.md §3](../specs/server-side-execution/protocol.md#3-subscription-and-push)),
+([protocol.md §3](../history/specs/server-side-execution/v2/protocol.md#3-subscription-and-push)),
 in the plan the registration returns or in a later plan-only frame, and
 `pullFromServer()` returns `unserved` with it rather than wait for a plan that
 will never be marked `settled`. What the client reads then is what the store
@@ -351,4 +351,4 @@ local dynamic child-pattern materialization to server-provided roots. Cycles and
 inputs from unproven producers can therefore wait for the server. Eligibility
 generations are not a claim that every value is current at a particular
 sequence; durable reconciliation remains governed by the
-[speculation protocol](../specs/server-side-execution/speculation.md).
+[speculation protocol](../history/specs/server-side-execution/v2/speculation.md).

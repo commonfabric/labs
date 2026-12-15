@@ -8,13 +8,17 @@ use serde::{Deserialize, Serialize};
 pub mod clearance;
 pub mod decisions;
 pub mod dictionary;
+mod exchange;
+pub use exchange::*;
 mod factored;
 pub mod flows;
 #[cfg(any(target_arch = "wasm32", test))]
 pub mod index;
+mod ingest;
 mod integrity;
 #[cfg(any(target_arch = "wasm32", test))]
 mod order;
+mod prompt_slot;
 pub mod ref_writes;
 pub mod succession;
 pub mod trusted;
@@ -27,9 +31,15 @@ pub use decisions::{
 pub use dictionary::{KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, TimedLabel};
 pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
+// RULING-PENDING(LABEL-102)
+pub use ingest::{IngestOrigin, IngestStamp, external_ingest_label};
 pub use integrity::{
     DerivedIntegrity, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
     PinnedSourcePattern, integrity_satisfies_floor,
+};
+// RULING-PENDING(LABEL-101)
+pub use prompt_slot::{
+    PromptSlotBound, PromptSlotInfluence, PromptSlotRole, verify_prompt_slot_bound,
 };
 
 /// Canonicalizes a set of label components under its derived order.
@@ -41,7 +51,7 @@ fn sort_unique<T: Ord>(values: &mut Vec<T>) {
     values.dedup();
 }
 
-/// Supported confidentiality and principal atoms from the pinned specification.
+/// Confidentiality atoms, principal facts and opaque client commitments.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(
     any(feature = "serde", test, not(target_arch = "wasm32")),
@@ -57,7 +67,19 @@ pub enum Atom {
     DisplayableToUser(String),
     Expires(u64),
     Ttl(u64),
-    Runtime { environment: RuntimeEnvironment },
+    ModulePolicy(Box<PolicyRef>),
+    SpaceReader {
+        space: [u8; 32],
+        principal: String,
+    },
+    CustodySeal,
+    Runtime {
+        environment: RuntimeEnvironment,
+    },
+    /// Opaque commitment supplied by the releasing host (CLIENT-89).
+    Redacted {
+        digest: [u8; 32],
+    },
 }
 
 /// Standard runtime principal environments from §4.1.2.
@@ -127,6 +149,7 @@ pub type Confidentiality = Vec<Clause>;
     serde(rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum IntegrityAtom {
+    TransformedBy(TransformedBy),
     PolicyCertified {
         policy_id: String,
         #[cfg_attr(
@@ -152,6 +175,8 @@ pub enum IntegrityAtom {
     RepresentsPrincipal {
         subject: String,
     },
+    /// RULING-PENDING(LABEL-101) Provenance for one prompt invocation.
+    PromptSlotInfluence(Box<PromptSlotInfluence>),
 }
 
 /// Trusted admission evidence for the exact bytes named by `value_digest`.
@@ -174,6 +199,20 @@ pub enum ExternalIngest {
     Fetch {
         kind: IngestKind,
         pinned_source: PinnedSource,
+        received_at: String,
+        value_digest: String,
+    },
+    // RULING-PENDING(LABEL-102) Neither form asserts an immutable revision.
+    UrlFetch {
+        url: String,
+        final_url: String,
+        received_at: String,
+        value_digest: String,
+    },
+    Tool {
+        skill: String,
+        endpoint: String,
+        audience: String,
         received_at: String,
         value_digest: String,
     },

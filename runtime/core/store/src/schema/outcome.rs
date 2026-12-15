@@ -1,7 +1,7 @@
 //! Portable receipts shared by the event log, the sequencer and CRAB.
 
 use super::Value;
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", feature = "client"))]
 use serde::{Deserialize, Serialize};
 
 /// Only the space and the caller's own partition can appear in a receipt.
@@ -66,7 +66,10 @@ impl ReasonClass {
 
 /// A commit check's site and label identifiers (LABEL-88).
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    any(feature = "server", feature = "client"),
+    derive(Serialize, Deserialize)
+)]
 pub struct PolicyDetail {
     pub function: u32,
     pub instruction: u32,
@@ -119,7 +122,10 @@ impl Limit {
 
 /// Optional observations permitted for the corresponding class.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+#[cfg_attr(
+    any(feature = "server", feature = "client"),
+    derive(Serialize, Deserialize)
+)]
 pub enum Detail {
     Position(u32),
     Window(u64),
@@ -218,6 +224,15 @@ pub enum Disposition {
     Undisclosed,
 }
 
+/// A single session dictionary entry. Durable receipts retain the shape
+/// with identifier zero until the delivery check assigns a session ID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+pub struct ObservationLabel {
+    pub id: u32,
+    pub label: commonfabric_core_kernel::Label,
+}
+
 /// System installations have no client retry key. Request IDs are transport
 /// correlation only and never participate in retry lookup.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -227,4 +242,10 @@ pub struct Outcome {
     pub request: Option<u32>,
     pub generation: u64,
     pub disposition: Disposition,
+    /// The visible committed value or the visible refusal detail (CALL-28).
+    #[cfg_attr(
+        feature = "server",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub observation: Option<Box<ObservationLabel>>,
 }

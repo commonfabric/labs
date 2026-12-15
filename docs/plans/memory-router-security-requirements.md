@@ -3,9 +3,9 @@
 ## Status and scope
 
 Proposed requirements for the router phases of the
-[Memory connection multiplexing design](../specs/memory-v2/connection-multiplexing.md).
+[Memory connection multiplexing design](../history/specs/memory-v2/connection-multiplexing.md).
 The opt-in Mode A implementation is specified in
-[the routed protocol](../specs/memory-v2/routed-mode-a.md); public deployment
+[the routed protocol](../history/specs/memory-v2/routed-mode-a.md); public deployment
 remains subject to the acceptance gates below. Other router phases are proposed.
 They depend on the direct connection-auth protocol described in that design.
 The first public stage serves the spaces its directory places
@@ -203,7 +203,7 @@ certificate private key, compromise exposes that key too.
    exactly one `0x01` byte after its nonce; the host requires it and end-of-record
    before control-link registration. Unknown well-formed Memory capabilities
    participate in the intersection; routing and authority capabilities follow
-   the [private contract](../specs/memory-v2/routed-mode-a.md).
+   the [private contract](../history/specs/memory-v2/routed-mode-a.md).
 
 ## Routing and input handling
 
@@ -262,7 +262,7 @@ certificate private key, compromise exposes that key too.
     unbounded read-ahead or reliance on spare TCP buffering. Public upload credit
     remains separate; public upload and private response headers cannot carry
     private request ordinals. The exact records are specified in
-    [Mode A header admission](../specs/memory-v2/routed-mode-a.md#private-request-body-admission).
+    [Mode A header admission](../history/specs/memory-v2/routed-mode-a.md#private-request-body-admission).
 
 ## Process isolation and operations
 

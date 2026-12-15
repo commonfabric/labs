@@ -182,12 +182,12 @@ enum Shown<T> { Value(T), Withheld }
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22) | The row | Refused |
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66) | Which covered field | Refused |
-  | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message is larger than one event may be | The bound and its value (CALL-28) | Refused, and `rejected` for a message that is too large |
+  | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message is larger than one event may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message that is too large |
   | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34) | None | Refused |
 
   A detail is an observation and is delivered as CALL-15 says. A client
   shows a class it does not know as a refusal with no detail.
-- **CALL-28.** A bound of the server that an event reaches refuses that
+- **CALL-29.** A bound of the server that an event reaches refuses that
   event and nothing else. The detail of a `budget` reason names the bound
   from a closed list and states its value, so that a caller can send a
   smaller event. A client shows a bound it does not know as `budget` with
@@ -311,6 +311,16 @@ event settles when its batch is durable. The request leaves afterward
   that verb is called like any other.
 - **CALL-27.** A verb returns one result. Nothing streams from a handler,
   and a caller that wants many rows reads a view.
+- **CALL-28.** A shown result carries its computed label, joining the
+  observations in a compound value. A shown refusal detail carries
+  the label of that detail. The server checks the current viewer on
+  each delivery, including a lookup, and omits both the identifier and
+  entry when it withholds the observation. In particular a hidden row
+  contributes no dictionary entry (LABEL-33, DATA-61). The optional
+  tagged fields of the receipt use tag 1 for a result and 2 for a
+  detail. Each carries a nonzero session label identifier (u32) followed
+  by its length-delimited kernel label (CLIENT-20). A lookup can thus
+  be read without a subscription.
 
 ### Four callers
 
@@ -475,6 +485,10 @@ identifier and the step, and it keeps no journal.
   from a server that does not respond is refused with the class
   `unavailable`. The refusal is recorded, a redelivery returns it, and a
   new event sent after the server responds commits.
+- **T-CALL-15. Labels on outcomes.** Round-trip both tagged fields across
+  clients. Resolve a committed result and a refusal detail in one
+  session, repeat the lookup, and verify that a session below the
+  detail's clearance receives neither the detail nor its label atoms.
 
 ## Interfaces to other modules
 

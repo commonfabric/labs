@@ -131,7 +131,7 @@ most-recently-used (MRU) ordering:
   keeps that record, and `sharedSpaces.profiles` reads it as `retired`
   ([Social-space collection](#social-space-collection)).
 - A profile whose space is
-  [deleted](../../specs/random-space-identities.md#deleting-a-space) is
+  [deleted](../../history/specs/random-space-identities.md#deleting-a-space) is
   retired. The memory server refuses its space, with the `deleted` marker,
   which is not the absence of a missing profile's document, and its `name`
   cannot be followed, so it is never one of the user's own profiles. Until it
@@ -171,7 +171,7 @@ delegation issued later, with another command or policy, has a place beside it.
 A runtime loads every profile's delegations at startup
 (`Runtime.loadProfileDelegations`) so its sessions on the profile space act
 under the profile's own grant ([profile
-delegation](../../specs/profile-delegation.md)). The creating runtime holds the
+delegation](../../history/specs/profile-delegation.md)). The creating runtime holds the
 delegation from the moment the key signs it, so the commit that places the
 profile and the copy of its pattern into the space are made under the profile's
 grant too, and creation needs nothing from the wildcard. A profile created
@@ -242,7 +242,7 @@ on nobody's behalf, and the first principal to write the field becomes its
 owner. Where the profile stores a record of its creator, which only the
 experimental `pieceCreatorRecord` option writes and which awaits a ruling on
 the CFC specification, that creator is its owner instead
-([protected initialization](../../specs/cfc-protected-initialization.md)).
+([protected initialization](../../history/specs/cfc-protected-initialization.md)).
 
 `setPicture` refuses every writer but the person whose own profile it is, by
 the rule `profileOwnerOf()` applies, so no one can set the picture of a profile

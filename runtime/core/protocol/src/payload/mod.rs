@@ -1,0 +1,273 @@
+//! Shared client payload codecs, including view edits and labeled values.
+use crate::{
+    Error, MAX_IDENTIFIER_BYTES, Result,
+    wire::{self, Reader, Writer},
+};
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_store::schema;
+use std::collections::BTreeMap;
+pub mod evidence;
+pub mod outcome;
+pub mod server;
+#[cfg(feature = "tooling")]
+pub mod source;
+
+pub const MAX_ITEMS: usize = 65_536;
+
+pub fn count(write: &mut Writer, n: usize) -> Result<()> {
+    if n > MAX_ITEMS {
+        return Err(Error::Limit);
+    }
+    write.len(n)
+}
+
+pub fn boolean(read: &mut Reader<'_>) -> Result<bool> {
+    match read.byte()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Encoding),
+    }
+}
+
+pub fn optional<T>(
+    read: &mut Reader<'_>,
+    f: impl FnOnce(&mut Reader<'_>) -> Result<T>,
+) -> Result<Option<T>> {
+    boolean(read)?.then(|| f(read)).transpose()
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn optional_blob<'a>(read: &mut Reader<'a>) -> Result<Option<&'a [u8]>> {
+    boolean(read)?.then(|| blob(read)).transpose()
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn positions(read: &mut Reader<'_>) -> Result<(u64, Option<u64>)> {
+    Ok((read.u64()?, optional(read, |read| read.u64())?))
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn identifier<'a>(read: &mut Reader<'a>) -> Result<&'a [u8]> {
+    let count = read.count(MAX_IDENTIFIER_BYTES, 1)?;
+    if count == 0 {
+        return Err(Error::Encoding);
+    }
+    read.take(count)
+}
+
+pub fn id_from_bytes(bytes: &[u8; 32]) -> commonfabric_core_ir::identity::Id {
+    commonfabric_core_ir::identity::Id::from_bytes(*bytes)
+}
+
+pub fn list<T>(
+    read: &mut Reader<'_>,
+    entry: impl FnMut(&mut Reader<'_>) -> Result<T>,
+) -> Result<Vec<T>> {
+    entries(read, 1, entry)
+}
+
+/// Grows with successfully decoded entries, keeping the input bounds check
+/// ahead of allocation even when the count covers variable-length values.
+pub fn entries<T>(
+    read: &mut Reader<'_>,
+    min_bytes: usize,
+    mut entry: impl FnMut(&mut Reader<'_>) -> Result<T>,
+) -> Result<Vec<T>> {
+    let count = read.count(MAX_ITEMS, min_bytes)?;
+    let mut values = Vec::new();
+    for _ in 0..count {
+        values.push(entry(read)?);
+    }
+    Ok(values)
+}
+
+commonfabric_core_oplib::select_build! {
+    browser {
+        pub fn unique<K: Ord, V>(pairs: Vec<(K, V)>) -> Result<PlanTable<K, V>> {
+            PlanMap::from_unique(pairs).ok_or(Error::Encoding)
+        }
+    }
+    full {
+        pub fn unique<K: Ord, V>(pairs: Vec<(K, V)>) -> Result<PlanTable<K, V>> {
+            let count = pairs.len();
+            let table: PlanTable<_, _> = pairs.into_iter().collect();
+            if table.len() != count {
+                return Err(Error::Encoding);
+            }
+            Ok(table)
+        }
+    }
+}
+
+/// Checks keys without changing the wire order of their associated values.
+pub fn unique_keys<K: Ord>(keys: impl Iterator<Item = K>) -> Result<()> {
+    let mut keys: Vec<_> = keys.collect();
+    commonfabric_core_oplib::collections::sort_unique_by(&mut keys, Ord::cmp)
+        .then_some(())
+        .ok_or(Error::Encoding)
+}
+
+pub fn table<K: Ord, V>(
+    read: &mut Reader<'_>,
+    min_bytes: usize,
+    entry: impl FnMut(&mut Reader<'_>) -> Result<(K, V)>,
+) -> Result<PlanTable<K, V>> {
+    unique(entries(read, min_bytes, entry)?)
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn blob<'a>(read: &mut Reader<'a>) -> Result<&'a [u8]> {
+    let count = read.u32()?;
+    read.take(count as usize)
+}
+
+pub fn blob_out(write: &mut Writer, bytes: &[u8]) -> Result<()> {
+    write.len(bytes.len())?;
+    write.bytes(bytes)
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub fn read_text(read: &mut Reader<'_>) -> Result<Text> {
+    Ok(Text::from_utf16(&wire::text(read.text_bytes()?)))
+}
+
+pub fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
+    if depth >= 32 {
+        return Err(Error::Limit);
+    }
+    use schema::Value as S;
+    Ok(match read.byte()? {
+        0 => S::Unit,
+        1 => S::Bool(boolean(read)?),
+        2 => S::Int(i64::from_le_bytes(read.fixed()?)),
+        3 => S::Number(Number::new(f64::from_bits(read.u64()?)).bits()),
+        4 => S::text(&read_text(read)?),
+        5 => S::Bytes(blob(read)?.to_vec()),
+        6 => S::Ref(read.fixed()?),
+        7 => S::Enum(read.u32()?),
+        8 => S::Decimal {
+            coefficient: i64::from_le_bytes(read.fixed()?),
+            scale: read.u32()?,
+        },
+        9 => {
+            let mut fields = BTreeMap::new();
+            for (key, value) in list(read, |read| Ok((read.u32()?, stored(read, depth + 1)?)))? {
+                if fields.insert(key, value).is_some() {
+                    return Err(Error::Encoding);
+                }
+            }
+            S::Record(fields)
+        }
+        10 => S::Array(list(read, |read| {
+            optional(read, |read| stored(read, depth + 1))
+        })?),
+        11 => S::Union(
+            read.u32()?,
+            optional(read, |read| stored(read, depth + 1))?.map(Box::new),
+        ),
+        12 => S::Vector(entries(read, 4, |read| read.u32())?),
+        13 => S::Opaque(blob(read)?.to_vec()),
+        _ => return Err(Error::Encoding),
+    })
+}
+
+pub fn read_cause(read: &mut Reader) -> Result<schema::projection::AllocationCause> {
+    Ok(schema::projection::AllocationCause {
+        event: identifier(read)?.to_vec(),
+        site: SiteId(read.fixed()?),
+        ordinal: read.u64()?,
+    })
+}
+
+/// Decodes a provisional owning row using the same cause as a row argument.
+pub fn allocation_cause(bytes: &[u8]) -> Option<schema::projection::AllocationCause> {
+    let mut read = Reader::payload(bytes);
+    let cause = read_cause(&mut read).ok()?;
+    read.finish().ok()?;
+    Some(cause)
+}
+
+use commonfabric_core_kernel::Label;
+pub use schema::projection::Edit;
+
+pub use schema::projection::Field;
+pub type Changes<F> = PlanTable<(ViewId, u32), Vec<Edit<F>>>;
+pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
+    let mut classes = Vec::<Label>::new();
+    let mut label = |input: &mut Reader| {
+        let index = input.u32()? as usize;
+        if index == classes.len() && index <= MAX_ITEMS {
+            classes.push(evidence::decode(input)?);
+        }
+        classes.get(index).cloned().ok_or(Error::Encoding)
+    };
+    table(input, 12, |input| {
+        let view = (ViewId(input.u32()?), input.u32()?);
+        let edits = list(input, |r| {
+            let tag = r.byte()?;
+            if tag == 3 {
+                return Ok(Edit::Existence(label(r)?));
+            }
+            let id = id_from_bytes(&r.fixed()?);
+            Ok(match tag {
+                0 => Edit::Remove(id),
+                1 => Edit::Place { id, at: r.u32()? },
+                2 | 4 => {
+                    let support = if tag == 4 {
+                        Some(RelationId(r.u32()?))
+                    } else {
+                        None
+                    };
+                    let row = optional(r, &mut label)?;
+                    let fields = table(r, 5, |r| {
+                        let key = r.u32()?;
+                        let value = optional(r, |r| {
+                            let wrapped = match r.byte()? {
+                                0 => false,
+                                1 => true,
+                                _ => return Err(Error::Encoding),
+                            };
+                            let value = optional(r, |r| stored(r, 0))?;
+                            let labels = list(r, &mut label)?;
+                            let references = list(r, |r| Ok((r.fixed()?, RelationId(r.u32()?))))?
+                                .into_iter()
+                                .collect();
+                            Ok(F::from(Field {
+                                wrapped,
+                                value,
+                                labels,
+                                references,
+                            }))
+                        })?;
+                        Ok((key, value))
+                    })?;
+                    Edit::Update {
+                        support,
+                        id,
+                        label: row,
+                        fields,
+                    }
+                }
+                _ => return Err(Error::Encoding),
+            })
+        })?;
+        Ok((view, edits))
+    })
+}
+/// The client projection excludes the browser's prediction rows.
+#[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
+pub fn decode_projection(bytes: &[u8], delta: bool) -> Option<Changes<Field>> {
+    decode_projection_as(bytes, delta)
+}
+pub fn decode_projection_as<F: From<Field>>(bytes: &[u8], delta: bool) -> Option<Changes<F>> {
+    if bytes.is_empty() {
+        return Some(Default::default());
+    }
+    let mut input = Reader::payload(bytes);
+    if input.u32().ok()? != u32::from(delta) || (delta && input.byte().ok()? != 3) {
+        return None;
+    }
+    let changes = read_edits(&mut input).ok()?;
+    input.finish().ok()?;
+    Some(changes)
+}

@@ -95,7 +95,8 @@ const BLOCK_OPENER = "/" + "*";
 describe("check-address-examples", () => {
   describe("governedKind()", () => {
     it("returns `markdown` for a Markdown document", () => {
-      expect(governedKind("docs/specs/collection-naming.md")).toBe("markdown");
+      expect(governedKind("docs/specs/compiled-row-runtime/18-addresses.md"))
+        .toBe("markdown");
     });
 
     it("returns `source` for TypeScript", () => {
@@ -342,10 +343,10 @@ describe("check-address-examples", () => {
       }
     });
 
-    it("limits a pattern import exemption to its exact example and file", () => {
-      const example = "cf://host/space/ref";
+    it("limits an abbreviated space identifier exemption to its exact example and file", () => {
+      const example = "cf://bakery.example/did:peer:3zQmBakerySpace";
       const text = "`" + example + "` or `cf://host/space/other`";
-      const path = "docs/specs/pattern-imports/README.md";
+      const path = "docs/specs/compiled-row-runtime/18-addresses.md";
       const findings = collectFindings(
         [
           { kind: "markdown", path, text },
@@ -357,8 +358,8 @@ describe("check-address-examples", () => {
       );
 
       expect(findings.map(({ file, example }) => [file, example])).toEqual([
+        ["doc.md", example],
         ["doc.md", "cf://host/space/other"],
-        ["doc.md", "cf://host/space/ref"],
         [path, "cf://host/space/other"],
       ]);
     });

@@ -26,13 +26,7 @@ use crate::{
 
 pub use crate::schema::outcome::Outcome as RecordedOutcome;
 
-/// Trusted surface covered by the verified gesture.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum Surface {
-    Shell = 1,
-    Terminal = 2,
-}
+pub use crate::schema::admin::Surface;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS event_provenance(
@@ -207,6 +201,7 @@ impl Sequencer<'_> {
                 };
                 logged.outcome = EventOutcome::Invocation {
                     receipt: Box::new(RecordedOutcome {
+                        observation: None,
                         event: Some(key.clone()),
                         request: None,
                         generation: positions.generation,
@@ -458,6 +453,8 @@ pub enum AdminChange {
         id: [u8; 32],
         lineage: [u8; 32],
         root: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegate: Option<PrincipalId>,
     },
     Bind {
         instance: [u8; 32],

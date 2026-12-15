@@ -1181,6 +1181,33 @@ impl Schema<'_> {
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn policies_and_labels(&self) -> Check {
+        let interface = &self.plan.interface;
+        let mut owned = PlanKeys::new();
+        let mut symbols = PlanKeys::new();
+        for (digest, policy) in &interface.module_policies {
+            require(
+                policy.digest() == Some(*digest)
+                    && symbols.insert((policy.module, policy.symbol.clone())),
+                InvalidPolicy,
+            )?;
+            for rule in &policy.rules {
+                require(
+                    owned.insert((policy.module, rule.name.clone())),
+                    InvalidPolicy,
+                )?;
+            }
+        }
+        for (&id, op) in &interface.transformations {
+            require(
+                interface
+                    .module_policies
+                    .values()
+                    .any(|p| p.module == op.module && p.mentions(&op.symbol))
+                    && transformation_binding(self.plan, id, &op.module, &op.symbol)
+                        == Ok(op.binding),
+                InvalidPolicy,
+            )?;
+        }
         let mut template_sizes = PlanTable::new();
         for (&id, template) in &self.plan.templates {
             template_sizes.insert(id, (template, node_count(&template.root)));
@@ -1333,6 +1360,18 @@ impl Schema<'_> {
     fn confidentiality(&self, value: &Confidentiality) -> Check {
         for clause in &value.clauses {
             for atom in &clause.alternatives {
+                require(crate::reader_parameters(atom), InvalidPolicy)?;
+                if let Some((module, symbol, digest)) = atom.module_reference() {
+                    require(
+                        self.plan
+                            .interface
+                            .module_policies
+                            .get(digest)
+                            .is_some_and(|p| &p.module == module && &p.symbol == symbol),
+                        InvalidPolicy,
+                    )?;
+                    continue;
+                }
                 self.atom(atom)?;
             }
         }
@@ -1355,9 +1394,17 @@ impl Schema<'_> {
 
     fn atom(&self, atom: &PolicyAtom) -> Check {
         require(
-            !matches!(
+            matches!(
                 atom.kind,
-                atom_kind::OWNER_PRINCIPAL | atom_kind::UI_ACTION | atom_kind::ADD_INTEGRITY
+                atom_kind::USER
+                    | atom_kind::SERVICE
+                    | atom_kind::DISPLAYABLE_TO_USER
+                    | atom_kind::EXPIRES
+                    | atom_kind::TTL
+                    | atom_kind::HANDLER
+                    | atom_kind::AUTHORED_BY
+                    | atom_kind::REPRESENTS_PRINCIPAL
+                    | atom_kind::POLICY_CERTIFIED
             ),
             InvalidPolicy,
         )?;

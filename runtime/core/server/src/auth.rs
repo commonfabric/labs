@@ -12,7 +12,7 @@ use commonfabric_core_identity::{MlDsa65Did, SigningKey};
 use tokio::sync::Semaphore;
 
 /// WebSocket subprotocol for the binary handshake and all later frames.
-pub const PROTOCOL: &str = "cf-row-v1";
+pub use commonfabric_core_protocol::lifecycle::PROTOCOL;
 
 /// One signed deployment. The session proves identity and each space
 /// resolves access independently through its current member relation.

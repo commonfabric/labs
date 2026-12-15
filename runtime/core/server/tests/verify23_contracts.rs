@@ -199,7 +199,7 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
         panic!("challenge")
     };
     assert_eq!(identity, did(&id(99)));
-    assert_eq!(offers, ["base"]);
+    assert_eq!(offers, ["base", "acts-for-write-bound"]);
     assert_eq!(requires, ["base"]);
     Open {
         kind: ClientKind::Row,
@@ -241,7 +241,7 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
     let proof = body.as_object_mut().unwrap().remove("signature").unwrap();
     assert_eq!(body["socket"], "/ws");
     assert_eq!(body["identity"], did(&id(99)));
-    assert_eq!(body["offers"], json!(["base"]));
+    assert_eq!(body["offers"], json!(["base", "acts-for-write-bound"]));
     assert_eq!(body["requires"], json!(["base"]));
     verify_principal_signature(
         key(99).did().as_str(),

@@ -12,86 +12,11 @@ use commonfabric_core_store::{
 };
 
 use super::{
-    ChangeCause, InvitationId, Invite, MembershipChange, ReviewEvidence, Role, Session,
-    SpaceInstance, SpaceVerbId, Subject, VerifiedReview,
+    ChangeCause, MembershipChange, ReviewEvidence, Role, Session, SpaceInstance, SpaceVerbId,
+    Subject, VerifiedReview,
 };
 
-/// Complete arguments of a reserved verb. Secrets live only for this call.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum SpaceVerb<'a> {
-    Grant(Subject, Role),
-    Revoke(Subject),
-    Leave,
-    Delete([u8; 32]),
-    Invite(Invite<'a>),
-    Withdraw(InvitationId),
-    Redeem(InvitationId, Option<&'a [u8]>),
-}
-
-impl std::fmt::Debug for SpaceVerb<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.id().fmt(f)
-    }
-}
-
-impl SpaceVerb<'_> {
-    /// Returns the handler used for retry and review binding.
-    pub fn id(self) -> SpaceVerbId {
-        match self {
-            Self::Grant(..) => SpaceVerbId::Grant,
-            Self::Revoke(_) => SpaceVerbId::Revoke,
-            Self::Leave => SpaceVerbId::Leave,
-            Self::Delete(_) => SpaceVerbId::Delete,
-            Self::Invite(_) => SpaceVerbId::Invite,
-            Self::Withdraw(_) => SpaceVerbId::Withdraw,
-            Self::Redeem(..) => SpaceVerbId::Redeem,
-        }
-    }
-
-    /// Encodes review arguments in field order. Invitation secrets are
-    /// represented only by their digest.
-    pub fn arguments(self) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let key: &[u8] = match &self {
-            Self::Invite(args) => return args.review_bytes(),
-            Self::Withdraw(id) => return id.to_vec(),
-            Self::Redeem(id, secret) => {
-                bytes.extend(id);
-                if let Some(secret) = secret {
-                    bytes.extend(content_hash(secret));
-                }
-                return bytes;
-            }
-            Self::Leave => return 0u32.to_le_bytes().to_vec(),
-            Self::Delete(id) => id,
-            Self::Grant(subject, _) | Self::Revoke(subject) => match subject {
-                Subject::Principal(id) => &id.0,
-                Subject::Everyone => &[],
-            },
-        };
-        let fields = if matches!(self, Self::Grant(..)) {
-            2u32
-        } else {
-            1
-        };
-        bytes.extend(fields.to_le_bytes());
-        bytes.extend(1u32.to_le_bytes());
-        bytes.push(5); // ABI bytes.
-        bytes.extend((key.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(key);
-        if let Self::Grant(_, role) = self {
-            bytes.extend(2u32.to_le_bytes());
-            bytes.push(7); // ABI enum.
-            bytes.extend((role as u32).to_le_bytes());
-        }
-        bytes
-    }
-
-    /// Computes SHA-256 over the actual arguments being invoked.
-    pub fn args_digest(self) -> [u8; 32] {
-        content_hash(&self.arguments())
-    }
-}
+pub use commonfabric_core_store::schema::admin::SpaceVerb;
 
 impl SpaceInstance {
     /// Settles one event. The directory handles missing targets with
@@ -286,6 +211,7 @@ impl SpaceInstance {
 /// Uniform DATA-61 refusal for a missing, deleted or inaccessible space.
 pub fn not_found(event: &[u8]) -> Outcome {
     Outcome {
+        observation: None,
         event: Some(event.to_vec()),
         request: None,
         generation: 0,

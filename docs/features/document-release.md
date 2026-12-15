@@ -35,7 +35,7 @@ The implementation is `SpaceReplica.releaseUnread()` in
 `runtime/runner/src/storage/v2.ts`, driven by
 `Runtime.releaseUnreadDocuments()` in `runtime/runner/src/runtime.ts`. The wire
 message it relies on is `session.watch.remove`, section 4.3.9 of
-[`../specs/memory-v2/04-protocol.md`](../specs/memory-v2/04-protocol.md).
+[`../history/specs/memory-v2/04-protocol.md`](../history/specs/memory-v2/04-protocol.md).
 
 ## What keeps a document
 
@@ -66,7 +66,7 @@ A replica keeps a document while any of these holds:
   watched until the mark arrives (`SpeculationOverlayDestination.trackIntent()`
   in `runtime/runner/src/speculation/overlay-destination.ts`; the
   requirement is in
-  [`../specs/server-side-execution/speculation.md`](../specs/server-side-execution/speculation.md),
+  [`../history/specs/server-side-execution/v2/speculation.md`](../history/specs/server-side-execution/v2/speculation.md),
   section 4).
 - The runtime watches it on its own account for as long as the space is open
   (`IStorageProvider.syncWhileOpen()`). Under server execution the
@@ -76,7 +76,7 @@ A replica keeps a document while any of these holds:
   document from the replica directly, so no action and no cell holds it, and
   the memory server delivers a navigation intent only to a session whose
   watches reach that document
-  ([`../specs/server-side-execution/protocol.md`](../specs/server-side-execution/protocol.md),
+  ([`../history/specs/server-side-execution/v2/protocol.md`](../history/specs/server-side-execution/v2/protocol.md),
   sections 3 and 5).
 
 A release pass also keeps the watches rooted at a document that was loaded, or
@@ -99,7 +99,7 @@ the handler's transaction commits and the scheduler is idle after it, which
 leaves running one a client demands at that moment
 (`#releaseServedHandlerResult` in
 `runtime/runner/src/runner.ts`; "A piece a handler starts" in
-[`../specs/server-side-execution/serving-loop.md`](../specs/server-side-execution/serving-loop.md)),
+[`../history/specs/server-side-execution/v2/serving-loop.md`](../history/specs/server-side-execution/v2/serving-loop.md)),
 when a host's client cancels a cell subscription
 (`RuntimeProcessor.handleCellUnsubscribe()` in `runtime/runtime-client`),
 and when a host's client departs (`RuntimeProcessor.disposeClient()`). A host

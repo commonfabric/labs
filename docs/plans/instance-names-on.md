@@ -5,7 +5,7 @@ sequence that takes the `instanceNames` experimental flag
 ([`EXPERIMENTAL_OPTIONS.md`](../development/EXPERIMENTAL_OPTIONS.md#instancenames))
 from off everywhere to on everywhere, and then deletes it. Naming an instance
 bound to a `const` is specified in
-[`computed-cell-identity.md`](../specs/computed-cell-identity.md), "Sub-pattern
+[`computed-cell-identity.md`](../history/specs/computed-cell-identity.md), "Sub-pattern
 instance identity". Carrying a deployed parent's positional children over to
 their names is built, and so is everything the flag gates. What is missing is
 what has to come before any deployment turns it on.
@@ -14,8 +14,8 @@ A _naming runtime_ is one with the flag on, and a _positional runtime_ is one
 with it off, which is every runtime today. The plan records eight decisions.
 Each one can be contested, and the section that states it says what it rests
 on. The rule the memory server enforces is INV-16 in
-[`09-invariants.md`](../specs/memory-v2/09-invariants.md#inv-16--instance-naming-admission),
-and its wire form is in [`04-protocol.md`](../specs/memory-v2/04-protocol.md)
+[`09-invariants.md`](../history/specs/memory-v2/09-invariants.md#inv-16--instance-naming-admission),
+and its wire form is in [`04-protocol.md`](../history/specs/memory-v2/04-protocol.md)
 §4.1.1 and §4.1.2.
 
 ## Why a boundary comes first
@@ -228,7 +228,7 @@ own transaction and naming that commit, and the toolshed gives the server its
 posture from `experimentalPosture()`, which names no instances. In routed
 mode, the router's public offer is the intersection of its endpoints' flags,
 including flags the router does not know, so the router needs no change
-([`routed-mode-a.md`](../specs/memory-v2/routed-mode-a.md)). The memory
+([`routed-mode-a.md`](../history/specs/memory-v2/routed-mode-a.md)). The memory
 client declares the runtime's mode, fails the connection permanently when it
 names instances and the server does not advertise the capability, and marks the
 three refusals and the `instance-names` revocation `clientUpdateRequired` (D5).

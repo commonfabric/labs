@@ -58,9 +58,9 @@ services; these dependencies must move behind controlled hosting.
 
 Completing the [server-side execution rollout](server-execution-v2.md) will let
 us finish enforcing reader policy before data reaches a client. The
-[server architecture](../specs/server-side-execution/README.md#31-server) places
+[server architecture](../history/specs/server-side-execution/v2/README.md#31-server) places
 clearance checks where reads are served, and the
-[builtin contract](../specs/server-side-execution/builtins.md) defines results
+[builtin contract](../history/specs/server-side-execution/v2/builtins.md) defines results
 scoped to the reader. The remaining delivery work must preserve those
 restrictions: current
 [view-scoped replication](../features/view-scoped-client-replication.md)
@@ -71,11 +71,11 @@ including debugging output. Confidentiality therefore has to govern delivery,
 not just the visible interface. Logs, errors, and telemetry also need to respect
 these boundaries.
 
-The [server execution protocol](../specs/server-side-execution/protocol.md)
+The [server execution protocol](../history/specs/server-side-execution/v2/protocol.md)
 establishes authoritative derived commits and attribution to their causes.
 Completing this path supplies execution records and provenance; we then need to
 verify that the history has no gaps against the
-[verifiable-execution contract](../specs/verifiable-execution/README.md).
+[verifiable-execution contract](../history/specs/verifiable-execution/README.md).
 
 ### C. Identity, policies, and trusted interactions
 

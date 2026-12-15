@@ -82,7 +82,7 @@ backward. Preserve optional-field defaults and compatibility with stored topic
 generations. Preserve linked record identity for editing handlers.
 
 No stored hoist name on any deployed board or topic generation may resolve to a
-different body. The [pattern update gates](../../specs/pattern-update-testing.md)
+different body. The [pattern update gates](../specs/pattern-update-testing.md)
 do not establish this; T5 establishes how to check it, with evidence from their
 stored data. The transformer hoists a file's `lift`, `handler`, and `pattern`
 calls to module scope, numbering each kind from a counter of its own in the
@@ -234,7 +234,7 @@ implementation and prototypes can begin earlier.
 - [ ] **T5 — Harden accepted changes and prepare release artifacts.** Add
       regression read budgets, run all relevant authored/package/integration
       tests, preserve compatibility baselines, pass the
-      [pattern update gates](../../specs/pattern-update-testing.md), and update
+      [pattern update gates](../specs/pattern-update-testing.md), and update
       maintained docs. Those gates do not establish that an inserted `.map`
       preserves behavior, for two reasons their spec gives. The comparison
       excludes renderings, and a mapped row's sub-pattern is a recorded
@@ -291,7 +291,7 @@ boards, as the
 does for indexes. It measures the Topics sources unmodified, the baseline's and
 each candidate's alike, and reaches their non-exported derivations without
 adding exports for measurement; a compiled module
-[registers by name](../../specs/ts-transformer/ts_transformers_current_behavior_spec.md#114-__cfreg-content-addressed-registration)
+[registers by name](../specs/ts-transformer/ts_transformers_current_behavior_spec.md#114-__cfreg-content-addressed-registration)
 its non-exported top-level builder artifacts under its content identity. A
 derivation inside a pattern body registers under a name that can differ between
 the baseline and a candidate, so the tier measures it through the pattern that

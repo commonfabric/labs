@@ -782,7 +782,7 @@ delay between attempts stays; its cancellation carries no poll.
 
 The other deliberate exception is the timer `ServingWorkerPool` keeps on each
 serving worker in `runtime/runner/src/executor/serving-worker-host.ts`, the one wait left
-in the execution lease ([`serving-loop.md`](../specs/server-side-execution/serving-loop.md)
+in the execution lease ([`serving-loop.md`](../history/specs/server-side-execution/v2/serving-loop.md)
 §2). A worker whose thread has stopped holds its spaces' leases, and a thread
 that has stopped cannot report that it has stopped, so no event exists to await.
 Once a worker has sent its first message, it posts a heartbeat every 10 seconds

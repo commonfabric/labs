@@ -4,7 +4,7 @@ A library a collection pattern calls to give its members names of its own, and
 an exemplar collection that uses it. The Topics board in
 [`../../apps/topics/`](../../apps/topics/README.md) is the collection it exists
 for and calls the same library. The design is
-[Naming in collections](../../../docs/specs/collection-naming.md); this
+[Naming in collections](../../../docs/history/specs/collection-naming.md); this
 directory is its first customer. Member names here are decimal strings, dense
 from `1`, so a member is cited as `<collection>/42`.
 

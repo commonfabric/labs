@@ -47,19 +47,19 @@ what the text cannot:
     a cycle. The path is absolute, from the root, and is a proper prefix of
     `at`. A path to an instance and the path from it into its state, such as
     `[..., "payload"]` for a link, name two places, as section 4.19 of
-    [`2-hash-byte-format.md`](../../../../docs/specs/space-model-formal-spec/2-hash-byte-format.md)
+    [`2-hash-byte-format.md`](../../../../docs/history/specs/space-model-formal-spec/2-hash-byte-format.md)
     has the instance and its state be two entries on a cycle's path. An error's
     `extras` names no such place, being no record of the error's own.
   - `{"unregisteredSymbol": description}`: a symbol of no registry key, under
     that description, a string, or `null` for none.
   - `{"registeredSymbol": key}`: the symbol registered under that key, a string
     longer than section 3 of
-    [`3-json-encoding.md`](../../../../docs/specs/space-model-formal-spec/3-json-encoding.md)
+    [`3-json-encoding.md`](../../../../docs/history/specs/space-model-formal-spec/3-json-encoding.md)
     allows a `Symbol@1` key to be, which no text carries. A key within that
     limit is written in the text instead, and is not a patch.
   - `{"recordWithKey": key}`: a record of one member, `null`, under that key, a
     string longer than section 4 of
-    [`3-json-encoding.md`](../../../../docs/specs/space-model-formal-spec/3-json-encoding.md)
+    [`3-json-encoding.md`](../../../../docs/history/specs/space-model-formal-spec/3-json-encoding.md)
     allows a record's key to be, which no text carries. A record within that
     limit is written in the text instead, and is not a patch.
 
@@ -82,7 +82,7 @@ the probes.
 
 A leaf is a node with no steps under it: `null`, a boolean, a number, a string,
 or a value of one of the format's leaf types, as section 12 of
-[`3-json-encoding.md`](../../../../docs/specs/space-model-formal-spec/3-json-encoding.md)
+[`3-json-encoding.md`](../../../../docs/history/specs/space-model-formal-spec/3-json-encoding.md)
 lists them. These are `Bytes@1`, `Hash@1`, the four temporal quantities, and the
 types that carry a JavaScript primitive, which are `BigInt@1`,
 `SpecialNumber@1`, `Symbol@1` and `Undefined@1`. A value of any other type the
@@ -93,7 +93,7 @@ states it.
 
 A fragment is the leaf's canonical `fvj1:` text, written on its own, prefix and
 all, as sections 10 and 11 of
-[`3-json-encoding.md`](../../../../docs/specs/space-model-formal-spec/3-json-encoding.md)
+[`3-json-encoding.md`](../../../../docs/history/specs/space-model-formal-spec/3-json-encoding.md)
 define canonical text: `"fvj1:{\"/BigInt@1\":\"BQ\"}"` for the bigint `5n`.
 Being written on its own and canonically, it need not appear in the entry's
 `text` as is: a text that is not canonical can write `fvj1:100` as `1.0E2`.
@@ -176,7 +176,7 @@ divergence. An entry with no `requires` applies to every reader.
 
 Each field needs a guarantee of at least the figure given, by one of the
 measures section 12 of
-[`3-json-encoding.md`](../../../../docs/specs/space-model-formal-spec/3-json-encoding.md)
+[`3-json-encoding.md`](../../../../docs/history/specs/space-model-formal-spec/3-json-encoding.md)
 defines. A reader whose stated guarantee by that measure is below the figure
 skips the entry, whether or not it would in fact handle the value:
 

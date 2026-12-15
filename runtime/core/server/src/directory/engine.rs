@@ -258,6 +258,10 @@ impl Live {
                 policy.configure(&mut self.core);
                 return Ok(self);
             };
+            let (_, reader) = crate::exec_core::Receipts::attach(&store, &engine.core)?;
+            session
+                .delivery
+                .get_or_init(|| (peer.verified.clone(), reader));
             engine
                 .core
                 .authorities()

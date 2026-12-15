@@ -17,7 +17,7 @@ A cell reference cannot say where they are. It names one cell and a position
 inside it — space, piece, document, path, resolved in a single dereference,
 which is what makes it canonical and shareable. (The cell reference grammar is
 recorded in
-[`cell-reference-grammar.md`](../../specs/cell-reference-grammar.md), and this
+[`cell-reference-grammar.md`](../../history/specs/cell-reference-grammar.md), and this
 document cites its decisions by number.) It has one document slot because one is
 enough for an address: reaching a second document's contents is two
 dereferences, and an address describes the destination of the last one.

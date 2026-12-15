@@ -156,9 +156,13 @@ pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Re
         } => {
             let mut bindings = bindings.clone();
             if *root {
-                bindings = client
-                    .root_bindings(&address(space)?, fixed(lineage)?, bindings)
-                    .await?;
+                bindings = crate::source::root_bindings(
+                    client,
+                    &address(space)?,
+                    fixed(lineage)?,
+                    bindings,
+                )
+                .await?;
             }
             (
                 space,

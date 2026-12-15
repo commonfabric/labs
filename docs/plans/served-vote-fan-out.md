@@ -23,7 +23,7 @@ replication on, the plan's size, the chat burst's head parks and the long
 settle they precede, and a room's creating space running the room's graph only
 to have its writes refused. A client that runs nothing of a piece shows an
 event's consequence a wave before the derivations that read it whenever a flush
-deadline comes between them, a trade `docs/specs/server-side-execution/events.md`
+deadline comes between them, a trade `docs/history/specs/server-side-execution/v2/events.md`
 §2 states. This plan is for whoever takes up the stages left open, with
 everything they need that the records do not carry.
 
@@ -193,7 +193,7 @@ on the worker arm with the read-through before the port levers and 34 s after.
 
 Spans and a CPU profile come from a throwaway probe, which stays uncommitted
 because the workload stays uninstrumented
-(`docs/specs/server-side-execution/testing.md` §1). The probe hosts the
+(`docs/history/specs/server-side-execution/v2/testing.md` §1). The probe hosts the
 bench's own harness in the test process: `MultiRuntimeHarness` from
 `patterns/integration/multi-runtime-harness.ts` with the
 `lunch-poll-keyed-votes` fixture, `input: { renderPoll: true }`,

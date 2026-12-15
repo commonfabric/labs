@@ -61,7 +61,7 @@ done, and the compaction tool comes after it.
 
 | Fact | Where |
 | --- | --- |
-| A space is one SQLite file. `commit` is the write log (`seq` primary key; `session_id` + `local_seq` unique; `original` holds the client commit, whole or in digest form, where a digest of the whole submission stands in for its reads ([02-storage.md §3.3](../specs/memory-v2/02-storage.md)); `resolution`; `class`). `revision` holds one row per operation on one document instance, keyed `(branch, id, scope_key, seq, op_index)`, with `op` in `set`, `patch`, `delete` and a foreign key to `commit`. `head` points at each instance's newest revision. `snapshot` holds a materialized document at a seq. `op_submission`, `op_integrated` and `op_checkpoint` hold collaborative operation fields with foreign keys to `commit`; `op_field_epoch` keeps a `commit_seq` column without one. `branch`, `execution_lease`, `scheduler_basis`, `execution_outbox`, `blob_store`, `invocation`, `authorization` complete the schema; patterns add their own tables through the SQLite builtin. | `runtime/memory/v2/engine.ts`, the `INIT` statement |
+| A space is one SQLite file. `commit` is the write log (`seq` primary key; `session_id` + `local_seq` unique; `original` holds the client commit, whole or in digest form, where a digest of the whole submission stands in for its reads ([02-storage.md §3.3](../history/specs/memory-v2/02-storage.md)); `resolution`; `class`). `revision` holds one row per operation on one document instance, keyed `(branch, id, scope_key, seq, op_index)`, with `op` in `set`, `patch`, `delete` and a foreign key to `commit`. `head` points at each instance's newest revision. `snapshot` holds a materialized document at a seq. `op_submission`, `op_integrated` and `op_checkpoint` hold collaborative operation fields with foreign keys to `commit`; `op_field_epoch` keeps a `commit_seq` column without one. `branch`, `execution_lease`, `scheduler_basis`, `execution_outbox`, `blob_store`, `invocation`, `authorization` complete the schema; patterns add their own tables through the SQLite builtin. | `runtime/memory/v2/engine.ts`, the `INIT` statement |
 | A read resolves the head row by joining `head` to `revision`, so a head whose revision row is missing reads as absent. A `set` decodes directly; a `patch` reconstructs from the newer of the last `set`/`delete` and the newest snapshot, replaying the patches after it. | `readStateForScopeKey`, `reconstructPatchedDocument` |
 | The engine writes a snapshot when a document has accumulated `snapshotInterval` (10) patches since its base or newest snapshot, and keeps the newest `snapshotRetention` (2) per instance. So a replay chain is at most ten rows. | `maybeMaterializeSnapshot`, `DEFAULT_SNAPSHOT_INTERVAL` |
 | Finding the base runs `selectLatestBase`, which walks the instance's revision index backward from the head until it finds a `set` or `delete`, no further back than the newest snapshot's seq. The index does not cover `op`, so each row the walk visits costs a table fetch; the bound keeps the walk within one snapshot interval of patches. Reconstruction, the commit-time snapshot check and the schema-reference probe run it through `latestBaseAndSnapshot`. | `SELECT_LATEST_BASE`, `latestBaseAndSnapshot` |
@@ -71,7 +71,7 @@ done, and the compaction tool comes after it.
 | `VACUUM INTO` from a read-only connection is the sanctioned way to take a crash-consistent single-file copy of a live store. | `runtime/memory/v2/dump.ts` |
 | `cf space clone`, `verify`, `reset`, `fingerprint` and `cf inspect churn` are the rehearsal tooling; the state inspector reconstructs any entity at any seq with its own replay, independent of the engine's. | `runtime/state-inspector/clone.ts`, `reconstruct.ts`; [`space-clone-rehearsal.md`](../development/space-clone-rehearsal.md) |
 | A production space is copied with `VACUUM INTO` on the host and installed by placing the file beside its neighbors while every instance is stopped; the recipe, the WAL trap and the rollback shape are written down. | [`staging-space-copy.md`](../development/staging-space-copy.md) |
-| The storage spec says the revision log is append-only, is the audit trail, and is not deleted during ordinary garbage collection; retain-all is the default policy. Snapshots are the only sanctioned collection target. | [`memory-v2/02-storage.md`](../specs/memory-v2/02-storage.md) §7 |
+| The storage spec says the revision log is append-only, is the audit trail, and is not deleted during ordinary garbage collection; retain-all is the default policy. Snapshots are the only sanctioned collection target. | [`memory-v2/02-storage.md`](../history/specs/memory-v2/02-storage.md) §7 |
 
 Compaction is therefore a deliberate departure from the spec's retain-all
 default, run by an operator and never by the server, and
@@ -770,12 +770,12 @@ otherwise, and leaves the compaction commit — a `system` commit under the
 record in such a store. An ACL document that a document `delete` removed,
 which INV-12 forbids, is left as it is for the same reason: a `set` would
 recreate it. A
-[deleted space](../specs/random-space-identities.md#deleting-a-space) is a
+[deleted space](../history/specs/random-space-identities.md#deleting-a-space) is a
 different case: its ACL document is a `set` of a deletion tombstone, which is
 not an ACL, so the run refuses the store, as it refuses any whose ACL document
 holds something other than an ACL. Once deleting a space is implemented, that
 refusal names `cf space reap`, which is how such a store is reclaimed
-([reaping a deleted space](../specs/random-space-identities.md#reaping-a-deleted-space)).
+([reaping a deleted space](../history/specs/random-space-identities.md#reaping-a-deleted-space)).
 The member is
 a sibling of `value` rather than inside it because `value` is the ACL, with
 its own schema and its own admission, and because the state inspector

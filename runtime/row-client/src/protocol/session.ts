@@ -41,6 +41,8 @@ export type Open = Session & {
 /** The authenticated session and its out-of-band request credential. */
 export interface Welcome extends Session {
   kind: "welcome";
+  /** Features available when this session opened. */
+  offers?: readonly string[];
   principal: string;
   expires: bigint;
   renewalNonce: Bytes;
@@ -179,6 +181,7 @@ export function encodeControl(m: Control): Bytes {
       put(6, m.token);
       put(7, m.serverSignature);
       wait(8, m.maxSessions);
+      if (m.offers?.length) put(9, names(m.offers));
       break;
     case "refused":
       put(1, Uint8Array.of(refusals.indexOf(m.reason)));
@@ -205,7 +208,7 @@ export function encodeControl(m: Control): Bytes {
 /** Decodes exactly one control, skipping unknown extensions. */
 export function decodeControl(bytes: Bytes): Control {
   const { kind, body } = readEnvelope(bytes);
-  const lastTag = kind === tags.further ? 0 : [5, 11, 8, 3, 1, 2, 2][kind - 13];
+  const lastTag = kind === tags.further ? 0 : [5, 11, 9, 3, 1, 2, 2][kind - 13];
   if (lastTag === undefined) throw new TypeError("Unknown session control");
   const fields = new Map<number, Bytes>();
   const route = new FrameReader(body, "payload").endMessage((tag, b) => {
@@ -302,6 +305,7 @@ export function decodeControl(bytes: Bytes): Control {
       return {
         ...route,
         kind: "welcome",
+        ...(fields.has(9) && { offers: list(9) }),
         ...(maxSessions && { maxSessions }),
         principal: did(1),
         expires: time(2),

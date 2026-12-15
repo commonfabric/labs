@@ -7,6 +7,7 @@ publish = false
 [features]
 default = ["tooling"]
 tooling = [
+    "commonfabric-core-protocol/tooling",
     "dep:serde",
     "dep:serde_json",
     "commonfabric-core-exec/server",
@@ -23,6 +24,7 @@ name = "browser_vectors"
 required-features = ["tooling"]
 
 [dependencies]
+commonfabric-core-protocol = { path = "../protocol", default-features = false }
 commonfabric-core-exec = { path = "../exec", default-features = false }
 commonfabric-core-store = { path = "../store", default-features = false }
 commonfabric-core-ir = { path = "../ir", default-features = false }

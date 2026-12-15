@@ -59,8 +59,10 @@ CREATE TABLE IF NOT EXISTS change_index_blobs (hash BLOB PRIMARY KEY,
     refs INTEGER NOT NULL CHECK(refs > 0)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS retiring_blobs (hash BLOB PRIMARY KEY,
     refs INTEGER NOT NULL CHECK(refs > 0)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS blobs (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL CHECK(refs > 0),
-    bytes BLOB NOT NULL) WITHOUT ROWID;
+-- A rowid leaf can hold nearly a full page of payload. Keep the hash
+-- index separate so medium values do not each need an overflow page.
+CREATE TABLE IF NOT EXISTS blobs (hash BLOB PRIMARY KEY NOT NULL, refs INTEGER NOT NULL CHECK(refs > 0),
+    bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS label_dict (id INTEGER PRIMARY KEY, class BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS label_atoms (id INTEGER PRIMARY KEY, atom BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS policies (id INTEGER PRIMARY KEY, policy BLOB NOT NULL);

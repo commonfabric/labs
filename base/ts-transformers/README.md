@@ -54,14 +54,10 @@ than the retired `derive(...)` helper.
 
 ## Review First
 
-For the current shape, start at the spec-corpus map instead of inferring
-architecture from older implementation notes:
-
-- `docs/specs/ts-transformer/README.md` — corpus map, authority rules, read
-  order
-- `docs/specs/ts-transformer/ts_transformers_target_pattern_language_spec.md`
-- `docs/specs/ts-transformer/ts_transformers_lowering_contract.md`
-- `docs/specs/ts-transformer/ts_transformers_current_behavior_spec.md`
+Start with `AGENTS.md` for this package's stages, fixtures and inspection tools.
+The
+[compiled row compiler](../../docs/specs/compiled-row-runtime/03-compiler-and-plan.md)
+has its own lowering contract.
 
 ## Development
 
@@ -143,8 +139,9 @@ hardening).
 
 The stage list and order are deliberately **not** restated here: the canonical
 source is `CFC_TRANSFORMER_STAGES` in `src/cf-pipeline.ts`, documented stage by
-stage in `docs/specs/ts-transformer/ts_transformers_current_behavior_spec.md`
-(§3 and onward), and pinned to the constant by `test/spec-sync.test.ts`.
+stage in
+`docs/history/specs/ts-transformer/ts_transformers_current_behavior_spec.md` (§3
+and onward), and pinned to the constant by `test/spec-sync.test.ts`.
 
 ### Representative Rewrites
 
@@ -227,12 +224,7 @@ does not use `assert` is unchanged. See
 
 ## Additional Documentation
 
-- `docs/specs/ts-transformer/README.md` - corpus map, authority rules, and read
-  order (replaces the retired PR-3154 review guide, now in `docs/history/`)
-- `docs/specs/ts-transformer/ts_transformers_current_behavior_spec.md` -
-  implemented behavior inventory
-- `docs/specs/ts-transformer/ts_transformers_design_deltas.md` - hardening
-  follow-ups and historical deltas (includes the live follow-up queue)
+- `docs/history/specs/ts-transformer/README.md` — CTS specifications at cutover
 - `AGENTS.md` - working guide for agents: doc map, instruments, conventions
 
 ## Why This Matters

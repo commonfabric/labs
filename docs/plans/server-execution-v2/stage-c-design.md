@@ -2420,4 +2420,4 @@ acceptance changed no code.)*
   the live state: the plan's "Coordination state"
   ([`../server-execution-v2.md`](../server-execution-v2.md)) and the
   register's §3
-  ([`verification-coverage.md`](../../specs/server-side-execution/verification-coverage.md)).
+  ([`verification-coverage.md`](../../history/specs/server-side-execution/v2/verification-coverage.md)).

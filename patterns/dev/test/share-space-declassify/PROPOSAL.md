@@ -183,8 +183,8 @@ Code lands behind a dial and one marker.
      identity (`runtime/cli/lib/test-runner.ts:1419`), so owner, installer and
      reader have been the same principal in every result so far; the three DIDs
      the fixture checks are spaces.
-7. **Docs**: a section in `docs/specs/cfc-persisted-declassification.md` citing
-   the ruled section.
+7. **Docs**: a section in `docs/history/specs/cfc-persisted-declassification.md`
+   citing the ruled section.
 
 ## Dropped from earlier plans
 
@@ -264,19 +264,20 @@ multi-writer release needs.
 
 - **A forged creator.** A serving runtime reads any space's space-scoped
   documents as that space's owner
-  (`docs/specs/server-side-execution/protocol.md`, §2b, "read a foreign doc").
-  So a lift in loom B reads A's home with nobody online, and labels are the only
-  thing holding the data. A modified client with WRITE on B that wrote a piece
-  with `creator: A` would release A's data to B's readers. The store now refuses
-  that record: a session records only its own principal, every session of the
-  deployment's own identity included, and only the server's own commits, which
-  carry a serving runtime's writes, record anyone else, such as a child's
-  parent's creator. So a child that a member's client places under A's piece
-  records no creator, and its outputs release nothing. The record is still only
-  as strong as the act that writes it; the next four risks are the ways around
-  it that remain. The store's check is a stopgap against this one forgery rather
-  than a fix for the class: a creator bound into the piece's identity, which the
-  store can check against the id itself, would close all five.
+  (`docs/history/specs/server-side-execution/v2/protocol.md`, §2b, "read a
+  foreign doc"). So a lift in loom B reads A's home with nobody online, and
+  labels are the only thing holding the data. A modified client with WRITE on B
+  that wrote a piece with `creator: A` would release A's data to B's readers.
+  The store now refuses that record: a session records only its own principal,
+  every session of the deployment's own identity included, and only the server's
+  own commits, which carry a serving runtime's writes, record anyone else, such
+  as a child's parent's creator. So a child that a member's client places under
+  A's piece records no creator, and its outputs release nothing. The record is
+  still only as strong as the act that writes it; the next four risks are the
+  ways around it that remain. The store's check is a stopgap against this one
+  forgery rather than a fix for the class: a creator bound into the piece's
+  identity, which the store can check against the id itself, would close all
+  five.
 - **A piece from before the record releases nothing, ever.** A legacy piece
   records no creator: the evidence a later transition could record one from, its
   owner-protected fields' stored labels or its place as the space's root, is

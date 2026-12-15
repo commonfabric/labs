@@ -91,12 +91,12 @@ implementation stage; diagnostic APIs are not production protocol contracts.
 | Execution demand        | `MemoryServer.demandForSpace` in [server.ts](../../runtime/memory/v2/server.ts) exposes client graph-watch closures, including missing targets, one kept share per session; [space-server.ts](../../runtime/runner/src/executor/space-server.ts) maintains standing demand on their writers.       | Downloaded closure and server liveness are coupled. Narrow delivery needs a separate way to preserve execution demand.                             |
 | Observed dependencies   | [types.ts](../../runtime/runner/src/scheduler/types.ts) records reads, shallow reads, and writes; [fan-out.ts](../../runtime/runner/src/scheduler/fan-out.ts) retains logs per scope instance.                                                                                                     | Select dependencies for this principal and session, rather than exporting the union across all instances.                                          |
 | Scheduling topology     | [facade.ts](../../runtime/runner/src/scheduler/facade.ts) exposes dependency diagnostics and possible writes; [node-record.ts](../../runtime/runner/src/scheduler/node-record.ts) owns node liveness and children.                                                                                 | Reuse scheduler indexes and registration events. A visualization snapshot is insufficient for executable graph shipping.                           |
-| Recovery basis          | [scheduler-basis.ts](../../runtime/memory/v2/scheduler-basis.ts) and [serving-loop.md](../specs/server-side-execution/serving-loop.md) define a compact recovery index.                                                                                                                            | Do not turn it into a persistent per-run read-set history or a per-client evidence log.                                                            |
+| Recovery basis          | [scheduler-basis.ts](../../runtime/memory/v2/scheduler-basis.ts) and [serving-loop.md](../history/specs/server-side-execution/v2/serving-loop.md) define a compact recovery index.                                                                                                                            | Do not turn it into a persistent per-run read-set history or a per-client evidence log.                                                            |
 | Replication granularity | `entitiesFromTracker` / `snapshotForDocKey` in [query.ts](../../runtime/memory/v2/query.ts) select documents; `EntitySnapshot` / `SessionSyncUpsert` in [v2.ts](../../runtime/memory/v2.ts) carry documents.                                                                                       | A narrow selector limits traversal to other documents; it does not project fields out of each delivered document.                                  |
 | Component bindings      | `CellController.bind` in [cell-controller.ts](../../runtime/ui/src/v2/core/cell-controller.ts) applies its schema only when the incoming handle has none.                                                                                                                                          | A registry that always substitutes the component schema changes semantics. Schema precedence belongs in the shared contract.                       |
 | Extra component reads   | [mention-controller.ts](../../runtime/ui/src/v2/core/mention-controller.ts), [cf-render.ts](../../runtime/ui/src/v2/components/cf-render/cf-render.ts), and [cell-bridge.ts](../../runtime/ui/src/v2/components/cf-iframe/cell-bridge.ts) follow additional references or accept runtime requests. | A fixed tag-to-schema table covers only part of the read surface.                                                                                  |
-| Speculation             | [overlay-destination.ts](../../runtime/runner/src/speculation/overlay-destination.ts) and [speculation.md](../specs/server-side-execution/speculation.md) own process-local layers, intent retirement, and authoritative-arrival checks.                                                           | Smaller replication must preserve their evidence and must not export speculative values or treat a watermark as data arrival.                      |
-| Effect boundary         | [builtins.md](../specs/server-side-execution/builtins.md) defines server-only effects; [fetch.ts](../../runtime/runner/src/builtins/fetch.ts) still computes request state from input snapshots.                                                                                                   | Preventing external execution does not by itself remove input reads or request hashing. True cut points need an output-only client representation. |
+| Speculation             | [overlay-destination.ts](../../runtime/runner/src/speculation/overlay-destination.ts) and [speculation.md](../history/specs/server-side-execution/v2/speculation.md) own process-local layers, intent retirement, and authoritative-arrival checks.                                                           | Smaller replication must preserve their evidence and must not export speculative values or treat a watermark as data arrival.                      |
+| Effect boundary         | [builtins.md](../history/specs/server-side-execution/v2/builtins.md) defines server-only effects; [fetch.ts](../../runtime/runner/src/builtins/fetch.ts) still computes request state from input snapshots.                                                                                                   | Preventing external execution does not by itself remove input reads or request hashing. True cut points need an output-only client representation. |
 
 The server does **not** currently keep every stored pattern current merely
 because it is stale. It observes the space's accepted commits, but demand
@@ -354,9 +354,9 @@ must not clear the stored result or claim that a request started. Defer this
 indication until its reconciliation behavior is designed and measured.
 
 Consequently, immediate pending after every request-changing input is not
-guaranteed in the first minimal-replication mode. Amend the relevant portion of
-[speculation.md](../specs/server-side-execution/speculation.md) when adopting
-this behavior. The initial mode does not retain request inputs solely to
+guaranteed in the first minimal-replication mode. The
+[speculation design](../history/specs/server-side-execution/v2/speculation.md)
+records the assumptions behind immediate pending. The initial mode does not retain request inputs solely to
 reproduce immediate memo comparison. An opt-out view can use the complete
 existing path if it needs that behavior. There is no design that removes those
 inputs and still computes the same arbitrary request locally.
@@ -704,7 +704,7 @@ machinery; their proposed work is not assumed to exist.
 
 The current lift path is important: an invalid argument or recorded schema
 refusal reaches `#writeJavaScriptActionResult` with undefined. The existing
-[unresolved-input specification](../specs/server-side-execution/speculation.md)
+[unresolved-input specification](../history/specs/server-side-execution/v2/speculation.md)
 deliberately describes that result. Under server execution the client writes
 into its overlay, so this can mask a correct confirmed value without changing
 the durable server value. An unchanged whole-graph start is therefore unsafe
@@ -1059,18 +1059,14 @@ comparison.
 
 ## 12. Spec changes, unresolved choices, and recommended first milestone
 
-Amend [serving-loop.md](../specs/server-side-execution/serving-loop.md) for
-explicit execution demand and selected delivery;
-[protocol.md](../specs/server-side-execution/protocol.md) for negotiated view
-interests, activation, and any narrow dependency-descriptor disclosure;
-[speculation.md](../specs/server-side-execution/speculation.md) for selected
-execution, output boundaries, and missing-input behavior; and
-[builtins.md](../specs/server-side-execution/builtins.md) for shared execution
-classification. Clarify the optional-echo dispatch path in
-[events.md](../specs/server-side-execution/events.md) while preserving payload
-capture and durable delivery. Scope rules remain those in
-[scopes.md](../specs/server-side-execution/scopes.md). Extend Memory specs
-before introducing field projections. Document component contracts and their
+Document explicit execution demand, selected delivery, negotiated view
+interests, activation and any narrow dependency-descriptor disclosure in
+the package guides. Include selected execution, output boundaries,
+missing-input behavior and shared execution classification. Clarify the
+optional-echo dispatch path while preserving payload capture and durable
+delivery. The [server execution archive](../history/specs/server-side-execution/v2/README.md)
+records the scope rules behind this proposal. Document field projections
+before introducing them. Document component contracts and their
 coverage rules beside the component development guidance.
 
 Two choices are fixed for the initial mode: actual observed read sets drive

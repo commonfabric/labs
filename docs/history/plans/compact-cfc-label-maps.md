@@ -17,7 +17,7 @@ Preparation of a staged reference diamond should depend on the graph's distinct
 label subtrees and the policy queries it answers, rather than the number of
 root-to-leaf paths. Each path must retain exactly its confidentiality,
 integrity, origin, and observation class. The
-[reference initialization contract](../../specs/cfc-protected-initialization.md)
+[reference initialization contract](../specs/cfc-protected-initialization.md)
 also requires staging-order independence and finite views of valid object
 cycles.
 
@@ -94,7 +94,7 @@ while a policy reader can turn it into an unbounded flat array.
 Use a new envelope version, provisionally version 3, and a new label-map
 version. Versions 1 and 2 keep their meanings. Centralize validation in
 `metadata.ts` and retain the
-[fail-closed envelope rule](../../specs/cfc-stored-envelope.md). Unknown versions,
+[fail-closed envelope rule](../specs/cfc-stored-envelope.md). Unknown versions,
 invalid indices, malformed or duplicate edges, invalid entries, and unresolvable
 labels refuse the read. Define limits on input nodes, edges, and operation work;
 exhaustion refuses explicitly rather than returning an empty map. Choose limits

@@ -517,7 +517,13 @@ impl Shared {
         }
         if let Request::View(ClientMessage::Event(m), _) = &request {
             let now = crate::lifecycle::now() as f64;
-            if peer.verified.live(now as u64).is_err() {
+            // Control refreshes and branch-targeted application events have no
+            // labeled argument channel here. Reserved ~space verbs check
+            // write_bound after reviewed-verb evidence admission below.
+            if peer.verified.live(now as u64).is_err()
+                || (peer.verified.write_bound().is_some()
+                    && (crate::exec_core::is_refresh(m) || branch.is_some()))
+            {
                 let mut batch = frame();
                 batch.outcomes.push(EventOutcome {
                     client_event_id: m.client_event_id.clone(),
@@ -699,6 +705,7 @@ impl Shared {
                 }),
             Request::Describe(m) if m.instance == live.instance => {
                 let mut description = views::describe(m.request_id, access, peer, id);
+                description.existence = peer.verified.entry(Default::default());
                 if let Some(merge) = description.exports.iter_mut().find(|e| e.name == "merge") {
                     merge.result = Some(super::admin::merge_result());
                 }
@@ -710,6 +717,9 @@ impl Shared {
                 .instance_plan(peer, m.instance, branch)
                 .and_then(|p| {
                     let mut d = p.describe(m, access, peer, &live.core)?;
+                    // RULING-PENDING(LABEL-100) Use the very existence check
+                    // that admitted this description, including child instances.
+                    d.existence = Some(peer.verified.entry(p.existence)?);
                     if branch.is_none()
                         && let Some(files) = live
                             .core
@@ -854,13 +864,28 @@ impl Shared {
             }
             Request::View(ClientMessage::Event(m), _) if m.instance == live.instance => {
                 if (21..=27).contains(&m.handler) {
-                    let result = match self.follow_event(live, peer, m, branch) {
+                    if peer.verified.write_bound().is_some() {
+                        return live.publish(
+                            peer,
+                            Some(EventOutcome {
+                                client_event_id: m.client_event_id.clone(),
+                                kind: crate::queue::rejected(crate::protocol::ReasonClass::Policy),
+                            }),
+                            false,
+                            branch,
+                            Publication::Private,
+                        );
+                    }
+                    let mut result = match self.follow_event(live, peer, m, branch) {
                         Ok(out) => out,
                         Err(error) => {
                             slot.fence();
                             return Err(error);
                         }
                     };
+                    if let crate::protocol::Outcome::Receipt(r) = &mut result {
+                        peer.verified.bind_observation(r, Default::default());
+                    }
                     let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                     if committed && branch.is_none() {
                         if let Err(error) = self.refresh_following(live) {
@@ -927,8 +952,38 @@ impl Shared {
                     }
                     return Ok(());
                 }
+                // IDENT-26: reserved ~space verbs have no labeled argument
+                // channel. Private branch create/discard is visible only to the
+                // acting principal, so check whether the session's write floor
+                // may flow to that private label via the kernel.
+                if peer.verified.write_bound().is_some_and(|floor| {
+                    if branch.is_none()
+                        && matches!(verb, SpaceVerbId::Branch | SpaceVerbId::Discard)
+                    {
+                        let private_store = commonfabric_core_kernel::Label {
+                            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
+                                peer.verified.issuer().to_string(),
+                            )]],
+                            ..Default::default()
+                        };
+                        !commonfabric_core_kernel::decisions::can_write(&floor, &private_store)
+                    } else {
+                        true
+                    }
+                }) {
+                    return live.publish(
+                        peer,
+                        Some(EventOutcome {
+                            client_event_id: m.client_event_id.clone(),
+                            kind: crate::queue::rejected(crate::protocol::ReasonClass::Policy),
+                        }),
+                        false,
+                        branch,
+                        Publication::Space,
+                    );
+                }
                 let previous = live.position;
-                let result = match live.settle(peer, m, branch, compiler, verb, presented) {
+                let mut result = match live.settle(peer, m, branch, compiler, verb, presented) {
                     Ok(result) => result,
                     Err(error) => {
                         for subscriber in live.subscribers.values() {
@@ -940,6 +995,9 @@ impl Shared {
                         return Err(error);
                     }
                 };
+                if let crate::protocol::Outcome::Receipt(r) = &mut result {
+                    peer.verified.bind_observation(r, Default::default());
+                }
                 let committed = matches!(&result,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,crate::protocol::Disposition::Committed{..}));
                 if committed && verb == SpaceVerbId::RevokeDelegation {
                     let publish = || {
@@ -1496,6 +1554,17 @@ impl Shared {
 }
 
 impl Peer {
+    /// LIFE-84 also records the signing instrument of a represented session.
+    pub(super) fn creator_delegate(&self) -> Option<PrincipalId> {
+        let link = self.verified.chain().last()?;
+        let delegate = if self.verified.acts_for() {
+            self.verified.principal()
+        } else {
+            &link.delegate
+        };
+        Some(PrincipalId(delegate.digest()))
+    }
+
     pub(super) fn provenance(&self) -> Option<commonfabric_core_store::space::Provenance> {
         self.verified
             .provenance()

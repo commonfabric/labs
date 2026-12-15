@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use commonfabric_core_exec::client::{
-    BrowserPolicy, ConfirmedRow, First, Frame, MAX_IDENTIFIER_BYTES, Outcome, PlanBytes, RowEdit,
+    BrowserPolicy, ConfirmedRow, First, Frame, Outcome, PlanBytes, RowEdit,
 };
 use commonfabric_core_ir::plan::Literal;
 use commonfabric_core_kernel::{Label, LabelDictionary};
@@ -20,21 +20,7 @@ fn count(write: &mut Writer, count: usize) -> Result<()> {
     write.len(count)
 }
 
-pub(super) fn identifier(write: &mut Writer, value: &[u8]) -> Result<()> {
-    if value.is_empty() || value.len() > MAX_IDENTIFIER_BYTES {
-        return Err(Error::Arguments);
-    }
-    blob_out(write, value)
-}
-
-pub(super) fn positions(write: &mut Writer, space: u64, user: Option<u64>) -> Result<()> {
-    write.u64(space)?;
-    write.byte(u8::from(user.is_some()))?;
-    if let Some(user) = user {
-        write.u64(user)?;
-    }
-    Ok(())
-}
+pub(super) use commonfabric_core_protocol::payload::server::*;
 
 use super::evidence::encode as binary;
 
@@ -71,7 +57,7 @@ fn policy(write: &mut Writer, p: &BrowserPolicy) -> Result<()> {
     write.u64(p.position.grants)?;
     write.u64(p.time)?;
     write.u32(p.partition)?;
-    binary(write, &p.access)?;
+    binary(write, &super::evidence::Policy(p.access.clone()))?;
     count(write, p.bindings.len())?;
     for (id, class) in &p.bindings {
         write.u32(id.0)?;
@@ -128,93 +114,6 @@ fn tables(
         binary(&mut label_table, label)?;
     }
     blob_out(write, &label_table.finish())
-}
-
-pub(crate) fn values(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
-    if depth >= 32 {
-        return Err(Error::Limit);
-    }
-    match value {
-        Value::Unit => write.byte(0),
-        Value::Bool(value) => write.bytes(&[1, u8::from(*value)]),
-        Value::Int(value) => {
-            write.byte(2)?;
-            write.bytes(&value.to_le_bytes())
-        }
-        Value::Number(value) => {
-            write.byte(3)?;
-            write.u64(*value)
-        }
-        Value::Text(value) => {
-            write.byte(4)?;
-            let text = commonfabric_core_oplib::text::Text::from_index_key(value)
-                .map_err(|_| Error::Encoding)?;
-            write.text(&text.to_utf16())
-        }
-        Value::Bytes(bytes) | Value::Opaque(bytes) => {
-            write.byte(if matches!(value, Value::Bytes(_)) {
-                5
-            } else {
-                13
-            })?;
-            blob_out(write, bytes)
-        }
-        Value::Ref(value) => {
-            write.byte(6)?;
-            write.bytes(value)
-        }
-        Value::Enum(value) => {
-            write.byte(7)?;
-            write.u32(*value)
-        }
-        Value::Decimal { coefficient, scale } => {
-            write.byte(8)?;
-            write.bytes(&coefficient.to_le_bytes())?;
-            write.u32(*scale)
-        }
-        Value::Record(fields) => {
-            write.byte(9)?;
-            count(write, fields.len())?;
-            for (id, value) in fields {
-                write.u32(*id)?;
-                values(write, value, depth + 1)?;
-            }
-            Ok(())
-        }
-        Value::Array(items) => {
-            write.byte(10)?;
-            count(write, items.len())?;
-            for item in items {
-                optional_value(write, item.as_ref(), depth + 1)?;
-            }
-            Ok(())
-        }
-        Value::Union(tag, value) => {
-            write.byte(11)?;
-            write.u32(*tag)?;
-            optional_value(write, value.as_deref(), depth + 1)
-        }
-        Value::Vector(components) => {
-            write.byte(12)?;
-            count(write, components.len())?;
-            for bits in components {
-                write.u32(*bits)?;
-            }
-            Ok(())
-        }
-    }
-}
-
-pub(super) fn optional_value(
-    write: &mut Writer,
-    value: Option<&Value>,
-    depth: usize,
-) -> Result<()> {
-    write.byte(u8::from(value.is_some()))?;
-    if let Some(value) = value {
-        values(write, value, depth)?;
-    }
-    Ok(())
 }
 
 fn row(write: &mut Writer, row: &ConfirmedRow) -> Result<()> {
@@ -477,6 +376,7 @@ fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec
                 Outcome::Busy => unreachable!(),
             };
             Response::Settled(outcome::Outcome {
+                observation: None,
                 event: Some(event.id.clone()),
                 request: None,
                 generation: 0,

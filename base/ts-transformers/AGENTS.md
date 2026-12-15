@@ -9,24 +9,18 @@ module-scope hardening.
 
 ## Where answers live
 
-| Question                                                 | Read                                                                                                             |
-| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| What may pattern authors write? (normative)              | `docs/specs/ts-transformer/ts_transformers_target_pattern_language_spec.md`                                      |
-| What must lowering preserve? (normative)                 | `docs/specs/ts-transformer/ts_transformers_lowering_contract.md`                                                 |
-| What does the pipeline actually do today?                | `docs/specs/ts-transformer/ts_transformers_current_behavior_spec.md` — start at its §21.1 sources-of-truth table |
-| Why does the package exist / goal numbering (G-/C-/NG-)  | `docs/specs/ts-transformer/ts_transformers_goals.md`                                                             |
-| What changed deliberately / what's still open            | `docs/specs/ts-transformer/ts_transformers_design_deltas.md`                                                     |
-| Human-narrative intro to the whole compile story         | `docs/tutorial/07-compilation.md`                                                                                |
-| How types become schemas (the other half)                | `base/schema-generator/` + its mapping spec; runtime dialect: `docs/specs/json_schema.md`                        |
-| Add a type-arg→schema lowering (e.g. `sqliteQuery<Row>`) | `docs/adding-type-arg-schema-lowering.md`                                                                        |
-| Array-method callback internals                          | `docs/array-method-callback-pipeline.md`                                                                         |
-| Fixture test workflow                                    | `test/fixtures/README.md`                                                                                        |
-| Unit-test harnesses + assertion helpers                  | `test/README.md`                                                                                                 |
-| Investigation probes (not tests)                         | `test/diagnostics/README.md`                                                                                     |
-
-Authority rule: the two normative specs win over the implementation (fix the
-code or record the delta); the current-behavior spec loses to code/tests (fix
-the spec). `docs/common/` is author-facing teaching material, lowest authority.
+| Question                                                   | Read                                                                                                                   |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Pattern language and lowering for the compiled row runtime | `docs/specs/compiled-row-runtime/02-pattern-language.md` and `docs/specs/compiled-row-runtime/03-compiler-and-plan.md` |
+| CTS pipeline stages and their order                        | `base/ts-transformers/src/cf-pipeline.ts`                                                                              |
+| CTS contracts and implementation at cutover                | `docs/history/specs/ts-transformer/README.md`                                                                          |
+| Human-narrative intro to the whole compile story           | `docs/tutorial/07-compilation.md`                                                                                      |
+| How types become schemas                                   | `base/schema-generator/AGENTS.md` and the `JSONSchema` type in `base/api/index.ts`                                     |
+| Add a type-arg→schema lowering (e.g. `sqliteQuery<Row>`)   | `docs/adding-type-arg-schema-lowering.md`                                                                              |
+| Array-method callback internals                            | `docs/array-method-callback-pipeline.md`                                                                               |
+| Fixture test workflow                                      | `test/fixtures/README.md`                                                                                              |
+| Unit-test harnesses + assertion helpers                    | `test/README.md`                                                                                                       |
+| Investigation probes (not tests)                           | `test/diagnostics/README.md`                                                                                           |
 
 ## Instruments
 
@@ -75,8 +69,6 @@ the spec). `docs/common/` is author-facing teaching material, lowest authority.
 
 ## When you change behavior
 
-Fixture-expectation or transformer changes ARE spec changes: update
-`ts_transformers_current_behavior_spec.md` in the same change (its §21 says so;
-`test/spec-sync.test.ts` enforces the enumerable parts). New diagnostic ⇒ spec
-§6 entry. New pipeline stage ⇒ spec §3 (the sync test will fail until you do).
-Deliberate language-boundary changes ⇒ target-language spec + design-deltas.
+Update the affected fixtures and live package guidance together.
+`test/spec-sync.test.ts` compares the CTS stages with the list at cutover. A
+change to the pipeline order also needs a review of that test's baseline.

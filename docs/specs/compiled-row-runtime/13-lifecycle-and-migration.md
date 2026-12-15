@@ -631,10 +631,17 @@ an outcome, a retry key, and a place in the batch log
   | View | Rows |
   | --- | --- |
   | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62) |
-  | `instances` | Each instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, and the position it was made at |
+  | `instances` | Each instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, its creation position, whether it is the root, and the optional delegate (LIFE-84) |
   | `branches` | Each branch: its identifier, the position it was made from, and the principal that made it |
   | `history` | Each durable position within the retention of the batch log, with the time of its batch and nothing else |
 
+- **LIFE-84.** An instance retains the acting principal as its creator
+  (IDENT-13). Creation through an `acts-for` link also records the
+  delegate of IDENT-16. For a chain that only represents a principal,
+  creation records the signing principal. Direct creation has no
+  delegate. The creator can read the optional principal as field 7
+  of `~space/instances` after a restart. Other owners cannot learn
+  a profile's controlling key from this field (IDENT-12).
 - **LIFE-69.** The space instance exports these verbs:
 
   | Verb | Arguments | Admitted from | Effect |
@@ -928,6 +935,9 @@ an outcome, a retry key, and a place in the batch log
   no real time passes. A test file with a verb's name misspelled does not
   compile, and nothing runs. Two runs with one seed write the same batch
   log. With the option that keeps the store, the inspector opens it.
+- **T-LIFE-25. Who created an instance.** Create directly and through
+  an agent of the same owner. After restarting, read `~space/instances`.
+  Both rows name the owner and only the second names the agent.
 
 ## Interfaces to other modules
 

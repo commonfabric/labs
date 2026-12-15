@@ -46,10 +46,9 @@ async function bundle(entry: string): Promise<Bytes> {
 
 /** Builds the page and worker as independent module graphs. */
 export async function buildShell(entry = "src/boot/main.ts") {
-  const [js, worker] = await Promise.all([
-    bundle(entry),
-    bundle("src/worker/core-worker.ts"),
-  ]);
+  // Run sequentially so cold Deno caches do not race populating the esbuild binary.
+  const js = await bundle(entry);
+  const worker = await bundle("src/worker/core-worker.ts");
   return { js, worker };
 }
 

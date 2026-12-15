@@ -305,7 +305,7 @@ space.
 
 ## Scopes
 
-A room's fields fall into three [scopes](../scoped-cell-instances.md#summary),
+A room's fields fall into three [scopes](../scoped-cell-instances.md),
 and the difference matters to a client:
 
 - **`PerSpace`**: one instance for the whole room, the same for everyone the
@@ -355,17 +355,17 @@ Each stream below is written as a call, with its event's keys as the parameters:
 No event names its sender. The room learns who sent it from the event's actor:
 the principal the memory server stamps on the appended event from its
 authenticated commit, beside the payload rather than in it (`firedAt.user`, see
-[events](../server-side-execution/events.md)), or, for a handler that runs in
+[events](../../history/specs/server-side-execution/v2/events.md)), or, for a handler that runs in
 the sender's own runtime, that runtime's user. Below, **the sender** is that
 principal, and **the sender's profile** is the profile
 `wish({ query: "#profile" })` resolves to for it (see [per-demanding-identity
-wish resolution](../server-side-execution/builtins.md)): the sender's default
+wish resolution](../../history/specs/server-side-execution/v2/builtins.md)): the sender's default
 profile, or their most recently used one. When it resolves to none, as when
 they have several profiles and no default, streams that require a resolved
 profile refuse the event.
 
 Delegation grants access without changing the authenticated principal (see
-[proof chains](../memory-v2/04-protocol.md#proof-chains)). Distinct DIDs remain
+[proof chains](../../history/specs/memory-v2/04-protocol.md#proof-chains)). Distinct DIDs remain
 distinct authors even when they belong to one person or use the same profile.
 Delegation alone does not transfer the right to edit or delete a message or
 remove a reaction. OWNER moderation is a separate permission governed by the
@@ -375,7 +375,7 @@ These rules hold for every stream:
 
 - Every event takes effect at most once: the runtime delivers each durable
   stream entry to its handler exactly once, and deduplicates a client's re-sent
-  append at its event id ([events](../server-side-execution/events.md), §4),
+  append at its event id ([events](../../history/specs/server-side-execution/v2/events.md), §4),
   so the room keeps no memory of the events it has acted on. A client doesn't
   send an event again itself: a trusted gesture can't be re-issued from a
   client's code (see
@@ -418,7 +418,7 @@ These rules hold for every stream:
 - A message act the room refuses writes nothing, and its run fails with a
   reason a person can read. A send that awaits its handling, as a reviewed act
   does, is rejected with that reason, and under server execution it is the
-  event's error consequence (see [events](../server-side-execution/events.md)).
+  event's error consequence (see [events](../../history/specs/server-side-execution/v2/events.md)).
   The room's rendering offers only acts the viewer can take, so a refusal is
   how a client learns that an event it sent broke the stream's rules, a
   payload of the wrong shape included. An act that would change nothing, such

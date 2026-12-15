@@ -1898,6 +1898,14 @@ impl<'a> Lower<'a, '_> {
             .map(|v| v.ty)
             .unwrap_or_else(|| self.ty(TypeDef::Unit));
         let function = self.finish(inner, ty, false)?;
+        if let Some([name]) = self.graph.sources[key.0.as_str()]
+            .value_exports
+            .get(&key.1)
+            .map(Vec::as_slice)
+        {
+            self.operations
+                .insert(function, (key.0.clone(), name.clone()));
+        }
         self.active.remove(&key);
         let op = Operation::Call {
             function,

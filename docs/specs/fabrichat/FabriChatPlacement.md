@@ -10,7 +10,7 @@ placements, in any number of containers, and there is still one conversation.
 ## What it holds
 
 A placement is a piece in the container's space. It holds one `PerSpace` value
-(see [scopes](../scoped-cell-instances.md#summary)), shared by everyone the
+(see [scopes](../scoped-cell-instances.md)), shared by everyone the
 container admits, **`room`**: a link to one `FabriChatRoom`. The link is set
 when the placement is created, and never changes afterward.
 
@@ -18,7 +18,7 @@ It MUST NOT hold anything read from the room: no copied messages, titles,
 rosters, or counts. A link carries the room's label across the space boundary,
 but copied bytes would be written into the container under the placement's own
 integrity, readable by everyone the container admits ([cross-space
-integrity](../cfc-cross-space-integrity.md), §1). Everything the placement
+integrity](../../history/specs/cfc-cross-space-integrity.md), §1). Everything the placement
 offers is computed from the link when it is read, under the viewer's own access.
 
 It holds no presentation state either. The draft and the reply target belong to
@@ -47,7 +47,7 @@ treat the container as admitting others.
 - `[VIEWS]`: a `chat` group, the placement's whole data face:
   - `state`: `"member"` (the room space admits the viewer, at any level),
     `"not-member"`, `"deleted"` (the room's space is
-    [deleted](../random-space-identities.md#deleting-a-space), so no one can
+    [deleted](../compiled-row-runtime/21-spaces-and-membership.md#the-end-of-a-space), so no one can
     read it again, and every fact read through it is empty), or
     `"unavailable"` (the room can't be read right now). `spaceDeleted(room)` is
     read first, and `true` makes the state `"deleted"` whatever the viewer's

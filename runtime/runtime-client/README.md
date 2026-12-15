@@ -193,7 +193,7 @@ server execution the run it waits for is the served one, whose outcome reaches
 the worker as the consequence the serving loop recorded for the event. A served
 run that read data its stream's space doesn't admit has its outcome withheld: it
 reports the same thing whether it committed or not
-([events.md §5](../../docs/specs/server-side-execution/events.md#5-failure-semantics)),
+([events.md §5](../../docs/history/specs/server-side-execution/v2/events.md#5-failure-semantics)),
 and the send resolves with `{ handling: "withheld" }` rather than with nothing,
 and never rejects. A host can say the event was sent and that its outcome is
 private. A caller that ignores the value reads it as the success it may have

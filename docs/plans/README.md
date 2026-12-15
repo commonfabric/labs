@@ -171,7 +171,7 @@ a record: archive it to `docs/history/plans/` following the procedure in
   chooser never reads, and a split-mint provenance mark records where it came
   from without declassifying anything.
 - [Collection naming: the first customer](collection-naming-topics.md)
-  builds [Naming in collections](../specs/collection-naming.md) on a parallel
+  builds [Naming in collections](../history/specs/collection-naming.md) on a parallel
   exemplar board — a naming library, a member namespace the CLI and the shell
   resolve as `top/42`, and `#42` in the editor — proven against the Topics
   shape by a test-only board, and grafted onto Topics once, at the end.
@@ -247,6 +247,8 @@ a record: archive it to `docs/history/plans/` following the procedure in
   for a parked arc, the facts that make a running piece's graph durably
   reconstructible from scheduler state and module-addressed code — the
   recovery class the 2026-08-27 keyless close-out ruled out of contract.
+- [Server execution Topics campaign](server-execution-topics-campaign.md)
+  tracks verification, measurement and remaining delivery work.
 - [Server-primary execution v2](server-execution-v2.md) sequences the
   greenfield rebuild that executes the server-side-execution v2 spec, with
   per-phase task and success-criteria checkboxes. Its
@@ -282,7 +284,7 @@ a record: archive it to `docs/history/plans/` following the procedure in
   created space a fresh random identity whose authority ends after ACL genesis,
   while every space that already exists keeps its DID and the name that reaches
   it. It implements the
-  [random space identity specification](../specs/random-space-identities.md),
+  [random space identity specification](../history/specs/random-space-identities.md),
   uses existing DID routes, and is complete without a public name registry.
   The code is implemented; its deployment sequence, a specification change and
   an infrastructure change in other repositories, and the tripwire's deletion
@@ -391,5 +393,5 @@ again. They are not scheduled work and are not dependencies of current plans.
 - [Space name registry](space-name-registry.md) describes a possible
   implementation of the DNS namespaces, ASP redirects, registered targets, and
   displayed-name selection in the dormant
-  [Common Fabric URL](../specs/fabric-urls.md) concept. It remains independent of
+  [Common Fabric URL](../history/specs/fabric-urls.md) concept. It remains independent of
   space identity creation.

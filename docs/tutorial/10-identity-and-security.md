@@ -192,7 +192,7 @@ OWNER, so this is not a way to lock yourself out; and it requires an ACL change
 to arrive as a single whole-document replacement, which is why `ACLManager`
 writes the entire ACL on every grant. That rule and the genesis rule are
 catalogued as INV-12 and INV-13 in
-[`docs/specs/memory-v2/09-invariants.md`](../specs/memory-v2/09-invariants.md).
+[`docs/history/specs/memory-v2/09-invariants.md`](../history/specs/memory-v2/09-invariants.md).
 
 ## Running untrusted code: three rings
 

@@ -225,7 +225,7 @@ separated at a heap limit each hold a worker of their own, until one of those
 closes) and
 `SERVER_EXECUTION_SPARE_WORKERS` more kept started (default 1), and each holds
 about 110 MB before it serves anything
-([`serving-loop.md`](../specs/server-side-execution/serving-loop.md) §1,
+([`serving-loop.md`](../history/specs/server-side-execution/v2/serving-loop.md) §1,
 "Workers"). `SERVER_EXECUTION_WORKER_HEAP_BUDGET_MB` bounds what the workers'
 heaps come to together by closing the workers kept only for a parked space's
 runtime; it closes no worker that serves a space, so it does not bound a space
@@ -277,7 +277,7 @@ is not being served and the value may be stale, instead of waiting for a
 serving loop that will not start.
 Spaces that shared the worker are each moved to a worker of their own, beyond
 `SERVER_EXECUTION_MAX_WORKERS` if need be, so that the one that grows ends a
-worker nothing else is on ([`serving-loop.md`](../specs/server-side-execution/serving-loop.md)
+worker nothing else is on ([`serving-loop.md`](../history/specs/server-side-execution/v2/serving-loop.md)
 §1, "Workers").
 
 The main thread and the compile workers are Deno isolates under the 16 GiB

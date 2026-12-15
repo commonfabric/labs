@@ -2,15 +2,15 @@
 
 use std::collections::BTreeSet;
 
-use commonfabric_core_abi::{
+use commonfabric_core_address::parse_strict;
+use commonfabric_core_protocol::payload::{Changes, Edit, Field, decode_projection};
+use commonfabric_core_protocol::protocol::{
+    Dictionaries, FrameMessage, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow,
+};
+use commonfabric_core_protocol::{
     administration::on_branch,
     describe::{Describe, Described, Export, ExportKind},
     resolve::{Kind, Resolve, Resolved, ResolvedMessage, released_rows},
-};
-use commonfabric_core_address::parse_strict;
-use commonfabric_core_exec::client::views::Edit;
-use commonfabric_core_server::protocol::{
-    Dictionaries, FrameMessage, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow,
 };
 
 use crate::{Address, Client, Entity, Failure, Id, Json, Result, at, json, space, usage, values};
@@ -21,6 +21,15 @@ pub struct Read {
     pub after: Option<Id>,
     pub projection: Option<Vec<u32>>,
     pub parameters: Vec<u8>,
+}
+
+/// One baseline or delta. `Edit::Existence` labels the view. Each
+/// `Edit::Update` carries the row existence label and each field's labels.
+/// An omitted row label on a delta leaves the prior label in force.
+#[derive(Debug)]
+pub struct Delivery {
+    pub json: Json,
+    pub changes: Changes<Field>,
 }
 
 pub(crate) struct Target {
@@ -119,12 +128,22 @@ impl Client {
         Ok(reply)
     }
 
-    pub async fn describe(&mut self, address: &Address) -> Result<Json> {
+    async fn description(&mut self, address: &Address) -> Result<(Address, Id, Described)> {
         let (address, instance, kind) = self.lookup(address).await?;
         if !matches!(kind, Kind::Instance { .. } | Kind::Export { .. }) {
             return Err(usage("Expected instance address").into());
         }
         let d = self.interface(&address, instance).await?;
+        Ok((address, instance, d))
+    }
+
+    /// Returns the interface with the instance's portable `existence.label`.
+    pub async fn describe_labeled(&mut self, address: &Address) -> Result<Described> {
+        Ok(self.description(address).await?.2)
+    }
+
+    pub async fn describe(&mut self, address: &Address) -> Result<Json> {
+        let (address, instance, d) = self.description(address).await?;
         let exports = d
             .exports
             .iter()
@@ -138,6 +157,7 @@ impl Client {
         Ok(json!({
             "status": "described", "address": address.to_string(),
             "lineage": hex::encode(d.lineage.0), "plan_hash": hex::encode(d.plan_hash.0),
+            "existence":d.existence.as_ref().map(values::observation),
             "exports": exports
         }))
     }
@@ -184,8 +204,13 @@ impl Client {
     }
 
     pub async fn read(&mut self, address: &Address, options: Read) -> Result<Json> {
+        Ok(self.read_labeled(address, options).await?.json)
+    }
+
+    /// Reads a single window with decoded kernel labels.
+    pub async fn read_labeled(&mut self, address: &Address, options: Read) -> Result<Delivery> {
         let target = self.target(address, false).await?;
-        self.subscribe(
+        self.subscribe_labeled(
             &target.address,
             target.instance,
             target.export.id,
@@ -202,6 +227,16 @@ impl Client {
         id: [u8; 16],
         secret: Option<Vec<u8>>,
     ) -> Result<Json> {
+        Ok(self.preview_labeled(address, id, secret).await?.json)
+    }
+
+    /// Reads an invitation with labels before the recipient has membership.
+    pub async fn preview_labeled(
+        &mut self,
+        address: &Address,
+        id: [u8; 16],
+        secret: Option<Vec<u8>>,
+    ) -> Result<Delivery> {
         self.check_authority(address)?;
         let Some(Entity::Row(instance)) = address.entity() else {
             return Err(
@@ -209,7 +244,7 @@ impl Client {
             );
         };
         let parameters = values::preview(id, secret)?;
-        self.subscribe(
+        self.subscribe_labeled(
             address,
             *instance,
             5,
@@ -230,6 +265,20 @@ impl Client {
         read: Read,
         once: bool,
     ) -> Result<Json> {
+        Ok(self
+            .subscribe_labeled(address, instance, view, read, once)
+            .await?
+            .json)
+    }
+
+    async fn subscribe_labeled(
+        &mut self,
+        address: &Address,
+        instance: Id,
+        view: u32,
+        read: Read,
+        once: bool,
+    ) -> Result<Delivery> {
         let count = read.count.unwrap_or(100.min(self.limits.window));
         if count == 0 || count > self.limits.window {
             return Err(usage("Window outside session limits").into());
@@ -279,14 +328,25 @@ impl Client {
 
     /// Streams the baseline and all subsequent changes on a dedicated session.
     pub async fn follow(
-        mut self,
+        self,
         address: &Address,
         options: Read,
         mut emit: impl FnMut(Json) -> Result<()>,
     ) -> Result<()> {
+        self.follow_labeled(address, options, |delivery| emit(delivery.json))
+            .await
+    }
+
+    /// Streams decoded labels alongside the baseline and each subsequent delta.
+    pub async fn follow_labeled(
+        mut self,
+        address: &Address,
+        options: Read,
+        mut emit: impl FnMut(Delivery) -> Result<()>,
+    ) -> Result<()> {
         let t = self.target(address, false).await?;
         emit(
-            self.subscribe(&t.address, t.instance, t.export.id, options, false)
+            self.subscribe_labeled(&t.address, t.instance, t.export.id, options, false)
                 .await?,
         )?;
         loop {
@@ -330,9 +390,7 @@ impl Client {
 }
 
 /// Keeps the order of placements, removals and partial field updates on the wire.
-fn edits(address: &Address, bytes: &[u8], delta: bool) -> Result<Vec<Json>> {
-    let changes =
-        commonfabric_core_abi::decode_projection(bytes, delta).ok_or("Invalid view projection")?;
+fn edits(address: &Address, changes: &Changes<Field>) -> Result<Vec<Json>> {
     let mut edits = Vec::new();
     for ((view, slot), changes) in changes {
         for change in changes {
@@ -375,10 +433,11 @@ fn delivery(
     address: &Address,
     bytes: &[u8],
     delta: bool,
-    positions: commonfabric_core_server::protocol::Positions,
+    positions: commonfabric_core_protocol::protocol::Positions,
     generation: Option<u64>,
     dictionaries: &Dictionaries,
-) -> Result<Json> {
+) -> Result<Delivery> {
+    let changes = decode_projection(bytes, delta).ok_or("Invalid view projection")?;
     let mut seen = BTreeSet::new();
     let rows = released_rows(bytes, delta)
         .ok_or("Invalid row projection")?
@@ -386,12 +445,13 @@ fn delivery(
         .filter(|id| seen.insert(*id))
         .map(|id| Ok(at(address, Entity::Row(id), vec![])?.to_string()))
         .collect::<Result<Vec<_>>>()?;
-    Ok(json!({
+    let json = json!({
         "status": if delta { "delta" } else { "first" },
         "address": address.to_string(), "position": positions.space,
         "user_position": positions.user, "generation": generation, "rows": rows,
-        "edits": edits(address, bytes, delta)?,
+        "edits": edits(address, &changes)?,
         "projection": hex::encode(bytes), "identifiers": hex::encode(&dictionaries.identifiers),
         "labels": hex::encode(&dictionaries.labels)
-    }))
+    });
+    Ok(Delivery { json, changes })
 }

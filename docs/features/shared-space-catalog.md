@@ -300,7 +300,7 @@ means the action was applied, not that it remains the latest choice.
 ## Deleted spaces
 
 Deleting a space
-([random space identities](../specs/random-space-identities.md#deleting-a-space))
+([random space identities](../history/specs/random-space-identities.md#deleting-a-space))
 ends it for everyone, and writes nothing in anyone's catalog: each entry naming
 the space keeps its state and revision until a consumer comes upon the deletion.
 The consumer then records it with `markDeleted`, which takes the space DID and

@@ -287,7 +287,7 @@ through the ordinary source lifecycle: the launch opens the piece, which
 resolves the ref against the host serving its space and adopts the source it
 names when the deployment has shipped a new version. Opening happens once per
 surface per process, not on every re-run of the wish behind it.
-`docs/specs/piece-source-lifecycle.md` is the design of record.
+`docs/history/specs/piece-source-lifecycle.md` records the design at cutover.
 
 When rendering profile data from a shared piece, use a user-scoped result schema
 for the rendered output so each viewer sees their own home profile projection.
