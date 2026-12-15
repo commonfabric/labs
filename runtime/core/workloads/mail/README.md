@@ -232,3 +232,34 @@ The floor in the later run, at 40,000 rows: a 50-row window 0.010, the rows with
 one key 0.004, one row by key 0.003, the newest of each key 0.026, search 0.03
 for a rare term and 0.25 for common words, an insert 4.1, an update by key 3.9,
 and a bulk write of 8,904 rows per second.
+
+### At `7abb267807`, a window of the newest rows reads an index
+
+[Header-only rows](figures/7abb267807-headers.jsonl) at 1,000, 10,000, and
+40,000 messages. The one-minute load average was 42 at the start and 13 at the
+end. [The run before it](figures/78afea5863-headers.jsonl) is on `78afea5863`,
+at 1,000 and 10,000 messages, with 40 samples and a load of 27. It timed the
+server from the request's entry into the space's turn, and the later run from
+its entry into the directory. Times are the server's median in milliseconds.
+
+| Target                                  | Target | Before, 1,000 | Before, 10,000 | 1,000 | 10,000  | 40,000  |
+| --------------------------------------- | ------ | ------------- | -------------- | ----- | ------- | ------- |
+| The 50 newest messages                  | 0.1    | 21.9          | refused        | 1.8   | 1.4     | 1.7     |
+| First read after a restart, that window | 15     |               | refused        |       |         | 7.7     |
+| One event, durable, an unrelated value  | 1.5    | 6.4           | 6.5            | 7.7   | 6.5     | 9.5     |
+| Rows with one key                       | 0.1    | 7.5           | 70.0           | 10.2  | 63.4    | refused |
+| One event, durable, a new key           | 1.5    | 18.4          | refused        | 22.6  | refused | refused |
+
+The window is answered at every size and does not grow with the store. It misses
+0.1, and it misses twice the floor plus 1 ms, which is 1.03 in this run. At
+1,000 messages each read follows a write. At 10,000 and 40,000 the write by key
+is refused, so those reads follow no write. The first read of the window after a
+restart meets its target at 40,000, from 10 samples.
+
+The newest row for each key and the text search are still refused from 10,000
+messages with `elements`, and the writes by key with `fuel`. The bulk write was
+971 rows per second up to 1,000 messages and 234 from 10,000 to 40,000, where
+the last tenth ran at 196: it misses 400 and slows as the store grows. No run
+compares it under the same load with and without the index, so the index's cost
+to a write is not known. The server held 323 MB at 40,000 messages with one
+subscriber, over the 200 MB target.
