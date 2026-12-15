@@ -125,7 +125,7 @@ that a reader can skip
 | `resolve`, `resolved` | Client to server, and back | A canonical address, and what it designates ([ADDR-14](18-addresses.md#resolution)) |
 | `describe`, `described` | Client to server, and back | An instance, and its interface ([READ-4](19-interface-and-reads.md#describing)) |
 | `outcome`, `settled` | Client to server, and back | A client event identifier and its target, and the event's recorded outcome or its state ([CALL-18](20-invocation-and-outcomes.md#finding-an-outcome-again)) |
-| `review`, `nonce` | Client to server, and back | A space and a reviewed verb of its space instance, and a nonce for evidence of a gesture ([SPACE-25](21-spaces-and-membership.md#the-space-instance)) |
+| `review`, `nonce` | Client to server, and back | A reviewed action of a template (CLIENT-90), or a space and a reviewed verb of its space instance ([SPACE-25](21-spaces-and-membership.md#the-space-instance)), and a nonce for evidence of a gesture |
 | `create`, `created` | Client to server, and back | A genesis, and the space it made ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) |
 
 A `subscribe` may also carry the flag `once`
@@ -241,7 +241,8 @@ A template holds:
   value of the view: while it is false the element sends no event for
   the binding;
 - _applications_ of other patterns, each resolved to that pattern's plan with
-  its inputs bound.
+  its inputs bound, or, for a pattern reference, to the plan the reference
+  names when the site runs (PLAN-88).
 
 - **CLIENT-27.** Every hole names a column of its view's row type, and the
   plan verifier checks the name and the type. Two holes that show different
@@ -507,6 +508,32 @@ the server and in the browser.
 
 ### What a client is sent
 
+- **CLIENT-91.** The component library has two controls for a principal,
+  and they are the only places where a principal's identifier is text.
+  `cf-principal` takes a `Principal` and shows its identifier in the text
+  format of [IDENT-1](22-identity-and-delegation.md#principals), with an
+  action that copies it. `cf-principal-input` takes text that a person
+  types or pastes, and its event carries the `Principal` the host parsed
+  from it. It sends no event for text that is not an identifier. The
+  first control's hole has the sink class of text and is checked as any
+  hole is (CLIENT-62). The principal in the second control's event is an
+  argument a client supplied: it proves nothing about the person it
+  names (LANG-32), and a handler that addresses or admits someone by it
+  checks it as LANG-34 says. No hole and no event gives a pattern's code
+  the identifier as a string (LANG-81). The names are placeholders.
+- **CLIENT-92.** The file control lets a person pick files. When the
+  person picks, the host uploads each file (EFFECT-57) and then sends the
+  control's event once, with the name and the blob reference of each
+  file that was stored, each with its receipt. The progress of an upload
+  is the control's own display and is no state of the pattern. A file
+  whose upload is refused is left out, the control shows why, and no
+  event is sent where none was stored. An element that shows a file
+  takes a `BlobRef` (LANG-124). The host fetches the bytes (EFFECT-59)
+  and gives the element an object location that lasts as long as the
+  element. It puts in the page no location that names the bytes or
+  holds a token. It shows the bytes only through elements that run no
+  script from them, an image, an audio or a video element, and a
+  download, and it never navigates to them or places them in a frame.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
@@ -549,6 +576,21 @@ recomputing the disclosure set is a row in
   Two items of a list that show the same values share a plan, a template,
   and an action node, and evidence of a gesture on one does not authorize
   the action on the other.
+- **CLIENT-90.** A client asks for the nonce of a template's reviewed
+  action (PLAN-100) with `review`, which carries the instance, the owning
+  row, the template hash, the action node, and the positions the client's
+  rows are current at. The server returns `nonce` and keeps the record of
+  CLIENT-80. A client asks when it draws the action's element or when the
+  element takes focus, so the gesture itself sends one `event`. Asking
+  ahead admits nothing the person did not see: the evidence states the
+  positions, and a disclosed value that changed after them refuses the
+  action (CLIENT-72). A nonce admits one event and lapses at the time
+  `nonce` states. The server keeps at most a configured number of unspent
+  nonces for a session and answers `busy` beyond it (CLIENT-24), and a
+  session with an `acts-for` link is sent none (IDENT-15). The shell
+  signs the evidence when the person acts on the element that the host
+  drew from the template (CLIENT-31). No code of a pattern and no guest
+  frame takes part in it.
 - **CLIENT-66.** The server verifies the signature and each covered field. It
   does not construct evidence, and no field has a default. An action with no
   evidence is refused (LABEL-25).
@@ -573,6 +615,42 @@ recomputing the disclosure set is a row in
 - **CLIENT-73.** An action whose policy requires it is confirmed in a surface
   the shell draws outside any pattern's box. A guest frame cannot appear
   inside it.
+- **CLIENT-93.** The component library has one control by which a
+  pattern's view asks the person to make a space or to change one,
+  `cf-space-act`. Its `act` is one of five:
+
+  | Act | The view proposes | The shell sends |
+  | --- | --- | --- |
+  | `create` | A pattern reference for the root, a value for each input the reference leaves unbound, and subjects with their roles | The run of [SHARE-24](23-sharing-and-invitations.md#product-protocols) |
+  | `grant` | A subject and a role | `grant` |
+  | `revoke` | A subject | `revoke` |
+  | `leave` | Nothing | `leave`, and the steps of [SHARE-21](23-sharing-and-invitations.md#product-protocols) |
+  | `delete` | Nothing | `delete` |
+
+  Every act but `create` is on one space: the one the instance is in, or
+  the one that holds what a reference the view passes names. When the
+  person uses the control, the shell opens its own surface (CLIENT-73).
+  The surface shows the act, the space, every proposed argument, and
+  what [SPACE-18](21-spaces-and-membership.md#the-space-instance) adds.
+  What the view proposed is a value a hole was sent, and it proves
+  nothing. The events are the person's own: the shell builds them from
+  what its surface showed and produces the evidence of SPACE-25 for each
+  reviewed verb, each with its own nonce, and one act of the person on a
+  surface that showed several grants covers each of them. The control
+  does nothing in a session with an `acts-for` link, and nothing where
+  `me` shows a role that does not admit the act. A guest frame holds no
+  such control and opens no such surface. The shell then sends the
+  control's event to the verb it is bound to: for `create` a reference
+  to the new root and the subjects that were granted, for `grant` and
+  `revoke` the subject and the role, and for the others an event with
+  no argument. That event is a step of a run (SHARE-18) and is sent
+  once. Where the act ends the person's role in the space that holds the
+  pattern's instance, the step comes before the act, and in every other
+  case after it. The event's arguments are arguments a client supplied
+  (LANG-32) and prove nothing about what was granted, so a roster verb
+  that only an owner may send declares that (SHARE-23). No handler, rule,
+  effect, or tool sends `create` or a reviewed verb of a space instance
+  (SPACE-4, SPACE-18). The name is a placeholder.
 
 What a server cannot establish is stated to policy as a lower assurance
 level: that the values were drawn as specified, that nothing covered them,
@@ -785,6 +863,45 @@ process, with the registered `cf-*` components.
   before the HTTP response of the first screen leaves the client at the
   later state. A subscription from a running worker receives no filled
   change list.
+- **T-CLIENT-24. A reviewed action of a template.** The compiler marks
+  the binding of a handler that a trusted-action policy names. A
+  `discloses` value that fills no hole, and an argument that reads a view
+  value outside the disclosure set, fail to compile, and a plan with the
+  mark removed is rejected by the verifier. The client sends `review`
+  when the control takes focus, and one gesture then sends one `event`.
+  The disclosed title changes after the nonce was issued: the action is
+  refused and the client is given the new title. A change to a value
+  outside the set refuses nothing. An event whose arguments name another
+  row than the nonce's record runs on the record's row. A session over
+  its bound of unspent nonces is answered `busy`, and a lapsed nonce is
+  refused after a restart.
+- **T-CLIENT-25. A principal in a view.** `cf-principal` bound to the
+  viewer shows the identifier IDENT-1 gives and copies that text.
+  `cf-principal-input` sends an event that carries a `Principal` for a
+  valid identifier and sends none for other text. A principal the viewer
+  may not read is refused in the first control as in any hole. The plan
+  of a pattern that uses both controls holds no string operation over a
+  principal.
+- **T-CLIENT-26. A file in a view.** A person picks two files. The host
+  uploads both and sends one event with two entries. With the second
+  upload refused, the event carries the first, and the control shows the
+  reason for the second. An image and a video element show stored files
+  to a second member. The page's document, its history, and the requests
+  it sent hold no location with a token or a hash. A stored HTML file
+  and a stored picture that holds a script, shown as an image and
+  offered as a download, run no script in the shell's origin.
+- **T-CLIENT-27. The space control.** A view proposes a `grant` of
+  `writer` to one principal while its own elements name another. The
+  shell's surface shows the principal and the role proposed, and the
+  member relation gains that entry and no other. A `create` that
+  proposes three subjects is confirmed by one act, and each `grant`
+  carries evidence with its own nonce. The control opens no surface in a
+  session with an `acts-for` link, for a writer where the act needs an
+  owner, or from inside a guest frame. The control's event reaches its
+  verb once, after a `grant`, and before a `leave` of the space the
+  pattern's instance is in. A generated plan whose handler sends
+  `grant` an event has that event refused, because it carries no
+  evidence.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,

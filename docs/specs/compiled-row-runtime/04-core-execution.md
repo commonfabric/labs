@@ -631,14 +631,19 @@ then evaluated as something else.
   literals, classes, the standard escapes, a listed set of Unicode property
   escapes, anchors, word boundaries, groups with and without capture and
   with names, alternation, and greedy and lazy quantifiers, under the flags
-  for case, multiple lines, dot-all, and Unicode. Backreferences and
-  lookaround are not supported.
+  for case, multiple lines, dot-all, Unicode, and Unicode sets. Under the
+  flag for Unicode sets it has nested classes, the difference and the
+  intersection of classes, strings in a class, and the properties of
+  strings (LANG-117). Backreferences and lookaround are not supported.
 - **CORE-89.** A match is the one ECMAScript defines: the leftmost, with
   earlier alternatives preferred and quantifiers greedy or lazy as written.
   An anchor tests the absolute position in the text, wherever a search
   starts.
 - **CORE-90.** Each supported property escape is implemented from the pinned
-  Unicode data under its own name.
+  Unicode data under its own name. A property of strings is implemented
+  from the emoji sequence data of the same Unicode version, and that
+  table is admitted as CORE-82 admits a table, on the need to test that a
+  reaction is one emoji.
 
 **Ordering.**
 
