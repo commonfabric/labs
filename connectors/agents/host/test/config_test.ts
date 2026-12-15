@@ -45,6 +45,7 @@ test("parseAgentsHostConfig validates and preserves provider options", () => {
         id: "acp-local",
         driver: "acp",
         enabled: false,
+        acpConcurrentPrompts: true,
       },
     ],
   });
@@ -68,6 +69,7 @@ test("parseAgentsHostConfig validates and preserves provider options", () => {
       id: "acp-local",
       driver: "acp",
       enabled: false,
+      acpConcurrentPrompts: true,
     },
   ]);
 });
@@ -158,6 +160,10 @@ test("parseAgentsHostConfig rejects malformed boundary fields", () => {
     [
       { ...config, sources: [{ ...source, allowDangerFullAccess: "yes" }] },
       "allowDangerFullAccess must be a boolean",
+    ],
+    [
+      { ...config, sources: [{ ...source, acpConcurrentPrompts: "yes" }] },
+      "acpConcurrentPrompts must be a boolean",
     ],
     [
       { ...config, checkoutRoots: "/workspace" },

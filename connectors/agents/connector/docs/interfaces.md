@@ -45,6 +45,7 @@ normalized or Fabric APIs.
 | `codexTransport`        | `stdio`, `managed`, or `proxy`                                                                                                                                                             |
 | `codexSocket`           | Optional socket passed to Codex proxy mode                                                                                                                                                 |
 | `allowDangerFullAccess` | Explicit permission for Claude bypass mode and unrestricted Codex turns                                                                                                                    |
+| `acpConcurrentPrompts`  | States that the ACP agent takes a `session/prompt` for a session whose prompt is still running, and adds it to that turn. The ACP driver then offers `sendInput()`                         |
 
 `createAgentDriver(config)` selects the class named by `config.driver`. It does
 not start the driver. Each bundled driver trims and lowercases `config.id` when
@@ -86,6 +87,10 @@ interface AgentDriver {
     nativeSessionId: string,
     key: string,
     value: unknown,
+  ): Promise<CommandExecutionResult>;
+  sendInput?(
+    nativeSessionId: string,
+    input: PromptInput,
   ): Promise<CommandExecutionResult>;
 }
 ```
@@ -236,6 +241,39 @@ cancelled.
 Without the callback, each driver answers as its provider section describes.
 Codex and ACP requests are not granted. Claude applies the session's permission
 mode, which grants what that mode grants.
+
+### Input to a running prompt
+
+`sendInput(nativeSessionId, input)` gives further user input to the prompt or
+start the driver is running for that session, without waiting for it to end. A
+driver that can do so reports `capabilities.midTurnInput`. The method is
+optional, and a driver that has it returns `unsupported` when the session has no
+running command able to take input. A caller that may send input starts the
+command with `acceptInput`: a provider that has to open a command differently to
+take input (Claude) does so only then, and one that does not (Codex, ACP)
+ignores the option.
+
+A `succeeded` result means the provider accepted the input, not that the agent
+has acted on it. The provider decides whether the input changes the turn in
+progress or runs as a turn after it. Either way the input belongs to the running
+command: its events reach that command's `onEvent`, and the command's promise
+resolves only after the turn that took the input up.
+
+| Driver | How input is given                                   | When it is accepted                                                |
+| ------ | ---------------------------------------------------- | ------------------------------------------------------------------ |
+| Claude | A further user message on the query's input sequence | While a command started with `acceptInput` is running              |
+| Codex  | `turn/steer`, naming the running turn                | While a turn this connector started is running                     |
+| ACP    | A further `session/prompt` for the session           | While a prompt runs, for a source that sets `acpConcurrentPrompts` |
+
+`CommandExecutionOptions.acceptInput` exists because Claude must be told when a
+query starts whether more input will follow. Codex and ACP ignore the option.
+`cancel()` and `stop()` end a command together with any input the provider has
+not taken up, although `sendInput()` returned `succeeded` for it.
+
+ACP defines no input to a running prompt, so the ACP driver reports
+`midTurnInput` and sends input only for a source whose configuration states that
+its agent takes a concurrent prompt. The ACP section describes what the driver
+then relies on.
 
 ### Collection
 
@@ -401,10 +439,11 @@ version, and `DriverCapabilities`.
 
 The capability booleans describe inventory, reads, prompts, cancellation,
 renaming, modes, and configuration options. `startSession` is present and `true`
-for a driver that can start a session, and absent otherwise. Every driver
-delivers live events and asks for permission decisions, so neither has a flag.
-`modes` lists accepted mode IDs. `configOptions` carries provider-defined option
-descriptions.
+for a driver that can start a session, and absent otherwise. `midTurnInput` is
+present and `true` for a driver whose `sendInput()` can reach a running prompt.
+Every driver delivers live events and asks for permission decisions, so neither
+has a flag. `modes` lists accepted mode IDs. `configOptions` carries
+provider-defined option descriptions.
 
 Unsupported methods still exist on every driver. They return a
 `CommandExecutionResult` with status `unsupported` and a structured error.
@@ -566,9 +605,23 @@ Mode and model settings are kept in process memory per session. They apply to
 connector-owned prompts. `bypassPermissions` is advertised only when
 `allowDangerFullAccess` is true.
 
+A prompt or headless start with `acceptInput` gives `query()` a sequence of user
+messages instead of a string, and passes the Claude Code flag
+`--replay-user-messages`. The sequence opens with the prompt, and `sendInput()`
+appends to it. Claude emits each message again, marked `isReplay`, when it takes
+the message up: input that arrives while a tool runs joins the turn in progress,
+and input that arrives too late for that runs as a further turn with its own
+`result`. The driver ends the sequence, and with it the query, at the first
+`result` that follows the replay of every message given, counting a replay whose
+UUID is not one it sent as taking up the oldest message. A query that has
+replayed nothing ends at its first `result`. The command's outcome is that last
+`result`. `cancel()` ends the sequence at once, so input Claude has not taken up
+is dropped. Claude Code 2.1.206 replays each message under the UUID the driver
+gave it.
+
 `stop()` ends every running query. Each undecided permission request is denied
-with `interrupt: true`, and a query that ends without a `result` gives its
-command the status `unknown`.
+with `interrupt: true`, input not yet taken up is dropped, and a query that ends
+without a `result` gives its command the status `unknown`.
 
 The SDK runs the Claude Code it bundles, not the one installed on the machine. A
 profile whose default model that bundled version cannot run fails every query
@@ -604,6 +657,11 @@ statuses map to `active: false`.
 Prompts call `thread/resume` and then `turn/start`. The driver waits for the
 matching `turn/completed` notification. Cancellation calls `turn/interrupt` only
 for a turn started by this connector instance. Rename calls `thread/name/set`.
+
+`sendInput()` calls `turn/steer` with the input and, as `expectedTurnId`, the
+turn this connector instance started for the thread. Codex adds the input to
+that turn. A steer Codex refuses, as it does once the turn has ended, returns a
+failure with code `steer-refused`.
 
 With `onEvent`, the driver delivers the notifications whose `params.threadId`
 names the prompt's thread, from before `thread/resume` until `turn/completed`. A
@@ -671,6 +729,14 @@ updates the prompt has produced so far.
 With `onEvent`, the driver delivers every session update notification that
 arrives for the session while `prompt` is pending. Updates replayed by the
 `loadSession` call that prepares a prompt are not delivered.
+
+`sendInput()` is unsupported unless the source sets `acpConcurrentPrompts`. With
+it, the driver reports `midTurnInput` and sends the input as a further
+`session/prompt` while the first is pending. The updates of both reach the
+running command's `onEvent`, and the command resolves when every prompt it sent
+has answered, with the last answer's stop reason. An agent that refuses the
+further prompt has left the turn in a state the driver cannot name, so the
+command's status is then `unknown` with code `prompt-outcome-unknown`.
 
 `stop()` aborts every undecided permission request and ends the agent process. A
 prompt that was running has the status `unknown`.

@@ -15,6 +15,13 @@ export interface AgentSourceConfig {
   codexHome?: string;
   codexTransport?: CodexAppServerTransport;
   codexSocket?: string;
+  /**
+   * Whether the ACP agent takes a `session/prompt` for a session whose prompt
+   * is still running, as Antigravity does. ACP defines no such thing and no
+   * agent advertises it, so the source states it; `sendInput()` then reaches
+   * a running prompt.
+   */
+  acpConcurrentPrompts?: boolean;
   cwd?: string;
   env?: Record<string, string>;
   allowDangerFullAccess?: boolean;
@@ -32,6 +39,9 @@ export interface DriverCapabilities {
   setMode: boolean;
   setConfigOption: boolean;
   modes?: string[];
+  /** Present and true for a driver whose `sendInput()` can reach a running
+   * prompt; absent otherwise. */
+  midTurnInput?: boolean;
   /** Where a started session can run, for a driver that can start one:
    * `headless` runs the first prompt in this process; `desktop` opens the
    * Claude Code desktop app on this Mac with the prompt ready to send.
@@ -256,6 +266,14 @@ export interface CommandExecutionOptions {
    * sends them only on request (Claude's `stream_event` messages).
    */
   partialMessages?: boolean;
+
+  /**
+   * Whether the command takes further input from `sendInput()` while it
+   * runs. A driver whose provider must be told when the prompt begins (Claude)
+   * accepts input only for a command that sets this; the command then ends
+   * with the turn that has taken up all the input sent to it.
+   */
+  acceptInput?: boolean;
 }
 
 export interface CommandExecutionResult {
@@ -315,5 +333,19 @@ export interface AgentDriver {
     nativeSessionId: string,
     key: string,
     value: unknown,
+  ): Promise<CommandExecutionResult>;
+
+  /**
+   * Gives further user input to the prompt this driver is running for the
+   * session, without waiting for its turn to end. The provider decides
+   * whether the input steers the turn in progress or runs as the next one.
+   * Returns `unsupported` when no prompt that accepts input is running. A
+   * `succeeded` result says the provider has the input, not that the agent
+   * acted on it: cancelling or stopping can still discard it. A driver
+   * without `capabilities.midTurnInput` may omit the method.
+   */
+  sendInput?(
+    nativeSessionId: string,
+    input: PromptInput,
   ): Promise<CommandExecutionResult>;
 }

@@ -391,6 +391,7 @@ export class CodexAppServerDriver implements AgentDriver {
         prompt: true,
         cancel: true,
         rename: true,
+        midTurnInput: true,
         setMode: false,
         setConfigOption: false,
       },
@@ -599,6 +600,37 @@ export class CodexAppServerDriver implements AgentDriver {
       threadId: nativeSessionId,
       turnId,
     });
+    return { status: "succeeded", providerOperationId: turnId };
+  }
+
+  async sendInput(
+    nativeSessionId: string,
+    input: PromptInput,
+  ): Promise<CommandExecutionResult> {
+    const turnId = this.#activeTurns.get(nativeSessionId);
+    if (!turnId) {
+      return unsupported(
+        "Codex takes input only for a connector-owned turn that is running",
+      );
+    }
+    try {
+      await this.#client.call("turn/steer", {
+        threadId: nativeSessionId,
+        input: [{ type: "text", text: input.text, text_elements: [] }],
+        expectedTurnId: turnId,
+      });
+    } catch (error) {
+      // Codex refuses a steer whose turn has ended; the input was not taken.
+      return {
+        status: "failed",
+        providerOperationId: turnId,
+        error: {
+          code: "steer-refused",
+          message: String(error),
+          retryable: false,
+        },
+      };
+    }
     return { status: "succeeded", providerOperationId: turnId };
   }
 

@@ -67,6 +67,12 @@ Without the callback a driver answers for itself: Codex approvals are declined,
 ACP requests are cancelled, and Claude applies the session's permission mode,
 which is the one case where a request can be granted with nobody asked.
 
+A caller can also give a running prompt more user input through the optional
+`sendInput()` method, where the provider has a way to take it: Codex steers the
+running turn, and Claude takes a further message into a prompt that was started
+to accept input. ACP defines no such operation, so the ACP driver offers it only
+for a source configured as one whose agent takes a prompt during a prompt.
+
 ### Collection and preparation
 
 `streamSource()` walks one inventory page at a time and reads one listed session

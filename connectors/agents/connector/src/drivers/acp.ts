@@ -321,6 +321,11 @@ export class AcpDriver implements AgentDriver {
    * indistinguishable, so a read during the prompt answers from this copy.
    */
   readonly #records = new Map<string, unknown[]>();
+  /**
+   * The `session/prompt` requests of each running prompt: its own, then one
+   * for each input sent to it since.
+   */
+  readonly #turns = new Map<string, Promise<PromptResponse>[]>();
   readonly #sessionModes = new Map<string, Set<string>>();
   readonly #sessionConfigOptions = new Map<
     string,
@@ -391,6 +396,9 @@ export class AcpDriver implements AgentDriver {
         throw new Error(
           `ACP source ${this.#config.id} must advertise session/list and session/load to sync persisted sessions`,
         );
+      }
+      if (this.#config.acpConcurrentPrompts) {
+        this.source.capabilities.midTurnInput = true;
       }
     } catch (error) {
       await this.#transport.stop();
@@ -595,13 +603,17 @@ export class AcpDriver implements AgentDriver {
       : undefined;
     if (permissions) this.#permissions.set(nativeSessionId, permissions);
     try {
-      const pending = this.#transport.prompt({
+      const turn = [this.#transport.prompt({
         sessionId: nativeSessionId,
         prompt: [{ type: "text", text }],
-      });
+      })];
+      this.#turns.set(nativeSessionId, turn);
       options.onCancellationReady?.();
       await options.onSessionActive?.();
-      const result = await pending;
+      // An agent that takes input for a running prompt answers the earlier
+      // request once it has the later one, so the turn ends with the last.
+      let result = await turn[0];
+      for (let next = 1; next < turn.length; next++) result = await turn[next];
       return result.stopReason === "cancelled"
         ? {
           status: "failed",
@@ -624,6 +636,7 @@ export class AcpDriver implements AgentDriver {
       };
     } finally {
       this.#activePrompts.delete(nativeSessionId);
+      this.#turns.delete(nativeSessionId);
       this.#eventSinks.delete(nativeSessionId);
       this.#permissions.delete(nativeSessionId);
       permissions?.controller.abort();
@@ -647,6 +660,42 @@ export class AcpDriver implements AgentDriver {
     this.#permissions.get(nativeSessionId)?.controller.abort();
     await this.#transport.cancel({ sessionId: nativeSessionId });
     return { status: "succeeded" };
+  }
+
+  sendInput(
+    nativeSessionId: string,
+    input: PromptInput,
+  ): Promise<CommandExecutionResult> {
+    if (!this.#config.acpConcurrentPrompts) {
+      return Promise.resolve(
+        unsupported(
+          "ACP defines no way to add input to a running prompt, and the source does not set acpConcurrentPrompts",
+        ),
+      );
+    }
+    const turn = this.#turns.get(nativeSessionId);
+    if (!turn) {
+      return Promise.resolve(
+        unsupported(
+          "ACP takes input only for a connector-owned prompt that is running",
+        ),
+      );
+    }
+    this.#records.get(nativeSessionId)?.push({
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: input.text },
+    });
+    const sink = this.#eventSinks.get(nativeSessionId);
+    if (sink) sink.updates++;
+    const sent = this.#transport.prompt({
+      sessionId: nativeSessionId,
+      prompt: [{ type: "text", text: input.text }],
+    });
+    // The command reports a refusal once it reaches this prompt, which may be
+    // long after the agent refused.
+    sent.catch(() => undefined);
+    turn.push(sent);
+    return Promise.resolve({ status: "succeeded" });
   }
 
   renameSession(
