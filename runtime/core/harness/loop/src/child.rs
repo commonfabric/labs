@@ -1,7 +1,10 @@
 //! Child runs: the one turn of a session of its own, started by a
 //! `delegate` call (AGENT-39 to AGENT-43, AGENT-55).
 
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path},
+};
 
 use harness_records::{
     Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode, EventBody,
@@ -109,9 +112,10 @@ fn wider<S, T>(child: &Profile<S>, parent: &Profile<T>) -> Option<&'static str> 
     // Each of the child's mounts is a part of one of its parent's, and is
     // writable only where that one is.
     let mounted = child.mounts.iter().all(|mount| {
-        parent.mounts.iter().any(|held| {
-            Path::new(&mount.source).starts_with(&held.source) && (held.writable || !mount.writable)
-        })
+        parent
+            .mounts
+            .iter()
+            .any(|held| inside(&mount.source, &held.source) && (held.writable || !mount.writable))
     });
     if !mounted {
         return Some("mounts");
@@ -122,6 +126,17 @@ fn wider<S, T>(child: &Profile<S>, parent: &Profile<T>) -> Option<&'static str> 
     None
 }
 
+/// Whether `path` is `root` or below it, read as it is written. A path
+/// with a component that names a parent is below no root: `/data/../etc`
+/// begins with `/data` and names what is outside it.
+fn inside(path: &str, root: &str) -> bool {
+    let path = Path::new(path);
+    !path
+        .components()
+        .any(|component| component == Component::ParentDir)
+        && path.starts_with(root)
+}
+
 /// Whether a profile's working directory is inside its own mounts. A
 /// profile with no mount has no root to be outside of (RUN-14, AH-CONT-6).
 fn inside_mounts<S>(profile: &Profile<S>) -> bool {
@@ -129,7 +144,7 @@ fn inside_mounts<S>(profile: &Profile<S>) -> bool {
         || profile
             .mounts
             .iter()
-            .any(|mount| Path::new(&profile.working_directory).starts_with(&mount.target))
+            .any(|mount| inside(&profile.working_directory, &mount.target))
 }
 
 /// Checks a profile that a session is opened from, and every child profile

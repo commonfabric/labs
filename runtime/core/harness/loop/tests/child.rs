@@ -449,15 +449,26 @@ async fn agent_39_a_profile_that_names_a_child_profile_wider_than_itself_refuses
             "mounts",
             wider(&|child| child.mounts = vec![mount("/data/helper", "/helper", true)]),
         ),
+        // A mount whose source names a parent, and so is outside the
+        // parent's mount it begins with.
+        (
+            "mounts",
+            wider(&|child| child.mounts = vec![mount("/data/../etc", "/helper", false)]),
+        ),
         // The enforcement mode.
         (
             "enforcement",
             wider(&|child| child.enforcement = EnforcementMode::Observe),
         ),
-        // A working directory outside the child's own mounts.
+        // A working directory outside the child's own mounts, and one that
+        // leaves them by naming a parent.
         (
             "working_directory",
             wider(&|child| child.mounts = vec![mount("/data/helper", "/mnt", false)]),
+        ),
+        (
+            "working_directory",
+            wider(&|child| child.working_directory = "/helper/../etc".into()),
         ),
     ];
     for (field, child) in cases {
