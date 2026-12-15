@@ -58,9 +58,7 @@ pub fn run_all(scenarios: &[&Loaded], driver: &dyn Driver) -> Summary {
 /// Sweeps each of `scenarios` against the harness of `driver` (HTEST-15),
 /// and writes one line for each to the standard output.
 pub fn sweep_all(scenarios: &[&Loaded], driver: &dyn Driver) -> Summary {
-    all_with(scenarios, driver, |loaded, driver| {
-        sweep::verdict(&loaded.scenario, driver)
-    })
+    all_with(scenarios, driver, sweep::verdict)
 }
 
 fn all_with(

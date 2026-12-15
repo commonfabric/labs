@@ -59,6 +59,9 @@ pub enum Broken {
     /// the session's where the last output the child read has an even
     /// length, and the identifier of the request before it otherwise.
     IdentifierPlacedByContent,
+    /// As [`Self::IdentifierPlacedByContent`], in a process that started over
+    /// a store, and correct in the first process of a session.
+    IdentifierPlacedByContentOnResume,
     /// A process that starts over a store sends the last endpoint call that
     /// has an outcome a second time, under another identifier, so the
     /// tool takes effect twice.
@@ -124,6 +127,8 @@ struct Store {
     minted: Vec<String>,
     /// Whether the last output a child read had an even length.
     even_output: bool,
+    /// Whether the process started over a store.
+    resumed: bool,
 
     /// How many times the process ended: by a kill, or by itself.
     killed: u64,
@@ -217,9 +222,15 @@ impl Shared {
         let metadata = {
             let mut store = self.lock();
             let session = store.minted[0].clone();
-            let before = match (self.broken, store.even_output) {
-                (Broken::IdentifierPlacedByContent, true) => session.clone(),
-                _ => store.minted[store.minted.len() - 1].clone(),
+            let placed_by_content = match self.broken {
+                Broken::IdentifierPlacedByContent => true,
+                Broken::IdentifierPlacedByContentOnResume => store.resumed,
+                _ => false,
+            };
+            let before = if placed_by_content && store.even_output {
+                session.clone()
+            } else {
+                store.minted[store.minted.len() - 1].clone()
             };
             let request = mint("request");
             store.minted.push(request.clone());
@@ -427,7 +438,7 @@ impl Shared {
             },
         };
         let event = json!({ "kind": "tool-call-outcome", "body": { "record": {
-            "tool": tool, "outcome": { "disposition": state } } } });
+            "call": call, "tool": tool, "outcome": { "disposition": state } } } });
         let output = json!({ "type": "function_call_output", "call_id": call, "output": shown });
         self.store(generation, event, |store| {
             store.items.push(output);
@@ -798,6 +809,7 @@ impl Session for ToySession {
         let repeated = {
             let mut store = shared.lock();
             store.halted = false;
+            store.resumed = true;
             // Only the first process of a session ends itself.
             store.halt_after = None;
             if shared.broken == Broken::EventLostOnResume {

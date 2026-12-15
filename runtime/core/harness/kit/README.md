@@ -380,12 +380,20 @@ A resume stores no event of its own, so the events of a run that was resumed are
 those of a run that was not, apart from the outcomes of calls that were
 interrupted (AGENT-47). The events are therefore compared for equality, and a
 `tool-call-outcome` that failed with the class `interrupted` may stand where the
-other run has the outcome of the same tool's call. The rows of the engine's
-server are compared once a driver can be given a row server.
+other run has the outcome of the same call: the two records state the same
+`call`, `response`, `ordinal`, `tool`, `provider`, `effect`, and `input`, with
+identifiers replaced as above. The rows of the engine's server are compared once
+a driver can be given a row server.
+
+A scenario of two worlds is swept in each. At each boundary the two interrupted
+runs are also compared with each other, as `run` compares the two worlds
+(HTEST-12).
 
 The kit's tests sweep the toy harness, which stores each event together with the
-state it stands for. Two defects of its resume fail the sweep: one that sends a
-finished call again, and one that loses the last stored event.
+state it stands for. Defects of its resume fail the sweep: one that sends a
+finished call again, one that loses the last stored event, and one that places
+an identifier by what a child read once the harness has been started again,
+which only the comparison of the two worlds finds.
 
 ## Harness time
 

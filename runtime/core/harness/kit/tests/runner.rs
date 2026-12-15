@@ -17,7 +17,7 @@ use harness_kit::{
     names::NameTable,
     run::{Options, Places, Verdict, run, run_world, run_world_with},
     scenario::{Loaded, Part, parse, scenarios_directory},
-    sweep::sweep,
+    sweep::{sweep, sweep_loaded},
     temp::TempDir,
     toy::{Broken, Toy},
 };
@@ -485,9 +485,58 @@ fn htest_15_a_run_interrupted_at_each_stored_event_ends_as_the_run_that_was_not(
     assert_eq!(swept.boundaries, 6);
 
     // A child's run is inside its parent's call, between two boundaries.
-    let swept = sweep(&paired().scenario, &Toy::default()).unwrap();
+    // Each world is swept.
+    let swept = sweep_loaded(&paired(), &Toy::default()).unwrap();
     assert_eq!(swept.failures, Vec::<String>::new());
     assert!(swept.boundaries > 4, "{swept:?}");
+}
+
+#[test]
+fn htest_15_a_scenario_of_two_worlds_is_swept_in_both() {
+    let broken = Toy {
+        broken: Broken::EventLostOnResume,
+    };
+    let swept = sweep_loaded(&paired(), &broken).unwrap();
+    for world in ["a", "b"] {
+        let prefix = format!("in world {world}: interrupted after event");
+        assert!(
+            swept
+                .failures
+                .iter()
+                .any(|failure| failure.starts_with(&prefix)),
+            "{:#?}",
+            swept.failures
+        );
+    }
+}
+
+#[test]
+fn htest_15_two_worlds_that_differ_after_a_resume_fail_the_sweep() {
+    // Both worlds send the same bytes until the harness is resumed, and
+    // then the identifier a request repeats depends on the hidden value.
+    // Each interrupted run is the run that was not interrupted in its own
+    // world, so only the comparison of the two worlds finds it.
+    let broken = Toy {
+        broken: Broken::IdentifierPlacedByContentOnResume,
+    };
+    assert_eq!(run(&paired(), &broken), Verdict::Passed);
+    let swept = sweep_loaded(&paired(), &broken).unwrap();
+    assert!(
+        swept
+            .failures
+            .iter()
+            .any(|failure| failure.contains("in both worlds: request 4")),
+        "{:#?}",
+        swept.failures
+    );
+    assert!(
+        swept
+            .failures
+            .iter()
+            .all(|failure| failure.contains("in both worlds")),
+        "{:#?}",
+        swept.failures
+    );
 }
 
 #[test]

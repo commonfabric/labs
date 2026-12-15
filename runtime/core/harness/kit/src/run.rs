@@ -20,7 +20,7 @@ use crate::{
     expect::{EndpointObserved, Expectation, Export, Observed, check},
     gateway::{Gateway, Recorded, Respond},
     http::{Address, Bind},
-    scenario::{Action, CallRef, Loaded, Part, Prompt, RequestCount, Scenario, StepRef},
+    scenario::{Action, CallRef, Loaded, Paired, Part, Prompt, RequestCount, Scenario, StepRef},
     temp::TempDir,
     worlds::{self, Sent},
 };
@@ -700,6 +700,19 @@ pub fn run(loaded: &Loaded, driver: &dyn Driver) -> Verdict {
         Ok(ran) => ran,
         Err(verdict) => return verdict,
     };
+    let differences = compare_worlds(paired, &first, &second);
+    if differences.is_empty() {
+        Verdict::Passed
+    } else {
+        Verdict::Failed(differences)
+    }
+}
+
+/// Compares a run in a scenario's first world with a run in its second
+/// (HTEST-12): the value each world hides is no identifier the harness
+/// minted, and the requests a model was sent are the same bytes in both.
+/// Returns each difference as a sentence.
+pub fn compare_worlds(paired: &Paired, first: &Ran, second: &Ran) -> Vec<String> {
     fn sent(ran: &Ran) -> Sent<'_> {
         Sent {
             requests: &ran.observed.requests,
@@ -711,13 +724,9 @@ pub fn run(loaded: &Loaded, driver: &dyn Driver) -> Verdict {
     let mut differences =
         worlds::hidden_by_replacement([a, b], [&first.identifiers, &second.identifiers]);
     differences.extend(worlds::compare(
-        sent(&first),
-        sent(&second),
+        sent(first),
+        sent(second),
         paired.same_requests.as_deref(),
     ));
-    if differences.is_empty() {
-        Verdict::Passed
-    } else {
-        Verdict::Failed(differences)
-    }
+    differences
 }

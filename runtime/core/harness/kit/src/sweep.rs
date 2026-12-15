@@ -17,16 +17,22 @@
 //! run that was resumed are those of a run that was not, apart from those
 //! outcomes." So the events are compared for equality, and an outcome the
 //! harness marks as interrupted may stand where the other run has the
-//! call's outcome. The rows of the engine's server are
+//! outcome of the same call: the two records name the same call by its
+//! identifier, its response, and its place there, and state the same tool,
+//! provider, effect, and input. The rows of the engine's server are
 //! compared once a driver can be given a row server.
+//!
+//! A scenario of two worlds is swept in each, and at each boundary the two
+//! interrupted runs are compared with each other as two runs of the worlds
+//! are (HTEST-12).
 
 use serde_json::Value;
 
 use crate::{
     driver::{Driver, DriverError},
     expect::Export,
-    run::{Options, Places, Ran, Verdict, run_world_with},
-    scenario::Scenario,
+    run::{Options, Places, Ran, Verdict, compare_worlds, run_world_with},
+    scenario::{Loaded, Scenario},
     worlds::numbered,
 };
 
@@ -34,7 +40,8 @@ use crate::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Swept {
     /// How many boundaries the harness was interrupted at: the number of
-    /// events the run that was not interrupted stored.
+    /// events the run that was not interrupted stored, in the world that
+    /// stored more.
     pub boundaries: usize,
     /// Each thing that did not hold, as a sentence.
     pub failures: Vec<String>,
@@ -49,11 +56,12 @@ fn is_interrupted(event: &Value) -> bool {
             .is_some_and(|class| class == "interrupted")
 }
 
-fn tool_of(event: &Value) -> Option<&Value> {
-    (event["kind"] == "tool-call-outcome")
-        .then(|| event.pointer("/body/record/tool"))
-        .flatten()
-}
+/// The members of a call's record that say which call it is. The record of
+/// an interrupted call shares them with the record of the call's outcome,
+/// and may differ from it in the rest: the outcome, and what came with it.
+const CALL_IDENTITY: [&str; 7] = [
+    "call", "response", "ordinal", "tool", "provider", "effect", "input",
+];
 
 /// Whether a line of the interrupted run may stand where the other run has
 /// `whole`: it is the same line, or it is an interrupted outcome of the
@@ -63,14 +71,21 @@ fn stands_for(interrupted: &[u8], whole: &[u8]) -> bool {
         return true;
     }
     let read = |line: &[u8]| serde_json::from_slice::<Value>(line).ok();
-    match (read(interrupted), read(whole)) {
-        (Some(interrupted), Some(whole)) => {
-            is_interrupted(&interrupted)
-                && tool_of(&interrupted).is_some()
-                && tool_of(&interrupted) == tool_of(&whole)
-        }
-        _ => false,
-    }
+    let (Some(interrupted), Some(whole)) = (read(interrupted), read(whole)) else {
+        return false;
+    };
+    let (Some(record), Some(other)) = (
+        interrupted.pointer("/body/record"),
+        whole.pointer("/body/record"),
+    ) else {
+        return false;
+    };
+    is_interrupted(&interrupted)
+        && whole["kind"] == "tool-call-outcome"
+        && record.get("call").is_some()
+        && CALL_IDENTITY
+            .iter()
+            .all(|member| record.get(member) == other.get(member))
 }
 
 /// Compares the lines of one thing in the two runs, and returns the first
@@ -199,54 +214,136 @@ pub fn compare(whole: &Ran, interrupted: &Ran) -> Vec<String> {
     differences
 }
 
-/// Sweeps `scenario` against the harness of `driver` (HTEST-15).
-pub fn sweep(scenario: &Scenario, driver: &dyn Driver) -> Result<Swept, DriverError> {
-    if !driver.halts_after_events() {
-        return Err(DriverError::Unsupported(
-            "ending its own process at a stored event's boundary".into(),
-        ));
-    }
-    let places = Places::new()
-        .map_err(|error| DriverError::Failed(format!("the run's directories: {error}")))?;
-    let run = |halt_after_events| {
+/// One world of a scenario as the sweep runs it.
+struct World<'a> {
+    scenario: &'a Scenario,
+    /// The world's name in a sentence, empty for a scenario of one world.
+    name: &'static str,
+    places: Places,
+}
+
+impl World<'_> {
+    fn run(
+        &self,
+        driver: &dyn Driver,
+        halt_after_events: Option<usize>,
+    ) -> Result<Ran, DriverError> {
         let options = Options {
             halt_after_events,
             export: true,
             ..Options::default()
         };
-        run_world_with(scenario, driver, &places, None, options)
+        run_world_with(self.scenario, driver, &self.places, None, options)
+    }
+}
+
+/// Sweeps `scenario`, a scenario of one world, against the harness of
+/// `driver` (HTEST-15).
+pub fn sweep(scenario: &Scenario, driver: &dyn Driver) -> Result<Swept, DriverError> {
+    sweep_worlds(&[scenario], driver, |_, _| Vec::new())
+}
+
+/// Sweeps a scenario in each of its worlds against the harness of `driver`
+/// (HTEST-15). For a scenario of two worlds, the two runs at each boundary
+/// are also compared with each other.
+pub fn sweep_loaded(loaded: &Loaded, driver: &dyn Driver) -> Result<Swept, DriverError> {
+    match &loaded.paired {
+        None => sweep(&loaded.scenario, driver),
+        Some(paired) => sweep_worlds(&[&loaded.scenario, &paired.scenario], driver, |a, b| {
+            compare_worlds(paired, a, b)
+        }),
+    }
+}
+
+/// Sweeps the scenario of each world in `scenarios`. `paired` compares a
+/// run in the first world with a run in the second at the same boundary.
+fn sweep_worlds(
+    scenarios: &[&Scenario],
+    driver: &dyn Driver,
+    paired: impl Fn(&Ran, &Ran) -> Vec<String>,
+) -> Result<Swept, DriverError> {
+    if !driver.halts_after_events() {
+        return Err(DriverError::Unsupported(
+            "ending its own process at a stored event's boundary".into(),
+        ));
+    }
+    let names: &[&str] = if scenarios.len() == 1 {
+        &[""]
+    } else {
+        &["in world a: ", "in world b: "]
     };
-    let whole = run(None)?;
-    if !whole.failures.is_empty() {
-        return Ok(Swept {
-            boundaries: 0,
-            failures: whole
-                .failures
-                .iter()
-                .map(|failure| format!("with no interruption: {failure}"))
-                .collect(),
+    let mut worlds = Vec::new();
+    for (scenario, name) in scenarios.iter().zip(names) {
+        worlds.push(World {
+            scenario,
+            name,
+            places: Places::new()
+                .map_err(|error| DriverError::Failed(format!("the run's directories: {error}")))?,
         });
     }
-    let boundaries = whole.observed.events.len();
+
+    let mut wholes = Vec::new();
     let mut failures = Vec::new();
-    for boundary in 1..=boundaries {
-        let found = match run(Some(boundary)) {
-            Ok(interrupted) => {
-                let mut found = interrupted.failures.clone();
-                if interrupted.restarts == 0 {
-                    found.push("the harness did not end its process there".into());
-                }
-                found.extend(compare(&whole, &interrupted));
-                found
-            }
-            Err(DriverError::Unsupported(what)) => return Err(DriverError::Unsupported(what)),
-            Err(error) => vec![error.to_string()],
-        };
+    for world in &worlds {
+        let whole = world.run(driver, None)?;
         failures.extend(
-            found
-                .into_iter()
-                .map(|failure| format!("interrupted after event {boundary}: {failure}")),
+            whole
+                .failures
+                .iter()
+                .map(|failure| format!("{}with no interruption: {failure}", world.name)),
         );
+        wholes.push(whole);
+    }
+    if let [a, b] = &wholes[..] {
+        failures.extend(
+            paired(a, b)
+                .into_iter()
+                .map(|difference| format!("with no interruption: {difference}")),
+        );
+    }
+    if !failures.is_empty() {
+        return Ok(Swept {
+            boundaries: 0,
+            failures,
+        });
+    }
+
+    let boundaries = wholes
+        .iter()
+        .map(|whole| whole.observed.events.len())
+        .max()
+        .unwrap_or(0);
+    for boundary in 1..=boundaries {
+        let mut interrupted = Vec::new();
+        for (world, whole) in worlds.iter().zip(&wholes) {
+            if boundary > whole.observed.events.len() {
+                continue;
+            }
+            let found = match world.run(driver, Some(boundary)) {
+                Ok(ran) => {
+                    let mut found = ran.failures.clone();
+                    if ran.restarts == 0 {
+                        found.push("the harness did not end its process there".into());
+                    }
+                    found.extend(compare(whole, &ran));
+                    interrupted.push(ran);
+                    found
+                }
+                Err(DriverError::Unsupported(what)) => return Err(DriverError::Unsupported(what)),
+                Err(error) => vec![error.to_string()],
+            };
+            failures.extend(found.into_iter().map(|failure| {
+                format!(
+                    "{}interrupted after event {boundary}: {failure}",
+                    world.name
+                )
+            }));
+        }
+        if let [a, b] = &interrupted[..] {
+            failures.extend(paired(a, b).into_iter().map(|difference| {
+                format!("interrupted after event {boundary} in both worlds: {difference}")
+            }));
+        }
     }
     Ok(Swept {
         boundaries,
@@ -254,9 +351,10 @@ pub fn sweep(scenario: &Scenario, driver: &dyn Driver) -> Result<Swept, DriverEr
     })
 }
 
-/// Sweeps a scenario and gives the result as a verdict.
-pub fn verdict(scenario: &Scenario, driver: &dyn Driver) -> Verdict {
-    match sweep(scenario, driver) {
+/// Sweeps a scenario in each of its worlds and gives the result as a
+/// verdict.
+pub fn verdict(loaded: &Loaded, driver: &dyn Driver) -> Verdict {
+    match sweep_loaded(loaded, driver) {
         Ok(swept) if swept.failures.is_empty() => Verdict::Passed,
         Ok(swept) => Verdict::Failed(swept.failures),
         Err(DriverError::Unsupported(what)) => Verdict::Unsupported(what),
@@ -277,43 +375,90 @@ mod tests {
             .collect()
     }
 
-    fn outcome(tool: &str, disposition: Value) -> Value {
+    fn outcome(call: &str, tool: &str, disposition: Value) -> Value {
         json!({ "kind": "tool-call-outcome", "body": { "record": {
-            "tool": tool, "outcome": { "disposition": disposition } } } })
+            "call": call, "response": "<id:2>", "ordinal": 0, "tool": tool,
+            "input": {}, "outcome": { "disposition": disposition } } } })
+    }
+
+    fn interrupted() -> Value {
+        json!({ "state": "failed", "class": "interrupted", "correctable": false })
     }
 
     #[test]
     fn htest_15_an_interrupted_outcome_stands_for_the_outcome_of_its_call() {
         let whole = lines(&[
             json!({ "kind": "turn-started", "body": {} }),
-            outcome("list_flavors", json!({ "state": "ok" })),
+            outcome("call_1", "list_flavors", json!({ "state": "ok" })),
             json!({ "kind": "run-completed", "body": {} }),
         ]);
-        let interrupted = |tool: &str| {
-            let disposition =
-                json!({ "state": "failed", "class": "interrupted", "correctable": true });
+        let resumed = |call: &str, tool: &str, disposition: Value| {
             lines(&[
                 json!({ "kind": "turn-started", "body": {} }),
-                outcome(tool, disposition),
+                outcome(call, tool, disposition),
                 json!({ "kind": "run-completed", "body": {} }),
             ])
         };
         assert_eq!(
-            compare_lines("the events", &whole, &interrupted("list_flavors")),
+            compare_lines(
+                "the events",
+                &whole,
+                &resumed("call_1", "list_flavors", interrupted())
+            ),
             None
         );
-        // An interrupted outcome of another call, and another failure of
+        // An interrupted outcome of another tool, and another failure of
         // the same call, are differences.
-        assert!(compare_lines("the events", &whole, &interrupted("confirm_order")).is_some());
-        let failed = lines(&[
-            json!({ "kind": "turn-started", "body": {} }),
-            outcome(
-                "list_flavors",
-                json!({ "state": "failed", "class": "timeout", "correctable": false }),
-            ),
-            json!({ "kind": "run-completed", "body": {} }),
-        ]);
+        let other_tool = resumed("call_1", "confirm_order", interrupted());
+        assert!(compare_lines("the events", &whole, &other_tool).is_some());
+        let timeout = json!({ "state": "failed", "class": "timeout", "correctable": false });
+        let failed = resumed("call_1", "list_flavors", timeout);
         assert!(compare_lines("the events", &whole, &failed).is_some());
+        // A record that names no call says of no call that it was
+        // interrupted.
+        let unnamed = |disposition: Value| {
+            let mut event = outcome("call_1", "list_flavors", disposition);
+            event["body"]["record"]
+                .as_object_mut()
+                .unwrap()
+                .remove("call");
+            lines(&[event]).remove(0)
+        };
+        assert!(!stands_for(
+            &unnamed(interrupted()),
+            &unnamed(json!({ "state": "ok" }))
+        ));
+    }
+
+    #[test]
+    fn htest_15_an_interrupted_outcome_of_another_call_of_the_same_tool_is_a_difference() {
+        // Two calls of one tool. The second was in flight at the
+        // interruption, and a harness that marks the first as interrupted
+        // in the second's place has the wrong call's outcome there.
+        let whole = lines(&[
+            outcome("call_1", "list_flavors", json!({ "state": "ok" })),
+            outcome("call_2", "list_flavors", json!({ "state": "ok" })),
+        ]);
+        let right = lines(&[
+            outcome("call_1", "list_flavors", json!({ "state": "ok" })),
+            outcome("call_2", "list_flavors", interrupted()),
+        ]);
+        assert_eq!(compare_lines("the events", &whole, &right), None);
+        let wrong = lines(&[
+            outcome("call_1", "list_flavors", json!({ "state": "ok" })),
+            outcome("call_1", "list_flavors", interrupted()),
+        ]);
+        let difference = compare_lines("the events", &whole, &wrong).unwrap();
+        assert!(difference.contains("place 2"), "{difference}");
+        // A call of another response, or at another place in it, is
+        // another call.
+        let mut elsewhere = outcome("call_2", "list_flavors", interrupted());
+        elsewhere["body"]["record"]["ordinal"] = json!(1);
+        let elsewhere = lines(&[
+            outcome("call_1", "list_flavors", json!({ "state": "ok" })),
+            elsewhere,
+        ]);
+        assert!(compare_lines("the events", &whole, &elsewhere).is_some());
     }
 
     #[test]
