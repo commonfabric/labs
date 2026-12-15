@@ -32,6 +32,7 @@ import {
   entrySlot,
   gitCheckoutOf,
   lineageForEntry,
+  ownDataFiles,
   recordDeployedVersion,
   recordVersionInIndex as recordVersionInIndexLib,
   type VersionDeps,
@@ -53,6 +54,29 @@ export default () => "bins";
 const PROGRAM: RuntimeProgram = {
   main: "/bins.tsx",
   files: [{ name: "/bins.tsx", contents: SOURCE }],
+};
+
+/** A program with a guest document and one data file of the person's notes. */
+const WITH_NOTES: RuntimeProgram = {
+  main: "/bins.tsx",
+  files: [
+    { name: "/bins.tsx", contents: SOURCE },
+    { name: "/guest.html", contents: "<p>bins</p>" },
+    { name: "/notes.json", contents: '{"street":"12 Elm Row"}' },
+  ],
+  dataFiles: ["/guest.html", "/notes.json"],
+};
+
+/** A program whose data files are all interface files or media assets. */
+const WITH_GUEST: RuntimeProgram = {
+  main: "/bins.tsx",
+  files: [
+    { name: "/bins.tsx", contents: SOURCE },
+    { name: "/guest.html", contents: "<p>bins</p>" },
+    { name: "/guest.js", contents: "void 0;" },
+    { name: "/assets/bin.png", contents: "data:image/png;base64,AAAA" },
+  ],
+  dataFiles: ["/guest.html", "/guest.js", "/assets/bin.png"],
 };
 
 const ROOT = (await Identity.fromPassphrase("pattern versions root")).did();
@@ -202,6 +226,47 @@ describe("pattern-versions", () => {
       await recordDeployedVersion(deployed({ keepPrivate: true }), deps);
 
       expect(published.map((r) => r.keepPrivate)).toEqual([true]);
+    });
+
+    it("keeps a version private when a data file may hold the person's own data, and says which", async () => {
+      await joinIndex();
+      const { client, published } = stubClient({
+        publish: () =>
+          Promise.resolve({ ...RECORDED, autoShare: "kept_private" as const }),
+      });
+      const { deps } = depsWith(client);
+
+      const outcome = await recordDeployedVersion(
+        deployed({ program: WITH_NOTES }),
+        deps,
+      );
+
+      expect(published.map((r) => r.keepPrivate)).toEqual([true]);
+      expect(published[0].program.files).toEqual(WITH_NOTES.files);
+      expect(versionLine(outcome)).toBe(
+        "Kept as private version 3, with 2 data files; cf pattern history " +
+          "lists them. It is not shared automatically, since notes.json may " +
+          "hold your own data; cf pattern share checks it and shares it.",
+      );
+    });
+
+    it("leaves sharing to the setting when every data file is an interface file or a media asset", async () => {
+      await joinIndex();
+      const { client, published } = stubClient({
+        publish: () =>
+          Promise.resolve({ ...RECORDED, autoShare: "when_used" as const }),
+      });
+      const { deps } = depsWith(client);
+
+      const outcome = await recordDeployedVersion(
+        deployed({ program: WITH_GUEST }),
+        deps,
+      );
+
+      expect(Object.hasOwn(published[0], "keepPrivate")).toBe(false);
+      const line = versionLine(outcome);
+      expect(line).toContain("Kept as private version 3, with 3 data files;");
+      expect(line).toContain("shares it anonymously");
     });
 
     it("makes no index call and reads no pattern id on a machine that never joined, and says so only the first time", async () => {
@@ -666,10 +731,13 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
   describe("versionLine()", () => {
     const recorded = (
       response: Partial<PatternIndexPublishResponse>,
+      data: { dataFiles?: number; ownData?: string[] } = {},
     ): VersionOutcome => ({
       status: "recorded",
       created: response.created ?? true,
       response: { ...RECORDED, ...response },
+      dataFiles: data.dataFiles ?? 0,
+      ownData: data.ownData ?? [],
     });
 
     it("names the private version it kept", () => {
@@ -687,6 +755,54 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
       expect(versionLine(recorded({ created: false }))).toBe(
         "No new version: your newest one already has this source.",
       );
+    });
+
+    it("says a version the deploy kept private stays so until it is shared", () => {
+      expect(versionLine(recorded({ autoShare: "kept_private" }))).toBe(
+        "Kept as private version 3; cf pattern history lists them. It is " +
+          "not shared automatically; cf pattern share shares it.",
+      );
+    });
+
+    it("names at most three of the data files that keep a version private", () => {
+      const line = versionLine(
+        recorded({ autoShare: "kept_private" }, {
+          dataFiles: 5,
+          ownData: ["/a.json", "/b.csv", "/c.md", "/d.txt", "/e.yaml"],
+        }),
+      );
+      expect(line).toContain("since a.json, b.csv, c.md and 2 more may hold");
+    });
+  });
+
+  describe("ownDataFiles()", () => {
+    it("names the data files that are neither interface files nor media assets, whatever their extension's case", () => {
+      expect(ownDataFiles({
+        main: "/bins.tsx",
+        files: [],
+        dataFiles: [
+          "/guest.HTML",
+          "/guest.mjs",
+          "/style.css",
+          "/assets/bin.PNG",
+          "/logo.svg",
+          "/notes.json",
+          "/people.CSV",
+          "/journal.md",
+          "/LICENSE",
+          "/.env",
+        ],
+      })).toEqual([
+        "/notes.json",
+        "/people.CSV",
+        "/journal.md",
+        "/LICENSE",
+        "/.env",
+      ]);
+    });
+
+    it("names none for a program with no data files", () => {
+      expect(ownDataFiles(PROGRAM)).toEqual([]);
     });
   });
 
@@ -709,8 +825,26 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
             versionId: "ver-1",
             lineageId: "lin-1",
           },
+          dataFiles: 0,
+          ownData: [],
         }),
       ).toEqual({ status: "unchanged" });
+      expect(
+        versionJson({
+          status: "recorded",
+          created: true,
+          response: RECORDED,
+          dataFiles: 2,
+          ownData: ["/notes.json"],
+        }),
+      ).toEqual({
+        status: "recorded",
+        version: 3,
+        visibility: "private",
+        autoShare: "sharing_off",
+        dataFiles: 2,
+        privateDataFiles: ["/notes.json"],
+      });
     });
   });
 
@@ -777,6 +911,8 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
         expect(outcome).toEqual({
           status: "recorded",
           created: true,
+          dataFiles: 0,
+          ownData: [],
           response: RECORDED,
         });
         expect(calls.map(({ fn, did }) => [fn, did])).toEqual([
@@ -1089,6 +1225,8 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
                 status: "recorded",
                 created: true,
                 response: RECORDED,
+                dataFiles: 1,
+                ownData: ["/notes.json"],
               }),
             render: (value) => printed.push(value),
             note: () => {},
@@ -1103,6 +1241,8 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
           version: 3,
           visibility: "private",
           autoShare: "sharing_off",
+          dataFiles: 1,
+          privateDataFiles: ["/notes.json"],
         },
       }]);
     });
@@ -1208,6 +1348,8 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
                 status: "recorded",
                 created: true,
                 response: RECORDED,
+                dataFiles: 0,
+                ownData: [],
               });
             },
             render: (value) => printed.push(value),
