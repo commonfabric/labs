@@ -183,8 +183,9 @@ declares one.
   (D14).
   The compiler rejects a derived value that requests from any other sink,
   and the plan verifier rejects a plan that does. An effect that changes the
-  outside world is enqueued by a handler: from a person's event, or from a
-  rule with a sponsor.
+  outside world is enqueued by a handler: from a person's event, from a
+  rule with a sponsor, or from an event that a derived position issues
+  once (EFFECT-61).
 - **EFFECT-22.** A request value is computed per label class, like any view.
   Two label classes that compute the same payload hold separate response
   rows. A request whose existence is confidential to one person is kept in
@@ -234,6 +235,55 @@ that someone looked, and when. Both are the row "a request issued by a
 derived value" in
 [Rulings needed](08-labels-and-policy.md#rulings-needed), which the owner
 has ruled.
+
+### Events issued once
+
+A derived position causes a change by issuing an event at most once for
+a key ([LANG-136](02-pattern-language.md)). It is the form for work that
+follows from the data and not from a gesture, and it keeps the boundary of
+D14: every change, and every request to a sink that is not repeatable,
+leaves from a handler's commit.
+
+- **EFFECT-61.** An event issued once compiles to three parts that a plan
+  already has. A derived value computes the event and its key. A _marker_
+  relation holds one row for each key under which an event was sent, with the
+  event's identifier and, once it has settled, its outcome. A rule
+  ([VIEW-63](07-queries-views-and-rules.md#rules)) has the trigger that the
+  event has a value and no marker exists for its key. The rule fires for the
+  latest state, on written rows and never on demand, and runs as its writer
+  (VIEW-90). Its handler writes the marker and sends the event, in one commit,
+  with an identifier minted from the marker (DATA-17), so the event is
+  admitted once however often the firing is delivered (VIEW-65). The key is
+  the instance, the call site, the owning row, the user where the event reads
+  user-scope state, and the author's key. It holds no digest of the event and
+  no label class: the event is computed once, by the firing's handler, as the
+  firing's acting principal. A marker is owned by the instance or the row its
+  call belongs to (DATA-77). It is removed with its owner and returns with it
+  on an undo or a recovery, and nothing else removes one, so no retention
+  makes a key send twice. A marker whose key names a user is in that user's
+  partition. A firing is held to the budget and the hop limit of every rule
+  (VIEW-69, VIEW-70), and carries the label of what triggered it (VIEW-68), so
+  the verb's handler writes only where that label may flow.
+- **EFFECT-62.** An `agent` call ([LANG-137](02-pattern-language.md)) compiles
+  to an event issued once, sent to a handler the compiler emits, and to a
+  response relation as a generation has. That handler enqueues one request to
+  the harness's sink (EFFECT-48). The request holds the prompt's parts, each
+  with its label, the profile's name, the result's type, and the requester,
+  which is the firing's acting principal. The connector writes it as a row of
+  `HarnessRequests` (EFFECT-55). A harness takes a request only of a person
+  whose chain it holds ([RUN-15](28-harness-runs-and-records.md#the-worker)),
+  so a run is done by a harness to which the requester issued an `acts-for`
+  delegation, which the requester's home space records
+  ([IDENT-19](22-identity-and-delegation.md#acting-for-a-principal)). That is
+  where a person chooses the harness that runs their agents, and with it the
+  tools those runs have. The run reads and calls as the requester, within that
+  delegation (IDENT-14). A part of the prompt is the requester's direct
+  command only where its value carries the requester's authorship unchanged
+  (LABEL-108); every other part is context, and a run with no direct command
+  changes nothing ([AGENT-8](26-agent-harness.md)). The result the run
+  supplies is checked against the result's type and becomes the response row,
+  and a run that fails or is canceled gives an error. While no harness holds
+  the requester's chain, the request waits and the call reads as pending.
 
 ### Streaming
 
@@ -356,7 +406,8 @@ and the server treats its events as it treats any session's.
 
 - **EFFECT-48.** A pattern starts a harness task by a request to the
   harness's sink. That sink is not repeatable, so the request comes from a
-  handler.
+  handler: one an author wrote, or the one an `agent` call compiles to
+  (EFFECT-62).
 - **EFFECT-49.** What the agent writes arrives as events from its own
   session, with its own principal and integrity. The harness's enforcement of
   what the agent may observe stays as its specification states.
@@ -543,6 +594,21 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
 - **T-EFFECT-16. Freshness and budget.** With a declared interval, a bucket
   change with a consumer issues one request, and without a consumer issues
   none. A call site over its budget issues nothing and reads as an error.
+- **T-EFFECT-21. An agent run from a derived value.** A pattern calls `agent`
+  for each task, and a harness for tests follows the requests. Ana adds a task
+  with no view open: one request row is written with Ana as its requester. A
+  harness that holds Ana's chain claims it, and one that holds only Ben's does
+  not. The run's result is the call's value for every reader who may read it.
+  The task's text, which Ana authored, is a direct command, and a changing
+  call the run makes on it commits with Ana as the acting principal and the
+  harness's key as the delegate. With the same words composed into one string
+  with other text, the run's changing call is refused and its result is still
+  written. Ben marks Ana's task ready: the run is Ben's, Ana's text is context
+  to it, and it changes nothing. Editing the text starts no second run, and
+  changing the key starts one. With no harness holding the requester's chain,
+  the call reads as pending, and a harness that is given the chain later
+  claims the request. The plan holds no request to the harness's sink in a
+  derived value.
 - **T-EFFECT-17. End to end.** For each connector the product ships, one
   request goes from a pattern's source through the compiler, the commit, the
   dispatcher, the connector's process, and back to a hole on a screen in a

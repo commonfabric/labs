@@ -427,13 +427,10 @@ Each test runs through
 - **A page's sign-in.** RUN-12 gives the console the socket's secret. A
   console that several people use needs each of them to be a principal, and
   a ceiling per person (RUN-10) needs to come from who they are.
-- **The pattern that holds requests.** RUN-15 needs a pattern with a view
-  of requests, a verb that claims, and a verb that records a result. Which
-  pattern that is, and whether it ships with the engine, is for M9 to
-  state.
-- **Where a worker's chains come from.** RUN-15 has a harness hold a chain
-  for each person it serves. How a person gives a worker one, and how a
-  worker learns of a new person, is not specified.
+- **A person with no harness.** A request of a person whose chain no
+  harness holds waits (EFFECT-62). What the person is shown about a run
+  that waits, and where in their home they add a harness, is the home
+  pattern's to design.
 - **One store for several harness processes.** RUN-16 gives one process
   the store. Two harnesses on one machine use two work roots. Whether they
   should share one is open, and RUN-27 would change with it.

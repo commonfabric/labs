@@ -589,7 +589,10 @@ ends.
   change, and get the cost notice of LANG-49.
 - **LANG-46.** A derived value writes nothing and enqueues nothing except a
   repeatable effect (D14). A derived value that reaches a write through a
-  helper is a compile error reported at the call.
+  helper is a compile error reported at the call. A derived position
+  causes a change in one way only: it issues an event once (LANG-136),
+  and the change is made by that event's handler, in that handler's
+  commit.
 - **LANG-47.** A derived value has no clock and no randomness. It may read
   the viewer from the context, and it may read the current date or a time
   bucket of a stated period from the context. The bucket is an input of the
@@ -1138,8 +1141,66 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   pattern's values.
 - **LANG-66.** Such a call in a derived position is limited to repeatable
   effects (D14). An effect that changes the outside world is enqueued by a
-  handler. [Effects and agents](10-effects-and-agents.md) owns the
-  mechanism, the labels, and the budget.
+  handler. [Effects and agents](10-effects-and-agents.md) owns the mechanism,
+  the labels, and the budget.
+- **LANG-136.** `once(verb, event)` in a derived position sends `event` to
+  `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is
+  an expression over the pattern's values. This is how something that is true
+  of the data, and not a person's gesture, causes a change: the change is the
+  verb's handler's (D14), and the derived value still writes nothing
+  (LANG-46). The event is sent once for each instance and call site, for each
+  row where the call is inside a `map` over a collection, for each user where
+  the event reads a field of the user scope, and for each value of `key` where
+  a third argument gives one, as `once(verb, event, key)`. A key is a scalar,
+  a reference, or a record of those. The event is sent after the commit that
+  first makes `event` a value other than `undefined` for a key under which
+  none was sent. Nobody has to be reading: what sends it is the data and not
+  demand ([EFFECT-61](10-effects-and-agents.md)). An author holds a send back
+  by making the event `undefined`, and asks for another by changing the key. A
+  later change of `event` under the same key sends nothing. The event runs as
+  the principal whose write caused it
+  ([VIEW-90](07-queries-views-and-rules.md#rules)). The call's value reads as
+  an effect's does (LANG-65): pending, then the verb's result, or an error
+  that holds a refusal's reason, and a refused event is not sent again. An
+  event that reads a session-scope or a presence field is a compile error
+  (CLIENT-56). So is `once` in a handler, which sends a verb an event by
+  calling it (LANG-41). The spelling is a placeholder.
+- **LANG-137.** `agent<Result>(request)` asks an agent harness for a run and
+  reads as a generation reads (LANG-65): pending, then a value of `Result`, or
+  an error. It differs from `generateObject` in where the work is done. A
+  generation is one request to a model. A run is done by the harness of the
+  person it runs for, with the tools that harness is configured with, and it
+  reads and calls what that person's delegation to the harness covers
+  ([EFFECT-62](10-effects-and-agents.md)). `request` holds `prompt`, a string
+  or an array of strings that are its parts; optionally `profile`, the name of
+  a profile the harness holds; and optionally `key`. Starting a run is not
+  repeatable, so a call in a derived position is issued as `once` issues an
+  event (LANG-136): once for each instance, call site, row, user, and key,
+  when the request first has a value, as the principal whose write caused it.
+  The request is evaluated then, and a later change of the prompt under the
+  same key starts no second run. What a run may change follows the integrity
+  of the prompt. A part that is a value a person authored, passed on
+  unchanged, is that person's command to the run. A part the pattern composed
+  is context, whatever it says, so an author who wants a person's words to be
+  a command keeps them a part of their own. The spelling is a placeholder.
+
+  An invented example:
+
+  ```text
+  interface Task {
+    text: AuthoredByCurrentUser<string>;
+    ready: boolean;
+  }
+
+  tasks.map((task) => {
+    const run = agent<Summary>(
+      task.ready
+        ? { prompt: [task.text, `Loaves on the list: ${loaves.length}`] }
+        : undefined,
+    );
+    return <li>{run.pending ? "Working" : run.result?.text}</li>;
+  });
+  ```
 
 ### Search
 
@@ -1437,7 +1498,7 @@ Each exclusion has a replacement in the language or outside it.
 | A key built from strings, numbers, or principals | The system mints identity | A reference; a lookup among rows the code may read |
 | A list encoded in a string | Arrays and records are in the language | An array |
 | A numeric identifier for a relation, a field, or a label class | The system assigns them | Nothing. The compiler derives them. |
-| A write from a derived value | A view has no effects on state | A handler; a rule |
+| A write from a derived value | A view has no effects on state | A handler; an event issued once (LANG-136) |
 | Two interfaces for the rows of one collection, one with the policy types and one without, or an inherited field declared again with a policy type | A relation's policy is declared once (LANG-104) | One interface that holds the policy types, and the written type of the handler's `const` where TypeScript asks for it (LANG-102) |
 | `satisfies` on a pattern's result, with a type that lists the view | The view is not an output | `pattern<Input, Output>(fn)`, which checks the result against `Output` (LANG-58) |
 | Verbs returned in a nested record, or only on one path | A pattern's exports are one record | Verbs returned as properties of the result on every path, each making its own check of who acts |
@@ -1677,6 +1738,19 @@ implementation plan sets out.
   field. With the contract's `self` removed and nothing else changed, the
   guest node states no `self`. The guest's source, compiled against the same
   contract, fails to type-check where it reads an input the contract lacks.
+- **T-LANG-30. Issued once.** A pattern lists tasks and, for each, calls
+  `once` with a verb that stamps the task, and `agent` with the task's text.
+  In plain evaluation, adding three tasks sends three events and starts three
+  runs, with no view read. Changing a task's text sends nothing and starts
+  nothing. Changing a task's key sends one more. A task whose event is
+  `undefined` sends nothing until a write makes it a value. The value of each
+  call reads pending and then the result, and a refused event reads as an
+  error and is not sent again. Each of these fails to compile: `once` in a
+  handler, an event that reads a session-scope field, an event that reads a
+  presence field, a verb argument that is not a verb reference, and a key that
+  holds a collection. The plan of the pattern holds, for each call, a derived
+  value, a marker relation, and a rule that runs as its writer, and holds no
+  request to a non-repeatable sink in a derived value.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored

@@ -200,7 +200,7 @@ struct Plan {
 | Constants | Regular expressions and large constant values, each once. A function names one by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation |
 | Functions | Bodies in the function representation | The reference interpreter, the executor |
 | Handlers | For each handler: its function, its event and result types, its state, field by field, as a field, a collection, or an input of the instance, or as open (PLAN-98), whether it is an exported verb, whether it is bound (PLAN-97), and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
-| Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, and its budget | The rule engine |
+| Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or its writer (VIEW-90), and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
 | Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
 | Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
@@ -779,6 +779,19 @@ know about a plan without reading its body.
   list names a file twice, or whose grants hold a name LANG-133 does not list.
   The check of a pattern prints, for each guest node, everything the guest is
   given, may send, and is granted.
+- **PLAN-105.** An event issued once (LANG-136) is three parts of a plan that
+  the plan marks as one _issue_: the derived value that computes the event and
+  the key, the marker relation, and the rule
+  ([EFFECT-61](10-effects-and-agents.md)). The verifier checks an issue as a
+  whole. The rule's trigger is that derived value with the marker excluded,
+  and reads no session-scope or presence field. The rule fires for the latest
+  state and runs as its writer. Its handler writes the marker and sends one
+  event to the verb the issue names, and does nothing else. The marker is
+  owned by the instance or the row the call belongs to. For an `agent` call
+  the issue also names the result's type and the response relation, and the
+  handler's one request is to the harness's sink (EFFECT-62). A plan in which
+  any other rule runs as its writer, or in which a derived value requests from
+  a sink that is not repeatable, is rejected.
 - **PLAN-102.** An exported output whose value is a collection of rows is
   a view of those rows whether or not its expression ends in a `map`. An
   export of `rows.toSorted(compare).slice(a, b)`, or of a filter of a

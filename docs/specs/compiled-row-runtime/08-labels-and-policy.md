@@ -299,6 +299,16 @@ Checks run in four places:
   an event carries no evidence of a gesture. For an upgrade under a
   follow the owner ruled this, and it is a row of
   [Rulings needed](#rulings-needed).
+- **LABEL-108.** A firing that runs as its writer (VIEW-90) is an event of
+  that principal for every decision: its role, what it reads, its user
+  partition, and the integrity of what its handler writes (LABEL-46). It is
+  not that person's gesture and it states nothing new in their name. It
+  carries no evidence (LABEL-25), and it adds no authorship to a value. A
+  value keeps the integrity it had: a field a person authored keeps that
+  authorship where a firing passes it on unchanged, and text that a handler
+  composes has the integrity of the handler's plan and no person's. A request
+  to an agent harness is judged by this
+  ([EFFECT-62](10-effects-and-agents.md)).
 - **LABEL-26.** The context a boundary check receives carries what §8.10 of
   the specification gives it, including the purpose and the identifier of a
   consumed intent.
@@ -1099,6 +1109,7 @@ correspondence procedure, which is where its text and its proof belong.
 | Who reads the member list | A principal whose role is `reader` or higher reads the list of a space's members, and a pattern reads it as its reader, labeled with the space (SPACE-16, SPACE-21, LANG-125, LANG-129). The record of membership changes stays with owners. The list is to move under a label of its own, which module 21 lists as an open question. |
 | The label of a presence entry | An entry, with its principal and the fact that its session is connected, is released to every session that may read the presence field. A published value is relayed under the label that the client's kernel derived, where the server finds that the label flows to the field's (LABEL-106). |
 | What a guest frame's label starts from, and who is looking | A frame's label is empty when the frame is made and grows with each thing delivered. The handle of the viewer's own principal adds nothing to it. The frame's label is the label of each argument a guest sends and of each presence value it publishes (LABEL-107). |
+| The acting principal of a firing that a person's write caused | A rule that issues an event once runs as its writer: the firing has the acting principal of the event whose commit caused it, is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). |
 
 ### Parked
 
