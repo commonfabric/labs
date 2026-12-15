@@ -203,8 +203,9 @@ mail.
   resolves a policy type, so a local alias means the same and a
   pattern-local type with the same spelling means nothing, and it writes the
   `sender` role into the handler's requirements in the plan's interface
-  (PLAN-51). No other role is declared this way: a verb for one principal
-  alone is handler code ([LANG-30](02-pattern-language.md)). The server
+  (PLAN-51). `RequiresOwner` (SHARE-23) is the one other declaration of
+  a role. A verb for one principal alone is handler code
+  ([LANG-30](02-pattern-language.md)). The server
   reads a handler's requirement from the interface and evaluates nothing of
   the pattern to decide admission, and no name among a pattern's exports
   changes who may call a verb.
@@ -218,6 +219,21 @@ mail.
   });
   ```
 
+- **SHARE-23.** A pattern declares that only an owner of the space may
+  send a verb an event by wrapping the event type of the verb's handler
+  in `RequiresOwner`. It is written, resolved, and recorded as
+  `AdmitsSender` is (SHARE-22), and it writes the `owner` role into the
+  handler's requirements in the plan's interface. The server refuses an
+  event from a principal with a lower role when it admits the event and
+  again when the event commits
+  ([SPACE-15](21-spaces-and-membership.md#members-and-roles)). An event
+  that a handler or a rule sends is admitted by the role of the principal
+  it acts as. Both wrappers on one event type are a compile error. The
+  declaration states who may send. It adds no integrity to what the
+  handler writes, and a field that only that handler may change states
+  so with a write policy ([LANG-120](02-pattern-language.md)). The
+  spelling is a placeholder.
+
 ### Product protocols
 
 Each row is something a product does, what it is built
@@ -230,6 +246,11 @@ from, and what the engine does not hold for it.
 | Offer a person something in a space of mine | An addressed invitation or a grant, and an event to an `offer` verb of the person's home pattern, which admits senders. With `sender_role` off, an offer reaches only a person who shares a space with the offerer, and otherwise the product gives the offerer a link | The offer's rows, and the rule in the home pattern that lists them |
 | A person's list of spaces | Rows in the home space, written after `create` and after `redeem` | The rows and their view |
 | A roster shown in a room | Rows of the room's pattern, written by a verb a new member calls | The rows |
+| A room in a space of its own, made from a pattern's view | The space control and the run of SHARE-24 | The row that holds the reference to the room's root, and the room's roster |
+| Add or remove a room's member from inside the room | The space control's `grant` or `revoke` ([CLIENT-93](09-client-and-rendering.md#trusted-actions)), whose event then reaches a verb of the room that writes or removes the roster row and that only an owner may send (SHARE-23) | The roster rows |
+| A roster that agrees with the member relation | An owner's client reads `members`, compares it with the roster rows, and sends the room's owner verbs for the difference. A redemption, a `leave`, and a change made on another surface reach the roster this way | The roster rows |
+| Tell a room's members something when none of them is connected | Each roster row holds a reference to an export of that member's home pattern, taken from a wish when the member joined ([DATA-95](05-data-model.md)). A handler of the room sends its verb an event, which the `sender` role admits (SHARE-14) | The rows each home pattern keeps |
+| A room that was deleted, or that the person was removed from | The read through the room's reference is `refused` for both ([XSPACE-56](12-across-spaces-and-servers.md)). An owner who deletes a room first tells its members, as the row above says | The notice, and the control that removes the room's row from a list |
 | Tell "joined" from "ready to show" | A committed `redeem` and a role in `me` (SHARE-20), then the first frame of a subscription to the root | Nothing |
 | A room anyone with the link may enter | An open invitation with many uses, or a reviewed `grant` to `everyone` | The link |
 | One room per meeting, whoever asks first | A pattern with a verb that records the first space registered for a key and returns it | The allocator's space and its rows |
@@ -272,6 +293,46 @@ from, and what the engine does not hold for it.
   that records it. A removal that arrives after a later join therefore
   changes nothing, and a later join never leaves an earlier membership's
   identifier in the row.
+- **SHARE-24.** Making a space from a pattern's view
+  ([CLIENT-93](09-client-and-rendering.md#trusted-actions)) is a run
+  (SHARE-18) with these steps, in this order:
+
+  1. The client makes the space's key, signs a genesis that names the
+     person as first owner and the lineage of the proposed root
+     ([SPACE-2](21-spaces-and-membership.md#what-a-space-is)), and
+     discards the key. It writes the run's row in the home space with
+     the signed genesis, the proposed bindings, the subjects and their
+     roles, and the instance and the verb that the last step sends to.
+     A genesis is no secret.
+  2. `create` with that genesis, which is idempotent by the space's
+     identifier (SPACE-7).
+  3. The installation of the root's pattern in the new space, and
+     `instantiate` of the root with the bindings
+     ([LIFE-69](13-lifecycle-and-migration.md#administration)). Where
+     the lineage is published, the client records a follow and sends
+     `apply` ([FOLLOW-25](25-releases-and-following.md)). Otherwise it
+     sends a `save` of the bundle, which it holds only where the person
+     may read the pattern's source
+     ([LIFE-72](13-lifecycle-and-migration.md#administration)). Where it
+     can do neither, the control begins no run and says why.
+  4. A `grant` for each subject (SPACE-18).
+  5. The row for the space in the home space (SPACE-24, SHARE-21).
+  6. An offer to each subject, as the table above builds one, with a
+     reference to the root.
+  7. The control's event, with a reference to the root and the subjects
+     that were granted.
+
+  Each step has a read that shows whether it took effect (SHARE-20). A
+  client that resumes a run holds evidence for no grant, because evidence
+  is produced only where the person acted (SPACE-25), so it shows the
+  grants that remain on its own surface before it sends them. No step
+  removes a space: a run that the person abandons after step 2 leaves a
+  space that the person deletes or keeps. A binding of the root is an
+  argument of the person's `instantiate` and is checked against the
+  root's input types there. A binding that is a reference into the space
+  the control is in is a reference into another space
+  ([DATA-16](05-data-model.md#references)), which each member of the new
+  space reads as itself.
 
 ## Failure modes this design rules out
 
@@ -379,6 +440,31 @@ from, and what the engine does not hold for it.
   copies, and the journals of
   [Server host](11-server-host.md#configuration-deployment-and-backup),
   and nothing else.
+- **T-SHARE-13. A verb for owners.** A verb whose event type is wrapped
+  in `RequiresOwner` is refused from a writer at admission. An owner's
+  event that is admitted, and whose sender is demoted before it commits,
+  is refused at commit. A handler that a writer's event runs sends the
+  verb an event, and that event is refused. A local alias of the wrapper
+  means the same, a pattern-local type with its spelling means nothing,
+  and both wrappers on one event type fail to compile. `described`
+  states for a writer that it does not meet the verb's requirements.
+- **T-SHARE-14. A room in a space of its own.** A person uses the space
+  control of a list of rooms with a root, a title, and two subjects. The
+  run makes one space with that root, grants both, writes one row in the
+  home space, sends one offer to each subject, and sends the control's
+  event once, and the list then shows the room. The client is stopped
+  after each step in turn and a second client of the person resumes: the
+  result is the same, and where grants remain the second client shows
+  them on its own surface before it sends them. A pattern whose bundle
+  the client cannot obtain begins no run. Inside the room, the owner adds
+  a third member and removes one through the control, and the roster
+  rows follow. A member who joined by a link has no roster row until an
+  owner's client compares `members` with the roster. A handler of the
+  room sends a notice to each member's home through the reference in the
+  roster row, with no client of those members connected, and each home
+  lists it. The owner deletes the room: each member's list reads it as
+  `refused`, in equal bytes with a room the member was removed from, and
+  the notice sent before the deletion is what tells the two apart.
 
 ## Interfaces to other modules
 
@@ -427,3 +513,14 @@ no invitation and no capability that admits a write without a read.
   the other server is not specified.
 - **The lifetime and the uses a deployment allows** are configuration
   with no default.
+- **The bundle of a room's pattern.** Step 3 of SHARE-24 installs the
+  root from a release or from source the person may read. A person who
+  may use a pattern in one space and read neither cannot make a room of
+  it in another. Whether a space may let its writers copy a pattern it
+  holds into a space they create is not decided.
+- **A member who is not an owner adds a member.** `grant` is an owner's
+  reviewed act (SPACE-17). A product in which every member may add
+  another either makes each member an owner, with everything an owner
+  may do, or keeps requests as rows that an owner confirms. Whether a
+  role between `writer` and `owner` should admit `grant` alone is the
+  owner's to decide.

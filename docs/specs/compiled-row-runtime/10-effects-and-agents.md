@@ -388,6 +388,62 @@ and the server treats its events as it treats any session's.
   is kept by default. A reopened view, a retried event, and a restarted
   server each find the row and issue nothing.
 
+### Files a person uploads
+
+A person adds a file to a space by picking it in a view. The bytes go to
+the blob connector that holds large results, and a row holds a reference
+to them.
+
+- **EFFECT-56.** A _blob reference_ is a value with three parts: the hash
+  of some bytes, their media type, and their size. It is what EFFECT-50
+  puts in a response row, and `BlobRef` is its type in the language
+  (LANG-124). It is not one of the references of
+  [Data model](05-data-model.md#references): it names no row, and no
+  instruction of a plan reads the bytes. A blob reference belongs to the
+  space whose blob store holds the bytes. A write of one into a row of
+  another space is refused at commit. What another space refers to is
+  the row that holds the file (DATA-16), which each reader reads as
+  itself (XSPACE-56).
+- **EFFECT-57.** A client uploads bytes with a request outside the
+  socket, to the server that holds the space, with the session's token
+  in a header (CONN-13). The request names the space and the media type.
+  The server admits it for a principal whose role in the space is
+  `writer` or higher, up to the size the deployment allows for one file
+  and the bytes it allows one principal to hold with no row. It refuses
+  an upload over the size before it stores the bytes. The blob connector
+  stores the bytes once under their hash, and the server returns a
+  _receipt_: a keyed token (CLIENT-64) over the space, the principal,
+  the hash, the media type, the size, and a time at which it lapses. The
+  response is the same in bytes and in what it does whether or not the
+  store already held those bytes.
+- **EFFECT-58.** An event's argument of type `BlobRef` that a client
+  supplies carries a receipt. Admission verifies the receipt's code, and
+  that it names this space and the acting principal and has not lapsed.
+  An argument with no receipt that holds is refused as an argument of the
+  wrong type. A client therefore cannot turn a hash it learned into a
+  reference that a row holds. A blob reference that a handler read from
+  a row of the space needs no receipt: copying it to another field is a
+  flow of a value, checked as any flow is.
+- **EFFECT-59.** A client fetches bytes by naming where it was sent the
+  reference: the instance, the view, the row, and the column, with the
+  session's token in a header. The server evaluates that value for the
+  session's principal at that moment (DATA-11) and returns the bytes of
+  the reference it holds, whole or as a range. For a value the principal
+  may not read, a value that holds no reference, and bytes the store no
+  longer has, it returns the refusal of DATA-61 in equal bytes. No
+  request names a hash, and no location holds a token. The response
+  states the stored media type and tells the browser to infer no other.
+  This is how EFFECT-51 serves a large result too.
+- **EFFECT-60.** The space's store counts the fields that hold each blob
+  reference, in the transaction that writes or removes one. The blob
+  connector keeps bytes while that count is above zero. It removes bytes
+  that no field holds within the deployment's retention time, counted
+  from the removal of the last field, or from the lapse of the receipt
+  for bytes that no row ever held. Removing the last row that holds a
+  file therefore removes the file's bytes. A row brought back by an undo
+  or a recovery after its bytes were removed holds a reference whose
+  fetch is refused (EFFECT-59).
+
 ## Failure modes this design rules out
 
 | Failure | Prevented by | Found by | Evidence |
@@ -489,6 +545,21 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   request goes from a pattern's source through the compiler, the commit, the
   dispatcher, the connector's process, and back to a hole on a screen in a
   browser.
+- **T-EFFECT-20. An upload.** A writer uploads a picture and sends its
+  reference to a verb that stores a row, and a second member's session
+  fetches the bytes through the row's view, whole and as a range. An
+  event whose `BlobRef` argument carries no receipt, a lapsed one, one
+  issued to another principal, or one issued for another space is
+  refused. An upload by a `reader` is refused, and one over the size
+  bound is refused before its bytes are stored. Two principals upload
+  the same bytes: each response equals in bytes the response for bytes
+  the store did not hold, and the store holds one copy. After the row is
+  removed and the retention time has passed, the bytes are gone and a
+  fetch is refused, and bytes that no row ever held are gone after their
+  receipt lapses. A write of the reference into a row of another space
+  is refused at commit. The server has no route that takes a hash. After
+  the member's role is revoked, its fetch is refused in equal bytes with
+  a fetch for a row that never existed.
 
 - **T-EFFECT-18. Home decisions.** An agent acting for the owner with
   permission to propose subscribes and submits proposals. It cannot decide
@@ -562,6 +633,18 @@ supplier's integrity counted.
 - **Retention of response rows**, and what a space pays to keep them.
 - **Parts lost at a restart.** EFFECT-35 shows pending after a restart.
   Whether a connector can resume a stream is per connector.
+- **Files and a restored space.** A backup of a space is one file
+  (SERVER-46) and holds no file's bytes. Whether a restore brings back
+  bytes that were removed after the backup, and how long the blob
+  connector keeps bytes for that, is not designed. EFFECT-60 refuses the
+  fetch until it is.
+- **A connector that reads a file.** A request that asks a service to
+  transcribe or summarize an uploaded file would carry a blob reference
+  in its payload. How the connector is given the bytes under the
+  request's label is not designed.
+- **The size of one file, and uploads that resume.** The size bound is
+  configuration with no default, and EFFECT-57 sends a file in one
+  request.
 - **Binding a sink.** EFFECT-1 makes the binding a row. What a person sees
   when a pattern asks for a sink the space has not bound is a product
   decision.
