@@ -132,7 +132,8 @@ changes the text index after LS.6 has.
   `runtime/core/exec/src/eval/` for text search, and the compiler's
   declaration of the index. LS.4 and LS.5 have finished with the last
   two.
-- **Tests.** The search rows of T-TGT-14.
+- **Tests.** The search rows of T-TGT-14, T-SEARCH-18 but for its memory
+  budget, and T-SEARCH-19.
 
 ### LS.7 Bulk writes
 
@@ -154,7 +155,8 @@ changes the text index after LS.6 has.
 - **Read first.** STORE-38 to STORE-42, STORE-76, SERVER-30.
 - **Files owned.** `runtime/core/store/src/image/` and
   `runtime/core/store/src/park/`.
-- **Tests.** The memory row of T-TGT-14.
+- **Tests.** The memory row of T-TGT-14, T-STORE-28, and the memory budget
+  of T-SEARCH-18.
 
 ### LS.9 Text values
 
@@ -174,7 +176,7 @@ changes the text index after LS.6 has.
 - **Files owned.** `runtime/core/store/src/log/`, and the text index's
   detail in `runtime/core/store/src/search/`, which LS.6 has finished
   with.
-- **Tests.** The disk row of T-TGT-14.
+- **Tests.** The disk row of T-TGT-14, and T-STORE-29.
 
 ## Gate
 
