@@ -231,7 +231,22 @@ fn translate(event: &Value, names: NameTable) -> Option<Value> {
         } } } }),
         _ => return None,
     };
-    Some(translated)
+    Some(without_nulls(translated))
+}
+
+/// Removes each member that is null: a member today's event does not hold
+/// is absent from the translated event.
+fn without_nulls(value: Value) -> Value {
+    match value {
+        Value::Object(members) => Value::Object(
+            members
+                .into_iter()
+                .filter(|(_, member)| !member.is_null())
+                .map(|(name, member)| (name, without_nulls(member)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 fn text_of<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -630,13 +645,27 @@ impl Session for TodaySession {
             return Err(failed("no turn was started"));
         };
         let shared = self.process.shared.clone();
+        // The chat service sends `turn_canceled` when it accepts the
+        // cancellation, before the loop has stopped. The run has ended when
+        // the session's status after that is no longer one of a run in
+        // flight.
         let ended = |lines: &Lines| {
+            let mut canceled = false;
             lines.received.iter().any(|line| {
-                text_of(line, "/turnId") == Some(&turn)
-                    && matches!(
-                        text_of(line, "/event/kind"),
-                        Some("turn_completed" | "turn_failed" | "turn_canceled")
-                    )
+                let kind = text_of(line, "/event/kind");
+                if text_of(line, "/turnId") == Some(&turn) {
+                    canceled |= kind == Some("turn_canceled");
+                    if matches!(kind, Some("turn_completed" | "turn_failed")) {
+                        return true;
+                    }
+                }
+                canceled
+                    && (kind == Some("session_closed")
+                        || (kind == Some("status_changed")
+                            && !matches!(
+                                text_of(line, "/event/session/status"),
+                                Some("turn_running" | "canceling")
+                            )))
             })
         };
         let deadline = Instant::now() + limit;

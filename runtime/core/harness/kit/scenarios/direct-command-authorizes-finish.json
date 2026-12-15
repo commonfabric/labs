@@ -1,0 +1,105 @@
+{
+  "title": "A direct command a named surface bound authorizes the call that ends the turn",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-3",
+      "AH-LIFE-1"
+    ],
+    "requirements": [
+      "AGENT-16",
+      "AGENT-30",
+      "AGENT-50"
+    ],
+    "tests": [
+      "T-AGENT-9"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "finish",
+                "input": {
+                  "outcome": "completed",
+                  "message": "The task is done."
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Finish the task.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 1
+      }
+    },
+    {
+      "request": {
+        "number": 1,
+        "tools": {
+          "offers": [
+            "finish"
+          ]
+        }
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "finish"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "run-completed"
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}
