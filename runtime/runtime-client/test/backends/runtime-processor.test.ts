@@ -4178,15 +4178,25 @@ describe("runtime-processor", () => {
         sync: () => Promise.resolve(),
       };
       let startedDirectly = false;
+      // The Home space's cell: the controller reads it by the space's DID
+      // (`getSpaceCell`), which for a Home is the cell `getHomeSpaceCell`
+      // names, so the stand-in answers both with it.
+      const homeSpaceCell = {
+        sync: () => Promise.resolve(),
+        key: () => ({
+          get: () => ({ resolveAsCell: () => defaultPatternCell }),
+        }),
+      };
       const runtime = {
         userIdentityDID: "did:key:test-home",
         experimental: {},
-        getHomeSpaceCell: () => ({
-          sync: () => Promise.resolve(),
-          key: () => ({
-            get: () => ({ resolveAsCell: () => defaultPatternCell }),
-          }),
-        }),
+        getHomeSpaceCell: () => homeSpaceCell,
+        getSpaceCell: (space: string) => {
+          if (space !== "did:key:test-home") {
+            throw new Error(`unexpected space ${space}`);
+          }
+          return homeSpaceCell;
+        },
         storageManager: { synced: () => Promise.resolve() },
         start: () => {
           startedDirectly = true;
