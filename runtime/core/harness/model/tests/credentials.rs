@@ -1,0 +1,716 @@
+//! Credentials: the API key of a gateway, the sign-in of the Codex
+//! adapter and its renewal, and what binds a session to one of them
+//! (AGENT-22, RUN-21, AH-INV-5).
+
+mod support;
+
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use harness_kit::{
+    gateway::{Gateway as Kit, Respond, Script, StatusReply, Step},
+    names::NameTable,
+    wire::{ModelReply, WireFormat as KitFormat},
+};
+use harness_loop::Gateways;
+use harness_model::{CredentialState, DevicePoll, ModelGateways, Secret, SignInError, WireFormat};
+use harness_records::{Boundary, Class};
+use serde_json::{Value, json};
+use support::*;
+
+fn codex(replies: Vec<Respond>) -> Kit {
+    let steps = replies
+        .into_iter()
+        .map(|respond| Step {
+            format: None,
+            capture: Vec::new(),
+            hold: false,
+            respond,
+        })
+        .collect();
+    let script = Script {
+        format: KitFormat::CodexResponses,
+        steps,
+    };
+    Kit::start(script, NameTable::same()).unwrap()
+}
+
+fn done() -> Respond {
+    Respond::Message(ModelReply {
+        text: Some("Done.".into()),
+        ..ModelReply::default()
+    })
+}
+
+/// The time the tests' environment starts at, in milliseconds.
+const NOW: u64 = 1_800_000_000_000;
+
+/// A sign-in service that returns the tokens of `made-up-account`, marked
+/// with the number of the request, and lasting an hour.
+fn sign_in_service() -> Server {
+    Server::start(|number, _| {
+        json_response(200, &tokens("made-up-account", &number.to_string(), 3600))
+    })
+}
+
+fn file_text(home: &Path) -> String {
+    std::fs::read_to_string(home.join("credentials.json")).unwrap()
+}
+
+/// Every secret of a sign-in the tests' services issue.
+fn secrets_of(home: &Path) -> Vec<String> {
+    let file: Value = serde_json::from_str(&file_text(home)).unwrap();
+    let stored = &file["owners"]["alice"][GATEWAY];
+    ["access_token", "refresh_token", "account"]
+        .iter()
+        .map(|name| stored[name].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_sign_in_in_a_browser_ends_with_tokens_in_the_credential_file() {
+    let service = sign_in_service();
+    let kit = codex(vec![done()]);
+    let home = tempfile::tempdir().unwrap();
+    let gateways = gateways_in(
+        home.path(),
+        codex_entry(&kit.url(), &service.url(), json!({})),
+        keyed(),
+    );
+    assert_eq!(
+        gateways.credential_state(GATEWAY, "alice").unwrap(),
+        CredentialState::Absent
+    );
+    // Before the sign-in, the session is refused before any request.
+    let fault = gateways.gateway(&model(), None).err().unwrap();
+    assert_eq!(fault.class, Class::configuration());
+
+    let sign_in = gateways.sign_in(GATEWAY).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let redirect = format!("http://localhost:{port}/auth/callback");
+    let authorization = sign_in.authorization(&redirect).unwrap();
+    assert!(
+        authorization
+            .url
+            .starts_with(&format!("{}/oauth/authorize?", service.url()))
+    );
+    let state = authorization
+        .url
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("state="))
+        .unwrap()
+        .to_owned();
+
+    // The browser comes back: first a request that is not this sign-in's
+    // redirect, then the redirect.
+    let browser = std::thread::spawn(move || {
+        let get = |target: &str| {
+            use std::io::{Read as _, Write as _};
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(stream, "GET {target} HTTP/1.1\r\nhost: localhost\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        let forged = get("/auth/callback?code=forged-code&state=not-the-state");
+        let real = get(&format!("/auth/callback?code=made-up-code&state={state}"));
+        (forged, real)
+    });
+    let code = authorization.receive(&listener).await.unwrap();
+    let (forged, real) = browser.join().unwrap();
+    assert!(forged.starts_with("HTTP/1.1 400"), "{forged}");
+    assert!(real.starts_with("HTTP/1.1 200"), "{real}");
+    assert_eq!(code.expose(), "made-up-code");
+
+    let tokens = sign_in.exchange(&authorization, &code).await.unwrap();
+    assert!(!format!("{tokens:?}").contains("made-up"));
+    gateways
+        .store_sign_in(GATEWAY, "alice", tokens)
+        .await
+        .unwrap();
+
+    let exchange = form(&service.seen()[0].body);
+    assert_eq!(service.seen()[0].target, "/oauth/token");
+    assert_eq!(exchange["grant_type"], "authorization_code");
+    assert_eq!(exchange["client_id"], "app_made_up");
+    assert_eq!(exchange["code"], "made-up-code");
+    assert_eq!(exchange["redirect_uri"], redirect);
+    assert_eq!(exchange["code_verifier"].len(), 43);
+
+    assert_eq!(
+        gateways.credential_state(GATEWAY, "alice").unwrap(),
+        CredentialState::SignIn {
+            expires_at_ms: NOW + 3_600_000,
+            sign_in_again: false
+        }
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(home.path().join("credentials.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // A request carries the access token and the account, and names the
+    // session.
+    let gateway = gateways.gateway(&model(), None).unwrap();
+    let support = gateway.support();
+    assert_eq!(support.adapter, "codex");
+    assert_eq!(support.format, "codex-responses");
+    assert_eq!(support.credential.owner, "alice");
+    assert!(
+        support
+            .credential
+            .source
+            .starts_with("credential-file:account-")
+    );
+    let secrets = secrets_of(home.path());
+    for secret in &secrets {
+        assert!(!format!("{support:?}").contains(secret.as_str()));
+    }
+    Ask::default().send(&*gateway).await.unwrap();
+    let request = &kit.recorded()[0];
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(
+        header("authorization"),
+        Some(format!("Bearer {}", secrets[0]).as_str())
+    );
+    assert_eq!(header("chatgpt-account-id"), Some("made-up-account"));
+    assert_eq!(header("originator"), Some("cf-harness"));
+    assert_eq!(header("openai-beta"), Some("responses=experimental"));
+    assert_eq!(header("accept"), Some("text/event-stream"));
+    assert_eq!(header("session-id"), Some("session-1"));
+    assert_eq!(header("user-agent"), Some("cf-harness"));
+    assert_eq!(header("x-client-request-id").map(str::len), Some(36));
+    // The Codex service is not the deployment's gateway, and is not sent
+    // the session's attribution unless the entry says so.
+    assert!(header("x-cf-harness-session").is_none());
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["store"], false);
+    assert_eq!(body["prompt_cache_key"], "session-1");
+    assert_eq!(body["reasoning"], json!({ "summary": "auto" }));
+    // No refresh was needed: the sign-in service saw the exchange alone.
+    assert_eq!(service.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn a_sign_in_with_a_device_code_waits_until_the_person_entered_the_code() {
+    let service = Server::start(|number, seen| match (seen.target.as_str(), number) {
+        ("/api/accounts/deviceauth/usercode", _) => json_response(
+            200,
+            &json!({ "device_auth_id": "made-up-device", "user_code": "ABCD-1234", "interval": "3" }),
+        ),
+        ("/api/accounts/deviceauth/token", 1) => json_response(
+            403,
+            &json!({ "error": { "code": "deviceauth_authorization_pending" } }),
+        ),
+        ("/api/accounts/deviceauth/token", 2) => json_response(404, &json!({})),
+        ("/api/accounts/deviceauth/token", 3) => {
+            json_response(400, &json!({ "error": "slow_down" }))
+        }
+        ("/api/accounts/deviceauth/token", _) => json_response(
+            200,
+            &json!({ "authorization_code": "made-up-device-grant", "code_verifier": "made-up-verifier" }),
+        ),
+        _ => json_response(200, &tokens("made-up-account", "device", 3600)),
+    });
+    let home = tempfile::tempdir().unwrap();
+    let gateways = gateways_in(
+        home.path(),
+        codex_entry("http://127.0.0.1:1", &service.url(), json!({})),
+        keyed(),
+    );
+    let sign_in = gateways.sign_in(GATEWAY).unwrap();
+    let device = sign_in.device_code().await.unwrap();
+    assert_eq!(device.user_code, "ABCD-1234");
+    assert_eq!(
+        device.verification_url,
+        format!("{}/codex/device", service.url())
+    );
+    assert_eq!(device.interval_ms, 3000);
+    assert_eq!(device.lifetime_ms, 900_000);
+    assert!(!format!("{device:?}").contains("made-up-device"));
+
+    let mut polls = Vec::new();
+    let tokens = loop {
+        match sign_in.device_poll(&device).await.unwrap() {
+            DevicePoll::Pending { slow_down } => polls.push(slow_down),
+            DevicePoll::Signed(tokens) => break tokens,
+        }
+    };
+    assert_eq!(polls, [false, false, true]);
+    gateways
+        .store_sign_in(GATEWAY, "alice", tokens)
+        .await
+        .unwrap();
+    let seen = service.seen();
+    assert_eq!(
+        seen[1].json(),
+        json!({ "device_auth_id": "made-up-device", "user_code": "ABCD-1234" })
+    );
+    let exchange = form(&seen.last().unwrap().body);
+    assert_eq!(exchange["code"], "made-up-device-grant");
+    assert_eq!(exchange["code_verifier"], "made-up-verifier");
+    assert_eq!(
+        exchange["redirect_uri"],
+        format!("{}/deviceauth/callback", service.url())
+    );
+    assert!(matches!(
+        gateways.credential_state(GATEWAY, "alice").unwrap(),
+        CredentialState::SignIn {
+            sign_in_again: false,
+            ..
+        }
+    ));
+
+    // A refusal that is not a wait ends the sign-in.
+    let refusing = Server::start(|_, _| json_response(400, &json!({ "error": "expired_token" })));
+    let gateways = gateways_in(
+        home.path(),
+        codex_entry("http://127.0.0.1:1", &refusing.url(), json!({})),
+        keyed(),
+    );
+    let error = gateways
+        .sign_in(GATEWAY)
+        .unwrap()
+        .device_poll(&device)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        SignInError::Refused {
+            status: 400,
+            code: Some("expired_token".into())
+        }
+    );
+}
+
+/// A Codex gateway whose owner signed in, with the environment that tells
+/// it the time.
+struct SignedIn {
+    kit: Kit,
+    service: Server,
+    home: tempfile::TempDir,
+    environment: Arc<Env>,
+    gateways: ModelGateways,
+}
+
+async fn signed_in(replies: Vec<Respond>, service: Server) -> SignedIn {
+    let kit = codex(replies);
+    let home = tempfile::tempdir().unwrap();
+    let environment = keyed();
+    let gateways = gateways_in(
+        home.path(),
+        codex_entry(&kit.url(), &service.url(), json!({})),
+        environment.clone(),
+    );
+    sign_in(&gateways, "alice").await;
+    SignedIn {
+        kit,
+        service,
+        home,
+        environment,
+        gateways,
+    }
+}
+
+fn bearer(kit: &Kit, request: usize) -> String {
+    kit.recorded()[request]
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value.trim_start_matches("Bearer ").to_owned())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_token_about_to_expire_is_renewed_before_the_request() {
+    let signed = signed_in(vec![done(), done(), done()], sign_in_service()).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let binding = gateway.support().credential;
+    let first = secrets_of(signed.home.path());
+
+    Ask::default().send(&*gateway).await.unwrap();
+    assert_eq!(bearer(&signed.kit, 0), first[0]);
+    assert_eq!(signed.service.seen().len(), 1);
+
+    // A minute and a second before the token expires, it is still used.
+    *signed.environment.now_ms.lock().unwrap() = NOW + 3_600_000 - 61_000;
+    Ask::default().send(&*gateway).await.unwrap();
+    assert_eq!(signed.service.seen().len(), 1);
+
+    // Inside the last minute, it is renewed first.
+    *signed.environment.now_ms.lock().unwrap() = NOW + 3_600_000 - 59_000;
+    Ask::default().send(&*gateway).await.unwrap();
+    let seen = signed.service.seen();
+    assert_eq!(seen.len(), 2);
+    let renewal = form(&seen[1].body);
+    assert_eq!(renewal["grant_type"], "refresh_token");
+    assert_eq!(renewal["refresh_token"], first[1]);
+    assert_eq!(renewal["client_id"], "app_made_up");
+    let second = secrets_of(signed.home.path());
+    assert_ne!(second[0], first[0]);
+    assert_ne!(second[1], first[1]);
+    assert_eq!(second[2], first[2]);
+    assert_eq!(bearer(&signed.kit, 2), second[0]);
+    assert_eq!(
+        signed.gateways.credential_state(GATEWAY, "alice").unwrap(),
+        CredentialState::SignIn {
+            expires_at_ms: NOW + 3_600_000 - 59_000 + 3_600_000,
+            sign_in_again: false,
+        }
+    );
+    // The renewal is the same account, so the session's binding holds.
+    assert_eq!(
+        signed
+            .gateways
+            .gateway(&model(), None)
+            .unwrap()
+            .support()
+            .credential,
+        binding
+    );
+}
+
+#[tokio::test]
+async fn a_renewal_that_returns_no_refresh_token_keeps_the_one_it_was_made_with() {
+    let service = Server::start(|number, _| {
+        let mut body = tokens("made-up-account", &number.to_string(), 3600);
+        if number > 0 {
+            body.as_object_mut().unwrap().remove("refresh_token");
+            body.as_object_mut().unwrap().remove("id_token");
+        }
+        json_response(200, &body)
+    });
+    let signed = signed_in(vec![done()], service).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let first = secrets_of(signed.home.path());
+    *signed.environment.now_ms.lock().unwrap() = NOW + 3_600_000;
+    Ask::default().send(&*gateway).await.unwrap();
+    let second = secrets_of(signed.home.path());
+    assert_ne!(second[0], first[0]);
+    assert_eq!(second[1], first[1]);
+    assert_eq!(bearer(&signed.kit, 0), second[0]);
+}
+
+#[tokio::test]
+async fn two_requests_at_once_renew_an_expiring_token_once() {
+    let signed = signed_in(vec![done(), done()], sign_in_service()).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    *signed.environment.now_ms.lock().unwrap() = NOW + 3_600_000;
+    let (first, second) = (Ask::default(), Ask::default());
+    let (first, second) = tokio::join!(first.send(&*gateway), second.send(&*gateway));
+    first.unwrap();
+    second.unwrap();
+    // The second request waited for the lock, saw the renewed token, and
+    // did not spend the refresh token a second time.
+    assert_eq!(signed.service.seen().len(), 2);
+    assert_eq!(bearer(&signed.kit, 0), bearer(&signed.kit, 1));
+}
+
+#[tokio::test]
+async fn a_renewal_for_another_account_is_refused_and_not_kept() {
+    let service = Server::start(|number, _| {
+        let account = if number == 0 {
+            "made-up-account"
+        } else {
+            "another-account"
+        };
+        json_response(200, &tokens(account, &number.to_string(), 3600))
+    });
+    let signed = signed_in(Vec::new(), service).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let before = file_text(signed.home.path());
+    *signed.environment.now_ms.lock().unwrap() = NOW + 3_600_000;
+    let failure = Ask::default().send(&*gateway).await.unwrap_err();
+    assert_eq!(failure.class, Class::gateway());
+    assert_eq!(failure.retry_after_ms, None);
+    assert!(failure.message.contains("another account"), "{failure:?}");
+    assert_eq!(file_text(signed.home.path()), before);
+    assert!(signed.kit.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn a_refresh_token_the_service_no_longer_accepts_asks_for_a_new_sign_in() {
+    for refusal in [
+        (
+            400,
+            json!({ "error": "invalid_grant", "error_description": "made-up-refresh-0 expired" }),
+        ),
+        (400, json!({ "error": { "code": "refresh_token_reused" } })),
+        (401, json!({})),
+    ] {
+        let service = Server::start(move |number, _| {
+            if number == 0 {
+                json_response(200, &tokens("made-up-account", "0", 3600))
+            } else {
+                json_response(refusal.0, &refusal.1)
+            }
+        });
+        let signed = signed_in(Vec::new(), service).await;
+        let gateway = signed.gateways.gateway(&model(), None).unwrap();
+        let secrets = secrets_of(signed.home.path());
+        *signed.environment.now_ms.lock().unwrap() = NOW + 3_600_000;
+        let failure = Ask::default().send(&*gateway).await.unwrap_err();
+        assert_eq!(failure.class, Class::gateway());
+        assert_eq!(failure.retry_after_ms, None);
+        assert_eq!(
+            failure.message,
+            "The sign-in is no longer accepted. A person has to sign in again."
+        );
+        for secret in &secrets {
+            assert!(
+                !failure_text(&failure).contains(secret.as_str()),
+                "{failure:?}"
+            );
+        }
+        assert!(matches!(
+            signed.gateways.credential_state(GATEWAY, "alice").unwrap(),
+            CredentialState::SignIn {
+                sign_in_again: true,
+                ..
+            }
+        ));
+        // The next attempt does not ask the sign-in service again, and a
+        // new session is refused with the class `gateway`.
+        Ask::default().send(&*gateway).await.unwrap_err();
+        assert_eq!(signed.service.seen().len(), 2);
+        let fault = signed.gateways.gateway(&model(), None).err().unwrap();
+        assert_eq!(
+            (fault.boundary, fault.class),
+            (Boundary::Gateway, Class::gateway())
+        );
+        assert!(signed.kit.recorded().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_service_that_cannot_be_reached_may_be_tried_again() {
+    let service = Server::start(|number, _| match number {
+        0 => json_response(200, &tokens("made-up-account", "0", 3600)),
+        1 => json_response(503, &json!({ "error": "temporarily_unavailable" })),
+        _ => vec![],
+    });
+    let signed = signed_in(Vec::new(), service).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    *signed.environment.now_ms.lock().unwrap() = NOW + 3_600_000;
+    for _ in 0..2 {
+        let failure = Ask::default().send(&*gateway).await.unwrap_err();
+        assert_eq!(failure.retry_after_ms, Some(10), "{failure:?}");
+        assert_eq!(failure.message, "The sign-in could not be renewed.");
+    }
+    assert!(matches!(
+        signed.gateways.credential_state(GATEWAY, "alice").unwrap(),
+        CredentialState::SignIn {
+            sign_in_again: false,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_token_the_gateway_refuses_fails_the_attempt_and_is_renewed_for_the_next_run() {
+    let refuse = Respond::Status(StatusReply {
+        code: 401,
+        body: json!({ "error": { "code": "token_expired", "message": "Sign in again." } }),
+    });
+    let signed = signed_in(vec![refuse, done()], sign_in_service()).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let first = secrets_of(signed.home.path());
+    let failure = Ask::default().send(&*gateway).await.unwrap_err();
+    assert_eq!(failure.class, Class::gateway());
+    // A refused credential is not retried (AGENT-17).
+    assert_eq!(failure.retry_after_ms, None);
+    assert_eq!(failure.message, "The model gateway refused the credential.");
+    assert!(
+        failure
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("renewed after the refusal")
+    );
+    for secret in &first {
+        assert!(
+            !failure_text(&failure).contains(secret.as_str()),
+            "{failure:?}"
+        );
+    }
+    assert_eq!(signed.kit.recorded().len(), 1);
+    assert_eq!(signed.service.seen().len(), 2);
+    // The next run's request carries the renewed token.
+    Ask::default().send(&*gateway).await.unwrap();
+    let second = secrets_of(signed.home.path());
+    assert_ne!(second[0], first[0]);
+    assert_eq!(bearer(&signed.kit, 1), second[0]);
+}
+
+#[tokio::test]
+async fn a_session_does_not_move_to_another_account_or_another_address() {
+    let service = Server::start(|number, _| {
+        let account = if number == 0 {
+            "made-up-account"
+        } else {
+            "another-account"
+        };
+        json_response(200, &tokens(account, &number.to_string(), 3600))
+    });
+    let signed = signed_in(Vec::new(), service).await;
+    let gateway = signed.gateways.gateway(&model(), None).unwrap();
+    let binding = gateway.support().credential;
+
+    // The person signs in again, to another account. The session that was
+    // opened with the first account fails, and a new selection has another
+    // binding, so a restored session is refused by the comparison of the
+    // snapshot (AH-INV-5).
+    sign_in(&signed.gateways, "alice").await;
+    let failure = Ask::default().send(&*gateway).await.unwrap_err();
+    assert_eq!(failure.retry_after_ms, None);
+    assert!(failure.message.contains("another account"), "{failure:?}");
+    let rebound = signed
+        .gateways
+        .gateway(&model(), None)
+        .unwrap()
+        .support()
+        .credential;
+    assert_eq!(rebound.owner, binding.owner);
+    assert_ne!(rebound.source, binding.source);
+    assert!(signed.kit.recorded().is_empty());
+
+    // The same credential file with an entry of the same name at another
+    // address: the stored sign-in is not sent there.
+    let elsewhere = codex(Vec::new());
+    let moved = gateways_in(
+        signed.home.path(),
+        codex_entry(&elsewhere.url(), &signed.service.url(), json!({})),
+        keyed(),
+    );
+    let fault = moved.gateway(&model(), None).err().unwrap();
+    assert_eq!(fault.class, Class::configuration());
+    assert!(fault.message.contains("another address"), "{fault:?}");
+    assert!(elsewhere.recorded().is_empty());
+
+    // Another owner has no credential here.
+    let fault = signed
+        .gateways
+        .gateway(&model(), Some("bob"))
+        .err()
+        .unwrap();
+    assert_eq!(fault.class, Class::configuration());
+    for secret in secrets_of(signed.home.path()) {
+        assert!(!format!("{fault:?} {failure:?}").contains(&secret));
+    }
+}
+
+#[tokio::test]
+async fn an_api_key_of_the_credential_file_is_its_owners_alone() {
+    let key = "sk-made-up-key-of-alice";
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let server = Server::start(move |_, request| {
+        seen.lock()
+            .unwrap()
+            .push(request.header("authorization").map(str::to_owned));
+        json_response(200, &json!({ "status": "completed", "output": [] }))
+    });
+    let home = tempfile::tempdir().unwrap();
+    let change = json!({ "credential": { "kind": "api-key" }, "stream": false });
+    let gateways = gateways_in(
+        home.path(),
+        entry(WireFormat::Responses, &server.url(), change.clone()),
+        Arc::new(Env::default()),
+    );
+    // Nobody is named, and the entry names no owner.
+    let fault = gateways.gateway(&model(), None).err().unwrap();
+    assert_eq!(fault.class, Class::configuration());
+    let fault = gateways.gateway(&model(), Some("alice")).err().unwrap();
+    assert_eq!(fault.class, Class::configuration());
+
+    gateways
+        .store_api_key(GATEWAY, "alice", Secret::new(key))
+        .await
+        .unwrap();
+    assert_eq!(
+        gateways.credential_state(GATEWAY, "alice").unwrap(),
+        CredentialState::ApiKey
+    );
+    let gateway = gateways.gateway(&model(), Some("alice")).unwrap();
+    let support = gateway.support();
+    assert_eq!(support.credential.owner, "alice");
+    assert_eq!(support.credential.source, "credential-file");
+    Ask::default().send(&*gateway).await.unwrap();
+    assert_eq!(requests.lock().unwrap()[0], Some(format!("Bearer {key}")));
+    assert!(gateways.gateway(&model(), Some("bob")).is_err());
+
+    // The key is not sent to another address under the same entry name.
+    let other = Server::start(|_, _| json_response(200, &json!({ "output": [] })));
+    let moved = gateways_in(
+        home.path(),
+        entry(WireFormat::Responses, &other.url(), change),
+        Arc::new(Env::default()),
+    );
+    let fault = moved.gateway(&model(), Some("alice")).err().unwrap();
+    assert!(fault.message.contains("another address"));
+    assert!(!format!("{fault:?}").contains(key));
+    assert!(other.seen().is_empty());
+
+    assert!(gateways.remove_credential(GATEWAY, "alice").await.unwrap());
+    assert!(!gateways.remove_credential(GATEWAY, "alice").await.unwrap());
+    assert!(gateways.gateway(&model(), Some("alice")).is_err());
+    assert!(!file_text(home.path()).contains(key));
+}
+
+#[tokio::test]
+async fn a_gateway_with_no_credential_sends_none() {
+    let server =
+        Server::start(|_, _| json_response(200, &json!({ "status": "completed", "output": [] })));
+    let change = json!({ "credential": { "kind": "none" }, "stream": false });
+    let home = tempfile::tempdir().unwrap();
+    let gateways = gateways_in(
+        home.path(),
+        entry(WireFormat::Responses, &server.url(), change),
+        keyed(),
+    );
+    let gateway = gateways.gateway(&model(), Some("alice")).unwrap();
+    assert_eq!(gateway.support().credential.source, "none");
+    Ask::default().send(&*gateway).await.unwrap();
+    assert_eq!(server.seen()[0].header("authorization"), None);
+    assert!(!home.path().join("credentials.json").exists());
+}
+
+#[tokio::test]
+async fn the_sign_in_service_is_given_no_more_time_than_the_entrys_bounds() {
+    let service = Server::start(|number, _| match number {
+        0 => json_response(200, &tokens("made-up-account", "0", 3600)),
+        _ => vec![Act::UntilClosed],
+    });
+    let kit = codex(Vec::new());
+    let home = tempfile::tempdir().unwrap();
+    let environment = keyed();
+    let bounds = json!({ "bounds": { "idle_ms": 100, "retry_delay_ms": 10 } });
+    let gateways = gateways_in(
+        home.path(),
+        codex_entry(&kit.url(), &service.url(), bounds),
+        environment.clone(),
+    );
+    sign_in(&gateways, "alice").await;
+    let gateway = gateways.gateway(&model(), None).unwrap();
+    *environment.now_ms.lock().unwrap() = NOW + 3_600_000;
+    let started = std::time::Instant::now();
+    let failure = Ask::default().send(&*gateway).await.unwrap_err();
+    assert_eq!(failure.retry_after_ms, Some(10));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}

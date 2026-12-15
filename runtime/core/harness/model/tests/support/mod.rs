@@ -442,6 +442,9 @@ impl Server {
                                     .and_then(|()| stream.flush())
                                     .is_err()
                                 {
+                                    // A write fails once the peer has
+                                    // closed the connection.
+                                    ended.lock().unwrap().push(number);
                                     return;
                                 }
                             }
@@ -468,8 +471,9 @@ impl Server {
         self.seen.lock().unwrap().clone()
     }
 
-    /// Waits until the peer closed the connection of request `number`,
-    /// which an [`Act::UntilClosed`] watches.
+    /// Waits until the server saw that the peer closed the connection of
+    /// request `number`: at an [`Act::UntilClosed`], or at a write that
+    /// failed.
     pub fn wait_for_close(&self, number: usize, limit: Duration) -> bool {
         let started = std::time::Instant::now();
         while started.elapsed() < limit {
