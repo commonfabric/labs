@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+mod css;
+pub use css::safe_style;
+
 mod plan;
 pub mod ref_writes;
 

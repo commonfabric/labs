@@ -12,7 +12,10 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { chrome, run } from "../../row-client/integration/browser.ts";
 import { assetPath } from "../../row-client/src/boot/manifest.ts";
-import { SigningKey } from "../../row-client/src/identity/mod.ts";
+import {
+  decodeDelegation,
+  SigningKey,
+} from "../../row-client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import { invite, publishFiles, withDirectory } from "./row-shell-directory.ts";
 
@@ -77,6 +80,18 @@ describe("Shipped row shell", () => {
         expect(await page.locator("main").innerText()).toContain(
           "Join as writer",
         );
+        const minutes = page.getByLabel("Lifetime in minutes");
+        const inviteLink = page.getByRole("button", {
+          name: "Make single-use link",
+        });
+        await minutes.fill("");
+        await inviteLink.click();
+        await page.getByText("Enter a positive invitation lifetime in minutes.")
+          .waitFor();
+        await minutes.fill("1.000123");
+        await inviteLink.click();
+        await page.getByRole("dialog").getByRole("button", { name: "Cancel" })
+          .click();
         await page.getByRole("link", { name: "Inspector" }).click();
         await page.getByRole("button", { name: "Show source history" })
           .waitFor();
@@ -173,6 +188,23 @@ describe("Shipped row shell", () => {
                 );
                 expect(await page.evaluate(() => JSON.stringify(localStorage)))
                   .not.toContain(invitation.hash.slice(1));
+                // Reload during the same HTTP Date second as the device link.
+                const statement = await page.evaluate(() =>
+                  JSON.parse(localStorage.getItem("cf.row.device.v1")!).chain[0]
+                );
+                const { notBefore } = decodeDelegation(
+                  Uint8Array.fromBase64(statement),
+                );
+                await page.route("**/.well-known/cf-server", async (route) => {
+                  const response = await route.fetch();
+                  await route.fulfill({
+                    response,
+                    headers: {
+                      ...response.headers(),
+                      date: new Date(Number(notBefore)).toUTCString(),
+                    },
+                  });
+                });
                 await page.goto(location);
                 await page.getByText("Address not found").waitFor();
                 expect(

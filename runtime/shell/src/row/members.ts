@@ -373,7 +373,8 @@ export async function membersPanel(
   note.maxLength = 500;
   const minutes = element("input");
   minutes.type = "number";
-  minutes.min = "1";
+  minutes.min = "0";
+  minutes.step = "any";
   minutes.value = "60";
   minutes.setAttribute("aria-label", "Lifetime in minutes");
   panel.append(note, minutes, " minutes ");
@@ -384,7 +385,15 @@ export async function membersPanel(
     const secret = addressed
       ? undefined
       : crypto.getRandomValues(new Uint8Array(32));
-    const expiresAtMs = BigInt(Date.now() + minutes.valueAsNumber * 60000);
+    const lifetime = minutes.valueAsNumber;
+    const ms = Math.round(lifetime * 60_000);
+    if (
+      !Number.isFinite(lifetime) || lifetime <= 0 ||
+      !Number.isSafeInteger(ms) || ms < 1
+    ) {
+      throw new Error("Enter a positive invitation lifetime in minutes.");
+    }
+    const expiresAtMs = BigInt(Date.now()) + BigInt(ms);
     const value = role.value === "2" ? 2 : 1;
     const text = note.value;
     const args = inviteArguments({

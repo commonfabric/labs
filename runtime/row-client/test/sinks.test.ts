@@ -691,12 +691,51 @@ describe("sinks", () => {
     expect(field.attributes.has("aria-description")).toBe(false);
   });
 
+  it("rejects guest capabilities, unknown elements and properties of other controls", () => {
+    for (const tag of ["cf-iframe", "unknown-control", "cf-button"]) {
+      for (
+        const property of [
+          "script",
+          "assets",
+          "bridge",
+          "context",
+          "innerHTML",
+          "srcdoc",
+          "value",
+          "items",
+        ]
+      ) {
+        const { renderer } = fixture();
+        renderer.registerTemplate(
+          key(1),
+          template({
+            kind: "Component",
+            component: tag,
+            properties: new Map([[property, { kind: "Hole", hole: 0 }]]),
+            children: [],
+            events: new Map(),
+          }, [{ kind: "ComponentProperty", property }]),
+        );
+        expect(renderer.apply([mount(1, 1), setHole(1, 0, "ignored")])).toEqual(
+          [
+            {
+              kind: "sink-violation",
+              changeIndex: 1,
+              templateKey: key(1),
+              hole: 0,
+            },
+          ],
+        );
+      }
+    }
+  });
+
   it("sets and resets a named component property and supports a registered binding", () => {
     const writes: unknown[] = [];
     const { root, renderer } = fixture({
       components: {
         bindProperty: (_element, name) =>
-          name === "label"
+          name === "name"
             ? (value) => {
               writes.push(value);
             }
@@ -707,31 +746,31 @@ describe("sinks", () => {
       key(1),
       template({
         kind: "Component",
-        component: "test-field",
+        component: "cf-input",
         properties: new Map([
           ["value", { kind: "Hole", hole: 0 }],
-          ["label", { kind: "Hole", hole: 1 }],
-          ["caption", { kind: "Constant", value: 0 }],
+          ["name", { kind: "Hole", hole: 1 }],
+          ["placeholder", { kind: "Constant", value: 0 }],
         ]),
         children: [],
         events: new Map(),
       }, [
         { kind: "ComponentProperty", property: "value" },
-        { kind: "ComponentProperty", property: "label" },
+        { kind: "ComponentProperty", property: "name" },
       ]),
       new Map([[0, "constant"]]),
     );
     expect(renderer.apply([
       mount(1, 1),
       setHole(1, 0, "\ud800edit"),
-      setHole(1, 1, "label"),
+      setHole(1, 1, "name"),
     ])).toEqual([]);
-    const [field] = root.elements("test-field");
+    const [field] = root.elements("cf-input");
     expect(field.value).toBe("\ud800edit");
-    expect(Reflect.get(field, "caption")).toBe("constant");
+    expect(Reflect.get(field, "placeholder")).toBe("constant");
     expect(renderer.apply([setHole(1, 0, undefined), setHole(1, 1, undefined)]))
       .toEqual([]);
     expect(field.value).toBe("");
-    expect(writes).toEqual(["label", undefined]);
+    expect(writes).toEqual(["name", undefined]);
   });
 });

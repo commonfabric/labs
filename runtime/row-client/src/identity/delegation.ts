@@ -384,13 +384,16 @@ export function revocationBytes(statement: Omit<Revocation, "signature">) {
   return w.finish();
 }
 
-/** Signs a revocation with the issuer's key (IDENT-7). */
+/** Signs a revocation as the issuer or its live representative (IDENT-7). */
 export function signRevocation(
   key: SigningKey,
   issuer: string,
   target: Revocation["target"],
+  chain: readonly Delegation[] = [],
+  time = BigInt(Date.now()),
 ): Revocation {
-  requireValid(key.did === issuer);
+  const authority = verifyChain(chain, key.did, undefined, time, () => false);
+  requireValid(!authority.actsFor && authority.principal === issuer);
   return {
     issuer,
     target,
@@ -534,7 +537,7 @@ export function verifyReadsFor(
   return authority;
 }
 
-/** RULING-PENDING(IDENT-15) Checks the session and the issuer's proof. */
+/** RULING-PENDING(IDENT-15) Checks the session and the signer's proof. */
 export function verifyRevocation(
   record: Revocation,
   chain: readonly Delegation[],
@@ -545,7 +548,7 @@ export function verifyRevocation(
   const authority = verifyChain(chain, signer, undefined, time, revoked);
   return !authority.actsFor && authority.principal === record.issuer &&
     verifyPrincipalSignature(
-      record.issuer,
+      signer,
       revocationBytes(record),
       record.signature,
     );

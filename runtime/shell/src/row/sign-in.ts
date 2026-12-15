@@ -29,7 +29,7 @@ function button(label: string, run: () => void) {
 }
 
 /** Gives each prompt its own controls and clears them on every transition. */
-function identityDialog(register: boolean, current?: string) {
+function identityDialog(register: boolean, current?: string, renewing = false) {
   const result = Promise.withResolvers<
     Awaited<ReturnType<RootPrompt>> | undefined
   >();
@@ -184,16 +184,22 @@ function identityDialog(register: boolean, current?: string) {
     const label = element("label", "Import Key File");
     label.append(file);
     screen(
-      register ? "Sign in on this device" : "Verify your identity",
+      renewing
+        ? "Renew access on this device"
+        : register
+        ? "Sign in on this device"
+        : "Verify your identity",
       element(
         "p",
-        register
+        renewing
+          ? "Your device access expires within an hour. Sign in again to renew it for 24 hours, or cancel to keep using your remaining time."
+          : register
           ? "Only a delegated device key is saved in this browser."
           : "Use your recovery phrase or identity key file to authorize this change.",
       ),
       notice,
       use,
-      ...(register ? [button("Create New Identity", create)] : []),
+      ...(register && !renewing ? [button("Create New Identity", create)] : []),
       label,
       button("Cancel", cancel),
     );
@@ -280,6 +286,7 @@ export function deviceLogin(
   let pending = initial;
   let active: ReturnType<typeof identityDialog> | undefined;
   let remember: RecordStatement | undefined;
+  let now = () => BigInt(Date.now());
 
   function discardPending() {
     if (pending.kind === "entropy") pending.entropy.fill(0);
@@ -315,18 +322,23 @@ export function deviceLogin(
   /** Starts the delegation lifetime only once the user supplies a signer. */
   async function signIn(record: RecordStatement) {
     try {
-      const current = DeviceIdentity.restore(localStorage);
-      if (current && pending.kind === "absent") return current;
-      active = identityDialog(true, current?.principal);
+      const current = DeviceIdentity.restore(localStorage, now);
+      const renewing = !!current && pending.kind === "absent";
+      if (renewing && !current.needsRenewal) return current;
+      active = identityDialog(true, current?.principal, renewing);
       active.show(pending);
       pending = { kind: "absent" };
       const root = await active.answer;
       if (!root) return;
+      if (renewing && root.did !== current.principal) {
+        throw new Error("Renew access with the original identity.");
+      }
       return await DeviceIdentity.link(
         localStorage,
         () => Promise.resolve(root),
-        BigInt(Date.now() + 3_600_000),
+        now() + 86_400_000n,
         record,
+        now,
       );
     } finally {
       active = undefined;
@@ -337,10 +349,11 @@ export function deviceLogin(
   return {
     dispose,
     discardPending,
-    async authenticate(record: RecordStatement) {
+    async authenticate(record: RecordStatement, clock?: () => bigint) {
+      if (clock) now = clock;
       remember = record;
       const device = await signIn(record) ??
-        DeviceIdentity.restore(localStorage);
+        DeviceIdentity.restore(localStorage, now);
       if (!device) throw new Error("Sign-in canceled");
       return device;
     },

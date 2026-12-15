@@ -302,7 +302,8 @@ fn safe_value(name: &str, value: &str) -> bool {
     }
 }
 
-pub(super) fn safe_style(text: &str) -> bool {
+/// Checks literal declarations and the syntax of custom property references.
+pub fn safe_style(text: &str) -> bool {
     text.split(';')
         .map(str::trim)
         .filter(|part| !part.is_empty())
@@ -311,6 +312,22 @@ pub(super) fn safe_style(text: &str) -> bool {
                 return false;
             };
             let name = name.trim().to_ascii_lowercase();
-            (property(&name) || custom(&name)) && safe_value(&name, value.trim())
+            let value = value.trim();
+            match name.as_str() {
+                "background" => literal_color(value),
+                "font-variant-numeric" => {
+                    matches!(value, "normal" | "tabular-nums" | "proportional-nums")
+                }
+                _ => (property(&name) || custom(&name)) && safe_value(&name, value),
+            }
         })
+}
+
+fn literal_color(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "transparent" | "white" | "black"
+    ) || value.strip_prefix('#').is_some_and(|hex| {
+        matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }

@@ -1701,7 +1701,7 @@ fn jsx_styles_and_registered_elements_use_typed_sinks() {
     <cf-theme><cf-screen><cf-card style={s.css}><cf-badge style={{backgroundColor:"red",opacity:1}}/>
     <cf-avatar style={badge}/><cf-profile-badge/><cf-code-editor language="ts"/><cf-cell-link/><cf-submit-input/><cf-markdown content={s.css}/>
     <time dateTime="2026-01-01"/><progress value={s.n} max={100}/><a target="_blank" rel="noopener"/>
-    <svg viewBox="0 0 10 10"><g><path d="M0 0"/><circle r={2}/><rect width="2"/><line x1={s.n}/></g></svg>
+    <svg viewBox="0 0 10 10"><g><path d="M0 0"/><circle r="2"/><rect width="2"/><line x1="1"/></g></svg>
     <div style={{fontSize:`${s.n}px`,color:s.css}}/></cf-card></cf-screen></cf-theme>}});"#,
     ));
     assert_eq!(
@@ -1713,6 +1713,17 @@ fn jsx_styles_and_registered_elements_use_typed_sinks() {
         3
     );
     assert!(plan.constants.iter().any(|c|matches!(c,Constant::Value{value:Literal::String{value},..} if value.index_key()==b"background-color:red;opacity:1;")));
+}
+
+#[test]
+fn svg_geometry_requires_static_attributes() {
+    refused(
+        &request(
+            r#"import {pattern,UI,type PatternState} from '@commonfabric/pattern-language';
+        export const App=pattern((s:PatternState<{n:number}>)=>({[UI]:<svg><line x1={s.n}/></svg>}));"#,
+        ),
+        "PLAN-7",
+    );
 }
 
 #[test]

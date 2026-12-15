@@ -592,7 +592,6 @@ pub use review::{ReviewTarget, hex as review_hex};
 mod diagnostics;
 pub use diagnostics::{Cause, SinkKind, diagnose};
 
-mod css;
 mod exchange;
 mod sinks;
 pub use sinks::sink_allowed;

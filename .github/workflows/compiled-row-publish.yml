@@ -5,7 +5,7 @@
 # CLAUDE.md), which requires a workflow on the branch to build and publish
 # what it runs. A run is deployable when it succeeds: `build` made the
 # binary, `test` ran the shell and harness against the native server, and
-# `publish` attested the binary's provenance. `notify` then wakes infra's
+# `publish` attested the binary's provenance. `notify-watershed.yml` then wakes infra's
 # .github/workflows/watershed.yml, which selects the run in
 # releases/watershed.json and installs it with
 # ansible/playbooks/compiled_row_release.yml.
@@ -20,6 +20,8 @@ on:
       - "runtime/shell/**"
       - "runtime/lib-shell/**"
       - "runtime/ui/**"
+      - "runtime/cf-harness/**"
+      - "base/content-hash/**"
       - "patterns-row/**"
       - "base/pattern-language/**"
       - "base/pattern-compiler/**"
@@ -38,6 +40,7 @@ permissions:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/compiled-row/v2'
     runs-on: ubuntu-24.04
     steps:
       - &checkout
@@ -84,6 +87,8 @@ jobs:
           if-no-files-found: error
 
   test:
+    needs: build
+    if: github.ref == 'refs/heads/compiled-row/v2'
     runs-on: ubuntu-24.04
     steps:
       - *checkout
@@ -99,9 +104,22 @@ jobs:
           fi
           test -x /opt/google/chrome/chrome
 
-      - name: 🏗️ Build the signed server, CLI and compiler
+      - &download
+        name: Download the binary
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: cf-row
+          path: publication
+
+      - name: Select the release binary for the browser tests
+        run: |
+          test "$(cat publication/SOURCE_COMMIT)" = "$GITHUB_SHA"
+          chmod +x publication/cf-row
+          echo "CF_ROW_RELEASE=$PWD/publication/cf-row" >> "$GITHUB_ENV"
+
+      - name: 🏗️ Build the standalone server and compiler
         working-directory: runtime/core
-        run: cargo build --locked --bin commonfabric-row-server --bin cf-row --bin commonfabric-compiler
+        run: cargo build --locked --bin commonfabric-row-server --bin commonfabric-compiler
 
       - *assets
 
@@ -118,6 +136,7 @@ jobs:
   # Only this job can mint a token: the jobs that compile and run the source
   # have none.
   publish:
+    if: github.ref == 'refs/heads/compiled-row/v2'
     needs: [build, test]
     runs-on: ubuntu-24.04
     permissions:
@@ -125,18 +144,16 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download the binary
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: cf-row
-          path: publication
+      - *download
 
       - name: Attest the binary's provenance
+        if: github.ref == 'refs/heads/compiled-row/v2'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: publication/cf-row
 
       - name: Name the publication for infra's releases/watershed.json
+        if: github.ref == 'refs/heads/compiled-row/v2'
         run: |
           {
             echo "### cf-row for watershed"
@@ -147,27 +164,3 @@ jobs:
               '{labs: {repository: "https://github.com/commonfabric/labs", ref: "refs/heads/compiled-row/v2", sha: $sha, run_id: ($run | tonumber), binary_sha256: $sha256}}'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-
-  # Wakes infra's Roll watershed with this run, which it checks again before
-  # selecting and installing the build.
-  notify:
-    needs: publish
-    runs-on: ubuntu-24.04
-    permissions: {}
-    steps:
-      - name: Create an infra-only dispatch token
-        id: token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          app-id: ${{ vars.RAPIDS_APP_ID }}
-          private-key: ${{ secrets.RAPIDS_APP_PRIVATE_KEY }}
-          owner: commonfabric
-          repositories: infra
-          permission-actions: write
-
-      - name: Roll watershed
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: |
-          gh api --method POST repos/commonfabric/infra/actions/workflows/watershed.yml/dispatches \
-            -f ref=main -f "inputs[run_id]=$GITHUB_RUN_ID"

@@ -319,7 +319,7 @@
       ],
       "signer": 1,
       "record": "id",
-      "actor": 0
+      "actor": null
     },
     {
       "name": "issuer revocation through agent",

@@ -36,7 +36,7 @@ async function withOwner(
   visit: (
     page: Page,
     route: URL,
-    seed: Uint8Array,
+    seed: Uint8Array<ArrayBuffer>,
     did: string,
   ) => Promise<void>,
 ) {
@@ -136,6 +136,7 @@ async function checkDevice(page: Page, did: string, seed: Uint8Array) {
     },
   });
   expect(device?.principal).toBe(did);
+  expect(device?.needsRenewal).toBe(false);
   const { chain, deviceSeed, principal } = JSON.parse(
     state.local["cf.row.device.v1"],
   );
@@ -163,6 +164,49 @@ function home(page: Page) {
 }
 
 describe("row-auth-browser", () => {
+  it("keeps the current device on cancel and renews it with the same owner", async () => {
+    await withOwner(async (page, route, seed, did) => {
+      const storage: Record<string, string> = {};
+      const start = BigInt(Date.now()) - 60_000n;
+      await DeviceIdentity.link(
+        {
+          getItem: (name) => storage[name],
+          setItem: (name, value) => {
+            storage[name] = value;
+          },
+        },
+        () => Promise.resolve(new SigningKey(seed)),
+        start + 1_800_000n,
+        () => Promise.resolve(),
+        () => start,
+      );
+      await page.goto(route.href);
+      await page.getByLabel("Identity key file").waitFor();
+      await page.evaluate((data) => {
+        for (const [name, value] of Object.entries(data)) {
+          localStorage.setItem(name, value);
+        }
+      }, storage);
+      await page.reload();
+      await page.getByText("Renew access on this device").waitFor();
+      await button(page, "Cancel").click();
+      await home(page);
+      expect(
+        await page.evaluate(() => localStorage.getItem("cf.row.device.v1")),
+      )
+        .toBe(storage["cf.row.device.v1"]);
+      await page.reload();
+      await page.getByText("Renew access on this device").waitFor();
+      await button(page, "Use Passphrase").click();
+      await page.getByLabel("24-word recovery phrase").fill(
+        recoveryPhraseFromSeed(seed),
+      );
+      await button(page, "Sign in with passphrase").click();
+      await home(page);
+      await checkDevice(page, did, seed);
+    });
+  });
+
   it("registers the saved phrase and switches to a different linked owner only on confirmation", async () => {
     await withOwner(async (page, route, owner, did) => {
       await page.context().grantPermissions([

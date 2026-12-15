@@ -39,6 +39,7 @@ function digest(bindings: Record<string, string>) {
 export function confirmAction(
   review: Review,
   key: SigningKey,
+  now = Date.now,
 ): Promise<SignedGesture> {
   if (
     document.defaultView !== globalThis.top || !(key instanceof SigningKey)
@@ -95,7 +96,7 @@ export function confirmAction(
       !dialog.open || dialog.parentNode !== document.body ||
       observer.takeRecords().length || dialog.querySelector("cf-iframe,iframe")
     ) return abort();
-    const gesture_time = Date.now();
+    const gesture_time = now();
     const user_inputs = Object.fromEntries(
       fields.map(({ name, input }) => [name, input.value]),
     );

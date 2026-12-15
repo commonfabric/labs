@@ -96,7 +96,11 @@ const updates = [
 ] as const;
 
 /** Models a peer that commits before the acknowledgement reaches the client. */
-function run(storage: ReturnType<typeof disk>, tamper = false) {
+function run(
+  storage: ReturnType<typeof disk>,
+  tamper = false,
+  failConnect = false,
+) {
   const server = deployment(tamper);
   const order: string[] = [];
   const sent: Bytes[] = [];
@@ -110,6 +114,7 @@ function run(storage: ReturnType<typeof disk>, tamper = false) {
   const peer: RecoveryPeer = {
     connect(principal) {
       order.push("connect " + principal);
+      if (failConnect) return Promise.reject(new Error("Offline"));
       return Promise.resolve();
     },
     subscribeFresh(space) {
@@ -201,6 +206,36 @@ function first(generation: bigint, subId = 1): FirstMessage {
 }
 
 describe("Compiled-row shell", () => {
+  it("flushes new events after a failed connection", async () => {
+    const test = run(disk(), false, true);
+    try {
+      await expect(test.original.boot()).rejects.toThrow("Offline");
+      test.original.submit(test.events[0], "Action");
+      expect(test.commits).toEqual(["e1"]);
+    } finally {
+      test.original.close();
+    }
+  });
+
+  it("tracks device renewal and expiry against deployment time", async () => {
+    const storage = disk();
+    const root = new SigningKey();
+    let now = 1_000n;
+    const expires = now + 86_400_000n;
+    const linked = await DeviceIdentity.link(
+      storage,
+      () => Promise.resolve(root),
+      expires,
+      () => Promise.resolve(),
+      () => now,
+    );
+    expect(linked.needsRenewal).toBe(false);
+    now = expires - 3_600_000n;
+    expect(DeviceIdentity.restore(storage, () => now)?.needsRenewal).toBe(true);
+    now = expires;
+    expect(DeviceIdentity.restore(storage, () => now)).toBeUndefined();
+  });
+
   it("stores only a device seed and verified public identity after linking (T-IDENT-9)", async () => {
     const storage = disk();
     const seed = new Uint8Array(32).fill(0x98);
@@ -264,7 +299,7 @@ describe("Compiled-row shell", () => {
       kind: "challenge",
       identity: server.did,
       nonce,
-      time: 1n,
+      time: link.notBefore + 1000n,
       offers: ["base"],
       requires: [],
     }, browserSupport);
@@ -316,7 +351,7 @@ describe("Compiled-row shell", () => {
       expect(
         verifyRevocation(
           decodeRevocation(bytes),
-          [],
+          [link],
           BigInt(Date.now()),
           () => false,
         ),

@@ -2,13 +2,13 @@
 
 import { RowDriver } from "@commonfabric/lib-shell/row";
 
-import { SigningKey } from "../../../row-client/src/identity/mod.ts";
+import { SigningKey } from "../../row-client/src/identity/mod.ts";
 import {
   HistoryScrubberController,
   mountHistoryScrubber,
   projectedHistoryView,
-} from "./history-scrubber.ts";
-import { projectedRows } from "./projected-rows.ts";
+} from "../src/row/history-scrubber.ts";
+import { projectedRows } from "../src/row/projected-rows.ts";
 
 const params = new URLSearchParams(location.hash.slice(1));
 history.replaceState(null, "", location.pathname);

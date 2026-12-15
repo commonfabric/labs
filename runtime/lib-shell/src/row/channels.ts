@@ -83,8 +83,8 @@ export interface HostBindings {
   /** Issuer's private recording destination. */
   record: RecordStatement;
 
-  /** Absolute limit chosen by the shell. */
-  expires: bigint;
+  /** Grant duration in milliseconds, starting at issuance. */
+  lifetimeMs: bigint;
 }
 
 /** Accepts canonical navigation and a single proof of an external signing key. */
@@ -122,7 +122,7 @@ export function hostChannel(origin: string, bindings: HostBindings) {
               space: message.space,
               delegate: message.delegate,
               proof: message.proof.slice(),
-              expires: bindings.expires,
+              lifetimeMs: bindings.lifetimeMs,
             },
             bindings.prompt,
             bindings.record,
