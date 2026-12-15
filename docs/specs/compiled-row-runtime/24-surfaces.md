@@ -172,6 +172,7 @@ the shell serves the same build and holds no key of the person.
 | Confirm a reviewed action | CLIENT-65, CLIENT-66, CLIENT-69, CLIENT-73 | The shell draws the surface outside every pattern's elements, signs the evidence, and the commit consumes the nonce. |
 | Browse history and go back | LIFE-68, LIFE-69, LIFE-70, LIFE-24 | An owner reads `history`, views the space on a branch made at a position, and sends `recover` as a reviewed action. |
 | Return one pattern to an earlier version and keep its data | LIFE-62, LIFE-56, LIFE-17 | The succession names each earlier bundle, and saving one again is a plan upgrade, because there is no downgrade. |
+| Show other people's pointers, a drag in progress, and who has a view open | LANG-130, CLIENT-94, CLIENT-95, SERVER-59 | A pattern declares a presence field, each session publishes its own value with no transaction, and an entry is gone when its session is. |
 | Edit one text with other people | CLIENT-82, CLIENT-85 | An editor is sent edits with their versions and maps them over its own, and carets are presence that is never stored. |
 | Embed the shell in another application | IDENT-22, CONN-20 | The host serves a build it verified from the manifest, and it acts only through a delegation to a key it made. |
 | Run a pattern's guest frame | CLIENT-74, CLIENT-75, CLIENT-76 | The frame has no network access, reads the fields and views its pattern passes it, and writes by sending an event to a verb. |

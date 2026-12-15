@@ -204,9 +204,9 @@ State is declared by TypeScript types, and by nothing else.
   `Writable` field declares no relation, because no row holds either, so
   no record is added to a collection of it.
 - **LANG-12.** A scope is a type wrapped around a field's type:
-  `PerSpace<T>`, `PerUser<T>`, or `PerSession<T>`. A field with no scope
-  type is in the space scope. Scope is carried from the type through
-  storage, queries, and rendering
+  `PerSpace<T>`, `PerUser<T>`, `PerSession<T>`, or `Presence<T>`
+  (LANG-130). A field with no scope type is in the space scope. Scope is
+  carried from the type through storage, queries, and rendering
   ([Data model](05-data-model.md#scopes)).
 - **LANG-13.** A scope says where a value is stored and who addresses it.
   It is not a policy, and it adds no label to a value (DATA-67). A handler
@@ -215,6 +215,79 @@ State is declared by TypeScript types, and by nothing else.
   as a bookmark or a per-row flag: in both, the value keeps the label it
   had. An author who wants a per-user or per-session field to be private
   declares a policy type on it, as on any field.
+- **LANG-130.** `Presence<T>` is the fourth scope type. A field typed with it
+  is a _presence field_. Each session has its own value of it, as with
+  `PerSession`, and every session that may read the field is shown the values
+  of the others for as long as they are connected (DATA-96). Nothing of it is
+  stored and it has no history. It is for what people show each other while
+  something is happening, such as a pointer or a drag, and it is used beside
+  stored state: the drag is presence, and the drop is an event that writes the
+  final position. `T` is a scalar, a literal union, or a record of those, and
+  it may hold references to rows. It holds no collection, text field, blob
+  reference, pattern reference, or vector. The field takes a default (LANG-14)
+  and a policy type that states its confidentiality. A write policy or an
+  integrity requirement on it is a compile error, because no transaction
+  admits its writes (LABEL-106). It is a field of a pattern's state or of a
+  row type, and each instance or row that owns it has one room. A presence
+  field in the state of a sub-pattern applied to each row therefore has a room
+  for each row (DATA-77). The spelling is a placeholder.
+- **LANG-131.** A handler reads and writes its own session's value of a
+  presence field as it does a `PerSession` field, and assigning `undefined`
+  clears it. No expression writes the value of another session. An event
+  attribute bound to the field's reference (LANG-56) sets it with no handler.
+  A handler that writes only presence and session-scope fields runs in the
+  client and sends no event (CLIENT-52), so a gesture that fires on every move
+  of a pointer costs no transaction. A handler that also writes a stored field
+  is an event like any other, and its presence write reaches the other
+  sessions when the event commits (CLIENT-95). One handler therefore writes
+  where an item was dropped and clears the drag, and nobody is shown the item
+  at its earlier place between the two. A field with a default gives a session
+  a value from the moment it reads the room, with no gesture, which is how a
+  view shows who has it open.
+- **LANG-132.** `present(field)` gives the entries of the field's room as a
+  collection that a pattern reads and never writes. Each row has `principal`,
+  the principal of the session that holds the entry, which the server states
+  and no client supplies; `own`, which is `true` for the entry of the reader's
+  own session; and `value`, of type `T`. A row's identity is the entry
+  (CLIENT-94), so a list keyed by it keeps a row's state for as long as that
+  session stays. One person with two tabs has two sessions and two entries
+  with one `principal`, and a view that wants one mark for each person groups
+  by `principal`. The reader's own entry holds the value its session last
+  wrote and waits for no round trip. A view reads `present` in the stage that
+  the client evaluates (CLIENT-55), where it joins it with stored rows, as a
+  list of items joined with whoever drags each. A handler that writes only
+  presence and session-scope fields reads it too. In a handler that writes a
+  stored field, in a rule, and in an export it is a compile error: what
+  another session shows reaches a stored write only as an argument of the
+  event, which the view computes and the client supplies (LANG-112). For a
+  reader who may not read the field it is unavailable as `refused`. The
+  spelling is a placeholder.
+
+  An invented example, in which the element names are invented too:
+
+  ```text
+  interface Pointer { x: number; y: number; dragging?: Item }
+
+  interface BoardState {
+    items: Item[];
+    pointer: Presence<Pointer>;
+  }
+
+  const drop = handler<{ item: Item; x: number; y: number }, BoardState>(
+    ({ item, x, y }, state) => {
+      item.x = x;
+      item.y = y;
+      state.pointer = { x, y };
+    },
+  );
+
+  <cf-board onPointerMove={state.pointer}>
+    {present(state.pointer).map((entry) => (
+      <cf-pointer x={entry.value.x} y={entry.value.y} />
+    ))}
+  </cf-board>
+  ```
+
 - **LANG-14.** A default is a type wrapped around a field's type,
   `Default<T, V>`. A row that was never written reads as its defaults.
 - **LANG-15.** A _statement_ is a row type that extends `Statement`. The
@@ -1479,6 +1552,17 @@ implementation plan sets out.
   viewer has no role reads as `refused`, in equal bytes with a room whose
   space was deleted. A call in a handler and one in a rule fail to
   compile. In plain evaluation the harness states the viewer's role.
+- **T-LANG-28. Presence in the language.** A board declares a pointer typed
+  `Presence`. With two tabs of one person and a second person, a view over
+  `present` shows three entries, two with one principal, and each tab's own
+  entry is marked `own`. A handler that writes only the pointer compiles to a
+  handler that sends no event. A drop handler that writes an item's position
+  and the pointer compiles to one event. A field with a default gives each
+  session an entry with no handler. Each of these fails to compile: a write to
+  another session's value, a collection or a blob reference in the record, a
+  write policy on the field, and a read of `present` in a rule, in an export,
+  and in a handler that writes a stored field. In plain evaluation the harness
+  holds one room for each field and owner, and gives the engine's results.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored

@@ -452,6 +452,20 @@ timing the engine reports, and an audit record.
   argument the client supplied and is labeled as any argument is. This
   requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
+- **LABEL-106.** A presence field declares its confidentiality as any field
+  does, and with no declaration it is governed by its space (D38). A session
+  is sent a room's entries, and learns whether a room has any, only while it
+  may read the field at that label. Publishing needs no more than that, so a
+  principal whose role is `reader` publishes. An entry is released whole: its
+  value, its principal, and the fact that the session is connected go to every
+  session that may read the field. The value a session publishes carries the
+  label that the kernel in the browser derived for it, as for any value
+  computed from session-scope rows (CLIENT-55). The publication states that
+  label, and the server relays the value only where the label flows to the
+  field's. An entry has the integrity of a value its principal supplied and no
+  more, so no write is admitted on the strength of one. A value read from
+  `present` carries the field's label. This requirement is proposed, and is a
+  row of [Rulings needed](#rulings-needed).
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
@@ -616,7 +630,9 @@ sequence numbers.
   gestures have limited precision, so they make a poor reference clock, and
   the risk that remains is accepted.
 - **LABEL-58.** Input that a machine paces stays capped: key autorepeat, a
-  stream of pointer positions, and events from a guest frame.
+  stream of pointer positions, events from a guest frame, and
+  publications of presence
+  ([SERVER-59](11-server-host.md#presence)).
 - **LABEL-59.** The server bounds how many events one principal sends to one
   pattern per second, at a rate a person can reach, and holds what exceeds
   the bound. A server cannot tell a gesture from an event a modified client
@@ -888,6 +904,16 @@ requirements are changed to say so when this engine implements D13.
   bytes in a field the viewer may not read, the viewer's upload, event,
   and fetch observe nothing different. A migration tightens the field's
   label, and a fetch by a principal the new label excludes is refused.
+- **T-LABEL-41. Presence and labels.** A presence field is readable by two
+  tasters. A third member who holds a subscription to the same view is sent no
+  entry and no message when a taster joins or leaves the room, in equal bytes
+  with a room that stays empty. A handler that copies a field confidential to
+  its viewer into a presence field that the space may read is refused in the
+  browser. A modified client that publishes that value with its label is
+  refused by the server, and nothing is relayed. A session whose read of the
+  field is revoked is told so in the frame of that batch, its entry is removed
+  for the others, and its later publications are dropped. A principal whose
+  role is `sender` publishes nothing and is sent nothing.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is
@@ -1072,6 +1098,7 @@ proposed.
 | The arguments of a reviewed action | LANG-122 lets an argument read the rows of the lists the action sits in, disclosed values, and what the person entered, and nothing else. §3.8.4 requires integrity of the parameters of an intent and does not say which rendered values a parameter may be computed from. |
 | A principal read from a label | LANG-123 and LABEL-104 let a pattern read the subject of an `authored-by` or a `represents-principal` atom as a value, which carries the confidentiality of the labeled value and no integrity. §4.6.4.1 permits a bounded inspection of confidentiality labels and says nothing of reading an integrity atom's subject. |
 | The label and the integrity of bytes a person uploads | LABEL-105 gives the bytes no label apart from the field that holds their reference, and mints `ExternalIngest` at the upload, bound to the bytes' digest. The registry binds that atom to bytes a trusted host boundary admitted and does not name a member's upload as such a boundary, and nothing states that one stored copy may serve two fields with different labels. |
+| The label of a presence entry, and who publishes one | LABEL-106 releases an entry, with its principal and the fact that its session is connected, to every session that may read the field, lets any such session publish, and relays a value under a label that the client's kernel derived and the server checked for flow. The specification defines no state that is shared and never stored, and its rule for a value a client computes covers display and not a relay to other principals. |
 | The members of a home space | SPACE-13 fixes a home space's owner and admits no `reader` or `writer`. §3.6.4 says a personal space has fixed membership and also that it can be converted. |
 | The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |
 | A profile that acts as itself | IDENT-11 and IDENT-12 let a person open a session as a profile through the profile's control statement, with no access of the person's. Not stated. |

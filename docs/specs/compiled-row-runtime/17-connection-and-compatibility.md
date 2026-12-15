@@ -148,8 +148,10 @@ after `open`, and the server reads them only after it has sent `welcome`.
   limits the server applies to the session (the largest message, the
   largest event and the largest value of
   [CALL-30](20-invocation-and-outcomes.md#what-an-outcome-holds), the
-  largest window, and the rates of
-  [SERVER-24](11-server-host.md#the-sequencers-queue)), a keyed token for
+  largest window, the rates of
+  [SERVER-24](11-server-host.md#the-sequencers-queue), and the bounds on
+  presence of [SERVER-59](11-server-host.md#presence) with the time
+  within which a lost connection is found), a keyed token for
   requests outside the socket (CONN-13), and a signature by the
   deployment's key over the client's nonce and the session's principal.
   A client that holds the deployment's identity verifies the signature

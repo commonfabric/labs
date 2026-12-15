@@ -16,7 +16,7 @@ pending-event work can start after Gate A.
 M8.1 first. M8.2, M8.4 to M8.6, and M8.8 own different modules and run at
 the same time. M8.3 needs M8.8, and M8.8 needs nothing from M8.3.
 M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
-[M7.12](m7-compiler.md). M8.7 last.
+[M7.12](m7-compiler.md). M8.12 needs M8.4 and M8.9. M8.7 last.
 
 ### M8.1 Tests in browsers
 
@@ -188,6 +188,25 @@ M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
 - **Files owned.** `runtime/row-client/src/source/`.
 - **Tests.** T-CLIENT-22.
 
+### M8.12 Presence
+
+- [ ] **Goal.** A presence field of a compiled pattern: the client applies
+      and publishes a session's own value with no event, the server host
+      relays each room's entries within its bounds, and a view's last
+      stage reads them. The text field's room of M8.9 becomes one room
+      among these.
+- **Needs.** M8.4 for predictions, and M8.9 for the relay it generalizes.
+- **Read first.** Client and rendering: "Presence". Server host:
+  "Presence". Labels and policy: LABEL-106. Pattern language: LANG-130 to
+  LANG-132.
+- **Files owned.** `runtime/row-client/src/presence/`, and the relay in
+  `runtime/core/server/src/presence/`, which M8.9 hands over.
+- **Rules.** The relay holds nothing but the latest value of each entry,
+  and keeps a set of changed entries for each receiver and no queue. The
+  label check is built as LABEL-106 proposes, marked
+  `RULING-PENDING(LABEL-106)`.
+- **Tests.** T-CLIENT-28, T-LABEL-41, and T-SERVER-17.
+
 ### M8.7 The figures
 
 - [ ] **Goal.** Every end-to-end target, on compiled patterns, in browsers,
@@ -203,6 +222,7 @@ M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
 - M8.9 is merged with T-CLIENT-21 passing, and the shared-text targets
   hold with five people typing.
 - M8.11 is merged with T-CLIENT-22 passing.
+- M8.12 is merged with T-CLIENT-28 and T-SERVER-17 passing.
 - The three end-to-end rows of
   [the mixed-kind targets](../../specs/compiled-row-runtime/01-targets-and-measurement.md#mixed-kind-targets)
   hold in browsers on the mixed list and the mixed board. These two run

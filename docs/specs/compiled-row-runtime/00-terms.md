@@ -226,8 +226,11 @@ defined once, here or in the module that owns it, and the module is named.
   ([05](05-data-model.md)).
 - **Anchor.** A position in a text field that the core moves with every
   edit. A range is two anchors.
-- **Presence.** Carets, selections, and who is present: shared between
-  sessions and never stored ([09](09-client-and-rendering.md)).
+- **Presence.** What sessions show each other while they are connected and
+  that is never stored: a pointer, a drag in progress, who has a view open, a
+  caret ([09](09-client-and-rendering.md#presence)).
+- **Room.** The values that sessions hold of one presence field, for one
+  instance or one row. A session's value in a room is its _entry_.
 - **Interface relation.** One row per member of a collection of instances,
   holding the interface fields its reader lists, orders, filters, or
   searches by, so that a listing reads no member's plan

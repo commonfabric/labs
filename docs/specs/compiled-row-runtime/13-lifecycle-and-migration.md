@@ -466,6 +466,7 @@ and a case that shows it:
   | Expect | Reads an exported view or query and states a predicate over its rows |
   | Activate | Finds a control in the rendered view, sets the fields the step names, and activates it (LIFE-81) |
   | Wait | Moves the clock forward by a stated time |
+  | Leave | Ends the principal's session, which removes its entries from every room (LIFE-85) |
 
   The event of a send, the values of an activation, and each predicate
   are pure functions in the pattern language over what the step's
@@ -518,6 +519,14 @@ and a case that shows it:
   principals and every random value, and two runs with one seed write the
   same batch log. An option writes each test's store to a directory and
   prints the path, and the inspector opens the files there (LIFE-50).
+- **LIFE-85.** The runner holds rooms as the server host does
+  ([SERVER-58](11-server-host.md#presence)) and runs the client's part of
+  presence for each principal, each of which has one session. A handler that
+  writes only presence and session-scope fields runs for that session and is
+  published. An expectation over a view that reads `present` is evaluated as
+  that principal's client evaluates the view's last stage. The runner applies
+  the label check of LABEL-106 and no bound of time or rate. A test that needs
+  two sessions of one person is a test in a browser.
 - **LIFE-83.** A test file is written with these functions of the
   authoring package and no others:
 
@@ -530,6 +539,7 @@ and a case that shows it:
   | `p.fills(control, value)`, `p.presses(control)` | An activation: the first sets a field as typing does, and the second activates a control |
   | `p.lacks(control)` | That the principal is shown no such control |
   | `wait(duration)` | A wait |
+  | `p.leaves()` | A leave. A later step of the principal opens a new session |
   | `button(name)`, `field(name)`, `control(role, name)` | A control by its role and accessible name, in the rendered view of the instance the test applied, or of the instance given as a last argument |
 
   An expected row states the fields it compares, and its other fields are

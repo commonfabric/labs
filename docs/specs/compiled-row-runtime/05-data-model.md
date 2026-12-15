@@ -210,6 +210,14 @@ A relation is in one of three scopes, as
   partition per session.
 - **DATA-24.** Session-scope rows are held by the client and are not written
   to the server's durable store.
+- **DATA-96.** A presence-scope relation has one partition per session, as a
+  session-scope relation has, and each session's client holds its own. It
+  differs in one thing: the server host relays each session's rows to the
+  other sessions that read the room, and holds the latest of each in memory
+  ([SERVER-58](11-server-host.md#presence)). No row of it is written to a
+  store, a batch log, a history, a backup, or a branch, and none has a
+  position or a version. An undo, a recovery, a restore, and a replay neither
+  read nor change one.
 - **DATA-25.** Each partition has its own sequence numbers, so the number of
   writes in one user's partition is not visible in another's.
 - **DATA-26.** A scope is declared by a type on the field and is carried

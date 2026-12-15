@@ -144,6 +144,8 @@ of the specification is named neither by a work package nor here.
 | T-SHARE-14 | The contracts lane's C.17 for the run and the room's protocols, and M8.6 for the shell's surface |
 | T-SPACE-13 | The contracts lane's C.8 for the view and its refusals, the language lane's L.7 for plain evaluation, and M8.2 for the roster in a browser |
 | T-CLIENT-27 | M8.6 |
+| T-LANG-28 | The language lane's L.11 for the compile errors and L.7 for plain evaluation, M7.4 and M7.5 for the lowering, and M8.12 in a browser |
+| T-LABEL-41 | M8.12 |
 | T-EFFECT-20 | M9.3, with the blob connector's upload, receipt, and fetch |
 | T-LABEL-40 | M9.3 |
 | T-CLIENT-26 | M8.3 for the controls, after M9.3 |

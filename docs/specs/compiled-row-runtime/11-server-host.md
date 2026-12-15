@@ -169,6 +169,41 @@ no second way to write.
   messages are rows written in the commit that caused them. After a restart
   the server reads them back before it admits anything new for the space.
 
+### Presence
+
+- **SERVER-58.** The server host holds rooms
+  ([CLIENT-94](09-client-and-rendering.md#presence)) in memory, outside the
+  core, outside every space's queue, and outside the store (DATA-96). For each
+  room it holds the latest value of each entry and nothing earlier. It asks
+  the core which rooms a subscription reads, and whether the session may read
+  each, when the subscription is made, when its window moves, and when the
+  space's policy position or grant position advances (CLIENT-21). It asks the
+  core once, for each label and field, whether a published value's label flows
+  to the field's (LABEL-5), and it decides nothing about a label itself. It
+  removes a session's entries when the session unsubscribes, when the session
+  ends, and when its connection ends, which the transport finds within the
+  time `welcome` states even where no close arrives. A room with no session is
+  dropped. A process that restarts holds no room, and each client publishes
+  again when it reconnects
+  ([CONN-15](17-connection-and-compatibility.md#keeping-a-session)). A parked
+  space has no subscription (SERVER-30), and so no room.
+- **SERVER-59.** Presence is bounded so that it slows no stored write and no
+  `frame`. The deployment's configuration sets, and `welcome` states, the
+  largest presence value, the publications a session may send to one room each
+  second, the entries a room holds, and the entries the sessions of one
+  principal hold in one room. A publication over the rate is dropped, and the
+  next one within the rate carries the latest value. A publication that would
+  add an entry over a bound is not relayed, and the server tells that session
+  so in a `presence` message. For each receiving session and room the host
+  keeps the set of entries that changed since it last sent, and no queue of
+  changes. It sends that set no more often than the configured interval, after
+  every `frame` that is waiting for the connection, and only when the
+  connection can take it. A receiver that reads slowly is therefore sent fewer
+  `presence` messages, each with the latest values and every removal, and is
+  never disconnected for presence it did not read. What the host holds for a
+  receiver is bounded by the entries of its rooms. The relay runs on no space
+  worker and takes no lock that a commit takes.
+
 ### Compiling
 
 The server compiles the bundles that sessions send it. The compiler is not
@@ -454,6 +489,19 @@ relies on are taken outside the code they measure:
 - **T-SERVER-15. Kill.** The process is killed at random moments under load.
   After each restart every acknowledged event is present, no event is half
   applied, and no ingress identifier is reused.
+- **T-SERVER-17. Presence under load.** Two hundred sessions in one room each
+  publish thirty times a second while another session commits events. The
+  commit latency and the time to a `frame` equal, within the error of the
+  measurement, those of a run with no presence. One receiver stops reading for
+  ten seconds: it is not disconnected, the memory the host holds for it does
+  not grow, and when it reads again it is sent one message with the latest
+  value of each entry and each removal. A session over the rate has its excess
+  dropped and its latest value relayed. An entry over a room's bound is not
+  relayed, and its session is told. Stopping a client's process without
+  closing its connection removes its entries for the others within the stated
+  time. No byte of a presence value is in the space's file, in its batch log,
+  or in a backup taken during the run. After the server restarts, the clients
+  reconnect and the room fills again with no event.
 - **T-SERVER-16. Compiling.** One bundle compiled in the isolated mode and
   in the in-process mode gives the same bytes. A build of the compiler
   that opens a file, opens a socket, reads an environment variable,

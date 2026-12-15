@@ -739,6 +739,16 @@ know about a plan without reading its body.
   verb with its event type, its result type, its declared effects, and the
   requirements a caller has to meet, and each minimum interface the plan
   provides.
+- **PLAN-103.** A row type records the scope of each field, and `presence` is
+  one of the four. For a presence field the plan states the type of its value,
+  its declared label, and its default. Each handler lists the presence fields
+  it writes, beside the session-scope fields it reads (CLIENT-53), and each
+  view marks the stage that reads a room's entries, which is its last
+  (CLIENT-55). The verifier rejects a plan in which a rule, a stage that the
+  server evaluates, an export, an index, or a handler that writes a stored
+  field reads a room's entries. It rejects a presence field that has a write
+  policy, an integrity requirement, or a type LANG-130 excludes, and an
+  instruction that writes an entry other than the session's own.
 - **PLAN-102.** An exported output whose value is a collection of rows is
   a view of those rows whether or not its expression ends in a `map`. An
   export of `rows.toSorted(compare).slice(a, b)`, or of a filter of a

@@ -117,6 +117,8 @@ that a reader can skip
 | `frame` | Server to client | A session sequence number, positions, the deltas of every subscription that changed, the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20) |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
+| `present` | Client to server | A room, named by a subscription that reads it, the field, and the owning row. The label of the value. The session's value for the room, or none to clear it (CLIENT-95) |
+| `presence` | Server to client | A room, and each entry that changed since the last such message to the session: its number, its principal, and its value, or its removal. Or that the session may not read the room, or that its entry is over a bound (CLIENT-96) |
 | `save` | Client to server | A request identifier, the space, a bundle, the compile's options, and optionally the hash of the plan the client expects ([LIFE-54](13-lifecycle-and-migration.md#saving-a-pattern)) |
 | `saved` | Server to client | The response to a `save`: the diagnostics, and where the compile reported no error, the hash of each plan, the lock as the compile changed it, and the outcome of the event that installed them |
 | `source` | Client to server | A request identifier, the space, and the hash of a plan |
@@ -405,19 +407,79 @@ the only source of confirmed state.
 - **CLIENT-84.** A selection event from an editor carries its offsets, the
   version they are stated against, and whether unconfirmed edits lie
   before them. A handler makes anchors from it (DATA-85).
-- **CLIENT-85.** Carets, selections, and who is present are _presence_:
-  shared between sessions and never stored. A session joins the room of a
-  text field, publishes one record, and receives the records of the
-  others. The server host relays the records outside the core and outside
-  the queue of events, keeps each member's latest record in memory only,
-  and forgets it when the session leaves. A session is admitted to a
-  field's room only while it may read that field, at the field's label,
-  and is removed when it no longer may. The host stamps each record with
-  the session's principal. A selection in a record is stated against a
-  version of the field, is shown when the receiver reaches that version,
-  and is discarded when the receiver has passed it without the edits to
-  map it. A failure of presence clears carets and never makes the editor
-  read-only.
+- **CLIENT-85.** Carets and selections in a text field are presence. Every
+  text field has a room of its own (CLIENT-94), which no pattern declares. An
+  editor bound to the field is what reads it: the editor publishes its
+  selection as the session's value and draws the entries of the others. The
+  room's messages, its admission, its label, its bounds, and the removal of an
+  entry are those of every room (CLIENT-94 to CLIENT-97, LABEL-95). A text
+  field's room adds one rule. A selection is stated against a version of the
+  field, is shown when the receiver reaches that version, and is discarded
+  when the receiver has passed it without the edits to map it. A failure of
+  presence clears carets and never makes the editor read-only.
+
+### Presence
+
+Presence is for what sessions show each other while something is
+happening: a pointer on a canvas, an item being dragged, who has a list
+open. It is fast, it has no history, and each session owns what it shows.
+A pattern declares it as a field ([LANG-130](02-pattern-language.md)), and
+a [guest frame](#guest-frames) reads and writes the same rooms.
+
+- **CLIENT-94.** A _room_ is named by a presence field and the instance or the
+  row that owns it. A session is in a room while it holds a subscription whose
+  view reads the field or its entries, for that instance or for a row in the
+  subscription's window, and while it may read the field (LABEL-106). The
+  server derives this from the subscription and the plan, and no message joins
+  or leaves a room. A session in a room has at most one _entry_ there, however
+  many of its views read the room. It has one while its value of the field is
+  not `undefined`, which a default makes true from the start. The server host
+  gives an entry a number when it is first published, unique in the room for
+  as long as the host holds the room, and states with it the session's
+  principal ([CONN-9](17-connection-and-compatibility.md#opening-a-session)).
+  Two sessions of one principal have two entries. An entry names no session:
+  its number means nothing outside its room.
+- **CLIENT-95.** A write of a presence field is applied in the client at once.
+  Where the handler that wrote it writes only presence and session-scope
+  fields, the client then publishes the value in a `present` message, and
+  nothing else is sent (CLIENT-52). The client publishes a room's value at
+  most once for each animation frame and at most at the rate `welcome` states.
+  It always publishes the latest value, so a value that was replaced between
+  two publications is never sent. Where the handler also writes a stored
+  field, the presence write is part of the event's prediction: the client
+  shows it at once, publishes it when the event commits, and undoes it when
+  the event is refused (CLIENT-54). The other sessions therefore see a drag
+  end after the row it moved has its final position, and never before. The
+  server discards a presence write in a handler it runs. A write of a value
+  whose encoding is larger than the bound `welcome` states for presence fails
+  in the client, as a write over the largest value fails
+  ([CALL-30](20-invocation-and-outcomes.md#what-an-outcome-holds)). When a
+  session leaves a room, by unsubscribing, by moving its window, or by ending,
+  its entry is removed for the others. Its value stays in its client and is
+  published again when it is in the room again.
+- **CLIENT-96.** The server sends a session the entries of each room it is in,
+  in `presence` messages: every entry after the `first` of the subscription
+  that put it in the room, and each change after that. A message states
+  entries and not a history: the latest value of each entry that changed since
+  the last message to that session, and each entry that was removed. A removal
+  is always sent. A `presence` message has no sequence number of CLIENT-14,
+  and a client that subscribes again is sent its rooms whole. The client holds
+  the entries in the core, as rows of a relation that it never sends and never
+  stores, and the last stage of a view reads them (CLIENT-55). The session's
+  own entry is the client's own value, marked `own`, and waits for no message.
+  A reference to a row in an entry's value is a reference like any other: it
+  grants nothing, and the receiver reads through it as itself (DATA-10). While
+  a client has no connection, each room holds its own entry alone.
+- **CLIENT-97.** Presence never delays a stored write and never fails one. A
+  `present` message is not an event: it has no client event identifier, no
+  outcome, and no retry, and it enters no queue of a space. A room that the
+  server cannot serve, a `presence` message lost with its connection, a
+  publication over a bound, and a session that the server tells its entry is
+  not relayed each change what the others are shown and nothing else. Every
+  view still shows its stored rows, every event still commits, and an editor
+  still edits (CLIENT-85). After a plan upgrade that changes a presence
+  field's type, the server empties the field's rooms, and each client
+  publishes again under the new plan (CLIENT-26).
 
 ### Session-scope rows
 
@@ -902,6 +964,20 @@ process, with the registered `cf-*` components.
   pattern's instance is in. A generated plan whose handler sends
   `grant` an event has that event refused, because it carries no
   evidence.
+- **T-CLIENT-28. Presence in a browser.** Three browsers open one board, two
+  of them as one person. Each moves a pointer: the others show it, the
+  board's stored rows and its batch log do not change, and no `event`
+  message is sent. One drags an item and drops it: the other two show
+  the item under the pointer during the drag and at its final place after, and
+  in no frame at its earlier place once the drop was made. With the drop
+  refused, the dragging browser shows the drag again and the others never saw
+  it end. Closing one tab removes its entry in the others, and the second tab
+  of the same person keeps its own. A browser that scrolls a list of rows that
+  each have a room is sent the rooms of the rows in its window and no others.
+  A browser that reconnects publishes again and is sent each room whole. With
+  the presence relay stopped, every browser still shows and changes stored
+  rows. A view that opens with a default shows each viewer as present with no
+  gesture.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,
@@ -976,11 +1052,19 @@ One further item is open. It is also in that table:
 - **Worker hop and the one-frame target.** A gesture crosses to the worker
   and back before the screen changes. T-CLIENT-18 measures whether that fits
   one frame at the 95th percentile on the reference client.
-- **Presence beyond a text field.** CLIENT-85 gives presence for a text
-  field's editors. Pointers on a canvas, who is looking at a list, and a
-  guest frame's own facets (CLIENT-78) would be further kinds of record in
-  rooms named by something other than a text field. What names such a
-  room, and who is admitted, is not designed.
+- **An entry that lapses by time.** An entry lasts until its session
+  clears it or leaves. A mark that should clear itself, such as "is
+  typing" after some seconds with no key, needs a lifetime on the field
+  that both the client and the host apply. None is specified.
+- **Presence in a space on another server.** A room is held by the server
+  that holds the field's space (SERVER-58). A view that reads a presence
+  field through a reference into a space on another server would need a
+  relay between the two hosts, which is not designed.
+- **The numbers of presence.** The largest value, the rate of
+  publication, the interval of the relay, the entries of a room, and the
+  time within which a lost connection is found are configuration with no
+  default. No target states how soon a write is on another session's
+  screen.
 - **The reference client hardware** for CLIENT-61 is not named.
 - **Which component attributes take typed object values**, such as a style
   object, is settled with the component library's owners.
