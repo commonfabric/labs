@@ -742,6 +742,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-loop"
+version = "0.0.0"
+dependencies = [
+ "commonfabric-core-kernel",
+ "harness-records",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "harness-records"
 version = "0.0.0"
 dependencies = [
