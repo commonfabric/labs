@@ -141,7 +141,7 @@ function commandLine(dir: string, key: string): Surface {
             "--locked",
             "--quiet",
             "--bin",
-            "cf-row",
+            "cf",
             "--",
             "--server",
             server,

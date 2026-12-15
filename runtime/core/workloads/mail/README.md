@@ -9,12 +9,12 @@ Run from `runtime/core`.
 
 ```sh
 cargo test --locked -p commonfabric-core-workloads --test mail
-cargo build --release --locked -p commonfabric-core-cf-row
+cargo build --release --locked -p commonfabric-core-cf
 cargo build --release --locked -p commonfabric-core-workloads --example mail-store
 target/release/examples/mail-store --work /tmp/mail --sizes 1000,10000,215000 --floor > /tmp/mail-figures.jsonl
 ```
 
-[The driver](driver.rs) starts `cf-row serve` as a process of its own on a
+[The driver](driver.rs) starts `cf serve` as a process of its own on a
 deployment under `--work`, installs [the pattern](main.ts), and writes generated
 messages through the pattern's `append` verb. At each size in `--sizes` it stops
 and takes every read and write figure, so one run shows how each figure grows
@@ -30,7 +30,7 @@ directory when a run is done: a store with bodies is about four times its text.
 | `--samples`                     | Samples for each timed figure. A 95th percentile is printed from 300              |
 | `--floor`                       | Also run the same reads and writes on [a hand-written SQLite store](floor.rs)     |
 | `--text-units`                  | The length in UTF-16 units of the one text value the driver writes and reads back |
-| `--cf-row`, `--port`, `--seed`  | The server binary, its loopback port, and the generator's seed                    |
+| `--cf`, `--port`, `--seed`      | The server binary, its loopback port, and the generator's seed                    |
 
 ## What is generated
 
@@ -50,7 +50,7 @@ read or a call through the client is a resolve, a describe, and the operation,
 and a call also syncs the client's journal, so `median` includes those.
 `server_median` is the server's own time for the operation, from the request's
 entry into the directory to its outcome, which the server records for each
-request when `CF_ROW_WORK_LOG` is set
+request when `CF_WORK_LOG` is set
 ([the server's settings](../../server/README.md)). The driver sets it. A target
 is a server figure, so `status` compares `server_median` with the target, and
 `judged_on` says which of the two it compared. The first read after a restart

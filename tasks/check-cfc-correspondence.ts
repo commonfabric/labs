@@ -6,9 +6,9 @@
  *
  * The specification lives in the private `commonfabric/specs` repository, and
  * what this public repository commits of it is the spec snapshot at
- * `runtime/runner/src/cfc/kernel/spec-snapshot.json`: the specs commit,
+ * `tasks/spec-snapshot.json`: the specs commit,
  * every section number, and one hash per pseudocode function. Against that
- * snapshot, and against the manifest beside it, this holds six things:
+ * snapshot, and against the runner kernel manifest, this holds six things:
  *
  * 1. **The manifest matches the snapshot.** Every manifest row names a
  *    function the snapshot defines in the section the row says, and every
@@ -118,7 +118,6 @@ export const GOVERNED_SOURCE: readonly RegExp[] = [
   /^runtime\/runner\/test\/cfc[^/]*\.test\.tsx?$/,
   /^runtime\/runner\/test\/cfc\/.*\.tsx?$/,
   /^runtime\/html\/src\/worker\/(?:reconciler|display-fit|display-fit-atoms)\.ts$/,
-  /^runtime\/runtime-client\/src\/backends\/host-read-gate\.ts$/,
   /^runtime\/cf-harness\/src\/cfc-[^/]*\.ts$/,
   /^runtime\/cf-harness\/src\/contracts\/cfc-[^/]*\.ts$/,
   /^runtime\/cf-harness\/src\/sandbox\/runsc-cfc-result\.ts$/,

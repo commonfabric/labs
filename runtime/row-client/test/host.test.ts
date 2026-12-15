@@ -2408,7 +2408,7 @@ describe("host", () => {
           new CustomEvent("cf-submit", { detail: { value } }),
         );
       send(0, "wrong type");
-      send(0, "a".repeat(32_769));
+      send(0, "a".repeat(1_048_576 + 1));
       inputs()[0]!.dispatch(new CustomEvent("cf-submit", { detail: {} }));
       send(0, {});
       row = "00".repeat(32);

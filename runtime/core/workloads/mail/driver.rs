@@ -1,6 +1,6 @@
 //! The mail store driver.
 //!
-//! The driver starts `cf-row serve` in a process of its own, installs the
+//! The driver starts `cf serve` in a process of its own, installs the
 //! mail pattern, writes generated messages through the pattern's own verbs,
 //! and times each read and write as a row client. It prints one JSON line
 //! per figure and stops at each stated size to take the read and write
@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 struct Options {
     work: PathBuf,
-    cf_row: PathBuf,
+    cf: PathBuf,
     port: u16,
     sizes: Vec<u64>,
     shape: Shape,
@@ -38,7 +38,7 @@ struct Options {
     text_units: usize,
 }
 
-const USAGE: &str = "mail-store --work DIR [--cf-row PATH] [--port 8794] \
+const USAGE: &str = "mail-store --work DIR [--cf PATH] [--port 8794] \
 [--sizes 1000,10000,215000] [--body-bytes 7300] [--body-cap 0] [--seed 1] \
 [--batch-rows 40] [--batch-bytes 400000] [--samples 30] [--floor] \
 [--text-units 1048576]";
@@ -46,11 +46,11 @@ const USAGE: &str = "mail-store --work DIR [--cf-row PATH] [--port 8794] \
 fn options() -> Result<Options> {
     let mut out = Options {
         work: PathBuf::new(),
-        cf_row: std::env::current_exe()?
+        cf: std::env::current_exe()?
             .parent()
             .and_then(Path::parent)
             .ok_or("No target directory")?
-            .join("cf-row"),
+            .join("cf"),
         port: 8794,
         sizes: vec![1_000, 10_000],
         shape: Shape::default(),
@@ -66,7 +66,7 @@ fn options() -> Result<Options> {
         let mut value = || args.next().ok_or(USAGE);
         match flag.as_str() {
             "--work" => out.work = value()?.into(),
-            "--cf-row" => out.cf_row = value()?.into(),
+            "--cf" => out.cf = value()?.into(),
             "--port" => out.port = value()?.parse()?,
             "--sizes" => {
                 out.sizes = value()?
@@ -94,24 +94,24 @@ fn options() -> Result<Options> {
 
 /// The server process and the deployment it serves.
 struct Server {
-    cf_row: PathBuf,
+    cf: PathBuf,
     deployment: PathBuf,
     child: Child,
 }
 
 impl Server {
     /// Starts the server and returns once it has printed that it listens.
-    fn spawn(cf_row: &Path, deployment: &Path) -> Result<Child> {
+    fn spawn(cf: &Path, deployment: &Path) -> Result<Child> {
         use std::io::{BufRead, Write};
         let mut log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(deployment.join("../server.log"))?;
-        let mut child = Command::new(cf_row)
+        let mut child = Command::new(cf)
             .arg("serve")
             .arg(deployment)
             // The server's own time and store work for each request.
-            .env("CF_ROW_WORK_LOG", work_log(deployment))
+            .env("CF_WORK_LOG", work_log(deployment))
             .stdout(log.try_clone()?)
             .stderr(Stdio::piped())
             .spawn()?;
@@ -142,7 +142,7 @@ impl Server {
     fn restart(&mut self) -> Result<()> {
         Command::new("kill").arg(self.pid().to_string()).status()?;
         self.child.wait()?;
-        self.child = Self::spawn(&self.cf_row, &self.deployment)?;
+        self.child = Self::spawn(&self.cf, &self.deployment)?;
         Ok(())
     }
 
@@ -179,14 +179,14 @@ impl Drop for Server {
     }
 }
 
-fn run(cf_row: &Path, env: &[(&str, &str)], args: &[&str]) -> Result<Value> {
-    let out = Command::new(cf_row)
+fn run(cf: &Path, env: &[(&str, &str)], args: &[&str]) -> Result<Value> {
+    let out = Command::new(cf)
         .args(args)
         .envs(env.iter().copied())
         .stderr(Stdio::inherit())
         .output()?;
     if !out.status.success() {
-        return Err(format!("cf-row {} failed", args.join(" ")).into());
+        return Err(format!("cf {} failed", args.join(" ")).into());
     }
     if out.stdout.iter().all(u8::is_ascii_whitespace) {
         return Ok(Value::Null);
@@ -1150,12 +1150,12 @@ async fn measure(options: Options) -> Result<()> {
     if deployment.exists() {
         return Err("The work directory already holds a deployment".into());
     }
-    let cf_row = options.cf_row.clone();
+    let cf = options.cf.clone();
     let text = |path: &Path| path.to_str().map(str::to_owned).ok_or("Path is not UTF-8");
-    run(&cf_row, &[], &["keygen", &text(&key)?])?;
+    run(&cf, &[], &["keygen", &text(&key)?])?;
     let listen = format!("127.0.0.1:{}", options.port);
     run(
-        &cf_row,
+        &cf,
         &[],
         &[
             "init",
@@ -1169,8 +1169,8 @@ async fn measure(options: Options) -> Result<()> {
         ],
     )?;
     let server = Server {
-        child: Server::spawn(&cf_row, &deployment)?,
-        cf_row: cf_row.clone(),
+        child: Server::spawn(&cf, &deployment)?,
+        cf: cf.clone(),
         deployment,
     };
     let endpoint = format!("ws://{listen}");
@@ -1186,24 +1186,20 @@ async fn measure(options: Options) -> Result<()> {
     let client = connect(&endpoint, &credentials, &journal).await?;
     let setup = work.join("journal-setup");
     let env = [
-        ("CF_ROW_SERVER", endpoint.as_str()),
-        ("CF_ROW_KEY_FILE", &text(&key)?),
-        ("CF_ROW_JOURNAL", &text(&setup)?),
+        ("CF_SERVER", endpoint.as_str()),
+        ("CF_KEY_FILE", &text(&key)?),
+        ("CF_JOURNAL", &text(&setup)?),
     ];
     let pattern = Path::new(env!("CARGO_MANIFEST_DIR")).join("mail/main.ts");
-    let space = run(&cf_row, &env, &["create"])?["address"]
+    let space = run(&cf, &env, &["create"])?["address"]
         .as_str()
         .ok_or("No space address")?
         .to_owned();
-    let lineage = run(
-        &cf_row,
-        &env,
-        &["save", &space, &text(&pattern)?, "--first"],
-    )?["lineage"]
+    let lineage = run(&cf, &env, &["save", &space, &text(&pattern)?, "--first"])?["lineage"]
         .as_str()
         .ok_or("No lineage")?
         .to_owned();
-    let app = run(&cf_row, &env, &["instantiate", &space, &lineage])?["instance"]
+    let app = run(&cf, &env, &["instantiate", &space, &lineage])?["instance"]
         .as_str()
         .ok_or("No instance")?
         .to_owned();

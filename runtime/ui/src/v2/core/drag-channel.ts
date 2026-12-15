@@ -1,11 +1,10 @@
 /** Shared pointer state. Row handles are opaque strings owned by the host. */
-import type { CellHandle } from "@commonfabric/runtime-client";
 
-export type DragItem = string | CellHandle;
+export type DragItem = string;
 
 /** A drag event names the item that was bound when the gesture began. */
 export function dragReference(item: DragItem) {
-  return typeof item === "string" ? item : item.toSigilLink();
+  return item;
 }
 
 /**

@@ -1,6 +1,6 @@
 //! An operator's record of the store work each request to a space did.
 //!
-//! When `CF_ROW_WORK_LOG` names a file, the directory appends one JSON line
+//! When `CF_WORK_LOG` names a file, the directory appends one JSON line
 //! for each request it serves: the kind of request, the rows and pages the
 //! space's projection reader read for it, and under `writer` what the
 //! space's writer connection read, wrote and synced for it. The counts are
@@ -18,7 +18,7 @@ use crate::{http::socket::Request, protocol::ClientMessage};
 
 fn path() -> Option<&'static PathBuf> {
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    PATH.get_or_init(|| std::env::var_os("CF_ROW_WORK_LOG").map(PathBuf::from))
+    PATH.get_or_init(|| std::env::var_os("CF_WORK_LOG").map(PathBuf::from))
         .as_ref()
 }
 

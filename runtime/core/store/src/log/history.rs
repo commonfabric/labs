@@ -26,7 +26,7 @@ pub fn read_batch(
     batch: u64,
 ) -> Result<Option<BatchRecord>> {
     check_generation(snapshot.db(), generation)?;
-    read_batch_from(snapshot.db(), batch)
+    read_batch_from(snapshot.db(), batch, true).map(|r| r.map(|(record, _)| record))
 }
 
 /// Returns the oldest retained history position in this snapshot.
@@ -38,7 +38,7 @@ pub fn history_floor(snapshot: &Snapshot<'_>) -> Result<u64> {
 /// batch and releasing its prior-value blobs in the same transaction.
 /// Returns the new floor for the caller to continue in a later transaction.
 pub fn trim_batch_log(store: &mut Store, keep_from: u64) -> Result<u64> {
-    let floor = store.write(|writer| {
+    let floor = store.write_batch(|writer| {
         writer.write_op(|db| trim_one(db, keep_from, None).map(|(floor, _)| floor))
     })?;
     #[cfg(all(test, unix))]
@@ -61,7 +61,7 @@ pub(crate) fn trim_one(
         return Ok((floor, false));
     }
     if floor != 0 {
-        let removed = read_batch_from(db, floor)?
+        let (removed, arguments) = read_batch_from(db, floor, false)?
             .ok_or(Error::Format("Batch log has a gap in retained history"))?;
         let latest = removed
             .events
@@ -89,6 +89,13 @@ pub(crate) fn trim_one(
             )?;
         }
         crate::sequencer::advance_floors(db, removed.header)?;
+        for hash in arguments {
+            if expiry.is_some() {
+                crate::binding::retire_blob(db, &hash)?;
+            } else {
+                release_blob(db, &hash)?;
+            }
+        }
         for change in removed.prior_rows {
             if let PriorRowState::Existed(prior) = change.prior {
                 for field in prior.changed_fields.into_values() {
@@ -187,8 +194,10 @@ pub(crate) fn purge_deferred(
     Ok((true, false))
 }
 
+type StoredBatch = (BatchRecord, Vec<[u8; 32]>);
+
 /// Reads the record at the specified primary key and checks its identity.
-fn read_batch_from(db: &Database, batch: u64) -> Result<Option<BatchRecord>> {
+fn read_batch_from(db: &Database, batch: u64, materialize: bool) -> Result<Option<StoredBatch>> {
     let records = db.query(
         "SELECT record FROM batch_log WHERE batch = ?",
         [sql_position(batch)?],
@@ -197,7 +206,15 @@ fn read_batch_from(db: &Database, batch: u64) -> Result<Option<BatchRecord>> {
     records
         .into_iter()
         .next()
-        .map(|bytes| decode_at(batch, &bytes))
+        .map(|bytes| {
+            let (mut record, external) = decode_at(batch, &bytes)?;
+            let references = if external {
+                super::arguments::restore(materialize.then_some(db), &mut record)?
+            } else {
+                vec![]
+            };
+            Ok((record, references))
+        })
         .transpose()
 }
 
@@ -260,7 +277,7 @@ pub fn rebuild_at_batch(
                 return Err(Error::Format("Batch log has a gap in retained history"));
             }
             let bytes = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
-            for change in decode_at(batch, bytes)?.prior_rows {
+            for change in decode_at(batch, bytes)?.0.prior_rows {
                 if let Some(rows) = state.get_mut(&change.relation) {
                     apply(db, rows, change)?;
                 }
@@ -375,14 +392,14 @@ fn check_generation(db: &Database, expected: u64) -> Result<()> {
     Ok(())
 }
 
-fn decode_at(batch: u64, bytes: &[u8]) -> Result<BatchRecord> {
-    let record = BatchRecord::decode(bytes)?;
+fn decode_at(batch: u64, bytes: &[u8]) -> Result<(BatchRecord, bool)> {
+    let (record, external) = super::codec::decode_stored(bytes)?;
     if record.header.batch != batch {
         return Err(Error::Format(
             "Batch record number differs from its table key",
         ));
     }
-    Ok(record)
+    Ok((record, external))
 }
 
 /// Checks that the metadata and the ordered log name the same head.

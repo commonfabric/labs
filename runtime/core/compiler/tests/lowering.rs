@@ -3223,19 +3223,14 @@ fn profile_tabs_compile() {
 fn admin_role_alias_carries_its_exact_certification() {
     use commonfabric_core_ir::plan::atom_kind;
     let admin = include_str!("../../../../patterns/system/cfc/admin/mod.ts");
-    let begin = admin.find("export interface AdminRoleAssignment").unwrap();
-    let end = admin
-        .find("export interface AdminRegistryStoredValue")
-        .unwrap();
-    let src = [
-        r#"import {pattern,type PatternState,type AddIntegrity} from "@commonfabric/pattern-language";
-           type Profile={name:string};
-           type AdminSubject=Profile;"#,
-        &admin[begin..end],
-        r#"type State = {role:ActiveAdminRole<Profile,"project-admin">};
+    let mut req = request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+           import type {ActiveAdminRole,Profile} from "./admin.ts";
+           type State = {role:ActiveAdminRole<Profile,"project-admin">};
            export default pattern((s:PatternState<State>)=>({name:s.role.displayName}));"#,
-    ].concat();
-    let (_, plan) = accepted(&request(&src));
+    );
+    req.modules.insert("admin.ts".into(), admin.into());
+    let (_, plan) = accepted(&req);
     let claim = plan
         .policies
         .values()
@@ -4473,4 +4468,71 @@ fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
         "byKey:s.items.toSorted((a,b)=>a.key < b.key ? -1 : 1).slice(0,5)",
     )));
     assert_eq!(ordered(&plan), Vec::<Vec<OrderKey>>::new());
+}
+
+#[test]
+fn t_lang_122_reviewed_constants_and_disclosures_after_a_fold() {
+    let source = r#"import {pattern,handler,UI,type PatternState,type Principal,type TrustedActionWrite} from "@commonfabric/pattern-language";
+    interface Row {name:string; peer?:Principal}
+    type State = {rows:Row[]; sent:TrustedActionWrite<boolean,typeof save>};
+    const save = handler<{confirm:boolean},State>(({confirm},s)=>{s.sent=confirm;});
+    export default pattern((s:PatternState<State>)=>{
+        const counts=new Map<string,number>();
+        for(const r of s.rows) counts.set(r.name,(counts.get(r.name)??0)+1);
+        const commit=save(s);
+        return {[UI]:<div>{s.rows.map(r=><div>{r.peer!==undefined&&<cf-principal value={r.peer}/>}{r.name} {counts.get(r.name)??0}
+            <button type="button" discloses={[r.name]} onClick={()=>commit({confirm:true})}>Confirm</button></div>)}</div>};
+    });"#;
+    accepted(&request(source));
+}
+
+#[test]
+fn t_view_87_concat_after_query_slice_renders_each_occurrence() {
+    let source = r#"import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+    type State = {rows:{root:boolean;name:string}[]};
+    export default pattern((s:PatternState<State>)=>{
+        const head=s.rows.filter(r=>r.root);
+        const tail=s.rows.filter(r=>!r.root).slice(-100);
+        return {[UI]:<div>{head.concat(tail).map(r=><p>{r.name}</p>)}</div>};
+    });"#;
+    accepted(&request(source));
+}
+
+/// VIEW-87 projects the union once. Only the map displaying reply counts
+/// needs the full relation, even when the count key is optional.
+#[test]
+fn t_view_87_union_filters_do_not_recompute_an_unrelated_fold() {
+    use commonfabric_core_ir::plan::Operator;
+    let source = r#"import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+    type State = {rows:{parent?:string;name:string}[]};
+    export default pattern((s:PatternState<State>)=>{
+        const counts=new Map<string,number>();
+        for(const r of s.rows) {
+            if(r.parent!==undefined) counts.set(r.parent,(counts.get(r.parent)??0)+1);
+        }
+        const head=s.rows.filter(r=>r.parent===undefined);
+        const tail=s.rows.filter(r=>r.parent!==undefined).slice(-100);
+        return {[UI]:<div>{head.concat(tail).map(r=><p>{r.name} {counts.get(r.name)??0}</p>)}</div>};
+    });"#;
+    let (_, plan) = accepted(&request(source));
+    let query = plan
+        .queries
+        .values()
+        .find(|q| {
+            q.nodes
+                .iter()
+                .any(|n| matches!(n.operator, Operator::Union { .. }))
+        })
+        .unwrap();
+    let captures = query
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.operator {
+            Operator::Project {
+                filter, sources, ..
+            } => Some((*filter, sources.len())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(captures, [(true, 0), (true, 0), (false, 1)]);
 }

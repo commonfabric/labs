@@ -19,7 +19,13 @@
 import { join } from "@std/path";
 import { ulid } from "@std/ulid";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
-import { type Environment, recordsDir, writableSpool } from "./paths.ts";
+import {
+  type Environment,
+  readEnv,
+  RECORDS_VARIANT_VARIABLE,
+  recordsDir,
+  writableSpool,
+} from "./paths.ts";
 import {
   isRepositoryPath,
   NAME_SEPARATOR,
@@ -87,6 +93,13 @@ export interface ResultLine {
    * the test.
    */
   listed?: true;
+
+  /**
+   * The variant the process that ran the test was told its records carry,
+   * in `CF_TEST_RECORDS_VARIANT`, where it was told one: the configuration
+   * the test ran in, which places it with the suite running that one.
+   */
+  variant?: string;
 }
 
 /** The part of an open results file the writer uses. */
@@ -100,9 +113,11 @@ const encoder = new TextEncoder();
  */
 export class ResultsWriter {
   #file: ResultsFile | undefined;
+  readonly #variant: string | undefined;
 
-  private constructor(file: ResultsFile) {
+  private constructor(file: ResultsFile, variant: string | undefined) {
     this.#file = file;
+    this.#variant = variant;
   }
 
   /**
@@ -112,14 +127,14 @@ export class ResultsWriter {
   static get accessForTestingOnly(): {
     create(file: ResultsFile): ResultsWriter;
   } {
-    return { create: (file) => new ResultsWriter(file) };
+    return { create: (file) => new ResultsWriter(file, undefined) };
   }
 
   /**
    * Opens a fresh results file in the active run's spool. Undefined when
    * recording is off, and when this process may not write into the spool,
    * which a process asked to record is not denied by accident: the run's
-   * owner grants it.
+   * owner grants it. Its results carry the variant `env` names, if any.
    */
   static openForRun(env?: Environment): ResultsWriter | undefined {
     const dir = recordsDir(env);
@@ -134,6 +149,7 @@ export class ResultsWriter {
             write: true,
           },
         ),
+        readEnv(RECORDS_VARIANT_VARIABLE, env) || undefined,
       );
     } catch (error) {
       console.warn(
@@ -143,11 +159,15 @@ export class ResultsWriter {
     }
   }
 
-  /** Appends one line, whole. */
+  /** Appends one line, whole, a result marked with the writer's variant. */
   write(line: RegisteredLine | ResultLine): void {
     const file = this.#file;
     if (file === undefined) return;
-    const bytes = encoder.encode(JSON.stringify(line) + "\n");
+    const variant = this.#variant;
+    const marked = line.line === "result" && variant !== undefined
+      ? { ...line, variant }
+      : line;
+    const bytes = encoder.encode(JSON.stringify(marked) + "\n");
     try {
       for (let at = 0; at < bytes.length;) {
         at += file.writeSync(bytes.subarray(at));
@@ -203,7 +223,8 @@ export function parseResultsLine(
     return { line, file, names };
   }
   if (line !== "result") return undefined;
-  const { name, outcome, durationMs, container, failure, listed } = value;
+  const { name, outcome, durationMs, container, failure, listed, variant } =
+    value;
   if (!isNames(name)) return undefined;
   if (outcome !== "pass" && outcome !== "fail" && outcome !== "skip") {
     return undefined;
@@ -219,6 +240,11 @@ export function parseResultsLine(
   if (listed !== undefined && listed !== true) {
     return undefined;
   }
+  if (
+    variant !== undefined && (typeof variant !== "string" || variant === "")
+  ) {
+    return undefined;
+  }
   return {
     line,
     file,
@@ -228,16 +254,55 @@ export function parseResultsLine(
     ...(container === undefined ? {} : { container }),
     ...(failure === undefined ? {} : { failure }),
     ...(listed === undefined ? {} : { listed }),
+    ...(variant === undefined ? {} : { variant }),
   };
 }
 
-/** How `readResults()` turns lines into records. */
-export interface ReadResultsOptions {
+/**
+ * What separates a test's file from the rest of its name, where its names
+ * are qualified by file.
+ */
+export const FILE_QUALIFIER = "::";
+
+/** How a run records the results an invocation's tests write. */
+export interface ResultsDeclaration {
   /** The kind every record is written under. */
   kind: string;
 
   /** The scope every record is written under. */
   scope: string;
+
+  /**
+   * Whether each test's name opens with its repository-relative file and
+   * {@link FILE_QUALIFIER}, for tests whose names repeat across the files of
+   * one scope. A results line names a test as its runner does, without the
+   * file, and reading it adds the file to the outermost name; a skip list
+   * holds the runner's names, so whatever writes one takes the file off
+   * again with {@linkcode unqualifiedName}.
+   */
+  qualifiedByFile?: boolean;
+}
+
+/**
+ * Where a test file's results are recorded and how they are named: the
+ * declaration of the suite that ran it, in the variant it ran in, if any.
+ */
+export interface Placement extends ResultsDeclaration {
+  /** The non-default configuration every record is written under. */
+  variant?: string;
+}
+
+/** How `readResults()` turns lines into records. */
+export interface ReadResultsOptions {
+  /**
+   * Where the results of `file`, written in `variant` or in none, are
+   * recorded; undefined leaves them out. Asked once for each file and
+   * variant.
+   */
+  place: (
+    file: string,
+    variant: string | undefined,
+  ) => Placement | undefined | Promise<Placement | undefined>;
 
   /**
    * Results files to leave out, by name: those the spool already held when
@@ -300,6 +365,41 @@ export async function resultsFiles(dir: string): Promise<string[]> {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
   return names.toSorted();
+}
+
+/**
+ * The identity's name of the test of `file` its runner knows as `name`,
+ * where names are qualified by file: the file and {@link FILE_QUALIFIER}
+ * before it. The file's own group already says which file it is, and keeps
+ * the one name it has. {@linkcode unqualifiedName} takes the file off again.
+ */
+export function qualifiedName(file: string, name: string): string {
+  return name === file ? name : `${file}${FILE_QUALIFIER}${name}`;
+}
+
+/**
+ * `name`, a results line's names, with its outermost name qualified as
+ * {@linkcode qualifiedName} qualifies the whole of it.
+ */
+function qualified(file: string, name: readonly string[]): string[] {
+  return name.map((part, at) => at === 0 ? qualifiedName(file, part) : part);
+}
+
+/**
+ * The name a test's runner knows it by, for a test of `file` whose
+ * identity's name `name` is qualified by file. The file's own group is
+ * known by the file's path on both sides.
+ *
+ * @throws where `name` does not open with the file, which no name read
+ * from that file's results does.
+ */
+export function unqualifiedName(file: string, name: string): string {
+  if (name === file) return name;
+  const prefix = `${file}${FILE_QUALIFIER}`;
+  if (!name.startsWith(prefix)) {
+    throw new Error(`the test name ${name} is not qualified by ${file}`);
+  }
+  return name.slice(prefix.length);
 }
 
 /**
@@ -382,8 +482,8 @@ function keyOf(file: string, name: readonly string[]): string {
 }
 
 /**
- * Reads the results files a spool holds and turns them into records of the
- * given kind and scope.
+ * Reads the results files a spool holds and turns them into records where
+ * `options.place` places them.
  *
  * Every test is a record. A group is one where it failed on its own
  * account, or where the caller knows it, and it then takes the time it
@@ -394,20 +494,39 @@ export async function readResults(
   options: ReadResultsOptions,
 ): Promise<Results> {
   const { processes, warnings } = await linesIn(dir, options.ignoring);
-  const identity = (name: readonly string[]): TestIdentity => ({
-    k: options.kind,
-    s: options.scope,
-    n: name.join(NAME_SEPARATOR),
-  });
+  // Where each file's results in each variant go, by file and variant.
+  const placements = new Map<string, Placement | undefined>();
+  const placed = (line: ResultLine) => keyOf(line.file, [line.variant ?? ""]);
+  for (const line of processes.flat()) {
+    if (line.line !== "result" || placements.has(placed(line))) continue;
+    placements.set(placed(line), await options.place(line.file, line.variant));
+  }
   const records: TestRecord[] = [];
   const listed: TestRecord[] = [];
   const hooks: TestRecord[] = [];
   const failures = new Map<TestRecord, string>();
   // Each process's times are its own: two processes may run one file.
   for (const lines of processes) {
-    const results = lines.filter((line): line is ResultLine =>
-      line.line === "result"
-    );
+    // Each result with the identity it is recorded under, where it is.
+    const results: (ResultLine & { test: TestIdentity })[] = [];
+    for (const line of lines) {
+      if (line.line !== "result") continue;
+      const placement = placements.get(placed(line));
+      if (placement === undefined) continue;
+      const { kind, scope, variant, qualifiedByFile } = placement;
+      const name = qualifiedByFile
+        ? qualified(line.file, line.name)
+        : line.name;
+      results.push({
+        ...line,
+        test: {
+          k: kind,
+          s: scope,
+          n: name.join(NAME_SEPARATOR),
+          ...(variant === undefined ? {} : { v: variant }),
+        },
+      });
+    }
 
     // What the groups and tests directly inside each group took between
     // them.
@@ -421,7 +540,7 @@ export async function readResults(
     // The milliseconds the records inside each outermost group hold.
     const held = new Map<string, number>();
     for (const result of results) {
-      const test = identity(result.name);
+      const { test } = result;
       if (
         result.container === true && result.outcome !== "fail" &&
         !(options.known?.(test, result.file) ?? false)
@@ -458,7 +577,7 @@ export async function readResults(
       if (result.container !== true || result.name.length !== 1) continue;
       hooks.push({
         line: "record",
-        test: identity(result.name),
+        test: result.test,
         outcome: result.outcome,
         durationMs: Math.round(Math.max(
           0,
@@ -475,12 +594,14 @@ export async function readResults(
 
 /**
  * Every name each test file in a spool registered, by repository-relative
- * file, joined. A file is named here once its module loaded, so the names
- * under it are every test and group it holds; a file whose module did not
- * load is not named, and nothing here says what it holds.
+ * file, joined, and qualified by the file where `declaration` says names
+ * are. A file is named here once its module loaded, so the names under it
+ * are every test and group it holds; a file whose module did not load is
+ * not named, and nothing here says what it holds.
  */
 export async function readRegistered(
   dir: string,
+  declaration?: Pick<ResultsDeclaration, "qualifiedByFile">,
 ): Promise<Map<string, Set<string>>> {
   const registered = new Map<string, Set<string>>();
   for (const lines of (await linesIn(dir)).processes) {
@@ -488,7 +609,12 @@ export async function readRegistered(
       if (line.line !== "registered") continue;
       const names = registered.get(line.file) ?? new Set();
       registered.set(line.file, names);
-      for (const name of line.names) names.add(name.join(NAME_SEPARATOR));
+      for (const name of line.names) {
+        const named = declaration?.qualifiedByFile
+          ? qualified(line.file, name)
+          : name;
+        names.add(named.join(NAME_SEPARATOR));
+      }
     }
   }
   return registered;

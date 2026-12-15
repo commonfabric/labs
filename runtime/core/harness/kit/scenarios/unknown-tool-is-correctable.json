@@ -1,0 +1,143 @@
+{
+  "title": "A call of a tool the session does not have gives the model a failure it can correct, and the run goes on",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-TOOL-5"
+    ],
+    "requirements": [
+      "AGENT-11",
+      "AGENT-12",
+      "AGENT-14"
+    ],
+    "tests": [
+      "T-AGENT-17"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {
+                  "word": "rye"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "That tool does not exist."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Use the bread tool."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "request": {
+        "number": 1,
+        "tools": {
+          "offers": [
+            "finish"
+          ],
+          "omits": [
+            "no_such_tool"
+          ]
+        },
+        "ends_with": [
+          {
+            "message": {
+              "role": "user",
+              "equals": "Use the bread tool."
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "no_such_tool",
+              "arguments": [
+                {
+                  "pointer": "/word",
+                  "equals": "rye"
+                }
+              ]
+            }
+          },
+          {
+            "output": {
+              "tool": "no_such_tool"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "no_such_tool"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "failed"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/correctable",
+                "equals": true
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "That tool does not exist."
+        }
+      }
+    }
+  ]
+}

@@ -15,6 +15,7 @@ use diagnostics::{Failure, report};
 mod fixture;
 pub(crate) mod roots;
 mod seed;
+pub(crate) use seed::user_singletons;
 #[cfg(test)]
 mod tests;
 use demand::Demand;
@@ -266,15 +267,28 @@ fn private(name: &str) -> Label {
 
 /// Principal-dependent classes needed by both execution paths. Registering
 /// the shape does not supply evidence for a value.
-pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 3] {
+pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 5] {
     let name = subject(principal);
+    let owner = private(&name);
+    let authored = claim(IntegrityAtom::AuthoredBy {
+        sender: name.clone(),
+        message_id: None,
+    });
+    let represented = claim(IntegrityAtom::RepresentsPrincipal { subject: name });
+    // LANG-123 and LABEL-104 apply to private fields as well. The witness
+    // belongs to the same label as the field's confidentiality.
     [
-        private(&name),
-        claim(IntegrityAtom::AuthoredBy {
-            sender: name.clone(),
-            message_id: None,
-        }),
-        claim(IntegrityAtom::RepresentsPrincipal { subject: name }),
+        owner.clone(),
+        authored.clone(),
+        represented.clone(),
+        Label {
+            confidentiality: owner.confidentiality.clone(),
+            ..authored
+        },
+        Label {
+            confidentiality: owner.confidentiality,
+            ..represented
+        },
     ]
 }
 
@@ -307,6 +321,27 @@ pub(crate) fn empty(id: [u8; 32], owner: [u8; 32], partition: u32, indexes: &[In
         reference_labels: BTreeMap::new(),
         visibility: indexes.iter().map(|&i| (i, 0)).collect(),
     }
+}
+
+fn state_id(
+    identity: &SpaceIdentity,
+    lineage: LineageId,
+    instance: [u8; 32],
+    relation: RelationId,
+    owner: Option<PrincipalId>,
+) -> [u8; 32] {
+    let mut site = lineage.0;
+    site[..4].copy_from_slice(&relation.0.to_le_bytes());
+    let name = owner.map(|p| subject(p).encode_utf16().collect::<Vec<_>>());
+    *mint(
+        identity,
+        &Cause::State {
+            owner: Id::from_bytes(instance),
+            site: SiteId(site),
+            partition: name.as_deref().map_or(Partition::Space, Partition::User),
+        },
+    )
+    .as_bytes()
 }
 
 impl BrowserBindings {
@@ -411,20 +446,8 @@ impl BrowserBindings {
         labels: &LabelStore,
     ) -> HostResult<seed::Seeds> {
         let identity = self.identity.as_ref().ok_or("Missing mint")?;
-        let state_id = |relation: RelationId, owner: Option<PrincipalId>| {
-            let mut site = plan.header.lineage.0;
-            site[..4].copy_from_slice(&relation.0.to_le_bytes());
-            let name = owner.map(|p| subject(p).encode_utf16().collect::<Vec<_>>());
-            *mint(
-                identity,
-                &Cause::State {
-                    owner: Id::from_bytes(state.owner),
-                    site: SiteId(site),
-                    partition: name.as_deref().map_or(Partition::Space, Partition::User),
-                },
-            )
-            .as_bytes()
-        };
+        let state_id =
+            |relation, owner| state_id(identity, plan.header.lineage, state.owner, relation, owner);
         self.seed_rows(plan, state, labels, state_id)
     }
 

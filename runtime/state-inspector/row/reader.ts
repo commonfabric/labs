@@ -257,7 +257,7 @@ export function inspectCompiledRowSpace(
     snapshot(options.publicationSource, source, cleanup);
     args.push(source);
   }
-  const command = decoderPath ?? Deno.env.get("CF_ROW_INSPECTOR_DECODER") ??
+  const command = decoderPath ?? Deno.env.get("CF_INSPECTOR_DECODER") ??
     buildDecoder(dir);
   const result = new Deno.Command(command, { args }).outputSync();
   const decoder = new TextDecoder();

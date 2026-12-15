@@ -1,12 +1,15 @@
 /** Bounded CRAB frames and the primitives shared by browser byte codecs. */
 
-import { decodeText, encodeText } from "../../../core/abi/host-text.mjs";
+import {
+  decodeText,
+  encodeText,
+  MAX_TEXT_UNITS,
+} from "../../../core/abi/host-text.mjs";
 
 /** Maximum size of a CRAB frame. */
 export const MAX_FRAME_BYTES = 16 * 1024 * 1024 + 64;
 
-/** Largest UTF-16 field a CRAB text snapshot can encode. */
-export const MAX_TEXT_UNITS = 32_768;
+export { MAX_TEXT_UNITS };
 
 const header = Uint8Array.of(0x43, 0x52, 0x41, 0x42, 1);
 const maxCollection = 65_536;

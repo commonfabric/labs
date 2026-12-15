@@ -17,9 +17,16 @@
 export async function gzipChunks(
   chunks: AsyncIterable<string> | Iterable<string>,
 ): Promise<Uint8Array> {
-  const stream = ReadableStream.from(chunks)
-    .pipeThrough(new TextEncoderStream())
-    .pipeThrough(new CompressionStream("gzip"));
+  return await gzipBytes(
+    ReadableStream.from(chunks).pipeThrough(new TextEncoderStream()),
+  );
+}
+
+/** Gzips a stream of bytes into one member, as `gzipChunks` does text. */
+export async function gzipBytes(
+  bytes: ReadableStream<BufferSource>,
+): Promise<Uint8Array> {
+  const stream = bytes.pipeThrough(new CompressionStream("gzip"));
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
@@ -47,10 +54,10 @@ export interface CreateObjectOptions {
   contentType?: string;
 
   /** Set to "gzip" so plain HTTPS readers receive NDJSON via transcoding. */
-  contentEncoding?: string;
+  contentEncoding?: string | undefined;
 
   /** Injectable for tests. */
-  fetch?: typeof fetch;
+  fetch?: typeof fetch | undefined;
 }
 
 export type CreateObjectResult = "created" | "exists";

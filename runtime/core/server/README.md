@@ -1,8 +1,8 @@
 # Compiled-row server
 
-`cf-row serve` serves a directory of spaces. A signed `create` publishes each
-space. Its durable member relation determines access. A principal can open a
-session before joining any space.
+`cf serve` serves a directory of spaces. A signed `create` publishes each space.
+Its durable member relation determines access. A principal can open a session
+before joining any space.
 
 ## Start a directory
 
@@ -11,29 +11,29 @@ embedded. Deno is a build dependency only.
 
 ```sh
 deno task row-assets
-(cd runtime/core && cargo build --locked --release -p commonfabric-core-cf-row --features embed-assets)
+(cd runtime/core && cargo build --locked --release -p commonfabric-core-cf --features embed-assets)
 export PATH="$PWD/runtime/core/target/release:$PATH"
-cf-row keygen owner.key
-cf-row init deployment --creator-key owner.key
-cf-row serve deployment
+cf keygen owner.key
+cf init deployment --creator-key owner.key
+cf serve deployment
 ```
 
 The default address is <http://127.0.0.1:8090/>. In another terminal with the
 binary on `PATH`, install Home on a signed session.
 
 ```sh
-cf-row --server ws://127.0.0.1:8090 --key owner.key home setup patterns-row/system/home/main.tsx
+cf --server ws://127.0.0.1:8090 --key owner.key home setup patterns/system/home/main.tsx
 ```
 
 Open the address and select `owner.key` to sign in. The server never creates a
 personal space, root instance or signing seed. For the local development
-workflow, including `bin/cf-row dev --agent`, see
-[Using cf-row](../../../docs/development/cf-row.md).
+workflow, including `bin/cf dev --agent`, see
+[Using cf](../../../docs/development/cf.md).
 
-`cf-row init DIR` writes `deployment.seed` (32 random bytes, mode 0600),
+`cf init DIR` writes `deployment.seed` (32 random bytes, mode 0600),
 `server.json` and `data/creation.json`. Repeating it preserves the deployment.
 Keep the seed private and stable across restarts. Operators can mount the seed
-as a secret and set `CF_ROW_SIGNING_SEED_FILE`. Startup requires it.
+as a secret and set `CF_SIGNING_SEED_FILE`. Startup requires it.
 
 Repeat `--creator-key FILE_OR_DID` for each named creator. The limit is eight
 spaces per named creator unless set with `--creator-limit N`. Use
@@ -69,7 +69,7 @@ with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
 `path`. A single byte range is optional. The session must still have that
 subscription and permission to read the value.
 
-`cf-row serve [DIR]` reads `DIR/server.json` in the selected directory (default
+`cf serve [DIR]` reads `DIR/server.json` in the selected directory (default
 `.`). Use `--config FILE` to select another file. Relative file settings resolve
 beside the configuration. Command-line and environment paths resolve from the
 working directory. Keep private files outside the public tree. Move the entire
@@ -109,23 +109,23 @@ environment, which overrides the file. `--listen ADDR` replaces the listener,
 `--dev-reload` enables browser manifest reload and repeated
 `--dev-origin ORIGIN` entries extend the configured origins.
 
-Use the uppercase field name prefixed with `CF_ROW_`, for example
-`CF_ROW_STATIC_DIR`, `CF_ROW_LISTEN`, `CF_ROW_DATA_DIR` or `CF_ROW_AUTHORITY`.
-The deployment DID uses `CF_ROW_SERVER_DID` because the client uses
-`CF_ROW_SERVER` for its URL. Use plain strings for paths, addresses and
-`CF_ROW_COMPILE_MODE`, and JSON for numbers, booleans, arrays and objects. For
-example, `CF_ROW_DEV_ORIGINS='["http://localhost:8090"]'` adds a loopback
-origin. `CF_ROW_FEATURES` accepts the object and `CF_ROW_OFFERS` and
-`CF_ROW_REQUIRES` replace individual lists. Use `CF_ROW_CREATION_FILE` to select
-a policy file or `CF_ROW_CREATION` to supply the policy as JSON.
+Use the uppercase field name prefixed with `CF_`, for example `CF_STATIC_DIR`,
+`CF_LISTEN`, `CF_DATA_DIR` or `CF_AUTHORITY`. The deployment DID uses
+`CF_SERVER_DID` because the client uses `CF_SERVER` for its URL. Use plain
+strings for paths, addresses and `CF_COMPILE_MODE`, and JSON for numbers,
+booleans, arrays and objects. For example,
+`CF_DEV_ORIGINS='["http://localhost:8090"]'` adds a loopback origin.
+`CF_FEATURES` accepts the object and `CF_OFFERS` and `CF_REQUIRES` replace
+individual lists. Use `CF_CREATION_FILE` to select a policy file or
+`CF_CREATION` to supply the policy as JSON.
 
-`CF_ROW_COMPILE` accepts the entire compiler configuration. Each field also has
-an individual override such as `CF_ROW_COMPILE_WORKERS`,
-`CF_ROW_COMPILE_TIMEOUT_MS` or `CF_ROW_COMPILE_LIMITS_WORK_BUDGET`. Isolated
-mode starts the same executable as a confined `compile-worker` with an empty
-environment. An explicit `compile.executable` selects a standalone framed
-compiler. The compatibility binary `commonfabric-row-server` uses its sibling
-`commonfabric-compiler` and resolves paths from the working directory.
+`CF_COMPILE` accepts the entire compiler configuration. Each field also has an
+individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or
+`CF_COMPILE_LIMITS_WORK_BUDGET`. Isolated mode starts the same executable as a
+confined `compile-worker` with an empty environment. An explicit
+`compile.executable` selects a standalone framed compiler. The compatibility
+binary `commonfabric-row-server` uses its sibling `commonfabric-compiler` and
+resolves paths from the working directory.
 
 | Field         | Meaning                                                                                                                                              |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -141,24 +141,23 @@ Additional settings include `signing_seed_file`, `authority`, `dev_reload`,
 `creation_file`, the inline `creation` policy, `max_sessions`,
 `events_per_second`, `valid_for_ms`, `lifetime_ms`, `represents_ms`,
 `acts_for_ms` and `reads_for_ms`. Each has the same environment override
-convention, for example `CF_ROW_MAX_SESSIONS` and `CF_ROW_ACTS_FOR_MS`.
+convention, for example `CF_MAX_SESSIONS` and `CF_ACTS_FOR_MS`.
 
 On Unix, send the process SIGHUP to reload the feature lists from the same file.
 Sessions that no longer satisfy the requirements receive a closing message.
 Other settings take effect at startup.
 
-Set `CF_ROW_WORK_LOG` to a file path to record the store work of each request to
-a space. The server appends one JSON line for each request: its kind
-(`subscribe`, `window`, `event` or `other`), its time in `micros` from entering
-the directory to its outcome, which includes waking the space, the `rows_read`,
-`rows_decoded` and `pages_read` that the store binding counted on the space's
-projection reader while the request was served, and under `writer` the
-`rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
-`transactions` it counted on the space's writer connection. A line holds no
-content of the space. The setting has no field in the configuration file and is
-read once at startup.
+Set `CF_WORK_LOG` to a file path to record the store work of each request to a
+space. The server appends one JSON line for each request: its kind (`subscribe`,
+`window`, `event` or `other`), its time in `micros` from entering the directory
+to its outcome, which includes waking the space, the `rows_read`, `rows_decoded`
+and `pages_read` that the store binding counted on the space's projection reader
+while the request was served, and under `writer` the `rows_read`, `pages_read`,
+`bytes_read`, `bytes_written`, `syncs` and `transactions` it counted on the
+space's writer connection. A line holds no content of the space. The setting has
+no field in the configuration file and is read once at startup.
 
-Set `CF_ROW_CHECK_LOADS` to any value to check that a read loads everything its
+Set `CF_CHECK_LOADS` to any value to check that a read loads everything its
 result depends on. A read of a row client loads only the relations its view
 reads. With the setting, the server computes each such read a second time from
 every relation of the instance, and panics with both results when the rows and
@@ -167,9 +166,9 @@ would state differ. Every read then costs a load of the whole instance, so the
 setting is for tests and for diagnosis. It has no field in the configuration
 file and is read once at startup.
 
-For a reverse proxy, terminate TLS at the proxy and set `CF_ROW_AUTHORITY` to
-the authority used in the signed exchange. For a loopback development proxy an
-exact origin such as `https://example.ts.net:8090` can be supplied with
+For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
+authority used in the signed exchange. For a loopback development proxy an exact
+origin such as `https://example.ts.net:8090` can be supplied with
 `--dev-origin`. Omit paths, trailing slashes, credentials and wildcards.
 
 ## Local harness requests

@@ -1,0 +1,2 @@
+{"line": "registered", "file": "tests/tools/test_parse.py", "names": [["TestParse::test_empty"], ["TestParse::test_nested[deep]"], ["test_slow"]]}
+{"line": "result", "file": "tests/tools/test_parse.py", "name": ["test_slow"], "outcome": "skip", "durationMs": 0, "listed": true}

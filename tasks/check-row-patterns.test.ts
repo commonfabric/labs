@@ -19,18 +19,20 @@ import {
 import { collectPathsByScope } from "./typecheck.ts";
 
 describe("check-row-patterns", () => {
-  const lunch = "patterns-row/apps/lunch-poll/main.tsx";
-  const home = "patterns-row/system/home/main.tsx";
+  const lunch = "patterns/apps/lunch-poll/main.tsx";
+  const home = "patterns/system/home/main.tsx";
 
   describe("collectRowPatternFiles()", () => {
     it("keeps the two compilers' source sets disjoint", async () => {
       const legacy = await collectAllPatternFiles(REPO_ROOT);
       const rewrites = await collectRowPatternFiles(REPO_ROOT);
-      expect(legacy).toContain("patterns/apps/lunch-poll/main.tsx");
+      expect(legacy.some((file) => file.startsWith("patterns-legacy/"))).toBe(
+        false,
+      );
       expect(legacy.some((file) => file.startsWith(ROW_PATTERNS_DIR + "/")))
         .toBe(false);
       expect(rewrites).toContain(lunch);
-      expect(rewrites).toContain("patterns-row/system/home/model.ts");
+      expect(rewrites).toContain("patterns/system/home/model.ts");
       expect(rewrites.every((file) => !isPatternSource(file))).toBe(true);
       expect(await collectPatternFiles(join(REPO_ROOT, ROW_PATTERNS_DIR)))
         .toEqual([]);
@@ -55,10 +57,12 @@ describe("check-row-patterns", () => {
     });
 
     it("rejects unknown categories and paths outside the rewrite tree", () => {
-      expect(() => rowImports("patterns-row/other/main.ts", "")).toThrow(
+      expect(() => rowImports("patterns/other/main.ts", "")).toThrow(
         "category",
       );
-      expect(() => rowImports(lunch, 'import "../../../patterns/system/a.ts";'))
+      expect(() =>
+        rowImports(lunch, 'import "../../../patterns-legacy/system/a.ts";')
+      )
         .toThrow("category");
     });
   });
@@ -67,8 +71,8 @@ describe("check-row-patterns", () => {
     it("compiles an application with a system dependency", async () => {
       const root = await Deno.makeTempDir();
       try {
-        const entry = "patterns-row/apps/bakery/main.ts";
-        const helper = "patterns-row/system/measure.ts";
+        const entry = "patterns/apps/bakery/main.ts";
+        const helper = "patterns/system/measure.ts";
         for (const file of [entry, helper]) {
           await Deno.mkdir(dirname(join(root, file)), { recursive: true });
         }
@@ -131,13 +135,13 @@ describe("check-row-patterns", () => {
         const file of [
           lunch,
           home,
-          "patterns-row/system/fabrichat/main.tsx",
-          "patterns-row/system/home-protocols/main.tsx",
-          "patterns-row/apps/topics/main.ts",
-          "patterns-row/apps/topics/ui.tsx",
+          "patterns/system/fabrichat/main.tsx",
+          "patterns/system/home-protocols/main.tsx",
+          "patterns/apps/topics/main.ts",
+          "patterns/apps/topics/ui.tsx",
         ]
       ) expect(entries).toContain(file);
-      expect(entries).not.toContain("patterns-row/system/home/cards.tsx");
+      expect(entries).not.toContain("patterns/system/home/cards.tsx");
     });
   });
 });

@@ -21,6 +21,13 @@ impl Destination<'_> {
         }
     }
 
+    fn held(&self) -> Option<SpaceId> {
+        match self {
+            Self::Held(live) => Some(live.core.space_id()),
+            Self::Automatic(_) => None,
+        }
+    }
+
     fn interleave<T>(&mut self, dir: &Shared, work: impl FnOnce() -> T) -> HostResult<T> {
         if let Self::Automatic(turn) = self {
             let id = turn.take().ok_or("Missing migration turn")?.id;
@@ -85,7 +92,9 @@ impl Destination<'_> {
                 .map_err(|e| format!("guard: {e:?}"))?
             {
                 if let Some(source) = source {
-                    let current = self.interleave(dir, || Source::open(dir, Key::from(&f)))?;
+                    let held = self.held();
+                    let current =
+                        self.interleave(dir, || Source::open_for(dir, Key::from(&f), held))?;
                     if !current.is_some_and(|observed| {
                         exchange::encode(&observed.records) == exchange::encode(&source.records)
                     }) {

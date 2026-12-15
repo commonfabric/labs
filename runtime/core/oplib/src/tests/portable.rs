@@ -622,3 +622,29 @@ fn t_lang_3_unicode_sets_match_complete_sequences_and_prefer_longest() {
         );
     }
 }
+
+#[test]
+fn collection_limits_apply_to_each_string_and_record_key() {
+    let units = vec![0xd800; crate::text::MAX_STRING_UNITS];
+    let text = Data::Scalar(ScalarValue::String(units.clone()));
+    assert!(Data::Record(vec![(units.clone(), text)]).weight().is_ok());
+
+    let mut long = units;
+    long.push(0);
+    for value in [
+        Data::Record(vec![(long.clone(), Data::Null)]),
+        Data::Array(vec![Data::Scalar(ScalarValue::String(long))]),
+    ] {
+        assert_eq!(value.weight(), Err(Error::Fault(Fault::Range)));
+    }
+}
+
+#[test]
+fn text_limit_counts_units_in_the_stored_representation() {
+    let mut units = vec![0xd800; crate::text::MAX_STRING_UNITS];
+    let text = Text::from_utf16(&units);
+    assert_eq!(text.index_key().len(), 3 * units.len());
+    assert!(text.fits_value_limit());
+    units.push(0);
+    assert!(!Text::from_utf16(&units).fits_value_limit());
+}

@@ -317,7 +317,7 @@ function caret(viewer: Viewer, peer: Viewer, from: number, to = from) {
 /** Builds the shipped note using the native compiler and real browser Wasm. */
 async function install(dir: string) {
   await build(
-    join(workspace, "patterns-row/apps/shared-note/main.tsx"),
+    join(workspace, "patterns/apps/shared-note/main.tsx"),
     dir,
     "127.0.0.1:0",
     undefined,

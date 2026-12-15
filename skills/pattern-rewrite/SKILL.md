@@ -7,9 +7,9 @@ description: Rewrite one owner-selected Common Fabric pattern for the compiled-r
 
 ## What must survive
 
-Start with the owner's brief, the original under `patterns/`, its unit and
-integration tests, and the census findings for that entry and its imports. To
-refresh a finding on trusted sources, run
+Start with the owner's brief, the original under `patterns-legacy/`, its unit
+and integration tests, and the census findings for that entry and its imports.
+To refresh a finding on trusted sources, run
 `deno run -A --frozen base/pattern-compiler/src/cli/census.ts --json <original>`.
 This transition census uses the TypeScript compiler and builds the kernel for
 `wasm32-unknown-unknown`. A diagnostic locates a construct to investigate. Only
@@ -24,8 +24,8 @@ and the behavior that changes.
 ## Where the source goes
 
 Leave the original and its baselines in place. Write
-`patterns-row/<category>/<name>/main.tsx` (or `main.ts` for logic alone). Use
-the original category. Imports may stay in the category or go earlier in
+`patterns/<category>/<name>/main.tsx` (or `main.ts` for logic alone). Use the
+original category. Imports may stay in the category or go earlier in
 `PATTERN_CATEGORIES` in `tasks/package-layout.ts` — system → product → apps →
 examples → showcase → dev. Use explicit relative file extensions and the
 authoring declarations in `@commonfabric/pattern-language`.
@@ -48,7 +48,7 @@ unchecked escape.
   `base/pattern-compiler/test/harness/plain-module.ts` with the rewrite's source
   and deterministic viewer, event, row and integrity fixtures.
   `base/pattern-compiler/test/lunch-poll.test.ts` shows the binding. Pass the
-  actual rewrite from `patterns-row/` to `createPatternProgram` in
+  actual rewrite from `patterns/` to `createPatternProgram` in
   `base/pattern-compiler/src/lower/source.ts`. The example loads a survey. For
   individual expressions see `base/pattern-compiler/README.md`. Run the focused
   fixture with
@@ -66,6 +66,6 @@ unchecked escape.
   T-LIFE-9 in `docs/specs/compiled-row-runtime/13-lifecycle-and-migration.md`
   and T-LANG-16 in the language spec.
 
-Before finishing, run `deno task cfcheck`, `deno task check-row-patterns`,
+Before finishing, run `bin/cf test patterns/`, `deno task check-row-patterns`,
 `deno task check-host-boundary`, `deno task check-pattern-tiers` and
 `deno task check-baselines-append-only`. Report parity per whole pattern.

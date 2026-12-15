@@ -878,7 +878,9 @@ impl Schema<'_> {
         let op = |value: ValueId| {
             block
                 .instructions
-                .get((value.0 as usize).checked_sub(block.parameters.len())?)
+                .iter()
+                .filter(|i| i.result.is_some())
+                .nth((value.0 as usize).checked_sub(block.parameters.len())?)
                 .map(|i| &i.operation)
         };
         let Exit::Return {

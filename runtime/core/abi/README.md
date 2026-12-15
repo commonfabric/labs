@@ -99,7 +99,7 @@ bytes per code unit, charged twice for record keys.
 | 1   | Boolean | Byte `0` or `1`                                                   |
 | 2   | Integer | Signed `i64`                                                      |
 | 3   | Number  | IEEE binary64 bits, NaN encoded as `0x7ff8000000000000`           |
-| 4   | String  | Text of up to 32,768 code units                                   |
+| 4   | String  | Text of up to 1,048,576 code units                                |
 | 5   | Null    | Empty                                                             |
 | 6   | Array   | Count and encoded values                                          |
 | 7   | Record  | Count and ordered entries, each with a text key and encoded value |

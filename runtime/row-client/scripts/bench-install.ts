@@ -8,6 +8,7 @@ import {
   parsePlanLock,
 } from "@commonfabric/pattern-compiler";
 
+import { openSession } from "../demo/session.ts";
 import { root, run } from "../integration/browser.ts";
 import { createSpace, instantiate, receive } from "../integration/directory.ts";
 import { buildShell } from "../src/boot/assets.ts";
@@ -39,10 +40,10 @@ const wasm = "commonfabric_core_wasm.wasm";
 
 /** Resolves the fixture loader and bundles the static demo once for all routes. */
 export async function tools(temp: string, release: string, rebuild = false) {
-  const external = Deno.env.has("CF_ROW_RELEASE_DIR") &&
+  const external = Deno.env.has("CF_RELEASE_DIR") &&
     !rebuild;
   const fixture = external
-    ? Deno.env.get("CF_ROW_FIXTURE") ?? join(release, "fixture")
+    ? Deno.env.get("CF_FIXTURE") ?? join(release, "fixture")
     : (await buildFixture(temp, join(client, "demo/fixtures.rs"))).fixture;
   await Deno.stat(fixture);
   const binary = external
@@ -109,15 +110,22 @@ export type SeedRow = {
 };
 
 /** Follows only executable dependencies reachable from the selected root. */
-export async function compile(dir: string, release: string, entry: string) {
+export async function compile(
+  dir: string,
+  release: string,
+  entry: string,
+  sourceRoot?: string,
+) {
   await Deno.mkdir(dir);
   await run(join(release, "commonfabric-compiler"), [
     "--compile",
     entry,
+    ...(sourceRoot ? ["--root", sourceRoot] : []),
     "--out-dir",
     dir,
   ]);
   const manifest: {
+    entry: string;
     root: { root: string; planHash: string };
     links: { planHash: string; plan: string }[];
   } = JSON.parse(await Deno.readTextFile(join(dir, "manifest.json")));
@@ -219,6 +227,8 @@ export async function compile(dir: string, release: string, entry: string) {
   }
   return {
     dir,
+    sourceRoot,
+    entry: manifest.entry,
     plans,
     lock,
     bootstrap,
@@ -303,6 +313,7 @@ export async function install(
   app: Awaited<ReturnType<typeof compile>>,
   rows: SeedRow[],
   count: number,
+  home?: Awaited<ReturnType<typeof compile>>,
 ) {
   const source = join(base, "parked"), data = join(base, "sample");
   await Deno.mkdir(source, { recursive: true });
@@ -314,12 +325,14 @@ export async function install(
   const keys = secrets.map((bytes) => new SigningKey(bytes));
   const viewers = keys.map((k) => k.did);
   const signers = { identity, keys };
-  await Deno.writeTextFile(
-    join(source, "creation.json"),
-    JSON.stringify({ creators: { [viewers[0]]: 1 } }),
-  );
+  const creators: Record<string, number> = { [viewers[0]]: 1 };
+  if (home) {
+    for (const did of viewers) creators[did] = (creators[did] ?? 0) + 1;
+  }
+  const creation = join(source, "creation.json");
+  await Deno.writeTextFile(creation, JSON.stringify({ creators }));
   const listen = "127.0.0.1:" + port;
-  const url = "http://" + listen;
+
   const servers: ServerMemory[] = [];
 
   /** Owns the native PID from startup through the last live observation. */
@@ -337,7 +350,7 @@ export async function install(
     const child = new Deno.Command(server, {
       cwd: root,
       args: ["--compile-mode", "in-process", config],
-      env: { CF_ROW_SIGNING_SEED_FILE: seed },
+      env: { CF_SIGNING_SEED_FILE: seed },
       stdout: "null",
       stderr: "piped",
     }).spawn();
@@ -358,11 +371,12 @@ export async function install(
       }),
     );
     try {
-      if (await ready.promise !== listen) {
+      const address = await ready.promise;
+      if (port && address !== listen) {
         throw new Error("Unexpected server address");
       }
       const startRssBytes = await rssBytes(child.pid);
-      await visit(url);
+      await visit("http://" + address);
       const endRssBytes = await rssBytes(child.pid);
       servers.push({ phase, startRssBytes, endRssBytes });
       // SQLite can checkpoint and remove sidecars at shutdown.
@@ -377,6 +391,7 @@ export async function install(
   }
 
   let space = "";
+  const homes: string[] = [];
   await host(source, "create", async (url) => {
     const created = await createSpace(
       url,
@@ -387,6 +402,20 @@ export async function install(
     );
     space = created.space;
     if (count > 2) await grant(url, identity, keys, space, created.instance);
+    if (home) {
+      for (const key of keys) {
+        homes.push(
+          (await createSpace(
+            url,
+            identity,
+            key,
+            home.lock.lineage,
+            undefined,
+            key,
+          )).space,
+        );
+      }
+    }
   });
   const db = spaceDatabase(source, space);
   const load = (bootstrap: object | null) =>
@@ -398,7 +427,55 @@ export async function install(
       bootstrap,
       false,
     ]);
-  const inputs = JSON.parse(await load(null));
+  if (home) {
+    for (const [user, id] of homes.entries()) {
+      const viewer = viewers[user];
+      const path = spaceDatabase(source, id);
+      const args = [path, home.plans, [], [viewer]];
+      await run(build.fixture, ["--import"], undefined, [...args, null, false]);
+      const seed = home.bootstrap([{
+        relation: "/PerSpace",
+        subject: 0,
+        fields: { owner: { context: "principal" } },
+      }], viewer);
+      await run(build.fixture, [], undefined, [...args, seed, false]);
+    }
+    await host(source, "profiles", async (url) => {
+      for (const [user, id] of homes.entries()) {
+        const { socket, sub } = await openSession(url + "/spaces/" + id, user, {
+          hash: home.hash,
+        }, signers);
+        try {
+          const result = receive(socket);
+          socket.send(encodeMessage({
+            kind: "event",
+            instance: sub.instance!,
+            space: id,
+            planHash: home.hash,
+            handler: home.lock.handlers.active["model.ts#publishChatProfile"],
+            arguments: spaceArguments(
+              new Map([[0, { kind: "text", value: "Member " + (user + 1) }]]),
+            ),
+            clientEventId: random().toHex(),
+            createdAtMs: Date.now(),
+            sessionValues: new Uint8Array(),
+            dependencies: [],
+          }));
+          const reply = decodeServerMessage(await result);
+          if (
+            reply.kind !== "frame" || reply.outcomes[0]?.kind !== "committed"
+          ) {
+            throw new Error(
+              "Failed to publish chat profile " + Deno.inspect(reply),
+            );
+          }
+        } finally {
+          socket.close();
+        }
+      }
+    });
+  }
+  const inputs = home ? [] : JSON.parse(await load(null));
   if (inputs !== null) {
     await host(source, "instantiate", async (url) => {
       const driver = await RowDriver.connectDirectory(
@@ -408,6 +485,34 @@ export async function install(
         space,
       );
       try {
+        if (home) {
+          // Directory-backed rooms resolve the viewer's Home and their
+          // member collection through the saved source and lock.
+          const source: Record<string, string> = JSON.parse(
+            await run(build.fixture, ["--modules"], undefined, [
+              app.sourceRoot,
+              app.entry,
+            ]),
+          );
+          const encoder = new TextEncoder();
+          const { result } = await driver.save(
+            {
+              entry: app.entry,
+              modules: new Map(
+                Object.entries(source).map((
+                  [name, body],
+                ) => [name, encoder.encode(body)]),
+              ),
+              lock: await Deno.readFile(join(app.dir, "root.lock")),
+            },
+            "check",
+            app.hash,
+            { condition: { kind: "first" }, clientEventId: random().toHex() },
+          );
+          if (
+            result.kind !== "accepted" || result.outcome.kind !== "committed"
+          ) throw new Error("Failed to save room " + Deno.inspect(result));
+        }
         await instantiate(driver, app.lock.lineage, true, inputs);
       } finally {
         await driver.close();
@@ -435,9 +540,45 @@ export async function install(
     return Number(before);
   }
   const original = rows.length > 1000 ? await resize(65536) : undefined;
-  await load(app.bootstrap(rows, viewers[0]));
+  const bootstrap = app.bootstrap(rows, viewers[0]);
+  let chat;
+  if (home) {
+    const session = app.relation("/PerSession");
+    const submit = app.lock.handlers.active["fabrichat/rows.tsx#submit"];
+    if (submit === undefined) throw new Error("No room send handler");
+    const metadata: {
+      send: { template: string; action: string; verb: number };
+      actions: object[];
+      rows: string[];
+      holes: number[];
+    } = JSON.parse(
+      await run(build.fixture, ["--chat"], undefined, [
+        db,
+        app.plans[0],
+        session,
+        submit,
+        viewers,
+        bootstrap.rows,
+      ]),
+    );
+    if (metadata.holes.length !== 1) {
+      throw new Error("Expected the room title disclosure");
+    }
+    chat = {
+      ...metadata,
+      session,
+      draft: app.lock.fields[session].active.draft,
+    };
+    await Deno.writeTextFile(
+      creation,
+      JSON.stringify({ creators, reviewed_actions: metadata.actions }),
+    );
+  } else {
+    await load(bootstrap);
+  }
   if (original) await resize(original);
   return {
+    chat,
     space,
     signers,
     handlers: app.lock.handlers.active,

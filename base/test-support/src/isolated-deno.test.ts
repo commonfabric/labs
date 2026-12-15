@@ -186,21 +186,23 @@ test("a child records nothing and skips nothing unless the caller says so", asyn
         `--lock=${lock}`,
         "console.log(JSON.stringify([" +
         'Deno.env.get("CF_TEST_RECORDS_DIR"), ' +
-        'Deno.env.get("CF_TEST_SKIP_LIST")]))',
+        'Deno.env.get("CF_TEST_SKIP_LIST"), ' +
+        'Deno.env.get("CF_TEST_ROOT")]))',
       ],
       ...(env === undefined ? {} : { env }),
     });
-  assertEquals(JSON.parse(decode((await read()).stdout)), ["", ""]);
+  assertEquals(JSON.parse(decode((await read()).stdout)), ["", "", ""]);
   assertEquals(
     JSON.parse(
       decode(
         (await read({
           CF_TEST_RECORDS_DIR: "/spool",
           CF_TEST_SKIP_LIST: "/skip.json",
+          CF_TEST_ROOT: "/tree",
         })).stdout,
       ),
     ),
-    ["/spool", "/skip.json"],
+    ["/spool", "/skip.json", "/tree"],
   );
 });
 

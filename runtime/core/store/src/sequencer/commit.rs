@@ -36,9 +36,9 @@ pub(super) struct PreparedBatch {
     pub(super) rule_firings: Vec<RuleFiring>,
 }
 
-pub(super) enum PlaneApplication<'a> {
+pub(super) enum PlaneApplication<'a, 'slot> {
     None,
-    All(PlaneWriter<'a>),
+    All(&'slot mut Option<PlaneWriter<'a>>),
     Replay(PlaneWriter<'a>, Vec<PlaneRecord>),
 }
 
@@ -55,15 +55,15 @@ impl PreparedBatch {
     }
 
     /// Requires a transactional writer for authority changes that must apply.
-    pub(super) fn plane_application<'a>(
+    pub(super) fn plane_application<'a, 'slot>(
         &self,
         mode: BatchMode<'_>,
-        writer: Option<PlaneWriter<'a>>,
-    ) -> Result<PlaneApplication<'a>> {
+        writer: &'slot mut Option<PlaneWriter<'a>>,
+    ) -> Result<PlaneApplication<'a, 'slot>> {
         let missing_writer = Error::Format("Batch plane records require an atomic plane writer");
         match mode {
             BatchMode::Live => match writer {
-                Some(writer) => Ok(PlaneApplication::All(writer)),
+                Some(_) => Ok(PlaneApplication::All(writer)),
                 None if self.plane_records.is_empty() => Ok(PlaneApplication::None),
                 None => Err(missing_writer),
             },
@@ -78,7 +78,7 @@ impl PreparedBatch {
                     Ok(PlaneApplication::None)
                 } else {
                     Ok(PlaneApplication::Replay(
-                        writer.ok_or(missing_writer)?,
+                        writer.take().ok_or(missing_writer)?,
                         records,
                     ))
                 }
@@ -88,12 +88,22 @@ impl PreparedBatch {
 
     /// Writes the data, history, and release records together (STORE-26).
     pub(super) fn commit(
-        mut self,
+        &mut self,
         writer: &Writer<'_>,
         epoch: u64,
-        plane: PlaneApplication<'_>,
+        plane: PlaneApplication<'_, '_>,
     ) -> Result<BatchReport> {
         let batch = sql_position(self.positions.batch)?;
+        // New pages alone can prove that a batch cannot fit. Check before
+        // consuming a one-shot plane hook that the accepted prefix needs.
+        let pages = || {
+            writer
+                .db()
+                .run(|db| Ok(db.pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0))?))
+        };
+        let initial = (self.events.len() > 1 && matches!(plane, PlaneApplication::All(_)))
+            .then(pages)
+            .transpose()?;
         self.write_partitions(writer)?;
         let mut partition_positions = self.positions.partition_positions.clone();
         partition_positions.insert(0, self.positions.space_position);
@@ -109,49 +119,65 @@ impl PreparedBatch {
         for op in &self.text {
             writer.write_op(|db| super::text::write(db, batch, op))?;
         }
+        if self.rows.changes.len() > 1 && self.rows.changes.values().all(|r| r.before.is_none()) {
+            writer.text_appends.replace(Some(BTreeMap::new()));
+        }
+        let mut inserts = BTreeMap::new();
         let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
-        for ((relation, id), RowChange { before, after }) in self.rows.changes {
-            let prior = writer.get(relation, &id)?;
-            if prior != before {
+        for ((relation, id), RowChange { before, after }) in std::mem::take(&mut self.rows.changes)
+        {
+            if before.is_some() && writer.get(relation, &id)? != before {
                 return Err(Error::Format("Durable row changed outside the sequencer"));
             }
             let schema = match self.rows.schemas.entry(relation) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(load_schema(writer.db(), relation)?),
             };
-            let old_keys = change_index::keys(relation, schema, prior.as_ref())?;
+            let old_keys = change_index::keys(relation, schema, before.as_ref())?;
             let new_keys = change_index::keys(relation, schema, after.as_ref())?;
-            prior_rows.push(capture(writer, relation, id, prior, after.as_ref())?);
-            if let Some(row) = after {
-                writer.upsert(relation, &row)?;
-            } else {
-                writer.delete(relation, &id)?;
+            let new = before.is_none();
+            prior_rows.push(capture(writer, relation, id, before, after.as_ref())?);
+            match after {
+                Some(row) if new => {
+                    writer.insert_new(relation, &row, inserts.entry(relation).or_default())?
+                }
+                Some(row) => writer.upsert(relation, &row)?,
+                None => {
+                    writer.delete(relation, &id)?;
+                }
             }
             report.change_index_writes +=
                 change_index::write(writer, relation, &id, &old_keys, &new_keys, &self.positions)?;
         }
 
-        let mut events = Vec::with_capacity(self.events.len());
-        for (event, retry_key) in self.events {
-            write_event(writer, batch, &event, retry_key)?;
+        for (event, retry_key) in &self.events {
+            write_event(writer, batch, event, retry_key.as_deref())?;
             if event.outcome.applied() {
                 report.accepted += 1;
             } else {
                 report.refused += 1;
             }
-            events.push(event);
         }
         write_firings(writer, batch, &self.rule_firings)?;
         write_outbox(writer, batch, &self.outbox)?;
 
+        if let Some(before) = initial
+            && pages()? - before > i64::from(crate::binding::COMMIT_PAGES)
+        {
+            return Err(Error::WalBudgetExceeded);
+        }
         match plane {
             PlaneApplication::None => {}
-            PlaneApplication::All(write) => write(writer, &self.plane_records)?,
+            PlaneApplication::All(slot) => {
+                let write = slot.take().expect("plane writer checked at preparation");
+                write(writer, &self.plane_records)?;
+            }
             PlaneApplication::Replay(write, records) => write(writer, &records)?,
         }
 
         self.plane_records.extend(text_records);
-        let record = BatchRecord {
+        let (events, retry_keys): (Vec<_>, Vec<_>) = self.events.drain(..).unzip();
+        let mut record = BatchRecord {
             header: Header {
                 batch: self.positions.batch,
                 generation: self.positions.generation,
@@ -159,12 +185,12 @@ impl PreparedBatch {
                 partition_positions,
                 coarse_time_ms: self.coarse_time_ms,
             },
-            remote_basis: self.remote_basis,
+            remote_basis: std::mem::take(&mut self.remote_basis),
             events,
             prior_rows,
-            plane_records: self.plane_records,
+            plane_records: std::mem::take(&mut self.plane_records),
         };
-        let bytes = record.encode()?;
+        let bytes = writer.write_op(|db| crate::log::arguments::store(db, &mut record))?;
         writer.write_op(|db| {
             db.execute("INSERT INTO batch_log VALUES (?, ?)", params![batch, bytes])?;
             set_meta(db, "complete_log_positions", self.positions.batch)?;
@@ -175,14 +201,14 @@ impl PreparedBatch {
         })?;
 
         report.log_record_bytes = bytes.len();
-        report.outcomes = record
-            .events
-            .into_iter()
-            .map(|event| (event.ingress, event.outcome))
-            .collect();
-        report.durable = self.positions;
-        report.outbox = self.outbox;
-        report.rule_firings = self.rule_firings;
+        // SQLite checks the frame count at COMMIT. Keep the admitted inputs
+        // available until that check has succeeded.
+        self.events
+            .extend(record.events.into_iter().zip(retry_keys));
+        self.remote_basis = record.remote_basis;
+        report.durable = self.positions.clone();
+        report.outbox = std::mem::take(&mut self.outbox);
+        report.rule_firings = std::mem::take(&mut self.rule_firings);
         Ok(report)
     }
 
@@ -450,7 +476,7 @@ fn write_event(
     writer: &Writer<'_>,
     batch: i64,
     event: &LoggedEvent,
-    retry_key: Option<Vec<u8>>,
+    retry_key: Option<&[u8]>,
 ) -> Result<()> {
     let outcome = event.outcome.encode()?;
     writer.write_op(|db| {

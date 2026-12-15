@@ -8,7 +8,6 @@ import {
   MANIFESTS_LOOKED_BACK,
   sampleEntry,
   sampleManifest,
-  serializeManifest,
 } from "@commonfabric/test-support/records";
 import { afterEach, beforeEach, describe, it } from "@commonfabric/test-support/test";
 
@@ -74,7 +73,7 @@ function storeOf(manifests: Manifest[]) {
   const objects: Record<string, string | number> = Object.fromEntries(
     manifests.map((manifest) => [
       objectName(manifest.generatedAt),
-      serializeManifest(manifest),
+      JSON.stringify(manifest),
     ]),
   );
   const reads: string[] = [];
@@ -280,7 +279,7 @@ describe("test-selection-history", () => {
       });
       await source.history();
       delete store.objects[objectName(first.generatedAt)];
-      store.objects[objectName(last.generatedAt)] = serializeManifest(last);
+      store.objects[objectName(last.generatedAt)] = JSON.stringify(last);
       store.reads.length = 0;
       time.tick(MANIFEST_SHARE_MS + 1);
       const result = await source.history();
@@ -367,7 +366,7 @@ describe("test-selection-history", () => {
       // refusal survives into a process that may answer differently. Here
       // the objects become readable and the measurements appear.
       for (const manifest of manifests) {
-        store.objects[objectName(manifest.generatedAt)] = serializeManifest(
+        store.objects[objectName(manifest.generatedAt)] = JSON.stringify(
           manifest,
         );
       }
@@ -568,7 +567,7 @@ describe("test-selection-history", () => {
       });
       expect((await source.history()).samples[0].counts).toBe(null);
 
-      store.objects[objectName(manifest.generatedAt)] = serializeManifest(
+      store.objects[objectName(manifest.generatedAt)] = JSON.stringify(
         manifest,
       );
       store.reads.length = 0;
@@ -605,8 +604,8 @@ describe("test-selection-history", () => {
         { flaky: 0, corpus: 4, selected: 0 },
       ]);
       expect(result.errors).toHaveLength(2);
-      store.objects[objectName(broken.generatedAt)] = serializeManifest(broken);
-      store.objects[objectName(missing.generatedAt)] = serializeManifest(
+      store.objects[objectName(broken.generatedAt)] = JSON.stringify(broken);
+      store.objects[objectName(missing.generatedAt)] = JSON.stringify(
         missing,
       );
       store.reads.length = 0;
@@ -818,7 +817,7 @@ describe("test-selection-history", () => {
       expect(await next()).toContain("generated 2026-09-14 20:00 UTC");
 
       const later = measurement("2026-09-15T00:00:00.000Z");
-      store.objects[objectName(later.generatedAt)] = serializeManifest(later);
+      store.objects[objectName(later.generatedAt)] = JSON.stringify(later);
       time.tick(MANIFEST_SHARE_MS + 1);
       await pages.tick();
       expect(await next()).toContain("event: ping\n");

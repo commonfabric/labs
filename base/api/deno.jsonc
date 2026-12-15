@@ -7,9 +7,9 @@
     // `test/`, which a glob naming that directory passed over. --no-check:
     // this package is type-checked by `deno task check` (tasks/check.sh).
     // `test/perf/` loads the TypeScript compiler, which reads the variables
-    // after the first two named here as it loads, and compiles the
+    // after the first three named here as it loads, and compiles the
     // type-profiling harness with the pinned `tsc`, which runs under this Deno.
-    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_SKIP_LIST,\"TSC_*\",NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV --no-check --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\"",
+    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_ROOT,CF_TEST_SKIP_LIST,\"TSC_*\",NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV --no-check --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\"",
     "profile-types": "deno run -A perf/run-benchmarks.ts"
   },
   "imports": {

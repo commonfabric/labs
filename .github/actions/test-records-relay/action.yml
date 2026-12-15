@@ -1,0 +1,99 @@
+name: Relay a run's test records
+description: >-
+  The second job of a repository's test-records relay, which runs only
+  where the first, `test-records-relay-decide`, said the run ships. It
+  takes the store's credential from the repository's Workload Identity
+  Federation provider, downloads the run's test-records artifacts, and
+  creates one object per artifact in the repository's store. Deno must be
+  on the path, and the job must be granted `id-token: write`. `base/ci/README.md` says what it may run from.
+
+inputs:
+  dispatcher:
+    description: >-
+      The repository's dispatcher script, relative to the working directory,
+      whose `records-relay` tool runs the relay with the repository's
+      records value (`tasks/ci.ts` in labs).
+    required: true
+  run-id:
+    description: The decision's `run-id`.
+    required: true
+  attempt:
+    description: The decision's `attempt`.
+    required: true
+  lone:
+    description: The decision's `lone`.
+    required: false
+    default: ""
+  project-id:
+    description: The Google Cloud project the provider belongs to.
+    required: true
+  workload-identity-provider:
+    description: The provider the relay's identity is federated through.
+    required: true
+  service-account:
+    description: The service account that may create the store's objects.
+    required: true
+  member-actor-ids:
+    description: The member list the decision read.
+    required: false
+    default: ""
+  github-token:
+    description: A token that may read the run and download its artifacts.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # A dispatched re-ship stands the description of the attempt the
+    # decision read in for the event payload, so a later attempt started
+    # since cannot change which one ships.
+    - name: 🔍 Fetch the dispatched run
+      if: github.event_name == 'workflow_dispatch'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        RUN_ID: ${{ inputs.run-id }}
+        ATTEMPT: ${{ inputs.attempt }}
+      run: >-
+        gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT"
+        > "$RUNNER_TEMP/test-records-run.json"
+
+    # Every third-party action here is pinned to an immutable commit, so a
+    # moved tag cannot alter the one privileged write path.
+    - name: 🔑 Authenticate to Google Cloud
+      id: auth
+      uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+      with:
+        project_id: ${{ inputs.project-id }}
+        workload_identity_provider: ${{ inputs.workload-identity-provider }}
+        service_account: ${{ inputs.service-account }}
+        token_format: access_token
+        create_credentials_file: false
+
+    # The download puts each of several artifacts in a directory named
+    # after it, and a lone artifact's files in the path it is given, so a
+    # lone artifact is given a path ending in its own name.
+    - name: 📥 Download test-records artifacts
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        pattern: test-records-*
+        path: ${{ runner.temp }}/test-records-artifacts/${{ inputs.lone }}
+        merge-multiple: false
+        run-id: ${{ inputs.run-id }}
+        github-token: ${{ inputs.github-token }}
+
+    - name: 📤 Ship records to the store
+      shell: bash
+      env:
+        DISPATCHER: ${{ inputs.dispatcher }}
+        TEST_RECORDS_GCS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        TEST_RECORDS_MEMBER_ACTOR_IDS: ${{ inputs.member-actor-ids }}
+        EVENT: ${{ github.event_name }}
+      run: |
+        args=(--artifacts "$RUNNER_TEMP/test-records-artifacts")
+        if [ "$EVENT" = workflow_dispatch ]; then
+          args+=(--run-json "$RUNNER_TEMP/test-records-run.json")
+        fi
+        deno run --frozen --unstable-lazy-dynamic-imports --allow-read --allow-env \
+          --allow-net=storage.googleapis.com \
+          "$DISPATCHER" records-relay "${args[@]}"

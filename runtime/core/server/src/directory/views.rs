@@ -361,7 +361,7 @@ pub(super) struct InstancePlan {
     pub existence: commonfabric_core_kernel::Label,
     pub ui: Option<super::application::Ui>,
     pub hash: PlanHash,
-    pub plan: commonfabric_core_ir::plan::ExecutablePlan,
+    pub plan: std::sync::Arc<ExecutablePlan>,
     pub lock: Option<Vec<u8>>,
     pub branch: Option<(
         commonfabric_core_exec::space_instance::BranchView,
@@ -465,10 +465,7 @@ impl Live {
         {
             plan
         } else {
-            decoded = commonfabric_core_ir::plan::decode_executable(&bytes).ok()?;
-            if commonfabric_core_ir::plan::executable_hash(&decoded).ok()? != row.plan {
-                return None;
-            }
+            decoded = self.application.executable(row.plan, bytes)?;
             &decoded
         };
         (plan.header.lineage == row.lineage).then(|| inspect(row.plan, plan))
@@ -506,10 +503,8 @@ impl Live {
             snapshot = Some((view, image));
         }
         let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
-        let plan = commonfabric_core_ir::plan::decode_executable(&bytes).ok()?;
-        if plan.header.lineage != row.lineage
-            || commonfabric_core_ir::plan::executable_hash(&plan).ok()? != hash
-        {
+        let plan = self.application.executable(hash, bytes)?;
+        if plan.header.lineage != row.lineage {
             return None;
         }
         if branch.is_none() {

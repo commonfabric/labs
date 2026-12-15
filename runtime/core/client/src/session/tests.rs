@@ -107,6 +107,8 @@ async fn welcome(
         retry_window_ms: 60000,
         limits: Limits {
             message: 65536,
+            max_event_bytes: None,
+            max_value_bytes: None,
             window: 100,
             events_per_second: 1,
         },

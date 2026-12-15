@@ -3,27 +3,8 @@
 // Verifies that deno.lock resolves a single copy of each package that only
 // works when the whole process shares one copy of it.
 //
-// Most packages tolerate being resolved twice: two copies of an HTTP client
-// each do their own work and nobody notices. The packages listed below do not,
-// because a value produced by one copy is read by the other:
-//
-// - `ai` and `@ai-sdk/provider-utils` produce the telemetry spans that
-//   `@arizeai/openinference-vercel` translates. Two copies means one copy
-//   emits spans while the other's translator reads them, against a span shape
-//   it was not built for.
-// - `@arizeai/openinference-semantic-conventions` defines the attribute names
-//   that the same package's span processor reads back. Two copies means names
-//   are written from one set of constants and read from the other.
-//
-// Nothing fails when this goes wrong. The spans are still produced and still
-// exported; they arrive carrying the wrong attributes, or none. That is why
-// this is a check rather than something left to a test to notice.
-//
-// The arrangement that satisfies this is not structural, so it needs checking
-// on every change: `@ai-sdk/otel` depends on `ai` with an exact pin rather
-// than a peer range, so it resolves its own copy the moment its pin and the
-// range toolshed asks for stop agreeing. Rolling `ai` on its own is enough to
-// do it.
+// A Lit directive and the template that consumes it must share the same
+// implementation. The same holds for context consumers and providers.
 //
 // Usage: deno run --allow-read ./tasks/check-single-copy-deps.ts
 
@@ -36,10 +17,10 @@ const LOCKFILE = "deno.lock";
 // The packages that must resolve to exactly one copy, each with what breaks
 // when they do not.
 export const SINGLE_COPY_PACKAGES: Record<string, string> = {
-  "ai": "the AI SDK emitting spans that the OpenInference processor translates",
-  "@ai-sdk/provider-utils": "shared by the AI SDK and its providers",
-  "@arizeai/openinference-semantic-conventions":
-    "the attribute names OpenInference writes and reads back",
+  "lit": "component definitions and directives share one Lit runtime",
+  "@lit/reactive-element":
+    "all Lit components share the same reactive base class",
+  "@lit/context": "providers and consumers share one context protocol",
 };
 
 /**
@@ -113,8 +94,7 @@ export async function main(root: string = REPO_ROOT): Promise<number> {
       console.error(`  - ${problem}`);
     }
     console.error(
-      "\nRoll the AI SDK, its providers, and the @arizeai/openinference-*\n" +
-        "packages as one set so they agree on a single copy.",
+      "\nRoll the Lit packages together so they agree on a single copy.",
     );
     return 1;
   }

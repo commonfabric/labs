@@ -6252,3 +6252,6 @@ fn t_lang_3_bigint_literal_comparisons_match_reference() {
         }
     }
 }
+
+#[path = "execution/bulk_fuel.rs"]
+mod bulk_fuel;

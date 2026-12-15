@@ -509,9 +509,7 @@ impl<'a> Schema<'a> {
                 Number::new(f64::from_bits(value.bits())) == *value,
                 NonCanonicalFloat,
             ),
-            (TypeDef::String, Literal::String { value }) => {
-                self.limit(value.to_utf16().len() <= crate::MAX_STRING_UNITS)
-            }
+            (TypeDef::String, Literal::String { value }) => self.limit(value.fits_value_limit()),
             (TypeDef::Bytes, Literal::Bytes { .. }) | (TypeDef::Opaque, Literal::Opaque { .. }) => {
                 Ok(())
             }

@@ -28,7 +28,7 @@ let deployment: AsyncDisposableStack | undefined;
 
 /** Resolves the prebuilt artifacts independently of the test's working directory. */
 function target() {
-  return Deno.env.get("CF_ROW_TARGET") ?? join(root, "runtime/core/target");
+  return Deno.env.get("CF_TARGET") ?? join(root, "runtime/core/target");
 }
 
 /** Runs only the prebuilt CLI. Each invocation returns one JSON receipt. */
@@ -37,7 +37,7 @@ async function command(
   confirm = false,
   expected = "committed",
 ) {
-  const child = new Deno.Command(join(target(), "debug/cf-row"), {
+  const child = new Deno.Command(join(target(), "debug/cf"), {
     args,
     cwd: root,
     clearEnv: true,
@@ -54,7 +54,7 @@ async function command(
   const output = new TextDecoder().decode(stdout);
   if (!success) {
     throw new Error(
-      `cf-row ${args.join(" ")} failed: ${output}${
+      `cf ${args.join(" ")} failed: ${output}${
         new TextDecoder().decode(stderr)
       }`,
     );
@@ -82,7 +82,7 @@ export async function acquireRowServer() {
         "--any-creator-limit",
         "8",
       ]);
-      const child = new Deno.Command(join(target(), "debug/cf-row"), {
+      const child = new Deno.Command(join(target(), "debug/cf"), {
         args: ["serve", data, "--assets", join(target(), "row-assets")],
         clearEnv: true,
         stderr: "piped",
@@ -98,7 +98,7 @@ export async function acquireRowServer() {
             if (log.includes(`listening on ${server.host}\n`)) ready.resolve();
           },
           close() {
-            ready.reject(new Error(`cf-row exited before listening: ${log}`));
+            ready.reject(new Error(`cf exited before listening: ${log}`));
           },
         }),
       );
@@ -233,7 +233,7 @@ async function installRoot(
     identity,
     "save",
     base,
-    join(root, "patterns-row", entry),
+    join(root, "patterns", entry),
     "--first",
     "--lock",
     lock,
@@ -322,7 +322,7 @@ export async function fileRowTopics(
   titles: readonly string[],
   author: string,
 ) {
-  // The nested record in `cf-row describe` names its fields by ordinal.
+  // The nested record in `cf describe` names its fields by ordinal.
   const rows = titles.map((title) => ({ 0: author, 1: "", 2: [], 3: title }));
   const addresses = await callRowVerb(identity, space, board, "file", { rows });
   if (addresses.length !== titles.length) {
@@ -391,7 +391,7 @@ async function followScalar(
   observe: (value: unknown) => void,
 ) {
   if (!deployment) throw new Error("Missing row deployment");
-  const child = new Deno.Command(join(target(), "debug/cf-row"), {
+  const child = new Deno.Command(join(target(), "debug/cf"), {
     args: await signedArgs(identity, ["follow", address]),
     clearEnv: true,
     stdout: "piped",
@@ -497,7 +497,7 @@ export async function gotoRow(page: Page, view: AppView, identity?: Identity) {
     if (!homes.has(did)) {
       homes.set(
         did,
-        run(identity, "home", "setup", "patterns-row/system/home/main.tsx"),
+        run(identity, "home", "setup", "patterns/system/home/main.tsx"),
       );
     }
     await homes.get(did);
@@ -510,7 +510,7 @@ export async function gotoRow(page: Page, view: AppView, identity?: Identity) {
   } else {
     throw new Error(`Unsupported row view: ${JSON.stringify(view)}`);
   }
-  const path = "/row/" + encodeAddressComponent(parseAddressStrict(address));
+  const path = "/" + encodeAddressComponent(parseAddressStrict(address));
   const url = new URL(path, server).href;
   const bindings = page.astralPage.unsafelyGetCelestialBindings();
   // Switching principals drops the prior device before the new document boots.

@@ -1,57 +1,64 @@
-/**
- * A dice roller with buttons to roll a six-sided or twenty-sided die and a
- * display of the current value. A check button reads the value back into a
- * report line.
- */
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
 import {
-  Default,
-  NAME,
+  type Default,
+  handler,
   pattern,
-  Stream,
+  type PatternState,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
-import { getValue, roll } from "./dice-handlers.ts";
+} from "@commonfabric/pattern-language";
 
-interface PatternState {
-  value: number | Default<1>;
+/** The report holds the last checked value across rolls. */
+type State = {
+  /** Current face of the die. */
+  value: Default<number, 1>;
+
+  /** Snapshot taken by the Check value button. */
+  report: Default<string, "">;
+};
+
+/** Converts one draw in `[0, 1)` to a face on a die with whole sides. */
+function rollFace(draw: number, requested: number) {
+  const count = Math.floor(requested);
+  const sides = Number.isFinite(count) && count > 0 ? count : 6;
+  return Math.floor(draw * sides) + 1;
 }
 
-export interface PatternOutput {
-  [UI]: VNode;
-  value: number;
-  something: {
-    nested: string;
-  };
-  roll: Stream<{ sides?: number }>;
-}
+const roll = handler<{ sides?: number }, State>((event, s, ctx) => {
+  s.value = rollFace(ctx.random(), event.sides ?? 6);
+});
 
-export default pattern<PatternState, PatternOutput>((state) => {
-  const report = new Writable("");
+const rollD20 = handler<void, State>((_, s, ctx) => {
+  s.value = rollFace(ctx.random(), 20);
+});
+
+const check = handler<void, State>((_, s) => {
+  s.report = `Current die value is ${s.value}`;
+});
+
+/** Rolls the chosen die and reports its value on request. */
+export default pattern((s: PatternState<State>) => {
+  const draw = roll(s);
+  const face = String(s.value);
   return {
-    [NAME]: `Dice Roller`,
+    name: "Dice Roller",
+    value: s.value,
+    face,
+    roll: draw,
+    something: { nested: "a secret surprise!" },
     [UI]: (
       <div>
-        <cf-button onClick={roll(state)}>
-          Roll D6
-        </cf-button>
-        <cf-button onClick={roll({ value: state.value, sides: 20 })}>
-          Roll D20
-        </cf-button>
-        <span id="dice-result">
-          Current value: {state.value}
+        <cf-button onClick={() => draw({})}>Roll D6</cf-button>
+        <cf-button onClick={rollD20(s)}>Roll D20</cf-button>
+        <span id="dice-result" role="status" aria-label="Result">
+          Current value: {face}
         </span>
-        <cf-button onClick={getValue({ value: state.value, report })}>
-          Check value
-        </cf-button>
-        <span id="dice-report">{report}</span>
+        <cf-button onClick={check(s)}>Check value</cf-button>
+        <span id="dice-report" role="status" aria-label="Report">
+          {s.report}
+        </span>
       </div>
     ),
-    value: state.value,
-    roll: roll(state),
-    something: {
-      nested: "a secret surprise!",
-    },
   };
 });

@@ -2495,3 +2495,6 @@ fn t_store_25_text_history_and_positions_share_the_commit_and_replay() {
         })
         .unwrap();
 }
+
+#[path = "sequencer/bulk.rs"]
+mod bulk;

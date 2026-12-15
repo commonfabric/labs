@@ -1,6 +1,10 @@
 //! Bounded ECMAScript regexp subset on UTF-16 strings.
 
-use crate::{Fault, Fuel, text::Text, value::ScalarValue};
+use crate::{
+    Fault, Fuel,
+    text::{MAX_STRING_UNITS, Text},
+    value::ScalarValue,
+};
 
 use super::{
     Data, Error, Result, UNDEFINED, VALUE_HEADER, bytes_add, elements, number, record, text,
@@ -143,7 +147,7 @@ pub fn replace_regexp_with(
                 fuel,
             )?;
             let bytes = result.index_key().len();
-            if bytes > 32_768 * 3 {
+            if bytes > MAX_STRING_UNITS * 3 {
                 return Err(Fault::Range.into());
             }
             fuel.charge(bytes as u64)?;
@@ -323,7 +327,7 @@ fn match_record(
 }
 
 fn append(output: &mut Vec<u16>, units: &[u16], fuel: &mut Fuel) -> Result<()> {
-    if output.len() + units.len() > 32_768 {
+    if output.len() + units.len() > MAX_STRING_UNITS {
         return Err(Fault::Range.into());
     }
     fuel.charge((2 * units.len()).max(1) as u64)?;

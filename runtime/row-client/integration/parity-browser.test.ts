@@ -7,17 +7,25 @@ import type { Page } from "playwright-core";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { roomRows } from "../scripts/bench-chat.ts";
+import { compile, install, tools } from "../scripts/bench-install.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
 import type { SeedRow } from "../scripts/fabrichat-browser.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
-import { chrome, root, unitOnly, withShell } from "./browser.ts";
+import { bindFixture, chrome, root, unitOnly, withShell } from "./browser.ts";
 
 const workspace = fromFileUrl(root);
 const exact = { exact: true };
 
 /** Each navigation binds gestures to the new document's live connection. */
-async function open(page: Page, url: string, errors: string[]) {
+async function open(
+  page: Page,
+  url: string,
+  errors: string[],
+  credentials?: string,
+) {
+  if (credentials) await bindFixture(page, url, credentials);
   const frames: Uint8Array[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
@@ -50,9 +58,11 @@ async function open(page: Page, url: string, errors: string[]) {
       reload ? page.reload() : page.goto(url),
     ]);
     expect(response?.status()).toBe(200);
-    await page.locator("body[data-ready=true]").waitFor();
-    const first = JSON.parse((await page.locator("#first").textContent())!);
-    frames.push(Uint8Array.fromBase64(first.state.first));
+    if (!credentials) {
+      await page.locator("body[data-ready=true]").waitFor();
+      const first = JSON.parse((await page.locator("#first").textContent())!);
+      frames.push(Uint8Array.fromBase64(first.state.first));
+    }
     const identity = await page.getByLabel("Development identity").inputValue();
     return { socket, identity };
   }
@@ -89,7 +99,7 @@ async function exercise(
     const seed = join(dir, "seed.json");
     await Deno.writeTextFile(seed, JSON.stringify({ rows }));
     await build(
-      join(workspace, "patterns-row", entry),
+      join(workspace, "patterns", entry),
       dir,
       "127.0.0.1:0",
       seed,
@@ -262,48 +272,92 @@ describe("parity-browser", { ignore: unitOnly }, () => {
   });
 
   it("delivers a FabriChat message in a new room and restores it on reload", async () => {
-    // The inline profile record orders name before principal. The signer
-    // DID gives each viewer a distinct, verifiable display name.
-    const rows = [{
-      relation: "/PerUser",
-      fields: {
-        profile: { 0: { context: "subject" }, 1: { context: "principal" } },
-      },
-      attest: ["profile"],
-    }];
-    await exercise("system/fabrichat/main.tsx", rows, async (alice, bob) => {
-      const viewers = [alice, bob];
-      for (const { page, identity } of viewers) {
-        await page.getByRole("heading", { name: "FabriChat" }).waitFor();
-        await page.locator("nav").getByText(identity, exact).waitFor();
-      }
-      const group = alice.input("New group");
-      await group.fill("Garden club");
-      await alice.commit(() => group.press("Enter"));
-      const room = (page: Page) =>
-        page.getByRole("heading", { name: "Garden club", exact: true })
-          .waitFor();
-      for (const viewer of viewers) {
-        await viewer.click("# Garden club");
-        await room(viewer.page);
-      }
-      const draft = alice.page.locator("footer cf-textarea textarea");
-      const text = "Bring the basil to the garden.";
-      await draft.fill(text);
-      expect(await draft.inputValue()).toBe(text);
-      await alice.click("Send");
-      const message = async (page: Page, author: string) => {
-        const article = page.locator("article");
-        await article.getByText(text, exact).waitFor();
-        expect(await article.locator("strong").innerText()).toBe(author);
-      };
-      await message(bob.page, alice.identity);
-      await message(alice.page, "You");
-      expect(await draft.inputValue()).toBe("");
-      await bob.reload();
-      await room(bob.page);
-      await message(bob.page, alice.identity);
-    });
+    const dir = await Deno.makeTempDir();
+    try {
+      const debug = join(workspace, "runtime/core/target/debug");
+      const system = join(workspace, "patterns/system");
+      const assets = await tools(dir, debug);
+      const app = await compile(
+        join(dir, "room"),
+        debug,
+        join(system, "fabrichat/main.tsx"),
+        system,
+      );
+      const home = await compile(
+        join(dir, "home"),
+        debug,
+        join(system, "home/main.tsx"),
+      );
+      const space = await install(
+        join(dir, "test"),
+        join(debug, "commonfabric-row-server"),
+        0,
+        assets,
+        app,
+        roomRows(false).filter((row) => row.relation === "cards"),
+        2,
+        home,
+      );
+      await space.seed((url) =>
+        chrome(async (page) => {
+          const peer = await page.context().browser()!.newPage();
+          const errors: string[] = [];
+          const [alice, bob] = await Promise.all([page, peer].map((tab, i) =>
+            open(tab, url + "/?viewer=" + i, errors, space.credentials(i))
+          ));
+          expect(alice.identity).not.toBe(bob.identity);
+          const room = (page: Page) =>
+            page.getByRole("heading", { name: "Design studio", exact: true })
+              .waitFor();
+          for (const [i, { page, identity }] of [alice, bob].entries()) {
+            await page.getByRole("heading", { name: "FabriChat" }).waitFor();
+            await page.locator("nav cf-principal").filter({ hasText: identity })
+              .waitFor();
+            await page.locator("nav").getByText("Member " + (i + 1), exact)
+              .waitFor();
+            await room(page);
+          }
+          // LANG-54. The per-message Preview receives the optional card
+          // through a computed capture on both clients.
+          await alice.page.getByText("＋ Attach a piece", exact).click();
+          await alice.page.getByRole("button", {
+            name: "Best day?",
+            exact: true,
+          }).click();
+          await alice.page.getByText("Best day? ×", exact).waitFor();
+          const draft = alice.page.locator("footer cf-textarea textarea");
+          const text = "Bring the basil to the garden.";
+          await draft.fill(text);
+          expect(await draft.inputValue()).toBe(text);
+          await alice.page.getByRole("button", { name: "Send", exact: true })
+            .click();
+          const dialog = alice.page.locator("dialog");
+          await dialog.getByText(/Design studio/).waitFor();
+          await alice.commit(() =>
+            dialog.getByRole("button", { name: "Confirm", exact: true }).click()
+          );
+          const message = async (page: Page, author: string) => {
+            const article = page.locator("article");
+            await article.getByText(text, exact).waitFor();
+            expect(await article.locator("strong").innerText()).toBe(author);
+            const preview = page.getByText("Saturday or Sunday", exact);
+            await preview.waitFor();
+            expect(await preview.locator("..").locator("strong").innerText())
+              .toBe("Best day?");
+          };
+          await message(bob.page, "Member 1");
+          await message(alice.page, "You");
+          expect(await draft.inputValue()).toBe("");
+          await bob.reload();
+          await room(bob.page);
+          await message(bob.page, "Member 1");
+          await Promise.all([page.close(), peer.close()]);
+          expect(errors).toEqual([]);
+        })
+      );
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
   });
 
   it("keeps the Home owner's new profile after reload and hides it from a visitor", async () => {

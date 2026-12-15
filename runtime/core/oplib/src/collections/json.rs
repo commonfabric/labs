@@ -3,8 +3,8 @@
 use crate::{Fault, Fuel, numeric, text::Text, value::ScalarValue};
 
 use super::{
-    Data, Error, MAX_DEPTH, MAX_VALUE_BYTES, Positions, Result, UNDEFINED, VALUE_HEADER, boolean,
-    bytes_add, elements, record, text,
+    Data, Error, MAX_DEPTH, Positions, Result, UNDEFINED, VALUE_HEADER, boolean, bytes_add,
+    elements, record, text,
 };
 
 pub(super) fn run(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
@@ -36,7 +36,7 @@ pub fn parse_json(
     fuel: &mut Fuel,
     validate: impl FnOnce(&Data, &mut Fuel) -> Result<bool>,
 ) -> Result<Data> {
-    if units.len() > MAX_VALUE_BYTES / 2 {
+    if units.len() > crate::text::MAX_STRING_UNITS {
         return Err(Fault::Range.into());
     }
     fuel.charge((units.len() as u64 * 2).max(1))?;

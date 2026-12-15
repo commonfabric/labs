@@ -15,6 +15,7 @@
 import { join } from "@std/path";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { type Environment, recordsDir, writableSpool } from "./paths.ts";
+import { qualifiedName, type ResultsDeclaration } from "./results.ts";
 
 /** What a mark's file name starts with, inside the spool. */
 const WHOLE_RUN_PREFIX = "whole-run-";
@@ -64,13 +65,18 @@ export function markWholeRun(
 }
 
 /**
- * Every mark in `spool`. A mark that does not read as one says nothing,
- * and a spool that does not exist holds no marks.
+ * Every mark in `spool`, each name qualified by its file where
+ * `declaration` says names are, as `readRegistered()` reads them. A mark
+ * that does not read as one says nothing, and a spool that does not exist
+ * holds no marks.
  *
  * @throws Whatever reading the spool or a mark in it throws, other than
  *   its not being there.
  */
-export async function readWholeRuns(spool: string): Promise<WholeRun[]> {
+export async function readWholeRuns(
+  spool: string,
+  declaration?: Pick<ResultsDeclaration, "qualifiedByFile">,
+): Promise<WholeRun[]> {
   const runs: WholeRun[] = [];
   try {
     for await (const entry of Deno.readDir(spool)) {
@@ -81,7 +87,13 @@ export async function readWholeRuns(spool: string): Promise<WholeRun[]> {
         continue;
       }
       const run = asWholeRun(await Deno.readTextFile(join(spool, entry.name)));
-      if (run !== undefined) runs.push(run);
+      if (run === undefined) continue;
+      if (declaration?.qualifiedByFile) {
+        for (const [file, names] of Object.entries(run.tests)) {
+          run.tests[file] = names.map((name) => qualifiedName(file, name));
+        }
+      }
+      runs.push(run);
     }
   } catch (error) {
     if (!(error instanceof Deno.errors.NotFound)) throw error;

@@ -183,7 +183,13 @@ impl Shared {
                         if scope.source_space.is_some_and(|s| s != source) {
                             continue;
                         }
-                        if let Some(publisher) = stage::publisher(self, source, lineage, actor) {
+                        if let Some(publisher) = stage::publisher(
+                            self,
+                            source,
+                            lineage,
+                            actor,
+                            Some(live.core.space_id()),
+                        ) {
                             existing.push(Target {
                                 source_space: source,
                                 lineage,

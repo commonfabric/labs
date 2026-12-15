@@ -17,7 +17,9 @@ import {
   type BrowsingAgentOutcome,
   type BrowsingAgentSpec,
   type BrowsingConsent,
+  consentChoicesOf,
   needConsentQuestion,
+  NO_CONSENT,
   receiptQuestionOf,
 } from "../../src/browsing/agents.ts";
 import { RELEASE_DECIDED } from "../../src/browsing/declassifiers.ts";
@@ -27,13 +29,19 @@ import {
   MAX_TASK_RELEASES,
   NEED_CONSENTED,
   NEED_RELEASED,
+  NONE_DIGEST,
   parseNeed,
 } from "../../src/browsing/needs.ts";
+import type {
+  ReadingRunOutcome,
+  ReadingRunSpec,
+} from "../../src/browsing/reading.ts";
 import { BrowsingSessions } from "../../src/browsing/sessions.ts";
 import {
   browserTaskAtom,
   browsingPageCaveat,
   releasedToSiteAtom,
+  webAccountDataAtom,
 } from "../../src/cfc-browsing.ts";
 import type { BrowsingReceipt } from "../../src/contracts/browsing-receipt.ts";
 import { CfHarnessEngine } from "../../src/engine.ts";
@@ -50,6 +58,10 @@ const CLINIC = "https://clinic.example";
 
 /** The owner clause CFS puts on the person's data. */
 const OWNER = { type: CFC_ATOM_TYPE.User, subject: PERSON };
+/** What an agent holds once it has read the clinic's signed-in pages. */
+const SIGNED_IN: CfcConfClause = {
+  anyOf: [OWNER, webAccountDataAtom(PERSON, CLINIC)],
+};
 const OTHER = { type: CFC_ATOM_TYPE.User, subject: "did:key:zSomeoneElse" };
 
 /** The consent of a run the person started with a direct command. */
@@ -293,6 +305,14 @@ describe("state_need", () => {
     artifactRoot = await Deno.makeTempDir({ prefix: "cf-harness-need-" });
     host = new FakeBrowserHost();
     counter = 0;
+    newRun();
+  });
+
+  /**
+   * Starts another run, with sessions and receipts of its own, so that the
+   * needs it states are counted afresh.
+   */
+  const newRun = (readingScopes = true) => {
     receipts = [];
     sessions = new BrowsingSessions(host, {
       person: PERSON,
@@ -302,8 +322,9 @@ describe("state_need", () => {
         receipts.push(receipt);
       },
       mintNameSuffix: () => `${++counter}`,
+      readingScopes,
     });
-  });
+  };
 
   afterEach(async () => {
     await Deno.remove(artifactRoot, { recursive: true });
@@ -311,7 +332,8 @@ describe("state_need", () => {
 
   /**
    * States `input` as `browsing`, whose context holds `holding`, with a
-   * finder that answers `found` and a consent checker that answers `consents`.
+   * finder that answers `found` and a consent checker that, where `consents`,
+   * names the consent `naming`, or the run's first.
    */
   const state = async (
     url: string | undefined,
@@ -321,6 +343,13 @@ describe("state_need", () => {
       holding?: CfcConfClause[];
       found?: unknown;
       consents?: boolean;
+      naming?: string;
+
+      /** Called as the finder is asked. */
+      finding?: () => void;
+
+      /** What a reading run gives a need read at a site. */
+      reading?: (spec: ReadingRunSpec) => ReadingRunOutcome;
     } = {},
   ) => {
     const engine = new CfHarnessEngine({
@@ -349,6 +378,7 @@ describe("state_need", () => {
     const asked: BrowsingAgentSpec[] = [];
     engine.setBrowsingAgentRunner((spec): Promise<BrowsingAgentOutcome> => {
       asked.push(spec);
+      if (spec.role === "finder") options.finding?.();
       return Promise.resolve(
         spec.role === "finder"
           ? {
@@ -362,14 +392,25 @@ describe("state_need", () => {
           : {
             id: "run-checker",
             status: "answered",
-            value: options.consents ?? false,
+            value: options.consents !== true ? NO_CONSENT : options.naming ??
+              (spec.role === "consent-checker"
+                ? consentChoicesOf(spec.consent)[0].name
+                : NO_CONSENT),
             confidentiality: [...options.holding ?? []],
           },
       );
     });
+    const read: ReadingRunSpec[] = [];
+    engine.setReadingRunRunner((spec) => {
+      read.push(spec);
+      return Promise.resolve(
+        options.reading?.(spec) ??
+          { id: "run-reading", status: "none", observed: [] },
+      );
+    });
     const output: StateNeedToolOutput =
       (await engine.invokeBuiltinTool("state_need", input)).output;
-    return { output, asked };
+    return { output, asked, read };
   };
 
   /** Opens a locked-down session on the clinic's site, and returns its name. */
@@ -432,9 +473,153 @@ describe("state_need", () => {
       type: "need",
       outcome: "released",
       need: { ...OFFICE },
+      label: { confidentiality: output.cfc.observedLabel.confidentiality },
     }));
     expect(JSON.stringify(receipts)).not.toContain("94110");
-    expect(sessions.releasedToTask).toBe(1);
+    expect(sessions.taskNeeds).toBe(1);
+  });
+
+  describe("a run whose standing grant ends", () => {
+    /** Gives the run the want's grant beside `intents`, and returns its end. */
+    const granted = (intents: BrowsingConsent["intents"] = []) => {
+      const ends = new AbortController();
+      sessions = new BrowsingSessions(host, {
+        person: PERSON,
+        browsingScope: "scope-1",
+        consent: {
+          intents,
+          standingGrants: [{ want: "want-1", text: "keep my teeth seen to" }],
+        },
+        standingGrantEnds: ends.signal,
+        onReceipt: (receipt) => {
+          receipts.push(receipt);
+        },
+      });
+      return ends;
+    };
+
+    it("releases nothing when the grant the need rested on ends before the release", async () => {
+      await using commandHost = answering([card()]);
+      const ends = granted();
+
+      const { output } = await state(commandHost.url, OFFICE, {
+        finding: () => ends.abort(),
+      });
+
+      expect(output).toMatchObject({ status: "error", code: "refused" });
+      expect(JSON.stringify(output)).not.toContain("94110");
+      expect(sessions.taskNeeds).toBe(1);
+      expect(receipts.at(-1)).toMatchObject({
+        type: "need",
+        outcome: "refused",
+        reason: "consent-ended",
+      });
+    });
+
+    it("comes to no outcome, none and failed included, when the grant ends while the person's data is searched", async () => {
+      await using found = answering([card()]);
+      let ends = granted();
+      await using empty = startCommandHost({
+        run: () => {
+          ends.abort();
+          return Response.json({
+            ok: true,
+            outputs: { hits: [], source_status: { "source.0": "ok" } },
+          });
+        },
+      });
+
+      const outputs = [];
+      outputs.push(
+        (await state(found.url, OFFICE, {
+          found: { found: false },
+          finding: () => ends.abort(),
+        })).output,
+      );
+      ends = granted();
+      outputs.push((await state(empty.url, OFFICE)).output);
+      ends = granted();
+      await using ending = startCommandHost({
+        run: () => {
+          ends.abort();
+          return Response.json({
+            ok: true,
+            outputs: { hits: [], source_status: { "source.0": "timeout:15s" } },
+          });
+        },
+      });
+      outputs.push((await state(ending.url, OFFICE)).output);
+
+      for (const output of outputs) {
+        expect(output).toMatchObject({
+          status: "error",
+          code: "refused",
+          message: expect.stringContaining("standing"),
+        });
+        expect(JSON.stringify(output)).not.toContain(NEED_RELEASED);
+      }
+      expect(receipts.filter((receipt) => receipt.type === "need"))
+        .toEqual(outputs.map(() =>
+          expect.objectContaining({
+            outcome: "refused",
+            reason: "consent-ended",
+          })
+        ));
+      expect(JSON.stringify(receipts)).not.toContain(NEED_RELEASED);
+    });
+
+    it("releases a need the consent checker found the person's request covers though the grant ends while the data is searched, under that request, and nothing it found only the grant covers", async () => {
+      const outputs: Record<string, StateNeedToolOutput> = {};
+      const releasedUnder: (string | undefined)[] = [];
+      for (const naming of ["request 1", "standing grant 1"]) {
+        await using commandHost = answering([card()]);
+        const ends = granted([{
+          authorizedBy: "intent-1",
+          prompt: "find a dentist near my office",
+        }]);
+        outputs[naming] = (await state(commandHost.url, OFFICE, {
+          holding: READ_A_PAGE,
+          consents: true,
+          naming,
+          finding: () => ends.abort(),
+        })).output;
+        const output = outputs[naming];
+        if (output.status === "released") {
+          releasedUnder.push(
+            sessions.valueRef(String(output.value))?.release.intentId,
+          );
+        }
+      }
+
+      const released = outputs["request 1"];
+      if (released.status !== "released") throw new Error(released.status);
+      expect(released.cfc.observedLabel.integrity).toContainEqual(
+        expect.objectContaining({
+          type: NEED_CONSENTED,
+          intentId: "intent-1",
+        }),
+      );
+      expect(releasedUnder).toEqual(["intent-1"]);
+      expect(outputs["standing grant 1"]).toMatchObject({
+        status: "error",
+        code: "refused",
+      });
+      expect(receipts.at(-1)).toMatchObject({ reason: "consent-ended" });
+    });
+
+    it("searches nothing for a run left with no consent, and releases as before while the grant holds", async () => {
+      await using commandHost = answering([card()]);
+      const ends = granted();
+
+      const before = await state(commandHost.url, OFFICE);
+      ends.abort();
+      const searched = commandHost.requests.length;
+      const after = await state(commandHost.url, OFFICE);
+
+      expect(before.output.status).toBe("released");
+      expect(after.output).toMatchObject({ status: "error", code: "refused" });
+      expect(commandHost.requests.length).toBe(searched);
+    });
   });
 
   it("lets the main agent read the closed forms of a value and holds its other strings by reference", async () => {
@@ -501,7 +686,7 @@ describe("state_need", () => {
     expect(asked[0].question).toContain("the place where the person works");
     expect(asked[0].question).toContain("every website the task visits");
     expect(commandHost.requests).toEqual([]);
-    expect(sessions.releasedToTask).toBe(0);
+    expect(sessions.taskNeeds).toBe(0);
     // The record of the run shows the need that was refused.
     expect(receipts.at(-1)).toMatchObject({
       type: "need",
@@ -521,8 +706,10 @@ describe("state_need", () => {
       }],
     }, need);
 
-    expect(question).toContain("keep my dentist appointments booked");
-    expect(question).not.toContain("The person's requests");
+    expect(question).toContain(
+      "standing grant 1:\n> keep my dentist appointments booked",
+    );
+    expect(question).not.toContain("request 1:");
     // A bare yes covers no need, as it covers no action.
     expect(needConsentQuestion(CONSENT, need)).toContain(
       'such as "yes" or "go ahead", covers nothing',
@@ -588,27 +775,10 @@ describe("state_need", () => {
       .toContainEqual(READ_A_PAGE[0]);
   });
 
-  it("answers none, and nothing else, whether the search held nothing, the finder found nothing, or the value did not fit the schema", async () => {
-    await using empty = answering([]);
-    await using read = answeringWith([], [...READ, ...UNASKED]);
-    await using full = answering([card()]);
-    await using fullRead = answeringWith([card()], [...READ, ...UNASKED]);
-    const outcomes = [
-      await state(empty.url, OFFICE),
-      await state(read.url, OFFICE),
-      await state(fullRead.url, OFFICE, { found: { found: false } }),
-      await state(full.url, OFFICE, { found: { found: false } }),
-      await state(full.url, OFFICE, {
-        found: { found: true, value: "1 Main St, 94110 San Francisco" },
-      }),
-      await state(full.url, OFFICE, { found: "94110" }),
-    ];
-    // Each form of a row that was read, beside no other.
-    for (const row of READ) {
-      await using alone = answeringWith([], [row]);
-      outcomes.push(await state(alone.url, OFFICE));
-    }
-
+  /** What a need to the task answers when it is released with no value. */
+  const expectNone = (
+    outcomes: readonly { output: StateNeedToolOutput }[],
+  ) => {
     for (const { output } of outcomes) {
       const { outputId: _, ...rest } = output;
       expect(rest).toEqual({
@@ -621,18 +791,74 @@ describe("state_need", () => {
                 browserTaskAtom({ person: PERSON, browsingScope: "scope-1" }),
               ],
             }],
-            integrity: [{ type: CFC_ATOM_TYPE.InjectionSafe }],
+            integrity: [{ type: CFC_ATOM_TYPE.InjectionSafe }, {
+              type: NEED_RELEASED,
+              need: { ...OFFICE },
+              browsingScope: "scope-1",
+              intentId: "intent-1",
+              basis: "uninfluenced",
+              valueDigest: NONE_DIGEST,
+            }],
           },
         },
       });
     }
-    expect(sessions.releasedToTask).toBe(0);
+    expect(sessions.taskNeeds).toBe(outcomes.length);
     expect(receipts.filter((receipt) => receipt.type === "need")).toEqual(
-      outcomes.map(() => expect.objectContaining({ outcome: "none" })),
+      outcomes.map(({ output }) =>
+        expect.objectContaining({
+          outcome: "none",
+          evidence: output.cfc?.observedLabel.integrity?.slice(1),
+          label: { confidentiality: output.cfc?.observedLabel.confidentiality },
+        })
+      ),
     );
     expect(receipts).not.toContainEqual(
       expect.objectContaining({ reason: expect.anything() }),
     );
+  };
+
+  it("answers none, and nothing else, whether the search held nothing, the finder found nothing, or the value did not fit the schema", async () => {
+    await using empty = answering([]);
+    await using read = answeringWith([], [...READ, ...UNASKED]);
+    await using full = answering([card()]);
+    await using fullRead = answeringWith([card()], [...READ, ...UNASKED]);
+    expectNone([
+      await state(empty.url, OFFICE),
+      await state(read.url, OFFICE),
+      await state(fullRead.url, OFFICE, { found: { found: false } }),
+      await state(full.url, OFFICE, { found: { found: false } }),
+      await state(full.url, OFFICE, {
+        found: { found: true, value: "1 Main St, 94110 San Francisco" },
+      }),
+      await state(full.url, OFFICE, { found: "94110" }),
+    ]);
+  });
+
+  it("answers none for each form of a row of a source that was read", async () => {
+    for (const row of READ) {
+      newRun();
+      await using alone = answeringWith([], [row]);
+      expectNone([await state(alone.url, OFFICE)]);
+    }
+  });
+
+  it("counts every need to the task that has an outcome, none included, and refuses the next before anything is searched", async () => {
+    await using empty = answering([]);
+    for (let need = 0; need < MAX_TASK_RELEASES; need++) {
+      expect((await state(empty.url, OFFICE)).output.status).toBe("none");
+    }
+    const searches = empty.requests.length;
+
+    const refused = await state(empty.url, OFFICE);
+
+    expect(refused.output).toMatchObject({ status: "error", code: "refused" });
+    expect(empty.requests.length).toBe(searches);
+    expect(receipts.at(-1)).toMatchObject({
+      outcome: "refused",
+      reason: "count",
+    });
+    expect(sessions.taskNeeds).toBe(MAX_TASK_RELEASES);
   });
 
   /** What a need that failed for a source answers, whatever the source. */
@@ -679,8 +905,9 @@ describe("state_need", () => {
         leftOut,
       });
     }
-    // Each alone, beside one source that was read.
+    // Each alone, beside one source that was read, each in a run of its own.
     for (const [row, source, reason] of LEFT_OUT) {
+      newRun();
       await using one = answeringWith([], ["ok", row]);
       expect((await state(one.url, OFFICE)).output).toMatchObject({
         status: "none",
@@ -688,6 +915,7 @@ describe("state_need", () => {
       });
     }
     // A search that left none out names none.
+    newRun();
     await using whole = answeringWith([], READ);
     expect((await state(whole.url, OFFICE)).output).not.toHaveProperty(
       "leftOut",
@@ -721,7 +949,9 @@ describe("state_need", () => {
 
   it("answers failed, and not none, when nothing was found and a source that was asked was not read", async () => {
     for (const row of UNREAD) {
-      // Beside rows of sources that were read or were not asked.
+      // Beside rows of sources that were read or were not asked, in a run of
+      // its own, since each such need keeps its count.
+      newRun();
       const rows = [...READ, ...UNASKED, row];
       await using hitless = answeringWith([], rows);
       await using full = answeringWith([card()], rows);
@@ -796,6 +1026,7 @@ describe("state_need", () => {
     ];
 
     for (const [index, search] of searches.entries()) {
+      newRun();
       await using hitless = search([]);
       await using full = search([card()]);
       const outcomes = [
@@ -871,7 +1102,7 @@ describe("state_need", () => {
         reason,
       });
     }
-    expect(sessions.releasedToTask).toBe(0);
+    expect(sessions.taskNeeds).toBe(0);
   });
 
   it("starts no finder over a hit that is another person's or unlabeled, refuses the need by name, and its answer then goes nowhere", async () => {
@@ -954,7 +1185,121 @@ describe("state_need", () => {
       valueDigest: digestOfValue("M-123456"),
       intentId: "intent-1",
     });
-    expect(sessions.releasedToTask).toBe(0);
+    expect(sessions.taskNeeds).toBe(0);
+  });
+
+  it("holds every form of a value released to one site by reference, and carries what the stating agent read on it", async () => {
+    await using commandHost = answering([card()]);
+    const clinic = await openClinic();
+
+    const { output } = await state(commandHost.url, {
+      what: "whether the person has dental insurance",
+      level: "exact",
+      schema: { type: "boolean" },
+      why: "to answer the clinic's intake form",
+      to: clinic,
+    }, { holding: READ_A_PAGE, found: { found: true, value: true } });
+
+    if (output.status !== "released") throw new Error(output.status);
+    expect(output.value).not.toBe(true);
+    const ref = sessions.valueRef(String(output.value));
+    expect(ref).toMatchObject({ value: "true" });
+    expect(ref?.confidentiality).toContainEqual(READ_A_PAGE[0]);
+    expect(output.cfc.observedLabel.confidentiality).toContainEqual(
+      READ_A_PAGE[0],
+    );
+  });
+
+  it("carries what the stating agent read on an outcome of none, unreleased", async () => {
+    await using empty = answering([]);
+
+    const { output } = await state(empty.url, OFFICE, {
+      holding: [SIGNED_IN, ...READ_A_PAGE],
+      consents: true,
+    });
+
+    expect(output).toMatchObject({ status: "none" });
+    expect(output.cfc?.observedLabel.confidentiality).toContainEqual(SIGNED_IN);
+    expect(output.cfc?.observedLabel.confidentiality).toContainEqual(
+      READ_A_PAGE[0],
+    );
+  });
+
+  it("keeps the count of a need whose search read the person's sources, and gives back that of one whose search told nothing", async () => {
+    await using unread = answeringWith([], UNREAD);
+    await using unlabeled = answering([{ ...card(), ifc: undefined }]);
+    await using others = answering([card([OWNER, OTHER])]);
+    await using down = startCommandHost({
+      run: () => new Response("down", { status: 500 }),
+    });
+
+    const notRead = await state(unread.url, OFFICE);
+    const refusals = [
+      await state(unlabeled.url, OFFICE),
+      await state(others.url, OFFICE),
+    ];
+    const failed = await state(down.url, OFFICE);
+
+    expect(notRead.output).toMatchObject({ status: "error", code: "failed" });
+    for (const { output } of refusals) {
+      expect(output).toMatchObject({ status: "error", code: "refused" });
+    }
+    expect(failed.output).toMatchObject({ status: "error", code: "failed" });
+    expect(sessions.taskNeeds).toBe(3);
+  });
+
+  it("counts needs stated at once one at a time, and refuses all past the eighth", async () => {
+    await using empty = answering([]);
+
+    const outcomes = await Promise.all(
+      Array.from(
+        { length: MAX_TASK_RELEASES + 1 },
+        () =>
+          state(empty.url, OFFICE, { holding: READ_A_PAGE, consents: true }),
+      ),
+    );
+
+    expect(outcomes.map(({ output }) => output.status).sort()).toEqual([
+      "error",
+      ...Array(MAX_TASK_RELEASES).fill("none"),
+    ]);
+    expect(sessions.taskNeeds).toBe(MAX_TASK_RELEASES);
+  });
+
+  it("releases a value to the task with words in place of a payment card number", async () => {
+    await using commandHost = answering([card()]);
+    const card4 = "4111 1111 1111 1111";
+
+    const { output } = await state(commandHost.url, {
+      ...OFFICE,
+      schema: { type: "string", maxLength: 80 },
+    }, { found: { found: true, value: `paid with ${card4}` } });
+
+    if (output.status !== "released") throw new Error(output.status);
+    const value = sessions.valueRef(String(output.value))?.value;
+    expect(value).toMatch(/^paid with \S/);
+    expect(value).not.toContain(card4);
+    expect(value).not.toContain("1111");
+  });
+
+  it("releases a value to a site though the stating agent holds that site's account data, which stays unreleased", async () => {
+    await using commandHost = answering([card()]);
+    const clinic = await openClinic();
+
+    const { output } = await state(commandHost.url, {
+      what: "the person's insurance membership number",
+      level: "exact",
+      schema: { type: "string", maxLength: 40 },
+      why: "to enter it in the profile at the clinic",
+      to: clinic,
+    }, { holding: [SIGNED_IN], found: { found: true, value: "M-123456" } });
+
+    if (output.status !== "released") throw new Error(output.status);
+    const ref = sessions.valueRef(String(output.value));
+    expect(ref?.confidentiality).toContainEqual(SIGNED_IN);
+    expect(ref?.confidentiality).toContainEqual({
+      anyOf: [OWNER, releasedToSiteAtom(PERSON, CLINIC)],
+    });
   });
 
   it("refuses a need whose shape or schema code cannot check, before anything is searched", async () => {
@@ -999,5 +1344,404 @@ describe("state_need", () => {
       code: "not_allowed",
     });
     expect(commandHost.requests).toEqual([]);
+  });
+
+  describe("a need read at a site", () => {
+    const BENEFITS = "https://benefits.example";
+
+    /** A need for the person's membership number, shown at their employer's benefits site. */
+    const MEMBERSHIP: StateNeedToolInput = {
+      what: "the person's insurance membership number",
+      level: "exact",
+      schema: { type: "string", maxLength: 40 },
+      why: "to search for dentists that take it",
+      to: "task",
+      at: BENEFITS,
+    };
+
+    /** What the benefits site's signed-in pages carry. */
+    const READ_AT_BENEFITS: CfcConfClause[] = [
+      { anyOf: [OWNER, webAccountDataAtom(PERSON, BENEFITS)] },
+      browsingPageCaveat(BENEFITS),
+    ];
+
+    /** The person's words, which the stating agent holds. */
+    const WORDS: CfcConfClause = {
+      anyOf: [
+        OWNER,
+        browserTaskAtom({ person: PERSON, browsingScope: "scope-1" }),
+      ],
+    };
+
+    /** States `input` as `state` does, from a context that holds `WORDS`. */
+    const at = (
+      input: StateNeedToolInput,
+      options: Parameters<typeof state>[2] = {},
+    ) => state(undefined, input, { holding: [WORDS], ...options });
+
+    /** A reading run that finds `value` on the benefits site's pages. */
+    const finding = (value: unknown) => (): ReadingRunOutcome => ({
+      id: "run-reading",
+      status: "found",
+      value,
+      confidentiality: READ_AT_BENEFITS,
+      author: "run-logged-in",
+      observed: READ_AT_BENEFITS,
+    });
+
+    it("releases to the task what the reading run found, by reference, with the site's account data beside the task, and evidence that holds the need", async () => {
+      const { output, asked, read } = await at(MEMBERSHIP, {
+        reading: finding("M-123456"),
+      });
+
+      // Nothing someone else wrote had a part, so no checker is asked.
+      expect(asked).toEqual([]);
+      expect(read).toHaveLength(1);
+      expect(read[0].need).toEqual({
+        ...parseNeed({ ...MEMBERSHIP, at: { site: BENEFITS } }).need,
+      });
+      expect(read[0].taskLabel).toEqual([{
+        anyOf: [
+          OWNER,
+          browserTaskAtom({ person: PERSON, browsingScope: "scope-1" }),
+          releasedToSiteAtom(PERSON, BENEFITS),
+        ],
+      }]);
+      expect(read[0].evidence).toMatchObject({
+        type: RELEASE_DECIDED,
+        declassifier: "stated-need",
+        site: BENEFITS,
+        intentId: "intent-1",
+      });
+      if (output.status !== "released") throw new Error(output.status);
+      expect(JSON.stringify(output)).not.toContain("M-123456");
+      const ref = sessions.valueRef(String(output.value));
+      expect(ref).toMatchObject({
+        value: "M-123456",
+        release: { site: null, by: "stated-need" },
+      });
+      expect(ref?.confidentiality).toContainEqual({
+        anyOf: [
+          OWNER,
+          webAccountDataAtom(PERSON, BENEFITS),
+          browserTaskAtom({ person: PERSON, browsingScope: "scope-1" }),
+        ],
+      });
+      expect(output.cfc.observedLabel.integrity).toContainEqual(
+        expect.objectContaining({
+          type: NEED_RELEASED,
+          need: expect.objectContaining({ at: { site: BENEFITS } }),
+          valueDigest: digestOfValue("M-123456"),
+        }),
+      );
+      expect(output.cfc.observedLabel.integrity).toContainEqual(
+        expect.objectContaining({ type: GENERALIZED, by: "run-logged-in" }),
+      );
+      expect(sessions.taskNeeds).toBe(1);
+    });
+
+    it("carries on a released value's outcome all the reading run observed, beyond what the value came from, released to the task", async () => {
+      const influence = browsingPageCaveat(
+        BENEFITS,
+        CFC_CONCEPT_KIND.PromptInfluence,
+      );
+      const { output } = await at(MEMBERSHIP, {
+        reading: () => ({
+          ...finding("M-123456")(),
+          observed: [...READ_AT_BENEFITS, influence],
+        }),
+      });
+
+      if (output.status !== "released") throw new Error(output.status);
+      expect(output.cfc.observedLabel.confidentiality).toContainEqual(
+        influence,
+      );
+      expect(output.cfc.observedLabel.confidentiality).toContainEqual({
+        anyOf: [
+          OWNER,
+          webAccountDataAtom(PERSON, BENEFITS),
+          browserTaskAtom({ person: PERSON, browsingScope: "scope-1" }),
+        ],
+      });
+      expect(receipts.at(-1)?.label?.confidentiality).toContainEqual(
+        influence,
+      );
+    });
+
+    it("holds a closed form read at a site by reference too, since a page wrote it", async () => {
+      const { output } = await at({
+        ...MEMBERSHIP,
+        what: "whether the person's plan covers dental care",
+        schema: { type: "boolean" },
+      }, { reading: finding(true) });
+
+      if (output.status !== "released") throw new Error(output.status);
+      expect(output.value).not.toBe(true);
+      expect(sessions.valueRef(String(output.value))).toMatchObject({
+        value: "true",
+      });
+    });
+
+    it("releases to the site of one locked-down session what was read at another, with that session's site beside the person", async () => {
+      const clinic = await openClinic();
+
+      const { output } = await at({ ...MEMBERSHIP, to: clinic }, {
+        reading: finding("M-123456"),
+      });
+
+      if (output.status !== "released") throw new Error(output.status);
+      expect(output.cfc.observedLabel.confidentiality).toContainEqual({
+        anyOf: [
+          OWNER,
+          webAccountDataAtom(PERSON, BENEFITS),
+          releasedToSiteAtom(PERSON, CLINIC),
+        ],
+      });
+      expect(output.cfc.observedLabel.integrity).toContainEqual(
+        expect.objectContaining({ declassifier: "stated-need", site: CLINIC }),
+      );
+      expect(sessions.taskNeeds).toBe(0);
+    });
+
+    it("answers none where the reading run found nothing, under the label of what it read, and keeps the need's count", async () => {
+      const { output } = await at(MEMBERSHIP, {
+        reading: () => ({
+          id: "run-reading",
+          status: "none",
+          observed: READ_AT_BENEFITS,
+        }),
+      });
+
+      expect(output).toMatchObject({ status: "none" });
+      expect(
+        output.status !== "error" && output.cfc.observedLabel.confidentiality,
+      )
+        .toContainEqual({
+          anyOf: [
+            OWNER,
+            webAccountDataAtom(PERSON, BENEFITS),
+            browserTaskAtom({ person: PERSON, browsingScope: "scope-1" }),
+          ],
+        });
+      expect(sessions.taskNeeds).toBe(1);
+    });
+
+    it("comes to the error search-failed, and no outcome, where the reading run failed, gives back the need's count, and records no evidence", async () => {
+      const clinic = await openClinic();
+      for (const to of ["task", clinic]) {
+        const { output } = await at({ ...MEMBERSHIP, to }, {
+          reading: () => ({
+            id: "run-reading",
+            status: "failed",
+            observed: READ_AT_BENEFITS,
+          }),
+        });
+
+        expect(output).toMatchObject({ status: "error", code: "failed" });
+        expect(receipts.at(-1)).toMatchObject({
+          outcome: "failed",
+          reason: "search-failed",
+        });
+        expect(receipts.at(-1)).not.toHaveProperty("evidence");
+      }
+      expect(sessions.taskNeeds).toBe(0);
+    });
+
+    it("answers none where what the run found does not fit the need's schema, or holds another site's account data", async () => {
+      expect(
+        (await at(MEMBERSHIP, {
+          reading: finding("M".repeat(41)),
+        })).output.status,
+      ).toBe("none");
+      const elsewhere = await at(MEMBERSHIP, {
+        reading: () => ({
+          ...finding("M-123456")(),
+          confidentiality: [
+            { anyOf: [OWNER, webAccountDataAtom(PERSON, CLINIC)] },
+          ],
+        }),
+      });
+      expect(elsewhere.output.status).toBe("none");
+    });
+
+    it("asks the consent checker, naming the site, once the stating agent holds what a page wrote, and starts no reading run without its verdict", async () => {
+      const refused = await at(MEMBERSHIP, {
+        holding: [WORDS, browsingPageCaveat("https://dentists.example")],
+        consents: false,
+      });
+      expect(refused.output).toMatchObject({
+        status: "error",
+        code: "refused",
+      });
+      expect(refused.read).toEqual([]);
+      expect(refused.asked[0]).toMatchObject({ role: "consent-checker" });
+      expect(refused.asked[0].question).toContain(BENEFITS);
+      expect(receipts.at(-1)).toMatchObject({
+        outcome: "refused",
+        reason: "no-basis",
+      });
+      expect(sessions.taskNeeds).toBe(0);
+
+      // A need to one site needs the verdict too, when it is read at another.
+      const clinic = await openClinic();
+      const toClinic = await at({ ...MEMBERSHIP, to: clinic }, {
+        holding: [WORDS, ...READ_A_PAGE],
+        consents: false,
+      });
+      expect(toClinic.read).toEqual([]);
+
+      const assessed = await at(MEMBERSHIP, {
+        holding: [WORDS, browsingPageCaveat("https://dentists.example")],
+        consents: true,
+        reading: finding("M-123456"),
+      });
+      expect(assessed.output.status).toBe("released");
+      expect(assessed.read[0].taskLabel).toContainEqual(
+        browsingPageCaveat("https://dentists.example"),
+      );
+    });
+
+    it("refuses a need whose stating agent holds a clause the person may not add to, before any reading run, checker or count", async () => {
+      const { output, asked, read } = await at(MEMBERSHIP, {
+        holding: [WORDS, OTHER],
+      });
+
+      expect(output).toMatchObject({ status: "error", code: "not_allowed" });
+      expect(asked).toEqual([]);
+      expect(read).toEqual([]);
+      expect(receipts.at(-1)).toMatchObject({
+        outcome: "refused",
+        reason: "label",
+      });
+      expect(sessions.taskNeeds).toBe(0);
+
+      // What a page wrote alone is the person's to send on, on a basis.
+      const caveats = [browsingPageCaveat("https://dentists.example")];
+      const started = await at(MEMBERSHIP, {
+        holding: caveats,
+        consents: true,
+      });
+      expect(started.read[0]?.taskLabel).toEqual(caveats);
+    });
+
+    it("refuses a need whose stating agent holds another site's account data, or what was released to another site, and reads one whose agent holds the site's own", async () => {
+      for (
+        const elsewhere of [
+          webAccountDataAtom(PERSON, CLINIC),
+          releasedToSiteAtom(PERSON, CLINIC),
+        ]
+      ) {
+        const { output, asked, read } = await at(MEMBERSHIP, {
+          holding: [WORDS, { anyOf: [OWNER, elsewhere] }],
+        });
+
+        expect(output).toMatchObject({ status: "error", code: "not_allowed" });
+        expect(asked).toEqual([]);
+        expect(read).toEqual([]);
+        expect(receipts.at(-1)).toMatchObject({
+          outcome: "refused",
+          reason: "label",
+        });
+      }
+      expect(sessions.taskNeeds).toBe(0);
+
+      const here = await at(MEMBERSHIP, {
+        holding: [WORDS, {
+          anyOf: [OWNER, webAccountDataAtom(PERSON, BENEFITS)],
+        }],
+        reading: finding("M-123456"),
+      });
+      expect(here.output.status).toBe("released");
+      expect(here.read).toHaveLength(1);
+    });
+
+    it("refuses a need read at a site where the host keeps no scope for a reading run, before any checker, count or host request", async () => {
+      newRun(false);
+
+      const { output, asked, read } = await at(MEMBERSHIP, {
+        holding: READ_A_PAGE,
+      });
+
+      expect(output).toMatchObject({ status: "error", code: "refused" });
+      expect(asked).toEqual([]);
+      expect(read).toEqual([]);
+      expect(host.requests).toEqual([]);
+      expect(receipts).toEqual([
+        expect.objectContaining({
+          outcome: "refused",
+          reason: "reading-unavailable",
+        }),
+      ]);
+      expect(sessions.taskNeeds).toBe(0);
+    });
+
+    it("releases what a reading run found for a need the consent checker found the person's request covers, though the grant ends while it reads, and ends with the grant only a run whose need rests on it", async () => {
+      const ended: Record<string, boolean | undefined> = {};
+      const statuses: Record<string, string> = {};
+      for (const naming of ["request 1", "standing grant 1"]) {
+        const grantEnds = new AbortController();
+        sessions = new BrowsingSessions(host, {
+          person: PERSON,
+          browsingScope: "scope-1",
+          consent: {
+            ...CONSENT,
+            standingGrants: [{ want: "w", text: "keep my teeth clean" }],
+          },
+          standingGrantEnds: grantEnds.signal,
+          readingScopes: true,
+        });
+        const { output, read } = await at(MEMBERSHIP, {
+          holding: [WORDS, ...READ_A_PAGE],
+          consents: true,
+          naming,
+          reading: () => {
+            grantEnds.abort();
+            return finding("M-123456")();
+          },
+        });
+        statuses[naming] = output.status;
+        ended[naming] = read[0].consentEnds?.aborted;
+      }
+
+      expect(statuses).toEqual({
+        "request 1": "released",
+        "standing grant 1": "error",
+      });
+      expect(ended).toEqual({
+        "request 1": undefined,
+        "standing grant 1": true,
+      });
+    });
+
+    it("comes to the error consent-ended, and no outcome, when the grant ends while the reading run reads", async () => {
+      const grantEnds = new AbortController();
+      receipts = [];
+      sessions = new BrowsingSessions(host, {
+        person: PERSON,
+        browsingScope: "scope-1",
+        consent: {
+          intents: [],
+          standingGrants: [{
+            want: "w",
+            text: "find a dentist near my office",
+          }],
+        },
+        standingGrantEnds: grantEnds.signal,
+        onReceipt: (receipt) => {
+          receipts.push(receipt);
+        },
+        readingScopes: true,
+      });
+
+      const { output } = await at(MEMBERSHIP, {
+        reading: () => {
+          grantEnds.abort();
+          return finding("M-123456")();
+        },
+      });
+
+      expect(output).toMatchObject({ status: "error", code: "refused" });
+      expect(receipts.at(-1)).toMatchObject({ reason: "consent-ended" });
+    });
   });
 });

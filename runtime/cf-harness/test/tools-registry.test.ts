@@ -54,8 +54,9 @@ test("builtin tool registry includes the agreed first-pass tool floor", () => {
     "pattern_preview",
     "report_progress",
     "submit_result",
+    "start_browsing",
   ]);
-  assertEquals(BUILTIN_TOOL_REGISTRY.size, 41);
+  assertEquals(BUILTIN_TOOL_REGISTRY.size, 42);
   assertEquals(
     [...DEFAULT_PARENT_TOOL_IDS],
     [

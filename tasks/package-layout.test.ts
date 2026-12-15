@@ -23,8 +23,8 @@ describe("package-layout", () => {
     it("returns a top-level package for a path under it", () => {
       expect(packageDirOf("patterns/system/home/home.tsx")).toBe("patterns");
       expect(packageDirOf("patterns")).toBe("patterns");
-      expect(packageDirOf("connectors/github/host/src/host.ts")).toBe(
-        "connectors",
+      expect(packageDirOf("dashboard/server.ts")).toBe(
+        "dashboard",
       );
     });
 
@@ -127,7 +127,7 @@ describe("package-layout", () => {
       expect(dependencyLayerOf("base/api")).toBeLessThan(
         dependencyLayerOf("runtime/runner"),
       );
-      expect(dependencyLayerOf("connectors")).toBe(
+      expect(dependencyLayerOf("dashboard")).toBe(
         dependencyLayerOf("patterns"),
       );
     });

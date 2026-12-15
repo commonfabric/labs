@@ -28,7 +28,7 @@ would raise coverage of the measured activity from 66 percent to 91 percent.
 Shebang recognition would cover additional extensionless programs.
 
 The current implementation order is maintained in
-[`docs/plans/cf-view-language-coverage.md`](../../../plans/cf-view-language-coverage.md).
+[`docs/plans/cf-view-language-coverage.md`](../../plans/cf-view-language-coverage.md).
 This document freezes the evidence used to create that plan.
 
 ## Scope

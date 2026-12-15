@@ -9,7 +9,7 @@ reason: "Point-in-time measurements of the shipped cf view Terraform template pa
 
 This report records what the `cf view` Terraform template language costs,
 measured against the operating maximums in the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md),
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md),
 and how well it covers the Terraform templates in the organization's
 repositories.
 

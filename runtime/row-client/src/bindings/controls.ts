@@ -25,7 +25,7 @@ export function avatarSource(value: string) {
 /** Returns a same-deployment route for a row address or instance handle. */
 export function linkPath(value: unknown, spaceName: string, page: URL) {
   const base = "cf://" + page.host + "/";
-  const embed = page.pathname.startsWith("/.embed/row/");
+  const embed = page.pathname.startsWith("/.embed/");
   let address = typeof value === "string"
     ? value
     : field(value, "address") || field(value, "handle") ||

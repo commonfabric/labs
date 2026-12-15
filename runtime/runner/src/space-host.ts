@@ -91,6 +91,23 @@ export type SpaceHostRegistration =
     reason: Exclude<SpaceHostRefusalReason, "known-different-host">;
   };
 
+/**
+ * Where a serving runtime reads a space its owner's site table records at
+ * their own toolshed (`executor/owner-space-hosts.ts`).
+ */
+export type OwnerSpaceHost = {
+  /** The toolshed's origin. */
+  readonly address: URL;
+  /**
+   * The identity the toolshed at `address` must answer as: the audience its
+   * session open names, which a serving runtime signs for no other.
+   */
+  readonly audience: string;
+};
+
+/** The spaces an owner's own toolshed hosts, each with where it is read. */
+export type OwnerSpaceHosts = ReadonlyMap<string, OwnerSpaceHost>;
+
 /** The refusals {@link normalizeSpaceHost} reports, worded for what it checks. */
 interface OriginRuleMessages {
   invalid: string;

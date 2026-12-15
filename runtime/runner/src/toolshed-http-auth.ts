@@ -254,7 +254,8 @@ function parseAuthHeader(headerValue: string): {
 
 function requestProofBase(params: {
   method: string;
-  url: URL;
+  authority: string;
+  path: string;
   headers: Headers;
   userDid: string;
   issuedAt: number;
@@ -264,8 +265,8 @@ function requestProofBase(params: {
   const lines = [
     FIRST_PARTY_HTTP_PROOF_DOMAIN,
     `method: ${params.method.toUpperCase()}`,
-    `authority: ${authority(params.url)}`,
-    `path: ${requestPath(params.url)}`,
+    `authority: ${params.authority}`,
+    `path: ${params.path}`,
     `user-did: ${params.userDid}`,
     `issued-at: ${params.issuedAt}`,
     `valid-until: ${params.validUntil}`,
@@ -368,7 +369,8 @@ export async function signFirstPartyHttpRequest(params: {
 
   const base = requestProofBase({
     method: params.method,
-    url: params.url,
+    authority: authority(params.url),
+    path: requestPath(params.url),
     headers,
     userDid,
     issuedAt,
@@ -386,20 +388,40 @@ export async function signFirstPartyHttpRequest(params: {
   return headers;
 }
 
+/**
+ * Whether the URL hostname `hostname` is `localhost` or an IP address: a name
+ * that no site can make resolve to another server's address.
+ */
+function isAddressHostname(hostname: string): boolean {
+  return hostname === "localhost" || hostname.startsWith("[") ||
+    /^\d+\.\d+\.\d+\.\d+$/.test(hostname);
+}
+
 export async function verifyFirstPartyHttpRequest(params: {
   request: Request;
 
   /**
-   * The server's public origin. A proof may name its authority in place of the
-   * one the request was sent to, which differs when a request addressed to the
-   * public origin is sent to the server's own listener.
+   * The origins the server is reached at, such as its public origin and its
+   * own listener. When given, a request is refused unless its hostname is one
+   * of theirs, `localhost`, or an IP address, and a proof may name the
+   * authority of any of them in place of the one the request was sent to.
+   * The two differ when a request addressed to the public origin is sent to
+   * the server's own listener.
    */
-  publicOrigin?: URL;
+  servedOrigins?: readonly URL[];
   nowSeconds?: number;
   maxProofAgeSeconds?: number;
   futureSkewSeconds?: number;
 }): Promise<{ userDid: DIDKey }> {
-  const { request } = params;
+  const { request, servedOrigins } = params;
+  const url = new URL(request.url);
+  if (
+    servedOrigins !== undefined && !isAddressHostname(url.hostname) &&
+    !servedOrigins.some((origin) => origin.hostname === url.hostname)
+  ) {
+    throw authError("request names a host this server does not serve");
+  }
+
   const authHeader = request.headers.get(FIRST_PARTY_HTTP_AUTH_HEADERS.auth);
   const proofHeader = request.headers.get(FIRST_PARTY_HTTP_AUTH_HEADERS.proof);
   if (!authHeader || !proofHeader) {
@@ -435,11 +457,12 @@ export async function verifyFirstPartyHttpRequest(params: {
 
   const verifier = await VerifierIdentity.fromDid(parsedAuth.did as DIDKey);
   const proof = parseProofHeader(proofHeader);
-  const verify = (url: URL) =>
+  const verify = (origin: URL) =>
     verifier.verify({
       payload: textEncoder.encode(requestProofBase({
         method: request.method,
-        url,
+        authority: authority(origin),
+        path: requestPath(url),
         headers: request.headers,
         userDid,
         issuedAt: parsedAuth.issuedAt,
@@ -449,12 +472,10 @@ export async function verifyFirstPartyHttpRequest(params: {
       signature: proof,
     });
 
-  const url = new URL(request.url);
   let verified = await verify(url);
-  if (verified.error && params.publicOrigin !== undefined) {
-    url.host = params.publicOrigin.host;
-    url.port = params.publicOrigin.port;
-    verified = await verify(url);
+  for (const origin of servedOrigins ?? []) {
+    if (!verified.error) break;
+    verified = await verify(origin);
   }
   if (verified.error) throw verified.error;
 

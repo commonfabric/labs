@@ -115,16 +115,16 @@ impl Service {
         let Some(directory) = rt.host.upgrade() else {
             return Ok(());
         };
+        let id = live.core.space_id();
         let host = rt.host.clone();
         live.core
             .set_reference_publisher(Arc::new(move |source, lineage, issuer| {
                 let dir = host.upgrade()?;
                 Some((
-                    stage::publisher(&dir, source, lineage, issuer)?,
+                    stage::publisher(&dir, source, lineage, issuer, Some(id))?,
                     now() as i64,
                 ))
             }));
-        let id = live.core.space_id();
         let mut active = BTreeSet::new();
         let mut keys = BTreeSet::new();
         for f in live

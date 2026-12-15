@@ -9,7 +9,7 @@ import { encodeHex } from "@std/encoding/hex";
 import { dirname, join } from "@std/path";
 
 import type { HarnessJobOptions } from "../harness-job.ts";
-import { createLocalJobApi } from "./api.ts";
+import { createLocalJobApi, localJobTakenWhileStarting } from "./api.ts";
 import { LocalJobLane, type LocalJobLaneOptions } from "./lane.ts";
 import { readLocalJobProfiles } from "./profiles.ts";
 import {
@@ -45,6 +45,12 @@ export interface LocalJobsConfig {
 
   /** Labs revision captured when this runner starts; null when unknown. */
   labsCommit?: string | null;
+
+  /**
+   * Whether the command host that launched the runner sends what changes of
+   * its wants, and `POST /wants/delivered`, after every start.
+   */
+  hostSendsWants?: boolean;
 }
 
 /** The running service. */
@@ -205,21 +211,20 @@ export const startLocalJobs = async (
         : {}),
       ...(config.model !== undefined ? { model: config.model } : {}),
       ...(deps.runJob !== undefined ? { runJob: deps.runJob } : {}),
+      ...(config.hostSendsWants === true ? { hostSendsWants: true } : {}),
       ...(deps.harnessDeps !== undefined
         ? { harnessDeps: deps.harnessDeps }
         : {}),
       report,
     });
     const token = newToken();
-    await Deno.writeTextFile(tokenPath, token, { mode: 0o600 });
-    tokenOwned = true;
-    await Deno.chmod(tokenPath, 0o600);
     const api = createLocalJobApi({
       store,
       profiles,
       token,
       kick: () => lane!.kick(),
       cancel: (id) => lane!.cancel(id),
+      wantChanged: (change) => lane!.wantChanged(change),
       browserHost: (id) => lane!.browserHost(id),
       health: () => ({
         ok: true,
@@ -235,11 +240,11 @@ export const startLocalJobs = async (
     server = Deno.serve(
       { path: config.socketPath, transport: "unix", onListen: () => {} },
       async (request) => {
-        if (ready) return await api(request);
-        if (
-          request.method === "GET" &&
-          new URL(request.url).pathname === "/health"
-        ) {
+        const { pathname } = new URL(request.url);
+        if (ready || localJobTakenWhileStarting(pathname)) {
+          return await api(request);
+        }
+        if (request.method === "GET" && pathname === "/health") {
           const response = await api(request);
           return response.status === 200
             ? new Response(response.body, {
@@ -252,6 +257,21 @@ export const startLocalJobs = async (
       },
     );
     socketOwned = true;
+    // The token appears whole, in one rename, once the socket listens, which
+    // a command host watching the directory takes as the sign that a runner
+    // started.
+    const written = `${tokenPath}.new`;
+    await Deno.writeTextFile(written, token, { mode: 0o600 });
+    const existing = await Deno.lstat(tokenPath).catch((error) => {
+      if (error instanceof Deno.errors.NotFound) return undefined;
+      throw error;
+    });
+    if (existing !== undefined && !existing.isFile) {
+      await Deno.remove(written);
+      throw new Error(`The local jobs token is not a file: ${tokenPath}`);
+    }
+    await Deno.rename(written, tokenPath);
+    tokenOwned = true;
     await (deps.chmod ?? Deno.chmod)(config.socketPath, 0o600);
     await lane.start();
     report(

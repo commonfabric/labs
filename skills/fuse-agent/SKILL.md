@@ -44,7 +44,7 @@ deploying. Repeat `--test` for multiple entries and pass the same complete set
 on every later `piece setsrc`. Deployment packages and type-checks attached
 tests but does not run them.
 
-**Pattern index:** `cat ~/code/labs/patterns/index.md`
+**Pattern index:** `cat ~/code/labs/patterns-legacy/index.md`
 
 **After deploying a structural piece:**
 
@@ -206,9 +206,9 @@ lift/computed or at pattern-body level rather than inside a handler.
 
 ## Activity Log Pattern
 
-The Activity Log (`patterns/apps/activity-log/main.tsx`) is a structured event
-stream for recording agent actions. Log events incrementally as you work — not
-in one batch at the end.
+The Activity Log (`patterns-legacy/apps/activity-log/main.tsx`) is a structured
+event stream for recording agent actions. Log events incrementally as you work —
+not in one batch at the end.
 
 **Calling `logEvent.handler`:**
 
@@ -309,7 +309,7 @@ for x in p:
 
 ---
 
-## Agent Piece (`patterns/apps/agent/main.tsx`)
+## Agent Piece (`patterns-legacy/apps/agent/main.tsx`)
 
 Each agent is a piece in the space with its own cells for directive, learned
 state, and lifecycle. Deploy one per agent in the space.

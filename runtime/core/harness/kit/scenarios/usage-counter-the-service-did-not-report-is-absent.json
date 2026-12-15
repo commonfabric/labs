@@ -1,0 +1,87 @@
+{
+  "title": "A counter of tokens a model service did not report for a response is absent from the run's usage, and is not zero",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-USAGE-1"
+    ],
+    "requirements": [
+      "AGENT-23"
+    ],
+    "tests": [
+      "T-AGENT-20"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Hello.",
+            "usage": {
+              "input_tokens": 120,
+              "output_tokens": 30
+            }
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "usage",
+            "where": [
+              {
+                "pointer": "/body/usage/tokens/input",
+                "equals": 120
+              },
+              {
+                "pointer": "/body/usage/tokens/output",
+                "equals": 30
+              },
+              {
+                "pointer": "/body/usage/tokens/cache_read",
+                "present": false
+              },
+              {
+                "pointer": "/body/usage/tokens/cache_write",
+                "present": false
+              },
+              {
+                "pointer": "/body/usage/tokens/reasoning",
+                "present": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

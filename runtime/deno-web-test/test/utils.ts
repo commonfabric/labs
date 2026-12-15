@@ -3,7 +3,10 @@ import { AssertionError } from "@std/assert";
 import { copy } from "@std/fs";
 import { parse as parseJsonc } from "@std/jsonc";
 import { removeDirectory } from "@commonfabric/test-support/remove-directory";
-import { RECORDS_DIR_VARIABLE } from "@commonfabric/test-support/records";
+import {
+  RECORDS_DIR_VARIABLE,
+  ROOT_VARIABLE,
+} from "@commonfabric/test-support/records";
 import { decode } from "@commonfabric/text/utf8";
 
 const dirname = import.meta.dirname as string;
@@ -181,8 +184,9 @@ export class HarnessRun {
 
 // Runs deno-web-test in `projectDir` with `environment` added to the
 // variables it inherits, and caches the results for multiple test usages.
-// With `inRepository`, the directory the project is copied into is marked
-// as a repository's root, so the run's test files lie inside one.
+// `root` says what the run's root is: the directory the project is copied
+// into, which holds the run's test files, this checkout, which does not, or
+// nothing.
 //
 // Due to running within a workspace, these test subprojects
 // need to be workspace members in order to run deno tasks.
@@ -191,19 +195,18 @@ export class HarnessRun {
 export const runDenoWebTest = async (
   projectDir: string,
   environment: Record<string, string> = {},
-  { inRepository = false }: { inRepository?: boolean } = {},
+  { root }: { root?: "copy" | "checkout" } = {},
 ): Promise<HarnessRun> => {
-  const cacheKey = `${projectDir} ${
-    JSON.stringify(environment)
-  } ${inRepository}`;
+  const cacheKey = `${projectDir} ${JSON.stringify(environment)} ${root}`;
   const fromCache = DenoWebTestCache.get(cacheKey);
   if (fromCache) {
     return fromCache;
   }
 
   // Copy over test project to temp directory.
-  const tmp = await Deno.makeTempDir();
-  if (inRepository) await Deno.mkdir(path.join(tmp, ".git"));
+  // The run's root has every symbolic link resolved, as its working
+  // directory, which its test files are named from, does.
+  const tmp = await Deno.realPath(await Deno.makeTempDir());
   const projectPath = path.join(dirname, projectDir);
   const tmpProjectPath = path.join(tmp, projectDir);
   await copy(projectPath, tmpProjectPath);
@@ -277,6 +280,11 @@ export const runDenoWebTest = async (
       // directory rather than tests of this repository, so the child is
       // given no spool to write them to.
       [RECORDS_DIR_VARIABLE]: "",
+      [ROOT_VARIABLE]: root === "copy"
+        ? tmp
+        : root === "checkout"
+        ? path.join(dirname, "../../..")
+        : "",
       ...environment,
     },
   }).output().then((output) =>

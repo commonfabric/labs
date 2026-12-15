@@ -22,7 +22,7 @@ const space = signer.did();
 // handler.
 const FIXTURE_SRC = Deno.readTextFileSync(
   new URL(
-    "../../cli/integration/pattern/fuse-exec.tsx",
+    "./fixtures/fuse-exec.tsx",
     import.meta.url,
   ),
 );

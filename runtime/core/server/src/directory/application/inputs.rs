@@ -37,6 +37,20 @@ pub(in crate::directory) struct Inputs {
     collections: BTreeMap<RelationId, Vec<BTreeMap<u32, Value>>>,
 }
 
+/// The directory presents an initially empty, instance-local member collection.
+/// A configured root instead loads the collection from its installation.
+pub(super) fn member_input(plan: &ExecutablePlan) -> Option<InputId> {
+    plan.inputs.iter().find_map(|(&id, def)| {
+        matches!(
+            plan.types[def.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Members { .. }
+            }
+        )
+        .then_some(id)
+    })
+}
+
 impl Inputs {
     pub fn new(plan: &ExecutablePlan, lock: Option<&[u8]>) -> Result<Self> {
         let mut result = Self::default();
@@ -241,6 +255,23 @@ impl Inputs {
         Ok(true)
     }
 
+    /// SHARE-24 roots with scalar arguments or a shared state row need a
+    /// directory collection. A dedicated member-only row can use the root
+    /// installer's private collection descriptor.
+    pub fn directory_members(&self, plan: &ExecutablePlan) -> bool {
+        let Some(input) = member_input(plan) else {
+            return false;
+        };
+        !self.bindings.is_empty()
+            || plan.relations.values().any(|relation| {
+                relation.fields.len() > 1
+                    && relation
+                        .fields
+                        .values()
+                        .any(|field| field.ty.ty == plan.inputs[&input].ty)
+            })
+    }
+
     pub fn prepare(
         &self,
         store: &mut Store,
@@ -358,7 +389,7 @@ impl Inputs {
         client::materialize(&policy, plan, seeds, &mut labels, &map).map_err(|_| invalid())?;
         Ok(InitialState {
             descriptor: None,
-            members: vec![],
+            members: member_input(plan).into_iter().collect(),
             rows,
         })
     }

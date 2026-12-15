@@ -3,7 +3,8 @@
 use rusqlite::{Transaction, TransactionBehavior};
 
 use super::{
-    Database, Error, FORMAT, METADATA, Result, Store, rows::release_references, transaction,
+    COMMIT_PAGES, Database, Error, FORMAT, METADATA, Result, Store, bounded_transaction,
+    rows::release_references,
 };
 use crate::{log, sequencer};
 
@@ -108,7 +109,7 @@ impl Store {
         if self.wal_at_high_water()? {
             self.truncate_wal()?;
         }
-        transaction(&self.db, self.page_size, f)
+        bounded_transaction(&self.db, self.page_size, COMMIT_PAGES, f)
     }
 }
 

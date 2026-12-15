@@ -43,17 +43,6 @@ const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
 export const ALLOWLIST: ReadonlySet<string> = new Set([
   // Headless cell pull: no page to attach an in-page waiter to.
   "runtime/generated-patterns/integration/pattern-harness.ts",
-  // Off-page piece-result cell reads through the in-process controller.
-  "runtime/shell/integration/piece.test.ts",
-  // Cross-page joint condition: the wait spans two separate browser pages, which
-  // a single-page in-page waiter cannot express.
-  "patterns/integration/lunch-poll-vote.test.ts",
-  // MockDoc rendered-HTML reads and fresh cell.sync() round-trips, with no
-  // completion callback the test can hook.
-  "runtime/runtime-client/integration/client.test.ts",
-  // Env-gated profiling scaffolding: one-shot waits that arm a trace or reset a
-  // logger baseline, gated behind CF_CAPTURE_* variables that default to off.
-  "patterns/integration/default-app.test.ts",
 ]);
 
 // Matches an import of the `@commonfabric/integration` package and captures the

@@ -6,8 +6,6 @@
  * and handles bidirectional bindings and event dispatch.
  */
 
-import type { CellRef, RuntimeClient } from "@commonfabric/runtime-client";
-import { CellHandle, cellRefToKey } from "@commonfabric/runtime-client";
 import { getLogger } from "@commonfabric/logger";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 
@@ -17,14 +15,15 @@ import {
   isMisnamedPropName,
 } from "@commonfabric/pattern-contract/jsx-prop-names";
 import { setPropDefault, type SetPropHandler } from "../render-utils.ts";
-import { CONTAINER_NODE_ID, type VDomBatch, type VDomOp } from "../vdom-ops.ts";
+import {
+  type CellRef,
+  CONTAINER_NODE_ID,
+  type VDomBatch,
+  type VDomOp,
+} from "../vdom-ops.ts";
 import { serializeEvent } from "./events.ts";
 import type { DomEventMessage } from "./events.ts";
-import {
-  clearPieceBoundary,
-  provideElementSpace,
-  providePieceBoundary,
-} from "./space-context.ts";
+import { clearPieceBoundary, provideElementSpace } from "./space-context.ts";
 
 const logger = getLogger("vdom-applicator", { enabled: false, level: "debug" });
 
@@ -106,14 +105,6 @@ export interface DomApplicatorOptions {
   /** Callback when a DOM event needs to be sent back to the worker */
   onEvent: (message: DomEventMessage) => void;
 
-  /**
-   * `RuntimeClient` for turning a `CellRef` into a live handle. A host with no
-   * client-side runtime proxy — the CLI, which drives the reconciler in its own
-   * process and serializes the result — omits it, and a bidirectional binding
-   * is then applied as the plain cell reference it names.
-   */
-  runtimeClient?: RuntimeClient;
-
   /** Optional callback for errors */
   onError?: (error: Error) => void;
 
@@ -139,7 +130,6 @@ export class DomApplicator {
 
   readonly #document: Document;
   readonly #onEvent: (message: DomEventMessage) => void;
-  readonly #runtimeClient?: RuntimeClient;
   readonly #onError?: (error: Error) => void;
   readonly #setPropHandler: SetPropHandler;
   #pendingChildInserts: PendingChildInsert[] = [];
@@ -157,7 +147,6 @@ export class DomApplicator {
   constructor(options: DomApplicatorOptions) {
     this.#document = options.document ?? globalThis.document;
     this.#onEvent = options.onEvent;
-    this.#runtimeClient = options.runtimeClient;
     this.#onError = options.onError;
     this.#setPropHandler = options.setProp ?? setPropDefault;
   }
@@ -231,7 +220,7 @@ export class DomApplicator {
         break;
 
       case "set-piece-boundary":
-        this.#setPieceBoundary(op.nodeId, op.cellRef);
+        // An in-process host has no client-side piece boundary.
         break;
 
       case "clear-piece-boundary":
@@ -502,61 +491,12 @@ export class DomApplicator {
     if (!isElementNode(node)) return;
     warnMisnamedProp(node.localName, propName);
 
-    if (!this.#runtimeClient) {
-      // No client-side runtime to hand the element a live handle; the
-      // reference is what this host can say about the binding.
-      this.#setPropHandler(node, propName, cellRef);
-      return;
-    }
-
-    const existing = (node as any)[propName];
-    if (
-      existing instanceof CellHandle &&
-      cellRefToKey(existing.ref()) === cellRefToKey(cellRef)
-    ) {
-      return;
-    }
-
-    // Create a CellHandle from the CellRef
-    const cellHandle = new CellHandle(this.#runtimeClient, cellRef);
-
-    // Set the CellHandle on the element's property
-    // Custom elements like cf-input and cf-checkbox expect this
-    (node as any)[propName] = cellHandle;
-    this.#notifyBoundProperty(node, propName);
-  }
-
-  #setPieceBoundary(nodeId: number, cellRef: CellRef): void {
-    const node = this.#nodes.get(nodeId);
-    if (!isElementNode(node) || !this.#runtimeClient) return;
-    providePieceBoundary(node, new CellHandle(this.#runtimeClient, cellRef));
+    this.#setPropHandler(node, propName, cellRef);
   }
 
   #clearPieceBoundary(nodeId: number): void {
     const node = this.#nodes.get(nodeId);
     if (isElementNode(node)) clearPieceBoundary(node);
-  }
-
-  #notifyBoundProperty(
-    node: HTMLElement,
-    propName: string,
-  ): void {
-    const element = node as HTMLElement & {
-      requestUpdate?: (name?: PropertyKey, oldValue?: unknown) => void;
-    };
-
-    if (typeof element.requestUpdate === "function") {
-      element.requestUpdate(propName, undefined);
-      return;
-    }
-
-    const tagName = element.localName ?? element.tagName?.toLowerCase();
-    if (!tagName || !tagName.includes("-")) {
-      return;
-    }
-    void globalThis.customElements?.whenDefined(tagName).then(() => {
-      element.requestUpdate?.(propName, undefined);
-    });
   }
 
   #insertChild(

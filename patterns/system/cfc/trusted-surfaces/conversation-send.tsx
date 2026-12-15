@@ -1,128 +1,147 @@
-import {
-  computed,
-  handler,
-  NAME,
-  pattern,
-  Stream,
-  type TrustedActionWrite,
-  UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
 
+/** Trusted Conversation Send Surface with a signed action for each protected write. */
+
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type TrustedActionWriteWithIntegrity,
+  UI,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+import type { Click } from "./click.ts";
+
+/** Identity of the reviewed surface. */
 export const TRUSTED_CONVERSATION_SEND_SURFACE =
   "TrustedConversationSendSurface";
 
+/** Action signed for `sendMessage`. */
 const CONVERSATION_SEND_ACTION = "TrustedConversationSend";
 
-export const commitTrustedConversationSend = handler<
-  void,
-  {
-    conversationTitle: Writable<string>;
-    audienceInput: Writable<string>;
-    messageDraft: Writable<string>;
-    sentMessage: Writable<string>;
-  }
->((_, { conversationTitle, audienceInput, messageDraft, sentMessage }) => {
-  const title = conversationTitle.get().trim() || "conversation";
-  const audience = audienceInput.get().trim() || "thread";
-  const message = messageDraft.get().trim();
-  sentMessage.set(
-    message ? `Sent in ${title} to ${audience}: ${message}` : "",
-  );
-});
+/** Inputs and stored results for Trusted Conversation Send Surface. */
+export type TrustedConversationSendSurfaceInput = {
+  /** Conversation title shown for review. */
+  conversationTitle: Default<string, "">;
 
-export interface TrustedConversationSendSurfaceInput {
-  conversationTitle: Writable<string>;
-  audienceInput: Writable<string>;
-  messageDraft: Writable<string>;
-  sentMessage: Writable<string>;
-}
+  /** Audience within conversation shown for review. */
+  audienceInput: Default<string, "">;
 
-export interface TrustedConversationSendSurfaceOutput {
-  [NAME]: string;
-  [UI]: VNode;
-  sentMessage: TrustedActionWrite<
-    string,
+  /** Message shown for review. */
+  messageDraft: Default<string, "">;
+
+  /** Snapshot committed by `sendMessage`. */
+  sentMessage: TrustedActionWriteWithIntegrity<
+    Default<string, "">,
     typeof commitTrustedConversationSend,
     typeof CONVERSATION_SEND_ACTION,
-    typeof TRUSTED_CONVERSATION_SEND_SURFACE
+    typeof TRUSTED_CONVERSATION_SEND_SURFACE,
+    [typeof TRUSTED_CONVERSATION_SEND_SURFACE]
   >;
-  sendMessage: Stream<void>;
-}
+};
 
-export const TrustedConversationSendSurface = pattern<
-  TrustedConversationSendSurfaceInput,
-  TrustedConversationSendSurfaceOutput
->(({ conversationTitle, audienceInput, messageDraft, sentMessage }) => {
-  const sendMessage = commitTrustedConversationSend({
-    conversationTitle,
-    audienceInput,
-    messageDraft,
-    sentMessage,
-  });
-
-  return {
-    [NAME]: computed(() => "Trusted Conversation Send Surface"),
-    [UI]: (
-      <cf-card
-        id="trusted-conversation-send-surface"
-        data-ui-pattern={TRUSTED_CONVERSATION_SEND_SURFACE}
-        data-ui-event-integrity={TRUSTED_CONVERSATION_SEND_SURFACE}
-      >
-        <cf-vstack slot="content" gap="3">
-          <cf-heading level={3}>Trusted conversation send</cf-heading>
-          <cf-card data-ui-disclosure-kind="trusted-conversation-send-disclosure">
-            <cf-vstack slot="content" gap="1">
-              <cf-label>
-                Send a message from within the current conversation context.
-              </cf-label>
-            </cf-vstack>
-          </cf-card>
-          <cf-vgroup gap="sm">
-            <cf-label for="trusted-conversation-title">
-              Conversation title
-            </cf-label>
-            <cf-input
-              id="trusted-conversation-title"
-              $value={conversationTitle}
-              placeholder="Project sync"
-            />
-          </cf-vgroup>
-          <cf-vgroup gap="sm">
-            <cf-label for="trusted-conversation-audience">
-              Audience within conversation
-            </cf-label>
-            <cf-input
-              id="trusted-conversation-audience"
-              $value={audienceInput}
-              placeholder="team thread"
-            />
-          </cf-vgroup>
-          <cf-vgroup gap="sm">
-            <cf-label for="trusted-conversation-message">Message</cf-label>
-            <cf-textarea
-              id="trusted-conversation-message"
-              $value={messageDraft}
-              rows={3}
-            />
-          </cf-vgroup>
-          <cf-button
-            data-ui-action={CONVERSATION_SEND_ACTION}
-            onClick={sendMessage}
-          >
-            Send in conversation
-          </cf-button>
-          <cf-card>
-            <cf-vstack slot="content" gap="2">
-              <cf-label>Sent message</cf-label>
-              <div id="trusted-conversation-sent">{sentMessage}</div>
-            </cf-vstack>
-          </cf-card>
-        </cf-vstack>
-      </cf-card>
-    ),
-    sentMessage,
-    sendMessage,
-  };
+const editConversationTitle = handler<
+  { value: string },
+  TrustedConversationSendSurfaceInput
+>((e, s) => {
+  s.conversationTitle = e.value;
 });
+
+const editAudienceInput = handler<
+  { value: string },
+  TrustedConversationSendSurfaceInput
+>((e, s) => {
+  s.audienceInput = e.value;
+});
+
+const editMessageDraft = handler<
+  { value: string },
+  TrustedConversationSendSurfaceInput
+>((e, s) => {
+  s.messageDraft = e.value;
+});
+
+/** Addresses the message within the selected conversation. */
+export const commitTrustedConversationSend: (
+  state: TrustedConversationSendSurfaceInput,
+) => Verb<Click> = handler<Click, TrustedConversationSendSurfaceInput>(
+  (_, s) => {
+    const titleInput = s.conversationTitle.trim();
+    const title = titleInput === "" ? "conversation" : titleInput;
+    const audienceInput = s.audienceInput.trim();
+    const audience = audienceInput === "" ? "thread" : audienceInput;
+    const message = s.messageDraft.trim();
+    s.sentMessage = message !== ""
+      ? `Sent in ${title} to ${audience}: ${message}`
+      : "";
+  },
+);
+
+/** Renders the disclosure and controls for Trusted Conversation Send Surface. */
+export const TrustedConversationSendSurface = pattern((
+  s: PatternState<TrustedConversationSendSurfaceInput>,
+) => ({
+  name: "Trusted Conversation Send Surface",
+  sendMessage: commitTrustedConversationSend(s),
+  sentMessage: s.sentMessage,
+  [UI]: (
+    <cf-card id="trusted-conversation-send-surface">
+      <cf-vstack slot="content" gap="3">
+        <h3>Trusted conversation send</h3>
+        <cf-card className="trusted-conversation-send-disclosure">
+          <cf-vstack slot="content" gap="1">
+            <span>
+              Send a message from within the current conversation context.
+            </span>
+          </cf-vstack>
+        </cf-card>
+        <label>
+          <span>
+            Conversation title
+          </span>
+          <input
+            id="trusted-conversation-title"
+            aria-label="Conversation title"
+            value={s.conversationTitle}
+            onChange={editConversationTitle(s)}
+            placeholder="Project sync"
+          />
+        </label>
+        <label>
+          <span>
+            Audience within conversation
+          </span>
+          <input
+            id="trusted-conversation-audience"
+            aria-label="Audience within conversation"
+            value={s.audienceInput}
+            onChange={editAudienceInput(s)}
+            placeholder="team thread"
+          />
+        </label>
+        <label>
+          <span>Message</span>
+          <textarea
+            id="trusted-conversation-message"
+            aria-label="Message"
+            value={s.messageDraft}
+            onChange={editMessageDraft(s)}
+            rows={3}
+          />
+        </label>
+        <cf-button onClick={commitTrustedConversationSend(s)}>
+          Send in conversation
+        </cf-button>
+        <cf-card>
+          <cf-vstack slot="content" gap="2">
+            <span>Sent message</span>
+            <div id="trusted-conversation-sent">{s.sentMessage}</div>
+          </cf-vstack>
+        </cf-card>
+      </cf-vstack>
+    </cf-card>
+  ),
+}));

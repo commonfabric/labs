@@ -1,5 +1,21 @@
 /** Creates deterministic room history for FabriChat scale fixtures. */
 
+import { join, resolve } from "@std/path";
+
+import { sha256 } from "@commonfabric/content-hash";
+import { rows } from "@commonfabric/pattern-language/fidelity/fabrichat";
+
+import { run } from "../integration/browser.ts";
+import { receive } from "../integration/directory.ts";
+import {
+  decodeSpaceMessage,
+  encodeSpaceMessage,
+  type EventMessage,
+  FrameWriter,
+  type Positions,
+  spaceArguments,
+} from "../src/protocol/mod.ts";
+import type { Demo } from "./bench-fixtures.ts";
 import type { SeedRow } from "./bench-install.ts";
 
 // The runtime caps materialized arrays at 4,096 elements. Keep the
@@ -38,4 +54,133 @@ export function messages(size: number) {
     });
   }
   return data;
+}
+
+/** Shared history only. A room and the participants' Homes are separate signed spaces. */
+export function roomRows(history: boolean): SeedRow[] {
+  return rows.filter((row) =>
+    row.relation !== "rooms" &&
+    (history || !["messages", "bodies"].includes(row.relation))
+  ).map((row) => ({
+    ...row,
+    // Historical cards retain their previews. A provider fixture's row
+    // ID cannot name an installed instance in this new directory.
+    fields: row.relation === "cards"
+      ? { ...row.fields, item: undefined }
+      : row.fields,
+    singleton: false,
+  }));
+}
+
+/** Obtains one CLIENT-90 challenge for each send on this mounted fixture. */
+export async function reviewSend(
+  demo: Pick<Demo, "space" | "chat" | "root" | "signers">,
+  socket: WebSocket,
+  user: number,
+  positions: Positions,
+  requestId: number,
+) {
+  const { root, chat, space, signers } = demo;
+  if (!chat) throw new Error("Expected an endorsed room");
+  const { instanceId: instance, planHash } = root;
+  const { send: { verb, template, action }, session, draft, rows, holes } =
+    chat;
+  const response = receive(socket);
+  socket.send(
+    encodeSpaceMessage({
+      kind: "review",
+      requestId,
+      space,
+      instance,
+      verbId: verb,
+      action: {
+        owningRow: instance,
+        templateHash: template,
+        actionNode: Number(action),
+        positions,
+      },
+    }),
+  );
+  const challenge = decodeSpaceMessage(await response);
+  if (challenge.kind !== "nonce" || challenge.requestId !== requestId) {
+    throw new Error("Missing room send challenge");
+  }
+  const encoder = new TextEncoder();
+  const disclosure = sha256(
+    encoder.encode(JSON.stringify([[String(holes[0]), "Design studio"]])),
+  ).toHex();
+  const payload = JSON.stringify({
+    plan_hash: planHash,
+    template_hash: template,
+    action_node: action,
+    instance,
+    owning_row: instance,
+    positions: {
+      space: Number(positions.space),
+      user: positions.user === undefined ? undefined : Number(positions.user),
+    },
+    disclosed_digest: disclosure,
+    user_inputs: {},
+    nonce: challenge.nonce,
+    gesture_time: Date.now(),
+  });
+  const signature = signers.keys[user].sign(
+    encoder.encode("cf-gesture\n" + payload),
+  );
+  const evidence = encoder.encode(
+    JSON.stringify({ payload, signature: Array.from(signature) }),
+  );
+  return (body: string): EventMessage => {
+    const writer = new FrameWriter("payload");
+    writer.u32(1);
+    writer.u8(10);
+    writer.u32(session);
+    writer.bytes(Uint8Array.fromHex(rows[user]));
+    writer.u32(draft);
+    writer.u8(4);
+    writer.text(body);
+    return {
+      kind: "event",
+      space,
+      instance,
+      planHash,
+      handler: verb,
+      arguments: spaceArguments(
+        new Map([[0, { kind: "bool", value: false }], [1, {
+          kind: "bool",
+          value: false,
+        }]]),
+      ),
+      sessionValues: writer.finish(),
+      evidence,
+      clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+      createdAtMs: Date.now(),
+      dependencies: [],
+    };
+  };
+}
+
+/** Keeps the room and its FabriFile dependency in the same source tree. */
+export async function roomEntry(dir: string, count: number) {
+  const source = resolve(import.meta.dirname!, "../../../patterns/system");
+  if (count === 30) return join(source, "fabrichat/main.tsx");
+  const system = join(dir, "patterns/system");
+  await Deno.mkdir(system, { recursive: true });
+  await run("cp", [
+    "-R",
+    join(source, "fabrichat"),
+    join(source, "fabrifile"),
+    system,
+  ]);
+  const path = join(system, "fabrichat/rows.tsx");
+  const text = await Deno.readTextFile(path);
+  const setting = "count: PerSession<Default<number, 30>>";
+  if (!text.includes(setting)) {
+    throw new Error("Unexpected chat window declaration");
+  }
+  await Deno.writeTextFile(
+    path,
+    text.replace(setting, setting.replace("30", String(count))),
+  );
+  return join(system, "fabrichat/main.tsx");
 }

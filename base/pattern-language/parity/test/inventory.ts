@@ -3,7 +3,7 @@
 // deno-lint-ignore no-external-import -- Use the workspace compiler to read test registrations without running them.
 import ts from "npm:typescript@6.0.3";
 
-const root = new URL("../../../../patterns/", import.meta.url);
+const root = new URL("../../../../patterns-legacy/", import.meta.url);
 
 /** Pattern runner fixtures register once per file. BDD suites register each case. */
 export function originals(path: string): string[] {

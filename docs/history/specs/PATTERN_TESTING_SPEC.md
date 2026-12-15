@@ -240,12 +240,21 @@ The `cf test` runner processes the `[TESTS]` array **in order**:
      `ok` is true, any other value passes when it equals `true`. That read is
      the only one, so a value arriving later is a failure.
 2. Report pass/fail for each assertion
-3. Await cleanup before returning the results
+3. Fail the file if it has no steps, as below
+4. Await cleanup before returning the results
 
 The runner's own runtime runs an assertion only when its step demands it. With
 server execution on, the serving loop also derives the test pattern's values,
 so it runs each assertion before that step and again whenever what the
 assertion reads changes, and an error thrown there fails the file.
+
+A file that has no steps fails, and the runner says that it ran none: a pattern
+that returns its steps under a plain `tests` key, rather than `[TESTS]`, tests
+nothing. A file whose setup fails before its steps can be read fails the same
+way, beside the error that stopped it. `label` and `await` markers are not steps
+in this count, and a multi-user test fails only where none of its participants
+has a step. A file whose every step is marked `skip: true` was left out on
+purpose: the runner says that every step is skipped, and the file does not fail.
 
 ```
 ┌──────────────────────────────────────────────────────────────┐

@@ -8,7 +8,11 @@ import { expect } from "@std/expect";
 import { normalizeClause } from "@commonfabric/runner/cfc";
 
 import type { BrowsingAccess } from "../../src/browsing/access.ts";
-import type { RunBrowsingAgent } from "../../src/browsing/agents.ts";
+import {
+  consentChoicesOf,
+  NO_CONSENT,
+  type RunBrowsingAgent,
+} from "../../src/browsing/agents.ts";
 import { MemoryScopeRecord } from "../../src/browsing/scope-record.ts";
 import {
   BrowsingSessions,
@@ -42,7 +46,11 @@ const passing: RunBrowsingAgent = (spec) =>
   Promise.resolve({
     id: "run-child",
     status: "answered",
-    value: spec.role === "checker" ? spec.checker === "goal" : true,
+    value: spec.role === "checker"
+      ? spec.checker === "goal"
+      : spec.role === "consent-checker"
+      ? consentChoicesOf(spec.consent)[0].name
+      : true,
     confidentiality: [],
   });
 
@@ -241,7 +249,7 @@ describe("browser-sessions", () => {
         ? Promise.resolve({
           id: "run-consent",
           status: "answered",
-          value: false,
+          value: NO_CONSENT,
           confidentiality: [],
         })
         : passing(spec);

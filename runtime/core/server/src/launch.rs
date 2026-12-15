@@ -68,7 +68,7 @@ struct Config {
 }
 
 fn setting(name: &str) -> HostResult<Option<String>> {
-    match env::var(format!("CF_ROW_{name}")) {
+    match env::var(format!("CF_{name}")) {
         Ok(s) => Ok(Some(s)),
         Err(env::VarError::NotPresent) => Ok(None),
         Err(e) => Err(e.into()),
@@ -77,7 +77,7 @@ fn setting(name: &str) -> HostResult<Option<String>> {
 
 fn json_setting<T: DeserializeOwned>(name: &str) -> HostResult<Option<T>> {
     setting(name)?
-        .map(|s| serde_json::from_str(&s).map_err(|e| format!("Invalid CF_ROW_{name}: {e}").into()))
+        .map(|s| serde_json::from_str(&s).map_err(|e| format!("Invalid CF_{name}: {e}").into()))
         .transpose()
 }
 
@@ -97,7 +97,7 @@ impl Config {
         override_json!("REQUIRES", config.features.requires);
         config.features.validate()?;
         override_json!("DEV_ORIGINS", config.dev_origins);
-        if env::var_os("CF_ROW_CREATION_FILE").is_some() {
+        if env::var_os("CF_CREATION_FILE").is_some() {
             config.creation = None;
         }
         override_json!("CREATION", config.creation);
@@ -137,7 +137,7 @@ impl Config {
             config.dev_reload = match value.as_str() {
                 "true" | "1" => true,
                 "false" | "0" => false,
-                _ => return Err("Expected a boolean for CF_ROW_DEV_RELOAD".into()),
+                _ => return Err("Expected a boolean for CF_DEV_RELOAD".into()),
             };
         }
         config.server = setting("SERVER_DID")?.or(config.server);
@@ -152,7 +152,7 @@ fn local_address() -> SocketAddr {
 
 /// Resolves file settings against the deployment and overrides against the caller.
 fn location(base: &Path, name: &str, path: Option<PathBuf>) -> Option<PathBuf> {
-    env::var_os(format!("CF_ROW_{name}"))
+    env::var_os(format!("CF_{name}"))
         .map(PathBuf::from)
         .or_else(|| path.map(|p| base.join(p)))
 }
@@ -185,7 +185,7 @@ pub async fn serve(
         dir
     };
     let seed = location(base, "SIGNING_SEED_FILE", config.signing_seed_file)
-        .ok_or("CF_ROW_SIGNING_SEED_FILE is required")?;
+        .ok_or("CF_SIGNING_SEED_FILE is required")?;
     let mut settings = SessionConfig {
         authority: config.authority,
         features: config.features,

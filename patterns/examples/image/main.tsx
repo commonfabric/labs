@@ -1,68 +1,51 @@
-/**
- * Displays an image from a URL with an optional caption beneath it, using
- * the caption as the piece's name. It is a minimal example of a pattern that
- * takes `url` and `caption` inputs and conditionally renders with `ifElse`.
- */
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** Displays a shared image with an optional caption. */
+
 import {
-  computed,
   type Default,
-  ifElse,
-  NAME,
   pattern,
+  type PatternState,
   UI,
-  type VNode,
-} from "commonfabric";
+} from "@commonfabric/pattern-language";
 
-type ImageInput = {
-  url: string | Default<"">;
-  caption: string | Default<"">;
-};
+/** Source and description of the image. */
+interface ImageInput {
+  /** Address loaded by the image element. */
+  url: Default<string, "">;
 
-export type ImageOutput = {
-  [NAME]: string;
-  [UI]: VNode;
-  url: string;
-  caption: string;
-};
+  /** Optional text beneath the image. */
+  caption: Default<string, "">;
+}
 
-export default pattern<ImageInput, ImageOutput>(({ url, caption }) => {
-  const hasCaption = computed(() => !!caption);
-  const displayName = computed(() => caption || "Image");
-
+/** Uses the caption for the piece name and alternative text when present. */
+export const Image = pattern((s: PatternState<ImageInput>) => {
+  const alt = s.caption === "" ? "Image" : s.caption;
+  const hasCaption = s.caption !== "";
   return {
-    [NAME]: displayName,
+    name: alt,
+    url: s.url,
+    caption: s.caption,
+    alt,
+    hasCaption,
     [UI]: (
-      <cf-screen>
-        <cf-vstack gap="2" style={{ alignItems: "center" }}>
-          <img
-            src={url}
-            alt={caption || "Image"}
-            style={{
-              maxWidth: "100%",
-              width: "100%",
-              height: "auto",
-              borderRadius: "8px",
-              objectFit: "contain",
-            }}
-          />
-          {ifElse(
-            hasCaption,
-            <div
-              style={{
-                fontSize: "14px",
-                color: "var(--cf-colors-gray-500)",
-                textAlign: "center",
-                padding: "4px 0",
-              }}
-            >
-              {caption}
-            </div>,
-            null,
-          )}
-        </cf-vstack>
-      </cf-screen>
+      <section style="display:grid;gap:0.5rem;justify-items:center">
+        <img
+          src={s.url}
+          alt={alt}
+          style="max-width:100%;width:100%;height:auto;border-radius:8px;object-fit:contain"
+        />
+        {hasCaption
+          ? (
+            <div style="font-size:14px;text-align:center;padding:4px 0;color:var(--cf-colors-gray-500)">
+              {s.caption}
+            </div>
+          )
+          : <></>}
+      </section>
     ),
-    url,
-    caption,
   };
 });
+
+export default Image;

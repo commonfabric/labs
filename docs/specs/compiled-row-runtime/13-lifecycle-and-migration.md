@@ -444,14 +444,14 @@ and a case that shows it:
   report its changes; run a pattern's tests (LIFE-78 to LIFE-82). A live
   document describes each command, including the following launch commands.
 
-  - `cf-row init` provisions the deployment seed, configuration and creation
+  - `cf init` provisions the deployment seed, configuration and creation
     policy once, before the server starts.
-  - `cf-row serve` starts that deployment. It refuses to start without its
+  - `cf serve` starts that deployment. It refuses to start without its
     signing key and creates no home (CONN-23, SERVER-56).
-  - `cf-row dev` starts a loopback deployment, sets up the developer's key
+  - `cf dev` starts a loopback deployment, sets up the developer's key
     and home if needed, and prints the address and key path. The checkout
-    wrapper `bin/cf-row dev` builds stale inputs before launch (D43).
-  - `cf-row home setup ENTRY` acts as the person on a session. It compiles
+    wrapper `bin/cf dev` builds stale inputs before launch (D43).
+  - `cf home setup ENTRY` acts as the person on a session. It compiles
     the entry to identify the lineage, creates the home with that lineage
     in its genesis, saves the bundle and instantiates the root.
 
