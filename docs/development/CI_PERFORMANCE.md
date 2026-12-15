@@ -444,17 +444,9 @@ Among the serial CLI tests, and why each is serial:
   `test/wish-command.serial.test.ts` set an environment variable that the test
   process itself then reads, so another file setting the same name would
   decide what they read.
-- Every `test/view-commitmsg-*.serial.test.ts` file is serial because some
-  tests in the family install Git shims by changing process environment.
 - `test/json-command.serial.test.ts` and
   `test/runtime-creation.serial.test.ts` replace globals — the console methods
   and runtime prototype methods.
-- `test/view-mod-gate.serial.test.ts` changes into a removed directory to test
-  the missing-current-directory fallback.
-- `test/view-pager-pty.serial.test.ts` drives a real pseudo-terminal, spawning
-  a full CLI child per test. Keystrokes are gated on observed child output
-  rather than on timing, so contention slows it but does not flake it; it is
-  serial to avoid stacking those children on top of the parallel files.
 
 A serial CLI test file is named `*.serial.test.ts`. The package's `deno-test`
 task passes `tasks/run-test-batches.ts` a `--serial` option naming that pattern,

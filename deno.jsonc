@@ -217,9 +217,6 @@
       // Attached data files travel byte-for-byte and their bytes are asserted
       // on; formatting them would rewrite the thing under test.
       "runtime/cli/integration/pattern/data/",
-      // Language fixtures reproduce files from the surveyed repositories, and
-      // the viewer is tested on those bytes.
-      "runtime/cli/test/fixtures/view-language/",
       // Generated, and its bytes are compared with what generates it.
       "base/data-model/test/fixtures/fvj1-conformance.json",
       "base/data-model/test/fixtures/hash-conformance.json",

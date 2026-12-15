@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import { join } from "@std/path";
-import { CSI, stripAnsi } from "@commonfabric/cli/view/ansi";
+import { CSI, stripAnsi } from "@commonfabric/cli/tui/ansi";
 import { urlToAppView } from "@commonfabric/navigation";
 import { taggedHashStringOf } from "@commonfabric/data-model";
 import {

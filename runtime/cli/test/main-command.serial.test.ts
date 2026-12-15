@@ -369,7 +369,7 @@ describe("main command", () => {
           const commandNames = main.getCommands().map((command) =>
             command.getName()
           );
-          expect(commandNames).toContain("view");
+          expect(commandNames).not.toContain("view");
           // A command that is not registered is invisible: `cf ingest` would
           // simply not exist, with no error anywhere to say why.
           expect(commandNames).toContain("ingest");

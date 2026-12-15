@@ -1295,7 +1295,6 @@ const ARGUMENT_PROVIDERS: Readonly<Record<string, Provider>> = {
   "piece setsrc:main": patternFiles,
   "check:files": patternFiles,
   "test:paths": patternFiles,
-  "view:file": () => Promise.resolve(directive({ kind: "files" })),
   "exec:mountedFile": () => Promise.resolve(directive({ kind: "files" })),
   "id did:keypath": () =>
     Promise.resolve(directive({ kind: "files", glob: "*.key" })),

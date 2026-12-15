@@ -314,7 +314,6 @@ const DIRECTIVE_CASES: Array<[string, string, string | undefined]> = [
   ["cf piece new --datafile ", "files", undefined],
   ["cf piece new --version-entry ", "files", "*.tsx"],
   ["cf piece new --input-file ", "files", undefined],
-  ["cf view ", "files", undefined],
   ["cf exec ", "files", undefined],
   ["cf profile set-picture x0 ", "files", undefined],
   ["cf profile get-picture x0 ", "files", undefined],

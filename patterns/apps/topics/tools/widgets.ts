@@ -1,14 +1,14 @@
 /**
  * The parts a Turbo Vision style terminal view is built from, drawn onto a
- * {@link Canvas} in `cf view`'s palette: a menu bar and its pull-down menus,
+ * {@link Canvas} in the CLI TUI palette: a menu bar and its pull-down menus,
  * windows framed in double lines when active and single lines when not,
  * each with a zoom icon and a scroll bar, dialogs with drop shadows, green
  * buttons, and a status line of the keys that matter. Every part a person
  * can click carries the command `C` clicking it runs.
  */
 
-import type { Style } from "@commonfabric/cli/view/ansi";
-import { palette as C, ui } from "@commonfabric/cli/view/theme";
+import type { Style } from "@commonfabric/cli/tui/ansi";
+import { palette as C, ui } from "@commonfabric/cli/tui/theme";
 import { maxOf } from "@commonfabric/collections/math";
 
 import type { Canvas, Rect } from "./canvas.ts";
@@ -382,7 +382,7 @@ export function button<C>(
 ): number {
   const text = ` ${label} `;
   const width = columns(text);
-  // The letter that presses it is drawn as `cf view` draws a button's.
+  // The letter that presses it is drawn in the button hotkey style.
   const face = (fg: Style["fg"]) =>
     hotLabel(
       text,

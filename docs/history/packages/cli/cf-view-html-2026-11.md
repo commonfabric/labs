@@ -9,7 +9,7 @@ reason: "Point-in-time measurements of the shipped cf view HTML path with its em
 
 This report records what the `cf view` HTML language costs, measured against
 the operating maximums in the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md),
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md),
 and how well it covers the HTML files in the organization's repositories. It is
 also the nested-HTML measurement that the plan requires before Stage 5, and the
 evaluation of the HTML parsers that the UI package already pins.

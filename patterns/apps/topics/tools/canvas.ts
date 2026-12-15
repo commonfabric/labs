@@ -14,7 +14,7 @@ import {
   sgr,
   type Style,
   term,
-} from "@commonfabric/cli/view/ansi";
+} from "@commonfabric/cli/tui/ansi";
 
 import { charColumns, graphemes, linkable, mix, type Span } from "./text.ts";
 

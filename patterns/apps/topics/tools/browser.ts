@@ -17,13 +17,13 @@
  * session, and a {@link Host} makes writes and reaches the world outside.
  */
 
-import type { Style } from "@commonfabric/cli/view/ansi";
+import type { Style } from "@commonfabric/cli/tui/ansi";
 import {
   decodeKeys,
   type Key,
   type MouseButton,
-} from "@commonfabric/cli/view/keys";
-import { palette as C } from "@commonfabric/cli/view/theme";
+} from "@commonfabric/cli/tui/keys";
+import { palette as C } from "@commonfabric/cli/tui/theme";
 import {
   defaultDisplayFit,
   type LabelDisplayFit,

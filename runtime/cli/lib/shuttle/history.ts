@@ -20,7 +20,7 @@
  * own.
  */
 
-import type { EditBuffer } from "../view/editbuffer.ts";
+import type { EditBuffer } from "../tui/editbuffer.ts";
 
 /**
  * The lines one run typed, and where `up` and `down` currently stand among

@@ -9,8 +9,8 @@
  * parameter, so a case drives the whole of it with a key and a buffer.
  */
 
-import type { EditBuffer } from "../view/editbuffer.ts";
-import type { Key } from "../view/keys.ts";
+import type { EditBuffer } from "../tui/editbuffer.ts";
+import type { Key } from "../tui/keys.ts";
 import { type LineHistory, recall } from "./history.ts";
 import { holdsControlCharacter } from "./place.ts";
 
