@@ -1045,6 +1045,85 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
   ));
 
 describe("row-assets", () => {
+  it("lists a direct grant in Home once without sending a room event", () =>
+    withPatterns(async ({ page, install, writer, open }) => {
+      const room = await install("patterns/examples/counter/main.tsx", "root");
+      await writer(room);
+      const did = room.split("/")[3];
+      const events: string[] = [];
+      page.on("websocket", (socket) => {
+        socket.on("framesent", ({ payload }) => {
+          if (typeof payload !== "string" && payload[5] === 3) {
+            const event = decodeClientMessage(new Uint8Array(payload));
+            if (event.kind === "event") events.push(event.space);
+          }
+        });
+      });
+      await open(room);
+      const counter = page.getByRole("heading", { name: "Simple Counter" });
+      await counter.waitFor();
+      const listing = page.locator("aside").getByRole("link", {
+        name: did,
+        exact: true,
+      });
+      expect(await listing.count()).toBe(1);
+      expect(await page.locator("aside").innerText()).toContain("· writer");
+      expect(events.length).toBeGreaterThan(0);
+      expect(events).not.toContain(spaceDigest(did));
+      events.length = 0;
+      await page.reload();
+      await counter.waitFor();
+      expect(await listing.count()).toBe(1);
+      expect(events).toEqual([]);
+      await page.getByRole("link", { name: "Personal space" }).click();
+      await page.locator("main").getByRole("heading", { name: "My Spaces" })
+        .waitFor();
+      expect(
+        await page.locator("main").getByRole("button", {
+          name: did,
+          exact: true,
+        }).count(),
+      ).toBe(1);
+    }, true));
+
+  it("keeps a budget visible across reload and its notes private to their author", () =>
+    withPatterns(async ({ page, cli, install, open, writer, secondDevice }) => {
+      await cli("home", "setup", entry);
+      const address = await install(
+        "patterns/apps/budget-tracker/confidential.tsx",
+        "root",
+      );
+      await open(address);
+      await input(page, "Description").fill("Market");
+      await input(page, "Amount").fill("42.5");
+      await input(page, "Category").fill("Food");
+      await settled(page);
+      await page.getByRole("button", { name: "Add Expense" }).click();
+      await settled(page);
+      await page.getByText("Total Spent: $42.50").waitFor();
+      await input(page, "Budget category").fill("Food");
+      await input(page, "Monthly limit").fill("25");
+      await settled(page);
+      await page.getByRole("button", { name: "Set Budget", exact: true })
+        .click();
+      await settled(page);
+      const status = "Food: $42.50 / $25 (170%)";
+      await page.getByText(status).waitFor();
+      await page.reload();
+      await page.getByText(status).waitFor();
+      expect(await page.locator("main").innerText()).toContain("Market");
+      await writer(address);
+      const other = await secondDevice(address);
+      await other.getByText(status).waitFor();
+      expect(await other.locator("main").innerText()).not.toContain("Market");
+      await page.getByRole("button", { name: "Remove expense 1" }).click();
+      await settled(page);
+      await other.getByText("Total Spent: $0.00").waitFor();
+      await page.getByRole("button", { name: "Remove budget Food" }).click();
+      await settled(page);
+      await page.getByText("Budgets (0)").waitFor();
+    }));
+
   it("files the full title at zero key delay in a rootless Topics instance", () =>
     withPatterns(async ({ page, cli, open }) => {
       const { address } = await cli("create");
