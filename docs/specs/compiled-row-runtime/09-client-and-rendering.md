@@ -615,6 +615,42 @@ recomputing the disclosure set is a row in
 - **CLIENT-73.** An action whose policy requires it is confirmed in a surface
   the shell draws outside any pattern's box. A guest frame cannot appear
   inside it.
+- **CLIENT-93.** The component library has one control by which a
+  pattern's view asks the person to make a space or to change one,
+  `cf-space-act`. Its `act` is one of five:
+
+  | Act | The view proposes | The shell sends |
+  | --- | --- | --- |
+  | `create` | A pattern reference for the root, a value for each input the reference leaves unbound, and subjects with their roles | The run of [SHARE-24](23-sharing-and-invitations.md#product-protocols) |
+  | `grant` | A subject and a role | `grant` |
+  | `revoke` | A subject | `revoke` |
+  | `leave` | Nothing | `leave`, and the steps of [SHARE-21](23-sharing-and-invitations.md#product-protocols) |
+  | `delete` | Nothing | `delete` |
+
+  Every act but `create` is on one space: the one the instance is in, or
+  the one that holds what a reference the view passes names. When the
+  person uses the control, the shell opens its own surface (CLIENT-73).
+  The surface shows the act, the space, every proposed argument, and
+  what [SPACE-18](21-spaces-and-membership.md#the-space-instance) adds.
+  What the view proposed is a value a hole was sent, and it proves
+  nothing. The events are the person's own: the shell builds them from
+  what its surface showed and produces the evidence of SPACE-25 for each
+  reviewed verb, each with its own nonce, and one act of the person on a
+  surface that showed several grants covers each of them. The control
+  does nothing in a session with an `acts-for` link, and nothing where
+  `me` shows a role that does not admit the act. A guest frame holds no
+  such control and opens no such surface. The shell then sends the
+  control's event to the verb it is bound to: for `create` a reference
+  to the new root and the subjects that were granted, for `grant` and
+  `revoke` the subject and the role, and for the others an event with
+  no argument. That event is a step of a run (SHARE-18) and is sent
+  once. Where the act ends the person's role in the space that holds the
+  pattern's instance, the step comes before the act, and in every other
+  case after it. The event's arguments are arguments a client supplied
+  (LANG-32) and prove nothing about what was granted, so a roster verb
+  that only an owner may send declares that (SHARE-23). No handler, rule,
+  effect, or tool sends `create` or a reviewed verb of a space instance
+  (SPACE-4, SPACE-18). The name is a placeholder.
 
 What a server cannot establish is stated to policy as a lower assurance
 level: that the values were drawn as specified, that nothing covered them,
@@ -854,6 +890,18 @@ process, with the registered `cf-*` components.
   it sent hold no location with a token or a hash. A stored HTML file
   and a stored picture that holds a script, shown as an image and
   offered as a download, run no script in the shell's origin.
+- **T-CLIENT-27. The space control.** A view proposes a `grant` of
+  `writer` to one principal while its own elements name another. The
+  shell's surface shows the principal and the role proposed, and the
+  member relation gains that entry and no other. A `create` that
+  proposes three subjects is confirmed by one act, and each `grant`
+  carries evidence with its own nonce. The control opens no surface in a
+  session with an `acts-for` link, for a writer where the act needs an
+  owner, or from inside a guest frame. The control's event reaches its
+  verb once, after a `grant`, and before a `leave` of the space the
+  pattern's instance is in. A generated plan whose handler sends
+  `grant` an event has that event refused, because it carries no
+  evidence.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,

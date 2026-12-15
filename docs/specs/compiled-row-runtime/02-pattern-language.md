@@ -878,6 +878,25 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   the pattern chooses, as `files.push({ name, file })`. An image, an
   audio or a video element, and a download control take a `BlobRef`
   where they take a source. The spelling is a placeholder.
+- **LANG-125.** `myRole()` gives the reader's role in the space the
+  instance is in, and `myRole(ref)` gives the reader's role in the space
+  that holds the instance or the row `ref` names. Its type is
+  `"sender" | "reader" | "writer" | "owner"`. A view and a derived value
+  call it, and the reader is the viewer. It is a read of the `me` view of
+  that space's instance
+  ([SPACE-16](21-spaces-and-membership.md#the-space-instance)), so it
+  changes when the role does, and it is evaluated for each viewer as a
+  field of the user scope is. Through a reference into a space where the
+  viewer has no role it is unavailable as `refused` (XSPACE-56). The
+  value is confidential to the viewer, as the row of `me` it reads is
+  given to that principal alone. A call in a handler or in a rule is a
+  compile error. What a principal may send is the role its verb declares
+  ([SHARE-14, SHARE-23](23-sharing-and-invitations.md#sending-without-reading)),
+  and what a handler decides about a person it decides from `issuer` and
+  the pattern's own rows (LANG-30). No expression reads another
+  principal's role, the list of members, or whether a space was deleted
+  (SPACE-21, SPACE-23), and none makes a space or changes its members
+  (CLIENT-93). The spelling is a placeholder.
 - **LANG-64.** A pattern that returns a record built from its inputs, its
   stored fields, and its derived values exports each as an output. A reader
   of an output does not declare whether the field behind it is stored,
@@ -1395,6 +1414,15 @@ implementation plan sets out.
   diagnostic names the control that shows an identifier. In plain
   evaluation `principalOf` reads the labels the harness holds and gives
   the engine's results.
+- **T-LANG-26. The viewer's own role.** A room's view shows a control
+  where `myRole() === "owner"`. An owner and a writer who read one
+  instance are sent different values for it, and the writer's frame holds
+  nothing of the owner's. A grant that raises the writer to `owner` shows
+  the control on the connection that is open. A list of ten rooms in ten
+  spaces shows `myRole(room)` for each, and a room in a space where the
+  viewer has no role reads as `refused`, in equal bytes with a room whose
+  space was deleted. A call in a handler and one in a rule fail to
+  compile. In plain evaluation the harness states the viewer's role.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored

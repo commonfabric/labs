@@ -427,6 +427,7 @@ struct Function {
 enum Type {
     Bool, Number, Int, Decimal { scale: u8 }, String, Bytes,
     Principal, Time, Date, Opaque, Unit,
+    Blob,                              // a blob reference (EFFECT-56)
     Enum(Vec<String>),                 // a union of string literals
     Record(Vec<(FieldName, TypeId)>),
     Array(TypeId),

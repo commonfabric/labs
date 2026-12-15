@@ -279,7 +279,16 @@ struct MembershipChange {
   except through labels: a policy that names the space, and the acting
   principal's own role where a declared policy tests it. No pattern reads
   the list of members. A pattern that shows who is in a room keeps its own
-  rows for that, and those rows are data with the pattern's labels.
+  rows for that, and those rows are data with the pattern's labels. Two
+  things of the relation reach a pattern, each about one principal alone.
+  A view reads the viewer's own role
+  ([LANG-125](02-pattern-language.md)). A verb declares the least role
+  that may send it an event
+  ([SHARE-14, SHARE-23](23-sharing-and-invitations.md#sending-without-reading)).
+  A pattern's view asks the person to make a space or to change a
+  space's members through the space control, and the acts are the
+  person's own
+  ([CLIENT-93](09-client-and-rendering.md#trusted-actions)).
 
 ### The end of a space
 
@@ -440,7 +449,7 @@ built as this module proposes behind a marker that names the requirement.
 | Adding a member as a release | SPACE-18 requires a gesture that showed what the member will read | The specification says a new member reads existing data, and also that a wider audience is a new release judgment |
 | Evidence for a verb with no template | SPACE-25 signs the verb and its arguments, and counts a terminal's prompt as a surface | The specification defines a reviewed surface as a rendered tree and has no surface for an act of the system itself |
 | Removal | SPACE-15 applies it at the next check and rewrites no label | Not stated |
-| Who reads the member list | SPACE-16 gives it to owners, and each member its own role | Not stated |
+| Who reads the member list | SPACE-16 gives it to owners, and each member its own role. A pattern's view reads the viewer's own role and nothing else of the relation (LANG-125) | Not stated |
 | A deleted space | SPACE-23 makes it equal to a missing one for every principal | Not stated |
 | A home space's members | SPACE-13 fixes its owner and admits no reader or writer | The specification says a personal space has fixed membership and also that it can be converted |
 
