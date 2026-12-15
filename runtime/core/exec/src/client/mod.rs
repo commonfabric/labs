@@ -1026,6 +1026,19 @@ impl BrowserCore {
                 &mut observed,
             )?
         };
+        // Only the server knows the signing key behind the issuer. A verb
+        // reference still needs its captures to route the call.
+        let remote = match &target {
+            Target::Handler(id, _)
+                if verified.handlers[id]
+                    .effects
+                    .context
+                    .contains(&ContextValue::SessionKey) =>
+            {
+                Some(*id)
+            }
+            _ => remote,
+        };
         let mut args = vec![Datum::new(
             Value::Record(fields.clone()),
             self.labels.public(),

@@ -2,6 +2,7 @@
 
 mod harness;
 pub use harness::Harness;
+pub(crate) use harness::RequestWrite;
 pub mod http;
 pub mod model;
 

@@ -131,6 +131,7 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 /// During merge the sequencer owns the main writer. Only branch reads
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
+    request: Option<crate::connectors::RequestWrite>,
     live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
     reader: &'a std::cell::RefCell<commonfabric_core_store::binding::Reader>,
@@ -206,6 +207,7 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            request: None,
             live: Some(self),
             core: Some(&self.core),
             reader: &self.reader,
@@ -449,6 +451,16 @@ impl Execution<'_> {
                                 borrowed.insert(relation);
                                 collection = Some(edge.instance);
                             }
+                        }
+                        // The bundled queue verbs select exactly one request by ID.
+                        if let Some(request) = &self.request {
+                            if request.row.relation == relation
+                                && collection.is_none()
+                                && let Some(row) = snapshot.get(key, request.row.id.as_bytes())?
+                            {
+                                collect(key, row);
+                            }
+                            continue;
                         }
                         for mut row in snapshot.scan_relation(key)? {
                             if let Some(source) = collection {

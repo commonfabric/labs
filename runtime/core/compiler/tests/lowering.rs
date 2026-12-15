@@ -3926,7 +3926,13 @@ fn session_local_needs_only_session_state_and_no_server_authority() {
         )
         .replace("VALUE", "1");
     assert_eq!(prediction(&private), Prediction::SessionLocal);
-    for value in ["ctx.time", "ctx.random()", "s.saved", "s.mine"] {
+    for value in [
+        "ctx.time",
+        "ctx.random()",
+        "ctx.sessionKey === ctx.issuer ? 1 : 0",
+        "s.saved",
+        "s.mine",
+    ] {
         assert_ne!(
             prediction(&source.replace("VALUE", value)),
             Prediction::SessionLocal,

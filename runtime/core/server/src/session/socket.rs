@@ -152,11 +152,6 @@ fn authenticate(
     if std::time::Instant::now() >= challenge.expires {
         return Err(invalid());
     }
-    // Capture the exact key and chain that deployment.open authenticates.
-    // A represented device can sign with a key distinct from the principal.
-    let session_signing_key = crate::auth::parse_did(&open.signing_key)
-        .ok_or_else(invalid)?
-        .digest();
     let (lease, welcome) =
         auth.deployment
             .open(&challenge.nonce, authority, open, route.reads_for)?;
@@ -164,7 +159,7 @@ fn authenticate(
     let acts_for = verified.acts_for();
     let session = SpaceSession {
         principal: verified.access_principal(),
-        session_signing_key,
+        session_signing_key: verified.signer().digest(),
         acts_for,
     };
     Ok((lease, (session, verified, kind), welcome))

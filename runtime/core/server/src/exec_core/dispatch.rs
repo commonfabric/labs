@@ -490,8 +490,11 @@ impl Transaction<'_, '_> {
                     dictionary,
                 ))?
             };
-            let (session, _) =
+            let (mut session, _) =
                 checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+            if let Some(auth) = host.roots.sessions.get(&actor.id) {
+                session.bind_session_key(auth.signer().as_str().into());
+            }
             let world = &mut projection.world;
             let bindings = Default::default();
             let authority = Default::default();

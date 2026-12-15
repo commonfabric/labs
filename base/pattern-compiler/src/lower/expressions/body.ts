@@ -2103,6 +2103,8 @@ class Builder implements BodyScope {
     }
     const variant = name === "issuer"
       ? "Principal"
+      : name === "sessionKey"
+      ? "SessionKey"
       : name === "time" || name === "utcDay"
       ? "Time"
       : name === "random"
@@ -2119,7 +2121,9 @@ class Builder implements BodyScope {
     this.#contextUses.set(variant, value);
     const ambient = this.emit(
       { variant: "Context", value },
-      variant === "Random" ? this.#number() : this.#type({ variant }),
+      variant === "Random" ? this.#number() : this.#type({
+        variant: variant === "SessionKey" ? "Principal" : variant,
+      }),
     );
     if (variant !== "Time") return ambient;
     const seconds = this.emit({

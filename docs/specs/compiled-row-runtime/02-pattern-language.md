@@ -408,7 +408,8 @@ ends.
   proves nothing. A handler takes no identity, no time, no sequence number,
   and no statement of the caller's clearance from it.
 - **LANG-33.** The context is supplied by the runtime: the acting principal
-  (`issuer` in the example), the event's time coarsened to one second, a
+  (`issuer` in the example), the authenticated signing key (`sessionKey`,
+  IDENT-4), the event's time coarsened to one second, a
   random source seeded once per event, and, for a sub-pattern applied per
   row, the owning row. A retry of an event sees the same context.
 - **LANG-34.** Attribution to a principal comes from the context or from a

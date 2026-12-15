@@ -823,12 +823,16 @@ impl<'a> Lower<'a, '_> {
                 }
                 Binding::ContextField(name) => {
                     let trace = Trace::from([self.influence(f, &name, s, None, true)]);
-                    if name == "issuer" {
+                    if matches!(name.as_str(), "issuer" | "sessionKey") {
                         let ty = self.ty(TypeDef::Principal);
                         return Ok(f.push(
                             ty,
                             Operation::Context {
-                                value: ContextValue::Principal,
+                                value: if name == "sessionKey" {
+                                    ContextValue::SessionKey
+                                } else {
+                                    ContextValue::Principal
+                                },
                             },
                             trace,
                         ));

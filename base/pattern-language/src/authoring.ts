@@ -152,6 +152,10 @@ export interface PatternContext {
 /** The replayable context supplied to a handler by the runtime. */
 export interface HandlerContext {
   readonly issuer: Principal;
+
+  /** The authenticated signing key, including when it acts for the issuer. */
+  readonly sessionKey: Principal;
+
   readonly time: number;
   readonly utcDay: number;
   /** Draws the next admitted random value in [0, 1). */

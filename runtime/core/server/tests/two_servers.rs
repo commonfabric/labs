@@ -1150,7 +1150,7 @@ fn client_node(root: &Path, key: Arc<SigningKey>) {
                     open.chain.push(delegation.encode().unwrap());
                 }
                 if let Ok(verified) =
-                    chain::verify_open(&open, &challenge, Some(&policy), client.now())
+                    chain::verify_open(&key, &open, &challenge, Some(&policy), client.now())
                 {
                     assert_eq!(
                         verified.principal(),

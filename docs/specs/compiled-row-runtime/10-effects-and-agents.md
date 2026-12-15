@@ -365,16 +365,18 @@ and the server treats its events as it treats any session's.
   outbox request and inserts it once by request ID in a local instance of
   the engine's `HarnessRequests` pattern. The row bears the sink's integrity.
   A prompt taken directly from a person's authenticated event keeps that
-  person's authorship. Generated text gains no such witness. Workers initiate
-  their own sessions (RUN-15) and subscribe to `requests`. One authorized
-  signing principal can `claim` a pending row or one whose lease has
-  expired. The handler records its authenticated issuer as `claimant`,
-  the claim time as `claimedAt` and the deadline as `leaseUntil`. Only the
-  claimant can `renew` before the deadline. Both verbs take an optional
-  positive `leaseMs` that defaults to 30,000 milliseconds. The handler
-  converts this duration to seconds for the runtime clock. Expiry admits
-  a new claim. Only the current claimant can `recordResult` on the claimed
-  row. Completion supplies the durable response to the original effect.
+  person's authorship. Generated text gains no such witness.
+  The row's `requester` is the outbox principal in both cases. Workers
+  follow `requests` in a session for the requester (RUN-15). A configured
+  signing key can `claim` a pending row or one whose lease has expired.
+  The handler records `sessionKey` as `claimant`, the claim time as
+  `claimedAt` and the deadline as `leaseUntil`. It appends the key and
+  time to `claimants` on each claim. Only that key can `renew` before
+  the deadline. Both verbs take a positive `leaseMs` that defaults to
+  30,000 milliseconds and must fit the connector's configured maximum
+  (300,000 by default). Only the current claimant can `recordResult`.
+  The response confidentiality bounds writes to the request (IDENT-26).
+  Completion supplies the durable response to the original effect.
   The server opens no connection to the harness.
 
 ### Results that are large

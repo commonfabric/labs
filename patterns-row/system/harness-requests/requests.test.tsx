@@ -9,7 +9,9 @@ export const race = test("serializes claims and completion", (t) => {
   const queue = HarnessRequests({
     requests: [{
       requestId: "r",
+      requester: first,
       prompt: "hello",
+      claimants: [],
       status: "pending",
       leaseUntil: 0,
       claimedAt: 0,
@@ -37,5 +39,10 @@ export const race = test("serializes claims and completion", (t) => {
     second.sends(queue.recordResult, { requestId: "r", result: "again" })
       .refused("handler"),
     first.sees(queue.requests, [{ status: "completed", result: "done" }]),
+    first.sees(queue.requests, (rows) =>
+      rows[0].claimants.length === 2 &&
+      rows[0].claimants[0].claimant === rows[0].requester &&
+      rows[0].claimants[1].claimant === rows[0].claimant &&
+      rows[0].claimants[0].at < rows[0].claimants[1].at),
   ];
 });

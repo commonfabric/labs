@@ -753,10 +753,7 @@ impl ExecSpaceCore {
         ))?;
         let bytes = commonfabric_core_abi::encode_frame_for(
             &delivery,
-            &crate::lifecycle::chain::projection(
-                host.roots.sessions.get(&actor.id),
-                &peer.session.principal,
-            ),
+            &host.roots.projection(actor, &peer.session.principal)?,
         )
         .ok_or("Invalid resume frame")?;
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {

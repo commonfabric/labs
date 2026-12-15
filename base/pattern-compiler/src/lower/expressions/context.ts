@@ -113,7 +113,14 @@ export interface ExpressionLowerContext {
   resolveIntegrity?(node: ts.CallExpression): PolicyId | undefined;
   resolveContext?(
     node: ts.Expression,
-  ): "issuer" | "viewer" | "time" | "utcDay" | "random" | undefined;
+  ):
+    | "issuer"
+    | "sessionKey"
+    | "viewer"
+    | "time"
+    | "utcDay"
+    | "random"
+    | undefined;
   /** Locked target layout of a kept maintenance query. */
   readonly keptLayout?: {
     rowType: TypeId;

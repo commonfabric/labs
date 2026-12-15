@@ -705,6 +705,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 ("HandlerContext", []) => T::record([
                     ("issuer", T::Principal),
+                    ("sessionKey", T::Principal),
                     ("time", T::Number),
                     ("utcDay", T::Number),
                     (

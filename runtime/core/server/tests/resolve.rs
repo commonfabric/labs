@@ -1001,7 +1001,7 @@ fn direct_reads_apply_the_verified_read_ceiling_even_to_an_owner() {
         client: None,
     };
     let config = SessionConfig::default();
-    let verified = verify_open(&open, b"scope", config.delegations.as_ref(), 1).unwrap();
+    let verified = verify_open(&key(99), &open, b"scope", config.delegations.as_ref(), 1).unwrap();
     let actor = verified.access_principal();
     store
         .set_member(Subject::Principal(actor), Some(Role::Owner))

@@ -756,8 +756,11 @@ impl BrowserBindings {
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(actor, plan, world);
-        let (session, viewer) =
+        let (mut session, viewer) =
             checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        if let Some(auth) = self.roots.sessions.get(&actor.id) {
+            session.bind_session_key(auth.signer().as_str().into());
+        }
         if rule.is_none() && message.handler == EDIT {
             let Some(submission) = Submission::decode(&message.arguments) else {
                 return decline(ReasonClass::Invalid);
@@ -1240,10 +1243,7 @@ impl BrowserBindings {
             .map_err(|error| Failure::new("first_views", error))?;
         let bytes = commonfabric_core_abi::encode_first_for(
             &checked_first,
-            &crate::lifecycle::chain::projection(
-                self.roots.sessions.get(&peer.actor.id),
-                &peer.session.principal,
-            ),
+            &self.roots.projection(peer.actor, &peer.session.principal)?,
         )
         .ok_or("Invalid first encoding")?;
         let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
@@ -1468,10 +1468,7 @@ impl BrowserBindings {
             .map_err(|error| Failure::new("check_views", error))?;
             let bytes = commonfabric_core_abi::encode_frame_for(
                 &delivery,
-                &crate::lifecycle::chain::projection(
-                    self.roots.sessions.get(&peer.actor.id),
-                    &peer.session.principal,
-                ),
+                &self.roots.projection(peer.actor, &peer.session.principal)?,
             )
             .ok_or("Invalid frame encoding")?;
             let ServerMessage::Frame(reply) = ServerMessage::decode(&bytes)? else {
@@ -2319,6 +2316,11 @@ impl ExecSpaceCore {
         self.receipts.policies.insert(target, policy);
     }
 
+    /// Provides the deployment key for standalone deliveries without a directory.
+    pub fn bind_deployment(&mut self, host: &commonfabric_core_identity::SigningKey) {
+        self.bindings.roots.standalone_redaction = Some(*host.redaction_key());
+    }
+
     pub(crate) fn authorities(
         &mut self,
     ) -> &mut BTreeMap<SessionId, crate::lifecycle::chain::Verified> {
@@ -2326,6 +2328,7 @@ impl ExecSpaceCore {
     }
 
     pub(crate) fn route_roots(&mut self, space: [u8; 32], roles: SpaceRoles, homes: roots::Homes) {
+        self.bindings.roots.standalone_redaction = None;
         self.bindings.roots.roles = roles;
         self.bindings.roots.space = space;
         self.bindings.roots.homes = homes;
