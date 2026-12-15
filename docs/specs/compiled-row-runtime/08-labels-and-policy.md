@@ -213,6 +213,21 @@ carried in the plan and stored in the `policies` table.
   and each effect of a function: each returned value, each write, each
   outbox entry, and each fault. For a query it carries them separately for
   values, membership, absence, order, and count.
+- **LABEL-101.** The proposed prompt check compares a `PromptSlotBound`
+  record with the host's independent capture. Source, kernel, surface,
+  subject, slot and value digests, optional event, snapshot and path,
+  and the source label all match exactly. The requested role is exactly
+  `direct-command`, `context`, or `quote`. Only the first can supply command
+  authority. The source fits the destination's confidentiality and the
+  reader's integrity floor. `PromptSlotInfluence` records one invocation,
+  grants no permission and does not survive a join.
+- **LABEL-102.** The proposed ingest check uses host measurements of
+  receipt time and the digest of the admitted bytes. It preserves the
+  host's confidentiality and adds the audience for a vouched channel or
+  a tool. It checks the channel and sender, pinned revision, or skill and
+  endpoint against independently authenticated metadata. A URL-only fetch
+  records the requested and final HTTP or HTTPS addresses and claims no
+  pin. Each receipt is an `ExternalIngest` witness bound to those bytes.
 
 ### Where checks run
 
@@ -830,6 +845,13 @@ requirements are changed to say so when this engine implements D13.
   returned for a root and a confidential child to each one's existence
   label. A viewer who may read only the root gets `NotFound` for the
   child, with no entry for it.
+- **T-LABEL-36. Prompt bindings.** Accept each role at its own slot. Refuse
+  a different role, missing capture, substituted metadata or label, weaker
+  destination and unmet integrity floor. Canonicalize duplicate influences
+  and drop even identical influences on a join.
+- **T-LABEL-37. Ingest origins.** Check channel, URL, pinned fetch and tool
+  receipts against the admitted bytes and audience. Refuse malformed
+  origins and unauthenticated claims. A URL receipt cannot satisfy a pin.
 
 ## Interfaces to other modules
 
@@ -976,6 +998,8 @@ proposed.
 | A strict read and a withheld row outside its window | Whether a strict read is refused for a withheld row that no window of the result would show is not stated, and the answer decides what a refusal reveals |
 | What each row mode reveals | §8.17 has to state, for each mode, what a less-cleared viewer learns and who may declare the mode on which data |
 | An atom the engine classifies differently from the registry | Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under LABEL-15, and the difference between the two runtimes is a finding under LABEL-18. |
+| Binding a prompt slot | LABEL-101 proposes the evidence that binds a role to one capture and the lifetime of its influence. The specification has to settle which fields and checks are required. |
+| Admission by origin | LABEL-102 extends the ingest row above. The confidentiality added by each origin and the distinct claims of URL and tool receipts need a ruling. |
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |
 | The acting principal of a sent event | CORE-102 runs an event one handler sends to another instance's verb as the principal of the event that caused it, with the sender's plan counted in its integrity. The specification has to say whose authority a sent event carries. |
 | The labels of a text field's version, its anchors, and presence in it | LABEL-95 gives an anchor's offset the join of its writer's label and the text field's label, gives the version the field's label, and releases carets only to sessions that may read the field. The specification has to state what a position in a labeled text reveals. |

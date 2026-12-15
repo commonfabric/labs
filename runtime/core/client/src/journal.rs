@@ -7,7 +7,8 @@ use std::{
 };
 
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_protocol::protocol::{ClientMessage, EventMessage, FrameMessage};
+use commonfabric_core_protocol::outcome::{self, Disposition};
+use commonfabric_core_protocol::protocol::{ClientMessage, EventMessage, FrameMessage, Outcome};
 use commonfabric_core_protocol::{
     outcome_query::{OutcomeQuery, Settled, SettledState},
     source::SourceMessage,
@@ -17,9 +18,35 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
-    Address, Client, Entity, Id, Json, Result, at, fixed, json, now, parse_lenient, space, usage,
-    values,
+    Address, Client, Entity, Id, Json, Label, Result, at, fixed, json, now, parse_lenient, space,
+    usage, values,
 };
+
+/// A verb response with the label of the observation the server released.
+/// Missing or withheld observations have no label, including on replay.
+#[derive(Debug, Default)]
+pub struct LabeledOutcome {
+    pub json: Json,
+    pub result_label: Option<Label>,
+    pub detail_label: Option<Label>,
+}
+
+impl LabeledOutcome {
+    fn from_receipt(json: Json, receipt: &outcome::Outcome) -> Self {
+        let mut reply = Self {
+            json,
+            ..Default::default()
+        };
+        if let Some(entry) = &receipt.observation {
+            match receipt.disposition {
+                Disposition::Committed { .. } => reply.result_label = Some(entry.label.clone()),
+                Disposition::Refused { .. } => reply.detail_label = Some(entry.label.clone()),
+                _ => {}
+            }
+        }
+        reply
+    }
+}
 
 #[derive(Clone)]
 pub struct Journal(pub PathBuf);
@@ -127,7 +154,7 @@ fn query_target(event: &EventMessage, branch: Option<u64>) -> Result<Id> {
 }
 
 impl Client {
-    pub(crate) async fn submit(
+    pub(crate) async fn submit_labeled(
         &mut self,
         id: Id,
         address: &Address,
@@ -135,7 +162,7 @@ impl Client {
         args: Json,
         bytes: Vec<u8>,
         reserved: bool,
-    ) -> Result<Json> {
+    ) -> Result<LabeledOutcome> {
         let entry = Entry {
             client_event_id: hex::encode(id),
             deployment: self.deployment.to_string(),
@@ -167,6 +194,11 @@ impl Client {
 
     /// Resends the original request, including its timestamp, branch and evidence.
     pub async fn replay(&mut self, id: Id) -> Result<Json> {
+        Ok(self.replay_labeled(id).await?.json)
+    }
+
+    /// Replays the journaled request and returns the newly released labels.
+    pub async fn replay_labeled(&mut self, id: Id) -> Result<LabeledOutcome> {
         let entry = self.entry(id)?;
         if now().saturating_sub(entry.timestamp) >= self.retry_window_ms {
             return Err(usage("Retry window elapsed").into());
@@ -177,6 +209,11 @@ impl Client {
 
     /// Queries a call from any session of its original principal.
     pub async fn outcome(&mut self, id: Id) -> Result<Json> {
+        Ok(self.outcome_labeled(id).await?.json)
+    }
+
+    /// Queries a journaled call with the labels released to this session.
+    pub async fn outcome_labeled(&mut self, id: Id) -> Result<LabeledOutcome> {
         let entry = self.entry(id)?;
         let Ok((ClientMessage::Event(event), _, branch)) =
             ClientMessage::decode_scoped(&hex::decode(&entry.request)?)
@@ -187,13 +224,23 @@ impl Client {
         };
         let address = parse_lenient(&entry.target, None)?;
         let mut result = self
-            .query(&address, query_target(&event, branch)?, id)
+            .query_labeled(&address, query_target(&event, branch)?, id)
             .await?;
-        self.record(&entry, &mut result)?;
+        self.record(&entry, &mut result.json)?;
         Ok(result)
     }
 
     pub async fn query(&mut self, address: &Address, target: Id, id: Id) -> Result<Json> {
+        Ok(self.query_labeled(address, target, id).await?.json)
+    }
+
+    /// Queries a known event target with its released observation label.
+    pub async fn query_labeled(
+        &mut self,
+        address: &Address,
+        target: Id,
+        id: Id,
+    ) -> Result<LabeledOutcome> {
         self.check_authority(address)?;
         let request = OutcomeQuery {
             request_id: 1,
@@ -215,17 +262,21 @@ impl Client {
         self.sequence(seq)?;
         let mut reply = match state {
             SettledState::Found(receipt) if receipt.event.as_deref() == Some(id.as_slice()) => {
-                values::receipt(&receipt, address)?
+                LabeledOutcome::from_receipt(values::receipt(&receipt, address)?, &receipt)
             }
             SettledState::Found(_) => return Err("Unexpected receipt ID".into()),
-            SettledState::Admitted => json!({"status":"admitted"}),
-            SettledState::NotRecorded { trimmed_before_ms } => {
-                json!({"status":"not-recorded","trimmed_before_ms":trimmed_before_ms})
-            }
+            SettledState::Admitted => LabeledOutcome {
+                json: json!({"status":"admitted"}),
+                ..Default::default()
+            },
+            SettledState::NotRecorded { trimmed_before_ms } => LabeledOutcome {
+                json: json!({"status":"not-recorded","trimmed_before_ms":trimmed_before_ms}),
+                ..Default::default()
+            },
         };
-        reply["client_event_id"] = json!(hex::encode(id));
-        reply["outcome_target"] = json!(hex::encode(target));
-        reply["address"] = json!(address.to_string());
+        reply.json["client_event_id"] = json!(hex::encode(id));
+        reply.json["outcome_target"] = json!(hex::encode(target));
+        reply.json["address"] = json!(address.to_string());
         Ok(reply)
     }
 
@@ -264,7 +315,7 @@ impl Client {
         Ok(())
     }
 
-    async fn transmit(&mut self, entry: &Entry, bytes: Vec<u8>) -> Result<Json> {
+    async fn transmit(&mut self, entry: &Entry, bytes: Vec<u8>) -> Result<LabeledOutcome> {
         let address = parse_lenient(&entry.target, None)?;
         let id = fixed::<32>(&entry.client_event_id)?;
         let event = match ClientMessage::decode_scoped(&bytes) {
@@ -326,13 +377,25 @@ impl Client {
                 .ok_or("Missing event reply")?;
             let mut result = values::outcome(&item.kind, &address)?;
             result["outcome_target"] = json!(hex::encode(query_target(&event, entry.branch)?));
-            result
-        } else if create {
-            self.created(&reply, &address)?
+            match &item.kind {
+                Outcome::Receipt(receipt) => LabeledOutcome::from_receipt(result, receipt),
+                _ => LabeledOutcome {
+                    json: result,
+                    ..Default::default()
+                },
+            }
         } else {
-            self.saved(&reply, id, false, &address)?
+            let json = if create {
+                self.created(&reply, &address)?
+            } else {
+                self.saved(&reply, id, false, &address)?
+            };
+            LabeledOutcome {
+                json,
+                ..Default::default()
+            }
         };
-        self.record(entry, &mut result)?;
+        self.record(entry, &mut result.json)?;
         Ok(result)
     }
 }

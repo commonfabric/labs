@@ -8,6 +8,7 @@ publish = false
 commonfabric-core-protocol = { path = "../protocol" }
 commonfabric-core-address = { path = "../address" }
 commonfabric-core-identity = { path = "../identity" }
+commonfabric-core-kernel = { path = "../kernel" }
 commonfabric-core-ir = { path = "../ir" }
 futures-util = "0.3"
 getrandom = "0.4"

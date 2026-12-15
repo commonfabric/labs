@@ -117,9 +117,12 @@ variants!(RuntimeEnvironment{
     1=>Confidential{tee,provider,image_hash,attestation},
     2=>Server{operator,image_hash,attestation}
 });
+// RULING-PENDING(LABEL-102) URL and tool receipts have distinct tags.
 variants!(ExternalIngest{
     0=>Channel{channel,audience,received_at,value_digest},
-    1=>Fetch{kind,pinned_source,received_at,value_digest}
+    1=>Fetch{kind,pinned_source,received_at,value_digest},
+    2=>UrlFetch{url,final_url,received_at,value_digest},
+    3=>Tool{skill,endpoint,audience,received_at,value_digest}
 });
 variants!(IntegrityPattern{
     0=>PolicyCertified{policy_id,enforcer},
@@ -152,6 +155,9 @@ impl Binary for Atom {
             2 => Self::DisplayableToUser(String::read(input)?),
             3 => Self::Expires(input.u64()?),
             4 => Self::Ttl(input.u64()?),
+            6 => Self::Redacted {
+                digest: input.fixed()?,
+            },
             5 => Self::Runtime {
                 environment: Binary::read(input)?,
             },
@@ -162,6 +168,10 @@ impl Binary for Atom {
         match self {
             Self::ModulePolicy(_) | Self::CustodySeal | Self::SpaceReader { .. } => {
                 Err(Error::Encoding)
+            }
+            Self::Redacted { digest } => {
+                out.byte(6)?;
+                out.bytes(digest)
             }
             Self::User(s) => {
                 out.byte(0)?;
@@ -214,7 +224,8 @@ impl Binary for IntegrityAtom {
     }
     fn write(&self, out: &mut Writer) -> Result<()> {
         match self {
-            Self::TransformedBy(_) => Err(Error::Encoding),
+            // RULING-PENDING(LABEL-101) Influence stays inside the trusted harness.
+            Self::PromptSlotInfluence(_) | Self::TransformedBy(_) => Err(Error::Encoding),
             Self::PolicyCertified {
                 policy_id,
                 enforcer,
@@ -247,6 +258,50 @@ impl Binary for IntegrityAtom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_influence_is_local_and_origin_receipts_round_trip() {
+        let influence = IntegrityAtom::PromptSlotInfluence(Box::new(PromptSlotInfluence {
+            role: PromptSlotRole::Quote,
+            kernel_name: "assistant".into(),
+            surface: "chat".into(),
+            subject: "ada".into(),
+            event_id: None,
+            slot_digest: [1; 32],
+            value_digest: [2; 32],
+            snapshot_digest: None,
+            target_path: None,
+        }));
+        assert!(matches!(
+            encode(&mut Writer::payload(), &influence),
+            Err(Error::Encoding)
+        ));
+        for origin in [
+            IngestOrigin::UrlFetch {
+                url: "http://a.example".into(),
+                final_url: "https://a.example".into(),
+            },
+            IngestOrigin::Tool {
+                skill: "calendar".into(),
+                endpoint: "https://a.example".into(),
+                audience: "ada".into(),
+            },
+        ] {
+            let stamp = IngestStamp {
+                authenticated_origin: Some(origin.clone()),
+                received_at: "2026-12-14T14:15:10Z".into(),
+                value_digest: [2; 32],
+                confidentiality: vec![],
+            };
+            let label = external_ingest_label(&origin, &stamp).unwrap();
+            let mut output = Writer::payload();
+            encode(&mut output, &label).unwrap();
+            assert_eq!(
+                decode::<Label>(&mut Reader::payload(&output.finish())).unwrap(),
+                label
+            );
+        }
+    }
 
     #[test]
     fn preserves_evidence_and_rejects_trailing_bytes() {
