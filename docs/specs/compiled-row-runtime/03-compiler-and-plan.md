@@ -82,7 +82,9 @@ modules declare, and a list of diagnostics.
   that compiles files reads them into a bundle first.
 - **PLAN-91.** A _bundle_ is what one compile reads: the source modules,
   each named by a _specifier_ and held as the bytes of its text, the
-  specifier of the entry module, and the lock. A specifier is a path
+  files that guest declarations name (PLAN-104), each named by a
+  specifier and held as its bytes, the specifier of the entry module, and
+  the lock. A specifier is a path
   relative to the bundle's root, with `/` between its segments and no
   segment that is `.` or `..`. The bundle holds every module the entry
   module reaches through imports, apart from the authoring module, and no
@@ -90,11 +92,12 @@ modules declare, and a list of diagnostics.
   authoring module, and to nothing else.
 - **PLAN-92.** A bundle has one canonical encoding, specified with the `ir`
   crate: the specifier of each module with the SHA-256 hash of the module's
-  bytes, sorted by the bytes of the specifiers, then the entry's specifier,
-  then the hash of the lock's bytes. A bundle's identity is the SHA-256
-  hash of that encoding. No byte of a module is changed when it enters a
-  bundle, so two texts that differ in a line ending or in a comment are
-  two modules.
+  bytes, sorted by the bytes of the specifiers, then the files in the
+  same form, a list that is empty where the bundle has none, then the
+  entry's specifier, then the hash of the lock's bytes. A bundle's
+  identity is the SHA-256 hash of that encoding. No byte of a module or
+  of a file is changed when it enters a bundle, so two texts that differ
+  in a line ending or in a comment are two modules.
 - **PLAN-93.** A third-party crate does two jobs in the compiler: it turns
   a module's text into a syntax tree, and it resolves lexical scopes. The
   types, the check, the lowering, and every rule of the language are the
@@ -103,7 +106,8 @@ modules declare, and a list of diagnostics.
   version changes when the pin does.
 - **PLAN-94.** Every size in a bundle is checked against a stated limit
   before the compiler allocates for it or parses it: the bytes of a module,
-  the bytes of the bundle, the number of modules, and the depth of nesting
+  the bytes of a file, the bytes of the bundle, the number of modules and
+  of files, and the depth of nesting
   in a module, which a scan of the module's tokens finds before the parser
   runs. The compiler counts its own work against a stated budget. A bundle
   over a limit, and a compile over its budget, end in an error of the
@@ -749,6 +753,27 @@ know about a plan without reading its body.
   field reads a room's entries. It rejects a presence field that has a write
   policy, an integrity requirement, or a type LANG-130 excludes, and an
   instruction that writes an entry other than the session's own.
+- **PLAN-104.** A guest declaration (LANG-133) adds its files to the bundle:
+  the document, the script, and every file under the assets directory, each
+  with its bytes unchanged. The compiler does not read a guest's code. It
+  checks that each file is in the bundle and within the limits of PLAN-94, and
+  that the document and the script are valid UTF-8. A tool that compiles files
+  reads the declared files into the bundle with the modules (PLAN-90), so a
+  check, a save, and a release carry a guest as its author built it, and no
+  step of the engine builds one. The template holds a _guest node_ for each
+  place a guest is placed. A guest node states each input with its type, each
+  verb with its event type and the bound handler or field reference its
+  attribute names (PLAN-97), each presence member with its field, whether
+  `self` and `participants` are given and with which fields, the version of
+  the bridge ([CLIENT-98](09-client-and-rendering.md#guest-frames)), and each
+  file with its specifier, its SHA-256 hash, its size, and its media type,
+  which a fixed table gives from the specifier's extension. A plan's hash
+  therefore covers a guest's code, and so do an endorsement of its template
+  (CLIENT-70) and a trust statement over the plan (PLAN-59). The verifier
+  rejects a guest node whose bindings do not have the types the node states,
+  whose verb binding is neither a bound handler nor a field reference, or
+  whose list names a file twice. The check of a pattern prints, for each guest
+  node, everything the guest is given and may send.
 - **PLAN-102.** An exported output whose value is a collection of rows is
   a view of those rows whether or not its expression ends in a `map`. An
   export of `rows.toSorted(compare).slice(a, b)`, or of a filter of a
@@ -1076,6 +1101,15 @@ rewrite of those patterns is.
   time and causes no panic. A build of the compiler with a wildcard arm
   added to a `match` over syntax kinds fails its lint.
 
+- **T-PLAN-26. Files in a bundle.** A bundle with a guest's document, script,
+  and three assets has one identity, and changing one byte of one asset
+  changes the identity, the guest node's hash for that file, and the plan's
+  hash. A bundle with no guest has the identity it has with an empty list of
+  files. A file over the limit and a bundle over the number of files end in
+  "Limit exceeded" before the compiler reads a module. Compiling a stored
+  bundle again gives the same guest node, byte for byte. Generated plans whose
+  guest node binds a verb to an unbound handler, states a type its binding
+  lacks, or names a file twice are each rejected by the verifier.
 - **T-PLAN-25. Declared indexes.** For each row of PLAN-101's table, a
   source that has the shape compiles to a plan that declares the index
   the row states and no other, and the plan's interface names each with

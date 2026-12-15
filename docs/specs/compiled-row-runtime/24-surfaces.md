@@ -175,7 +175,9 @@ the shell serves the same build and holds no key of the person.
 | Show other people's pointers, a drag in progress, and who has a view open | LANG-130, CLIENT-94, CLIENT-95, SERVER-59 | A pattern declares a presence field, each session publishes its own value with no transaction, and an entry is gone when its session is. |
 | Edit one text with other people | CLIENT-82, CLIENT-85 | An editor is sent edits with their versions and maps them over its own, and carets are presence that is never stored. |
 | Embed the shell in another application | IDENT-22, CONN-20 | The host serves a build it verified from the manifest, and it acts only through a delegation to a key it made. |
-| Run a pattern's guest frame | CLIENT-74, CLIENT-75, CLIENT-76 | The frame has no network access, reads the fields and views its pattern passes it, and writes by sending an event to a verb. |
+| Run a pattern's guest frame | CLIENT-74, CLIENT-75, CLIENT-98 to CLIENT-101 | The frame has no network access, is given one snapshot and then changes of the values and rows its contract names, and sends events to the verbs it was passed, each with an outcome. |
+| Tell a guest who is looking and who is in the space | LANG-135, CLIENT-103 | Each is given only where the pattern's contract asks for it, as profile records with an identifier that is stable for every viewer. |
+| Ship pictures, fonts, sounds, and WebAssembly with a guest | PLAN-104, CLIENT-104, CLIENT-105 | The files are bytes of the bundle, covered by the plan's hash, fetched by the client, and handed to the frame with no request leaving it. |
 | Tell a deleted space from one the person may not open | Not served | SPACE-23 and ADDR-15 return one refusal for both, to every principal. |
 | Let a pattern move the page to another instance, set its title, or open an outside location | Not served | No module states what a pattern may ask of the shell beyond drawing and events. |
 | Show the engine's counts, timings, and traces in the page | Not served | SERVER-40 and LABEL-34 keep them from every session, and an owner reads a plan's source with `source` (LIFE-72). |

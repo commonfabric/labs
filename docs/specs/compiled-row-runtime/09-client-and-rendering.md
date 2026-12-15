@@ -725,30 +725,203 @@ displayed.
 
 A guest frame is a `cf-iframe` guest: unrestricted browser code in a
 sandboxed frame, used where a pattern needs something the language does not
-express.
+express. A pattern declares a guest and its contract
+([LANG-133](02-pattern-language.md)). The bridge below is built from this
+engine's own parts: values, rows through windows, verbs with outcomes, and
+presence.
 
-- **CLIENT-74.** The host creates the frame through the existing `cf-iframe`
-  component, and the frame's content security policy is the one the browser
-  enforces on it. A guest has no network access. Its code and assets are what
-  the pattern ships, as
-  [iframe static assets](../iframe-static-assets.md) describes.
+- **CLIENT-74.** The host makes a guest's frame through the `cf-iframe`
+  component, from the files its guest node names
+  ([PLAN-104](03-compiler-and-plan.md), CLIENT-105). The frame is a `srcdoc`
+  document whose `sandbox` attribute holds `allow-scripts` and no other token,
+  so its origin is opaque: it has no storage, no cookie, and no access to the
+  page that holds it. The host builds the document from the guest's document,
+  places the guest's script in it, and replaces each `cf-asset:` reference in
+  the document with a `data:` location of that asset. The content security
+  policy is written into the document by the host and enforced by the browser.
+  It starts from `default-src 'none'`. It admits the one script by its hash,
+  the compilation of WebAssembly, inline styles, a worker made from a `blob:`
+  location, and images, fonts, and media from `data:` and `blob:` locations.
+  It admits no connection, no frame, and no form target. A guest has no
+  network access. The frame is granted no permission of the page: no
+  fullscreen, which would let a guest cover a surface the shell draws
+  (CLIENT-73), and no camera, microphone, location, or clipboard read.
 - **CLIENT-75.** To the engine a guest is an opaque function. The host keeps
-  one label per frame, which is the join of everything delivered to the
-  frame so far and only grows. Every message, write, and broadcast that
-  leaves the frame is checked against it. That this is the right output
-  label is a row in
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
-- **CLIENT-76.** A guest reads through the fields and views the pattern
-  passes it. A guest writes by sending an event to a verb, and the write
-  carries the guest's integrity and not the pattern's.
-- **CLIENT-77.** Events from a guest are input a machine paces, and are
-  capped as LABEL-58 states.
-- **CLIENT-78.** The bridge between a guest and its host is designed for
-  this engine. It keeps nothing of today's bridge for its own sake. A guest
-  gets no SQLite database: what it stores, it stores as rows through verbs,
-  and what it queries, it reads through the views it is passed. State a
-  guest shares with other sessions without storing it goes over the
-  realtime channel named under "Open questions".
+  one label per frame, which is the join of the labels of everything delivered
+  to the frame since it was made and only grows
+  ([LABEL-107](08-labels-and-policy.md)). Every event and every presence value
+  that leaves the frame carries that label and is checked as any flow is, at
+  the commit and at the relay, and the client's prediction gives the verdict
+  first (CLIENT-20). The label is kept per frame because no frame reaches
+  another frame's window: each guest's frame is inside a shadow tree and has
+  an opaque origin, and T-CLIENT-16 proves in each supported browser that a
+  guest finds no window but its parent's. In a browser where that fails, the
+  host keeps one label for all the guest frames of a page. That a frame's
+  output carries the join of what it was given is a ruling the owner has made.
+- **CLIENT-76.** A guest is given what its guest node binds and nothing else:
+  values, rows, the entries of rooms, and, where the node has them, `self` and
+  `participants`. It changes things in two ways only: an event to a bound verb
+  or field, and its own entry in a bound room. An event from a guest is an
+  event of the session, with the session's principal, a client event
+  identifier, a prediction, and an outcome. It differs from an event of the
+  template in what it proves. It never carries evidence of a gesture
+  (LABEL-25), so no trusted-action write is admitted from one
+  ([LANG-121](02-pattern-language.md)). Its arguments have the integrity of a
+  value the session's principal supplied, and not the pattern's. A row it
+  names proves nothing (DATA-61).
+- **CLIENT-77.** Events and presence values from a guest are input a machine
+  paces (LABEL-58). The host sends a guest's events at no more than the rate
+  the deployment sets for such input
+  ([SERVER-25](11-server-host.md#the-sequencers-queue)), holds a stated number
+  beyond it in order, and answers a call beyond that with `busy`. The server
+  applies the same cap, because a modified client applies none.
+- **CLIENT-78.** The bridge is designed for this engine and keeps nothing of
+  an earlier bridge. A guest is given no cell, no path into a pattern's state,
+  no write to a field it has no verb for, no query language, and no SQLite
+  database. What it stores, it stores as rows through verbs. What it queries,
+  it reads through the collections the pattern passes, and it pages and
+  filters them through events bound to fields (LANG-134). What it shares
+  without storing is presence (CLIENT-102).
+- **CLIENT-98.** The host and a guest speak over a message channel. When the
+  frame's document has loaded, the host posts one message to the frame's
+  window that carries one port of a new channel, and every later message
+  travels over that port. The guest accepts that one message from its parent
+  window and no other, so no other frame speaks to a guest or as its host. A
+  message is a value the structured clone algorithm copies, with a `kind`. The
+  bridge has a version, a small integer. A guest node states the version its
+  guest was built for (PLAN-104), the guest states it in `hello`, and a host
+  implements every version that a plan it can load may state, because a stored
+  guest is not built again when a host changes. Version 1 has these kinds:
+
+  | Kind | Direction | Carries |
+  | --- | --- | --- |
+  | `hello` | Guest to host | The version, and for each collection among the inputs the first window the guest asks for |
+  | `init` | Host to guest | One snapshot: each input, the entries of each room, `self` and `participants` where the node has them, the list of assets, the ambient theme, and the bounds on events, presence values, and windows |
+  | `update` | Host to guest | What changed since the last message: values, rows of each collection, entries, profile records, and the theme |
+  | `call` | Guest to host | A call number, a verb's name, and its arguments |
+  | `outcome` | Host to guest | A call number and the call's outcome (CLIENT-101) |
+  | `present` | Guest to host | A presence member's name and the session's value for it, or none to clear it |
+  | `window` | Guest to host | A collection's name, a cursor, and a count |
+  | `asset` | Guest to host, and back | A path or a blob reference, and in return its bytes and media type, or that there is none |
+
+- **CLIENT-99.** `init` is sent when the guest has said `hello` and each input
+  either has a value or has a reason it is unavailable (VIEW-79), which `init`
+  then states in its place. A guest therefore starts from one consistent state
+  and never reads its inputs one at a time. An `update` holds changes that the
+  client applied in one step (CLIENT-16), so a guest never sees part of a
+  commit. The host sends at most one `update` for each animation frame, and
+  none while the frame is hidden: a guest that is shown again is sent the
+  state as it then is. A guest is shown pending events as a template is. Its
+  inputs hold the client's prediction (CLIENT-42), and the `update` that
+  follows a refusal takes the prediction back.
+- **CLIENT-100.** A value crosses the bridge by a fixed mapping. A boolean, a
+  number, a string, and `undefined` are themselves. A `bigint` is a `BigInt`,
+  a decimal is its text, bytes are a `Uint8Array`, and a literal union is its
+  string. A record is an object and an array of values is an array. A
+  `Principal` is its identifier (CLIENT-103). A blob reference is an object
+  with its media type and its size, whose bytes the guest asks for with
+  `asset`. A reference to a row is a _handle_: a string the host makes for one
+  frame, which names the same row for as long as that frame lives and means
+  nothing outside it. A guest keys its own state by handles. The host maps a
+  handle to an identifier the server sent the session (CLIENT-18) and refuses
+  one the frame was not given. A row is an object with its handle and the
+  fields that the contract's row type names, and a field the contract does not
+  name is not sent. A collection is given through a window, as a list is
+  (CLIENT-34). `init` holds the rows of the first window, or of the largest
+  window the bounds allow where the guest asked for none, and says whether
+  there are more. An `update` states the rows added with their places, the
+  rows removed, the rows moved, and the fields that changed. The guest moves a
+  window with `window` (CLIENT-35), and holds no row outside its windows.
+- **CLIENT-101.** `call` sends an event to the verb or the field that the
+  attribute binds. The host checks the arguments against the contract's event
+  type and refuses a call that does not fit, without sending it. A call ends
+  in one `outcome`, sent once, when it is final: `committed`, with the verb's
+  result and a handle for each row the event made, each where the session is
+  shown it ([CALL-11,
+  CALL-12](20-invocation-and-outcomes.md#what-an-outcome-holds)); `refused`,
+  with the class and the reason the session is shown; `fault`; `busy`, for a
+  call over the cap of CLIENT-77; or `closed`, where the frame's plan changed
+  or the frame is ending. A `busy` outcome of the server is retried by the
+  client (CLIENT-24) and is not shown to the guest.
+- **CLIENT-102.** A presence member gives a guest the room of the field it is
+  bound to (CLIENT-94). `init` and `update` hold the room's entries, each with
+  its number, the identifier of its principal, whether it is the session's
+  own, and its value. `present` sets or clears the session's own value. A
+  session has one entry in a room whether the template, one guest, or several
+  guests write it, and the last write is its value. The host checks a value
+  against the contract's type and applies and publishes it as CLIENT-95 says,
+  with the frame's label as the value's label (CLIENT-75), within the bounds
+  of [SERVER-59](11-server-host.md#presence). In a frame whose node has no
+  `self`, the session's own entry is given without an identifier, so presence
+  does not tell a guest who is looking.
+- **CLIENT-103.** A principal crosses the bridge as its identifier, in the
+  text format of [IDENT-1](22-identity-and-delegation.md#principals). It is
+  the same string for every viewer, in every frame, and in every session, and
+  it is what a `Principal` is given as wherever one appears: in an input, a
+  row, an entry, or an outcome. A guest keys what it keeps about a person by
+  it, and compares the writer of an entry with a participant by it. A guest
+  gives one back as an argument typed `Principal`, and the host refuses a
+  string the frame was not given. A profile record (LANG-135) crosses as an
+  object with `id`, `displayName`, and the further fields the contract asks
+  for. `self`, where the guest node has it, is the viewer. Its `id` is the
+  session's principal, which the host states and no value of the pattern
+  supplies. Its other fields are those of the bound record where that record's
+  `principal` is the viewer, and are `undefined` otherwise. `participants`,
+  where the node has it, holds one object for each entry of the member list
+  whose subject is a principal ([LANG-129](02-pattern-language.md)), with its
+  `role`, and with the fields of the bound record whose `principal` is that
+  member where there is one. The `everyone` entry is no participant. A field
+  the viewer may not read is `undefined`. A change of the member list or of a
+  record is an `update`. A frame whose node has neither is given neither, and
+  is not told who is looking (CLIENT-102).
+- **CLIENT-104.** `init` lists each file under the guest's assets directory
+  with its path, its media type, and its size. A guest asks for one with
+  `asset` and is given its bytes, which it uses as they are or through a
+  `blob:` location it makes itself. A `cf-asset:` reference in the document is
+  replaced before the frame is made (CLIENT-74). The bytes of a blob reference
+  among the inputs are given the same way, after the host has fetched them as
+  [EFFECT-59](10-effects-and-agents.md#files-a-person-uploads) says, and they
+  join the frame's label. No request leaves the frame for any of these.
+- **CLIENT-105.** The client fetches a guest's files when it first mounts a
+  guest node, by a request outside the socket with the session's token in a
+  header ([CONN-13](17-connection-and-compatibility.md#opening-a-session)).
+  The request names the plan by its hash and the file by its specifier. The
+  server returns the bytes to a session that may receive the plan (LABEL-96),
+  and the uniform refusal to any other. The client checks each file against
+  the hash in the guest node and makes no frame from a file that differs. A
+  file's bytes never change under a plan's hash, so the client keeps them for
+  as long as it keeps the plan. No `first` and no `frame` carries a guest's
+  file (CLIENT-86).
+- **CLIENT-106.** The authoring package ships a _guest module_, which a
+  guest's source imports and its build includes. It does the handshake of
+  CLIENT-98, holds the current state, and types everything from the contract.
+  `connect<Contract>()` resolves after `init` to an object with these members:
+
+  | Member | Gives |
+  | --- | --- |
+  | `inputs` | The current value of each input. A collection is an array of the rows in its window |
+  | `onChange(fn)` | A call of `fn` after each `update`, with what changed |
+  | `verbs.name(args)` | A promise of the call's outcome |
+  | `presence.name` | `entries`, `set(value)`, and `clear()` |
+  | `self`, `participants` | The profile records, where the contract has the members |
+  | `rowId(row)` | The row's handle |
+  | `window(rows, cursor, count)` | Moves a collection's window |
+  | `assets.bytes(path)`, `assets.url(path)` | An asset's bytes, and a `blob:` location for them |
+  | `theme` | The ambient theme's values |
+
+  The messages of CLIENT-98 are the contract, and the module is one client of
+  them: a guest that speaks the messages without the module is served the
+  same. The package also ships a host for tests, which speaks the same
+  messages to a guest's code with no engine behind it.
+- **CLIENT-107.** A frame lives for as long as its guest node is mounted.
+  Unmounting ends the frame and its label. Mounting again makes a new frame,
+  with an empty label, that starts from `hello`. A plan upgrade that changes a
+  guest node mounts it again (CLIENT-26). A guest node inside a list has one
+  frame for each mounted row, which the list's window bounds (CLIENT-34), and
+  the host mounts no more frames on a page than the bound it states. When the
+  session may no longer read something a frame was given, an `update` removes
+  it (CLIENT-21), and the frame's label keeps what it had. A guest frame draws
+  no trusted surface (CLIENT-73) and holds no space control (CLIENT-93).
 
 ## Failure modes this design rules out
 
@@ -786,6 +959,8 @@ express.
 | A list keeps the whole collection on the client and pages by a lookup in it | CLIENT-34, CLIENT-35 | T-CLIENT-8 | C-166 |
 | A subscription's clearance is checked when it starts and never again | CLIENT-21 | T-CLIENT-11 | C-166 |
 | A guest frame's policy is a string that is applied to no frame | CLIENT-74 | T-CLIENT-16 | C-166 |
+| A guest keys what it keeps about a person by a display name, so two people with one name share a color, a score, or an ownership | CLIENT-103 | T-CLIENT-30 | |
+| A guest reads its inputs one at a time and acts on a state that never existed, and two writes that belong together commit apart | CLIENT-99, CLIENT-101 | T-CLIENT-29 | |
 | A page shipped with the runtime names the caller in the request body | CLIENT-13, LABEL-24 | T-CLIENT-14 | C-167 |
 | An instance, a display sink, or a commit is created per row when a list loads | CLIENT-32, CLIENT-37, D8 | T-CLIENT-8 | A-033 |
 | Derived values and view trees are stored as documents | CLIENT-32 | T-CLIENT-8 | A-034 |
@@ -889,10 +1064,19 @@ process, with the registered `cf-*` components.
   A component bundled for the client pulls in no package of today's
   runtime.
   T-CORE-16 holds the size.
-- **T-CLIENT-16. Guest frames.** A guest that tries to fetch a URL is blocked
-  by the browser. After a confidential value is delivered to a guest, a
-  message from it to a less restricted destination is refused. A guest that
-  sends events faster than the cap is held to the cap.
+- **T-CLIENT-16. Guest frames.** In each supported browser, a guest that tries
+  to fetch a location, open a socket, submit a form, open a window, or read
+  storage is blocked. It finds no window but its parent's: not a second guest
+  of the same page, by any index or name. A message posted to a guest's window
+  by another frame is ignored. A script that is not the one the guest node
+  names does not run. After a value confidential to its viewer is delivered to
+  a guest, its call to a verb that writes a field of the space is refused in
+  the browser and by the server, and its presence value is not relayed. A new
+  frame of the same guest, given only what the space may read, calls the verb
+  and commits. A guest that sends events faster than the cap is held to the
+  cap, and a call beyond the held number is answered `busy`. A guest's event
+  that names a `TrustedActionWrite` field's handler is refused for want of
+  evidence. A request for fullscreen is refused.
 - **T-CLIENT-17. Entries.** Applying a frame with 50 row deltas, and one with
   one, each enter the core once.
 - **T-CLIENT-18. Local feedback.** The author's screen shows a vote within
@@ -978,6 +1162,40 @@ process, with the registered `cf-*` components.
   the presence relay stopped, every browser still shows and changes stored
   rows. A view that opens with a default shows each viewer as present with no
   gesture.
+- **T-CLIENT-29. The bridge.** A guest built with the guest module, and a
+  second guest that speaks the messages with no module, are each given one
+  `init` that holds every input at one position, with an input that is refused
+  stated as refused. Two rows written by one event reach the guest in one
+  `update`. A collection of 10,000 rows is given through a window of 100: the
+  guest holds 100 rows, moves the window, and is sent the difference. A row
+  keeps its handle through a change of its fields and a move, and a handle
+  from another frame is refused. A call commits and its outcome holds the
+  result and a handle for the row it made. The guest's inputs show the row
+  before the outcome arrives, and lose it when the call is refused. A call
+  whose arguments do not fit the contract is refused without an event. A
+  bundled picture, a font, and a WebAssembly module load with no request
+  leaving the frame, and a `cf-asset:` reference in the document shows the
+  picture. The client fetches each file once for a plan, and a file whose
+  bytes differ from the node's hash makes no frame. A principal with no
+  subscription that carries the plan is refused the file, in equal bytes with
+  a plan that does not exist. A host given a guest node of a bridge version it
+  does not implement mounts nothing and says so.
+- **T-CLIENT-30. Profiles and presence in a guest.** Three members open a
+  board whose guest asks for `self` and `participants`, and one of them has no
+  profile record. Each guest's `self.id` is its viewer's identifier and equals
+  the identifier `cf-principal` shows. The three guests are given the same
+  three identifiers with their roles, the member with no record has no
+  `displayName`, and a record field that one viewer may not read is
+  `undefined` for that viewer alone. A pattern that passes another person's
+  record as `self` gives the guest the viewer's `id` and no field of that
+  record. A grant adds a participant in an `update`. The guests publish
+  pointers through a presence member: each is given the others' entries with
+  their identifiers, a pointer written by the template and one written by the
+  guest are one entry, and closing a tab removes its entry. A guest whose
+  contract has no `self` is given its own entry with no identifier and is
+  given no participants. A guest sends a participant's `id` as an argument
+  typed `Principal` and the handler is given that principal, and a string the
+  frame was not given is refused.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,
@@ -1065,6 +1283,14 @@ One further item is open. It is also in that table:
   time within which a lost connection is found are configuration with no
   default. No target states how soon a write is on another session's
   screen.
+- **What more a guest frame may be granted.** CLIENT-74 grants a frame
+  no permission of the page. Pointer lock, a gamepad, and audio that
+  starts with no gesture are what games ask for, and each is the owner's
+  to allow.
+- **A guest's own text for other readers.** A guest draws pixels, and
+  nothing states what a reader that draws no frame is given in its
+  place: a screen reader, a search index, or a tool that lists a space's
+  content.
 - **The reference client hardware** for CLIENT-61 is not named.
 - **Which component attributes take typed object values**, such as a style
   object, is settled with the component library's owners.

@@ -527,6 +527,16 @@ and a case that shows it:
   that principal's client evaluates the view's last stage. The runner applies
   the label check of LABEL-106 and no bound of time or rate. A test that needs
   two sessions of one person is a test in a browser.
+- **LIFE-86.** A pattern test runs no guest's code, because the runner has no
+  browser (LIFE-80). A step acts as the guest instead. The runner evaluates
+  the guest node for the step's principal as a host does: it holds the frame's
+  label, which grows with each thing the test's expectations and sends are
+  given, it checks a send against the contract's event type, and it sends the
+  event with the frame's label and with no evidence of a gesture (CLIENT-75,
+  CLIENT-76). An expectation reads an input, a room's entries, `self`, or
+  `participants` as the guest would be given them. A guest's own code is
+  tested with the host for tests that the authoring package ships
+  (CLIENT-106).
 - **LIFE-83.** A test file is written with these functions of the
   authoring package and no others:
 
@@ -540,6 +550,7 @@ and a case that shows it:
   | `p.lacks(control)` | That the principal is shown no such control |
   | `wait(duration)` | A wait |
   | `p.leaves()` | A leave. A later step of the principal opens a new session |
+  | `guest(name)` | A guest frame in the rendered view, by its accessible name. `p.sends(guest(name).verbs.add, event)` sends as the guest does, and `p.sees(guest(name).inputs.items, expected)` states what it is given (LIFE-86) |
   | `button(name)`, `field(name)`, `control(role, name)` | A control by its role and accessible name, in the rendered view of the instance the test applied, or of the instance given as a last argument |
 
   An expected row states the fields it compares, and its other fields are
@@ -695,8 +706,9 @@ an outcome, a retry key, and a place in the batch log
   program reads, and exits with a status that tells a committed outcome, a
   refusal by class, an undisclosed outcome, and an unsettled event apart.
   `save` and its `check` take the path of a pattern's entry file and build
-  the bundle from the files that entry imports, and `check` prints each
-  diagnostic of the compile.
+  the bundle from the files that entry imports and the files its guest
+  declarations name (PLAN-104), and `check` prints each diagnostic of the
+  compile and what each guest is given.
 
 ## Failure modes this design rules out
 

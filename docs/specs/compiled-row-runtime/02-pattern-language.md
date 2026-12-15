@@ -1026,6 +1026,96 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   ([SPACE-21](21-spaces-and-membership.md#the-space-instance)). It gives
   no cause of an entry and no record of a change, which owners read from
   the space instance. The spelling is a placeholder.
+- **LANG-133.** A guest frame is declared with `guest<Contract>(files)`, which
+  gives a component. `files` names the guest's `document`, its `script`, and
+  optionally a directory of `assets`, each by a specifier relative to the
+  declaring module, and each is a file of the bundle
+  ([PLAN-104](03-compiler-and-plan.md)). `Contract` is an interface with up to
+  five members, each optional: `inputs`, a record of the values and
+  collections the guest is given; `verbs`, a record of the event types it may
+  send; `presence`, a record of presence value types; and `self` and
+  `participants`, each a record type of the fields of a profile record it asks
+  for (LANG-135). The contract is an ordinary module that the pattern and the
+  guest's own source both import, so one declaration types both sides. A
+  template places the component as an element. No template writes `cf-iframe`
+  itself, which is a compile error: a frame with no contract is given nothing
+  and can send nothing. The spelling is a placeholder.
+- **LANG-134.** The element has one attribute for each member of `inputs`,
+  `verbs`, and `presence`, and the compiler checks each against the contract
+  as it checks a component's attributes. An input is bound to an expression of
+  the view: a field, a derived value, a row, or a collection. A collection is
+  given to the guest as rows through a window
+  ([CLIENT-100](09-client-and-rendering.md#guest-frames)). A verb named `add`
+  is bound by the attribute `onAdd`, to whatever an event attribute is bound
+  to (LANG-56): a verb reference, the arrow form, or a field reference, which
+  sets the field. What a guest sets for its own session, such as a viewport or
+  a search text, is therefore an event bound to a `PerSession` field, and a
+  view that reads that field is how a guest pages or filters what it is given.
+  A presence member is bound to a presence field of the same type (LANG-130).
+  An attribute the contract does not name, a required member that no attribute
+  binds, and a type that differs are compile errors. The guest is given
+  nothing else: no state, no field, and no verb that no attribute names. The
+  compiler asks the kernel whether what the element binds in may flow to each
+  field that the bound handlers write and to each bound presence field
+  (PLAN-79). A destination that the join of the inputs' declared labels can
+  never flow to is a compile error that names the input and the destination
+  (PLAN-80), because everything a frame sends carries the label of everything
+  it was given (CLIENT-75). The usual correction is two guests, or one input
+  fewer.
+- **LANG-135.** A _profile record_ is a record or a row with `principal:
+  Principal` and `displayName: string`, and whatever further fields its type
+  has. The authoring module exports that type as `Profile`. It describes a
+  principal, which is a person or a profile of
+  [IDENT-11](22-identity-and-delegation.md), and a pattern keeps such records
+  as it keeps any rows. The contract members `self` and `participants` each
+  state the further fields the guest asks for, and `{}` asks for none. The
+  element has the attribute `self` where the contract has the member, and
+  `participants` likewise, and has neither otherwise. A guest is therefore
+  told who is looking, and who is in the space, only where the pattern's
+  source says so, and each apart from the other. `self` with no value gives
+  the guest the viewer's identifier and nothing more. `self={record}`, with a
+  profile record of the contract's fields, adds the record's fields where its
+  `principal` is the viewer. `participants` with no value gives the identifier
+  and the role of each member (LANG-129). `participants={records}`, with a
+  collection of profile records, adds to each member the fields of the record
+  whose `principal` is that member. A guest is given a principal as its
+  identifier, a string
+  ([CLIENT-103](09-client-and-rendering.md#guest-frames)), so that it keys
+  what it keeps about a person by that and never by a name. No expression of
+  the pattern reads that string (LANG-81). The spellings are placeholders.
+
+  An invented example:
+
+  ```text
+  // contract.ts, imported by the pattern and by the guest's source
+  export interface BoardGuest {
+    inputs: { title: string; items: Item[] };
+    verbs: {
+      add: { text: string };
+      move: { item: Item; x: number; y: number };
+    };
+    presence: { pointer: { x: number; y: number } };
+    self: { color: string };
+    participants: {};
+  }
+
+  const Board = guest<BoardGuest>({
+    document: "./board.html",
+    script: "./board.js",
+    assets: "./assets",
+  });
+
+  <Board
+    title={state.title}
+    items={state.items}
+    onAdd={add(state)}
+    onMove={move(state)}
+    pointer={state.pointer}
+    self={state.taster}
+    participants={state.tasters}
+  />
+  ```
+
 - **LANG-64.** A pattern that returns a record built from its inputs, its
   stored fields, and its derived values exports each as an output. A reader
   of an output does not declare whether the field behind it is stored,
@@ -1563,6 +1653,20 @@ implementation plan sets out.
   write policy on the field, and a read of `present` in a rule, in an export,
   and in a handler that writes a stored field. In plain evaluation the harness
   holds one room for each field and owner, and gives the engine's results.
+- **T-LANG-29. A guest declared.** A board declares a guest with two inputs,
+  two verbs, one presence member, `self`, and `participants`, and places it
+  once. The plan holds one guest node with those bindings and the hash of each
+  file. Each of these fails to compile: an attribute the contract does not
+  name, a required input with no attribute, a verb bound to a handler of
+  another event type, a presence member bound to a field of another type,
+  `self` on an element whose contract has none, a `self` value with no
+  `principal`, a file the bundle does not hold, a `cf-iframe` element in a
+  template, and a guest whose input is a note confidential to its viewer and
+  whose one verb writes a field of the space, where the diagnostic names the
+  note and the field. With the contract's `self` removed and nothing else
+  changed, the guest node states no `self`. The guest's source, compiled
+  against the same contract, fails to type-check where it reads an input the
+  contract lacks.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored

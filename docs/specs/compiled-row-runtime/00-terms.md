@@ -308,6 +308,11 @@ defined once, here or in the module that owns it, and the module is named.
   a disclosure set the person must have seen.
 - **Guest frame.** A `cf-iframe` guest: unrestricted browser code in a
   sandboxed frame.
+- **Guest contract.** The interface that types what a guest frame is
+  given and what it may send: inputs, verbs, presence, and, where asked
+  for, the viewer and the participants.
+- **Frame label.** The join of the labels of everything delivered to one
+  guest frame, which everything the frame sends carries.
 
 ## The outside
 
