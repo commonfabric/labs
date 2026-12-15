@@ -660,6 +660,89 @@ fn t_store_17_migrates_layouts_and_promotes_columns_atomically() {
     );
 }
 
+/// A plan that adds an index to a relation that already holds rows gives
+/// each row the class STORE-73 states. Without the host's label store that
+/// class is known only for a row whose every label is the default one, which
+/// is in the default class in every index. Any other row needs the host's
+/// classes, and the install is refused until it supplies them.
+#[test]
+fn t_store_17_a_new_index_puts_rows_with_default_labels_in_the_default_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = Store::open(&path).unwrap();
+    let mut plan = plan();
+    store.install_plan(&plan).unwrap();
+    let public = (0..3).map(|n| row(n, 0)).collect::<Vec<_>>();
+    store
+        .write(|write| {
+            for row in &public {
+                write.upsert(RELATION, row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let added = Index::Declared(124);
+    plan.relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .indexes
+        .insert(
+            SearchIndexId(124),
+            IndexDef::Ordered {
+                keys: vec![OrderKey {
+                    column: OrderColumn::Field { field: FieldId(2) },
+                    direction: Direction::Descending,
+                }],
+            },
+        );
+    store.install_plan(&plan).unwrap();
+    let newest = |store: &mut Store| {
+        store
+            .reader()
+            .unwrap()
+            .read(|read| {
+                read.window(
+                    RELATION,
+                    Window {
+                        class: 0,
+                        ..window(added)
+                    },
+                )
+            })
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(newest(&mut store), [id(2), id(1), id(0)]);
+    store.park().unwrap();
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(newest(&mut store), [id(2), id(1), id(0)]);
+
+    // A row with a label of its own: a field's label enters the class of an
+    // index on that field, and only the host can join the two.
+    let mut labeled = row(3, 0);
+    labeled.field_labels.insert(2, GRANTED);
+    labeled.visibility.insert(added, GRANTED);
+    store
+        .write(|write| write.upsert(RELATION, &labeled))
+        .unwrap();
+    plan.relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .indexes
+        .insert(
+            SearchIndexId(125),
+            IndexDef::Ordered {
+                keys: vec![OrderKey {
+                    column: OrderColumn::Field { field: FieldId(2) },
+                    direction: Direction::Ascending,
+                }],
+            },
+        );
+    assert!(store.install_plan(&plan).is_err());
+}
+
 #[test]
 fn t_store_23_repeated_edits_do_not_rewrite_large_payloads() {
     let dir = tempfile::tempdir().unwrap();

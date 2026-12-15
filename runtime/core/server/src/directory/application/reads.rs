@@ -6,32 +6,57 @@
 //! inputs, and an event through its handler's effects. Where a request cannot
 //! be bounded this way, the functions here return `None` and the projection
 //! loads every relation.
+//!
+//! A view that is a window over a sort of a relation, with an index declared
+//! for the sort, names the relation and reads only the rows at the start of
+//! the index (STORE-38).
 
 use std::collections::BTreeSet;
 
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::eval::indexed::{SortedWindow, sorted_window};
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::Label;
-use commonfabric_core_store::labels::LabelStore;
+use commonfabric_core_kernel::{Clearance, Label};
+use commonfabric_core_store::{
+    binding::{Row, Snapshot, Window},
+    labels::LabelStore,
+    schema::{RelationKey, Value},
+};
 
 use crate::{
     directory::Peer,
     exec_core::demand::{collections, include_targets, include_type_targets},
 };
 
+/// The relations a request names, and the one among them that it reads only
+/// as a window of an index.
+pub(in crate::directory) struct Named {
+    relations: BTreeSet<RelationId>,
+    window: Option<SortedWindow>,
+}
+
 /// The relations a read of `view` names. A view with a template mounts
 /// further views, so a read of one is not bounded.
-pub(super) fn view(plan: &ExecutablePlan, view: ViewId) -> Option<BTreeSet<RelationId>> {
+pub(super) fn view(plan: &ExecutablePlan, view: ViewId) -> Option<Named> {
     let view = plan.views.get(&view)?;
-    view.template
-        .is_none()
-        .then(|| collections(plan, view.inputs.iter().cloned()))
+    // A field kept for each session is joined to a row after the load, by
+    // the row's identifier, so such a relation is loaded whole.
+    let window = sorted_window(plan, view.query).filter(|window| {
+        plan.interface
+            .field_scopes
+            .keys()
+            .all(|field| field.relation != window.relation)
+    });
+    view.template.is_none().then(|| Named {
+        relations: collections(plan, view.inputs.iter().cloned()),
+        window,
+    })
 }
 
 /// The relations an event of `handler` names: those of its effect summary,
 /// and those of the rows its argument and state inputs can reference. A
 /// handler that sends an event or creates an instance is not bounded.
-pub(super) fn handler(plan: &ExecutablePlan, handler: HandlerId) -> Option<BTreeSet<RelationId>> {
+pub(super) fn handler(plan: &ExecutablePlan, handler: HandlerId) -> Option<Named> {
     let handler = plan.handlers.get(&handler)?;
     let effects = &handler.effects;
     if !effects.sends.is_empty() || !effects.creates_instances.is_empty() {
@@ -64,7 +89,10 @@ pub(super) fn handler(plan: &ExecutablePlan, handler: HandlerId) -> Option<BTree
         parameters.push(plan.inputs.get(input)?.ty);
     }
     include_type_targets(plan, parameters, &mut relations);
-    Some(relations)
+    Some(Named {
+        relations,
+        window: None,
+    })
 }
 
 /// The relations whose one row for each scope holds the plan's inputs, as the
@@ -81,11 +109,109 @@ pub(super) fn singletons<'a>(
     })
 }
 
+/// What a projection loads for a request: the relations it scans, and the
+/// relation it reads the start of an index of.
+pub(super) struct Loaded {
+    pub scanned: BTreeSet<RelationId>,
+    pub window: Option<SortedWindow>,
+}
+
 /// The relations to scan for a request that names `named`: those, the input
 /// singletons, the inputs of every rule's query, the sources of a relation
-/// that is not stored, and the relations their rows can reference. Returns
-/// `None` where the plan does not bound them.
-pub(super) fn scanned(
+/// that is not stored, and the relations their rows can reference. A
+/// relation the request reads as a window of an index is scanned only where
+/// one of those needs it too. Returns `None` where the plan does not bound
+/// them.
+pub(super) fn loaded(plan: &ExecutablePlan, lock: Option<&[u8]>, named: Named) -> Option<Loaded> {
+    let Named {
+        mut relations,
+        window,
+    } = named;
+    if let Some(window) = &window {
+        relations.remove(&window.relation);
+    }
+    let scanned = scanned(plan, lock, relations)?;
+    Some(Loaded {
+        window: window.filter(|window| !scanned.contains(&window.relation)),
+        scanned,
+    })
+}
+
+/// The rows a window reads through its index: from the start of the index
+/// in each class, as many of the instance's live rows as the window can
+/// hold. `keep` says whether a row is one the projection loads. Returns
+/// `None` where the projection has to scan the relation to answer as it
+/// would have: a class of the index is withheld from `clearance`, a row's
+/// sort field is NaN, which the comparison and the index order differently,
+/// or the rows of other instances outnumber this one's at the start of the
+/// index.
+pub(super) fn window_rows(
+    snapshot: &Snapshot<'_>,
+    store: &LabelStore,
+    clearance: &Clearance,
+    key: RelationKey,
+    window: &SortedWindow,
+    time: i64,
+    keep: impl Fn(&Row) -> bool,
+) -> commonfabric_core_store::binding::Result<Option<Vec<Row>>> {
+    let classes = snapshot.live_classes(key, window.index, time)?;
+    let readable = |class: &u32| {
+        store
+            .label(*class)
+            .and_then(|label| store.dictionary().resolve(label).ok())
+            .is_some_and(|shape| clearance.allows(shape))
+    };
+    if !classes.iter().all(readable) {
+        return Ok(None);
+    }
+    let page = |class, prefix, limit, after: Option<&_>| {
+        snapshot.ordered_page(
+            key,
+            Window {
+                index: window.index,
+                class,
+                prefix,
+                reverse: false,
+                limit,
+            },
+            after,
+        )
+    };
+    // The comparison finds NaN equal to every number, where the index
+    // orders it after every number. The index ties the two zeros, as the
+    // comparison does.
+    let unordered = [Some(Value::Number(Number::new(f64::NAN).bits()))];
+    let mut rows = vec![];
+    // Rows read past the window, before the scan is the cheaper answer.
+    let spare = 4 * window.rows + 64;
+    for class in classes {
+        if !page(class, &unordered, 1, None)?.is_empty() {
+            return Ok(None);
+        }
+        let (mut kept, mut read, mut after) = (0, 0, None);
+        while kept < window.rows {
+            let batch = page(class, &[], (window.rows - kept) as u32, after.as_ref())?;
+            if batch.is_empty() {
+                break;
+            }
+            for (_, cursor, row) in batch {
+                read += 1;
+                if keep(&row) {
+                    kept += 1;
+                    rows.push(row);
+                }
+                after = Some(cursor);
+            }
+            if read > window.rows + spare {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(rows))
+}
+
+/// The relations a projection scans for a request that names `named`.
+fn scanned(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
     mut named: BTreeSet<RelationId>,

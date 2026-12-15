@@ -45,7 +45,7 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 pub(super) use read::Read;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Occurrence flags are scoped to a single authenticated connection.
 pub(super) type SessionColumns = BTreeMap<
@@ -264,7 +264,7 @@ impl Live {
         instance: [u8; 32],
         installed: &InstancePlan,
         skip: bool,
-        named: Option<BTreeSet<RelationId>>,
+        named: Option<reads::Named>,
     ) -> Option<Projection> {
         if named.is_none() || !installed.plan.interface.requires.is_empty() {
             return self.projection(peer, instance, installed, skip);
@@ -312,7 +312,7 @@ impl Execution<'_> {
         installed: &InstancePlan,
         skip: bool,
         mut labels: LabelDictionary,
-        named: Option<BTreeSet<RelationId>>,
+        named: Option<reads::Named>,
     ) -> Option<Projection> {
         let plan = &installed.plan;
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
@@ -328,6 +328,8 @@ impl Execution<'_> {
             .ok()?;
         let mut store = store.ok()?;
         let mut rows = vec![];
+        // One time decides which rows have expired, at the load and after it.
+        let time = now() / 1000;
         let configured = installed.ui.as_ref().is_some_and(Ui::configured);
         let owns = |relation: RelationId, id| {
             let scope = plan.relations[&relation].scope;
@@ -440,14 +442,15 @@ impl Execution<'_> {
             // A session with a read grant is checked against every loaded
             // row once more after the load, and a mounted interface reads
             // rows no summary names, so both load every relation.
-            let scanned = named
+            let loaded = named
                 .filter(|_| {
                     installed.ui.is_none()
                         && peer.is_some_and(|p| {
                             !p.verified.has_read_grant() && reads::admits_every_class(&store, p)
                         })
                 })
-                .and_then(|named| reads::scanned(plan, installed.lock.as_deref(), named));
+                .and_then(|named| reads::loaded(plan, installed.lock.as_deref(), named));
+            let clearance = crate::describe::clearance(actor, &store);
             let bindings = reader
                 .read(|snapshot| {
                     let id = Id::from_bytes(instance);
@@ -535,9 +538,35 @@ impl Execution<'_> {
                         // A collection bound from another instance is
                         // loaded for every request.
                         if collection.is_none()
-                            && scanned.as_ref().is_some_and(|s| !s.contains(&relation))
+                            && let Some(loaded) = &loaded
+                            && !loaded.scanned.contains(&relation)
                         {
-                            continue;
+                            // A window reads the rows at the start of its
+                            // index, where those answer as the relation does.
+                            let Some(window) =
+                                loaded.window.as_ref().filter(|w| w.relation == relation)
+                            else {
+                                continue;
+                            };
+                            let live = |row: &commonfabric_core_store::binding::Row| {
+                                owns(relation, row.owner)
+                                    && row.partition == 0
+                                    && row.expiry.is_none_or(|end| end.0 > time as i64)
+                            };
+                            if let Some(rows) = reads::window_rows(
+                                snapshot,
+                                &store,
+                                &clearance,
+                                key,
+                                window,
+                                time as i64,
+                                live,
+                            )? {
+                                for row in rows {
+                                    collect(key, row);
+                                }
+                                continue;
+                            }
                         }
                         for mut row in snapshot.scan_relation(key)? {
                             if let Some(source) = collection {
@@ -589,7 +618,7 @@ impl Execution<'_> {
             viewer_role: self.core.and_then(|c| c.role(actor)),
             instance,
             partition,
-            time: now() / 1000,
+            time,
             position: store.position(),
             ..Default::default()
         };

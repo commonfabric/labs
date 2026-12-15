@@ -2019,6 +2019,239 @@ fn a_request_reads_only_the_relations_it_names() {
     assert!(large.2 >= small.2 + 2_500, "{small:?} {large:?}");
 }
 
+const NEWEST: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Item = {at:number,key:string};
+type State = {items:Default<Item[],[]>};
+const fill = handler<{rows:Item[]},State>(({rows},s)=>{
+  for (const row of rows) s.items.push({at:row.at,key:row.key});
+});
+const move = handler<{at:number,key:string},State>(({at,key},s)=>{
+  const stored = s.items.find((item)=>item.key === key);
+  if (stored !== undefined) stored.at = at;
+});
+export const List = pattern((s:PatternState<State>)=>({
+  fill:fill(s),
+  move:move(s),
+  count:s.items.length,
+  newest:s.items.toSorted((a,b)=>b.at-a.at).slice(0,5),
+  newestKeys:s.items.toSorted((a,b)=>b.at-a.at).slice(0,5).map((item)=>item.key),
+}));
+"#;
+
+/// The one field of each row of a view, in the order of its rows.
+fn column(reply: &Value) -> Vec<Value> {
+    let edits = reply["edits"].as_array().unwrap();
+    reply["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|address| {
+            let edit = edits
+                .iter()
+                .find(|e| e["op"] == "update" && e["address"] == *address)
+                .unwrap();
+            let fields = edit["fields"].as_object().unwrap();
+            assert_eq!(fields.len(), 1);
+            fields.values().next().unwrap().clone()
+        })
+        .collect()
+}
+
+/// Writes 500 and then 3,000 rows to `NEWEST`, moves rows to the front and
+/// back, and reads the window of the newest five after each step. Checks the
+/// window's length, and the order the whole relation gives, which
+/// `newestKeys` computes from every row. Returns, for each size, the rows
+/// read, rows decoded, and pages read for the last read of the window.
+fn newest_window(s: &Server) -> Vec<(u64, u64, u64)> {
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    fs::write(s.dir.path().join("main.tsx"), NEWEST).unwrap();
+    let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let committed = |verb: &str, arguments: Value| {
+        let reply = call(s, &format!("{app}/{verb}"), arguments);
+        assert_eq!(reply["status"], "committed", "{reply}");
+    };
+    // Rows `from..to`, each with its ordinal as its time, so the newest is
+    // the last written.
+    let fill = |from: usize, to: usize| {
+        let rows = (from..to)
+            .map(|n| json!({"0": n, "1": format!("k{n}")}))
+            .collect::<Vec<_>>();
+        committed("fill", json!({"0": rows}));
+    };
+    let newest = || {
+        let reply = s.ok(&["read", &format!("{app}/newest")]);
+        assert_eq!(reply["rows"].as_array().map(Vec::len), Some(5), "{reply}");
+        reply
+    };
+    let expect = |ordinals: &[usize]| {
+        newest();
+        let keys = ordinals
+            .iter()
+            .map(|n| json!(format!("k{n}")))
+            .collect::<Vec<_>>();
+        let read = s.ok(&["read", &format!("{app}/newestKeys")]);
+        assert_eq!(column(&read), keys, "{read}");
+    };
+    let mut measured = vec![];
+    for (from, size) in [(0, 500), (500, 3_000)] {
+        for start in (from..size).step_by(500) {
+            fill(start, start + 500);
+        }
+        let last = size - 1;
+        expect(&[last, last - 1, last - 2, last - 3, last - 4]);
+        // An update that reorders: an old row becomes the newest, and a
+        // second one ties with it and follows it, in the collection's order.
+        committed("move", json!({"0": 1_000_000 + size, "1": "k7"}));
+        expect(&[7, last, last - 1, last - 2, last - 3]);
+        committed("move", json!({"0": 1_000_000 + size, "1": "k3"}));
+        expect(&[3, 7, last, last - 1, last - 2]);
+        // Both go back, so the next size starts from the written order.
+        committed("move", json!({"0": 3, "1": "k3"}));
+        committed("move", json!({"0": 7, "1": "k7"}));
+        expect(&[last, last - 1, last - 2, last - 3, last - 4]);
+        let lines = work(s, "subscribe", || {
+            newest();
+        });
+        let sum = |count: &str| -> u64 { lines.iter().map(|l| l[count].as_u64().unwrap()).sum() };
+        measured.push((sum("rows_read"), sum("rows_decoded"), sum("pages_read")));
+    }
+    measured
+}
+
+/// A window of the newest rows is answered from the store's index
+/// (STORE-38): it reads the same rows and pages whatever the collection
+/// holds (T-STORE-9).
+#[test]
+fn a_window_of_the_newest_rows_reads_the_same_at_any_store_size() {
+    let measured = newest_window(&Server::counting_loads());
+    let [small, large] = measured[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        (small.0, small.1),
+        (large.0, large.1),
+        "(rows read, rows decoded) for a window of five at 500 and at 3,000 rows"
+    );
+    // An index six times as large can be one level deeper.
+    assert!(
+        large.2 <= small.2 + 4,
+        "pages read for a window of five: {} at 500 rows, {} at 3,000",
+        small.2,
+        large.2
+    );
+}
+
+/// The window read from the index gives the rows, in the order, that the
+/// whole relation gives: the server computes each read again from every
+/// relation and ends on a difference.
+#[test]
+fn a_window_of_the_newest_rows_answers_as_the_whole_relation() {
+    newest_window(&Server::checking_loads());
+}
+
+/// Installs `NEWEST` in a new space and returns the instance's address and
+/// what the save replied.
+fn install_newest(s: &Server, source: &str) -> (String, String, Value) {
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    fs::write(s.dir.path().join("main.tsx"), source).unwrap();
+    let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    let app = s.ok(&["instantiate", &space, lineage])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (space, app, saved)
+}
+
+/// The comparison `b.at - a.at` finds the two zeros equal, so a stable sort
+/// keeps them in the collection's order. The index ties them too, and the
+/// window answers as the whole relation does.
+#[test]
+fn a_window_over_both_zeros_answers_as_the_whole_relation() {
+    let s = Server::checking_loads();
+    let (_, app, _) = install_newest(&s, NEWEST);
+    let rows = (0..10)
+        .map(|n| json!({"0": if n < 5 { -0.0 } else { 0.0 }, "1": format!("k{n}")}))
+        .collect::<Vec<_>>();
+    let reply = call(&s, &format!("{app}/fill"), json!({"0": rows}));
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let window = s.ok(&["read", &format!("{app}/newest")]);
+    assert_eq!(window["rows"].as_array().map(Vec::len), Some(5), "{window}");
+    let keys = s.ok(&["read", &format!("{app}/newestKeys")]);
+    assert_eq!(
+        column(&keys),
+        (0..5).map(|n| json!(format!("k{n}"))).collect::<Vec<_>>()
+    );
+}
+
+/// A store written before its pattern had the window gains the window's
+/// index when the instance is upgraded, and the window is read from it.
+/// Returns the rows the reader read for the read of the window.
+fn upgraded_window(s: &Server) -> u64 {
+    let before = NEWEST
+        .replace(
+            "  newest:s.items.toSorted((a,b)=>b.at-a.at).slice(0,5),\n",
+            "",
+        )
+        .replace(
+            "  newestKeys:s.items.toSorted((a,b)=>b.at-a.at).slice(0,5).map((item)=>item.key),\n",
+            "",
+        );
+    assert_ne!(before, NEWEST);
+    let (space, app, saved) = install_newest(s, &before);
+    let rows = (0..600)
+        .map(|n| json!({"0": n, "1": format!("k{n}")}))
+        .collect::<Vec<_>>();
+    let reply = call(s, &format!("{app}/fill"), json!({"0": rows}));
+    assert_eq!(reply["status"], "committed", "{reply}");
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    fs::write(s.dir.path().join("main.tsx"), NEWEST).unwrap();
+    let upgraded = s.ok(&[
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    assert_ne!(upgraded["plan_hash"], saved["plan_hash"]);
+    let keys = s.ok(&["read", &format!("{app}/newestKeys")]);
+    assert_eq!(
+        column(&keys),
+        (595..600)
+            .rev()
+            .map(|n| json!(format!("k{n}")))
+            .collect::<Vec<_>>()
+    );
+    let mut window = Value::Null;
+    let read = rows_read(s, "subscribe", || {
+        window = s.ok(&["read", &format!("{app}/newest")]);
+    });
+    assert_eq!(window["rows"].as_array().map(Vec::len), Some(5), "{window}");
+    read
+}
+
+#[test]
+fn an_upgrade_that_adds_a_window_reads_it_from_its_index() {
+    let read = upgraded_window(&Server::counting_loads());
+    assert!(
+        read < 100,
+        "rows read for a window of five over 600 rows: {read}"
+    );
+}
+
+#[test]
+fn an_upgrade_that_adds_a_window_answers_as_the_whole_relation() {
+    upgraded_window(&Server::checking_loads());
+}
+
 /// With `CF_ROW_CHECK_LOADS` a read is computed from the relations its view
 /// reads and again from every relation, and the server panics where the two
 /// differ.

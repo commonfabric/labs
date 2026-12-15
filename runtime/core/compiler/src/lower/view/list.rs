@@ -508,6 +508,89 @@ impl<'a> Lower<'a, '_> {
         Ok(Some(found))
     }
 
+    /// Recognizes `rows.toSorted(compare).slice(a, b)` over a stored
+    /// collection, with constant bounds that are not negative.
+    fn ordered_window(&mut self, f: &Frame, e: &'a Expression<'a>) -> Result<bool> {
+        let Expression::CallExpression(slice) = e.get_inner_expression() else {
+            return Ok(false);
+        };
+        if !matches!(self.graph.operation(&f.file, slice)?, Ty::Method(_, n) if n == "slice")
+            || slice.arguments.is_empty()
+            || slice.arguments.len() > 2
+            || !slice.arguments.iter().all(|a| {
+                matches!(
+                    a.as_expression().map(|e| e.get_inner_expression()),
+                    Some(Expression::NumericLiteral(_))
+                )
+            })
+        {
+            return Ok(false);
+        }
+        let Some(Expression::CallExpression(sort)) = slice
+            .callee
+            .as_member_expression()
+            .map(|m| m.object().get_inner_expression())
+        else {
+            return Ok(false);
+        };
+        if !matches!(self.graph.operation(&f.file, sort)?, Ty::Method(_, n) if n == "toSorted")
+            || sort.arguments.len() != 1
+        {
+            return Ok(false);
+        }
+        let Some(rows) = sort.callee.as_member_expression().map(|m| m.object()) else {
+            return Ok(false);
+        };
+        Ok(
+            matches!(self.binding(f, rows), Some(Binding::Field(name)) if self
+                .state
+                .get(&name)
+                .is_some_and(|s| s.field.is_none() && self.plan.inputs[&s.input].wish.is_none())),
+        )
+    }
+
+    /// Declares the index a window over a sort by one number field reads
+    /// (PLAN-101): the field, then the collection's order. A sort by
+    /// anything else declares none and is answered by a pass.
+    fn declare_window_index(&mut self, pipe: &Pipeline) {
+        let [scan, sort, window] = pipe.nodes.as_slice() else {
+            return;
+        };
+        let (Operator::Scan { relation }, Operator::Sort { compare, .. }, Operator::Window { .. }) =
+            (&scan.operator, &sort.operator, &window.operator)
+        else {
+            return;
+        };
+        let Some((sorted, field, direction)) =
+            commonfabric_core_verify::row_field_sort(&self.plan, *compare)
+        else {
+            return;
+        };
+        if sorted != *relation {
+            return;
+        }
+        let keys = commonfabric_core_verify::sorted_window_key(field, direction.clone());
+        let indexes = &mut self.plan.relations.get_mut(relation).unwrap().indexes;
+        if indexes
+            .values()
+            .any(|index| matches!(index, IndexDef::Ordered { keys: declared } if *declared == keys))
+        {
+            return;
+        }
+        // The index is named by its key, so the same key has the same
+        // name in every plan of the lineage.
+        let mut id = field.0
+            ^ if direction == Direction::Descending {
+                1 << 31
+            } else {
+                0
+            };
+        while indexes.contains_key(&SearchIndexId(id)) {
+            id = id.wrapping_add(1);
+        }
+        indexes.insert(SearchIndexId(id), IndexDef::Ordered { keys });
+    }
+
     pub(super) fn pipeline_output(
         &mut self,
         f: &mut Frame,
@@ -543,6 +626,13 @@ impl<'a> Lower<'a, '_> {
             // A bare union exports one value per row just like an identity map.
             mapped = !count;
             self.list_source(&mut pipe, window, 0)?
+        } else if map.is_none() && !count && self.ordered_window(f, window)? {
+            // A window of a stored collection in an order of its own is a
+            // view of the collection's rows (PLAN-102).
+            mapped = true;
+            let edge = self.list_source(&mut pipe, window, 0)?;
+            self.declare_window_index(&pipe);
+            edge
         } else {
             return Ok(None);
         };

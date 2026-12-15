@@ -250,8 +250,8 @@ impl WindowRead<'_> {
 use super::{EvalCounters, Evaluator, QueryOutput};
 use commonfabric_core_ir::plan::{
     Comparison, Direction, ExecutablePlan, Exit, FieldId, IndexDef, Operation, Operator,
-    OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope, TypeDef,
-    ValueId, WindowAnchor,
+    OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RelationSource, RowSetMode,
+    Scope, TypeDef, ValueId, WindowAnchor,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use std::collections::BTreeMap;
@@ -555,6 +555,149 @@ impl Evaluator<'_> {
         )
         .map(Some)
     }
+}
+
+/// The most rows a window read from an index gives its reader. A window
+/// that ends further in is answered by a pass.
+const SORTED_WINDOW_ROWS: usize = 1024;
+
+/// A query whose rows an index of the store selects: a window over a sort
+/// of a stored relation's rows by one number field.
+pub struct SortedWindow {
+    /// The relation the query reads.
+    pub relation: RelationId,
+    /// The index the plan declares for the sort (PLAN-101).
+    pub index: Index,
+    /// How many rows from the start of the index hold the window.
+    pub rows: usize,
+}
+
+/// Recognizes a query that reads a relation only as a window over a sort by
+/// one number field, with an index declared for it (PLAN-101, STORE-38).
+/// Evaluated on the first `rows` rows of the index, in every class, the
+/// query gives what it gives on the whole relation, unless a row's field is
+/// NaN, which the comparison and the index order differently.
+pub fn sorted_window(plan: &ExecutablePlan, id: QueryId) -> Option<SortedWindow> {
+    let query = plan.queries.get(&id)?;
+    let (scan, sort, window, tail) = match query.nodes.as_slice() {
+        [scan, sort, window] => (scan, sort, window, None),
+        [scan, sort, window, tail] => (scan, sort, window, Some(tail)),
+        _ => return None,
+    };
+    let (
+        Operator::Scan { relation },
+        Operator::Sort {
+            from: sorted,
+            compare,
+        },
+        Operator::Window { spec, from },
+    ) = (&scan.operator, &sort.operator, &window.operator)
+    else {
+        return None;
+    };
+    // The one node that may follow reads the window's rows and nothing
+    // else of the space.
+    if let Some(tail) = tail {
+        let Operator::Map {
+            from,
+            function,
+            sub_key: None,
+        } = &tail.operator
+        else {
+            return None;
+        };
+        let reads = &plan.functions.get(function.0 as usize)?.effects.reads;
+        if from.node.0 != 2
+            || reads.relations.iter().any(|read| read != relation)
+            || reads.fields.iter().any(|read| read.relation != *relation)
+            || !reads.queries.is_empty()
+            || !reads.inputs.is_empty()
+        {
+            return None;
+        }
+    }
+    let definition = plan.relations.get(relation)?;
+    // A slice's bounds are its start and its end, as whole numbers from
+    // zero up.
+    let bound = |argument: &QueryArgument| {
+        let QueryArgument::Constant { id } = argument else {
+            return None;
+        };
+        match plan.constants.get(id.0 as usize)? {
+            commonfabric_core_ir::plan::Constant::Value {
+                value: commonfabric_core_ir::plan::Literal::Number { value },
+                ..
+            } => {
+                let value = f64::from_bits(value.bits());
+                (value >= 0.0 && value.fract() == 0.0 && value <= SORTED_WINDOW_ROWS as f64)
+                    .then_some(value as usize)
+            }
+            _ => None,
+        }
+    };
+    let rows = bound(&spec.count)?;
+    if let Some(start) = &spec.offset {
+        bound(start)?;
+    }
+    if sorted.node.0 != 0
+        || from.node.0 != 1
+        || query.output.node.0 as usize + 1 != query.nodes.len()
+        || !query.parameters.is_empty()
+        || definition.scope != Scope::PerSpace
+        || !matches!(definition.source, RelationSource::Stored)
+        || query.row_set_mode != RowSetMode::Strict
+        || !matches!(spec.anchor, WindowAnchor::Slice)
+        || spec.direction != Direction::Ascending
+        || spec.order.len() != 2
+        || spec.order[0].column != OrderColumn::InputOrder
+        || spec.order[1].column != OrderColumn::RowIdentity
+        || spec
+            .order
+            .iter()
+            .any(|key| key.direction != Direction::Ascending)
+        || !plain_columns(plan, definition)
+    {
+        return None;
+    }
+    let (sorted, field, direction) = commonfabric_core_verify::row_field_sort(plan, *compare)?;
+    let keys = commonfabric_core_verify::sorted_window_key(field, direction);
+    let index = definition.indexes.iter().find_map(|(&id, index)| {
+        matches!(index, IndexDef::Ordered { keys: declared } if *declared == keys)
+            .then_some(Index::Declared(id.0))
+    })?;
+    (sorted == *relation).then_some(SortedWindow {
+        relation: *relation,
+        index,
+        rows,
+    })
+}
+
+/// Whether every field of the relation is a scalar the index's reader
+/// materializes as the loader does.
+fn plain_columns(
+    plan: &ExecutablePlan,
+    definition: &commonfabric_core_ir::plan::RelationDef,
+) -> bool {
+    definition.fields.values().all(|f| {
+        f.ty.requires_integrity.is_none()
+            && f.nested_path.is_none()
+            && f.storage != commonfabric_core_ir::plan::StorageClass::CollaborativeText
+            && matches!(
+                plan.types[f.ty.ty.0 as usize],
+                TypeDef::Int
+                    | TypeDef::Unit
+                    | TypeDef::Decimal { .. }
+                    | TypeDef::Number
+                    | TypeDef::Bool
+                    | TypeDef::Time
+                    | TypeDef::Date
+                    | TypeDef::String
+                    | TypeDef::Bytes
+                    | TypeDef::Enum { .. }
+                    | TypeDef::Opaque
+                    | TypeDef::Principal
+            )
+    })
 }
 
 impl Evaluator<'_> {
