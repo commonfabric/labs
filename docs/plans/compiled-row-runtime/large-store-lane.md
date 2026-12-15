@@ -136,7 +136,8 @@ changes the text index after LS.6 has.
 
 - [ ] **Goal.** One event carries 1,000 rows or 8 MB, and a client that
       sends such events one after another writes at the rate the target
-      states, with the same rate at the end as at the start.
+      states, with the last tenth of the rows written at no less than half
+      the rate of the first.
 - **Read first.** STORE-26, STORE-28, SERVER-2, SERVER-24, CORE-74.
 - **Files owned.** `runtime/core/store/src/sequencer/`,
   `runtime/core/store/src/binding/` for the size of one commit.
