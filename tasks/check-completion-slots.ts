@@ -141,10 +141,6 @@ export const NO_OPTION_CANDIDATES = new Map<string, string>([
     "an opaque lineage id from cf pattern history --json",
   ],
   [
-    "pattern delete:version-id",
-    "an opaque version id from cf pattern history --json",
-  ],
-  [
     "pattern link:number",
     "a shared version number, which cf pattern history lists",
   ],

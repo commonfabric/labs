@@ -526,67 +526,66 @@ export async function rollback(
 
 /** What `cf pattern delete` takes beyond the index options. */
 export interface DeleteCLIOptions extends IndexCLIOptions {
+  /** Delete every version of the pattern. */
   all?: boolean;
+
+  /** The pattern's lineage id, in place of an entry file. */
   lineage?: string;
-  versionId?: string;
 }
 
 /**
- * What a `cf pattern delete` command line names, which is exactly one of: a
- * version of an entry, an entry's whole history (`--all`), a history by its
- * id (`--lineage`), or a version by its id (`--version-id`).
+ * Returns what a `cf pattern delete` command line names: a pattern, by its
+ * entry file or by `--lineage`, and either one version of it or, with
+ * `--all`, every version. Under `--lineage` there is no entry file, so the
+ * first positional is the version.
  *
- * @throws ValidationError when it names none of them, or more than one.
+ * @throws ValidationError when it names no pattern, or does not name exactly
+ *   one of a version and `--all`.
  */
 function deleteRequestOf(
   options: DeleteCLIOptions,
-  entry: string | undefined,
-  version: string | undefined,
+  first: string | undefined,
+  second: string | undefined,
 ): DeleteRequest {
   const refuse = (message: string): never => {
     throw new ValidationError(message, { exitCode: 1 });
   };
-  const byId =
-    "--lineage and --version-id each name what to delete by its id; give one of them, with no entry file and no --all.";
-  const { lineage, versionId } = options;
-  if (lineage !== undefined) {
-    if (versionId !== undefined || entry !== undefined || options.all) {
-      refuse(byId);
-    }
-    return { lineageId: lineage };
-  }
-  if (versionId !== undefined) {
-    if (entry !== undefined || options.all) refuse(byId);
-    return { versionId };
-  }
-  if (entry === undefined) {
-    return refuse(
-      "Name the entry file whose versions to delete, or a history or a version by its id (--lineage, --version-id).",
+  const byId = options.lineage !== undefined;
+  if (byId && second !== undefined) {
+    refuse(
+      "--lineage names the pattern in place of an entry file; give only the version to delete, or --all.",
     );
   }
+  const entry = byId ? undefined : first;
+  const version = byId ? first : second;
+  const lineage = options.lineage !== undefined
+    ? { lineageId: options.lineage }
+    : entry !== undefined
+    ? { entry: absPath(entry) }
+    : refuse(
+      "Name the entry file whose versions to delete, or the pattern by its id (--lineage).",
+    );
   if ((version === undefined) === (options.all !== true)) {
     refuse(
       "Name the one version to delete (cf pattern history lists them), or pass --all to delete every version of the pattern; not both.",
     );
   }
-  return version === undefined
-    ? { entry: absPath(entry), all: true }
-    : { entry: absPath(entry), version };
+  return version === undefined ? { lineage, all: true } : { lineage, version };
 }
 
 /**
  * `cf pattern delete`: deletes kept versions from the index for good. It
  * asks for no confirmation, since nothing it could ask would bring a version
- * back; deleting every version of a pattern takes `--all` or the history's
- * id, so a missing version number never does it.
+ * back; deleting every version of a pattern takes `--all`, so a missing
+ * version number never does it.
  */
 export async function deleteVersions(
   options: DeleteCLIOptions,
-  entry?: string,
-  version?: string,
+  first?: string,
+  second?: string,
   { render: out = render, ...access }: IndexDeps = {},
 ): Promise<void> {
-  const request = deleteRequestOf(options, entry, version);
+  const request = deleteRequestOf(options, first, second);
   await ownerOnly(async () => {
     const report = await deleteKept(request, await indexFor(options, access));
     out(options.json ? report : deleteLines(report).join("\n"), {
@@ -962,11 +961,7 @@ export const pattern = new Command()
         .option("--all", "Delete every version of the pattern.")
         .option(
           "--lineage <lineageId:string>",
-          "Delete every version of the pattern with this id, as cf pattern history --json lists it, in place of an entry file.",
-        )
-        .option(
-          "--version-id <versionId:string>",
-          "Delete the version with this id, in place of an entry file and a version number.",
+          "The pattern, by the lineage id cf pattern history --json lists, in place of an entry file: for one with no file on this machine.",
         )
         .example(
           cliText("cf pattern delete ./bins.tsx 3"),

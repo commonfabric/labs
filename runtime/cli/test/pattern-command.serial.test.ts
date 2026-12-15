@@ -5,10 +5,10 @@
  * answered from the LLM client's process-wide mock catalog.
  */
 
-import { ValidationError } from "@cliffy/command";
 import { expect } from "@std/expect";
 import { join } from "@std/path";
 import { stub } from "@std/testing/mock";
+import { ValidationError } from "@cliffy/command";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import { Identity, issueDelegation } from "@commonfabric/identity";
 import {
@@ -797,9 +797,12 @@ describe("pattern", () => {
       lineages.keep(await entrysSlot());
 
       await deleteVersions(options(), entry, "1", ownerDeps());
-      await deleteVersions(options({ all: true }), entry, undefined, {
-        ...ownerDeps(),
-      });
+      await deleteVersions(
+        options({ all: true }),
+        entry,
+        undefined,
+        ownerDeps(),
+      );
 
       expect(deletions().map(({ fn, body }) => [fn, body])).toEqual([
         ["deleteVersion", { versionId: "ver-1" }],
@@ -808,17 +811,17 @@ describe("pattern", () => {
       expect(String(rendered[0].value)).toContain("Deleted v1 from the index.");
     });
 
-    it("deletes by id with no entry file", async () => {
+    it("deletes from a pattern named by its lineage id, with no entry file", async () => {
       lineages.keep(await entrysSlot());
 
       await deleteVersions(
-        options({ versionId: "ver-2", json: true }),
-        undefined,
+        options({ lineage: "lin-1", json: true }),
+        "2",
         undefined,
         ownerDeps(),
       );
       await deleteVersions(
-        options({ lineage: "lin-1" }),
+        options({ lineage: "lin-1", all: true }),
         undefined,
         undefined,
         ownerDeps(),
@@ -832,30 +835,32 @@ describe("pattern", () => {
         value: {
           deleted: "version",
           versionId: "ver-2",
+          seq: 2,
           lineageDeleted: false,
           droppedShare: false,
+          shared: false,
         },
         json: true,
       });
     });
 
-    it("refuses, deleting nothing, a command line that does not name exactly one thing to delete", async () => {
+    it("refuses, deleting nothing, a command line that names no pattern, or not exactly one of a version and --all", async () => {
       lineages.keep(await entrysSlot());
       const refused = (
         extra: Record<string, unknown>,
-        file?: string,
-        version?: string,
+        first?: string,
+        second?: string,
       ) =>
-        expect(deleteVersions(options(extra), file, version, ownerDeps()))
+        expect(deleteVersions(options(extra), first, second, ownerDeps()))
           .rejects.toThrow(ValidationError);
 
       await refused({}, entry);
       await refused({ all: true }, entry, "1");
       await refused({});
       await refused({ all: true });
-      await refused({ lineage: "lin-1" }, entry);
-      await refused({ lineage: "lin-1", versionId: "ver-1" });
-      await refused({ versionId: "ver-1", all: true });
+      await refused({ lineage: "lin-1" });
+      await refused({ lineage: "lin-1", all: true }, "1");
+      await refused({ lineage: "lin-1" }, entry, "1");
 
       expect(deletions()).toEqual([]);
     });

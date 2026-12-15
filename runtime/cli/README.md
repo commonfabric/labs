@@ -4108,7 +4108,12 @@ line says how many. One whose data files include anything but the files an
 interface is written in (`.html`, `.htm`, `.js`, `.mjs`, `.css`) and media
 assets (images, fonts, sounds) may hold the person's own data, so the index is
 asked to keep it private: the sharing setting never shares it, and the deploy's
-line names the files. `cf pattern share` checks such a version and shares it.
+line names the files. The same holds for a checkpoint, for a rollback to such a
+version, and for the versions `cf pattern share` keeps. `cf pattern share` runs
+the privacy check over every file of such a version, data files included, and
+shares it. The rule goes by a file's extension: it does not read an interface
+file or an image for what it holds, and it does not see data written into the
+pattern's source, which `--keep-private` is for.
 
 `--keep-private` on `piece new <file>` and `piece setsrc` keeps the version of
 that deploy private in the same way, whatever its files, for a pattern whose
@@ -4136,17 +4141,6 @@ first version, and that pattern deployed unchanged keeps no version. None of
 them goes with `--no-index-version`, `setsrc --origin` or `new --from-index`
 (none of which keeps a version), and `--version-origin` does not go with
 `--version-entry`.
-
-`cf pattern delete <entry> <version>` deletes one kept version from the index
-for good, and `cf pattern delete <entry> --all` every version of the pattern;
-with neither a version nor `--all` it deletes nothing. `--lineage <lineageId>`
-and `--version-id <versionId>` name what to delete by the id
-`cf pattern history
---json` lists, in place of an entry file, for a pattern with
-no file on this machine, such as one an agent made. It asks for no confirmation.
-The files on disk and running pieces are left as they are, and the next deploy
-keeps a new version. A version that was already shared stays readable by anyone
-holding its id, and the command says so; a share still being checked is dropped.
 
 `cf pattern checkpoint <entry> --cell <piece>` keeps what a piece runs now as a
 private version of the entry's lineage, without deploying: the pattern the piece
@@ -4177,6 +4171,18 @@ bring that back, unless `--force`, and it never writes outside the pattern's
 directory. Naming the current version with `--force` writes its files back
 without a new version. Running pieces keep the source they have until the next
 `cf piece setsrc`.
+
+`cf pattern delete <entry> <version>` deletes one kept version from the index
+for good, and `cf pattern delete <entry> --all` every version of the pattern; it
+takes exactly one of the two, so leaving the version out deletes nothing.
+`--lineage <lineageId>` names the pattern in place of the entry file, by the id
+`cf pattern history --json` lists, for a pattern with no file on this machine,
+such as one an agent made. It asks for no confirmation. The files on disk and
+running pieces are left as they are, and the next deploy keeps a new version.
+The command says what the deletion leaves: a version that was already shared
+stays readable by anyone holding its id, a share still being checked is dropped,
+and when the newest version is the one deleted, the one before it is the newest
+again and the sharing setting covers it.
 
 ### Sharing
 
