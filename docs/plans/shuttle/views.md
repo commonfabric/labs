@@ -12,9 +12,9 @@ disciplines it leans on are in
   `q` returns to the prompt exactly where it was. Moving is always an
   explicit act (a `cd` from inside the view's command line).
 - **Views are pure logic plus injected terminal deps**, the architecture
-  `runtime/cli/lib/tui` supports: raw-mode terminal handling
-  sits in one module, and state and key handling are pure and testable
-  without a terminal.
+  `runtime/cli/lib/shuttle/terminal.ts` implements: raw-mode terminal
+  handling sits in one module, and state and key handling are pure and
+  testable without a terminal.
 - **Everything live obeys the settle discipline**: one repaint per quiet
   runtime (guard plus `idle()`), never a timer. A view's own sinks are
   canceled on exit; a watch's sink belongs to the watch, which outlives
