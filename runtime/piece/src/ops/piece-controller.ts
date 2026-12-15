@@ -2295,7 +2295,9 @@ const MAX_ROW_HOPS = 8;
  * piece ({@link carriesPieceMetadata}), which is asked before the read:
  * setup's validation of the stored input reads no other document, and a read
  * of a labeled one would join its label to the transaction. `visited` holds
- * the rows already read from in this chain, and a repeat ends it.
+ * the rows already read from in this chain, and a repeat ends it. Malformed
+ * stored link bytes in a row raise {@link SuppliedLinkIncompatibleError} so
+ * callers refuse the link rather than treating the row as the end of the chain.
  */
 function rowTarget(
   row: Cell<unknown>,
@@ -2318,8 +2320,8 @@ function rowTarget(
   let parsed: NormalizedLink;
   try {
     parsed = parseLinkOrThrow(stored, row);
-  } catch {
-    return undefined;
+  } catch (error) {
+    throw new SuppliedLinkIncompatibleError(describeFailure(error));
   }
   return pieces.runtime.getCellFromLink(
     { ...parsed, schema: undefined },
@@ -2414,12 +2416,23 @@ function resolveDurableSource(
   // A direct Cell view can be narrowed with asSchema() just as easily as a
   // serialized alias can carry a narrowed schema. Neither is a future-value
   // invariant, so a static producer proof needs producer-owned metadata.
-  const through = followRows
-    ? durableSourceThroughRows(linkedCell, baseCell, pieces)
-    : {
-      durableSource: durableSourceContract(linkedCell, pieces),
-      source: linkedCell,
-    };
+  let through: {
+    durableSource: DurableSourceContract | undefined;
+    source: Cell<unknown>;
+  };
+  try {
+    through = followRows
+      ? durableSourceThroughRows(linkedCell, baseCell, pieces)
+      : {
+        durableSource: durableSourceContract(linkedCell, pieces),
+        source: linkedCell,
+      };
+  } catch (error) {
+    if (error instanceof SuppliedLinkIncompatibleError) {
+      throw incompatibleLinkError(displayPath, error);
+    }
+    throw error;
+  }
   const source = through.source;
   let durableSource = through.durableSource;
   const heldToPriorContract = durableSource === undefined &&
@@ -6453,7 +6466,14 @@ async function syncRetainedLinkMetadata(
         await load(source);
         // A document that is not a row ends the chain, a piece's among
         // them, so nothing here recovers a contract or reads a result.
-        source = rowTarget(source, argumentCell, pieces, visited);
+        // Malformed stored link bytes in a row are refused by the link
+        // validator below, not prefetched here.
+        try {
+          source = rowTarget(source, argumentCell, pieces, visited);
+        } catch (error) {
+          if (error instanceof SuppliedLinkIncompatibleError) break;
+          throw error;
+        }
       }
     }),
   );

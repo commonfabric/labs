@@ -17,6 +17,7 @@ import {
   setPieceReconciliation,
 } from "@commonfabric/runner";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import { ExtendedStorageTransaction } from "../../runner/src/storage/extended-storage-transaction.ts";
 import { patchableCell } from "../../runner/test/support/patchable-cell.ts";
 import { watchMetaReads } from "../../runner/test/support/watch-meta-reads.ts";
 import {
@@ -3084,6 +3085,111 @@ describe("piece source lifecycle", () => {
     expect((await piece.checkPattern(optionalModeProgram(2))).compatible)
       .toBe(true);
     expect(await piece.changeSource(action)).toEqual({ status: "applied" });
+  });
+
+  it("reports a malformed stored row link as a retained-link incompatibility rather than falling back to the prior argument schema", async () => {
+    const modeHandleProgram = (tag: string): RuntimeProgram => ({
+      main: "/main.tsx",
+      files: [{
+        name: "/main.tsx",
+        contents: [
+          "import { type Cell, pattern } from 'commonfabric';",
+          "interface Input { value: number; mode?: Cell<number>; }",
+          `export default pattern<Input>(({ value }) => ({ value, tag: ${
+            JSON.stringify(tag)
+          } }));`,
+          "",
+        ].join("\n"),
+      }],
+    });
+    const piece = await pieces.create(modeHandleProgram("v1"), {
+      input: { value: 4 },
+    });
+    const row = runtime.getCell(
+      pieces.getSpace(),
+      `malformed-row-${crypto.randomUUID()}`,
+    );
+    await runtime.editWithRetry((tx) => {
+      row.withTx(tx).setRawUntyped(3);
+    });
+    await seedLegacyModeLink(piece, row);
+    const { id: rowId } = row.getAsNormalizedFullLink();
+
+    const prototype = ExtendedStorageTransaction.prototype;
+    const readOrThrow = prototype.readOrThrow;
+    prototype.readOrThrow = function (address, options) {
+      if (
+        address.id === rowId && address.path.length === 1 &&
+        address.path[0] === "value"
+      ) {
+        return linkRefFrom({ path: "not an array" } as never) as never;
+      }
+      return readOrThrow.call(this, address, options);
+    };
+
+    try {
+      const report = await piece.checkPattern(modeHandleProgram("v2"));
+      expect(report.compatible).toBe(false);
+      expect(report.issues.retainedLinks).toBeDefined();
+      expect(
+        isPieceSourceCompatibilityRefusal(
+          new Error(report.issues.retainedLinks),
+        ),
+      ).toBe(true);
+      expect(report.issues.retainedLinks).toContain(
+        "input link at mode schema is not compatible:",
+      );
+    } finally {
+      prototype.readOrThrow = readOrThrow;
+    }
+  });
+
+  it("throws as raised a storage read failure while following a retained row, rather than treating it as incompatible", async () => {
+    const source = await pieces.create(numberValueProgram(), { input: {} });
+    const piece = await pieces.create(optionalModeProgram(1), {
+      input: { value: 4 },
+    });
+    const row = runtime.getCell(
+      pieces.getSpace(),
+      `failing-row-${crypto.randomUUID()}`,
+    );
+    const producer = (await source.result.getCell()).key("value");
+    await runtime.editWithRetry((tx) => {
+      row.withTx(tx).set(producer);
+    });
+    await seedLegacyModeLink(piece, row);
+    const { id: rowId } = row.getAsNormalizedFullLink();
+    const readFailure = "the retained row value could not be read";
+
+    const prototype = ExtendedStorageTransaction.prototype;
+    const readOrThrow = prototype.readOrThrow;
+    prototype.readOrThrow = function (address, options) {
+      if (
+        address.id === rowId && address.path.length === 1 &&
+        address.path[0] === "value"
+      ) {
+        throw new Error(readFailure);
+      }
+      return readOrThrow.call(this, address, options);
+    };
+
+    try {
+      await expect(piece.checkPattern(optionalModeProgram(2))).rejects
+        .toThrow(readFailure);
+      const failure = await piece.setPattern(optionalModeProgram(2)).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(Error);
+      expect(isPieceSourceCompatibilityRefusal(failure)).toBe(false);
+      expect(failure instanceof Error ? failure.message : undefined).toContain(
+        readFailure,
+      );
+    } finally {
+      prototype.readOrThrow = readOrThrow;
+    }
+    expect((await piece.checkPattern(optionalModeProgram(2))).compatible)
+      .toBe(true);
   });
 
   it("records evidence for a retained link without a durable contract", async () => {
