@@ -1108,3 +1108,32 @@ export const authors = test("message author", t=>{
         "seed 0\nPASS message author\n"
     );
 }
+
+#[test]
+fn t_lang_26_and_t_share_13_personalize_the_view_and_enforce_the_verb() {
+    let dir = scenario(
+        r#"import { type Default, handler, myRole, pattern, type PatternState, type RequiresOwner } from "@commonfabric/pattern-language";
+type Room = { title: Default<string, "Old"> };
+const rename = handler<RequiresOwner<{ title: string }>, Room>(({ title }, s) => { s.title = title; });
+export default pattern((s: PatternState<Room>) => ({ role: myRole(), rename: rename(s), title: s.title }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Room from "./main.tsx";
+export const membership = test("room roles", t => {
+  const owner = t.owner("Ada");
+  const writer = t.writer("Ben");
+  const room = Room({});
+  return [
+    owner.sees(room.role, "owner"),
+    writer.sees(room.role, "writer"),
+    writer.sends(room.rename, { title: "Wrong" }).refused("policy"),
+    owner.sees(room.title, "Old"),
+    owner.sends(room.rename, { title: "New" }),
+    writer.sees(room.title, "New"),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS room roles\n"
+    );
+}

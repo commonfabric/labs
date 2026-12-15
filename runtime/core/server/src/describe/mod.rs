@@ -356,10 +356,11 @@ pub(crate) fn describe_plan(
         }
         let required = verb_role(plan, v.handler);
         let mut requirements = vec![
-            if required == Role::Sender {
-                "sender"
-            } else {
-                "writer"
+            match required {
+                Role::Sender => "sender",
+                Role::Owner => "owner",
+                Role::Writer => "writer",
+                Role::Reader => "reader",
             }
             .into(),
         ];
@@ -461,9 +462,11 @@ pub(crate) fn describe_plan(
     })
 }
 
-/// Only the checked interface can lower a verb's role requirement.
+/// The checked interface declares the minimum role for each handler.
 pub(crate) fn verb_role(plan: &ExecutablePlan, handler: HandlerId) -> Role {
-    if plan.interface.sender_handlers.contains(&handler) {
+    if plan.interface.owner_handlers.contains(&handler) {
+        Role::Owner
+    } else if plan.interface.sender_handlers.contains(&handler) {
         Role::Sender
     } else {
         Role::Writer

@@ -292,6 +292,7 @@ impl Machine<'_, '_, '_> {
                 self.read_field(key, *field, &link)?;
                 Value::Bool(false)
             }
+            MyRole { .. } => Value::Reason(UnavailableReason::Refused),
             PrincipalOf { values, kind } => {
                 let fields = self.args(frame, values)?;
                 let observed = self.operation_label()?;

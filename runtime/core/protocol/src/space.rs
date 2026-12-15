@@ -200,6 +200,19 @@ pub struct TemplateReview {
 }
 
 impl Review {
+    /// A grant proposed before creation carries the signed genesis as its target.
+    pub fn decode_creation(bytes: &[u8]) -> Option<Create> {
+        let (REVIEW, r) = Reader::message(bytes).ok()? else {
+            return None;
+        };
+        let [id, space, verb, target] = r.fields().ok()?;
+        let create = Create::decode(target)?;
+        (request(id)? == create.request_id
+            && space == create.genesis.space_id
+            && verb == 1u32.to_le_bytes())
+        .then_some(create)
+    }
+
     pub fn encode_template(&self, instance: [u8; 32], action: TemplateReview) -> Option<Vec<u8>> {
         if self.request_id == 0 {
             return None;

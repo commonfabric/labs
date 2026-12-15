@@ -182,6 +182,13 @@ impl<'a> Lower<'a, '_> {
         let mut parameters = self.request_parameters.clone();
         let mut inputs = Set::new();
         view::compact(&mut body.block, &mut inputs, &mut parameters)?;
+        if body.block.reads_viewer_role() {
+            return Err(Error::error(
+                &f.file,
+                "LANG-125",
+                "A rule cannot read the viewer's role",
+            ));
+        }
         let mut args = vec![];
         for p in &parameters {
             inputs.insert(match p.source {

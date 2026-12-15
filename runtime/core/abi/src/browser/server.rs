@@ -106,6 +106,10 @@ fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Labe
     }
     // The reserved count cannot be a valid input table length. Keeping
     // this extension inside its policy lets frames concatenate subscriptions.
+    if let Some(role) = p.viewer_role {
+        write.u32(u32::MAX - 1)?;
+        write.byte(role as u8)?;
+    }
     if let Some(mounts) = &p.mounts {
         write.u32(u32::MAX)?;
         count(write, mounts.len())?;

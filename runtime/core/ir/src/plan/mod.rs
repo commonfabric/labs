@@ -674,7 +674,9 @@ pub struct InterfaceDef {
     pub outputs: PlanTable<ViewId, ExportOutput>,
     pub queries: PlanMap<ExportQueryId, ExportQuery>,
     pub verbs: PlanTable<VerbId, ExportVerb>,
-    /// Handlers that admit the `sender` role. All others require `writer` (SHARE-14).
+    /// Handlers that require ownership at admission and commit (SHARE-23).
+    pub owner_handlers: PlanKeys<HandlerId>,
+    /// Handlers that admit the `sender` role (SHARE-14).
     pub sender_handlers: PlanKeys<HandlerId>,
     /// A stored field behind a scalar output. Writable exports bind the
     /// checked writable input, read-only exports bind the read reference.
@@ -788,6 +790,10 @@ impl Wire for InterfaceDef {
             self.ref_outputs.write(writer)?;
             self.ref_inputs.write(writer)?;
         }
+        if !self.owner_handlers.is_empty() {
+            writer.tag(0xf8)?;
+            self.owner_handlers.write(writer)?;
+        }
         Ok(())
     }
 
@@ -878,6 +884,13 @@ impl Wire for InterfaceDef {
                 && interface.ref_sites.is_empty()
                 && interface.ref_inputs.is_empty()
             {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf8) {
+            reader.tag()?;
+            interface.owner_handlers = Wire::read(reader)?;
+            if interface.owner_handlers.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }

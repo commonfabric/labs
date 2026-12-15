@@ -3,7 +3,11 @@
 import type { JSXElement } from "@commonfabric/api";
 import type { Integrity } from "@commonfabric/api/cfc-authoring";
 
-import { checkPlainEvalIntegrity, readPlainPrincipal } from "./plain-eval.ts";
+import {
+  checkPlainEvalIntegrity,
+  readPlainPrincipal,
+  readPlainRole,
+} from "./plain-eval.ts";
 
 declare const blob: unique symbol;
 declare const principal: unique symbol;
@@ -175,6 +179,11 @@ export interface HandlerContext {
 export type Verb<Event> = IsStoredType<Event> extends true
   ? ((event: Event) => void) & { readonly [verb]: true }
   : InvalidVerb;
+
+/** RULING-PENDING(LANG-125) Reads only the viewer's own role in a view. */
+export function myRole(ref?: object): "sender" | "reader" | "writer" | "owner" {
+  return readPlainRole(ref);
+}
 
 /** Reads the one subject attested by the projected label. */
 export function principalOf(

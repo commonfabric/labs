@@ -1353,6 +1353,96 @@ fn local_pending_ingress_is_restored_in_order_before_new_work() {
 }
 
 #[test]
+fn t_lang_26_ten_spaces_resolve_only_the_viewers_role() {
+    use commonfabric_core_exec::{
+        RowKey, World,
+        across::Source,
+        cfc::Session,
+        space_instance::{PrincipalId, Role, Subject},
+    };
+    use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_kernel::{Clearance, MemoPosition, make_principal};
+
+    let files = Files::new();
+    let plan = plan();
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let key = SigningKey::from_seed(&[42; 32]);
+    let name = key.did().to_string();
+    let session = |user: &str| {
+        Session::authenticated(
+            user.into(),
+            labels.public(),
+            Clearance::new(
+                &make_principal(0, &[Atom::User(user.into())]),
+                &[],
+                MemoPosition::default(),
+            ),
+            vec![1],
+            vec![],
+            0,
+        )
+    };
+    let me = session(&name);
+    let other = session("bea");
+    let mut world = World::default();
+    for n in 1..=10 {
+        let id = [n; 32];
+        files.seed(id, 1);
+        let role = match n {
+            1..=3 => Some(Role::Owner),
+            4..=6 => Some(Role::Writer),
+            7 => Some(Role::Reader),
+            8 => Some(Role::Sender),
+            _ => None,
+        };
+        if role.is_some() {
+            let mut store = Store::open(files.0.join(n.to_string())).unwrap();
+            store
+                .set_member(Subject::Principal(PrincipalId([13; 32])), Some(Role::Owner))
+                .unwrap();
+            store
+                .set_member(Subject::Principal(PrincipalId(key.did().digest())), role)
+                .unwrap();
+        }
+        let room = files.space(id);
+        let local = RowKey {
+            relation: REL.relation,
+            id: Id::from_bytes(id),
+        };
+        let reader = Viewer {
+            user: &name,
+            ..viewer()
+        };
+        let source = if n == 10 {
+            Source::Refused
+        } else {
+            Source::Loaded(&room)
+        };
+        binding(&verified, id, false)
+            .project_reference(
+                source,
+                &reader,
+                Id::from_bytes([0; 32]),
+                local.clone(),
+                &mut world,
+                &mut labels,
+            )
+            .unwrap();
+        let projection = &world.references[&local];
+        assert_eq!(
+            projection.viewer_role(&me),
+            role.ok_or(UnavailableReason::Refused)
+        );
+        assert_eq!(
+            projection.viewer_role(&other),
+            Err(UnavailableReason::Refused)
+        );
+    }
+}
+
+#[test]
 fn t_xspace_15_references_are_projected_as_each_reader() {
     use commonfabric_core_exec::{RowKey, World, across::Source, cfc::Session};
     use commonfabric_core_ir::identity::Id;

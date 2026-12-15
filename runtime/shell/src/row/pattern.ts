@@ -143,6 +143,10 @@ export async function mountPattern(
   session: RowSession,
   end: (message: EndSession) => Promise<void>,
   report: (error: unknown) => void,
+  onSpaceAct?: (
+    input: Readonly<Record<string, unknown>>,
+    planHash: string,
+  ) => Promise<void>,
 ) {
   const { socket, token } = await engine(server, device, end);
   const live = new WebSocketRowTransport();
@@ -188,6 +192,7 @@ export async function mountPattern(
       confirmReview: (review) =>
         device.reviewPattern(() => Promise.resolve(review)),
       renderer: {
+        onSpaceAct,
         components: componentBindings,
         files: sub.instance && sub.branch === undefined
           ? fileSession(server.base, token, sub.space, sub.instance)

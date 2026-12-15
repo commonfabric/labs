@@ -1356,6 +1356,8 @@ fn t_verify_3_generator_covers_the_full_ir_instruction_and_exit_inventory() {
     assert!(encode_executable(&imported).is_ok());
     let mut profile_operations = inventory("Operation");
     assert!(profile_operations.remove("Library"));
+    // The inventory executes a handler, where a viewer role read is invalid.
+    assert!(profile_operations.remove("MyRole"));
     assert_eq!(operations, profile_operations);
     assert_eq!(exits, inventory("Exit"));
     let run = fixture.run(&plan, handler, args, 100_000);

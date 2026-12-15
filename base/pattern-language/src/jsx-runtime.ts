@@ -85,6 +85,16 @@ export declare namespace JSX {
     img: Omit<NativeIntrinsic["img"], "src"> & { src: string | BlobRef };
     audio: Omit<NativeIntrinsic["audio"], "src"> & { src: BlobRef };
     video: Omit<NativeIntrinsic["video"], "src"> & { src: BlobRef };
+    "cf-space-act": {
+      act: "create" | "grant" | "revoke" | "leave" | "delete";
+      verb: string;
+      space?: string;
+      subject?: Principal;
+      role?: string;
+      root?: string;
+      bindings?: readonly { id: number; value: string | number | boolean }[];
+      subjects?: readonly { role: string; subject: Principal }[];
+    };
     "cf-principal": { value: Principal };
     "cf-principal-input": {
       "oncf-change"?: (event: { value: Principal }) => void;

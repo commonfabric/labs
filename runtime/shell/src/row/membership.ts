@@ -1,10 +1,48 @@
 /** Maps authenticated space-instance reads to membership protocol steps. */
 
-import { type RowDriver, spaceDigest } from "@commonfabric/lib-shell/row";
+import { parseAddressStrict } from "@commonfabric/row-client/address";
+import {
+  type DeviceConnection,
+  type RowDriver,
+  spaceDigest,
+} from "@commonfabric/lib-shell/row";
 import type { Column, RowDelivery } from "@commonfabric/row-client/protocol";
 
 import { personalDirectory } from "./directory.ts";
 import type { MembershipTarget } from "./leave.ts";
+
+/** Connects each space under the same device and deployment. */
+export type Connect = (did: string) => Promise<DeviceConnection>;
+
+/** Rejects cross-deployment addresses before sending anything to this socket. */
+export function localSpace(address: string) {
+  const parsed = parseAddressStrict(address);
+  if (!parsed.space || !address.startsWith("cf://" + location.host + "/")) {
+    throw new Error("Open this address on its own deployment.");
+  }
+  return parsed.space;
+}
+
+/** Resolves the permanent instance without creating a space or a root. */
+export async function directoryFor(
+  connect: Connect,
+  principal: string,
+  did = principal,
+) {
+  const { driver } = await connect(did);
+  const result = await driver.resolve(`cf://${location.host}/${did}/~root`);
+  if (
+    result.kind !== "found" || result.target.kind !== "instance" ||
+    result.space !== spaceDigest(did)
+  ) {
+    throw new Error(
+      result.kind === "unavailable"
+        ? "Directory unavailable"
+        : "Personal directory not installed",
+    );
+  }
+  return openDirectory(driver, principal, result.entity);
+}
 
 /** Reads the one row of a reserved singleton, rejecting incomplete responses. */
 export function singleton(rows: RowDelivery) {

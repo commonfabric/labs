@@ -168,6 +168,7 @@ fn authenticate(
 pub(crate) enum Request {
     Editor(commonfabric_core_abi::collaborative::Request),
     Create(Create),
+    CreationReview(Create),
     Review(Review),
     PatternReview(
         Review,
@@ -185,6 +186,7 @@ impl Request {
     pub(crate) fn space(&self, subs: &BTreeMap<u32, Vec<u8>>) -> Option<Vec<u8>> {
         Some(match self {
             Self::Editor(m) => subs.get(&m.editor.sub_id)?.clone(),
+            Self::CreationReview(m) => m.genesis.space_id.to_vec(),
             Self::Review(m) | Self::PatternReview(m, ..) => m.space_id.to_vec(),
             Self::Outcome(m) => m.space_id.to_vec(),
             Self::Describe(m) => m.space.to_vec(),
@@ -216,7 +218,8 @@ impl Request {
                 }
                 .encode();
             }
-            Self::Review(Review { request_id, .. })
+            Self::CreationReview(Create { request_id, .. })
+            | Self::Review(Review { request_id, .. })
             | Self::PatternReview(Review { request_id, .. }, ..)
             | Self::Outcome(OutcomeQuery { request_id, .. })
             | Self::Describe(Describe { request_id, .. }) => {
@@ -409,6 +412,7 @@ fn request(bytes: &[u8], authority: &str) -> Result<Option<(Request, Options)>, 
             Request::Create(Create::decode(bytes).ok_or(End::Protocol)?)
         }
         Err(DecodeError::Unknown { kind: REVIEW }) => pattern_review(bytes)
+            .or_else(|| Review::decode_creation(bytes).map(Request::CreationReview))
             .or_else(|| Review::decode(bytes).map(Request::Review))
             .ok_or(End::Protocol)?,
         Err(DecodeError::Unknown { kind: OUTCOME }) => {

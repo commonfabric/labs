@@ -978,7 +978,17 @@ impl Shared {
         &self,
         actor: PrincipalId,
         g: &Genesis,
+        turn: Turn,
+    ) -> HostResult<CreateResult> {
+        self.create_reviewed(actor, g, turn, Vec::new())
+    }
+
+    pub(super) fn create_reviewed(
+        &self,
+        actor: PrincipalId,
+        g: &Genesis,
         mut turn: Turn,
+        reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
     ) -> HostResult<CreateResult> {
         use CreateResult::*;
         let id = g.space_id;
@@ -1012,7 +1022,7 @@ impl Shared {
         }
         slot.fence();
         let initialize = || {
-            let (record, live) = self.initialize(actor, g, digest)?;
+            let (record, live) = self.initialize(actor, g, digest, reviews)?;
             let directory = publish(&self.root, id, &record)?;
             HostResult::Ok((record, live, directory))
         };
@@ -1039,6 +1049,7 @@ impl Shared {
         actor: PrincipalId,
         g: &Genesis,
         digest: [u8; 32],
+        reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
     ) -> HostResult<(Registration, Live)> {
         let id = g.space_id;
         let created_at_ms = i64::try_from(g.created_at_ms)?;
@@ -1061,6 +1072,10 @@ impl Shared {
             },
             self.policy.sender_role,
         )?;
+        let now = crate::lifecycle::now() as i64;
+        for review in reviews.into_iter().filter(|n| n.expires_at_ms > now) {
+            core.reviews().register_creation_grant(review, now)?;
+        }
         self.policy.configure(&mut core);
         checkpoint(&self.root, id, core.store())?;
         let generation = core

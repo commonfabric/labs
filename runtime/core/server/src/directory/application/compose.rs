@@ -132,6 +132,15 @@ impl Live {
                 }
                 continue;
             };
+            if installed.plan.reads_viewer_role() {
+                host.world.instance_roles.insert(
+                    id,
+                    (
+                        current.session.principal.as_str().into(),
+                        self.core.role(peer.session.principal)?,
+                    ),
+                );
+            }
             if edges.iter().all(|(_, _, interface)| {
                 d.plan
                     .interface

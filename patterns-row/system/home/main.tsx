@@ -8,6 +8,7 @@ import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
 import { InboxNotice, NoteCard, SpaceDetails, TaskCard } from "./cards.tsx";
 import {
   acceptOffer,
+  acknowledgeSpaceAct,
   addFavorite,
   addJournalEntry,
   addSpace,
@@ -45,6 +46,7 @@ import {
   selectTab,
   setRetired,
   setUrl,
+  startSpaceAct,
   toggleTask,
 } from "./model.ts";
 
@@ -103,6 +105,13 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
       name: row.name,
       role: row.role,
     })),
+    startSpaceAct: startSpaceAct(state),
+    acknowledgeSpaceAct: acknowledgeSpaceAct(state),
+    pendingSpaceActs: state.spaceActs.filter((row) =>
+      viewer === state.owner && !row.complete
+    ).map((row) => ({ runId: row.runId, proposal: row.proposal })),
+    spaceActReceipts: state.receipts.filter(() => viewer === state.owner)
+      .map((row) => ({ runId: row.runId, step: row.step })),
     pendingRuns: state.protocolRuns.filter((row) =>
       viewer === state.owner && !row.complete
     ).map((row) => ({

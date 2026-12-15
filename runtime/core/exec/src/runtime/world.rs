@@ -252,13 +252,28 @@ impl ListingOmission {
 /// A read-only projection scoped to one reader and one invocation snapshot.
 #[derive(Clone)]
 pub struct ReferenceRead {
+    pub(crate) role: Option<commonfabric_core_store::schema::Role>,
     reader: Text,
     outcome: crate::availability::Outcome<Row>,
 }
 
 impl ReferenceRead {
     pub fn new(reader: Text, outcome: crate::availability::Outcome<Row>) -> Self {
-        Self { reader, outcome }
+        Self {
+            reader,
+            outcome,
+            role: None,
+        }
+    }
+
+    /// The me row is independent of whether the referenced row is readable.
+    pub fn viewer_role(
+        &self,
+        session: &crate::cfc::Session,
+    ) -> Result<commonfabric_core_store::schema::Role, UnavailableReason> {
+        self.role
+            .filter(|_| session.is_reader(&self.reader))
+            .ok_or(UnavailableReason::Refused)
     }
 
     /// A result cannot be reused by a different reader.
@@ -276,6 +291,8 @@ impl ReferenceRead {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// Instance handles resolved by the host in this viewer's snapshot.
+    pub instance_roles: PlanTable<Id, (Text, commonfabric_core_store::schema::Role)>,
     pub references: RowTable<ReferenceRead>,
     /// Exact deferred leaves in a strict, query-local member projection.
     /// Projecting such a leaf refuses the read. Nothing is stored at this address.

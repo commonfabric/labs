@@ -469,6 +469,27 @@ impl InstructionCheck<'_, '_, '_> {
                 }
                 value.provenance.origins
             }
+            Operation::MyRole { viewer, reference } => {
+                require(
+                    self.body.function.kind == FunctionKind::Pure,
+                    InvalidBinding,
+                )?;
+                self.operand(*viewer, &TypeDef::Principal)?;
+                if let Some(id) = reference {
+                    require(
+                        matches!(
+                            self.ty(*id)?,
+                            TypeDef::Row { .. }
+                                | TypeDef::Reference {
+                                    kind: RefKind::Instance { .. } | RefKind::RowRef { .. }
+                                }
+                        ),
+                        InvalidReferenceKind,
+                    )?;
+                }
+                self.result(&viewer_role_type())?;
+                0
+            }
             Operation::PrincipalOf { values, kind } => {
                 require(
                     matches!(

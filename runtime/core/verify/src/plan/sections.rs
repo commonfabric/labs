@@ -355,6 +355,13 @@ impl Schema<'_> {
             )?;
             self.work(&export.work)?;
         }
+        for &handler in &interface.owner_handlers {
+            self.handler(handler)?;
+            require(
+                !interface.sender_handlers.contains(&handler),
+                FunctionSignature,
+            )?;
+        }
         for &handler in &interface.sender_handlers {
             self.handler(handler)?;
         }
@@ -940,6 +947,16 @@ impl Schema<'_> {
                 }
                 let native = node.uses_native_properties();
                 require(allowed_tag(tag, native), InvalidTemplate)?;
+                if tag.index_key() == b"cf-space-act" {
+                    require(
+                        !native
+                            && events.is_empty()
+                            && children.is_empty()
+                            && attributes.contains_key(&Text::from("act"))
+                            && attributes.contains_key(&Text::from("verb")),
+                        InvalidTemplate,
+                    )?;
+                }
                 if tag.index_key() == b"cf-principal" {
                     let [TemplateNode::Hole { hole }] = children.as_slice() else {
                         return Err(InvalidTemplate);
@@ -2075,7 +2092,7 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-cfc-render-boundary cf-checkbox cf-code-editor cf-copy-button cf-custody-answer
         cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-hstack cf-iframe cf-image-input
         cf-input cf-link-preview cf-markdown cf-message-input cf-pattern-install
-        cf-principal cf-principal-input
+        cf-principal cf-principal-input cf-space-act
         cf-profile-badge cf-render cf-screen cf-select cf-submit-input cf-tab cf-tab-list
         cf-tab-panel cf-tabs cf-tags cf-textarea cf-theme cf-vstack
     ";

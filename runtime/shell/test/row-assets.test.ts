@@ -9,6 +9,11 @@ import {
   type BuildManifest,
   decodeServerMessage,
 } from "@commonfabric/row-client";
+import {
+  decodeClientMessage,
+  decodeSpaceMessage,
+  spaceVerbs,
+} from "@commonfabric/row-client/protocol";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -22,6 +27,7 @@ import {
 import { buildFixture } from "../../row-client/scripts/native-fixture.ts";
 import { compileRust } from "../../row-client/scripts/rust-compiler.ts";
 import { spaceDatabase } from "../../row-client/scripts/space-path.ts";
+import { SigningKey } from "../../row-client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import { publishFiles } from "./row-shell-directory.ts";
 
@@ -178,18 +184,26 @@ function connectCli(binary: string, host: string, dir: string, key: string) {
 }
 
 interface Deployment {
+  secondDevice(address: string): Promise<Page>;
+  writer(space: string, read?: string): Promise<() => Promise<void>>;
+  input(name: string): number;
+  recipients(): Promise<string[]>;
   page: Page;
   cli: ReturnType<typeof connectCli>;
   install(
     source: string,
     mode: "root" | "designate" | "rootless",
     bindings?: string,
+    publish?: boolean,
   ): Promise<string>;
   open(address: string): Promise<void>;
 }
 
 /** Starts a fresh directory before the owner has a Home or a device. */
-async function withPatterns(visit: (deployment: Deployment) => Promise<void>) {
+async function withPatterns(
+  visit: (deployment: Deployment) => Promise<void>,
+  enableSenders = false,
+) {
   const dir = await Deno.makeTempDir();
   try {
     const { assets, binary, release } = await build(dir);
@@ -203,7 +217,18 @@ async function withPatterns(visit: (deployment: Deployment) => Promise<void>) {
       "127.0.0.1:0",
       "--creator-key",
       key,
+      ...(enableSenders ? ["--any-creator-limit", "1"] : []),
     ]);
+    if (enableSenders) {
+      const settings = join(dir, "data", "creation.json");
+      await Deno.writeTextFile(
+        settings,
+        JSON.stringify({
+          ...JSON.parse(await Deno.readTextFile(settings)),
+          sender_role: true,
+        }),
+      );
+    }
     await withServer(
       cli,
       release ? ["serve", dir] : ["serve", dir, "--assets", assets],
@@ -212,10 +237,91 @@ async function withPatterns(visit: (deployment: Deployment) => Promise<void>) {
           const base = new URL("http://" + host);
           let linked = false;
           const command = connectCli(cli, host, dir, key);
+          let deviceKey = key;
+          let inputs: Record<string, number> = {};
+          async function grant(
+            key: string,
+            address: string,
+            subject: string,
+            role: string,
+          ) {
+            const child = new Deno.Command(cli, {
+              args: [
+                "--server",
+                "ws://" + host,
+                "--key",
+                key,
+                "--journal-dir",
+                key + ".journal",
+                "grant",
+                address,
+                subject,
+                role,
+                "--confirm-stdin",
+              ],
+              stdin: "piped",
+              stdout: "piped",
+              stderr: "piped",
+            }).spawn();
+            const w = child.stdin.getWriter();
+            await w.write(new TextEncoder().encode("yes\n"));
+            await w.close();
+            const result = await child.output();
+            expect(
+              result.success,
+              new TextDecoder().decode(result.stdout) +
+                new TextDecoder().decode(result.stderr),
+            ).toBe(true);
+          }
           await visit({
             page,
             cli: command,
-            async install(source, mode, bindings = "{}") {
+            async secondDevice(address) {
+              const second = await page.context().browser()!.newPage();
+              await second.goto(
+                rowLocation(base, { address, embed: false }).href,
+              );
+              await second.getByLabel("Identity key file").setInputFiles(
+                deviceKey,
+              );
+              return second;
+            },
+            async writer(space, read) {
+              deviceKey = join(dir, "writer.key");
+              const { did } = JSON.parse(await run(cli, ["keygen", deviceKey]));
+              if (enableSenders) {
+                await connectCli(cli, host, dir, deviceKey)(
+                  "home",
+                  "setup",
+                  entry,
+                );
+              }
+              const address = space.split("/~root")[0];
+              await grant(key, address, did, "writer");
+              if (read) {
+                await grant(key, read.split("/~root")[0], did, "reader");
+              }
+              return () => grant(key, address, did, "owner");
+            },
+            input(name) {
+              const field = Object.keys(inputs).find((k) =>
+                k.startsWith("input:entry#") && k.endsWith("." + name)
+              );
+              if (!field) throw new Error("Unknown input " + name);
+              return inputs[field];
+            },
+            async recipients() {
+              const { did: sender } = await command("identity");
+              return await Promise.all([1, 2, 3].map(async (i) => {
+                const key = join(dir, "recipient-" + i);
+                const { did } = JSON.parse(await run(cli, ["keygen", key]));
+                const recipient = connectCli(cli, host, dir, key);
+                const { address } = await recipient("home", "setup", entry);
+                await grant(key, address, sender, "sender");
+                return did as string;
+              }));
+            },
+            async install(source, mode, bindings = "{}", publish = false) {
               const lockDir = await Deno.makeTempDir({ dir });
               await run(binary("commonfabric-compiler"), [
                 "--compile",
@@ -225,10 +331,20 @@ async function withPatterns(visit: (deployment: Deployment) => Promise<void>) {
               ]);
               const lock = join(lockDir, "root.lock");
               const { lineage } = JSON.parse(await Deno.readTextFile(lock));
+              inputs = JSON.parse(await Deno.readTextFile(lock)).exports.active;
               const { address } = mode === "rootless"
                 ? await command("create")
                 : await command("create", "--root", lineage);
               await command("save", address, source, "--first", "--lock", lock);
+              if (publish) {
+                await command(
+                  "publish",
+                  address,
+                  lineage,
+                  "--audience",
+                  "everyone",
+                );
+              }
               const args = mode === "root" ? ["--root"] : [];
               const { instance } = await command(
                 "instantiate",
@@ -248,7 +364,9 @@ async function withPatterns(visit: (deployment: Deployment) => Promise<void>) {
                 rowLocation(base, { address, embed: false }).href,
               );
               if (!linked) {
-                await page.getByLabel("Identity key file").setInputFiles(key);
+                await page.getByLabel("Identity key file").setInputFiles(
+                  deviceKey,
+                );
                 linked = true;
               }
             },
@@ -288,6 +406,356 @@ async function typeTitle(page: Page, label: string, method: "press" | "type") {
   await settled(page);
   expect(await field.inputValue()).toBe(title);
 }
+
+it("T-CLIENT-27 reviews the proposed grant in Chrome and delivers one owner event", () =>
+  withPatterns(async ({ page, cli, install, open }) => {
+    const file = await Deno.makeTempFile({ suffix: ".tsx" });
+    const recipient = new SigningKey().did;
+    const decoy = new SigningKey().did;
+    try {
+      await Deno.writeTextFile(
+        file,
+        `
+          import { handler, myRole, pattern, UI, type Default, type PatternState, type Principal, type RequiresOwner } from "@commonfabric/pattern-language";
+          interface Room { subject: Principal; changes: Default<number, 0> }
+          const record = handler<RequiresOwner<{ role: string; subject: Principal }>, Room>((event, state) => {
+            if (event.subject === state.subject && event.role === "writer") state.changes = state.changes + 1;
+          });
+          export default pattern((s: PatternState<Room>) => ({
+            record: record(s),
+            [UI]: <div><span>{myRole()}</span><p>${decoy}</p>
+              <cf-space-act act="grant" subject={s.subject} role="writer" verb="record"/>
+              <cf-space-act act="revoke" subject={s.subject} verb="record"/>
+              <strong>{s.changes}</strong>
+            </div>
+          }));
+        `,
+      );
+      await cli("home", "setup", entry);
+      const room = await install(
+        file,
+        "root",
+        JSON.stringify({ subject: recipient }),
+      );
+      await open(room);
+      await page.getByText("owner", { exact: true }).waitFor();
+      await page.locator("cf-space-act button").first().click({
+        timeout: 6500,
+      });
+      const dialog = page.getByRole("dialog");
+      const text = await dialog.innerText();
+      expect(text).toContain(recipient);
+      expect(text).toContain("writer");
+      expect(text).not.toContain(decoy);
+      await dialog.getByRole("button", { name: "Confirm", exact: true })
+        .click();
+      await page.getByText("1", { exact: true }).waitFor({ timeout: 6000 })
+        .catch(async (e) => {
+          console.log(await page.locator("body").innerText());
+          throw e;
+        });
+      await page.reload();
+      await page.getByText("1", { exact: true }).waitFor();
+      await page.getByRole("link", { name: "Members", exact: true }).click();
+      await page.getByText(recipient + " · writer", { exact: false }).waitFor();
+      expect(await page.locator("main").innerText()).not.toContain(decoy);
+      await open(room);
+      await page.locator("cf-space-act button").nth(1).click();
+      await dialog.waitFor({ timeout: 6500 });
+      expect(await dialog.innerText()).toContain(recipient);
+      await dialog.getByRole("button", { name: "Confirm", exact: true })
+        .click();
+      await page.getByText("2", { exact: true }).waitFor({ timeout: 6500 });
+      await page.getByRole("link", { name: "Members", exact: true }).click();
+      await page.getByText(" · owner", { exact: false }).first().waitFor({
+        timeout: 6500,
+      });
+      expect(await page.locator("main").innerText()).not.toContain(recipient);
+    } finally {
+      await Deno.remove(file);
+    }
+  }));
+
+for (const restart of [false, true]) {
+  it(
+    restart
+      ? "T-SHARE-14 resumes a created room in a second Chrome profile"
+      : "T-CLIENT-27 creates a room from readable source in Chrome",
+    () =>
+      withPatterns(
+        async (
+          { page, cli, install, open, recipients, input, secondDevice },
+        ) => {
+          const file = await Deno.makeTempFile({ suffix: ".tsx" });
+          try {
+            await cli("home", "setup", entry);
+            await Deno.writeTextFile(
+              file,
+              `
+        import { pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+        interface Room { title: Default<string, "New room"> }
+        export default pattern((s: PatternState<Room>) => ({ [UI]: <div>{s.title}</div> }));
+      `,
+            );
+            const source = await install(file, "root", "{}", restart);
+            const [a, b, c] = await recipients();
+            await Deno.writeTextFile(
+              file,
+              `
+        import { handler, myRole, pattern, UI, type Default, type Principal, type PatternState } from "@commonfabric/pattern-language";
+        interface List { a: Principal; b: Principal; c: Principal; address: Default<string, ""> }
+        const created = handler<{root:string;subjects:{role:string;subject:Principal}[]}, List>((event, state) => {
+          state.address = event.root;
+        });
+        export default pattern((s: PatternState<List>) => ({
+          created: created(s),
+          [UI]: <div>
+            <cf-space-act act="create" root="${source}" verb="created" bindings={[{id:${
+                input("title")
+              },value:"Design club"}]} subjects={[{role:"writer",subject:s.a},{role:"reader",subject:s.b},{role:"writer",subject:s.c}]}/>
+            <span>{myRole()}</span><strong>{s.address}</strong>
+          </div>
+        }));
+      `,
+            );
+            const list = await install(
+              file,
+              "root",
+              JSON.stringify({ a, b, c }),
+            );
+            const created = Promise.withResolvers<void>();
+            const nonces = new Set<string>();
+            await page.routeWebSocket("**/*", (socket) => {
+              const server = socket.connectToServer();
+              server.onMessage((bytes) => {
+                if (typeof bytes !== "string") {
+                  if (bytes[5] === 29) {
+                    const message = decodeSpaceMessage(new Uint8Array(bytes));
+                    if (message.kind === "nonce") nonces.add(message.nonce);
+                  }
+                  if (restart && bytes[5] === 27) {
+                    created.resolve();
+                    return;
+                  }
+                }
+                socket.send(bytes);
+              });
+            });
+            await open(list);
+            await page.locator("cf-space-act button").click({ timeout: 6500 });
+            const dialog = page.getByRole("dialog");
+            await dialog.waitFor({ timeout: 6000 });
+            expect(await dialog.innerText()).toContain(source);
+            if (restart) {
+              expect(await dialog.innerText()).toContain("publisher");
+            }
+            for (const did of [a, b, c]) {
+              expect(await dialog.innerText()).toContain(did);
+            }
+            await dialog.getByRole("button", { name: "Confirm", exact: true })
+              .click();
+            expect(nonces.size).toBe(3);
+            if (restart) {
+              await withStuckNet(
+                created.promise,
+                "Room created before the disconnect",
+              );
+              await page.goto("about:blank");
+              page = await secondDevice(list);
+              await page.getByRole("button", { name: "Resume space action" })
+                .click({ timeout: 10000 });
+              const review = page.getByRole("dialog");
+              await review.getByRole("button", { name: "Confirm", exact: true })
+                .click();
+              await page.getByText("Confirm remaining grants", { exact: true })
+                .waitFor({ timeout: 10000 });
+              for (const did of [a, b, c]) {
+                expect(await review.innerText()).toContain(did);
+              }
+              await review.getByRole("button", { name: "Confirm", exact: true })
+                .click();
+            }
+            const result = page.locator("strong").filter({ hasText: "cf://" });
+            await result.waitFor({ timeout: 10000 });
+            const room = await result.innerText();
+            expect(room).not.toBe(source);
+            if (restart) {
+              await page.goto(
+                rowLocation(new URL(page.url()), {
+                  address: room,
+                  embed: false,
+                }).href,
+              );
+            } else await open(room);
+            await page.getByText("Design club", { exact: true }).waitFor({
+              timeout: 6000,
+            });
+            await page.getByRole("link", { name: "Members", exact: true })
+              .click();
+            for (
+              const [subject, role] of [[a, "writer"], [b, "reader"], [
+                c,
+                "writer",
+              ]]
+            ) {
+              await page.getByText(subject + " · " + role, { exact: false })
+                .waitFor();
+            }
+          } catch (error) {
+            console.log(await page.locator("body").innerText());
+            throw error;
+          } finally {
+            await Deno.remove(file);
+          }
+        },
+        true,
+      ),
+  );
+}
+
+it("T-LANG-26 and T-CLIENT-27 promote a writer on an open Chrome connection", () =>
+  withPatterns(async ({ page, install, open, writer }) => {
+    const file = await Deno.makeTempFile({ suffix: ".tsx" });
+    try {
+      await Deno.writeTextFile(
+        file,
+        `
+        import {handler,myRole,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+        interface Room { name:Default<string, "Test"> }
+        const record = handler<void, Room>((_,s)=>{s.name="Deleted";});
+        export default pattern((s:PatternState<Room>)=>({
+          record:record(s),
+          [UI]:<div><span>{myRole() === "owner" ? "Owner controls" : "Writer"}</span>
+            <cf-space-act act="delete" verb="record"/>
+          </div>
+        }));
+      `,
+      );
+      const room = await install(file, "root");
+      const promote = await writer(room);
+      await open(room);
+      await page.getByText("Writer", { exact: true }).waitFor({
+        timeout: 9000,
+      });
+      await page.locator("cf-space-act button").click();
+      expect(await page.getByRole("dialog").count()).toBe(0);
+      await promote();
+      await page.getByText("Owner controls", { exact: true }).waitFor({
+        timeout: 9000,
+      });
+      expect(await page.getByRole("dialog").count()).toBe(0);
+    } finally {
+      await Deno.remove(file);
+    }
+  }));
+
+it("T-SHARE-14 starts no run without a release or readable source", () =>
+  withPatterns(async ({ page, install, writer, open }) => {
+    const file = await Deno.makeTempFile({ suffix: ".tsx" });
+    try {
+      await Deno.writeTextFile(
+        file,
+        `
+        import {pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+        interface Room { title: Default<string,"Room"> }
+        export default pattern((s:PatternState<Room>)=>({[UI]:<div>{s.title}</div>}));
+      `,
+      );
+      const source = await install(file, "root");
+      await Deno.writeTextFile(
+        file,
+        `
+        import {handler,pattern,UI,type Default,type PatternState,type Principal} from "@commonfabric/pattern-language";
+        interface List { room:Default<string,""> }
+        const created = handler<{root:string;subjects:{role:string;subject:Principal}[]},List>((event,s)=>{s.room=event.root;});
+        export default pattern((s:PatternState<List>)=>({
+          created: created(s),
+          [UI]:<div><cf-space-act act="create" root="${source}" verb="created"/></div>
+        }));
+      `,
+      );
+      const list = await install(file, "root");
+      await writer(list, source);
+      const writes: number[] = [];
+      page.on("websocket", (socket) => {
+        socket.on("framesent", ({ payload }) => {
+          if (typeof payload !== "string" && [3, 26].includes(payload[5])) {
+            writes.push(payload[5]);
+          }
+        });
+      });
+      await open(list);
+      await page.locator("cf-space-act button").waitFor({ timeout: 6500 });
+      // Linking the device registers its delegation on Home before the gesture.
+      writes.length = 0;
+      await page.locator("cf-space-act button").click({ timeout: 6500 });
+      await page.getByText(/requires a published release/).waitFor({
+        timeout: 6000,
+      }).catch(async (e) => {
+        console.log(await page.locator("body").innerText());
+        throw e;
+      });
+      expect(await page.getByRole("dialog").count()).toBe(0);
+      expect(writes).toEqual([]);
+    } finally {
+      await Deno.remove(file);
+    }
+  }, true));
+
+it("T-CLIENT-27 sends the record event before leaving the pattern's own space", () =>
+  withPatterns(async ({ page, install, writer, open }) => {
+    const file = await Deno.makeTempFile({ suffix: ".tsx" });
+    try {
+      await Deno.writeTextFile(
+        file,
+        `
+        import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+        interface Room { name:Default<string, "Test"> }
+        const record = handler<void, Room>((_,s)=>{s.name="Recorded";});
+        export default pattern((s:PatternState<Room>)=>({
+          record:record(s),
+          [UI]:<div><span>{s.name}</span><cf-space-act act="leave" verb="record"/></div>
+        }));
+      `,
+      );
+      const room = await install(file, "root");
+      await writer(room);
+      const digest = spaceDigest(room.split("/")[3]);
+      const events: string[] = [];
+      const leaving = Promise.withResolvers<void>();
+      await page.routeWebSocket("**/*", (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((bytes) => {
+          if (typeof bytes !== "string" && bytes[5] === 3) {
+            const event = decodeClientMessage(new Uint8Array(bytes));
+            if (event.kind === "event" && event.space === digest) {
+              if (event.planHash) events.push("callback");
+              else if (event.handler === spaceVerbs.leave) {
+                events.push("leave");
+                leaving.resolve();
+              }
+            }
+          }
+          server.send(bytes);
+        });
+      });
+      await open(room);
+      await page.locator("cf-space-act button").click({ timeout: 6500 });
+      await page.getByRole("dialog").getByRole("button", {
+        name: "Confirm",
+        exact: true,
+      }).click({ timeout: 6500 });
+      await withStuckNet(leaving.promise, "Leave delivery", 6000).catch(
+        async (e) => {
+          console.log(events, await page.locator("body").innerText());
+          throw e;
+        },
+      );
+      expect(events).toEqual(["callback", "leave"]);
+    } finally {
+      await Deno.remove(file);
+    }
+  }, true));
 
 describe("row-assets", () => {
   it("files the full title at zero key delay in a rootless Topics instance", () =>

@@ -452,6 +452,12 @@ impl<'a> Checker<'a, '_> {
                     if let Some(w) = want {
                         c.require(&actual, w, a.span)?
                     } else if !match special.get(k) {
+                        Some(&"readonly { id: number; value: string | number | boolean }[]") => {
+                            matches!(&actual,T::Array(item,_) if item.fields().is_some_and(|fields|
+                                fields.get("id").is_some_and(|f| f.ty.wide() == T::Number)
+                                && fields.get("value").is_some_and(|f| matches!(f.ty.wide(),T::String | T::Number | T::Bool))
+                            ))
+                        }
                         Some(&"CfcBinding") => matches!(&a.value, Some(JSXAttributeValue::ExpressionContainer(_)))
                             && matches!(actual.wide(), T::String | T::Principal | T::Number | T::Bool | T::Record(_) | T::Row(..)),
                         Some(&"AuthorshipClaim") => actual.policy_fields().is_some_and(|fields| {
@@ -493,6 +499,9 @@ impl<'a> Checker<'a, '_> {
                 }
             }
         }
+        if tag == "cf-space-act" && !x.children.is_empty() {
+            return Err(c.error(open.span, "space controls have no children"));
+        }
         if matches!(tag, "cf-principal" | "cf-principal-input") && !x.children.is_empty() {
             return Err(c.error(open.span, "principal controls have no children"));
         }
@@ -527,6 +536,9 @@ impl<'a> Checker<'a, '_> {
 
 fn attribute_type(text: &str) -> Option<Ty> {
     match text {
+        "readonly { role: string; subject: Principal }[]" => {
+            Some(T::record([("role", T::String), ("subject", T::Principal)]).array())
+        }
         "Principal" => Some(T::Principal),
         "string[]" => Some(T::Array(T::String.into(), Mode::Readonly)),
         "boolean" | "boolean | CellLike<boolean>" => Some(T::Bool),

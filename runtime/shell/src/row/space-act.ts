@@ -1,0 +1,836 @@
+/** Trusted space proposals and resumable installation of a room from its source. */
+
+import { isPlainObject } from "@commonfabric/js-values/types";
+import {
+  createRoom,
+  type DeviceConnection,
+  type DeviceIdentity,
+  didFromDigest,
+  newSpace,
+  spaceDigest,
+  spaceRun,
+} from "@commonfabric/lib-shell/row";
+import {
+  type Bytes,
+  FrameWriter,
+  type Genesis,
+  type ResultValue,
+  spaceArguments,
+  spaceVerbs,
+} from "@commonfabric/row-client/protocol";
+
+import { RowUnavailable } from "../../../row-client/src/driver/mod.ts";
+import {
+  decodeStatement,
+  type SignedStatement,
+  verifyStatement,
+} from "../../../row-client/src/identity/mod.ts";
+import { writeValue } from "../../../row-client/src/protocol/outcome.ts";
+import type { PersonalDirectory } from "./directory.ts";
+import { joinRowSpace, leaveRowSpace } from "./leave.ts";
+import { committed, reviewMembership, reviewRows } from "./members.ts";
+import {
+  type Connect,
+  directoryFor,
+  localSpace,
+  membershipTarget,
+  ownEntry,
+  singleton,
+} from "./membership.ts";
+
+const roles = ["sender", "reader", "writer", "owner"];
+type Grant = { subject: string; role: string };
+type Input = { id: number; value: string | number | boolean };
+type Origin = {
+  address: string;
+  instance: string;
+  planHash: string;
+  verb: string;
+};
+type Room = {
+  act: "create";
+  origin: Origin;
+  genesis: Genesis;
+  source: string;
+  planHash: string;
+  lineage: string;
+  release?: { publisher: string; number: string };
+  subjects: Grant[];
+  bindings: Input[];
+};
+type Change = {
+  act: "leave" | "delete" | "grant" | "revoke";
+  origin: Origin;
+  did: string;
+  subject: string;
+  role: string;
+  membership?: string;
+};
+type Proofs = Awaited<ReturnType<DeviceIdentity["reviewBatch"]>>;
+const bytes = (hex: string): ResultValue => ({
+  kind: "bytes",
+  value: Uint8Array.fromHex(hex),
+});
+const fields = (...pairs: [number, ResultValue][]) =>
+  spaceArguments(new Map(pairs));
+const rootAddress = (did: string) => `cf://${location.host}/${did}/~root`;
+
+function grant(subject: unknown, role: unknown): Grant {
+  if (
+    typeof subject !== "string" || typeof role !== "string" ||
+    !roles.includes(role)
+  ) {
+    throw new Error("Expected a principal and a membership role");
+  }
+  spaceDigest(subject);
+  return { subject, role };
+}
+
+function grantArgs({ subject, role }: Grant) {
+  return fields([1, bytes(spaceDigest(subject))], [2, {
+    kind: "enum",
+    value: roles.indexOf(role),
+  }]);
+}
+
+async function admin(
+  connection: DeviceConnection,
+  handler: number,
+  args: Bytes,
+  event: string,
+  evidence?: Bytes,
+) {
+  const { driver } = connection;
+  const instance = await driver.spaceInstance();
+  committed(
+    await driver.invoke(
+      driver.event(handler, args, event, { instance, evidence }),
+    ),
+  );
+}
+
+async function resolve(connect: Connect, address: string) {
+  const did = localSpace(address);
+  const { driver } = await connect(did);
+  const target = await driver.resolve(address);
+  if (
+    target.kind !== "found" || target.space !== spaceDigest(did) ||
+    target.target.kind !== "instance"
+  ) {
+    throw new Error("Instance unavailable");
+  }
+  return {
+    driver,
+    instance: target.entity,
+    api: await driver.describe(target.entity),
+  };
+}
+
+async function callback(connect: Connect, origin: Origin) {
+  const { driver, api, instance } = await resolve(connect, origin.address);
+  const verb = api.exports.find((e) =>
+    e.name === origin.verb && e.kind === "verb"
+  );
+  if (
+    instance !== origin.instance || api.planHash !== origin.planHash ||
+    verb?.kind !== "verb" || verb.needsPerson || verb.callable === "doesNotMeet"
+  ) {
+    throw new Error("Space result verb unavailable");
+  }
+  return async (
+    event: string,
+    change?: Grant,
+    root?: string,
+    subjects?: Grant[],
+  ) => {
+    const w = new FrameWriter("payload");
+    const text = (s: string, principal = false) => {
+      w.u8(principal ? 23 : 4);
+      w.text(s);
+    };
+    const member = (g: Grant) => {
+      w.u32(2);
+      w.u32(0);
+      text(g.role);
+      w.u32(1);
+      text(g.subject, true);
+    };
+    if (root && subjects) {
+      w.u32(2);
+      w.u32(0);
+      text(root);
+      w.u32(1);
+      w.u8(8);
+      w.u32(subjects.length);
+      for (const g of subjects) {
+        w.u8(9);
+        member(g);
+      }
+    } else if (change) member(change);
+    else w.u32(0);
+    committed(
+      await driver.invoke(
+        driver.event(verb.id, w.finish(), event, {
+          instance,
+          planHash: api.planHash,
+        }),
+      ),
+    );
+  };
+}
+
+async function* catalog(connection: DeviceConnection, view: number) {
+  const { driver } = connection;
+  const instance = await driver.spaceInstance();
+  const api = await driver.describe(instance);
+  if (!api.exports.some((e) => e.kind !== "verb" && e.id === view)) return;
+  for await (const row of reviewRows(driver, api, instance, view)) {
+    yield (index: number) => {
+      const value = row.fields.get(index)?.value;
+      return value?.kind === "bytes"
+        ? value.value.toHex()
+        : value?.kind === "bool"
+        ? value.value
+        : undefined;
+    };
+  }
+}
+
+function roomArguments(
+  principal: string,
+  subjects: unknown = [],
+  bindings: unknown = [],
+) {
+  if (!Array.isArray(subjects) || !Array.isArray(bindings)) {
+    throw new Error("Invalid room proposal");
+  }
+  const grants = subjects.map((row: unknown) => {
+    if (!isPlainObject(row)) throw new Error("Invalid subject");
+    return grant(row.subject ?? row[1], row.role ?? row[0]);
+  });
+  if (
+    new Set(grants.map((g) => g.subject)).size !== grants.length ||
+    grants.some((g) => g.subject === principal)
+  ) throw new Error("Duplicate member or creator");
+  const inputs = bindings.map((row: unknown) => {
+    if (!isPlainObject(row)) throw new Error("Invalid binding");
+    const id = row.id ?? row[0], value = row.value ?? row[1];
+    if (
+      typeof id !== "number" || !Number.isInteger(id) || id < 0 ||
+      id > 0xffff_ffff ||
+      (typeof value !== "string" && typeof value !== "boolean" &&
+        (typeof value !== "number" || !Number.isFinite(value)))
+    ) throw new Error("Invalid input");
+    return { id, value };
+  });
+  if (new Set(inputs.map((i) => i.id)).size !== inputs.length) {
+    throw new Error("Duplicate binding");
+  }
+  return { grants, inputs };
+}
+
+/** A reader can see releases for this lineage without the owner's catalog. */
+async function publishedRoot(
+  driver: DeviceConnection["driver"],
+  source: string,
+  lineage: string,
+  plan: string,
+): Promise<Room["release"]> {
+  const instance = await driver.spaceInstance();
+  const api = await driver.describe(instance);
+  const args = new FrameWriter("payload");
+  args.u32(1);
+  writeValue(args, bytes(lineage));
+  let previous: SignedStatement | undefined;
+  let release: Room["release"];
+  let number = 0n;
+  try {
+    for await (
+      const row of reviewRows(driver, api, instance, 16, args.finish())
+    ) {
+      const value = row.fields.get(1)?.value;
+      const recorded = row.fields.get(2)?.value;
+      if (value?.kind !== "bytes" || recorded?.kind !== "int") {
+        throw new Error("Invalid publication");
+      }
+      const signed = decodeStatement(value.value);
+      const s = signed.statement;
+      if (
+        !("action" in s) || s.sourceSpace !== source ||
+        s.lineage.toHex() !== lineage
+      ) {
+        throw new Error("Unexpected publication");
+      }
+      verifyStatement(signed, previous, s.publisher, recorded.value);
+      previous = signed;
+      if (s.action.kind === "release" && s.action.plan.toHex() === plan) {
+        number = s.number;
+        const position = new FrameWriter("payload");
+        position.u64(number);
+        release = {
+          publisher: spaceDigest(s.publisher),
+          number: position.finish().toHex(),
+        };
+      } else if (
+        s.action.kind === "deprecate" ||
+        (s.action.kind === "retract" && s.action.target === number)
+      ) {
+        release = undefined;
+      } else if (s.action.kind === "hand-over" && release) {
+        release.publisher = spaceDigest(s.action.successor);
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof RowUnavailable) || previous) throw error;
+  }
+  return release;
+}
+
+async function roomProposal(
+  connect: Connect,
+  principal: string,
+  origin: Origin,
+  input: Readonly<Record<string, unknown>>,
+): Promise<Room> {
+  if (typeof input.root !== "string") throw new Error("Choose a root pattern");
+  const source = input.root;
+  const { driver, api: { lineage, planHash } } = await resolve(connect, source);
+  const { grants, inputs } = roomArguments(
+    principal,
+    input.subjects,
+    input.bindings,
+  );
+  const release = await publishedRoot(
+    driver,
+    localSpace(source),
+    lineage,
+    planHash,
+  );
+  if (!release && (await driver.source(planHash)).result.kind !== "found") {
+    throw new Error(
+      "This room requires a published release or permission to read the root pattern's source.",
+    );
+  }
+  return {
+    act: "create",
+    origin,
+    source,
+    planHash,
+    lineage,
+    release,
+    subjects: grants,
+    bindings: inputs,
+    genesis: newSpace(principal, lineage),
+  };
+}
+
+async function install(
+  connect: Connect,
+  room: Room,
+  did: string,
+  id: (name: string) => string,
+) {
+  const connection = await connect(did);
+  const { driver } = connection;
+  const { lineage, release, planHash } = room;
+  const source = localSpace(room.source);
+  let installed = false;
+  for await (const field of catalog(connection, 8)) {
+    if (field(1) !== lineage) continue;
+    if (field(2) !== planHash) throw new Error("Room plan changed");
+    installed = true;
+  }
+  if (!installed && release) {
+    let follows = false;
+    for await (const field of catalog(connection, 17)) {
+      if (
+        field(3) === true && field(4) === lineage &&
+        field(5) === spaceDigest(source) && field(6) === release.publisher
+      ) follows = true;
+    }
+    if (!follows) {
+      await admin(
+        connection,
+        25,
+        fields(
+          [1, bytes(lineage)],
+          [2, bytes(spaceDigest(source))],
+          [3, bytes(release.publisher)],
+          [4, { kind: "enum", value: 1 }],
+          [5, bytes("00".repeat(8))],
+          [6, { kind: "bool", value: false }],
+        ),
+        id("follow"),
+      );
+    }
+    await admin(
+      connection,
+      27,
+      fields([1, bytes(lineage)], [2, bytes(release.number)]),
+      id("apply"),
+    );
+  } else if (!installed) {
+    const original = await resolve(connect, room.source);
+    const bundle = (await original.driver.source(planHash)).result;
+    if (bundle.kind !== "found" || bundle.planHash !== planHash) {
+      throw new Error("Source unavailable");
+    }
+    const { result } = await driver.save(bundle, "check", planHash, {
+      condition: { kind: "first" },
+      clientEventId: id("save"),
+    });
+    if (result.kind !== "accepted" || result.outcome.kind !== "committed") {
+      throw new Error("Room installation refused");
+    }
+  }
+  const address = rootAddress(did);
+  const current = await driver.resolve(address);
+  if (current.kind === "notFound") {
+    await admin(
+      connection,
+      spaceVerbs.instantiate,
+      fields(
+        [1, bytes(lineage)],
+        [2, {
+          kind: "record",
+          fields: new Map(
+            room.bindings.map((
+              { id, value },
+            ): [number, ResultValue] => [
+              id,
+              typeof value === "string"
+                ? { kind: "text", value }
+                : typeof value === "boolean"
+                ? { kind: "bool", value }
+                : { kind: "number", value },
+            ]),
+          ),
+        }],
+        [3, { kind: "bool", value: true }],
+      ),
+      id("instantiate"),
+    );
+  }
+  const root = await resolve(connect, address);
+  if (root.api.lineage !== lineage || root.api.planHash !== planHash) {
+    throw new Error("Room root changed");
+  }
+  return address;
+}
+
+async function members(connection: DeviceConnection) {
+  const { driver } = connection;
+  const instance = await driver.spaceInstance();
+  const api = await driver.describe(instance);
+  const result = new Map<string, string>();
+  for await (const row of reviewRows(driver, api, instance, 3)) {
+    const subject = row.fields.get(1)?.value, role = row.fields.get(2)?.value;
+    if (subject?.kind !== "bytes" || role?.kind !== "enum") {
+      throw new Error("Invalid membership");
+    }
+    if (subject.value.length) {
+      result.set(didFromDigest(subject.value), roles[role.value]);
+    }
+  }
+  return result;
+}
+
+async function confirmRoom(
+  device: DeviceIdentity,
+  connection: DeviceConnection,
+  room: Room,
+  grants: Grant[],
+  fresh: boolean,
+) {
+  const details = JSON.stringify(
+    {
+      space: didFromDigest(Uint8Array.fromHex(room.genesis.space)),
+      root: room.source,
+      lineage: room.lineage,
+      plan: room.planHash,
+      release: room.release,
+      bindings: room.bindings,
+      grants,
+      result: room.origin,
+    },
+    null,
+    2,
+  );
+  return await device.reviewBatch(
+    grants.map((g) => ({
+      space: room.genesis.space,
+      verbId: spaceVerbs.grant,
+      requestId: connection.nextRequest(),
+      arguments: grantArgs(g),
+    })),
+    fresh ? "Create space" : "Confirm remaining grants",
+    details + "\nRecipients can read everything available to space members.",
+    connection.exchange,
+    fresh ? room.genesis : undefined,
+  );
+}
+
+async function driveRoom(
+  device: DeviceIdentity,
+  connect: Connect,
+  home: PersonalDirectory,
+  runId: string,
+  room: Room,
+  initial?: Proofs,
+) {
+  const principal = device.principal;
+  const did = didFromDigest(Uint8Array.fromHex(room.genesis.space));
+  const grants = new Map(room.subjects.map((g) => [g.subject, g]));
+  const proofs = new Map<string, Proofs[number]>();
+  if (initial) {
+    room.subjects.forEach((g, i) => proofs.set(g.subject, initial[i]));
+  }
+  await createRoom(home, runId, [...grants.keys()], {
+    async create() {
+      const connection = await connect(principal);
+      const response = await connection.exchange({
+        kind: "create",
+        requestId: connection.nextRequest(),
+        genesis: room.genesis,
+      });
+      if (
+        response.kind !== "created" || response.result.kind !== "created" ||
+        response.result.space !== room.genesis.space
+      ) throw new Error("Creation refused");
+    },
+    install: (id) => install(connect, room, did, id),
+    async remaining() {
+      const current = await members(await connect(did));
+      return [...grants.keys()].filter((s) =>
+        current.get(s) !== grants.get(s)!.role
+      );
+    },
+    async review(subjects) {
+      if (initial) return;
+      const reviewed = await confirmRoom(
+        device,
+        await connect(did),
+        room,
+        subjects.map((s) => grants.get(s)!),
+        false,
+      );
+      subjects.forEach((s, i) => proofs.set(s, reviewed[i]));
+    },
+    async grant(s, event) {
+      const proof = proofs.get(s)!;
+      await admin(
+        await connect(did),
+        spaceVerbs.grant,
+        proof.arguments,
+        event,
+        proof.evidence,
+      );
+    },
+    async record(event) {
+      const { driver } = await connect(did);
+      const target = membershipTarget(
+        driver,
+        principal,
+        location.host,
+        did,
+        await driver.spaceInstance(),
+      );
+      const entry = await target.me();
+      if (!entry) throw new Error("Missing creator membership");
+      if (
+        !(await home.spaces()).some((s) =>
+          s.did === did && s.membershipId === entry.membershipId
+        )
+      ) await joinRowSpace(target, home, "", undefined, event);
+    },
+    async offer(subject, root, event) {
+      const directory = await directoryFor(connect, principal, subject);
+      await directory.offer(
+        did,
+        await (await connect(did)).driver.spaceInstance(),
+        "",
+        root,
+        event,
+      );
+    },
+    async callback(root, event) {
+      await (await callback(connect, room.origin))(
+        event,
+        undefined,
+        root,
+        room.subjects,
+      );
+    },
+  });
+}
+
+async function changeProposal(
+  device: DeviceIdentity,
+  connect: Connect,
+  origin: Origin,
+  input: Readonly<Record<string, unknown>>,
+): Promise<Change | undefined> {
+  const { act } = input;
+  if (
+    act !== "leave" && act !== "grant" && act !== "revoke" && act !== "delete"
+  ) throw new Error("Unknown space act");
+  const did = input.space === undefined
+    ? localSpace(origin.address)
+    : localSpace(String(input.space));
+  const connection = await connect(did);
+  const { driver } = connection;
+  const instance = await driver.spaceInstance();
+  const me = singleton(await driver.read(1, { instance }));
+  const role = me.get(1)?.value;
+  const entry = ownEntry(me);
+  if (role?.kind !== "enum" || (act === "leave" ? !entry : role.value !== 3)) {
+    return;
+  }
+  const subject = act === "grant" || act === "revoke"
+    ? String(input.subject)
+    : device.principal;
+  const value = act === "grant"
+    ? input.role
+    : act === "revoke"
+    ? (await members(connection)).get(subject)
+    : roles[role.value];
+  return {
+    act,
+    origin,
+    did,
+    ...grant(subject, value),
+    membership: entry?.membershipId,
+  };
+}
+
+async function confirmChange(
+  connection: DeviceConnection,
+  device: DeviceIdentity,
+  change: Change,
+) {
+  const { did, act, subject, role } = change;
+  const space = spaceDigest(did);
+  const { driver } = connection;
+  const instance = await driver.spaceInstance();
+  const details = [
+    did,
+    "Result verb " + change.origin.verb + " on " + change.origin.address,
+  ];
+  if (act === "grant" || act === "revoke") {
+    details.push(
+      await reviewMembership(
+        driver,
+        await driver.describe(instance),
+        instance,
+        subject,
+        act === "grant" ? role : undefined,
+      ),
+    );
+    if (act === "grant") {
+      details.push(
+        "Recipients can read everything available to space members.",
+      );
+    }
+  }
+  if (act === "delete") details.push("Delete this space for all members.");
+  const args = act === "grant"
+    ? grantArgs(change)
+    : act === "delete"
+    ? fields([1, bytes(space)])
+    : fields([1, bytes(spaceDigest(subject))]);
+  return await device.reviewBatch(
+    act === "leave" ? [] : [{
+      space,
+      verbId: spaceVerbs[act],
+      arguments: args,
+      requestId: connection.nextRequest(),
+    }],
+    "Confirm space action — " + act,
+    details.join("\n"),
+    connection.exchange,
+  );
+}
+
+async function driveChange(
+  device: DeviceIdentity,
+  connect: Connect,
+  home: PersonalDirectory,
+  runId: string,
+  change: Change,
+  initial?: Proofs,
+) {
+  const run = await spaceRun(home, runId);
+  const { act, did, origin, subject } = change;
+  const connection = await connect(did);
+  const before = localSpace(origin.address) === did &&
+    (act === "leave" || act === "delete" ||
+      act === "revoke" && subject === device.principal);
+  const notify = () =>
+    run.once("callback", async (event) => {
+      const send = await callback(connect, origin);
+      await send(
+        event,
+        act === "grant" || act === "revoke" ? change : undefined,
+      );
+    });
+  let proofs = initial;
+  let applied = run.receipts.has("change");
+  if (!initial && !applied) {
+    if (act === "grant" || act === "revoke") {
+      const role = (await members(connection)).get(subject);
+      applied = act === "grant" ? role === change.role : role === undefined;
+    }
+    if (!applied) {
+      const current = await changeProposal(device, connect, origin, {
+        ...change,
+        space: rootAddress(did),
+      });
+      if (
+        !current || current.membership !== change.membership ||
+        current.role !== change.role
+      ) {
+        throw new Error("Membership changed. Review the action again.");
+      }
+      proofs = await confirmChange(connection, device, change);
+    }
+  }
+  if (before) await notify();
+  await run.once("change", async (event) => {
+    if (applied) return;
+    if (!proofs) throw new Error("Action needs review");
+    if (act === "leave") {
+      const { driver } = connection;
+      const target = membershipTarget(
+        driver,
+        device.principal,
+        location.host,
+        did,
+        await driver.spaceInstance(),
+      );
+      if ((await target.me())?.membershipId !== change.membership) {
+        throw new Error("Membership changed");
+      }
+      if (
+        (await home.spaces()).some((s) =>
+          s.did === did && s.membershipId === change.membership
+        )
+      ) {
+        await leaveRowSpace(target, home, event);
+      } else committed(await target.send(spaceVerbs.leave, fields(), event));
+    } else {
+      const [proof] = proofs;
+      await admin(
+        connection,
+        proof.handler,
+        proof.arguments,
+        event,
+        proof.evidence,
+      );
+    }
+  });
+  if (!before) await notify();
+  await run.complete();
+}
+
+function encode(proposal: Room | Change) {
+  return JSON.stringify(
+    proposal,
+    (_, value) => typeof value === "bigint" ? String(value) : value,
+  );
+}
+
+/** Starts from one mounted control. Invalid or unauthorized proposals open no surface. */
+export async function proposeSpaceAct(
+  device: DeviceIdentity,
+  connect: Connect,
+  address: string,
+  instance: string,
+  planHash: string,
+  input: Readonly<Record<string, unknown>>,
+) {
+  if (self !== top || typeof input.verb !== "string") return;
+  const origin = { address, instance, planHash, verb: input.verb };
+  const runId = crypto.getRandomValues(new Uint8Array(32)).toHex();
+  const principal = device.principal;
+  const proposal = input.act === "create"
+    ? await roomProposal(connect, principal, origin, input)
+    : await changeProposal(device, connect, origin, input);
+  if (!proposal) return;
+  await callback(connect, origin);
+  const home = await directoryFor(connect, principal);
+  if (proposal.act === "create") {
+    const proofs = await confirmRoom(
+      device,
+      await connect(principal),
+      proposal,
+      proposal.subjects,
+      true,
+    );
+    await home.startSpaceAct(runId, encode(proposal));
+    await driveRoom(device, connect, home, runId, proposal, proofs);
+  } else {
+    const proofs = await confirmChange(
+      await connect(proposal.did),
+      device,
+      proposal,
+    );
+    await home.startSpaceAct(runId, encode(proposal));
+    await driveChange(device, connect, home, runId, proposal, proofs);
+  }
+}
+
+/** Resumes from Home on a different device, without borrowing another gesture. */
+export async function resumeSpaceAct(
+  device: DeviceIdentity,
+  connect: Connect,
+  home: PersonalDirectory,
+  run: { runId: string; proposal: string },
+) {
+  if (self !== top || home.principal !== device.principal) return;
+  const proposal: Room | Change = JSON.parse(
+    run.proposal,
+    (key, value) => key === "createdAtMs" ? BigInt(value) : value,
+  );
+  if (
+    !/^[0-9a-f]{64}$/.test(run.runId) ||
+    typeof proposal.origin?.verb !== "string"
+  ) {
+    throw new Error("Invalid space action");
+  }
+  localSpace(proposal.origin.address);
+  const homeConnection = await connect(device.principal);
+  if (proposal.act === "create") {
+    localSpace(proposal.source);
+    const { grants, inputs } = roomArguments(
+      device.principal,
+      proposal.subjects,
+      proposal.bindings,
+    );
+    proposal.subjects = grants;
+    proposal.bindings = inputs;
+    if (
+      proposal.genesis.firstOwner !== spaceDigest(device.principal) ||
+      proposal.genesis.root !== proposal.lineage
+    ) throw new Error("Invalid creation run");
+    await device.reviewBatch(
+      [],
+      "Resume room creation",
+      encode(proposal),
+      homeConnection.exchange,
+    );
+    await driveRoom(device, connect, home, run.runId, proposal);
+  } else {
+    if (!["grant", "revoke", "delete", "leave"].includes(proposal.act)) {
+      throw new Error("Unknown space act");
+    }
+    spaceDigest(proposal.did);
+    grant(proposal.subject, proposal.role);
+    await device.reviewBatch(
+      [],
+      "Resume space action",
+      encode(proposal),
+      homeConnection.exchange,
+    );
+    await driveChange(device, connect, home, run.runId, proposal);
+  }
+}

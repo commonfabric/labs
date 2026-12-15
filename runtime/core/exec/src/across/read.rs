@@ -225,10 +225,27 @@ impl Binding<'_> {
                     Ok(crate::Row { fields, existence })
                 }),
         };
-        world.references.insert(
-            local,
-            crate::runtime::ReferenceRead::new(viewer.user.into(), outcome),
-        );
+        let mut read = crate::runtime::ReferenceRead::new(viewer.user.into(), outcome);
+        if let Source::Loaded(space) = source
+            && space.id() == self.export.space
+            && space
+                .store()
+                .space_genesis()
+                .is_ok_and(|genesis| genesis.is_none_or(|g| g.space_id == self.export.space))
+            && space.store().admin_changes(0).is_ok_and(|changes| {
+                !changes.iter().any(|(_, _, change)| {
+                    matches!(change, commonfabric_core_store::space::AdminChange::Delete)
+                })
+            })
+            && let Ok(principal) = commonfabric_core_identity::parse_mldsa65_did(viewer.user)
+        {
+            read.role = crate::space_instance::role(
+                space.store().members(),
+                crate::space_instance::PrincipalId(principal),
+                true,
+            );
+        }
+        world.references.insert(local, read);
         Ok(())
     }
 

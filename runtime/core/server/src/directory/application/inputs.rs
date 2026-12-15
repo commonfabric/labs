@@ -398,6 +398,17 @@ fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
         .flat_map(|a| &a.parameters)
 }
 
+pub(super) fn uses_principal(plan: &ExecutablePlan) -> bool {
+    parameters(plan).any(|p| {
+        matches!(
+            p,
+            AtomParameter::Context {
+                value: ContextValue::Principal
+            }
+        )
+    })
+}
+
 pub(in crate::directory) fn uses_roles(plan: &ExecutablePlan) -> bool {
     parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
 }

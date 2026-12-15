@@ -178,7 +178,9 @@ function declarations(ts: typeof TS) {
   function rowControls(n: TS.Node) {
     if (
       ts.isPropertySignature(n) && ts.isStringLiteral(n.name) &&
-      ["cf-principal", "cf-principal-input"].includes(n.name.text) &&
+      ["cf-principal", "cf-principal-input", "cf-space-act"].includes(
+        n.name.text,
+      ) &&
       n.type && ts.isTypeLiteralNode(n.type)
     ) {
       const fields: Record<string, string> = {};

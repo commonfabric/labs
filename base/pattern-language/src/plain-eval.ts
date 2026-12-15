@@ -14,7 +14,10 @@ export type PlainEvalIntegrityGuard =
     value: unknown,
     read?: PlainFieldRead,
   ) => boolean)
-  & { principals?: PlainPrincipalReader };
+  & {
+    principals?: PlainPrincipalReader;
+    role?: (ref?: object) => "sender" | "reader" | "writer" | "owner";
+  };
 
 type Kind = "authored-by" | "represents-principal";
 
@@ -36,6 +39,14 @@ export function readPlainPrincipal(
 }
 
 let activeGuard: PlainEvalIntegrityGuard | undefined;
+
+/** Resolves a role from the fixture for the current viewer only. */
+export function readPlainRole(ref?: object) {
+  if (!activeGuard?.role) {
+    throw new Error("myRole requires a viewer role in plain evaluation");
+  }
+  return activeGuard.role(ref);
+}
 
 /** Runs a fixture with its own integrity guard for the duration of the call. */
 export function withPlainEvalIntegrity<Output>(

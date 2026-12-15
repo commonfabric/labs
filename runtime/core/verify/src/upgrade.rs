@@ -792,6 +792,7 @@ impl MigrationFunction<'_> {
                         | Operation::Context { .. }
                         | Operation::RequireIntegrity { .. }
                         | Operation::PrincipalOf { .. }
+                        | Operation::MyRole { .. }
                         | Operation::LabelMeets { .. }
                         | Operation::PatternRef { .. }
                         | Operation::Query { .. }
@@ -901,6 +902,8 @@ impl ConsumerContract<'_> {
                     .iter()
                     .all(|(id, ty)| ty.optional || args.contains_key(id))
                     && old.accepts_export(a.result, next, b.result)
+                    && old.interface.owner_handlers.contains(&a.handler)
+                        == next.interface.owner_handlers.contains(&b.handler)
                     && old.interface.sender_handlers.contains(&a.handler)
                         == next.interface.sender_handlers.contains(&b.handler)
                     && policy(old, a.caller_requirements) == policy(next, b.caller_requirements)

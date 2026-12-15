@@ -37,6 +37,7 @@ interface RegionTarget {
 }
 
 interface Blueprint {
+  readonly spaceActs: readonly Path[];
   readonly tree: DomNode;
   readonly holes: ReadonlyMap<HoleId, readonly Target[]>;
   readonly constants: readonly ConstantTarget[];
@@ -87,6 +88,7 @@ export function compileTemplate(
   const slots: Path[] = [];
   const events: EventTarget[] = [];
   const forms: Path[] = [];
+  const spaceActs: Path[] = [];
   let rejectedConstants = false;
 
   function addHole(hole: HoleId, path: Path, name?: string, component = false) {
@@ -147,6 +149,12 @@ export function compileTemplate(
           throw new TemplateCompileError(
             `Template tag <${lowerTag}> is outside the HTML render surface`,
           );
+        }
+        if (lowerTag === "cf-space-act") {
+          if (!component || node.children.length || node.events.size) {
+            throw new TemplateCompileError("Invalid space control");
+          }
+          spaceActs.push(path);
         }
         if (lowerTag === "cf-iframe" && !component) {
           throw new TemplateCompileError(
@@ -243,6 +251,7 @@ export function compileTemplate(
     tree,
     holes,
     constants: properties,
+    spaceActs,
     rejectedConstants,
     regions,
     lists,
