@@ -83,7 +83,13 @@ pub struct Open {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Limits {
+    /// Maximum message size including the envelope.
     pub message: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_event_bytes: Option<u32>,
+    /// Text counts one unit per UTF-16 code unit, before wire encoding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_value_bytes: Option<u32>,
     pub window: u32,
     pub events_per_second: u32,
 }
@@ -201,7 +207,7 @@ impl<'a> Fields<'a> {
         }
         String::from_utf8(bytes.to_vec()).map_err(|_| Error::Encoding)
     }
-    fn wait(&self, tag: u8) -> Result<Option<u32>> {
+    fn optional_u32(&self, tag: u8) -> Result<Option<u32>> {
         self.0
             .get(&tag)
             .map(|_| self.read(tag, Reader::u32))
@@ -222,7 +228,7 @@ impl Control {
         let last_tag = match kind {
             13 => 5,
             14 => 10,
-            15 => 9,
+            15 => 11,
             16 => 3,
             17 => 1,
             18 | 19 => 2,
@@ -303,6 +309,8 @@ impl Control {
                 limits: f.read(5, |r| {
                     Ok(Limits {
                         message: r.u32()?,
+                        max_event_bytes: f.optional_u32(10)?,
+                        max_value_bytes: f.optional_u32(11)?,
                         window: r.u32()?,
                         events_per_second: r.u32()?,
                     })
@@ -319,7 +327,7 @@ impl Control {
                     _ => return Err(Error::Encoding),
                 },
                 features: f.names(2)?,
-                retry_after_ms: f.wait(3)?,
+                retry_after_ms: f.optional_u32(3)?,
             },
             17 => Self::Renew {
                 signature: f.proof(1)?,
@@ -336,7 +344,7 @@ impl Control {
                     [3] => Closing::Features,
                     _ => return Err(Error::Encoding),
                 },
-                retry_after_ms: f.wait(2)?,
+                retry_after_ms: f.optional_u32(2)?,
             },
             _ => return Err(Error::Encoding),
         })
@@ -424,6 +432,12 @@ impl Control {
                 add(7, server_signature);
                 if !offers.is_empty() {
                     add(9, &features(offers)?);
+                }
+                if let Some(bytes) = limits.max_event_bytes {
+                    add(10, &bytes.to_le_bytes());
+                }
+                if let Some(bytes) = limits.max_value_bytes {
+                    add(11, &bytes.to_le_bytes());
                 }
                 15
             }

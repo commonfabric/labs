@@ -325,7 +325,15 @@ async fn t_conn_2_negotiates_features_and_engine_support_independently_of_builds
         });
         let reply = exchange(&mut s, m).await;
         if ok {
-            assert!(matches!(reply, Control::Welcome { .. }));
+            let Control::Welcome { limits, .. } = reply else {
+                panic!()
+            };
+            assert_eq!(
+                limits.message,
+                commonfabric_core_protocol::MAX_FRAME_BYTES as u32
+            );
+            assert_eq!(limits.max_event_bytes, Some(limits.message));
+            assert_eq!(limits.max_value_bytes, Some(1_048_576));
         } else {
             assert!(matches!(
                 reply,

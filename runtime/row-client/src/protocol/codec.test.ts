@@ -12,6 +12,7 @@ import {
   FrameReader,
   FrameWriter,
   MAX_FRAME_BYTES,
+  MAX_TEXT_UNITS,
 } from "./binary.ts";
 import {
   decodeClientMessage,
@@ -352,6 +353,26 @@ describe("codec", () => {
         ).toThrow();
       });
     }
+  });
+
+  it("preserves every UTF-16 code unit at the text limit", () => {
+    const text = "\ufeff\ud800\0\udc00😀A\uffff".repeat(1_048_576 / 8);
+    expect(text.length).toBe(MAX_TEXT_UNITS);
+    const writer = new FrameWriter("payload");
+    writer.text(text);
+    const bytes = writer.finish();
+    expect(bytes.length).toBe(4 + 2 * text.length);
+    const reader = new FrameReader(bytes, "payload");
+    expect(reader.text()).toBe(text);
+    reader.end();
+
+    expect(() => writer.text(text + "x")).toThrow(RangeError);
+    const oversized = new Uint8Array(bytes.length + 2);
+    oversized.set(bytes);
+    new DataView(oversized.buffer).setUint32(0, text.length + 1, true);
+    expect(() => new FrameReader(oversized, "payload").text()).toThrow(
+      "Oversized text field",
+    );
   });
 
   it("round-trips identifiers through the four-delegation open byte limit", () => {

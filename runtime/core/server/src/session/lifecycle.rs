@@ -339,6 +339,10 @@ impl Deployment {
                 _client: m.client,
             },
         );
+        let event_bytes = match m.kind {
+            ClientKind::Engine(_) => self.config.limits.batch_bytes(),
+            ClientKind::Row => commonfabric_core_store::sequencer::BatchLimits::default().max_bytes,
+        };
         let welcome = Control::Welcome {
             offers: registry.features.offers.clone(),
             principal: acting,
@@ -347,6 +351,8 @@ impl Deployment {
             retry_window_ms: AdmissionConfig::default().retry_window_ms,
             limits: Limits {
                 message: MAX_FRAME_BYTES as u32,
+                max_event_bytes: Some(event_bytes.min(MAX_FRAME_BYTES) as u32),
+                max_value_bytes: Some(commonfabric_core_protocol::MAX_STRING_UNITS as u32),
                 window: 65536,
                 events_per_second: self.config.events_per_second,
             },
