@@ -162,6 +162,12 @@ of a session of its own (AGENT-39).
      outcome, record it.
   5. Check what the run owes (AGENT-15).
 
+  A run that would complete while a message it stored (RUN-7) has been in
+  no request sends another request instead. A message that arrives after
+  the run's terminal state is stored is refused. A message a failed or
+  canceled run never sent stays in the session's context and authorizes
+  nothing in a later turn (AGENT-49).
+
 - **AGENT-12.** Each tool call has an identifier derived from the run's
   identifier, the identifier of the model's response, and the call's
   ordinal in it
@@ -191,18 +197,18 @@ of a session of its own (AGENT-39).
   holds no reminder for a named tool. A receipt a provider supplies is in the
   record of the call that supplied it, so a run resumed from the log owes only
   what it owed when the process ended.
-- **AGENT-16.** The loop implements four tools: `finish`, which ends the
-  turn; `submit_result`, which supplies a result checked against the
-  profile's schema; `report_progress`, which sends a message to the
-  caller; and `delegate`, which starts a child run. A profile says which
-  of them a session is offered. `finish` takes a message for the caller
-  and how the turn ended: `completed`, `question`, or `gave-up`.
-  `submit_result` takes the result. `report_progress` takes a message.
-  `delegate` takes a goal, the name of a child profile, and the handles
-  the child is to hold (AGENT-40). The schema of each input is in the
-  records crate. `finish`, `submit_result`, and `report_progress` change
-  nothing outside the run, and the gate passes them as it passes a read.
-  A `delegate` call is under AGENT-55.
+- **AGENT-16.** The loop implements four tools: `finish`, which ends the turn;
+  `submit_result`, which supplies a result checked against the profile's schema;
+  `report_progress`, which sends a message to the caller; and `delegate`, which
+  starts a child run. A profile says which of them a session is offered.
+  `finish` takes a message for the caller and how the turn ended: `completed`,
+  `question`, or `gave-up`. Each of the three completes the run, and the report
+  says which: a model that gives up has not failed the harness. `submit_result`
+  takes the result. `report_progress` takes a message. `delegate` takes a goal,
+  the name of a child profile, and the handles the child is to hold (AGENT-40).
+  The schema of each input is in the records crate. `finish`, `submit_result`,
+  and `report_progress` change nothing outside the run, and the gate passes them
+  as it passes a read. A `delegate` call is under AGENT-55.
 - **AGENT-17.** A model request is retried a bounded number of times, and each
   attempt is an event (AH-LIFE-5). The profile's limits state the number. A
   request is sent again when the connection failed, when a stream ended before
@@ -379,10 +385,13 @@ model never sees an address.
   The store's directory is readable and writable by the harness's user alone,
   the harness creates it so, and it refuses to open one that another user can
   read or write.
-- **AGENT-38.** A handle may name a value the session holds and its model
-  may not be shown, with the value's label: a withheld result, or a
-  child's return. Passing such a handle to a tool sends the value under
-  the tool's own checks, with that label (AH-CFC-18).
+- **AGENT-38.** A handle may name a value the session holds and its model may
+  not be shown, with the value's label: a withheld result, or a child's return.
+  Passing such a handle to a tool sends the value under the tool's own checks,
+  with that label (AH-CFC-18). The outcome of a call that was passed a value by
+  handle carries that value's label too, unless the provider is a mediator,
+  which states the label itself (TOOL-8): a tool that repeats what it was given
+  does not lower its label.
 
 ### Child runs
 
@@ -416,10 +425,12 @@ model never sees an address.
 - **AGENT-42.** What a child returns is an outcome of the `delegate` call. It is
   within a bound on size, it is checked against the schema of the result the
   child's profile says its run owes (AGENT-15), and a return that fails the
-  check fails the call (AH-DEL-4). It carries the child's conversation label,
-  and it passes the substitution of AGENT-32 and the parent's check of AGENT-27
-  as any outcome does (AH-CFC-13). The child's transcript, its tools' outputs,
-  and its failures' detail stay in the child's records (AH-DEL-3).
+  check fails the call (AH-DEL-4). A child that failed or was canceled gives the
+  `delegate` call a failure made by the loop. A return and a failure alike carry
+  the child's conversation label, and it passes the substitution of AGENT-32 and
+  the parent's check of AGENT-27 as any outcome does (AH-CFC-13). The child's
+  transcript, its tools' outputs, and its failures' detail stay in the child's
+  records (AH-DEL-3).
 - **AGENT-43.** A child runs as a task of its parent's process, with
   records of its own. Canceling the parent cancels it. The parent's record
   names each child's identifier, profile, terminal state, and records
