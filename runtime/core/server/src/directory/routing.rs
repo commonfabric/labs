@@ -505,13 +505,12 @@ impl Shared {
         }
         if let Request::View(ClientMessage::Event(m), _) = &request {
             let now = crate::lifecycle::now() as f64;
-            // Reserved operations and control refreshes have no labeled
-            // argument channel. They cannot absorb a nonpublic write floor.
+            // Control refreshes and branch-targeted application events have no
+            // labeled argument channel here. Reserved ~space verbs check
+            // write_bound after reviewed-verb evidence admission below.
             if peer.verified.live(now as u64).is_err()
                 || (peer.verified.write_bound().is_some()
-                    && (m.instance == live.instance
-                        || crate::exec_core::is_refresh(m)
-                        || branch.is_some()))
+                    && (crate::exec_core::is_refresh(m) || branch.is_some()))
             {
                 let mut batch = frame();
                 batch.outcomes.push(EventOutcome {
@@ -851,6 +850,18 @@ impl Shared {
             }
             Request::View(ClientMessage::Event(m), _) if m.instance == live.instance => {
                 if (21..=27).contains(&m.handler) {
+                    if peer.verified.write_bound().is_some() {
+                        return live.publish(
+                            peer,
+                            Some(EventOutcome {
+                                client_event_id: m.client_event_id.clone(),
+                                kind: crate::queue::rejected(crate::protocol::ReasonClass::Policy),
+                            }),
+                            false,
+                            branch,
+                            Publication::Private,
+                        );
+                    }
                     let mut result = match self.follow_event(live, peer, m, branch) {
                         Ok(out) => out,
                         Err(error) => {
@@ -926,6 +937,36 @@ impl Shared {
                         )?;
                     }
                     return Ok(());
+                }
+                // IDENT-26: reserved ~space verbs have no labeled argument
+                // channel. Private branch create/discard is visible only to the
+                // acting principal, so check whether the session's write floor
+                // may flow to that private label via the kernel.
+                if peer.verified.write_bound().is_some_and(|floor| {
+                    if branch.is_none()
+                        && matches!(verb, SpaceVerbId::Branch | SpaceVerbId::Discard)
+                    {
+                        let private_store = commonfabric_core_kernel::Label {
+                            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
+                                peer.verified.issuer().to_string(),
+                            )]],
+                            ..Default::default()
+                        };
+                        !commonfabric_core_kernel::decisions::can_write(&floor, &private_store)
+                    } else {
+                        true
+                    }
+                }) {
+                    return live.publish(
+                        peer,
+                        Some(EventOutcome {
+                            client_event_id: m.client_event_id.clone(),
+                            kind: crate::queue::rejected(crate::protocol::ReasonClass::Policy),
+                        }),
+                        false,
+                        branch,
+                        Publication::Space,
+                    );
                 }
                 let previous = live.position;
                 let mut result = match live.settle(peer, m, branch, compiler, verb, presented) {

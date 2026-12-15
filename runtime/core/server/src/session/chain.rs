@@ -276,6 +276,11 @@ impl Verified {
         PrincipalId(self.authority.issuer.digest())
     }
 
+    /// The acting person's DID (the issuer on an `acts-for` session).
+    pub(crate) fn issuer(&self) -> &MlDsa65Did {
+        &self.authority.issuer
+    }
+
     pub fn expires(&self) -> Option<u64> {
         self.read
             .as_ref()
