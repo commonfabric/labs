@@ -636,7 +636,7 @@ requirements are changed to say so when this engine implements D13.
 | A boundary check cannot be given a purpose or the identifier of a consumed intent | LABEL-26 | T-LABEL-11 | B-060 |
 | A discharge matches by reference and ignores the digest, or is applied to a value it does not name | LABEL-27, LABEL-76 | T-LABEL-11 | B-061, B-062 |
 | A floor check accepts evidence bound to a value when it has no context to validate the binding | LABEL-28, LABEL-74 | T-LABEL-22 | B-063 |
-| A deadline scheduled at or before the current tick stays live until the next tick | LABEL-4, LABEL-64 | T-LABEL-17 | B-064, A-138 |
+| A label remains readable past its deadline until a timer fires | LABEL-4, LABEL-64 | T-LABEL-17 | B-064, A-138 |
 | An interned record can be changed by a caller, or is interned again with a conflicting class | LABEL-61 | T-LABEL-8 | B-066, B-067 |
 | A caller-supplied list bypasses the check that a declared label only tightens | LABEL-53, LABEL-75 | T-LABEL-19, T-LABEL-27 | B-068 |
 | A grant lookup with no resource matches every grant, a check with no time skips expiry, a missing member set accepts every issuer, and a missing baseline defaults to public | LABEL-74 | T-LABEL-22 | B-069, C-095, C-100, B-140 |
@@ -732,8 +732,8 @@ requirements are changed to say so when this engine implements D13.
   fixed schedule faster than a person can is held to the bound. Autorepeat
   and pointer streams are capped. A handler's time has a resolution of one
   second.
-- **T-LABEL-17. Expiry.** A label whose expiry is at or before the current
-  time is refused at the next check, with no timer running. A view over
+- **T-LABEL-17. Expiry.** A label is live at its expiry and refused at the
+  first check after it, with no timer running. A view over
   rows that expire changes when the time bucket does.
 - **T-LABEL-18. One set of authored examples.** While today's runtime is in
   use, the same authored policies run through handlers and derived views on

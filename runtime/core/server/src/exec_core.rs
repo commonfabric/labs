@@ -2767,6 +2767,7 @@ impl Drop for ReceiptOwner {
 }
 
 pub(crate) struct Receipts {
+    roles: SpaceRoles,
     pub(crate) clock_lead_ms: u64,
     generation: u64,
     policies: BTreeMap<[u8; 32], OutcomePolicy>,
@@ -2791,6 +2792,7 @@ impl Receipts {
             let mut reader = store.reader()?;
             let generation = reader.read(|s| Ok(s.image_positions()?.generation))?;
             *slot = Some(Self {
+                roles: SpaceRoles::new(store.members()),
                 generation,
                 index: ReceiptIndex::default(),
                 clock_lead_ms: 60_000,
@@ -2838,6 +2840,7 @@ impl Receipts {
                 receipt.event = Some(key.event.to_vec());
                 return Ok(check_delivery(
                     s,
+                    &self.roles,
                     authority,
                     *instance,
                     target,
@@ -2874,6 +2877,7 @@ impl Receipts {
         self.reader.read(|s| {
             Ok(check_delivery(
                 s,
+                &self.roles,
                 authority,
                 instance,
                 target,
@@ -2892,17 +2896,118 @@ pub(crate) fn hide_version(receipt: &mut call::Outcome) {
     }
 }
 
+/// The authenticated viewer and session constraints for a direct row read.
+pub(crate) struct RowAccess<'a> {
+    pub actor: PrincipalId,
+    pub role: Role,
+    pub authority: Option<&'a crate::lifecycle::chain::Verified>,
+}
+
+impl RowAccess<'_> {
+    /// Returns the observable label for a row or one stored field. Only the
+    /// selected value can supply evidence for its integrity requirement.
+    pub(crate) fn effective(
+        &self,
+        snapshot: &binding::Snapshot<'_>,
+        labels: &mut LabelStore,
+        key: RelationKey,
+        row: &Row,
+        plan: &ExecutablePlan,
+        field: Option<FieldId>,
+    ) -> Option<Label> {
+        use commonfabric_core_exec::space_instance::{RowViewer, sender_may_read_row};
+        use commonfabric_core_kernel::{Clearance, make_principal};
+        use commonfabric_core_store::labels::LabelPosition;
+
+        let now = crate::lifecycle::now() / 1000;
+        if plan.header.lineage != key.lineage
+            || row.expiry.is_some_and(|t| t < 0 || (t as u64) < now)
+        {
+            return None;
+        }
+        let relation = plan.relations.get(&key.relation)?;
+        let name = subject(self.actor);
+        let facts = [Atom::User(name.clone())];
+        let principal = make_principal(now, &facts);
+        let mut label = Label::default();
+        let mut stored = |position| {
+            let timed = labels.row_label(snapshot, key, row, position).ok()?;
+            let shape = labels.dictionary().resolve(&timed).ok()?;
+            shape.exchange_units().is_empty().then(|| Label {
+                confidentiality: shape.confidentiality().to_vec(),
+                integrity: shape.integrity().to_vec(),
+            })
+        };
+        let mut floor = vec![];
+        let mut policies = [
+            relation.policies.existence,
+            relation.policies.declared_floor,
+            None,
+        ];
+        for position in [
+            LabelPosition::RowExistence,
+            LabelPosition::RowDeclared,
+            LabelPosition::RowLink,
+        ] {
+            let component = stored(position)?;
+            if position == LabelPosition::RowExistence {
+                label.integrity = component.integrity;
+            }
+            label.confidentiality.extend(component.confidentiality);
+        }
+        if let Some(id) = field {
+            let column = relation.fields.get(&id)?;
+            policies[2] = column.floor;
+            let value = stored(if row.field_labels.contains_key(&id.0) {
+                LabelPosition::Field(id.0)
+            } else {
+                LabelPosition::RowDerived
+            })?;
+            label.integrity = value.integrity;
+            label.confidentiality.extend(value.confidentiality);
+            if row.reference_labels.contains_key(&id.0) {
+                label
+                    .confidentiality
+                    .extend(stored(LabelPosition::RefLink(id.0))?.confidentiality);
+            }
+            if let Some(policy) = column.ty.requires_integrity {
+                floor = integrity_floor(&plan.policies.get(&policy)?.integrity, &name).ok()?;
+                if floor.is_empty() {
+                    return None;
+                }
+            }
+        }
+        for id in policies.into_iter().flatten() {
+            label.confidentiality.extend(
+                confidentiality(plan.policies.get(&id)?, &name)
+                    .ok()?
+                    .confidentiality,
+            );
+        }
+        let clearance = Clearance::new(&principal, &floor, labels.position());
+        let shape = FactoredLabel::try_from(label.clone()).ok()?;
+        let viewer = RowViewer {
+            user: &name,
+            clearance: &clearance,
+        };
+        let role = self.authority.map_or(self.role, |a| self.role.min(a.cap()));
+        (sender_may_read_row(role, viewer, &shape)
+            && self.authority.is_none_or(|a| a.admits_label(&label)))
+        .then_some(label)
+    }
+}
+
 /// Applies the current instance and row ceilings to the observations that
 /// survived execution. A removed reference cannot confer a name on a session.
 fn check_delivery(
     snapshot: &binding::Snapshot<'_>,
+    roles: &SpaceRoles,
     authority: &crate::lifecycle::chain::Verified,
     instance: [u8; 32],
     target: [u8; 32],
     policies: &BTreeMap<[u8; 32], OutcomePolicy>,
     receipt: &mut call::Outcome,
 ) -> HostResult<()> {
-    use commonfabric_core_store::labels::LabelPosition;
     let observation = receipt.observation.take();
     let actor = authority.access_principal();
     let mut labels = LabelStore::load(snapshot)?;
@@ -3001,8 +3106,25 @@ fn check_delivery(
             {
                 return Ok(false);
             }
-            let existence = labels.row_label(snapshot, key, &row, LabelPosition::RowExistence)?;
-            return Ok(allows(labels.dictionary().resolve(&existence)?));
+            let Some(hash) = snapshot.instance_plan(key.lineage)? else {
+                return Ok(false);
+            };
+            let Some(bytes) = snapshot.plan_bytes(hash)? else {
+                return Ok(false);
+            };
+            let plan = decode_executable(&bytes)?;
+            let Some(viewer_role) = role(actor, roles) else {
+                return Ok(false);
+            };
+            let access = RowAccess {
+                actor,
+                role: viewer_role,
+                authority: Some(authority),
+            };
+            return Ok(executable_hash(&plan)? == hash
+                && access
+                    .effective(snapshot, &mut labels, key, &row, &plan, None)
+                    .is_some());
         }
         Ok(false)
     };

@@ -525,7 +525,7 @@ function rustDecisionFindings(
 ): Finding[] {
   const findings: Finding[] = [];
   const dataType =
-    "(?:Atom|Clause|Confidentiality|IntegrityAtom|Label|Principal)";
+    "(?:Atom|Clause|Confidentiality|IntegrityAtom|IntegrityCheck|IntegrityPattern|Label|Principal|Writer)";
   const dataImport = new RegExp(
     String
       .raw`^use super::(?:${dataType}|\{\s*${dataType}(?:,\s*${dataType})*,?\s*\});$`,
@@ -543,7 +543,9 @@ function rustDecisionFindings(
       if (
         /^(?:pub(?:\([^)]*\))?\s+)?(?:use|extern\s+crate)\b/.test(code)
           ? !dataImport.test(code)
-          : /\b(?:std|crate)\s*::/.test(code)
+          : /\b(?:std|crate)\s*::/.test(code) ||
+            (file.path.endsWith("/decisions/mod.rs") &&
+              /\bsuper\s*::/.test(code))
       ) {
         findings.push({
           file: file.path,

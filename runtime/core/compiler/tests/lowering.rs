@@ -3879,3 +3879,52 @@ fn exchange_implementation_identity_is_the_defining_export_even_with_matching_bo
     names.sort_unstable();
     assert_eq!(names, ["commit", "submit", "tally"]);
 }
+
+#[test]
+fn session_local_needs_only_session_state_and_no_server_authority() {
+    use commonfabric_core_ir::plan::{Prediction, TemplateNode};
+    let source = r#"
+    import {handler,pattern,UI,type PatternState,type PerSession,type PerSpace,type PerUser,type Default,type WriteAuthorizedBy,type TrustedActionUiContract} from '@commonfabric/pattern-language';
+    type S={draft:PerSession<Default<number,0>>; saved:PerSpace<Default<number,1>>; mine:PerUser<Default<number,2>>};
+    const set=handler<void,S>((_,s,ctx)=>{s.draft=VALUE;});
+    export const App=pattern((s:PatternState<S>)=>({set:set(s),[UI]:<button onClick={set(s)}>Set</button>}));
+    "#;
+    let prediction = |src: &str| {
+        let (_, plan) = accepted(&request(src));
+        let TemplateNode::Element { events, .. } = &plan.templates.values().next().unwrap().root
+        else {
+            panic!()
+        };
+        events.values().next().unwrap().prediction.clone()
+    };
+    assert_eq!(
+        prediction(&source.replace("VALUE", "1")),
+        Prediction::SessionLocal
+    );
+    assert_eq!(
+        prediction(&source.replace("VALUE", "s.draft + 1")),
+        Prediction::SessionLocal
+    );
+    for value in ["ctx.time", "ctx.random()", "s.saved", "s.mine"] {
+        assert_ne!(
+            prediction(&source.replace("VALUE", value)),
+            Prediction::SessionLocal,
+            "{value}"
+        );
+    }
+    let authorized = source
+        .replace(
+            "Default<number,0>",
+            "WriteAuthorizedBy<Default<number,0>,typeof set>",
+        )
+        .replace("VALUE", "1");
+    assert_ne!(prediction(&authorized), Prediction::SessionLocal);
+    let trusted = source
+        .replace(
+            "handler<void,S>",
+            r#"handler<TrustedActionUiContract<{n:number},"Save","Surface">,S>"#,
+        )
+        .replace("VALUE", "1")
+        .replace("onClick={set(s)}", "onClick={()=>set(s)({n:1})}");
+    assert_eq!(prediction(&trusted), Prediction::ConfirmedOnly);
+}

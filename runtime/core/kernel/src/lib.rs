@@ -20,6 +20,7 @@ mod integrity;
 mod order;
 mod prompt_slot;
 pub mod ref_writes;
+use ref_writes::Writer;
 pub mod succession;
 pub mod trusted;
 
@@ -34,7 +35,7 @@ pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flo
 // RULING-PENDING(LABEL-102)
 pub use ingest::{IngestOrigin, IngestStamp, external_ingest_label};
 pub use integrity::{
-    DerivedIntegrity, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
+    DerivedIntegrity, IntegrityCheck, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
     PinnedSourcePattern, integrity_satisfies_floor,
 };
 // RULING-PENDING(LABEL-101)
@@ -281,6 +282,20 @@ mod tests {
     }
 
     #[test]
+    fn disjunctive_expiry_is_invalid_even_for_a_named_reader() {
+        let label = Label {
+            confidentiality: vec![vec![disclosure("ada"), Atom::Expires(10)]],
+            integrity: vec![],
+        };
+        for time in [9, 10, 11] {
+            assert!(!can_access(
+                &make_principal(time, &[disclosure("ada")]),
+                &label
+            ));
+        }
+    }
+
+    #[test]
     fn requires_an_alternative_from_every_clause_including_expiry() {
         let a = disclosure("ada");
         let b = disclosure("bea");
@@ -362,12 +377,56 @@ mod tests {
         ));
     }
 
+    fn check<'a>(bindings: &'a [(&'a str, &'a str)]) -> IntegrityCheck<'a, &'a str> {
+        IntegrityCheck {
+            bindings,
+            env: IntegrityMatchEnv::default(),
+        }
+    }
+
+    #[test]
+    fn coherence_requires_a_digest_bound_witness_for_a_derived_claim() {
+        let witness = IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+            channel: "channel".into(),
+            audience: "reader".into(),
+            received_at: "now".into(),
+            value_digest: "expected".into(),
+        });
+        let derivations = [IntegrityDerivation {
+            witness: witness.clone(),
+            conclusion: DerivedIntegrity::Concept("trusted".into()),
+        }];
+        let required = [IntegrityPattern::Concept {
+            uri: "trusted".into(),
+        }];
+        let value = [witness];
+        for digest in [None, Some("wrong"), Some("expected")] {
+            let mut context = check(&[]);
+            context.env = IntegrityMatchEnv {
+                derivations: &derivations,
+                value_digest: digest,
+            };
+            assert_eq!(
+                verify_required_integrity_coherent(&required, &[&value, &value], &context),
+                digest == Some("expected")
+            );
+        }
+    }
+
     #[test]
     fn rejects_conflicting_bindings_before_checking_consumed_labels() {
         let agreeing = [("owner", "alice"), ("owner", "alice")];
         let conflicting = [("owner", "alice"), ("owner", "bob")];
-        assert!(verify_required_integrity_coherent(&[], &[], &agreeing));
-        assert!(!verify_required_integrity_coherent(&[], &[], &conflicting));
+        assert!(verify_required_integrity_coherent(
+            &[],
+            &[],
+            &check(&agreeing)
+        ));
+        assert!(!verify_required_integrity_coherent(
+            &[],
+            &[],
+            &check(&conflicting)
+        ));
     }
 
     #[test]
@@ -388,17 +447,17 @@ mod tests {
         assert!(verify_required_integrity_coherent(
             &required,
             &[&alice, &alice],
-            &bindings
+            &check(&bindings)
         ));
         assert!(!verify_required_integrity_coherent(
             &required,
             &[&alice, &later],
-            &bindings
+            &check(&bindings)
         ));
         assert!(!verify_required_integrity_coherent(
             &required,
             &[],
-            &bindings
+            &check(&bindings)
         ));
     }
 }

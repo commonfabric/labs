@@ -651,24 +651,36 @@ impl<'a> Evaluator<'a> {
             }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };
+        if !self.in_scope(row) {
+            return Err(Refusal::Refused);
+        }
+        let data = self.world.rows.get(row);
+        let mut binding = cfc::membership(self.world, row.relation, labels)?;
+        if let Some(existence) = data
+            .map(|r| &r.existence)
+            .or_else(|| self.world.tombstones.get(row))
+        {
+            binding = cfc::observe(labels, &binding, existence)?;
+        }
+        let declared = self.world.field_labels.get(&(row.relation, *field));
         if matches!(
             self.plan.types.get(def.ty.0 as usize),
             Some(TypeDef::Reference {
                 kind: RefKind::Collection { .. }
             })
         ) {
-            if !self.plan.relations.contains_key(&row.relation) {
-                return Err(Refusal::Refused);
+            // A collection binding may name the relation without a physical row.
+            if let Some(label) = declared {
+                binding = cfc::observe(labels, &binding, label)?;
             }
             return Ok(Datum::new(
                 Value::Reference(crate::Reference::Handle(row.id)),
-                labels.public(),
+                binding,
             ));
         }
-        if !self.in_scope(row) {
-            return Err(Refusal::Refused);
-        }
-        let data = self.world.rows.get(row).ok_or(Refusal::Missing)?;
+        let data = data.ok_or(Refusal::Missing)?;
+        let declared = declared.ok_or(Refusal::Refused)?;
+        binding = cfc::observe(labels, &binding, declared)?;
         if let InputKind::Reference { writes, .. } = &def.kind
             && !matches!(
                 self.plan.types[def.ty.0 as usize],
@@ -683,7 +695,7 @@ impl<'a> Evaluator<'a> {
                     field: *field,
                     writable: writes.contains(field),
                 }),
-                data.existence.clone(),
+                binding,
             ));
         }
         let value = data.fields.get(field);
@@ -691,18 +703,10 @@ impl<'a> Evaluator<'a> {
             .session_inputs
             .and_then(|inputs| inputs.get(&(row.clone(), *field)))
             .or(value);
-        let mut value = value.cloned().unwrap_or_else(|| {
-            Datum::new(
-                Value::Undefined,
-                self.world.field_labels[&(row.relation, *field)].clone(),
-            )
-        });
-        let declared = &self.world.field_labels[&(row.relation, *field)];
-        for label in [&data.existence, declared] {
-            if label != &labels.public() {
-                value.label = cfc::join(labels, &value.label, label)?;
-            }
-        }
+        let mut value = value
+            .cloned()
+            .unwrap_or_else(|| Datum::new(Value::Undefined, labels.public()));
+        value.label = cfc::observe(labels, &value.label, &binding)?;
         if let TypeDef::Optional { .. } = self.plan.types[def.ty.0 as usize]
             && !matches!(*value.value, Value::Some(_) | Value::Undefined)
         {

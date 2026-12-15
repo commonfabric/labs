@@ -283,7 +283,7 @@ impl Machine<'_, '_, '_> {
             .integrity
             .get(&id)
             .ok_or(RunFault::PolicyUnavailable)?;
-        Ok(self.labels.can_access_id(floor, label)?)
+        Ok(self.labels.satisfies_integrity_id(floor, label)?)
     }
 
     fn matches_claim(&mut self, expr: &IntegrityExpr, label: &TimedLabel) -> Step<Option<bool>> {

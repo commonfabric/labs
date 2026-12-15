@@ -28,9 +28,22 @@ struct Entry {
     group: usize,
 }
 
+fn versions(world: &crate::World) -> [Rc<()>; 7] {
+    [
+        world.positions.version(),
+        world.tombstones.version(),
+        world.field_labels.version(),
+        world.existence.version(),
+        world.policies.version(),
+        world.integrity.version(),
+        world.scoped_fields.version(),
+    ]
+}
+
 /// A position identifies a source row in the exact order of the scan.
 /// Reverse postings also cover missing targets of optional resolutions.
 struct Index {
+    metadata: [Rc<()>; 7],
     version: Rc<()>,
     sort_cost: u64,
     ids: Vec<Id>,
@@ -116,6 +129,7 @@ impl Index {
         let mut fuel = Fuel::new(u64::MAX);
         let sorted = sorted_positions(&rows, &mut fuel, |r| &r.0).ok()?;
         let mut index = Self {
+            metadata: versions(world),
             version: world.row_order.order_version(relation),
             sort_cost: u64::MAX - fuel.remaining(),
             positions: vec![0; rows.len()],
@@ -191,7 +205,13 @@ impl Index {
     }
 
     fn refresh(&mut self, e: &Evaluator<'_>, site: Site, counts: &mut EvalCounters) -> Option<()> {
-        if !Rc::ptr_eq(&self.version, &e.world.row_order.order_version(site.1)) {
+        if self
+            .metadata
+            .iter()
+            .zip(versions(e.world))
+            .any(|(a, b)| !Rc::ptr_eq(a, &b))
+            || !Rc::ptr_eq(&self.version, &e.world.row_order.order_version(site.1))
+        {
             return None;
         }
         let mut updates = BTreeSet::new();

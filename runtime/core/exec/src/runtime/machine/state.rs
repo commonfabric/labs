@@ -6,7 +6,7 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_kernel::{
     FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
-    integrity_satisfies_floor,
+    decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
 };
 
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
@@ -76,7 +76,7 @@ impl Machine<'_, '_, '_> {
         Self::join(self.labels, &relation, &link.label)
     }
 
-    pub(super) fn existence(&mut self, key: &RowKey, link: &Datum) -> Step<&Row> {
+    fn observe_existence(&mut self, key: &RowKey, link: &Datum) -> Step<()> {
         let label = self.link_label(key, link)?;
         self.use_read_label(&label)?;
         let last_existence = self
@@ -103,6 +103,11 @@ impl Machine<'_, '_, '_> {
             let label = Self::join(self.labels, &label, &actual)?;
             self.use_read_label(&label)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn existence(&mut self, key: &RowKey, link: &Datum) -> Step<&Row> {
+        self.observe_existence(key, link)?;
         // Updating the observation leaves the overlay and snapshot unchanged.
         // Borrow the authenticated row so field reads copy only that field.
         Ok(self.row(key).ok_or(RunFault::MissingRow)?)
@@ -237,12 +242,7 @@ impl Machine<'_, '_, '_> {
 
     pub(super) fn exists(&mut self, link: &Datum) -> Step<bool> {
         let key = Self::row_key(link)?;
-        let label = self.link_label(key, link)?;
-        // RULING-PENDING(LABEL-80)
-        // A membership floor checks evidence at admission. The snapshot has
-        // no common witness guaranteed for every present and absent answer.
-        let label = Self::join(self.labels, &label, &self.labels.public())?;
-        self.use_read_label(&label)?;
+        self.observe_existence(key, link)?;
         Ok(self.row(key).is_some())
     }
 
@@ -280,6 +280,14 @@ impl Machine<'_, '_, '_> {
         // a later edit whose label differs from the original selection.
         if let Some((source, column)) = self.environment.world.positions.get(&(key.clone(), field))
         {
+            self.observe_existence(source, link)?;
+            let source_floor = self
+                .environment
+                .world
+                .field_labels
+                .get(&(source.relation, *column))
+                .ok_or_else(Failure::read_refused)?;
+            self.use_read_label(source_floor)?;
             let label = self
                 .row(source)
                 .and_then(|r| r.fields.get(column))
@@ -287,7 +295,6 @@ impl Machine<'_, '_, '_> {
                 .label
                 .clone();
             self.use_read_label(&label)?;
-            value.label = Self::join(self.labels, &value.label, &label)?;
             // A direct copy of an anchored selection into a new row keeps the
             // current source and version. Equal numeric offsets alone confer no binding.
             let address = (source.clone(), *column);
@@ -546,7 +553,7 @@ impl Machine<'_, '_, '_> {
             .integrity
             .get(&id)
             .ok_or_else(Failure::policy_unavailable)?;
-        Ok(self.labels.can_access_id(floor, label)?)
+        Ok(self.labels.satisfies_integrity_id(floor, label)?)
     }
 
     fn matches_claim(&mut self, expr: &IntegrityExpr, label: &TimedLabel) -> Step<Option<bool>> {
@@ -776,7 +783,18 @@ impl Machine<'_, '_, '_> {
                     return false;
                 };
                 atom.kind == atom_kind::HANDLER
-                    && self.handler.is_some_and(|id| i64::from(id.0) == *value)
+                    && self.handler.is_some_and(|id| {
+                        let artifact = self.environment.plan().hash().0;
+                        u32::try_from(*value).is_ok_and(|symbol| {
+                            authorize_write(
+                                &Writer {
+                                    artifact,
+                                    symbol: id.0,
+                                },
+                                &[Writer { artifact, symbol }],
+                            )
+                        })
+                    })
             })
         })
     }
@@ -890,13 +908,13 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    /// Checks writer fit and returns whether the destination declares a floor.
+    /// Checks writer authority, confidentiality and the declared integrity floor.
     fn admit(
         &mut self,
         destination: &Destination,
         label: &TimedLabel,
         site: &InstructionSite,
-    ) -> Step<bool> {
+    ) -> Step<()> {
         let policy = self
             .environment
             .world
@@ -910,14 +928,20 @@ impl Machine<'_, '_, '_> {
             _ => None,
         };
         if let Destination::Field(relation, field) = destination
-            && let Some(id) = self.plan.relations[relation].fields[field]
-                .ty
-                .requires_integrity
-            && let Some(def) = self.plan.policies.get(&id)
-            && def.integrity != IntegrityExpr::None
             && policy.integrity.is_none()
         {
-            return Err(Failure::policy_unavailable());
+            let relation = &self.plan.relations[relation];
+            let field = &relation.fields[field];
+            let requirement = field
+                .ty
+                .requires_integrity
+                .or_else(|| crate::cfc::field_write_policy(&relation.policies, field));
+            if requirement
+                .is_some_and(|id| self.plan.policies[&id].integrity != IntegrityExpr::None)
+            {
+                crate::cfc::Cause::Integrity.refused();
+                return Err(Failure::policy_unavailable());
+            }
         }
         let allowed = self.writer_allowed(destination)
             && (match existence_ceiling {
@@ -932,7 +956,7 @@ impl Machine<'_, '_, '_> {
         if !allowed {
             return Err(Failure::write_refused(site));
         }
-        Ok(policy.integrity.is_some())
+        Ok(())
     }
 
     /// Only the installed entry handler can witness its own field writes.
@@ -1019,8 +1043,7 @@ impl Machine<'_, '_, '_> {
                 Self::join_into(self.labels, overwrite.as_ref(), &mut value.label)?;
                 self.stamp_field(&entry.site, value)?;
                 self.attest(key, *field, value, false, Some(&entry.site))?;
-                let has_integrity_floor =
-                    self.admit(&entry.destination, &value.label, &entry.site)?;
+                self.admit(&entry.destination, &value.label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
                 let declared = world
@@ -1030,13 +1053,6 @@ impl Machine<'_, '_, '_> {
                 let existence = self.relation_existence(key.relation)?;
                 let readable_at = Self::join(self.labels, declared, &existence)?;
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
-                    return Err(Failure::write_refused(&entry.site));
-                }
-                // RULING-PENDING(LABEL-92)
-                if !has_integrity_floor
-                    && !self.preserves_field_integrity(key, *field, &value.label)?
-                {
-                    crate::cfc::Cause::Integrity.refused();
                     return Err(Failure::write_refused(&entry.site));
                 }
             } else {
@@ -1161,23 +1177,6 @@ impl Machine<'_, '_, '_> {
             observed.exchange_units().to_vec(),
         )?;
         Ok(self.labels.intern(label)?)
-    }
-
-    /// Checks the evidence that readers of the pre-commit snapshot can require.
-    fn preserves_field_integrity(
-        &self,
-        key: &RowKey,
-        field: FieldId,
-        replacement: &TimedLabel,
-    ) -> Step<bool> {
-        let Some(previous) = previous_field_label(self.snapshot, key, field) else {
-            return Ok(true);
-        };
-        let previous = Self::resolve(self.labels, previous)?.integrity();
-        let replacement = Self::resolve(self.labels, replacement)?.integrity();
-        Ok(previous
-            .iter()
-            .all(|atom| replacement.binary_search(atom).is_ok()))
     }
 
     pub(super) fn storable(value: &Datum) -> Step<()> {

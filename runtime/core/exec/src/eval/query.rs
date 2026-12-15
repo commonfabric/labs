@@ -1208,7 +1208,7 @@ impl Read<'_, '_> {
             .ok_or(Refusal::Refused)?;
         self.observe(&value.label)?;
         self.labels
-            .can_access_id(floor, &value.label)
+            .satisfies_integrity_id(floor, &value.label)
             .map_err(|_| Refusal::Refused)
     }
 

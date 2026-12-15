@@ -984,7 +984,7 @@ impl BrowserCore {
             self.snapshots[&id]
                 .deadlines
                 .iter()
-                .any(|(key, end)| *key == row.id && (*end <= 0 || *end as u64 <= policy.time))
+                .any(|(key, end)| *key == row.id && (*end < 0 || (*end as u64) < policy.time))
         }) {
             return Err(Refusal::Refused);
         }
@@ -1286,7 +1286,7 @@ impl BrowserCore {
                 snapshot
                     .deadlines
                     .iter()
-                    .map(|(_, end)| *end)
+                    .filter_map(|(_, end)| end.checked_add(1))
                     .filter(|end| *end > time)
                     .min()
             })

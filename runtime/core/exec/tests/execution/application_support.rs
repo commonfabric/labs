@@ -316,14 +316,14 @@ fn membership_ceiling_applies_before_lookup_even_for_a_public_row() {
 }
 
 #[test]
-fn expiry_removes_only_support_at_the_exact_deadline() {
+fn expiry_removes_only_support_after_the_deadline() {
     let mut f = Fixture::new();
     let before = f.pack("reader", "reader").unwrap();
     let mut target = linked(3, 2);
     target.row.expiry = Some(10);
     f.world = materialize(
         &BrowserPolicy {
-            time: 10,
+            time: 11,
             ..Default::default()
         },
         &f.parent,

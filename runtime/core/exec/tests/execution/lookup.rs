@@ -840,3 +840,79 @@ fn projected_filter_reuse_matches_recomputation_at_every_fuel_boundary() {
         let _ = compare(&plan, &w, &mut labels, 100, budget);
     }
 }
+
+#[test]
+fn misses_observe_exact_text_sources_and_tombstones() {
+    let mut labels = LabelDictionary::new();
+    let hidden = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("other".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut w = data(&labels, 32);
+    let identity = SpaceIdentity::new(&[11; 32]);
+    let linked = plan(Form::Linked);
+    let source = key(&identity, 91);
+    let address = (source.clone(), KEY);
+    let holder = (key(&identity, 8), KEY);
+    let other = insert_ordered(&mut w, REL, &identity, &labels, 92, [(KEY, Value::Int(1))]);
+    w.positions.insert((key(&identity, 7), KEY), (other, KEY));
+    assert!(compare(&linked, &w, &mut labels, 99, 10000).0.is_ok());
+    w.positions.insert(holder.clone(), address.clone());
+    assert!(compare(&linked, &w, &mut labels, 99, 10000).0.is_err());
+    insert_ordered(&mut w, REL, &identity, &labels, 91, [(KEY, Value::Int(1))]);
+    assert!(compare(&linked, &w, &mut labels, 99, 10000).0.is_ok());
+    w.rows.get_mut(&source).unwrap().existence = hidden.clone();
+    assert!(compare(&linked, &w, &mut labels, 99, 10000).0.is_err());
+    w.rows.get_mut(&source).unwrap().existence = labels.public();
+    w.rows
+        .get_mut(&source)
+        .unwrap()
+        .fields
+        .get_mut(&address.1)
+        .unwrap()
+        .label = hidden.clone();
+    assert!(compare(&linked, &w, &mut labels, 99, 10000).0.is_err());
+    w.positions.clear();
+    let optional = plan(Form::Optional);
+    w.rows.remove(&holder.0);
+    w.rows.remove(&key(&identity, 3));
+    assert!(compare(&optional, &w, &mut labels, 99, 10000).0.is_ok());
+    w.tombstones.insert(holder.0, hidden);
+    assert!(compare(&optional, &w, &mut labels, 99, 10000).0.is_err());
+}
+
+#[test]
+fn lookup_rebuilds_after_each_metadata_edit() {
+    let mut labels = LabelDictionary::new();
+    let mut w = data(&labels, 32);
+    let plan = plan(Form::Direct);
+    let identity = SpaceIdentity::new(&[11; 32]);
+    let unrelated = key(&identity, 100);
+    let count =
+        |w: &World, labels: &mut LabelDictionary| compare(&plan, w, labels, 99, 10000).1.index_rows;
+    assert_eq!(count(&w, &mut labels), 32);
+    assert_eq!(count(&w, &mut labels), 0);
+    w.tombstones.insert(unrelated.clone(), labels.public());
+    assert_eq!(count(&w, &mut labels), 32);
+    w.positions
+        .insert((unrelated.clone(), KEY), (unrelated, KEY));
+    assert_eq!(count(&w, &mut labels), 32);
+    w.field_labels.insert((REL, KEY), labels.public());
+    assert_eq!(count(&w, &mut labels), 32);
+    w.existence.insert(REL, labels.public());
+    assert_eq!(count(&w, &mut labels), 32);
+    w.policies.insert(PolicyId(3), labels.public());
+    assert_eq!(count(&w, &mut labels), 32);
+    w.integrity.insert(
+        PolicyId(3),
+        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+    );
+    assert_eq!(count(&w, &mut labels), 32);
+    w.scoped_fields.insert(FieldUse {
+        relation: CHILD,
+        field: LINK,
+    });
+    assert_eq!(count(&w, &mut labels), 32);
+}

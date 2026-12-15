@@ -395,10 +395,11 @@ export function handlerRoute(
   ]);
   const writtenInputs = new Set<number>();
   const sessionReads = new Map<string, FieldUse>();
+  let readsDurable = false;
   const observe = (use: FieldUse) => {
     if (session(use.relation)) {
       sessionReads.set(`${use.relation}:${use.field}`, use);
-    }
+    } else readsDurable = true;
   };
   for (const field of reads.fields) observe(field);
   const { handlerStateByPath, fieldByPath, inputByPath } = declarations.symbols;
@@ -471,9 +472,44 @@ export function handlerRoute(
       return "the handler needs rows beyond its bound inputs and support lookups";
     }
   };
-  const local = !wishes && !external && !unknownWrite && writes.size > 0 &&
-    [...writes].every(session);
-  const confirmedReason = local ? undefined : reason();
+  const seen = new Set<TypeId>();
+  const needsEvidence = (field: FieldType): boolean => {
+    if (field.requiresIntegrity !== undefined) return true;
+    if (seen.has(field.ty)) return false;
+    seen.add(field.ty);
+    const type = declarations.types[field.ty];
+    return type?.variant === "Record" &&
+      [...type.fields.values()].some(needsEvidence);
+  };
+  const event = declarations.types[handler.argumentRowType];
+  const eventPolicy = event?.variant !== "Row" ||
+    [...event.fields.values()].some(needsEvidence);
+  const confirmedReason = reason() ??
+    (eventPolicy ? "the event needs server authority" : undefined);
+  // A captured field is also recorded as a read of its bound input.
+  const capturedReads = new Set(
+    [...reads.throughParameters.keys()].map((param) => state.get(param)),
+  );
+  const local = !confirmedReason && !readsDurable &&
+    [...reads.inputs].every((input) => capturedReads.has(input)) &&
+    !reads.queries.size && writes.size > 0 &&
+    ![...state.values()].some((input) =>
+      declarations.inputs.get(input)?.requiresIntegrity !== undefined
+    ) &&
+    [
+      ...writes,
+      ...reads.relations,
+      ...sessionReads.values().map((f) => f.relation),
+    ]
+      .every((id) => {
+        const relation = declarations.relations.get(id);
+        return session(id) && relation !== undefined &&
+          Object.values(relation.policies).every((p) => p === undefined) &&
+          [...relation.fields.values()].every((f) =>
+            f.floor === undefined && f.writeCeiling === undefined &&
+            f.ty.requiresIntegrity === undefined
+          );
+      });
   return {
     local,
     sessionReads: new Set(sessionReads.values()),

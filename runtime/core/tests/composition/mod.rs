@@ -44,8 +44,11 @@ fn t_data_10_matches_permanent_ids_and_rejects_incompatible_contracts() {
     assert_eq!(fields[&FieldId(1)], FieldId(1));
     assert_eq!(fields[&FieldId(2)], FieldId(2));
     source.allow_skip = false;
-    assert!(required.bind(&source).is_err());
+    assert!(required.bind(&source).is_ok());
     source.allow_skip = true;
+    required.allow_skip = false;
+    assert!(required.bind(&source).is_err());
+    required.allow_skip = true;
     source.fields.get_mut(&FieldId(1)).unwrap().optional = true;
     assert!(required.bind(&source).is_err());
     source

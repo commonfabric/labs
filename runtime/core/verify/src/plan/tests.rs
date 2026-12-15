@@ -1814,7 +1814,10 @@ fn verifies_event_lookups_session_reads_and_prediction() {
         parameters: PlanTable::new(),
     });
     event.session_reads.insert(field);
-    event.prediction = Prediction::SessionLocal;
+    event.prediction = Prediction::ConfirmedOnly;
+    mutation(&plan, EventPrediction, |plan| {
+        event_mut(plan).prediction = Prediction::SessionLocal
+    });
     mutation(&plan, EventLookups, |plan| event_mut(plan).lookups.clear());
     mutation(&plan, EventSessionReads, |plan| {
         event_mut(plan).session_reads.clear()

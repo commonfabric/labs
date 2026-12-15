@@ -188,6 +188,7 @@ fn t_read_2_role_and_existence_gate_the_interface_without_consulting_data() {
     let authority = Authority::new("host", None).unwrap();
     let roles = SpaceRoles::new(store.members());
     let reader = |n| Resolver {
+        verified: None,
         authority: &authority,
         roles: &roles,
         actor: PrincipalId([n; 32]),
@@ -263,6 +264,7 @@ fn t_read_1_row_is_a_scoped_reference_and_unreadable_equals_absent() {
         .unwrap();
     let roles = SpaceRoles::new(store.members());
     let r = Resolver {
+        verified: None,
         authority: &Authority::new("host", None).unwrap(),
         space: SPACE,
         actor,

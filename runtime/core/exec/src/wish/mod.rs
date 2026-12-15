@@ -165,7 +165,7 @@ impl Evaluator<'_> {
             _ => labels.public(),
         };
         if declared != labels.public() {
-            output.existence = cfc::join(labels, &output.existence, &declared)
+            output.existence = cfc::observe(labels, &output.existence, &declared)
                 .map_err(|_| Unavailable::Refused)?;
         }
         Ok((shape, output))
@@ -191,7 +191,7 @@ impl Evaluator<'_> {
         let mut value = match output.rows.len() {
             _ if collection && shape.field.is_none() => {
                 let rows = output.rows.into_iter().map(|r| r.record).collect();
-                Datum::new(Value::Array(rows), labels.public())
+                Datum::new(Value::Array(rows), output.existence.clone())
             }
             0 if shape.optional => Datum::new(Value::Undefined, output.existence.clone()),
             1 => {
@@ -205,7 +205,7 @@ impl Evaluator<'_> {
                         _ => return Err(Unavailable::Shape),
                     };
                     if row.record.label != labels.public() {
-                        value.label = cfc::join(labels, &row.record.label, &value.label)
+                        value.label = cfc::observe(labels, &value.label, &row.record.label)
                             .map_err(|_| Unavailable::Refused)?;
                     }
                     value
@@ -218,7 +218,7 @@ impl Evaluator<'_> {
         // LABEL-98: The root supplies the evidence. The reader cannot release
         // confidentiality or assert integrity here.
         if output.existence != labels.public() {
-            value.label = cfc::join(labels, &output.existence, &value.label)
+            value.label = cfc::observe(labels, &value.label, &output.existence)
                 .map_err(|_| Unavailable::Refused)?;
         }
         if !cfc::readable(&value, self.session.clearance(), labels)
@@ -230,26 +230,49 @@ impl Evaluator<'_> {
                 Err(Unavailable::Refused)
             };
         }
-        if !matches!(*value.value, Value::Undefined)
-            && let Some(policy) = def.requires_integrity
-        {
-            let floor = self
-                .world
-                .integrity
-                .get(&policy)
-                .ok_or(Unavailable::Integrity)?;
-            if !labels
-                .satisfies_integrity_id(floor, &value.label)
-                .unwrap_or(false)
-            {
-                return Err(Unavailable::Integrity);
-            }
+        if !matches!(*value.value, Value::Undefined) {
+            let payload = match &*value.value {
+                Value::Some(inner) => inner,
+                _ => &value,
+            };
+            let array = match &*payload.value {
+                Value::Array(rows) => Some(rows.as_slice()),
+                _ => None,
+            };
+            self.wish_integrity(
+                def.requires_integrity,
+                std::iter::once(&payload.label)
+                    .chain(array.map(|_| &output.existence))
+                    .chain(array.into_iter().flatten().map(|r| &r.label)),
+                labels,
+            )?;
         }
         if shape.optional && !matches!(*value.value, Value::Some(_) | Value::Undefined) {
             value = Datum::new(Value::Some(value.clone()), value.label);
         }
         types::check(self.plan, def.ty, &value).map_err(|_| Unavailable::Shape)?;
         Ok(value)
+    }
+
+    fn wish_integrity<'a>(
+        &self,
+        policy: Option<PolicyId>,
+        mut observations: impl Iterator<Item = &'a commonfabric_core_kernel::TimedLabel>,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), Unavailable> {
+        let Some(policy) = policy else {
+            return Ok(());
+        };
+        let floor = self
+            .world
+            .integrity
+            .get(&policy)
+            .ok_or(Unavailable::Integrity)?;
+        if observations.all(|l| labels.satisfies_integrity_id(floor, l).unwrap_or(false)) {
+            Ok(())
+        } else {
+            Err(Unavailable::Integrity)
+        }
     }
 
     pub(crate) fn wish_rows(
@@ -261,6 +284,16 @@ impl Evaluator<'_> {
         if shape.field.is_some() {
             return Err(Refusal::InvalidInput);
         }
+        let existence = Datum::new(Value::Undefined, output.existence.clone());
+        if !cfc::readable(&existence, self.session.clearance(), labels).unwrap_or(false) {
+            return Err(Refusal::Refused);
+        }
+        self.wish_integrity(
+            self.plan.inputs[&id].requires_integrity,
+            std::iter::once(&output.existence).chain(output.rows.iter().map(|r| &r.record.label)),
+            labels,
+        )
+        .map_err(|_| Refusal::Refused)?;
         for row in &output.rows {
             if !cfc::readable(&row.record, self.session.clearance(), labels).unwrap_or(false) {
                 return Err(Refusal::Refused);

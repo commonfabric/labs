@@ -20,9 +20,9 @@ use commonfabric_core_reference::plan_exec::{self as oracle, Environment, interp
 
 fn oracle_world(world: &World) -> oracle::World {
     let mut result = oracle::World {
-        existence: world.existence.clone(),
-        field_labels: world.field_labels.clone(),
-        integrity: world.integrity.clone(),
+        existence: BTreeMap::clone(&world.existence),
+        field_labels: BTreeMap::clone(&world.field_labels),
+        integrity: BTreeMap::clone(&world.integrity),
         query_parameters: world
             .query_parameters
             .iter()
@@ -2749,12 +2749,12 @@ fn retiring_the_newest_grant_or_policy_never_reopens_a_sibling() {
 }
 
 #[test]
-fn stored_expiry_is_exclusive_and_support_never_contributes_to_a_group() {
+fn stored_expiry_is_inclusive_and_support_never_contributes_to_a_group() {
     let plan = fixture();
     let mut first = baseline(&plan);
     first.rows[0].row.expiry = Some(2);
     let verified = verify_plan(&plan).unwrap();
-    first.policy.time = 2;
+    first.policy.time = 3;
     let release = release::Release {
         plan: &verified,
         policy: &first.policy,
@@ -2766,16 +2766,17 @@ fn stored_expiry_is_exclusive_and_support_never_contributes_to_a_group() {
     core.first_with_support(first, vec![confirmed(2, 1)], vec![])
         .unwrap();
     hole(&core.tick(1000.).unwrap(), 1);
-    assert_eq!(core.next_deadline(1000.), Some(2));
+    assert_eq!(core.next_deadline(1000.), Some(3));
     assert!(core.tick(1999.).unwrap().changes.is_empty());
-    let batch = core.tick(2000.).unwrap();
+    assert!(core.tick(2000.).unwrap().changes.is_empty());
+    let batch = core.tick(3000.).unwrap();
     assert!(
         batch
             .changes
             .iter()
             .any(|c| matches!(c,Change::SetHole{value,..} if *value.value==Value::Undefined))
     );
-    assert_eq!(core.next_deadline(2000.), None);
+    assert_eq!(core.next_deadline(3000.), None);
 }
 
 #[test]
@@ -4103,7 +4104,7 @@ fn apply_projects_guarded_paths_and_computes_arguments_after_source_arrays() {
     let trusted = labels
         .intern(Label {
             integrity: vec![receipt],
-            ..Default::default()
+            confidentiality: vec![vec![Atom::User("reader".into())]],
         })
         .unwrap();
     let required = [IntegrityPattern::PolicyCertified {
@@ -5387,7 +5388,7 @@ fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
     let certified = labels
         .intern(Label {
             integrity: vec![receipt],
-            ..Default::default()
+            confidentiality: vec![vec![Atom::User("reader".into())]],
         })
         .unwrap();
     let required = [IntegrityPattern::PolicyCertified {
@@ -5748,4 +5749,305 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
             .is_err()
     );
     check(&installed, false);
+}
+
+#[test]
+fn scoped_handles_and_identity_reads_keep_their_labels() {
+    use commonfabric_core_exec::{Reference, sources::Access};
+    use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerUser;
+    let collection = plan_type(
+        &mut plan,
+        TypeDef::Reference {
+            kind: RefKind::Collection { row_type: ROW },
+        },
+    );
+    let field = plan_type(
+        &mut plan,
+        TypeDef::Reference {
+            kind: RefKind::Writable {
+                row_type: ROW,
+                field: KEY,
+            },
+        },
+    );
+    for (id, ty) in [collection, field, INT].into_iter().enumerate() {
+        plan.inputs.insert(
+            InputId(id as u32),
+            InputDef {
+                ty,
+                default: None,
+                wish: None,
+                scope: None,
+                requires_integrity: None,
+                kind: if ty == INT {
+                    InputKind::Value
+                } else {
+                    InputKind::Reference {
+                        reads: Default::default(),
+                        writes: Default::default(),
+                    }
+                },
+            },
+        );
+    }
+    let plan = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[11; 32]);
+    let mut w = world(&labels);
+    let row = insert_ordered(&mut w, REL, &identity, &labels, 1, [(KEY, Value::Int(1))]);
+    for i in 0..3 {
+        w.inputs.insert(InputId(i), (row.clone(), KEY));
+    }
+    let viewer = session(&labels, "reader", 1);
+    let bindings = Default::default();
+    let authority = Default::default();
+    let input = |w: &World, labels: &mut LabelDictionary, i| {
+        Evaluator::new(&plan, w, &viewer, &identity, &bindings, &authority)
+            .input(InputId(i), labels)
+    };
+    w.partitions.insert(row.clone(), vec![2]);
+    assert_eq!(input(&w, &mut labels, 0), Err(Refusal::Refused));
+    w.partitions.insert(row.clone(), vec![1]);
+    let mut confidential = |name: &str| {
+        labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User(name.into())]],
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    w.existence.insert(REL, confidential("binding"));
+    w.field_labels.insert((REL, KEY), confidential("field"));
+    w.rows.get_mut(&row).unwrap().existence = confidential("row");
+    let witnesses = labels
+        .intern(Label {
+            integrity: vec![
+                IntegrityAtom::AuthoredBy {
+                    sender: "reader".into(),
+                    message_id: None,
+                },
+                IntegrityAtom::PolicyCertified {
+                    policy_id: "ok".into(),
+                    enforcer: None,
+                },
+                IntegrityAtom::RepresentsPrincipal {
+                    subject: "reader".into(),
+                },
+                IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+                    channel: "source".into(),
+                    audience: "reader".into(),
+                    received_at: "now".into(),
+                    value_digest: "value".into(),
+                }),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    w.rows
+        .get_mut(&row)
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .label = witnesses.clone();
+    for i in 0..3 {
+        let value = input(&w, &mut labels, i).unwrap();
+        let label = labels.resolve(&value.label).unwrap();
+        for name in ["binding", "row", "field"] {
+            assert!(
+                label
+                    .confidentiality()
+                    .contains(&vec![Atom::User(name.into())])
+            );
+        }
+        match i {
+            0 => assert!(matches!(
+                *value.value,
+                Value::Reference(Reference::Handle(_))
+            )),
+            1 => assert!(matches!(
+                *value.value,
+                Value::Reference(Reference::Field { .. })
+            )),
+            _ => assert_eq!(
+                label.integrity(),
+                labels.resolve(&witnesses).unwrap().integrity()
+            ),
+        }
+    }
+    w.existence.insert(REL, labels.public());
+    w.rows.get_mut(&row).unwrap().existence = labels.public();
+    w.field_labels.insert(
+        (REL, KEY),
+        labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                ..Default::default()
+            })
+            .unwrap(),
+    );
+    let link = input(&w, &mut labels, 1).unwrap();
+    let read = |w: &World, labels: &mut LabelDictionary| {
+        Access {
+            world: w,
+            session: &viewer,
+            plan: plan.executable(),
+            labels,
+        }
+        .dereference(&link)
+    };
+    let value = read(&w, &mut labels).unwrap().unwrap();
+    assert_eq!(
+        labels.resolve(&value.label).unwrap().integrity(),
+        labels.resolve(&witnesses).unwrap().integrity()
+    );
+    let source = key(&identity, 2);
+    w.positions.insert((row, KEY), (source.clone(), KEY));
+    w.partitions.insert(source.clone(), vec![1]);
+    assert_eq!(read(&w, &mut labels), Err(Refusal::Refused));
+    let hidden = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("other".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    w.rows.insert(
+        source,
+        Row {
+            existence: labels.public(),
+            fields: [(KEY, Datum::new(Value::Int(2), hidden))].into(),
+        },
+    );
+    assert_eq!(read(&w, &mut labels), Err(Refusal::Refused));
+}
+
+#[test]
+fn declared_collection_floor_bounds_field_writes_without_an_existence_floor() {
+    let mut plan = fixture();
+    let id = PolicyId(11);
+    plan.policies.insert(
+        id,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [PolicyAtom {
+                        kind: atom_kind::USER,
+                        parameters: vec![AtomParameter::Principal {
+                            value: "reader".into(),
+                        }],
+                        guards: Default::default(),
+                        evidence: Default::default(),
+                    }]
+                    .into(),
+                }]
+                .into(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            authorized_writers: None,
+            represented_principal: None,
+        },
+    );
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .policies
+        .declared_floor = Some(id);
+    let mut labels = LabelDictionary::new();
+    let w = materialize(
+        &BrowserPolicy::default(),
+        &plan,
+        [],
+        &mut labels,
+        &Default::default(),
+    )
+    .unwrap();
+    let ceiling = &w.destinations[&Destination::Field(REL, KEY)].ceiling;
+    assert_ne!(*ceiling, labels.public());
+    assert_eq!(ceiling, &w.field_labels[&(REL, KEY)]);
+    assert!(labels.can_write_ids(&w.policies[&id], ceiling).unwrap());
+}
+
+#[test]
+fn strict_consumers_reject_skipping_sources() {
+    use commonfabric_core_exec::instances::Shape;
+    let strict = Shape::default();
+    let skipping = Shape {
+        allow_skip: true,
+        ..Default::default()
+    };
+    assert!(strict.bind(&skipping).is_err());
+    assert!(skipping.bind(&strict).is_ok());
+}
+
+#[test]
+fn overwrite_checks_only_the_declared_integrity_floor() {
+    use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
+    let plan = mixed_editor();
+    let verified = verify_plan(&plan).unwrap();
+    let first = baseline(&plan);
+    let mut labels = LabelDictionary::new();
+    let (viewer, _) = first.policy.session(&first.session, 0, &labels).unwrap();
+    let identity = SpaceIdentity::new(&[0; 32]);
+    let mut data = materialize(
+        &first.policy,
+        &plan,
+        [linked(1, 1)],
+        &mut labels,
+        &Default::default(),
+    )
+    .unwrap();
+    let row = data.rows.keys().next().unwrap().clone();
+    data.inputs.insert(InputId(0), (row.clone(), KEY));
+    data.rows
+        .get_mut(&row)
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .label = labels
+        .intern(Label {
+            integrity: vec![IntegrityAtom::AuthoredBy {
+                sender: "writer".into(),
+                message_id: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let args = vec![
+        Datum::new(
+            Value::Record([(KEY.0, Datum::new(Value::Int(7), labels.public()))].into()),
+            labels.public(),
+        ),
+        Datum::new(
+            Value::Reference(commonfabric_core_exec::Reference::Row(row.clone())),
+            labels.public(),
+        ),
+    ];
+    let replace = |data: &World, labels: &mut LabelDictionary| {
+        Evaluator::new(
+            &verified,
+            data,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .handler(HANDLER, args.clone(), 1, labels, 65536)
+    };
+    assert!(!replace(&data, &mut labels).unwrap().is_empty());
+    data.destinations
+        .get_mut(&Destination::Field(row.relation, KEY))
+        .unwrap()
+        .integrity = Some(Clearance::new(
+        &make_principal(0, &[]),
+        &[IntegrityPattern::AuthoredBy {
+            sender: Some("writer".into()),
+            message_id: None,
+        }],
+        MemoPosition::default(),
+    ));
+    assert_eq!(replace(&data, &mut labels), Err(Refusal::Refused));
 }

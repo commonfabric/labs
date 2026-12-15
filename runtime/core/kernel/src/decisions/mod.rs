@@ -3,6 +3,7 @@
 pub mod exchange;
 
 use super::{Atom, Clause, Confidentiality, IntegrityAtom, Label, Principal};
+use super::{IntegrityCheck, IntegrityPattern, Writer};
 
 /// Joins confidentiality by concatenating the two conjunctions.
 /// @spec 03-core-concepts.md §3.1.2 joinConfidentiality sha256:88d90dc528a9b95a9af8fdeab46bdc0bfa1547050fe4ca5585388b8a8e14edd6
@@ -55,6 +56,9 @@ pub fn make_principal(now: u64, facts: &[Atom]) -> Principal<'_> {
 /// @spec 04-label-representation.md §4.4.5 canAccess sha256:7c7b6c047a3769dc9e45df7c530361163aef5fd2c645958409f90da2790253a4
 pub fn can_access(principal: &Principal<'_>, label: &Label) -> bool {
     label.confidentiality.iter().all(|clause| {
+        if clause.len() != 1 && clause.iter().any(|a| matches!(a, Atom::Expires(_))) {
+            return false;
+        }
         clause.iter().any(|atom| match atom {
             Atom::Redacted { .. } => false,
             Atom::Expires(timestamp) => principal.now <= *timestamp,
@@ -84,6 +88,16 @@ pub fn is_more_restrictive_cnf(current: &[Clause], proposed: &[Clause]) -> bool 
     })
 }
 
+/// Checks that a declaration only tightens readers and removes claims.
+/// @spec 08-12-store-label-monotonicity.md §8.12.1 canUpdateStoreLabel sha256:dbfe493cbbac9e3b10b084660b36c13bc8b3c8cd1d5945e5c8aded0b0959ac89
+pub fn can_update_store_label(current: &Label, proposed: &Label) -> bool {
+    is_more_restrictive_cnf(&current.confidentiality, &proposed.confidentiality)
+        && proposed
+            .integrity
+            .iter()
+            .all(|atom| current.integrity.contains(atom))
+}
+
 /// Checks the written confidentiality against the destination's declared policy.
 /// @spec 08-12-store-label-monotonicity.md §8.12.4 canWrite sha256:d51ea854fe7d3c04a4b0da5db192df90d1ad77ea2c5d09d88bd038d956b395a1
 pub fn can_write(data_label: &Label, store_label: &Label) -> bool {
@@ -92,13 +106,14 @@ pub fn can_write(data_label: &Label, store_label: &Label) -> bool {
 
 /// Checks trusted binding consistency and requires a shared carried witness
 /// per resolved pattern across the consumed labels.
-/// The caller verifies value bindings when preparing the consumed labels.
+/// Every witness matches under the same verified derivations and value digest.
 /// @spec 08-10-validation-at-boundaries.md §8.10.3 verifyRequiredIntegrityCoherent sha256:339a1284f4cf6f4cd7a77b98fc30d93cf4291a7b9daecadf762ec17f7a512465
 pub fn verify_required_integrity_coherent(
-    required: &[super::IntegrityPattern],
+    required: &[IntegrityPattern],
     consumed: &[&[IntegrityAtom]],
-    bindings: &[(&str, impl Eq)],
+    check: &IntegrityCheck<'_, impl Eq>,
 ) -> bool {
+    let bindings = check.bindings;
     if !bindings.iter().enumerate().all(|(index, (name, value))| {
         bindings[..index]
             .iter()
@@ -114,16 +129,13 @@ pub fn verify_required_integrity_coherent(
     // atom checks both its witness key and its match in every label.
     required.iter().all(|pattern| {
         first.iter().any(|witness| {
-            pattern.matches(witness) && rest.iter().all(|label| label.contains(witness))
+            check.env.matches(pattern, witness) && rest.iter().all(|label| label.contains(witness))
         })
     })
 }
 
 /// Requires the exact implementation identity in the field's writer set.
 /// @spec 08-15-write-authority.md §8.15.6 authorizeWrite sha256:bee59e86a2b81149ea1344cf023ec9d31895d5071e7956d99affb130799c2781
-pub fn authorize_write(
-    handler: &super::ref_writes::Writer,
-    write_authorized_by: &[super::ref_writes::Writer],
-) -> bool {
+pub fn authorize_write(handler: &Writer, write_authorized_by: &[Writer]) -> bool {
     write_authorized_by.contains(handler)
 }

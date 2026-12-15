@@ -20,7 +20,7 @@ use commonfabric_core_store::{
     binding::{Row, Store},
     events::PrincipalId,
     instances::{Instance, mint_instance},
-    labels::{LabelPosition, LabelStore},
+    labels::LabelStore,
     names::Change,
     schema::RelationKey,
 };
@@ -34,6 +34,7 @@ pub struct Resolver<'a> {
     pub authority: &'a Authority,
     pub space: Identifier,
     pub actor: PrincipalId,
+    pub verified: Option<&'a crate::lifecycle::chain::Verified>,
     pub roles: &'a SpaceRoles,
 }
 
@@ -54,11 +55,12 @@ impl Target {
 }
 
 impl Resolver<'_> {
-    fn access(&self, store: &Store) -> Option<Role> {
-        role(
+    pub(crate) fn access(&self, store: &Store) -> Option<Role> {
+        let role = role(
             self.actor,
             &self.roles.clone().with_members(store.members()),
-        )
+        )?;
+        Some(self.verified.map_or(role, |a| role.min(a.cap())))
     }
 
     /// RULING-PENDING(ADDR-15) All absent and unreadable designations have
@@ -140,18 +142,12 @@ impl Resolver<'_> {
             }
             (Target::Row(..), []) => (Kind::Row, vec![]),
             (Target::Row(key, row, hash), _) => {
-                let Some((path, names)) =
-                    Declarations::load(store, *hash)?.fields(key.relation, row, tokens)
-                else {
+                let declarations = Declarations::load(store, *hash)?;
+                let Some((path, names)) = declarations.fields(key.relation, row, tokens) else {
                     return Ok(None);
                 };
                 for field in &path {
-                    let position = if row.field_labels.contains_key(&field.0) {
-                        LabelPosition::Field(field.0)
-                    } else {
-                        LabelPosition::RowDerived
-                    };
-                    if !self.readable(store, *key, row, position)? {
+                    if !self.readable(store, *key, row, &declarations.plan, Some(*field))? {
                         return Ok(None);
                     }
                 }
@@ -190,23 +186,23 @@ impl Resolver<'_> {
         store: &Store,
         key: RelationKey,
         row: &Row,
-        position: LabelPosition,
+        plan: &ExecutablePlan,
+        field: Option<FieldId>,
     ) -> HostResult<bool> {
-        let mut labels = LabelStore::open(store)?;
-        let timed = store
-            .reader()?
-            .read(|s| Ok(labels.row_label(s, key, row, position)))??;
-        let label = labels.dictionary().resolve(&timed)?;
-        if matches!(position, LabelPosition::RowExistence)
-            && self.access(store) == Some(Role::Sender)
-            && !label
-                .confidentiality()
-                .iter()
-                .any(|c| c.contains(&Atom::User(did(&self.actor.0))))
-        {
+        let Some(role) = self.access(store) else {
             return Ok(false);
-        }
-        Ok(label.exchange_units().is_empty() && self.clearance(&labels).allows(label))
+        };
+        let access = crate::exec_core::RowAccess {
+            actor: self.actor,
+            role,
+            authority: self.verified,
+        };
+        let mut labels = LabelStore::open(store)?;
+        Ok(store.read(|snapshot| {
+            Ok(access
+                .effective(snapshot, &mut labels, key, row, plan, field)
+                .is_some())
+        })?)
     }
 
     pub(crate) fn active_owner(&self, store: &Store, owner: Identifier) -> HostResult<bool> {
@@ -303,10 +299,8 @@ impl Resolver<'_> {
             Scope::PerSession => false,
         };
         if !visible
-            || row
-                .expiry
-                .is_some_and(|t| t <= (crate::lifecycle::now() / 1000) as i64)
-            || !self.readable(store, key, &row, LabelPosition::RowExistence)?
+            || executable_hash(&plan)? != hash
+            || !self.readable(store, key, &row, &plan, None)?
         {
             return Ok(None);
         }

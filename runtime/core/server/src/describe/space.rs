@@ -10,11 +10,7 @@ use crate::{
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{Atom, Clearance, Label, make_principal};
-use commonfabric_core_store::{
-    binding::Store,
-    labels::{LabelPosition, LabelStore},
-    schema::Value,
-};
+use commonfabric_core_store::{binding::Store, labels::LabelStore, schema::Value};
 use std::collections::BTreeMap;
 
 pub const ROW: u32 = 13;
@@ -149,8 +145,11 @@ impl Resolver<'_> {
         instance: [u8; 32],
         reference: [u8; 32],
     ) -> Option<ReferencedRow> {
-        let roles = self.roles.clone().with_members(store.members());
-        let access = role(self.actor, &roles)?;
+        let access = crate::exec_core::RowAccess {
+            actor: self.actor,
+            role: self.access(store)?,
+            authority: self.verified,
+        };
         if !ids.contains(self.space, reference)
             || !ids.contains(self.space, instance)
             || space_instance(store).ok()?.as_bytes() != &instance
@@ -158,7 +157,6 @@ impl Resolver<'_> {
             return None;
         }
         let mut labels = LabelStore::open(store).ok()?;
-        let clearance = clearance(self.actor, &labels);
         let mut reader = store.reader().ok()?;
         let (key, row, hash) = reader
             .read(|snapshot| {
@@ -174,10 +172,7 @@ impl Resolver<'_> {
             .ok()??;
         let bytes = reader.read(|s| s.plan_bytes(hash)).ok()??;
         let plan = decode_executable(&bytes).ok()?;
-        if executable_hash(&plan).ok()? != hash
-            || plan.header.lineage != key.lineage
-            || row.expiry.is_some_and(|t| t <= (now() / 1000) as i64)
-        {
+        if executable_hash(&plan).ok()? != hash || plan.header.lineage != key.lineage {
             return None;
         }
         let def = plan.relations.get(&key.relation)?;
@@ -190,40 +185,16 @@ impl Resolver<'_> {
                         == u32::from_le_bytes(self.actor.0[..4].try_into().ok()?).max(1) => {}
             _ => return None,
         }
-        let mut read = |position| {
-            let timed = reader
-                .read(|s| Ok(labels.row_label(s, key, &row, position)))
-                .ok()?
-                .ok()?;
-            let shape = labels.dictionary().resolve(&timed).ok()?;
-            if !clearance.allows(shape) || !shape.exchange_units().is_empty() {
-                return None;
-            }
-            Some(Label {
-                confidentiality: shape.confidentiality().to_vec(),
-                integrity: shape.integrity().to_vec(),
-            })
+        let mut read = |field| {
+            reader
+                .read(|s| Ok(access.effective(s, &mut labels, key, &row, &plan, field)))
+                .ok()
+                .flatten()
         };
-        let existence = read(LabelPosition::RowExistence)?;
-        if access == Role::Sender
-            && !existence
-                .confidentiality
-                .iter()
-                .any(|clause| clause.contains(&Atom::User(did(&self.actor.0))))
-        {
-            return None;
-        }
-        read(LabelPosition::RowLink)?;
+        let existence = read(None)?;
         let mut fields = BTreeMap::new();
         for (&id, field) in &def.fields {
-            let label = read(if row.field_labels.contains_key(&id.0) {
-                LabelPosition::Field(id.0)
-            } else {
-                LabelPosition::RowDerived
-            })?;
-            if row.reference_labels.contains_key(&id.0) {
-                read(LabelPosition::RefLink(id.0))?;
-            }
+            let label = read(Some(id))?;
             // Nested overrides must pass the same checks before a containing
             // value can be released.
             if field.nested_path.is_none()
