@@ -550,6 +550,18 @@ run's inputs and of nothing else.
   set so that a run at the fuel limit takes at most a stated time on the
   reference hardware and at most the memory limit. A test runs adversarial
   functions at the limit and asserts both bounds.
+- **CORE-111.** A handler's fuel limit is a base, which is a constant of
+  the profile, plus a stated amount for each byte of the event's
+  arguments. An event can therefore pay for decoding, checking, and
+  storing what it carries, and a handler's other work is bounded by the
+  base at every size of event. The time bound of CORE-74 holds for the
+  base, and the time a run takes beyond it is proportional to the bytes
+  the event carries. A read's fuel limit has no such part.
+- **CORE-112.** The size limit of a value is the one bound on the length
+  of a string. No encoding of an argument, a row, a frame, or a stored
+  value has a smaller bound on a string's length, so a string that a
+  handler may hold can be sent in an event, stored in a row, and sent in
+  a frame.
 - **CORE-75.** Pattern code cannot read fuel. Fuel used, counts of work, and
   timings reach a caller only under LABEL-34.
 
@@ -893,6 +905,15 @@ which CORE-20, CORE-21, and CORE-61 remove.
   row of a class the caller may not read, a lookup that does not return
   that row gives results with the same label.
 
+- **T-CORE-19. An event pays for what it carries.** A handler that stores
+  each record of its argument runs to completion at an argument of 1 KiB
+  and at one of the largest event's size, and the fuel it uses beyond the
+  base is at most CORE-111's amount for the argument's bytes. A handler
+  that loops without reading its argument faults at the base at both
+  sizes. A string of the value size limit is sent as an argument, stored,
+  read back in a frame, and equal at each step, and a string one unit
+  longer is refused with the bound `value-bytes`.
+
 ## Interfaces to other modules
 
 - [Compiler and plan](03-compiler-and-plan.md) defines the bytes that the
@@ -943,7 +964,10 @@ verifier admits the derivation.
   of a value, the call depth limit, and the verifier's size limits are set
   from measurement in the first milestone that has an executor. Proposed
   starting points are a run of at most one millisecond on the reference
-  hardware, 16 MiB per run, and 4 MiB per value.
+  hardware, 16 MiB per run, and 4 MiB per value. The large-store
+  targets need one value of at least 1 MiB and one event of at least
+  8 MiB, so the memory limit of a run is at least the largest event plus
+  the base, and CORE-111's amount per byte is set with it.
 - **Rows in the browser.** CORE-16 leaves SQLite out of the browser build.
   Whether a browser keeps rows across page loads is a question for
   [Client and rendering](09-client-and-rendering.md).

@@ -143,7 +143,8 @@ changes the text index after LS.6 has.
 - **Read first.** STORE-26, STORE-28, SERVER-2, SERVER-24, CORE-74.
 - **Files owned.** `runtime/core/store/src/sequencer/`,
   `runtime/core/store/src/binding/` for the size of one commit.
-- **Tests.** The bulk rows of T-TGT-14.
+- **Tests.** The bulk rows of T-TGT-14, T-STORE-27, and the fuel of
+  T-CORE-19.
 
 ### LS.8 Memory
 
@@ -161,7 +162,8 @@ changes the text index after LS.6 has.
       searched.
 - **Read first.** CORE-24, CORE-72, STORE-76, CONN-9.
 - **Files owned.** `runtime/core/protocol/src/wire.rs`.
-- **Tests.** T-SERVER-4 with a value of 1 MiB.
+- **Tests.** T-SERVER-4 with a value of 1 MiB, and the value size of
+  T-CORE-19.
 
 ### LS.10 Disk
 

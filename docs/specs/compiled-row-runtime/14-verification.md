@@ -241,9 +241,9 @@ code it tests.
 | [Targets and measurement](01-targets-and-measurement.md#tests) | `T-TGT-1` to `T-TGT-14` | 14 | M0, the benchmark work package of each milestone, and the large-store lane for the large store (T-TGT-14) |
 | [Pattern language](02-pattern-language.md#tests) | `T-LANG-1` to `T-LANG-27` | 27 | The language lane, then M7, M8 for the example in a browser, and M11 for parity, and the large-store lane (T-LANG-27) |
 | [Compiler and plan](03-compiler-and-plan.md#tests) | `T-PLAN-1` to `T-PLAN-25` | 25 | The language lane for the checker and the static flow check, M1 for the plan format, M7 for lowering, and the large-store lane (T-PLAN-25) |
-| [Core execution](04-core-execution.md#tests) | `T-CORE-1` to `T-CORE-18` | 18 | M1, M3 for the executor, and M5 for one item of a list (T-CORE-17), and the large-store lane (T-CORE-18) |
+| [Core execution](04-core-execution.md#tests) | `T-CORE-1` to `T-CORE-19` | 19 | M1, M3 for the executor, and M5 for one item of a list (T-CORE-17), and the large-store lane (T-CORE-18, T-CORE-19) |
 | [Data model](05-data-model.md#tests) | `T-DATA-1` to `T-DATA-24` | 24 | M1 for identity, M2 for events, M5 for composition, M6 for wishes |
-| [Store and commit](06-store-and-commit.md#tests) | `T-STORE-1` to `T-STORE-26` | 26 | M2, M7 for bundles, and M8 for evidence of a gesture |
+| [Store and commit](06-store-and-commit.md#tests) | `T-STORE-1` to `T-STORE-27` | 27 | M2, M7 for bundles, and M8 for evidence of a gesture, and the large-store lane (T-STORE-27) |
 | [Queries, views, and rules](07-queries-views-and-rules.md#tests) | `T-VIEW-1` to `T-VIEW-26` | 26 | M3 for the recomputing evaluator, M4 for views, M6 for rules across spaces, and the large-store lane (T-VIEW-26) |
 | [Labels and policy](08-labels-and-policy.md#tests) | `T-LABEL-1` to `T-LABEL-34`, and `T-LABEL-38` to `T-LABEL-40` | 37 | M1 for the kernel, M3 for the checks, M5 for writes through a reference, M7 for static verdicts and for reading source, M8 for trusted actions, M11 for carried data, for trust in a successor, and for an event no session sent (T-LABEL-34), and with each ruling |
 | [Client and rendering](09-client-and-rendering.md#tests) | `T-CLIENT-1` to `T-CLIENT-22`, and `T-CLIENT-24` to `T-CLIENT-27` | 26 | M3 for the first browser host, M7 for what the compiler reports about a binding, M8 |
@@ -262,7 +262,7 @@ code it tests.
 | [Sharing and invitations](23-sharing-and-invitations.md#tests) | `T-SHARE-1` to `T-SHARE-14` | 14 | The contracts lane: C.10, and C.17 for the shipped protocols (T-SHARE-11) |
 | [Releases and following](25-releases-and-following.md#tests) | `T-FOLLOW-1` to `T-FOLLOW-16` | 16 | M11.9, with the statement vectors (T-FOLLOW-1) at C.1 and the commands (T-FOLLOW-16) at C.12 |
 
-There are 421 tests in all. The six tests of this module run for every
+There are 423 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules
