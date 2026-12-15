@@ -165,13 +165,14 @@ agent's work
 
 ### Profiles
 
-- **RUN-13.** A _profile_ is data: the model and gateway entry; the limits;
-  the ceiling and the enforcement mode; the providers, each with its entry,
-  its trust kind, whether the session requires it, and the tools allowed;
-  the loop tools offered; the child profiles a run may start; the mounts,
-  the working directory, and the network posture; the skills; and what a
-  run owes. `serve` reads named profiles from a file, and a connection
-  that the configuration allows may send a profile with `session.open`.
+- **RUN-13.** A _profile_ is data: the model and gateway entry; the limits; the
+  ceiling and the enforcement mode; the providers, each with its entry, its
+  trust kind, whether the session requires it, and the tools allowed; the loop
+  tools offered; the child profiles a run may start; the mounts, the working
+  directory, and the network posture; the skills; and what a run owes. `serve`
+  reads named profiles from a file, and a connection that the configuration
+  allows may send a profile with `session.open`, together with every child
+  profile it names that the file does not hold.
 - **RUN-14.** A profile is checked against its schema, every provider it
   names is opened and asked for its health, and every tool it allows is
   matched to a descriptor, before the session is accepted (AH-INV-4,

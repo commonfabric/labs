@@ -117,23 +117,27 @@ of a session of its own (AGENT-39).
   or quoted material (AH-INV-3). Text that a tool provider supplies is
   quoted material in every case: a tool's description, a model view, a
   failure's text. No text gains a stronger role by what it says.
-- **AGENT-50.** A prompt part holds its role, its bytes, a label, and, for a
-  direct command, _evidence_: a `PromptSlotBound` record that binds the kernel's
-  name, the subject who gave the command, the surface that captured it, the
-  role, and a digest of the part's bytes (AH-CFC-3). The loop accepts evidence
-  only from a surface the session's configuration names (RUN-26), and only when
-  the digest is of the part it arrived with. Evidence names the surface's
-  capture of the command by an identifier, and a capture authorizes one turn:
-  the store records each capture a turn was started with, and a part that
-  presents a capture another turn has used is context. Evidence with no such
-  identifier is not accepted. A part with no accepted evidence is context,
+- **AGENT-50.** A prompt part holds its role, its bytes, their type, a label,
+  and, for a direct command, _evidence_: a `PromptSlotBound` record that binds
+  the kernel's name, the subject who gave the command, the surface that captured
+  it, the role, and a digest of the part's bytes (AH-CFC-3). The loop accepts
+  evidence only from a surface the session's configuration names (RUN-26), and
+  only when the digest is of the part it arrived with. Evidence names the
+  surface's capture of the command by an identifier, and a capture authorizes
+  one turn: the store records each capture a turn was started with, and a part
+  that presents a capture another turn has used is context. Evidence with no
+  such identifier is not accepted. A part is text or an image, and an image is
+  an attachment under AGENT-48. A part with no accepted evidence is context,
   whatever role its sender stated. A part's label is tested against the ceiling
   before the part enters the context, and a part above the ceiling refuses the
   turn or the message that carried it.
-- **AGENT-49.** A session keeps, from one turn to the next, its model
-  context, the conversation's label, its handle table, and its providers.
-  It does not keep authority: the evidence of a turn's direct commands
-  authorizes calls of that turn's run and of no later one
+- **AGENT-49.** A session keeps, from one turn to the next, its model context,
+  the conversation's label, its handle table, and its providers. The context a
+  later turn starts with holds everything the earlier runs stored, whether a run
+  completed, failed, or was canceled: its prompt parts, each response, and each
+  outcome, with every call that had no outcome closed by one that says it did
+  not run or was canceled. It does not keep authority: the evidence of a turn's
+  direct commands authorizes calls of that turn's run and of no later one
   (AH-CFC-5).
 - **AGENT-9.** A run is created, then running, then in exactly one of
   `completed`, `failed`, or `cancelled` (AH-LIFE-1). While it waits on a
@@ -199,18 +203,21 @@ of a session of its own (AGENT-39).
   records crate. `finish`, `submit_result`, and `report_progress` change
   nothing outside the run, and the gate passes them as it passes a read.
   A `delegate` call is under AGENT-55.
-- **AGENT-17.** A model request is retried a bounded number of times, and
-  each attempt is an event (AH-LIFE-5). The profile's limits state the
-  number. A request is sent again when the connection failed, when a
-  stream ended before its last event, and when the service answered with
-  status 408, 429, or 500 or above. Any other refusal fails the run at
-  once. A tool call is sent a second time
-  only under its own identifier and only when its descriptor says it is
-  repeatable (TOOL-2).
+- **AGENT-17.** A model request is retried a bounded number of times, and each
+  attempt is an event (AH-LIFE-5). The profile's limits state the number. A
+  request is sent again when the connection failed, when a stream ended before
+  its last event, and when the service answered with status 408, 429, or 500 or
+  above. Any other refusal fails the run at once. A response that holds no text
+  and no tool call is a failed attempt and is sent again under the same bound,
+  and a run whose last attempt is such a response fails with a class of its own.
+  A tool call is sent a second time only under its own identifier and only when
+  its descriptor says it is repeatable (TOOL-2).
 - **AGENT-18.** Canceling a run stops its model request, cancels its tool
   providers' calls and its children, and waits until every process the run
-  started has ended. The terminal state is reported after that
-  (AH-LIFE-3).
+  started has ended. The terminal state is reported after that (AH-LIFE-3). A
+  request to cancel is stored when it arrives, before it is answered, so a run
+  whose process ends after a cancel was accepted is canceled when it is resumed
+  and is not continued.
 - **AGENT-19.** The loop replaces a session's context when the next
   request would pass a threshold that the snapshot states as a share of
   the model's context size, or never, where the snapshot says replacement
@@ -278,10 +285,12 @@ word _provider_ alone always means a tool provider.
   the label its gateway's entry gives the model service is refused when it
   is opened (AGENT-56).
 - **AGENT-27.** An outcome's model view enters a model request only if the
-  outcome's label is within the ceiling, tested by the kernel. Otherwise
-  the model is shown a _withheld_ outcome: a fixed text and a class, with
-  nothing of the content (AH-CFC-6). The check is the loop's and runs for
-  every tool provider.
+  outcome's label is within the ceiling, tested by the kernel. Otherwise the
+  model is shown a _withheld_ outcome: a fixed text, a class, and a handle that
+  names the held value (AGENT-38), with nothing of the content (AH-CFC-6). The
+  handle is derived from the call's identifier and not from the value, so it is
+  the same whatever the value is. The check is the loop's and runs for every
+  tool provider.
 - **AGENT-28.** The _conversation's label_ is the join of the labels of
   everything that has entered the session's model context: prompt parts, the
   descriptions of the session's tools, and the model views of outcomes. A tool
@@ -384,10 +393,11 @@ model never sees an address.
   the profile's, and may include tools its parent does not have: the class of
   the `delegate` call bounds what they may do (AGENT-55). Its limits, its
   mounts, and its enforcement mode are the profile's and never wider than its
-  parent's. Its working directory is a root its profile names inside its own
-  mounts (AH-CONT-6). Its ceiling is its profile's, and the kernel tests that it
-  is within its parent's. A child whose profile fails that test is not started
-  (AH-CFC-12, AH-CFC-12a).
+  parent's: a profile that names a child profile wider than itself in any of the
+  three refuses the session when it opens (RUN-14). Its working directory is a
+  root its profile names inside its own mounts (AH-CONT-6). Its ceiling is its
+  profile's, and the kernel tests that it is within its parent's. A child whose
+  profile fails that test is not started (AH-CFC-12, AH-CFC-12a).
 - **AGENT-40.** A child holds the handles its parent names in the call that
   starts it, and no other (AH-REF-3). Each is tested against the child's
   ceiling before the child's first model request, and a handle whose
@@ -403,12 +413,12 @@ model never sees an address.
   (AH-TOOL-4, AH-CFC-12).
 - **AGENT-41.** A child's engine session states the child's ceiling as its
   bound on reads (TOOL-13), so the server applies it.
-- **AGENT-42.** What a child returns is an outcome of the `delegate` call.
-  It is within a bound on size, it is checked against the profile's return
-  schema, and a return that fails the check fails the call
-  (AH-DEL-4). It carries the child's conversation label, and it passes the
-  substitution of AGENT-32 and the parent's check of AGENT-27 as any
-  outcome does (AH-CFC-13). The child's transcript, its tools' outputs,
+- **AGENT-42.** What a child returns is an outcome of the `delegate` call. It is
+  within a bound on size, it is checked against the schema of the result the
+  child's profile says its run owes (AGENT-15), and a return that fails the
+  check fails the call (AH-DEL-4). It carries the child's conversation label,
+  and it passes the substitution of AGENT-32 and the parent's check of AGENT-27
+  as any outcome does (AH-CFC-13). The child's transcript, its tools' outputs,
   and its failures' detail stay in the child's records (AH-DEL-3).
 - **AGENT-43.** A child runs as a task of its parent's process, with
   records of its own. Canceling the parent cancels it. The parent's record
@@ -450,7 +460,9 @@ _durable_ when the sync that covers it has completed.
   response. A call whose effect class is `read` is sent again whatever its
   descriptor says. Any other call that is not repeatable, or whose time has
   passed, is not sent again, and the model is told that it was interrupted and
-  that its effect is unknown.
+  that its effect is unknown. A resume stores no event of its own, so the events
+  of a run that was resumed are those of a run that was not, apart from those
+  outcomes.
 - **AGENT-48.** An output too large for an event's row, and every
   attachment shown to a model, is a file named by the digest of its
   content, under the work root, and is never changed (AH-OBS-1). An
