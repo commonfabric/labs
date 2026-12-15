@@ -55,7 +55,9 @@ to stderr.
 `cf test PATH... [--seed N] [--json] [--store-dir DIR]` compiles
 `.test.ts` and `.test.tsx` files and runs each test in an isolated space.
 A directory such as `cf test patterns/` selects tests recursively in path
-order, skipping symbolic links. An empty selection is an error.
+order, skipping symbolic links. An empty selection or a file without an
+exported test fails compilation. If the exported tests in a file collectively
+have no steps, the file fails with `ran no steps`. Other compiled files run.
 It needs no deployment, credentials, or browser. The human-readable report
 prints the seed (default `0`), each result, and the source and field
 differences for a failing step. Use `--json` for one report on stdout and
@@ -115,22 +117,30 @@ cf read "$app/count"
 - `create [--home] [--root LINEAGE]` signs a genesis naming the current
   principal as first owner. The reply includes `address` and `space_instance`.
   A regular space gets a fresh key. `--home` uses the principal's own key.
-- `save SPACE ENTRY [--first | --revision N] [--root DIR] [--lock FILE]
+- `save SPACE ENTRY [--first | --revision N] [--root DIR] [--lock FILE] [--json]
   [--update-lock] [--rename SECTION:OLD=NEW] [--retire SECTION:NAME]
   [--watch]` walks local TypeScript and TSX imports under
   the entry directory or the specified root. With `--lock FILE` it reads an
   existing lock, selects the installed revision or a first save and atomically
   writes the returned lock on commit. A rejected edit leaves the file intact.
-  Use `--first` to require a new lineage or `--revision N` with a lock to
-  require a particular revision. A source edit can advance the revision even
-  when the plan hash stays the same. `--update-lock` permits compiler changes
+  Use `--first` to require a new lineage. With a lock, `--revision N`
+  (also `--expect-revision N`) requires the installed revision to equal
+  `N` at commit. A source edit can advance the revision even when the plan
+  hash stays the same. `--update-lock` permits compiler changes
   to the lock. `--watch` permits those changes and saves again when any
   bundled module changes. For example, run
   `cf save "$space" main.tsx --lock pattern.lock --watch`.
 - `check` compiles once without installing or writing the lock. Omit
   `--watch`. Inspect `diagnostics` for each compile error and `changes`
   for the proposed changes. For example,
-  `cf check "$space" main.tsx --revision 1 --lock pattern.lock`.
+  `cf check "$space" main.tsx --expect-revision 1 --lock pattern.lock`.
+  Repeat the same revision on `save` to guard against intervening edits.
+- Both commands write JSON to stdout. A revision mismatch returns class
+  `guard` (exit 26) with the installed `revision` when present. An upgrade
+  that fails compatibility checks or requires a migration returns class
+  `incompatible` (exit 4). In both cases the installed source and local
+  lock stay unchanged. Use `--json` to omit the additional refusal summary
+  on stderr.
 - When an update removes and adds names in the same section, `PLAN-11`
   lists the missing and added names. Use the exact section and names
   printed, including any prefixes. Sections are `relations`,
