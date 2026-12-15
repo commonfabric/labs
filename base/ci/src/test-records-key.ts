@@ -1096,6 +1096,11 @@ To replace this machine's key, or every machine's after a leak:
   return true;
 }
 
+/**
+ * Installs the key `request` left waiting, once it is registered: Google
+ * accepts it and refuses the key it replaces, as `registered` asks. It does
+ * not wait, and needs no GitHub sign-in.
+ */
 export async function collectCommand(deps: KeyToolDeps): Promise<void> {
   await migrateLegacyInstall(deps);
   const pending = await pendingKey(deps);
