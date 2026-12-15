@@ -1253,7 +1253,7 @@ impl Schema<'_> {
                     for id in relations {
                         let relation = self.relation(id)?;
                         self.charge(relation.fields.len())?;
-                        require(relation.session_local(), EventPrediction)?;
+                        require(relation.session_local(&self.plan.policies), EventPrediction)?;
                     }
                 }
             }

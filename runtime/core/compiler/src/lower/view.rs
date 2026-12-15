@@ -165,7 +165,7 @@ impl<'a> Lower<'a, '_> {
             return Prediction::ConfirmedOnly;
         }
         let effects = &h.effects;
-        let session = |id: &RelationId| self.plan.relations[id].session_local();
+        let session = |id: &RelationId| self.plan.relations[id].session_local(&self.plan.policies);
         let external = !effects.sends.is_empty()
             || !effects.effects.is_empty()
             || !effects.creates_instances.is_empty();

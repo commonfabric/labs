@@ -3905,6 +3905,17 @@ fn session_local_needs_only_session_state_and_no_server_authority() {
         prediction(&source.replace("VALUE", "s.draft + 1")),
         Prediction::SessionLocal
     );
+    let private = source
+        .replace(
+            "type Default,",
+            "type Confidential,type CurrentPrincipal,type Default,",
+        )
+        .replace(
+            "draft:PerSession<Default<number,0>>",
+            r#"draft:PerSession<Confidential<Default<number,0>,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>>"#,
+        )
+        .replace("VALUE", "1");
+    assert_eq!(prediction(&private), Prediction::SessionLocal);
     for value in ["ctx.time", "ctx.random()", "s.saved", "s.mine"] {
         assert_ne!(
             prediction(&source.replace("VALUE", value)),

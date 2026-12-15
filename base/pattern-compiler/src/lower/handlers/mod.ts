@@ -490,6 +490,18 @@ export function handlerRoute(
   const capturedReads = new Set(
     [...reads.throughParameters.keys()].map((param) => state.get(param)),
   );
+  const localFloor = (id: number | undefined): boolean => {
+    if (id === undefined) return true;
+    const def = declarations.policies.get(id);
+    return def !== undefined &&
+      def.integrity.variant === "None" &&
+      def.authorship === undefined &&
+      def.representedPrincipal === undefined &&
+      def.authorizedWriters === undefined &&
+      [...def.confidentiality.clauses].every((clause) =>
+        [...clause.alternatives].every((atom) => atom.kind !== 11)
+      );
+  };
   const local = !confirmedReason && !readsDurable &&
     [...reads.inputs].every((input) => capturedReads.has(input)) &&
     !reads.queries.size && writes.size > 0 &&
@@ -504,9 +516,12 @@ export function handlerRoute(
       .every((id) => {
         const relation = declarations.relations.get(id);
         return session(id) && relation !== undefined &&
-          Object.values(relation.policies).every((p) => p === undefined) &&
+          relation.policies.writeCeiling === undefined &&
+          relation.policies.authorizedWriters === undefined &&
+          localFloor(relation.policies.declaredFloor) &&
+          localFloor(relation.policies.existence) &&
           [...relation.fields.values()].every((f) =>
-            f.floor === undefined && f.writeCeiling === undefined &&
+            localFloor(f.floor) && f.writeCeiling === undefined &&
             f.ty.requiresIntegrity === undefined
           );
       });
