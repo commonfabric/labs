@@ -274,6 +274,12 @@ pub struct Principal<'a> {
     facts: &'a [Atom],
 }
 
+/// Checks whether `label`'s confidentiality is within `ceiling`, meaning
+/// every reader permitted by `ceiling` is also permitted by `label`.
+pub fn within_ceiling(label: &Label, ceiling: &Label) -> bool {
+    is_more_restrictive_cnf(&label.confidentiality, &ceiling.confidentiality)
+}
+
 #[cfg(test)]
 mod vectors;
 
@@ -380,6 +386,20 @@ mod tests {
             &restricted,
             &[vec![disclosure("ada")]]
         ));
+
+        let public = Label::default();
+        let broad = Label {
+            confidentiality: alternatives,
+            integrity: vec![],
+        };
+        let tight = Label {
+            confidentiality: restricted,
+            integrity: vec![],
+        };
+        assert!(within_ceiling(&public, &tight));
+        assert!(within_ceiling(&broad, &tight));
+        assert!(!within_ceiling(&tight, &broad));
+        assert!(!within_ceiling(&tight, &public));
     }
 
     fn check<'a>(bindings: &'a [(&'a str, &'a str)]) -> IntegrityCheck<'a, &'a str> {
