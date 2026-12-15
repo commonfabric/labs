@@ -44,6 +44,39 @@ case-sensitive. For binary comparisons, retain the selector alongside the
 digest. A different public key algorithm or hash needs a distinct selector
 because the hash input carries no algorithm tag.
 
+## Audience of a signed memory invocation
+
+| Field | `session.open`          | `connection.auth`       |
+| ----- | ----------------------- | ----------------------- |
+| `iss` | Signer's `did:key:ukS…` | Signer's `did:key:ukS…` |
+| `aud` | Service's `did:cf:1z…`  | Service's `did:cf:1z…`  |
+| `sub` | Space's `did:cf:1z…`    | Absent                  |
+
+At startup the server derives its expected audience from the service's raw
+public key `S`. In multibase notation the rule is
+
+```text
+aud = "did:cf:1" || multibase_base58btc(SHA-256(S))
+```
+
+The multibase output includes the `z`. All instances serving one logical
+endpoint use the same service identity and advertise the same audience in
+`hello.ok`. The client takes that value from the authenticated connection
+to the intended service and signs it as part of the invocation.
+
+The server rejects a missing `aud` or one that differs from its own expected
+value. This check takes one exact string comparison. A valid signature for
+another service fails that check. Changing the signed audience invalidates
+the signature. For `session.open`, the server also checks that `sub` matches
+the requested space. For example, opening two spaces on one service changes
+`sub` and leaves `aud` unchanged.
+
+Rotating the service identity key changes the audience. Clients obtain the
+new audience and sign fresh invocations for it. A deployment that needs to
+rotate instance keys independently can keep a stable service identity and
+delegate authority to the instances. The service key still determines
+`aud` in that design.
+
 ## Sending and verifying a key
 
 The signer uses the ML-DSA-65 form in the
@@ -117,7 +150,9 @@ comparison.
 3. Update verifiers and signers together for the fresh runtime. Check signed
    invocations, delegations, revocations, space creation, and statements that
    authorize durable changes. Test that a signature for one purpose cannot
-   authorize another, including when the protocol signs a digest.
+   authorize another, including when the protocol signs a digest. Check
+   that a valid invocation for one audience fails at a different audience
+   and that a signed open for one space fails for a different space.
 4. Use compact identifiers consistently in access checks, labels, and storage.
    A `did:peer:3` digest alone cannot be converted into a `did:cf` digest.
    A fresh deployment creates new identities. Any retained data needs an
