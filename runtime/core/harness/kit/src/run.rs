@@ -165,37 +165,53 @@ impl Acting<'_> {
             .count())
     }
 
-    /// Sends prompt parts. A harness that ended its process in the request
-    /// has taken the parts when its store holds their event, and is sent
-    /// them again when it does not.
-    fn prompt(&mut self, parts: &[Part], message: bool) -> Result<Accepted, DriverError> {
-        let send = |session: &mut dyn Session| {
-            if message {
-                session.message(parts)
-            } else {
-                session.start_turn(parts)
-            }
-        };
+    /// Makes a request whose effect is to store one event of `kind`. A
+    /// harness that ended its process in the request has made it when its
+    /// store holds one more such event than before, and the request then
+    /// returns `made`. Otherwise the request is made again.
+    fn stored_once<T>(
+        &mut self,
+        kind: &str,
+        made: T,
+        request: impl Fn(&mut dyn Session) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
         if !self.resumes {
-            return send(self.session.as_mut());
+            return request(self.session.as_mut());
         }
         self.revive()?;
-        let kind = if message {
-            "turn-message"
-        } else {
-            "turn-started"
-        };
         let before = self.count(kind)?;
-        match send(self.session.as_mut()) {
+        match request(self.session.as_mut()) {
             Err(DriverError::Failed(_)) if self.revive()? => {
                 if self.count(kind)? > before {
-                    Ok(Accepted::Accepted)
+                    Ok(made)
                 } else {
-                    send(self.session.as_mut())
+                    request(self.session.as_mut())
                 }
             }
             other => other,
         }
+    }
+
+    /// Sends prompt parts. A harness that ended its process in the request
+    /// has taken the parts when its store holds their event, and is sent
+    /// them again when it does not.
+    fn prompt(&mut self, parts: &[Part], message: bool) -> Result<Accepted, DriverError> {
+        if message {
+            self.stored_once("turn-message", Accepted::Accepted, |session| {
+                session.message(parts)
+            })
+        } else {
+            self.stored_once("turn-started", Accepted::Accepted, |session| {
+                session.start_turn(parts)
+            })
+        }
+    }
+
+    /// Closes the session. A harness that ended its process in the request
+    /// has closed the session when its store holds the event of the close,
+    /// and is asked again when it does not.
+    fn close(&mut self) -> Result<(), DriverError> {
+        self.stored_once("session-closed", (), |session| session.close())
     }
 
     /// Makes a request that may be made twice.
@@ -315,7 +331,7 @@ fn act(
                 prompt(session, parts, true, failures)?;
             }
             Action::Cancel(_) => session.request(|session| session.cancel())?,
-            Action::Close(_) => session.request(|session| session.close())?,
+            Action::Close(_) => session.close()?,
             Action::AwaitRequest(RequestCount { count }) => {
                 if !session.until(|limit| gateway.wait_for_requests(*count, limit))? {
                     failures.push(format!(

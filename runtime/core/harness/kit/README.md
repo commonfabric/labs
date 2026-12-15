@@ -364,8 +364,8 @@ a harness that cannot is `unsupported`. Today's harness cannot.
 
 During such a run the runner starts the harness again whenever its process has
 ended. A request held at the gateway when the process ended is expected a second
-time. Prompt parts the harness ended in are sent again unless the store holds
-their event.
+time. Prompt parts and a close the harness ended in are sent again unless the
+store holds their event.
 
 After each interrupted run the sweep compares, with the run that was not
 interrupted:

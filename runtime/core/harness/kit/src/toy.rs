@@ -136,6 +136,8 @@ struct Store {
     halted: bool,
     /// The number of stored events at which the process ends itself.
     halt_after: Option<usize>,
+    /// Whether the session is closed. A closed session stores nothing more.
+    closed: bool,
 }
 
 impl Store {
@@ -191,7 +193,7 @@ impl Shared {
     /// process ends itself.
     fn store(&self, generation: u64, event: Value, change: impl FnOnce(&mut Store)) -> bool {
         let mut store = self.lock();
-        if store.killed != generation {
+        if store.killed != generation || store.closed {
             return false;
         }
         // The loop looks at a request to cancel when it next stores
@@ -747,7 +749,32 @@ impl Session for ToySession {
     }
 
     fn close(&mut self) -> Result<(), DriverError> {
-        self.store(json!({ "kind": "session-closed", "body": {} }), |_| {})
+        // A run in flight is canceled first, and its terminal state is
+        // stored before the session closes (RUN-7). A closed session stores
+        // nothing more, so the loop of the canceled run stores nothing when
+        // the request it waits on returns.
+        let (running, generation) = {
+            let store = self.shared.lock();
+            if store.halted {
+                return Err(ended_process());
+            }
+            (store.running, store.killed)
+        };
+        if running {
+            // A cancel the loop has not acted on yet stores the same event.
+            let cancelled = json!({ "kind": "run-cancelled", "body": { "report": {
+                "outcome": { "state": "cancelled" } } } });
+            self.shared.store(generation, cancelled, |store| {
+                store.running = false;
+                store.asking = false;
+            });
+            if self.shared.lock().halted {
+                return Err(ended_process());
+            }
+        }
+        self.store(json!({ "kind": "session-closed", "body": {} }), |store| {
+            store.closed = true;
+        })
     }
 
     fn await_run_end(&mut self, limit: Duration) -> Result<bool, DriverError> {

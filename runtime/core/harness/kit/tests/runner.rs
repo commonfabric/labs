@@ -492,6 +492,43 @@ fn htest_15_a_run_interrupted_at_each_stored_event_ends_as_the_run_that_was_not(
 }
 
 #[test]
+fn htest_15_a_close_the_harness_stored_as_it_ended_is_not_sent_again() {
+    // The close's event is the last of five, so the harness ends its
+    // process in the close at the fifth boundary.
+    let closing = scenario(document(
+        json!([message("Hello.")]),
+        json!([turn("Say hello."), { "close": {} }]),
+        json!([{ "events": { "last": { "kind": "session-closed" } } }]),
+    ));
+    let swept = sweep(&closing.scenario, &Toy::default()).unwrap();
+    assert_eq!(swept.failures, Vec::<String>::new());
+    assert_eq!(swept.boundaries, 5);
+}
+
+#[test]
+fn run_7_a_close_cancels_the_run_in_flight_first() {
+    let closing = scenario(document(
+        json!([{ "respond": { "message": { "text": "Too late." } }, "hold": true }]),
+        json!([
+            { "start": { "parts": [{ "role": "context", "text": "Wait." }] } },
+            { "await_request": { "count": 1 } },
+            { "close": {} },
+            { "release": { "step": 1 } },
+        ]),
+        json!([
+            { "requests": { "count": 1 } },
+            { "run": { "state": "cancelled" } },
+            { "events": {
+                "holds": [{ "kind": "run-cancelled" }, { "kind": "session-closed" }],
+                "lacks": [{ "kind": "model-message" }, { "kind": "run-completed" }],
+                "last": { "kind": "session-closed" },
+            } },
+        ]),
+    ));
+    assert_eq!(run(&closing, &Toy::default()), Verdict::Passed);
+}
+
+#[test]
 fn htest_15_a_scenario_of_two_worlds_is_swept_in_both() {
     let broken = Toy {
         broken: Broken::EventLostOnResume,
