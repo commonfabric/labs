@@ -170,6 +170,7 @@ describe("cf pattern checkpoint", () => {
     expect(printed).toEqual([{
       status: "unchanged",
       version: 4,
+      versionId: "ver-1",
       visibility: "private",
       autoShare: "kept_private",
     }]);
