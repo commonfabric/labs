@@ -22,11 +22,29 @@
 
 import type { JSONSchema } from "@commonfabric/api";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { dataFileKind } from "@commonfabric/text/data-file";
 import type {
   PatternIndexFinding,
   PatternIndexGardenerPromptResponse,
+  PatternIndexProgram,
   PatternIndexProgramFile,
 } from "./client.ts";
+
+/**
+ * Returns the data files of `program` that may hold what its author keeps
+ * there: each one that is neither a media asset nor a file an interface is
+ * written in (`dataFileKind`). A publisher keeping a version for a person
+ * sends one whose program has any with `keepPrivate`, so the index never
+ * shares it without the person asking: the files were read as data, and no
+ * check made before sharing is a reason to hand a person's records to anyone.
+ */
+export function personalDataFiles(
+  program: Pick<PatternIndexProgram, "dataFiles">,
+): string[] {
+  return (program.dataFiles ?? []).filter((name) =>
+    dataFileKind(name) === "data"
+  );
+}
 
 /** What the privacy gardener judges about one pattern. */
 export interface GardenerInput {

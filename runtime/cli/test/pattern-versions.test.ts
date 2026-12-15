@@ -32,7 +32,6 @@ import {
   entrySlot,
   gitCheckoutOf,
   lineageForEntry,
-  ownDataFiles,
   recordDeployedVersion,
   recordVersionInIndex as recordVersionInIndexLib,
   type VersionDeps,
@@ -244,9 +243,10 @@ describe("pattern-versions", () => {
       expect(published.map((r) => r.keepPrivate)).toEqual([true]);
       expect(published[0].program.files).toEqual(WITH_NOTES.files);
       expect(versionLine(outcome)).toBe(
-        "Kept as private version 3, with 2 data files; cf pattern history " +
+        "Kept as private version 3 (with 2 data files); cf pattern history " +
           "lists them. It is not shared automatically, since notes.json may " +
-          "hold your own data; cf pattern share checks it and shares it.",
+          "hold your own data; cf pattern share runs the privacy check and " +
+          "shares it.",
       );
     });
 
@@ -265,7 +265,7 @@ describe("pattern-versions", () => {
 
       expect(Object.hasOwn(published[0], "keepPrivate")).toBe(false);
       const line = versionLine(outcome);
-      expect(line).toContain("Kept as private version 3, with 3 data files;");
+      expect(line).toContain("Kept as private version 3 (with 3 data files);");
       expect(line).toContain("shares it anonymously");
     });
 
@@ -731,13 +731,13 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
   describe("versionLine()", () => {
     const recorded = (
       response: Partial<PatternIndexPublishResponse>,
-      data: { dataFiles?: number; ownData?: string[] } = {},
+      data: { dataFileCount?: number; personalDataFiles?: string[] } = {},
     ): VersionOutcome => ({
       status: "recorded",
       created: response.created ?? true,
       response: { ...RECORDED, ...response },
-      dataFiles: data.dataFiles ?? 0,
-      ownData: data.ownData ?? [],
+      dataFileCount: data.dataFileCount ?? 0,
+      personalDataFiles: data.personalDataFiles ?? [],
     });
 
     it("names the private version it kept", () => {
@@ -764,45 +764,47 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
       );
     });
 
+    it("says a source already shared stays readable, data files included, instead of calling it private", () => {
+      const line = versionLine(
+        recorded({ created: false, autoShare: "already_shared" }, {
+          dataFileCount: 1,
+          personalDataFiles: ["/notes.json"],
+        }),
+      );
+
+      expect(line).toBe(
+        "No new version: your newest one already has this source. This " +
+          "source is already shared, notes.json included, and stays " +
+          "readable by anyone holding its id.",
+      );
+    });
+
+    it("goes by what the index says it will do, whatever data files the version has", () => {
+      const line = versionLine(
+        recorded({ autoShare: "when_used" }, {
+          dataFileCount: 1,
+          personalDataFiles: ["/notes.json"],
+        }),
+      );
+
+      expect(line).toContain("shares it anonymously");
+      expect(line).not.toContain("not shared automatically");
+    });
+
     it("names at most three of the data files that keep a version private", () => {
       const line = versionLine(
         recorded({ autoShare: "kept_private" }, {
-          dataFiles: 5,
-          ownData: ["/a.json", "/b.csv", "/c.md", "/d.txt", "/e.yaml"],
+          dataFileCount: 5,
+          personalDataFiles: [
+            "/a.json",
+            "/b.csv",
+            "/c.md",
+            "/d.txt",
+            "/e.yaml",
+          ],
         }),
       );
       expect(line).toContain("since a.json, b.csv, c.md and 2 more may hold");
-    });
-  });
-
-  describe("ownDataFiles()", () => {
-    it("names the data files that are neither interface files nor media assets, whatever their extension's case", () => {
-      expect(ownDataFiles({
-        main: "/bins.tsx",
-        files: [],
-        dataFiles: [
-          "/guest.HTML",
-          "/guest.mjs",
-          "/style.css",
-          "/assets/bin.PNG",
-          "/logo.svg",
-          "/notes.json",
-          "/people.CSV",
-          "/journal.md",
-          "/LICENSE",
-          "/.env",
-        ],
-      })).toEqual([
-        "/notes.json",
-        "/people.CSV",
-        "/journal.md",
-        "/LICENSE",
-        "/.env",
-      ]);
-    });
-
-    it("names none for a program with no data files", () => {
-      expect(ownDataFiles(PROGRAM)).toEqual([]);
     });
   });
 
@@ -825,8 +827,8 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
             versionId: "ver-1",
             lineageId: "lin-1",
           },
-          dataFiles: 0,
-          ownData: [],
+          dataFileCount: 0,
+          personalDataFiles: [],
         }),
       ).toEqual({ status: "unchanged" });
       expect(
@@ -834,16 +836,16 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
           status: "recorded",
           created: true,
           response: RECORDED,
-          dataFiles: 2,
-          ownData: ["/notes.json"],
+          dataFileCount: 2,
+          personalDataFiles: ["/notes.json"],
         }),
       ).toEqual({
         status: "recorded",
         version: 3,
         visibility: "private",
         autoShare: "sharing_off",
-        dataFiles: 2,
-        privateDataFiles: ["/notes.json"],
+        dataFileCount: 2,
+        personalDataFiles: ["/notes.json"],
       });
     });
   });
@@ -911,8 +913,8 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
         expect(outcome).toEqual({
           status: "recorded",
           created: true,
-          dataFiles: 0,
-          ownData: [],
+          dataFileCount: 0,
+          personalDataFiles: [],
           response: RECORDED,
         });
         expect(calls.map(({ fn, did }) => [fn, did])).toEqual([
@@ -1237,8 +1239,8 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
                 status: "recorded",
                 created: true,
                 response: RECORDED,
-                dataFiles: 1,
-                ownData: ["/notes.json"],
+                dataFileCount: 1,
+                personalDataFiles: ["/notes.json"],
               }),
             render: (value) => printed.push(value),
             note: () => {},
@@ -1253,8 +1255,8 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
           version: 3,
           visibility: "private",
           autoShare: "sharing_off",
-          dataFiles: 1,
-          privateDataFiles: ["/notes.json"],
+          dataFileCount: 1,
+          personalDataFiles: ["/notes.json"],
         },
       }]);
     });
@@ -1360,8 +1362,8 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
                 status: "recorded",
                 created: true,
                 response: RECORDED,
-                dataFiles: 0,
-                ownData: [],
+                dataFileCount: 0,
+                personalDataFiles: [],
               });
             },
             render: (value) => printed.push(value),

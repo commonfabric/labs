@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 import {
   dataFileAssets,
+  dataFileKind,
   dataFileMediaType,
   dataFileUrl,
   decodeDataFile,
@@ -66,6 +67,34 @@ describe("data-file", () => {
           "Data files `/a/glaze.png` and `/a/glaze.webp` would both be the " +
             "asset `glaze`.",
         );
+    });
+  });
+
+  describe("dataFileKind()", () => {
+    it("returns `media` for an extension in the media type table, whatever its case", () => {
+      expect(dataFileKind("/assets/glaze.PNG")).toBe("media");
+      expect(dataFileKind("logo.svg")).toBe("media");
+    });
+
+    it("returns `interface` for a document, script or style sheet", () => {
+      for (const name of ["/guest.HTML", "a.htm", "b.js", "c.mjs", "d.css"]) {
+        expect(dataFileKind(name)).toBe("interface");
+      }
+    });
+
+    it("returns `data` for every other file, one with no extension among them", () => {
+      for (
+        const name of [
+          "/notes.json",
+          "people.CSV",
+          "journal.md",
+          "LICENSE",
+          ".env",
+          "/dir.js/notes",
+        ]
+      ) {
+        expect(dataFileKind(name)).toBe("data");
+      }
     });
   });
 

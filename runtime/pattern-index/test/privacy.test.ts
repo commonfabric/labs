@@ -4,6 +4,7 @@ import {
   type GardenerInput,
   InvalidModelAnswer,
   type ObjectGenerator,
+  personalDataFiles,
   readPrivacyRewrite,
   readPrivacyVerdict,
   renderGardenerInput,
@@ -92,6 +93,23 @@ const recompileFrom = (bad?: string) => {
 };
 
 describe("privacy", () => {
+  describe("personalDataFiles()", () => {
+    it("returns the data files that are neither interface files nor media assets", () => {
+      expect(personalDataFiles({
+        dataFiles: [
+          "/guest.html",
+          "/guest.js",
+          "/assets/bin.png",
+          "/notes.json",
+        ],
+      })).toEqual(["/notes.json"]);
+    });
+
+    it("returns none for a program with no data files", () => {
+      expect(personalDataFiles({})).toEqual([]);
+    });
+  });
+
   describe("renderGardenerInput()", () => {
     it("returns one JSON document between pattern tags, every line numbered, as the index's gardener renders it", () => {
       expect(renderGardenerInput({

@@ -75,8 +75,8 @@ describe("cf pattern checkpoint", () => {
       status: "recorded",
       created: true,
       response: { ...RECORDED, autoShare: "when_used" },
-      dataFiles: 0,
-      ownData: [],
+      dataFileCount: 0,
+      personalDataFiles: [],
     });
 
     expect(readFor).toMatchObject({ piece: "fid1:piece" });
@@ -162,8 +162,8 @@ describe("cf pattern checkpoint", () => {
         status: "recorded",
         created: false,
         response: RECORDED,
-        dataFiles: 0,
-        ownData: [],
+        dataFileCount: 0,
+        personalDataFiles: [],
       },
       { json: true },
     );

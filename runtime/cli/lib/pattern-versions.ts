@@ -11,10 +11,10 @@
  * `cf pattern share` shares one at once.
  *
  * A version is kept with every file its pattern reads with `dataFile()`. One
- * holding a data file that may be the person's own data ({@link
- * ownDataFiles}) is never shared by the setting: the index is asked to keep
- * it private, and `cf pattern share`, which checks the files and replaces
- * sample data, is how it is shared.
+ * holding a data file that may be the person's own data
+ * (`personalDataFiles`) is never shared by the setting: the index is asked to
+ * keep it private, and `cf pattern share`, which runs the privacy check over
+ * every file, is how it is shared.
  *
  * The index is never in the deploy's way. The version is recorded after the
  * deploy commits, a failure is reported in one line and never changes the
@@ -37,7 +37,6 @@ import { encodeHex } from "@std/encoding/hex";
 import { sha256 } from "@commonfabric/content-hash";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import type { RuntimeProgram } from "@commonfabric/runner";
-import { dataFileMediaType } from "@commonfabric/text/data-file";
 import {
   deployedPieceRef,
   type PatternIndexClient,
@@ -45,6 +44,7 @@ import {
   type PatternIndexLineage,
   type PatternIndexPublishResponse,
 } from "@commonfabric/pattern-index/client";
+import { personalDataFiles } from "@commonfabric/pattern-index/privacy";
 import {
   normalizeHashtags,
   patternDocMetadata,
@@ -232,35 +232,6 @@ export interface DeployedSource {
   builtFrom?: string;
 }
 
-/**
- * The extensions of the text files an interface is written in: an iframe
- * guest's document, script and style sheet, which a pattern reads with
- * `dataFile()` as it does its data.
- */
-const INTERFACE_EXTENSIONS: ReadonlySet<string> = new Set([
-  "css",
-  "htm",
-  "html",
-  "js",
-  "mjs",
-]);
-
-/**
- * Returns the data files of `program` that may hold the person's own data:
- * each one that is neither a media asset nor a file an interface is written
- * in, going by its extension. A file with no extension, or one no table
- * here names, counts as data.
- */
-export function ownDataFiles(program: RuntimeProgram): string[] {
-  return (program.dataFiles ?? []).filter((name) => {
-    if (dataFileMediaType(name) !== undefined) return false;
-    const base = name.slice(name.lastIndexOf("/") + 1);
-    const dot = base.lastIndexOf(".");
-    return dot <= 0 ||
-      !INTERFACE_EXTENSIONS.has(base.slice(dot + 1).toLowerCase());
-  });
-}
-
 /** What recording a deploy as a version came to. */
 export type VersionOutcome =
   | {
@@ -272,13 +243,13 @@ export type VersionOutcome =
     response: PatternIndexPublishResponse;
 
     /** How many data files the version was sent with. */
-    dataFiles: number;
+    dataFileCount: number;
 
     /**
-     * The data files that kept the version private ({@link ownDataFiles}),
-     * by their names in the program; empty when none did.
+     * The data files the index was asked to keep the version private for
+     * (`personalDataFiles`), by their names in the program; empty for none.
      */
-    ownData: string[];
+    personalDataFiles: string[];
   }
   | {
     status: "not-joined";
@@ -393,7 +364,7 @@ export async function recordDeployedVersion(
         ? {}
         : { description: deployed.description }),
     };
-    const ownData = ownDataFiles(deployed.program);
+    const personal = personalDataFiles(deployed.program);
     const response = await client.publishPattern({
       ...publishRequestFor({
         patternId,
@@ -408,7 +379,7 @@ export async function recordDeployedVersion(
       slot,
       origin: deployed.versionOrigin ?? "self",
       deployedTo,
-      ...(deployed.keepPrivate === true || ownData.length > 0
+      ...(deployed.keepPrivate === true || personal.length > 0
         ? { keepPrivate: true }
         : {}),
     });
@@ -416,8 +387,8 @@ export async function recordDeployedVersion(
       status: "recorded",
       created: response.created,
       response,
-      dataFiles: deployed.program.dataFiles?.length ?? 0,
-      ownData,
+      dataFileCount: deployed.program.dataFiles?.length ?? 0,
+      personalDataFiles: personal,
     };
   } catch (error) {
     return { status: "failed", reason: failureReason(error) };
@@ -505,23 +476,29 @@ export function versionLine(outcome: VersionOutcome): string | undefined {
     case "failed":
       return `Version not kept: ${outcome.reason}. The deploy itself succeeded.`;
     case "recorded": {
-      const { response, dataFiles, ownData } = outcome;
-      const files = dataFiles === 0
+      const { response, dataFileCount, personalDataFiles: personal } = outcome;
+      const files = dataFileCount === 0
         ? ""
-        : `, with ${dataFiles} data file${dataFiles === 1 ? "" : "s"}`;
+        : ` (with ${dataFileCount} data file${dataFileCount === 1 ? "" : "s"})`;
       const kept = outcome.created
         ? `Kept as private version ${
           response.seq ?? "?"
         }${files}; cf pattern history lists them.`
         : "No new version: your newest one already has this source.";
-      if (ownData.length > 0) {
-        return `${kept} It is not shared automatically, since ${
-          someOf(ownData)
-        } may hold your own data; cf pattern share checks it and shares it.`;
-      }
+      // What the index says it will do, never what it was asked to.
       switch (response.autoShare) {
         case "kept_private":
-          return `${kept} It is not shared automatically; cf pattern share shares it.`;
+          return personal.length === 0
+            ? `${kept} It is not shared automatically; cf pattern share shares it.`
+            : `${kept} It is not shared automatically, since ${
+              someOf(personal)
+            } may hold your own data; cf pattern share runs the privacy check and shares it.`;
+        case "already_shared":
+          return personal.length === 0
+            ? kept
+            : `${kept} This source is already shared, ${
+              someOf(personal)
+            } included, and stays readable by anyone holding its id.`;
         case "when_used":
           return `${kept} Your sharing setting shares it anonymously once you have used it in a loom for a day with no newer version.`;
         default:
@@ -534,10 +511,15 @@ export function versionLine(outcome: VersionOutcome): string | undefined {
 /** How many data files {@link versionLine} names before it counts the rest. */
 const NAMED_DATA_FILES = 3;
 
-/** `names`, program file names, as a phrase naming the first few. */
+/**
+ * Helper for {@link versionLine}, which returns `names`, program file names,
+ * as a phrase naming the first few, with control characters taken out of
+ * what is printed.
+ */
 const someOf = (names: readonly string[]): string => {
   const shown = names.slice(0, NAMED_DATA_FILES).map((name) =>
-    name.replace(/^\//, "")
+    // deno-lint-ignore no-control-regex
+    name.replace(/^\//, "").replace(/[\x00-\x1f\x7f]/g, "?")
   );
   const rest = names.length - shown.length;
   if (rest > 0) return `${shown.join(", ")} and ${rest} more`;
@@ -560,10 +542,12 @@ export function versionJson(outcome: VersionOutcome): Record<string, unknown> {
         ...(response.autoShare === undefined
           ? {}
           : { autoShare: response.autoShare }),
-        ...(outcome.dataFiles === 0 ? {} : { dataFiles: outcome.dataFiles }),
-        ...(outcome.ownData.length === 0
+        ...(outcome.dataFileCount === 0
           ? {}
-          : { privateDataFiles: outcome.ownData }),
+          : { dataFileCount: outcome.dataFileCount }),
+        ...(outcome.personalDataFiles.length === 0
+          ? {}
+          : { personalDataFiles: outcome.personalDataFiles }),
       };
     }
     case "not-joined":
