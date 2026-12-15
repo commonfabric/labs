@@ -57,8 +57,11 @@ pub struct Install {
     )]
     pub first: bool,
     /// Require this lineage revision and the corresponding lock
-    #[arg(long, requires = "lock")]
+    #[arg(long, visible_alias = "expect-revision", requires = "lock")]
     pub revision: Option<u64>,
+    /// Keep refusal summaries in the JSON result only
+    #[arg(long)]
+    pub json: bool,
     /// Bundle root, defaulting to the entry directory
     #[arg(long)]
     pub root: Option<PathBuf>,
