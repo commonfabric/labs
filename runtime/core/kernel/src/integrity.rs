@@ -104,7 +104,10 @@ impl IntegrityMatchEnv<'_> {
         match atom {
             IntegrityAtom::ExternalIngest(
                 ExternalIngest::Channel { value_digest, .. }
-                | ExternalIngest::Fetch { value_digest, .. },
+                | ExternalIngest::Fetch { value_digest, .. }
+                // RULING-PENDING(LABEL-102)
+                | ExternalIngest::UrlFetch { value_digest, .. }
+                | ExternalIngest::Tool { value_digest, .. },
             ) => !value_digest.is_empty() && self.value_digest == Some(value_digest.as_str()),
             _ => true,
         }
@@ -210,6 +213,30 @@ impl IntegrityPattern {
                     && accepts(received_at, Some(actual_time))
                     && accepts(value_digest, Some(actual_digest))
             }
+            // RULING-PENDING(LABEL-102) Only the shared receipt fields can
+            // satisfy an existing pattern for a URL or tool observation.
+            (
+                Self::ExternalIngest {
+                    channel: None,
+                    audience: None,
+                    kind: None,
+                    pinned_source: None,
+                    received_at,
+                    value_digest,
+                },
+                IntegrityAtom::ExternalIngest(
+                    ExternalIngest::UrlFetch {
+                        received_at: time,
+                        value_digest: digest,
+                        ..
+                    }
+                    | ExternalIngest::Tool {
+                        received_at: time,
+                        value_digest: digest,
+                        ..
+                    },
+                ),
+            ) => accepts(received_at, Some(time)) && accepts(value_digest, Some(digest)),
             _ => false,
         }
     }

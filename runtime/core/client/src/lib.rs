@@ -17,9 +17,12 @@ use serde_json::{Value as Json, json};
 
 pub use calls::Confirmation;
 pub use commonfabric_core_address::{Address, Entity, parse_lenient};
+pub use commonfabric_core_kernel::Label;
+pub use commonfabric_core_protocol::describe::Described;
+pub use commonfabric_core_protocol::payload::{Edit, Field};
 pub use commonfabric_core_protocol::source::SourceBundle;
-pub use journal::Journal;
-pub use read::Read;
+pub use journal::{Journal, LabeledOutcome};
+pub use read::{Delivery, Read};
 pub use session::{Client, Credentials};
 pub use source::{Condition, Save, invalid_bundle};
 

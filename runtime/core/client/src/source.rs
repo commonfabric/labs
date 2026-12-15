@@ -91,7 +91,10 @@ impl Client {
             let reply = self.exchange(bytes).await?;
             self.saved(&reply, id, true, address)
         } else {
-            self.submit(id, address, "save", args, bytes, false).await
+            Ok(self
+                .submit_labeled(id, address, "save", args, bytes, false)
+                .await?
+                .json)
         }
     }
 

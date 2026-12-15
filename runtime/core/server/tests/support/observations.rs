@@ -11,7 +11,7 @@ fn private() -> Label {
     }
 }
 
-async fn agent(server: &Server, bounded: bool) -> Socket {
+fn agent_credentials() -> (Delegation, Scope) {
     let start = now() - 1000;
     let link = Delegation::issue(
         &key(1),
@@ -26,6 +26,11 @@ async fn agent(server: &Server, bounded: bool) -> Socket {
         reads: Some(vec![key(1).did().clone()]),
         ..Scope::ALL
     };
+    (link, scope)
+}
+
+async fn agent(server: &Server, bounded: bool) -> Socket {
+    let (link, scope) = agent_credentials();
     let feature = "acts-for-write-bound";
     let (s, welcome) = open_requiring(
         server.addr,
@@ -360,5 +365,264 @@ async fn t_label_35() {
             ..
         }))
     ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_client_23_joins_observations_across_independent_sessions() {
+    use commonfabric_core_client::{Address, Client, Credentials, Entity, Journal, Read};
+    use commonfabric_core_kernel::{can_access, can_write, join_labels, make_principal};
+    use commonfabric_core_protocol::payload::Edit;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let app = multiplex::install_pattern(
+        &mut owner,
+        target,
+        &WRITES.replace("PERSON", &did(&id(1))),
+        None,
+    )
+    .await;
+    let address = |name: &str| {
+        Address::new(
+            commonfabric_core_address::parse_strict(&format!("cf://{}", server.addr))
+                .unwrap()
+                .authority()
+                .clone(),
+            Some(did(&target.0)),
+            Some(Entity::Row(app.app.1)),
+            (!name.is_empty())
+                .then(|| name.to_owned())
+                .into_iter()
+                .collect(),
+        )
+        .unwrap()
+    };
+    let (link, scope) = agent_credentials();
+    let credentials = Arc::new(Credentials {
+        signer: key(2),
+        chain: vec![link],
+        scope: Some(scope),
+        deployment: Some(key(99).did().clone()),
+    });
+    let journal = Journal(dir.path().join("journal"));
+    let endpoint = format!("ws://{}", server.addr);
+    let connect = || Client::connect(&endpoint, credentials.clone(), journal.clone(), None);
+    let mut a = connect().await.unwrap();
+    let mut b = connect().await.unwrap();
+
+    let description = a
+        .describe_labeled(&address(""))
+        .await
+        .unwrap()
+        .existence
+        .unwrap();
+    assert_eq!(description.label, Label::default());
+    let args = json!({"title":"violet"});
+    let kept = a
+        .call_labeled(&address("keep"), args.clone(), [11; 32], &mut |_| Ok(false))
+        .await
+        .unwrap();
+    assert_eq!(kept.result_label, Some(private()), "{kept:?}");
+    assert_eq!(kept.detail_label, None);
+    let refused = a
+        .call_labeled(&address("reject"), args.clone(), [12; 32], &mut |_| {
+            Ok(false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(refused.detail_label, Some(private()), "{refused:?}");
+    assert_eq!(refused.result_label, None);
+
+    // B sees the private result first, so its ID denotes A's public description in A.
+    let retry = b.outcome_labeled([11; 32]).await.unwrap();
+    assert_eq!(retry.json["result_label"]["id"], description.id);
+    assert_ne!(
+        retry.json["result_label"]["id"],
+        kept.json["result_label"]["id"]
+    );
+    assert_eq!(retry.result_label, kept.result_label);
+    assert_eq!(
+        b.replay_labeled([12; 32]).await.unwrap().detail_label,
+        refused.detail_label
+    );
+    let result = retry.result_label.unwrap();
+    assert_eq!(join_labels(&description.label, &result), private());
+    assert!(!can_write(&result, &description.label));
+    assert!(can_access(
+        &make_principal(0, &[Atom::User(did(&id(1)))]),
+        &result
+    ));
+
+    let copies = address("copies");
+    let read = a.read_labeled(&copies, Read::default()).await.unwrap();
+    let field = |delivery: &commonfabric_core_client::Delivery| {
+        delivery
+            .changes
+            .values()
+            .flatten()
+            .find_map(|e| match e {
+                Edit::Update { fields, .. } => fields
+                    .values()
+                    .flatten()
+                    .flat_map(|f| &f.labels)
+                    .find(|l| **l == private())
+                    .cloned(),
+                _ => None,
+            })
+            .expect("private field")
+    };
+    assert!(
+        read.changes
+            .values()
+            .flatten()
+            .any(|e| matches!(e, Edit::Existence(_)))
+    );
+    assert!(
+        read.changes
+            .values()
+            .flatten()
+            .any(|e| matches!(e, Edit::Update { label: Some(_), .. }))
+    );
+    let combined = join_labels(&field(&read), &result);
+    assert_eq!(
+        combined.confidentiality,
+        [private().confidentiality, private().confidentiality].concat()
+    );
+    assert!(combined.integrity.is_empty());
+    assert!(!can_access(&make_principal(0, &[]), &combined));
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let stream = tokio::spawn(async move {
+        b.follow_labeled(&copies, Read::default(), |delivery| {
+            tx.send(delivery)?;
+            Ok(())
+        })
+        .await
+    });
+    let first = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
+    assert_eq!(first.changes, read.changes);
+    assert_eq!(
+        a.call_labeled(&address("keep"), args, [13; 32], &mut |_| Ok(false))
+            .await
+            .unwrap()
+            .result_label,
+        Some(private())
+    );
+    let delta = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
+    assert_eq!(delta.json["status"], "delta");
+    assert_eq!(field(&delta), result);
+    stream.abort();
+    drop(a);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_client_23_preserves_opaque_alternatives_across_live_descriptions() {
+    use commonfabric_core_client::{Address, Client, Credentials, Entity, Journal};
+    use commonfabric_core_kernel::{can_access, can_write, join_labels, make_principal};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (lock, _) = install(&mut owner, target).await;
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let mut request = instantiate(target, &lock, Default::default());
+    let first_id = created(&invoke(&mut owner, request.clone()).await);
+    request.client_event_id = vec![3; 32];
+    let other_id = created(&invoke(&mut owner, request).await);
+    server.stop().await;
+
+    // Seed host commitments alongside the alternative that admits the viewer.
+    let opaque = |n| Atom::Redacted { digest: [n; 32] };
+    {
+        let mut store = Store::open(
+            sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite"),
+        )
+        .unwrap();
+        let mut labels = LabelStore::open(&store).unwrap();
+        for (instance, n) in [(first_id, 7), (other_id, 8)] {
+            let mut label = private();
+            label.confidentiality[0].push(opaque(n));
+            let class = labels
+                .write(&mut store, |tx| tx.intern_class(label))
+                .unwrap();
+            store
+                .write(|w| {
+                    w.label_instance(
+                        commonfabric_core_ir::identity::Id::from_bytes(instance),
+                        class,
+                    )
+                })
+                .unwrap();
+        }
+    }
+    let server = Server::start(dir.path(), 99).await;
+    let endpoint = format!("ws://{}", server.addr);
+    let credentials = Arc::new(Credentials {
+        signer: key(1),
+        chain: vec![],
+        scope: None,
+        deployment: Some(key(99).did().clone()),
+    });
+    let connect = || {
+        Client::connect(
+            &endpoint,
+            credentials.clone(),
+            Journal(dir.path().join("journal")),
+            None,
+        )
+    };
+    let child = |instance| {
+        Address::new(
+            commonfabric_core_address::parse_strict(&format!("cf://{}", server.addr))
+                .unwrap()
+                .authority()
+                .clone(),
+            Some(did(&target.0)),
+            Some(Entity::Row(instance)),
+            vec![],
+        )
+        .unwrap()
+    };
+    let mut a = connect().await.unwrap();
+    let mut b = connect().await.unwrap();
+    let first = a
+        .describe_labeled(&child(first_id))
+        .await
+        .unwrap()
+        .existence
+        .unwrap();
+    let other = b
+        .describe_labeled(&child(other_id))
+        .await
+        .unwrap()
+        .existence
+        .unwrap();
+    let same = b
+        .describe_labeled(&child(first_id))
+        .await
+        .unwrap()
+        .existence
+        .unwrap();
+    assert_eq!(first.id, other.id);
+    assert_ne!(first.id, same.id);
+    assert_eq!(first.label, same.label);
+    assert_ne!(first.label, other.label);
+    assert!(!can_write(&first.label, &other.label));
+    assert!(can_write(&first.label, &same.label));
+    let joined = join_labels(&first.label, &other.label);
+    assert!(!can_access(
+        &make_principal(0, &[opaque(7), opaque(8)]),
+        &joined
+    ));
+    assert!(can_access(
+        &make_principal(0, &[Atom::User(did(&id(1)))]),
+        &joined
+    ));
+    drop((a, b));
     server.stop().await;
 }
