@@ -108,7 +108,7 @@ fn messages(request: &ModelRequest<'_>) -> Result<Vec<Value>, GatewayFailure> {
                 if !attachments.is_empty() {
                     attached.push(json!({
                         "type": "text",
-                        "text": format!("[The files the call to {tool} returned.]"),
+                        "text": render::attachments_note(tool),
                     }));
                 }
                 for attachment in attachments {

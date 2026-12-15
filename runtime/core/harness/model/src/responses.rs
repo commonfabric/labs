@@ -33,10 +33,6 @@ impl Dialect {
     }
 }
 
-/// The instructions of a Codex request that states none. The service
-/// refuses a request with no instructions.
-const CODEX_INSTRUCTIONS: &str = "You are a helpful assistant.";
-
 /// The controls a profile may state for this format.
 pub(crate) const CONTROLS: [&str; 3] = ["max_output_tokens", "reasoning_effort", "verbosity"];
 
@@ -276,7 +272,8 @@ pub(crate) fn body(
             body.insert("instructions".into(), instructions.into());
         }
         (None, Dialect::Codex) => {
-            body.insert("instructions".into(), CODEX_INSTRUCTIONS.into());
+            // The Codex service refuses a request with no instructions.
+            body.insert("instructions".into(), render::DEFAULT_INSTRUCTIONS.into());
         }
         (None, Dialect::Gateway) => {}
     }
