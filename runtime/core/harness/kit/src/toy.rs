@@ -71,6 +71,9 @@ pub enum Broken {
     /// A read of the events from a position leaves out the first event
     /// after it.
     CursorSkipsAnEvent,
+    /// A process that starts after a request to cancel was accepted goes on
+    /// with the run.
+    CancelLostOnResume,
 }
 
 static MINTED: AtomicU64 = AtomicU64::new(0);
@@ -107,6 +110,9 @@ struct Store {
     finished: bool,
     /// The message the run ends with.
     message: Option<String>,
+    /// Whether a request to cancel the run was accepted and the run has not
+    /// ended yet. The request is stored before it is answered (AGENT-18).
+    cancel_requested: bool,
     /// Each child a `delegate` call started, by the call's identifier, with
     /// what it returned once it has.
     children: BTreeMap<String, Option<Result<String, String>>>,
@@ -125,6 +131,18 @@ struct Store {
     halted: bool,
     /// The number of stored events at which the process ends itself.
     halt_after: Option<usize>,
+}
+
+impl Store {
+    /// Ends the run in flight as cancelled.
+    fn cancel(&mut self) {
+        self.cancel_requested = false;
+        self.running = false;
+        self.asking = false;
+        self.events
+            .push(json!({ "kind": "run-cancelled", "body": { "report": {
+            "outcome": { "state": "cancelled" } } } }));
+    }
 }
 
 /// A tool endpoint of the session's profile.
@@ -171,15 +189,22 @@ impl Shared {
         if store.killed != generation {
             return false;
         }
-        change(&mut store);
-        store.events.push(event);
+        // The loop looks at a request to cancel when it next stores
+        // something, and ends the run there.
+        let cancels = store.cancel_requested && store.running;
+        if cancels {
+            store.cancel();
+        } else {
+            change(&mut store);
+            store.events.push(event);
+        }
         let halts = store.halt_after == Some(store.events.len());
         if halts {
             store.killed += 1;
             store.halted = true;
         }
         self.changed.notify_all();
-        !halts
+        !halts && !cancels
     }
 
     /// Sends one model request and returns the output items of the reply.
@@ -668,6 +693,11 @@ impl Session for ToySession {
                 });
             }
         }
+        if parts.iter().any(|part| part.image.is_some()) {
+            return Err(DriverError::Unsupported(
+                "a prompt part that is an image".into(),
+            ));
+        }
         self.store(json!({ "kind": "turn-started", "body": {} }), |store| {
             store.running = true;
             store.model_requests = 0;
@@ -692,7 +722,17 @@ impl Session for ToySession {
     }
 
     fn cancel(&mut self) -> Result<(), DriverError> {
-        Err(DriverError::Unsupported("canceling a run".into()))
+        // The toy stops no request that is in flight: its loop ends the run
+        // when it next stores something, or when the process starts again.
+        let mut store = self.shared.lock();
+        if store.halted {
+            return Err(ended_process());
+        }
+        if !store.running {
+            return Err(DriverError::Failed("no run is in flight".into()));
+        }
+        store.cancel_requested = true;
+        Ok(())
     }
 
     fn close(&mut self) -> Result<(), DriverError> {
@@ -802,6 +842,15 @@ impl Session for ToySession {
             );
             shared.changed.notify_all();
             return Ok(());
+        }
+        if store.cancel_requested {
+            if shared.broken == Broken::CancelLostOnResume {
+                store.cancel_requested = false;
+            } else {
+                store.cancel();
+                shared.changed.notify_all();
+                return Ok(());
+            }
         }
         // A request that was in flight when the process ended is sent
         // again, and counts once.

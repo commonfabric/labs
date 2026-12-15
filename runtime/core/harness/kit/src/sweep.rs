@@ -12,9 +12,12 @@
 //! After each interrupted run the sweep compares three things with the run
 //! that was not interrupted: the events, the effects each tool of each tool
 //! endpoint had, and the export. Identifiers and times are compared by the
-//! order of their first appearance, as [`crate::worlds`] compares them. An
-//! outcome the harness marks as interrupted (AGENT-47) may stand where the
-//! other run has the call's outcome. The rows of the engine's server are
+//! order of their first appearance, as [`crate::worlds`] compares them.
+//! AGENT-47 says: "A resume stores no event of its own, so the events of a
+//! run that was resumed are those of a run that was not, apart from those
+//! outcomes." So the events are compared for equality, and an outcome the
+//! harness marks as interrupted may stand where the other run has the
+//! call's outcome. The rows of the engine's server are
 //! compared once a driver can be given a row server.
 
 use serde_json::Value;

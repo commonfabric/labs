@@ -21,10 +21,13 @@
 //! a new one for each part, and the same one for the parts whose evidence
 //! states the same `capture` name.
 //!
-//! The driver writes each profile of [`Setup::profiles`] into the binary's
-//! configuration under its name, returns [`DriverError::Refused`] when the
-//! binary refuses `session.open`, and reads events from a position for
-//! [`Session::events_from`]. It reports each identifier the binary minted,
+//! The driver sends the session's profile with `session.open`, together
+//! with each profile of [`Setup::profiles`], which are the child profiles
+//! it names (RUN-13). It returns [`DriverError::Refused`] when the binary
+//! refuses `session.open`, and reads events from a position for
+//! [`Session::events_from`]. It sends a prompt part that states an image as
+//! the records crate writes an image part, with the bytes of the fixture
+//! file the part names. It reports each identifier the binary minted,
 //! which the control protocol returns, through [`Session::identifiers`], for
 //! the comparison of two worlds (HTEST-12).
 //!

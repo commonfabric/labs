@@ -148,6 +148,10 @@ pub enum ItemMatch {
         /// Texts the message does not hold.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lacks: Vec<String>,
+        /// The message's images, each as the URL the request gives: for an
+        /// image sent with the request, `data:MEDIA-TYPE;base64,BYTES`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images: Option<Vec<String>>,
     },
     /// A tool call of an earlier response.
     Call {
@@ -186,15 +190,18 @@ impl ItemMatch {
                     equals,
                     contains,
                     lacks,
+                    images,
                 },
                 Item::Message {
                     role: found,
                     text: body,
+                    images: shown,
                     ..
                 },
             ) => {
                 role.as_ref().is_none_or(|role| role == found)
                     && text_matches(equals.as_deref(), contains, lacks, body)
+                    && images.as_ref().is_none_or(|images| images == shown)
             }
             (
                 Self::Call { tool, arguments },

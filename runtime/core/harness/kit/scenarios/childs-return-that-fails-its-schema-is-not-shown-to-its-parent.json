@@ -1,0 +1,165 @@
+{
+  "title": "A child whose return does not match the schema of the result its profile says its run owes ends as failed, and its parent is shown nothing of the return",
+  "tier": 1,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-DEL-4"
+    ],
+    "requirements": [
+      "AGENT-42"
+    ],
+    "tests": [
+      "T-AGENT-10"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "default"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "default": {
+        "base": "child",
+        "merge": {
+          "owes": [
+            {
+              "result": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "word"
+                  ],
+                  "properties": {
+                    "word": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
+          ],
+          "owed_reminders": 0
+        }
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Look up the word.",
+                  "profile": "default"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "{\"loaf\": \"pumpernickel\"}"
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "The child returned nothing I can use."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Delegate the lookup.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "delegate"
+            }
+          },
+          {
+            "output": {
+              "tool": "delegate"
+            }
+          }
+        ],
+        "lacks_text": [
+          "pumpernickel"
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "The child returned nothing I can use."
+        }
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "child-started"
+          },
+          {
+            "kind": "child-completed",
+            "where": [
+              {
+                "pointer": "/body/child/state",
+                "equals": "failed"
+              }
+            ]
+          },
+          {
+            "kind": "run-completed"
+          }
+        ]
+      }
+    }
+  ]
+}

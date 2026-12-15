@@ -91,9 +91,9 @@ pub struct Setup<'a> {
     /// endpoint the kit serves are already written into its provider's
     /// entry.
     pub profile: &'a Profile,
-    /// The named profiles the driver writes into the harness's
-    /// configuration, among them each child profile the session's profile
-    /// names (RUN-13).
+    /// The child profiles the session's profile names, by name. A driver
+    /// that sends the profile with the opening of the session sends these
+    /// with it (RUN-13).
     pub profiles: &'a BTreeMap<String, Profile>,
     /// The URL of the scripted gateway, which the driver writes into the
     /// harness's configuration under the name `profile.model.gateway`.
@@ -142,6 +142,14 @@ pub trait Driver {
     /// out when it compares the requests of two worlds (HTEST-12).
     fn minted_headers(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Changes the input of a call the script has the model make into what
+    /// a model of this harness writes for the same thing, where the harness
+    /// reads from a call's input what this design reads from a profile.
+    /// `profiles` are the scenario's named profiles.
+    fn adapt_call(&self, tool: &str, input: &mut Value, profiles: &BTreeMap<String, Profile>) {
+        let _ = (tool, input, profiles);
     }
 
     /// Whether the harness can be started so that its process ends itself

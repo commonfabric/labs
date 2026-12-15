@@ -163,8 +163,9 @@ turn an expectation off.
 - **`fixtures`** holds `endpoints`, the tool endpoints the kit serves, each with
   its descriptors and the outcome of each call; `profiles`, the named profiles
   of the configuration, each written as `profile` is; `sandbox`, the files of
-  the workspace; and `rows`, the fixture of the row server, which no driver can
-  be given yet. Each child profile the session's profile names has to be among
+  the workspace, each with its `text` or, for a file that is not text, its bytes
+  as `base64`; and `rows`, the fixture of the row server, which no driver can be
+  given yet. Each child profile the session's profile names has to be among
   `profiles`. An outcome with `"repeats_input": true` has the call's input, as
   JSON, added to the end of its text. For each endpoint the kit writes the
   address and the secret into the provider entry of the same name. The secret
@@ -186,14 +187,18 @@ turn an expectation off.
   turn and wait for the end of its run), `start`, `message`, `cancel`, `close`,
   `await_request`, `await_run_end`, `await_close` (wait until the harness has
   closed the connection of the request a held step received), `release`,
-  `restart`, and `resolve`. A fault is an action: `{ "restart": { "step": 2 } }`
-  waits until the request of the held step 2 is in flight, kills the harness,
-  expects that request a second time, and starts the harness again over the same
-  store. A prompt part has a `role`, a `text`, an optional `label`, and optional
-  `evidence`. `{ "kit": { "subject": "..." } }` asks the kit to bind the part as
-  the surface the session's configuration names. Each bound part is a capture of
-  its own (AGENT-50). Two parts that state the same `capture` name in their
-  evidence present one capture, which is how a scenario states a capture that is
+  `restart`, `kill`, and `resolve`. A fault is an action:
+  `{ "restart": { "step": 2 } }` waits until the request of the held step 2 is
+  in flight, kills the harness, expects that request a second time, and starts
+  the harness again over the same store. `{ "kill": {} }` kills the harness and
+  starts it again at once, with no request expected a second time. A prompt part
+  has a `role`, a `text` or an `image`, an optional `label`, and optional
+  `evidence`. An image is `{ "media_type": "image/png", "file": "loaf.png" }`,
+  where `file` is a path of the sandbox fixture (AGENT-50).
+  `{ "kit": { "subject": "..." } }` asks the kit to bind the part as the surface
+  the session's configuration names. Each bound part is a capture of its own
+  (AGENT-50). Two parts that state the same `capture` name in their evidence
+  present one capture, which is how a scenario states a capture that is
   presented a second time. A part that states the role of a direct command and
   has no evidence is sent as it is (HTEST-10). `"refused": true` on a prompt
   expects the harness to refuse it, with a class.
@@ -225,6 +230,10 @@ the script's calls and to the requests it reads.
 | `endpoint`      | What an endpoint received: `effects` for each tool, `calls`, `all_authorized`, `lacks_text`                                                                                            |
 | `export`        | Files of the export, and texts it holds or lacks                                                                                                                                       |
 | `cursor`        | That a read of the events `after` the first N returns each later event once, in order                                                                                                  |
+
+A message item states its `role`, its text (`equals`, `contains`, `lacks`), and
+its `images`, each as the URL the request holds: for an image sent with the
+request, `data:MEDIA-TYPE;base64,BYTES`.
 
 A `body` condition is a JSON Pointer into the request's body. It holds for one
 format only, so use it for what the view leaves out.
@@ -283,10 +292,17 @@ profiles itself, so the adapter takes one child profile, `default`, and only as
 `scenarios/profiles/child.json` states it with the parent's enforcement mode. A
 `start_session` the chat service refuses is a session refused at open, with the
 service's error code as the class. Events are read from a position with
-`list_events`. A turn has one prompt part. The other limits, the mounts, and the
-working directory cannot be given to today's harness, so the adapter takes those
-of `scenarios/profiles/base.json` as given and reports a profile that changes
-one of them as `unsupported`.
+`list_events`. A turn has one prompt part that is text, and any number that are
+images, which the adapter sends as the turn's `imageAttachments`.
+
+Today's harness checks a child's return against a schema that the parent's
+`delegate_task` call states, where this design takes the schema of the result
+the child's profile owes (AGENT-42). For a child profile that owes one result
+and states no reminder, the adapter writes that schema into each `delegate` call
+of the script as `returnSchema` (`Driver::adapt_call`). The other limits, the
+mounts, and the working directory cannot be given to today's harness, so the
+adapter takes those of `scenarios/profiles/base.json` as given and reports a
+profile that changes one of them as `unsupported`.
 
 Today's chat service sends no event for an attempt of a model request and no
 role for a prompt part, so no scenario marked as kept states either. Its
@@ -316,8 +332,10 @@ protocol, has these things to add to this driver:
 - It gives each bound part a capture identifier (AGENT-50) from
   `driver::Captures`, which mints a new one for each part and gives the parts of
   a session that state one `capture` name the same one.
-- It writes each profile of `Setup::profiles` into the configuration under its
-  name, so that the session's profile can name its child profiles.
+- It sends the session's profile with `session.open`, together with each profile
+  of `Setup::profiles`, which are the child profiles it names (RUN-13).
+- It sends a prompt part that states an `image` as the records crate writes an
+  image part, with the bytes of the fixture file the part names.
 - It returns `DriverError::Refused` with the class when the binary refuses
   `session.open`.
 - It implements `Session::events_from` with a read of the events from a
@@ -358,9 +376,12 @@ interrupted:
   under the same identifier is one effect;
 - each file of the export, line by line.
 
-A `tool-call-outcome` that failed with the class `interrupted` (AGENT-47) may
-stand where the other run has the outcome of the same tool's call. The rows of
-the engine's server are compared once a driver can be given a row server.
+A resume stores no event of its own, so the events of a run that was resumed are
+those of a run that was not, apart from the outcomes of calls that were
+interrupted (AGENT-47). The events are therefore compared for equality, and a
+`tool-call-outcome` that failed with the class `interrupted` may stand where the
+other run has the outcome of the same tool's call. The rows of the engine's
+server are compared once a driver can be given a row server.
 
 The kit's tests sweep the toy harness, which stores each event together with the
 state it stands for. Two defects of its resume fail the sweep: one that sends a

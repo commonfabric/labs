@@ -38,8 +38,8 @@ use std::{
 };
 
 use harness_records::{
-    ContextReplacement, EnforcementMode, LoopTool, NetworkPosture, Profile, PromptRole,
-    ProviderSource,
+    ContextReplacement, EnforcementMode, LoopTool, NetworkPosture, Profile, ProfileOwed,
+    PromptRole, ProviderSource,
 };
 use serde_json::{Value, json};
 
@@ -137,7 +137,16 @@ fn policy_of(
         let mut child = crate::scenario::kit_child_profile().map_err(failed)?;
         child.enforcement = profile.enforcement;
         let same = |stated: &Profile| {
-            serde_json::to_value(stated).ok() == serde_json::to_value(&child).ok()
+            // A child of today's harness returns its last message, checked
+            // against a schema its parent's call states (`adapt_call`), and
+            // is reminded of nothing. So a child may owe one result, with no
+            // reminder.
+            let mut stated = stated.clone();
+            if returned_schema(&stated).is_some() && stated.owed_reminders == Some(0) {
+                stated.owes.clear();
+                stated.owed_reminders = None;
+            }
+            serde_json::to_value(&stated).ok() == serde_json::to_value(&child).ok()
         };
         if name.as_str() != "default" || !profiles.get(name.as_str()).is_some_and(same) {
             return unsupported(
@@ -226,6 +235,15 @@ fn policy_of(
             profile.child_profiles.iter().map(|name| name.as_str()).collect::<Vec<_>>(),
         "cfcEnforcementMode": enforcement(profile.enforcement),
     }))
+}
+
+/// The schema of the one result a profile says its run owes, where it owes
+/// that and nothing else.
+fn returned_schema(profile: &Profile) -> Option<&Value> {
+    match &profile.owes[..] {
+        [ProfileOwed::Result { schema }] => Some(schema),
+        _ => None,
+    }
 }
 
 /// Translates one event of the chat service. Returns nothing for an event
@@ -405,6 +423,20 @@ impl Driver for Today {
             "x-cf-harness-principal",
             "x-cf-harness-session",
         ]
+    }
+
+    fn adapt_call(&self, tool: &str, input: &mut Value, profiles: &BTreeMap<String, Profile>) {
+        // Today's harness checks a child's return against the schema its
+        // parent's `delegate_task` call states. This design takes the schema
+        // from the result the child's profile owes (AGENT-42).
+        if tool != "delegate" {
+            return;
+        }
+        let name = text_of(input, "/profile").unwrap_or("default");
+        let schema = profiles.get(name).and_then(returned_schema).cloned();
+        if let (Some(schema), Some(input)) = (schema, input.as_object_mut()) {
+            input.insert("returnSchema".into(), schema);
+        }
     }
 
     fn start(&self, setup: &Setup<'_>) -> Result<Box<dyn Session>, DriverError> {
@@ -668,11 +700,31 @@ impl TodaySession {
 
     /// The parameters of `start_turn` for these parts.
     fn turn_params(&self, parts: &[Part], turn: &str) -> Result<Value, DriverError> {
-        let [part] = parts else {
-            return unsupported("a turn of more or fewer than one prompt part");
+        // The chat service takes one text and a list of images for a
+        // turn, with one binding for all of it.
+        let (images, texts): (Vec<&Part>, Vec<&Part>) =
+            parts.iter().partition(|part| part.image.is_some());
+        let [part] = texts[..] else {
+            return unsupported("a turn of more or fewer than one prompt part that is text");
         };
-        if part.label.is_some() {
+        if parts.iter().any(|part| part.label.is_some()) {
             return unsupported("a prompt part's label");
+        }
+        if images.iter().any(|image| image.evidence.is_some()) {
+            return unsupported("evidence for a prompt part that is an image");
+        }
+        let mut attachments = Vec::new();
+        for image in images.iter().filter_map(|part| part.image.as_ref()) {
+            let path = self.workspace.join(&image.file);
+            let bytes = std::fs::read(&path)
+                .map_err(|error| failed(format!("the image `{}`: {error}", image.file)))?;
+            attachments.push(json!({
+                "type": "cf-harness.image-attachment",
+                "hostPath": path,
+                "mediaType": image.media_type,
+                "bytes": bytes.len(),
+                "digest": format!("sha256:{}", crate::bytes::sha256_hex(&bytes)),
+            }));
         }
         let role = match part.role {
             PromptRole::DirectCommand => "direct-command",
@@ -700,10 +752,14 @@ impl TodaySession {
             }
             None => {}
         }
+        let mut input = json!({ "text": part.text });
+        if !attachments.is_empty() {
+            input["imageAttachments"] = Value::Array(attachments);
+        }
         Ok(json!({
             "sessionId": SESSION,
             "turnId": turn,
-            "input": { "text": part.text },
+            "input": input,
             "policy": policy,
         }))
     }
@@ -990,5 +1046,38 @@ mod tests {
     fn the_format_follows_the_models_name() {
         assert_eq!(format_of_model("gpt-kit"), WireFormat::Responses);
         assert_eq!(format_of_model("kit-chat"), WireFormat::ChatCompletions);
+    }
+
+    #[test]
+    fn a_delegate_call_states_the_schema_of_the_result_its_child_profile_owes() {
+        let schema = json!({ "type": "object", "required": ["word"] });
+        let mut owing = crate::scenario::kit_child_profile().unwrap();
+        owing.owes = vec![ProfileOwed::Result {
+            schema: schema.clone(),
+        }];
+        let profiles = BTreeMap::from([
+            ("default".to_owned(), owing),
+            (
+                "plain".to_owned(),
+                crate::scenario::kit_child_profile().unwrap(),
+            ),
+        ]);
+        let today = Today::in_this_checkout();
+        let adapted = |tool: &str, mut input: Value| {
+            today.adapt_call(tool, &mut input, &profiles);
+            input
+        };
+        assert_eq!(
+            adapted("delegate", json!({ "goal": "Look." })),
+            json!({ "goal": "Look.", "returnSchema": schema })
+        );
+        assert_eq!(
+            adapted("delegate", json!({ "goal": "Look.", "profile": "plain" })),
+            json!({ "goal": "Look.", "profile": "plain" })
+        );
+        assert_eq!(
+            adapted("finish", json!({ "message": "Done." })),
+            json!({ "message": "Done." })
+        );
     }
 }

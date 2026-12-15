@@ -17,7 +17,7 @@ use crate::{
     driver::{Accepted, Driver, DriverError, Session, Setup},
     endpoint::Endpoint,
     expect::{EndpointObserved, Expectation, Export, Observed, check},
-    gateway::{Gateway, Recorded},
+    gateway::{Gateway, Recorded, Respond},
     http::{Address, Bind},
     scenario::{Action, CallRef, Loaded, Part, Prompt, RequestCount, Scenario, StepRef},
     temp::TempDir,
@@ -108,7 +108,7 @@ fn place_files(scenario: &Scenario, workspace: &TempDir) -> std::io::Result<()> 
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, &file.text)?;
+        fs::write(path, file.bytes().map_err(std::io::Error::other)?)?;
     }
     Ok(())
 }
@@ -343,6 +343,10 @@ fn act(
                 gateway.abandon(step - 1);
                 session.session.start_again()?;
             }
+            Action::Kill(_) => {
+                session.session.kill()?;
+                session.session.start_again()?;
+            }
             Action::Resolve(CallRef { endpoint, call }) => {
                 let endpoint = endpoints
                     .iter()
@@ -416,8 +420,16 @@ pub fn run_world_with(
         .map_err(|error| failed("the run's directories", error))?;
     let (workspace, state) = (&places.workspace, &places.state);
     place_files(scenario, workspace).map_err(|error| failed("the sandbox fixture", error))?;
-    let gateway = Gateway::start(scenario.gateway.clone(), driver.names())
-        .map_err(|error| failed("the gateway", error))?;
+    let mut script = scenario.gateway.clone();
+    for step in &mut script.steps {
+        if let Respond::Message(message) = &mut step.respond {
+            for call in &mut message.calls {
+                driver.adapt_call(&call.tool, &mut call.input, &scenario.profiles);
+            }
+        }
+    }
+    let gateway =
+        Gateway::start(script, driver.names()).map_err(|error| failed("the gateway", error))?;
 
     let mut profile = scenario.profile.clone();
     let mut endpoints = Vec::new();

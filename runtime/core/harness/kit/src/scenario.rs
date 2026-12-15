@@ -123,14 +123,28 @@ pub enum Evidence {
 pub struct Part {
     /// The role the sender states.
     pub role: PromptRole,
-    /// The part's text.
+    /// The part's text, for a part that is text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// The part's image, for a part that is an image (AGENT-50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<Image>,
     /// The label the sender states.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<Label>,
     /// The evidence the part arrives with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,
+}
+
+/// The image of a prompt part: an attachment under AGENT-48.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Image {
+    /// The image's media type, as `image/png`.
+    pub media_type: String,
+    /// The path of the sandbox fixture's file that holds the image.
+    pub file: String,
 }
 
 /// The prompt parts of a turn, and whether the harness is to refuse them.
@@ -206,6 +220,9 @@ pub enum Action {
     /// start it again over the same store. The gateway expects that request
     /// a second time (HTEST-9).
     Restart(StepRef),
+    /// Kill the harness and start it again over the same store, where the
+    /// scenario expects no request a second time.
+    Kill(Nothing),
     /// Give a pending call of a tool endpoint its outcome.
     Resolve(CallRef),
 }
@@ -216,8 +233,23 @@ pub enum Action {
 pub struct SandboxFile {
     /// The path under the first mount of the profile.
     pub path: String,
-    /// The file's text.
+    /// The file's text, for a file that is text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// The file's bytes as base64, for a file that is not text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base64: Option<String>,
+}
+
+impl SandboxFile {
+    /// The file's bytes.
+    pub fn bytes(&self) -> Result<Vec<u8>, String> {
+        match &self.base64 {
+            Some(base64) => crate::bytes::base64_decode(base64)
+                .map_err(|error| format!("the fixture file `{}`: {error}", self.path)),
+            None => Ok(self.text.clone().into_bytes()),
+        }
+    }
 }
 
 /// How a scenario expects the harness to answer the opening of its session.
@@ -520,8 +552,37 @@ impl Scenario {
                 ));
             }
         }
+        for file in &self.fixtures.sandbox {
+            if file.base64.is_some() && !file.text.is_empty() {
+                return Err(format!(
+                    "the fixture file `{}` states a text and bytes as base64",
+                    file.path
+                ));
+            }
+            file.bytes()?;
+        }
         let steps = self.gateway.steps.len();
         for action in &self.actions {
+            if let Action::Turn(prompt) | Action::Start(prompt) | Action::Message(prompt) = action {
+                for part in &prompt.parts {
+                    let Some(image) = &part.image else { continue };
+                    if !part.text.is_empty() {
+                        return Err("a prompt part states a text and an image".into());
+                    }
+                    if !self
+                        .fixtures
+                        .sandbox
+                        .iter()
+                        .any(|file| file.path == image.file)
+                    {
+                        return Err(format!(
+                            "a prompt part's image is the file `{}`, and the sandbox fixture \
+                             holds no file of that path",
+                            image.file
+                        ));
+                    }
+                }
+            }
             match action {
                 Action::Release(StepRef { step })
                 | Action::Restart(StepRef { step })

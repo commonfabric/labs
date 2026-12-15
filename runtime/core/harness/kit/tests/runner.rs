@@ -342,13 +342,13 @@ fn a_refusal_the_scenario_expects_has_a_class() {
 
 #[test]
 fn what_a_harness_cannot_be_asked_is_reported_as_unsupported() {
-    let canceled = scenario(document(
+    let added = scenario(document(
         json!([message("Done.")]),
-        json!([{ "cancel": {} }]),
+        json!([{ "message": { "parts": [{ "role": "context", "text": "One more thing." }] } }]),
         json!([]),
     ));
     assert!(matches!(
-        run(&canceled, &Toy::default()),
+        run(&added, &Toy::default()),
         Verdict::Unsupported(_)
     ));
 }
@@ -644,4 +644,94 @@ fn htest_1_the_time_of_a_run_is_divided_between_the_harness_and_its_waits() {
         !time.waited.is_zero() && !time.harness.is_zero(),
         "{time:?}"
     );
+}
+
+fn cancelled_and_killed() -> Loaded {
+    scenario(document(
+        json!([
+            { "respond": { "message": { "text": "Too late." } }, "hold": true },
+            message("Second turn."),
+        ]),
+        json!([
+            { "start": { "parts": [{ "role": "context", "text": "Wait." }] } },
+            { "await_request": { "count": 1 } },
+            { "cancel": {} },
+            { "kill": {} },
+            turn("Go on."),
+            { "release": { "step": 1 } },
+        ]),
+        json!([
+            { "requests": { "count": 2 } },
+            { "run": { "number": 1, "state": "cancelled" } },
+            { "run": { "number": 2, "state": "completed",
+                       "message": { "equals": "Second turn." } } },
+        ]),
+    ))
+}
+
+#[test]
+fn agent_18_a_run_whose_process_ends_after_a_cancel_was_accepted_is_cancelled_on_resume() {
+    assert_eq!(
+        run(&cancelled_and_killed(), &Toy::default()),
+        Verdict::Passed
+    );
+}
+
+#[test]
+fn a_harness_that_goes_on_with_a_run_it_was_asked_to_cancel_fails_the_scenario() {
+    let broken = Toy {
+        broken: Broken::CancelLostOnResume,
+    };
+    // The run goes on, so the next turn is refused while it is in flight,
+    // or, where the run has ended by then, the gateway has its request.
+    let failures = failures(run(&cancelled_and_killed(), &broken));
+    assert!(
+        failures.iter().any(|failure| {
+            failure.contains("a run of the session is in flight")
+                || failure.contains("the gateway received 3 requests, not 2")
+        }),
+        "{failures:#?}"
+    );
+}
+
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+fn with_an_image(file: &str) -> Value {
+    let mut document = document(
+        json!([message("A loaf.")]),
+        json!([{ "turn": { "parts": [
+            { "role": "context", "text": "What is this?" },
+            { "role": "context", "image": { "media_type": "image/png", "file": file } },
+        ] } }]),
+        json!([{ "request": { "number": 1, "holds": [{ "message": {
+            "role": "user",
+            "images": [format!("data:image/png;base64,{PIXEL}")] } }] } }]),
+    );
+    document["fixtures"] = json!({ "sandbox": [{ "path": "loaf.png", "base64": PIXEL }] });
+    document
+}
+
+#[test]
+fn a_prompt_part_states_an_image_as_a_file_of_the_sandbox_fixture() {
+    let loaded = scenario(with_an_image("loaf.png"));
+    // The toy shows a model no image, and says so.
+    assert!(matches!(
+        run(&loaded, &Toy::default()),
+        Verdict::Unsupported(_)
+    ));
+
+    let directory = scenarios_directory();
+    let problem = parse(
+        "a-scenario",
+        &with_an_image("bun.png").to_string(),
+        &directory,
+    );
+    assert!(problem.unwrap_err().contains("holds no file of that path"));
+    let mut both = with_an_image("loaf.png");
+    both["actions"][0]["turn"]["parts"][1]["text"] = json!("A caption.");
+    let problem = parse("a-scenario", &both.to_string(), &directory);
+    assert!(problem.unwrap_err().contains("a text and an image"));
+    let mut unreadable = with_an_image("loaf.png");
+    unreadable["fixtures"]["sandbox"][0]["base64"] = json!("not base64");
+    assert!(parse("a-scenario", &unreadable.to_string(), &directory).is_err());
 }
