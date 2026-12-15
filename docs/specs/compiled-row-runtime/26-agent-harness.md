@@ -236,7 +236,12 @@ word _provider_ alone always means a tool provider.
   a cost the harness estimated are separate fields, and an estimate names
   its currency, its price table, and the table's version (AH-USAGE-4). A
   total cost is absent when any record under it lacks a cost it can be
-  added to, with a class that says why (AH-USAGE-5). The terminal report
+  added to, with a class that says why (AH-USAGE-5). A run's usage has
+  three totals: its own attempts; the model calls its tool providers
+  reported (TOOL-6); and both with its children's, each record counted
+  once. A total over no record states no cost, with a class that says so,
+  and a total gives one count for each adapter or provider and adds no
+  counters of two. The terminal report
   holds what the caller was shown (AH-USAGE-6). The price table is
   configuration.
 - **AGENT-24.** The attribution a request carries to a gateway is passed
