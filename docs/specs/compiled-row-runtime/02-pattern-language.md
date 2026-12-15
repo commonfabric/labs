@@ -945,12 +945,17 @@ a checker of its own, by the rules of this section.
 
 - **LANG-67.** `number` is a JavaScript number. `bigint` is a signed 64-bit
   integer, and an operation whose result leaves that range is a fault. A
-  decimal is a library type with a stated scale and explicit rounding. Each
-  numeric type has one representation.
+  `bigint` literal is written with the suffix `n`, as `10n`, and one
+  outside that range is a compile error. A decimal is a library type with
+  a stated scale and explicit rounding. Each numeric type has one
+  representation.
 - **LANG-68.** An operation that mixes two numeric types is a compile error.
-  A conversion is written: `Number(n)`, `BigInt(x)`, or the decimal type's
-  constructors. A conversion that cannot be exact where exactness is
-  required is a fault.
+  A comparison is such an operation. `<`, `<=`, `>`, `>=`, `===`, and
+  `!==` compare two values of one numeric type, so `count < 10n` compares
+  two `bigint` values, and `count < 10` and `count === 10` over a `bigint`
+  are compile errors that offer `10n`. A conversion is written:
+  `Number(n)`, `BigInt(x)`, or the decimal type's constructors. A
+  conversion that cannot be exact where exactness is required is a fault.
 - **LANG-69.** `any`, a type the checker cannot resolve, a non-null
   assertion, and a type assertion that the checker cannot prove are compile
   errors. `unknown` is permitted only as the type of an opaque value.
@@ -986,6 +991,28 @@ a checker of its own, by the rules of this section.
   repository's rule for an order that is the same on every platform. It
   differs from JavaScript's order for one kind of pair: a character outside
   the basic plane against a character from U+E000 to U+FFFF.
+- **LANG-117.** A regular expression literal takes the flag `v` where it
+  would take `u`, and a literal with both is a compile error, as it is in
+  JavaScript. Under `v` a class may hold nested classes, the difference
+  `--` and the intersection `&&` of two classes, strings written
+  `\q{...}`, and a property of strings, each with the syntax and the
+  meaning ECMAScript gives it. The properties of strings are the seven
+  ECMAScript lists: `Basic_Emoji`, `Emoji_Keycap_Sequence`,
+  `RGI_Emoji_Modifier_Sequence`, `RGI_Emoji_Flag_Sequence`,
+  `RGI_Emoji_Tag_Sequence`, `RGI_Emoji_ZWJ_Sequence`, and `RGI_Emoji`.
+  Each is a finite set of strings, taken from the emoji data of the
+  execution profile's Unicode version (CORE-90), and a class that holds
+  strings matches the longest of them that matches at the position. A
+  match is therefore still bounded as CORE-71 bounds it. A handler tests
+  that a reaction is one emoji with `/^\p{RGI_Emoji}$/v.test(text)`.
+- **LANG-118.** `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, and
+  `Number.isSafeInteger` each take one value typed `number` or
+  `number | undefined`. The value is a constant or is computed, in a
+  handler, a derived value, a predicate, and a view alike. Each returns
+  what JavaScript returns, which is `false` for `undefined`. An argument
+  of any other type is a compile error, because the test would have one
+  result for every value. None of them narrows its argument's type
+  (LANG-106).
 
 ### The standard library
 
@@ -996,8 +1023,8 @@ not in this table is a compile error that names the method.
 | On | Supported | Not supported |
 | --- | --- | --- |
 | `string` | `length`, index, `at`, `charAt`, `charCodeAt`, `codePointAt`, `slice`, `substring`, `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`, `trim`, `trimStart`, `trimEnd`, `toLowerCase`, `toUpperCase`, `padStart`, `padEnd`, `repeat`, `concat`, `split`, `replace`, `replaceAll`, `match`, `matchAll`, `search`, `normalize`, iteration and spread by code point, `+`, template literals, comparison with `<` and `>` | `localeCompare`, `toLocaleLowerCase`, `toLocaleUpperCase`, `substr`, `anchor` and the other HTML methods, a `replace` whose replacement is a function that writes |
-| Regular expressions | Literals of the supported subset, with the flags `g`, `i`, `m`, `s`, `u`; `test`, `exec`; use in `match`, `matchAll`, `replace`, `replaceAll`, `split`, `search` | Backreferences, lookbehind, and any construct without a time bound linear in the input; `new RegExp` on a value that is not a constant; `lastIndex` |
-| `number` | Arithmetic, comparison, `Number(x)`, `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, `Number.isSafeInteger`, `Number.parseFloat`, `Number.parseInt` with a radix, `toFixed`, `toString` with an optional radix, `String(n)` | `toLocaleString`, `toPrecision`, `toExponential`, bitwise operators on `number` |
+| Regular expressions | Literals of the supported subset, with the flags `g`, `i`, `m`, `s`, `u`, and `v` (LANG-117); `test`, `exec`; use in `match`, `matchAll`, `replace`, `replaceAll`, `split`, `search` | Backreferences, lookbehind, and any construct without a time bound linear in the input; `new RegExp` on a value that is not a constant; `lastIndex` |
+| `number` | Arithmetic, comparison, `Number(x)`, `Number.isFinite`, `Number.isInteger`, `Number.isNaN`, and `Number.isSafeInteger` (LANG-118), `Number.parseFloat`, `Number.parseInt` with a radix, `toFixed`, `toString` with an optional radix, `String(n)` | `toLocaleString`, `toPrecision`, `toExponential`, bitwise operators on `number` |
 | `Math` | `abs`, `ceil`, `floor`, `round`, `trunc`, `sign`, `min`, `max`, `sqrt`, `pow`, `hypot`, and `log`, `log2`, `log10`, `exp` through the operation library's own implementations | `random`, and any function whose result the operation library does not fix bit for bit |
 | `bigint` | Arithmetic within 64 bits, comparison, `BigInt(x)`, `String(n)`, `BigInt.asIntN(64, n)` | Mixed arithmetic with `number`, shifts beyond 63 bits |
 | `boolean` | `!`, `&&`, `||`, `??`, `Boolean(x)` on a typed value | |
@@ -1123,7 +1150,16 @@ implementation plan sets out.
   result in a JavaScript engine, and each unsupported method has a fixture
   that fails to compile with a diagnostic naming the method. The numeric
   fixtures include a mixed `number` and `bigint` operation, which fails to
-  compile, and `1 + 0.5`, which gives `1.5`.
+  compile, and `1 + 0.5`, which gives `1.5`. They include `count < 10n`
+  and `count === 10n` over a stored `bigint`, a comparison of a `bigint`
+  with `10`, which fails to compile and offers `10n`, and each of the
+  four tests of LANG-118 over a stored `number`, over a computed one,
+  over not-a-number and both infinities, and over `undefined`. The
+  regular-expression fixtures include `/^\p{RGI_Emoji}$/v` over a keycap,
+  a flag, a family joined by zero-width joiners, a skin-tone modifier,
+  two emoji in a row, a lone regional indicator, and a letter, a class
+  difference and an intersection, and a literal with `u` and `v`
+  together, which fails to compile.
 - **T-LANG-4. Typing.** Fixtures for `any`, an unresolved type, an unproved
   cast, a non-null assertion, a captured variable assigned after capture, a
   call that does not resolve, and a derived value that reaches a write
