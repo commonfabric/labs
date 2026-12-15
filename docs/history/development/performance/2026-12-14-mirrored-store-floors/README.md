@@ -107,10 +107,12 @@ so the most frequent sender holds about one message in nine.
   and remove its entries by a subject that was never indexed, so the text
   index is not a correct index of the store once the `write` mode has run.
   Nothing reads it afterwards.
-- The counts of matching rows beside the searches for a subject's words
-  are those of the first 20 of the 99 queries that are timed. In the table
-  of searches for any word they are those of the first 10 of the 20, and
-  the program compares the scores of the two rows of a pair for those 10.
+- The program generates 100 queries from the words of stored subjects. It
+  runs the first once untimed and times the other 99. The counts of matching
+  rows beside those searches are those of the first 20 of the 100. In the
+  table of searches for any word they are those of the first 10 of the 20,
+  and the program compares the scores of the two rows of a pair for those
+  10.
 - Where fewer rows match than the 1,000 or the 10,000 newest that a row of
   the search table names, every match is scored.
 - A store of 1,000 messages is written in one transaction, so it has no
@@ -308,14 +310,15 @@ five sizes, which is the part of the cache it has filled and little else. A
 pass that groups every row adds nothing, because SQLite streams it through
 the same cache. After the searches the process's resident memory is 850 MB
 to 1.1 GB from 100,000 messages on. That is not memory the searches hold.
-The read mode was run once more at 100,000 messages with one line added,
-which prints SQLite's own count of the bytes it has allocated after each
-figure. After every search that count is 81 MB, of which 64 MiB is the page
-cache, and its highest value during any ranked search is 115 MB, while the
-resident memory rises by up to 190 MB at each ranked search of many matches
-and never falls. The program itself keeps the scores of one query and
-nothing more, so the rest is pages that have been freed and that the
-system's allocator has not returned. A server whose memory is read from
+The read mode was run once more at 100,000 messages with [one probe
+added](memory-probe/probe.patch), which prints SQLite's own count of the
+bytes it holds after each figure, and [its output](memory-probe/output.txt)
+is in this directory. After every search that count is 81 MB, of which 64
+MiB is the page cache, and its highest value during any ranked search is 115
+MB, while the resident memory rises by up to 200 MB at each ranked search of
+many matches and never falls. The program itself keeps the scores of one
+query and nothing more, so the rest is pages that have been freed and that
+the system's allocator has not returned. A server whose memory is read from
 outside the process is charged for them.
 
 **The file is about 1.6 times the text.** The bodies are the text once, the

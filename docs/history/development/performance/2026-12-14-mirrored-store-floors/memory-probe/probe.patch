@@ -1,0 +1,26 @@
+--- floors.rs
++++ floors.rs
+@@ -212,6 +212,23 @@
+         map.insert("rows_returned".into(), series.typical_rows().into());
+     }
+     emit(figure, messages, extra);
++    if std::env::var_os("FLOORS_MEMORY").is_some() {
++        // SAFETY: both calls only read SQLite's allocation counters. The
++        // second resets the highest value, so each line gives the highest
++        // since the line before it.
++        let (held, highest) = unsafe {
++            (
++                rusqlite::ffi::sqlite3_memory_used(),
++                rusqlite::ffi::sqlite3_memory_highwater(1),
++            )
++        };
++        eprintln!(
++            "{figure} resident_mb={} sqlite_holds_mb={} sqlite_highest_mb={}",
++            resident().unwrap_or(0) / 1_000_000,
++            held / 1_000_000,
++            highest / 1_000_000
++        );
++    }
+ }
+ 
+ /// Runs a query and reads every column of every row.
