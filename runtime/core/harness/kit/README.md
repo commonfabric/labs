@@ -395,10 +395,12 @@ runs are also compared with each other, as `run` compares the two worlds
 (HTEST-12).
 
 The kit's tests sweep the toy harness, which stores each event together with the
-state it stands for. Defects of its resume fail the sweep: one that sends a
-finished call again, one that loses the last stored event, and one that places
-an identifier by what a child read once the harness has been started again,
-which only the comparison of the two worlds finds.
+state it stands for. A call of an endpoint that has no outcome when the toy
+starts again over its store is resumed as AGENT-47 says, whether or not it was
+sent, since nothing is stored when a call starts. Defects of its resume fail the
+sweep: one that sends a finished call again, one that loses the last stored
+event, and one that places an identifier by what a child read once the harness
+has been started again, which only the comparison of the two worlds finds.
 
 ## Harness time
 

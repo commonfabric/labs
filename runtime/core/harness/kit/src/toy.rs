@@ -11,12 +11,12 @@
 //!
 //! Its store is a log: each event is stored together with the state the
 //! event stands for, and a run goes on from the log after the process was
-//! killed. The store also notes each call it sends to an endpoint before
-//! it sends it. A call that was sent and has no outcome when a process
-//! starts over the store is resumed as AGENT-47 says: the toy asks the
-//! endpoint for its outcome, and where the endpoint holds none, sends a
-//! read or a repeatable call again under its identifier and marks any other
-//! call as interrupted. It takes no account of the time a descriptor states
+//! killed. Nothing is stored when a call starts, so a call of an endpoint
+//! that has no outcome when a process starts over the store is resumed as
+//! AGENT-47 says, whether or not it was sent: the toy asks the endpoint for
+//! its outcome, and where the endpoint holds none, sends a read or a
+//! repeatable call under its identifier and marks any other call as
+//! interrupted. It takes no account of the time a descriptor states
 //! for repeating. It can be told to end its process once the log holds a
 //! number of events (HTEST-15). It can be built with one behavior broken, so that a
 //! test can show that the runner fails a scenario when the behavior the
@@ -84,12 +84,30 @@ pub enum Broken {
     /// A process that starts after a request to cancel was accepted goes on
     /// with the run.
     CancelLostOnResume,
-    /// A process that starts over a store sends again each call that was
-    /// sent and that the endpoint holds no outcome for, whatever its effect.
+    /// A process that starts over a store sends each call that has no
+    /// outcome and that the endpoint holds no outcome for, whatever its
+    /// effect.
     EveryCallSentAgainOnResume,
-    /// A process that starts over a store marks each call that was sent and
-    /// that the endpoint holds no outcome for as interrupted, a read too.
+    /// A process that starts over a store marks each call that has no
+    /// outcome and that the endpoint holds no outcome for as interrupted, a
+    /// read too.
     NoCallSentAgainOnResume,
+}
+
+/// The identifier of each call among `items` that has no output.
+fn unanswered_calls(items: &[Value]) -> BTreeSet<String> {
+    let answered: BTreeSet<&str> = items
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .filter_map(|item| item["call_id"].as_str())
+        .collect();
+    items
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .filter_map(|item| item["call_id"].as_str())
+        .filter(|call| !answered.contains(call))
+        .map(str::to_owned)
+        .collect()
 }
 
 static MINTED: AtomicU64 = AtomicU64::new(0);
@@ -142,8 +160,9 @@ struct Store {
     even_output: bool,
     /// Whether the process started over a store.
     resumed: bool,
-    /// Each call of an endpoint the toy has sent, noted before it was sent.
-    sent: BTreeSet<String>,
+    /// The calls that had no outcome when the process started over the
+    /// store. The process cannot tell which of them were sent.
+    unanswered_at_start: BTreeSet<String>,
 
     /// How many times the process ended: by a kill, or by itself.
     killed: u64,
@@ -327,12 +346,11 @@ impl Shared {
         tool: &str,
         input: &Value,
     ) -> Option<(Value, String)> {
-        self.lock().sent.insert(call.to_owned());
         let response = self.post_call(endpoint, call, tool, input);
         self.follow(generation, endpoint, call, response)
     }
 
-    /// Resumes a call that was sent and has no outcome (AGENT-47): asks the
+    /// Resumes a call that had no outcome when the process started (AGENT-47): asks the
     /// endpoint for the call's outcome by its identifier, and where the
     /// endpoint holds none, sends a call that may be sent again and marks
     /// any other call as interrupted.
@@ -490,7 +508,7 @@ impl Shared {
             }
             _ => match self.endpoint_of(tool) {
                 Some(endpoint) => {
-                    let resumed = self.lock().sent.contains(&call);
+                    let resumed = self.lock().unanswered_at_start.contains(&call);
                     let outcome = if resumed {
                         self.resume_call(generation, endpoint, &call, tool, &arguments)
                     } else {
@@ -934,6 +952,8 @@ impl Session for ToySession {
             if shared.broken == Broken::EventLostOnResume {
                 store.events.pop();
             }
+            let unanswered = unanswered_calls(&store.items);
+            store.unanswered_at_start = unanswered;
             // The last call of an endpoint's tool that has an outcome.
             let answered: BTreeSet<&str> = store
                 .items
