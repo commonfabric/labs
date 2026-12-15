@@ -33,7 +33,34 @@ for later wakes.
 Offline derived builds use `Backfill::commit_chunk` to persist rows and their
 input cursor together. The caller keeps the derived relation offline until the
 build completes. `trim_batch_log` advances the history floor in steps and
-releases the prior-value blob references owned by each removed batch.
+releases the prior-value and argument blob references owned by each removed
+batch. A row and an argument can hold independent references to the same value
+above 512 bytes. Replay restores the original argument bytes.
+
+## Bulk writes
+
+The ordinary handler budget is 1,000,000 fuel. The first storage walk of an
+admitted text or binary value can spend up to two additional units per payload
+byte. Reads, control flow and repeated stores draw on the base budget.
+
+The default sequencer queue allows 9 MiB including the envelope for an 8 MiB
+event. A commit can write 12,288 WAL frames including padding. The sequencer
+requests a passive checkpoint at 8,192 frames and drains the WAL at 12,288
+before the next write. Recovery accepts up to 24,576 frames. SQLite syncs the
+commit once and also syncs the header when starting a new WAL cycle.
+
+On a confirmed page overflow the sequencer discards the attempted writes and
+records a `CommitPages` refusal. It rebuilds the preceding events from their
+checked writes. If a one-shot transaction hook already ran and the prefix needs
+it, the caller must resubmit the batch. Other write failures require a reopen.
+
+Measure consecutive file-backed commits from this directory. The test reports
+rows and argument megabytes per second across 20 batches and compares the first
+and last two batches.
+
+```sh
+cargo test --locked --release -p commonfabric-core-store --test sequencer bulk::consecutive -- --ignored --nocapture
+```
 
 ## CORE-17 browser startup budget
 
