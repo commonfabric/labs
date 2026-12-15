@@ -8,19 +8,11 @@ import {
 } from "@std/assert";
 import { expect } from "@std/expect";
 import { exists, walk } from "@std/fs";
-import {
-  dirname,
-  fromFileUrl,
-  join,
-  relative,
-  SEPARATOR,
-  toFileUrl,
-} from "@std/path";
+import { fromFileUrl, join, relative, SEPARATOR, toFileUrl } from "@std/path";
 
 import {
   BINARY_NAMES,
   BINARY_SOURCES,
-  type BinaryName,
   build,
   BUILD_HOST_VARIABLES,
   buildCli,
@@ -31,7 +23,6 @@ import {
   buildToolshed,
   computeShippedCompileCacheVersion,
   defaultBuildDependencies,
-  embedArgs,
   installBuildSignalCleanup,
   lockedCompileArgs,
   prepareWorkspace,
@@ -40,7 +31,6 @@ import {
   runBuildBinaries,
   runBuildWithSignalCleanup,
   type RunCommand,
-  unusedGrammarDirectories,
 } from "./build-binaries.ts";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { test } from "@commonfabric/test-support/test";
@@ -54,8 +44,6 @@ import {
 import { SOURCE_COMPILE_CACHE_RUNTIME_VERSION } from "../runtime/runner/src/compilation-cache/compile-cache-version.ts";
 import { CORPUS_DIR } from "../runtime/runner/src/compilation-cache/compile-cache-output-memo.deno.ts";
 import { computeCompilerOutputVersion } from "../runtime/runner/src/compilation-cache/compile-cache-output-version.deno.ts";
-import { treeSitterGrammars } from "../runtime/cli/lib/view/languages/treesitter/grammars.ts";
-import { shellGrammar } from "../runtime/cli/lib/view/languages/shell/shell.ts";
 
 const FAKE_MANIFEST = `{
   // Frontend-only types, stripped for the shipped binary and restored on revert.
@@ -167,7 +155,6 @@ async function makeFakeRepo(): Promise<string> {
     SOURCE_VERSION_MODULE,
   );
   await Deno.mkdir(`${root}/runtime/toolshed`, { recursive: true });
-  await Deno.mkdir(`${root}/runtime/cli`, { recursive: true });
   for (
     const tree of new BuildConfig({ root, toolshedFlags: [] }).patternPaths()
   ) {
@@ -212,10 +199,6 @@ test("BuildConfig resolves workspace paths against the root", async () => {
       join(root, "runtime", "toolshed", "COMPILED"),
     );
     assertEquals(
-      config.cliEnvPath(),
-      join(root, "runtime", "cli", "COMPILED"),
-    );
-    assertEquals(
       config.staticAssetsPath(),
       join(root, "base", "static", "assets"),
     );
@@ -230,31 +213,6 @@ test("BuildConfig resolves workspace paths against the root", async () => {
     );
     assertEquals(config.docsCommonPath(), join(root, "docs", "common"));
     assertEquals(
-      config.cliEntryPath(),
-      join(root, "runtime", "cli", "mod.ts"),
-    );
-    assertEquals(
-      config.cliMultiUserTestWorkerPath(),
-      join(root, "runtime", "cli", "lib", "multi-user-test-worker.ts"),
-    );
-    assertEquals(
-      config.cliParseWorkerPath(),
-      join(root, "runtime", "cli", "lib", "view", "parseworker.ts"),
-    );
-    assertEquals(
-      config.cliProgramWorkerPath(),
-      join(
-        root,
-        "runtime",
-        "cli",
-        "lib",
-        "view",
-        "languages",
-        "typescript",
-        "programworker.ts",
-      ),
-    );
-    assertEquals(
       config.toolshedServingWorkerPath(),
       join(root, "runtime", "toolshed", "lib", "serving-worker.ts"),
     );
@@ -267,8 +225,6 @@ test("BuildConfig resolves workspace paths against the root", async () => {
     assert(
       config.includePaths("toolshed").includes(config.compileWorkerPath()),
     );
-    assert(config.includePaths("cf").includes(config.cliParseWorkerPath()));
-    assert(config.includePaths("cf").includes(config.cliProgramWorkerPath()));
     assertEquals(config.fusePackagePath(), join(root, "runtime", "fuse"));
     assertEquals(config.distDir(), join(root, "dist"));
     assertEquals(config.distPath("cf"), join(root, "dist", "cf"));
@@ -333,28 +289,6 @@ test("the toolshed leaves out the pattern files it never serves", async () => {
   }
 });
 
-test("the cf binary leaves out every grammar package directory but its parser's", () => {
-  const excluded = unusedGrammarDirectories();
-  const repo = fromFileUrl(new URL("../", import.meta.url));
-  const config = new BuildConfig({ root: repo, toolshedFlags: [] });
-  const excludedBy = (binary: BinaryName) => {
-    const args = embedArgs(config, binary);
-    return args.filter((_, index) => args[index - 1] === "--exclude");
-  };
-  assertEquals(excluded.filter((at) => !excludedBy("cf").includes(at)), []);
-  assertEquals(
-    excluded.filter((at) => excludedBy("toolshed").includes(at)),
-    [],
-  );
-  for (const grammar of treeSitterGrammars) {
-    const parser = fromFileUrl(grammar.wasmUrl());
-    assertEquals(excluded.filter((at) => isWithin(at, parser)), []);
-  }
-  const bash = dirname(fromFileUrl(shellGrammar.wasmUrl()));
-  assert(excluded.includes(join(bash, "src")));
-  assert(excluded.includes(join(bash, "prebuilds")));
-});
-
 /** Whether `at` is `parent` or lies beneath it. */
 function isWithin(parent: string, at: string): boolean {
   const path = relative(parent, at);
@@ -378,7 +312,6 @@ const UNREAD_PATH_METHODS = new Set([
   "toolshedShellFrontendPath",
   "toolshedShellFrontendPathDev",
   "toolshedEnvPath",
-  "cliEnvPath",
   "distDir",
   "distPath",
   "excludePaths",
@@ -579,7 +512,6 @@ test("each binary's modules and assets stay within BINARY_SOURCES", async () => 
   const roots = [
     buildBinariesScript,
     config.toolshedEntryPath(),
-    config.cliEntryPath(),
     join(shell, "..", "..", "base", "felt", "cli.ts"),
     shellConfigPath,
     ...shellConfig.entries.map((entry) => entry.in),
@@ -928,9 +860,7 @@ test("build runs only the steps required by each binary", async () => {
         binaries: ["cf"] as const,
         expected: [
           "ensureDistDir",
-          "prepareWorkspace",
           "buildCli",
-          "revertWorkspace",
         ],
       },
     ];
@@ -956,18 +886,24 @@ test("build reverts the workspace after a build step fails", async () => {
       binaries: ["toolshed"],
     });
     const dependencies = recordingBuildDependencies(calls, {
-      buildShell: () => {
-        calls.push("buildShell");
-        return Promise.reject(new Error("shell build failed"));
+      buildToolshed: () => {
+        calls.push("buildToolshed");
+        return Promise.reject(new Error("toolshed build failed"));
       },
     });
 
     await assertRejects(
       () => build(config, dependencies),
       Error,
-      "shell build failed",
+      "toolshed build failed",
     );
-    assertEquals(calls, ["ensureDistDir", "buildShell", "revertWorkspace"]);
+    assertEquals(calls, [
+      "ensureDistDir",
+      "buildShell",
+      "prepareWorkspace",
+      "buildToolshed",
+      "revertWorkspace",
+    ]);
   } finally {
     await Deno.remove(root, { recursive: true });
   }
@@ -1021,7 +957,6 @@ test("prepareWorkspace writes the fingerprint; revertWorkspace restores the sour
   const config = new BuildConfig({ root, toolshedFlags: [], cliOnly: true });
   const versionPath = config.compileCacheVersionPath();
   const compiledPath = join(root, "runtime", "toolshed", "COMPILED");
-  const cliCompiledPath = join(root, "runtime", "cli", "COMPILED");
   const sourceModule = await Deno.readTextFile(versionPath);
   const computedModule = await renderComputedVersionModule(root);
   try {
@@ -1037,14 +972,6 @@ test("prepareWorkspace writes the fingerprint; revertWorkspace restores the sour
     const prepared = JSON.parse(await Deno.readTextFile(`${root}/deno.jsonc`));
     assertEquals(prepared.compilerOptions.types, undefined);
     assert(await exists(compiledPath), "COMPILED marker should be written");
-    assert(
-      await exists(cliCompiledPath),
-      "cli COMPILED marker should be written",
-    );
-    assertEquals(
-      await Deno.readTextFile(cliCompiledPath),
-      await Deno.readTextFile(compiledPath),
-    );
     // The marker records the server-execution posture the shell bakes
     // from this environment (unset here → null: the shell follows the
     // first-party default); toolshed surfaces it on /api/meta.
@@ -1060,10 +987,6 @@ test("prepareWorkspace writes the fingerprint; revertWorkspace restores the sour
     assertEquals(await Deno.readTextFile(versionPath), sourceModule);
     assertEquals(await Deno.readTextFile(`${root}/deno.jsonc`), FAKE_MANIFEST);
     assert(!(await exists(compiledPath)), "COMPILED marker should be removed");
-    assert(
-      !(await exists(cliCompiledPath)),
-      "cli COMPILED marker should be removed",
-    );
   } finally {
     await Deno.remove(root, { recursive: true });
   }
@@ -1239,7 +1162,10 @@ test("each build step throws naming its output when its command fails", async ()
 function standInRunner(then: (args: readonly string[]) => Promise<void>) {
   const asked: Deno.CommandOptions[] = [];
   const run: RunCommand = async (command, options) => {
-    assertEquals(command, Deno.execPath());
+    assertEquals(
+      command,
+      options.args?.[0] === "build" ? "cargo" : Deno.execPath(),
+    );
     asked.push(options);
     await then(options.args ?? []);
     return { success: true };
@@ -1259,50 +1185,6 @@ async function logged(step: () => Promise<void>): Promise<string[]> {
   }
   return lines;
 }
-
-test("unusedGrammarDirectories returns every directory of a grammar's package but its parser's, and throws for a grammar in no package", async () => {
-  const root = await Deno.makeTempDir({ prefix: "grammar-package-" });
-  try {
-    await writeFile(`${root}/pkg/package.json`, "{}");
-    await writeFile(`${root}/pkg/wasm/tree-sitter-x.wasm`, "");
-    await writeFile(`${root}/pkg/src/parser.c`, "");
-    await writeFile(`${root}/pkg/README.md`, "");
-    await Deno.mkdir(`${root}/pkg/bindings`);
-    const grammar = (id: string, at: string) => ({
-      id,
-      wasmUrl: () => toFileUrl(at).href,
-    });
-    assertEquals(
-      unusedGrammarDirectories([
-        grammar("x", `${root}/pkg/wasm/tree-sitter-x.wasm`),
-      ]),
-      [`${root}/pkg/bindings`, `${root}/pkg/src`],
-    );
-    assertThrows(
-      () => unusedGrammarDirectories([grammar("y", `${root}/loose/y.wasm`)]),
-      Error,
-      `No package holds the y grammar ${root}/loose/y.wasm`,
-    );
-  } finally {
-    await Deno.remove(root, { recursive: true });
-  }
-});
-
-test("unusedGrammarDirectories lists a package's directories once for grammars that share it", async () => {
-  const root = await Deno.makeTempDir({ prefix: "grammar-package-" });
-  try {
-    await writeFile(`${root}/pkg/package.json`, "{}");
-    await writeFile(`${root}/pkg/tree-sitter-x.wasm`, "");
-    await writeFile(`${root}/pkg/src/parser.c`, "");
-    const wasmUrl = () => toFileUrl(`${root}/pkg/tree-sitter-x.wasm`).href;
-    assertEquals(
-      unusedGrammarDirectories([{ id: "x", wasmUrl }, { id: "y", wasmUrl }]),
-      [`${root}/pkg/src`],
-    );
-  } finally {
-    await Deno.remove(root, { recursive: true });
-  }
-});
 
 test("buildShell moves each build of the shell into the frontend toolshed serves", async () => {
   const root = await makeFakeRepo();
@@ -1339,8 +1221,10 @@ test("buildToolshed and buildCli compile their entry points to the dist director
     const config = new BuildConfig({ root, toolshedFlags: ["--flag"] });
     const { asked, run } = standInRunner(() => Promise.resolve());
     const toolshed = await logged(() => buildToolshed(config, run));
+    await writeFile(join(root, "runtime/core/target/release/cf"), "native");
+    await Deno.mkdir(config.distDir(), { recursive: true });
     const cli = await logged(() => buildCli(config, run));
-    const [forToolshed, forCli] = asked;
+    const [forToolshed, assets, forCli] = asked;
     const outputOf = (options: Deno.CommandOptions | undefined) =>
       options?.args?.[(options.args.indexOf("--output")) + 1];
     assertEquals(outputOf(forToolshed), config.distPath("toolshed"));
@@ -1348,9 +1232,10 @@ test("buildToolshed and buildCli compile their entry points to the dist director
     assert(forToolshed?.args?.includes("--flag"));
     assertEquals(forToolshed?.cwd, config.toolshedProjectPath());
     assertEquals(forToolshed?.env, { OTEL_DENO: "true" });
-    assertEquals(outputOf(forCli), config.distPath("cf"));
-    assertEquals(forCli?.args?.at(-1), config.cliEntryPath());
-    assertEquals(forCli?.cwd, root);
+    assertEquals(assets?.args, ["task", "row-assets"]);
+    assertEquals(forCli?.cwd, join(root, "runtime/core"));
+    assert(forCli?.args?.includes("embed-assets"));
+    assertEquals(await Deno.readTextFile(config.distPath("cf")), "native");
     assertEquals(toolshed.at(-1), "Toolshed binary built successfully");
     assertEquals(cli.at(-1), "CLI binary built successfully");
   } finally {

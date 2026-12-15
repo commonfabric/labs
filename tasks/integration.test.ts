@@ -186,27 +186,6 @@ test("filteredTestCommand passes files as explicit paths under relDir", () => {
   );
 });
 
-test("filteredTestCommand adds patterns memory and leak flags", () => {
-  assertEquals(
-    filteredTestCommand(
-      "patterns",
-      "integration",
-      ["home-profile.test.ts"],
-      20260922,
-    ),
-    [
-      "deno",
-      "test",
-      "--no-check",
-      "-A",
-      "--shuffle=20260922",
-      "--v8-flags=--max-old-space-size=4096",
-      "--trace-leaks",
-      "./integration/home-profile.test.ts",
-    ],
-  );
-});
-
 test("filteredTestCommand uses the generated-patterns subdir and flags", () => {
   assertEquals(
     filteredTestCommand(
@@ -260,7 +239,7 @@ test("runFilteredIntegration runs deno test with the matching explicit paths", a
     await Deno.writeTextFile(`${pkgDir}/integration/counter.test.ts`, "");
     let captured: { cmd: string[]; cwd?: string } | undefined;
     const result = await runFilteredIntegration(
-      "patterns",
+      "shell",
       pkgDir,
       { LOG_LEVEL: "warn" },
       "home-profile",
@@ -278,8 +257,6 @@ test("runFilteredIntegration runs deno test with the matching explicit paths", a
       "--no-check",
       "-A",
       "--shuffle=20260922",
-      "--v8-flags=--max-old-space-size=4096",
-      "--trace-leaks",
       "./integration/home-profile.test.ts",
     ]);
   } finally {
@@ -678,76 +655,9 @@ test("runPackageIntegration does not read results an earlier package left in the
   }
 });
 
-test("runPackageIntegration runs the CLI suite's script against the server", async () => {
-  const rootDir = await makeRoot(["cli"]);
-  try {
-    const fake = fakeHost();
-    const { result: outcome, lines } = await capturing(() =>
-      runPackage("cli", rootDir, fake)
-    );
-    expect(outcome).toEqual({ success: true, code: 0, tests: [] });
-    expect(lines).toContain("✅ cli integration tests passed");
-    expect(fake.ran.map(({ cmd, options }) => [cmd, options.cwd])).toEqual([
-      [["bash", "./integration/integration.sh"], `${rootDir}/runtime/cli`],
-    ]);
-    expect(fake.ran[0].options.env).toEqual({
-      LOG_LEVEL: "warn",
-      CF_TEST_RECORDS_DIR: spoolOf(fake.ran[0]!),
-      CF_TEST_RECORDS_VARIANT: "",
-      API_URL: "http://localhost:8000",
-      CF_CLI_INTEGRATION_USE_LOCAL: "1",
-    });
-  } finally {
-    await Deno.remove(rootDir, { recursive: true });
-  }
-});
-
-test("runPackageIntegration runs the FUSE suite from the CLI package, probing deep entities only when asked", async () => {
-  const rootDir = await makeRoot(["cli"]);
-  try {
-    const probes: (string | undefined)[] = [];
-    const envs: Record<string, string>[] = [{}, {
-      FUSE_DEEP_ENTITY_PROBE: "1",
-    }];
-    for (const env of envs) {
-      const fake = fakeHost({ env });
-      await capturing(() => runPackage("cli-fuse", rootDir, fake));
-      expect(fake.ran.map(({ cmd, options }) => [cmd, options.cwd])).toEqual([
-        [["bash", "./integration/fuse-exec.sh"], `${rootDir}/runtime/cli`],
-      ]);
-      expect(fake.ran[0].options.env?.CF_CLI_INTEGRATION_USE_LOCAL).toBe("1");
-      probes.push(fake.ran[0].options.env?.FUSE_DEEP_ENTITY_PROBE);
-    }
-    expect(probes).toEqual(["0", "1"]);
-  } finally {
-    await Deno.remove(rootDir, { recursive: true });
-  }
-});
-
-test("runPackageIntegration runs the reload suite headless from the patterns package unless told otherwise", async () => {
-  const rootDir = await makeRoot(["patterns"]);
-  try {
-    const seen: Record<string, string | undefined>[] = [];
-    for (
-      const env of [{}, { HEADLESS: "0", PIPE_CONSOLE: "1" }] as Record<
-        string,
-        string
-      >[]
-    ) {
-      const fake = fakeHost({ env });
-      await capturing(() => runPackage("patterns-reload", rootDir, fake));
-      expect(fake.ran.map(({ cmd, options }) => [cmd, options.cwd])).toEqual([
-        [["deno", "task", "integration:reload"], `${rootDir}/patterns`],
-      ]);
-      const { HEADLESS, PIPE_CONSOLE } = fake.ran[0].options.env ?? {};
-      seen.push({ HEADLESS, PIPE_CONSOLE });
-    }
-    expect(seen).toEqual([
-      { HEADLESS: "1", PIPE_CONSOLE: undefined },
-      { HEADLESS: "0", PIPE_CONSOLE: "1" },
-    ]);
-  } finally {
-    await Deno.remove(rootDir, { recursive: true });
+test("integration omits retired Deno suites", () => {
+  for (const pkg of ["cli", "cli-fuse", "patterns", "patterns-reload"]) {
+    expect(ALL_PACKAGES).not.toContain(pkg);
   }
 });
 
@@ -766,9 +676,11 @@ test("runPackageIntegration runs a package without a server with server executio
 });
 
 /** Pattern test files a run from a temporary root finds. */
-const PASSING_PATTERN = "patterns/apps/alpha/alpha.test.tsx";
-const FAILING_PATTERN = "patterns/apps/beta/beta.test.tsx";
-const OTHER_PATTERN = "patterns/examples/gamma/gamma.test.tsx";
+const PASSING_PATTERN =
+  "connectors/agents/debug-view/apps/alpha/alpha.test.tsx";
+const FAILING_PATTERN = "connectors/agents/debug-view/apps/beta/beta.test.tsx";
+const OTHER_PATTERN =
+  "connectors/github/activity-view/examples/gamma/gamma.test.tsx";
 
 /** A root holding the three pattern test files above. */
 async function makePatternRoot(): Promise<string> {
@@ -805,11 +717,11 @@ test("runPackageIntegration runs each pattern test the filter matches, and repor
       PASSING_PATTERN,
       FAILING_PATTERN,
     ].sort());
-    expect(fake.ran[0].cmd.slice(0, 2)).toEqual(["deno", "run"]);
+    expect(fake.ran[0].cmd.slice(0, 2)).toEqual([Deno.execPath(), "run"]);
     expect(fake.ran[0].cmd.slice(-4, -1)).toEqual([
-      "test",
+      `${rootDir}/tasks/connector-tests/run.ts`,
       "--root",
-      `${rootDir}/patterns`,
+      rootDir,
     ]);
     expect(lines.some((line) => line.startsWith(`❌ ${FAILING_PATTERN} (`)))
       .toBe(true);
@@ -845,7 +757,7 @@ test("runPackageIntegration runs each pattern test the filter matches, and repor
   }
 });
 
-test("runPackageIntegration runs the pattern tests a list names through the cf binary named", async () => {
+test("runPackageIntegration runs the pattern tests a list names independently of the installed CLI", async () => {
   const rootDir = await makePatternRoot();
   try {
     const fake = patternHost({ CF_BINARY: "/bin/cf" });
@@ -856,10 +768,12 @@ test("runPackageIntegration runs the pattern tests a list names through the cf b
     );
     expect(outcome.success).toBe(true);
     expect(fake.ran.map(({ cmd }) => cmd)).toEqual([[
-      "/bin/cf",
-      "test",
+      Deno.execPath(),
+      "run",
+      "-A",
+      `${rootDir}/tasks/connector-tests/run.ts`,
       "--root",
-      `${rootDir}/patterns`,
+      rootDir,
       OTHER_PATTERN,
     ]]);
   } finally {
@@ -879,9 +793,9 @@ test("runPackageIntegration precompiles the pattern tests where there is a cache
         only: readPatternTestList(OTHER_PATTERN),
       })
     );
-    expect(fake.ran.map(({ cmd }) => cmd.slice(0, 3))).toEqual([
-      ["/bin/cf", "test", "--compile-only"],
-      ["/bin/cf", "test", "--root"],
+    expect(fake.ran.map(({ cmd }) => cmd[4])).toEqual([
+      "--compile-only",
+      "--root",
     ]);
   } finally {
     await Deno.remove(rootDir, { recursive: true });
@@ -948,15 +862,7 @@ test("integrationRerun names the test file where it is known", () => {
     ),
     "deno task integration patterns cf-render",
   );
-  assertEquals(integrationRerun("cli"), "deno task integration cli");
-  // These run a script of their own, which a name would not reach.
-  assertEquals(
-    integrationRerun(
-      "patterns-reload",
-      "patterns/integration/x.test.ts",
-    ),
-    "deno task integration patterns-reload",
-  );
+  assertEquals(integrationRerun("shell"), "deno task integration shell");
   assertEquals(
     integrationRerun("pattern-tests", "patterns/a b/c.test.tsx"),
     "deno task integration pattern-tests 'patterns/a b/c.test.tsx'",
@@ -1090,7 +996,7 @@ async function precompileCapturing(
   };
   try {
     await precompilePatternTests(
-      ["cf"],
+      ["runner"],
       PRECOMPILE_ROOT,
       [...PATTERN_FILES, CONNECTOR_FILE],
       5,
@@ -1131,7 +1037,7 @@ test("precompilePatternTests cuts the shard into runs of neighbors that share a 
     CONNECTOR_FILE,
   ]);
   for (const argv of argvs) {
-    assertEquals(argv.slice(0, 3), ["cf", "test", "--compile-only"]);
+    assertEquals(argv.slice(0, 2), ["runner", "--compile-only"]);
   }
 });
 
@@ -1238,7 +1144,7 @@ test("runIntegration refuses a port offset that is not a non-negative integer", 
   ) {
     const fake = fakeHost({ env });
     const { result, lines } = await capturing(() =>
-      runIntegration(["cli", ...args], fake.host)
+      runIntegration(["shell", ...args], fake.host)
     );
     expect(result).toBe(1);
     expect(lines).toEqual([error]);

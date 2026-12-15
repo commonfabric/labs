@@ -1,5 +1,5 @@
 #!/usr/bin/env -S deno run --allow-read --allow-write --allow-env --allow-run --allow-ffi --allow-net=127.0.0.1
-import { exists, existsSync, walkSync } from "@std/fs";
+import { exists, walkSync } from "@std/fs";
 import * as path from "@std/path";
 import { parse as parseJsonc } from "@std/jsonc";
 import {
@@ -9,10 +9,7 @@ import {
   renderVersionModule,
 } from "../runtime/runner/src/compilation-cache/compiler-fingerprint.deno.ts";
 import { CONNECTOR_PATTERN_SOURCES } from "../connectors/pattern-sources.ts";
-import { CF_PERMISSION_FLAGS } from "../runtime/cli/lib/cf-permissions.ts";
-import type { TreeSitterGrammar } from "../runtime/cli/lib/view/languages/treesitter/adapter.ts";
 import type { CompilerOutputVersionOptions } from "../runtime/runner/src/compilation-cache/compile-cache-output-version.deno.ts";
-import { treeSitterGrammars } from "../runtime/cli/lib/view/languages/treesitter/grammars.ts";
 import { BASELINES_DIR, isIframeGuestSource } from "./pattern-files.ts";
 import { PACKAGE_ROOTS } from "./package-layout.ts";
 
@@ -245,10 +242,6 @@ export class BuildConfig {
     return this.#path("runtime", "toolshed", "COMPILED");
   }
 
-  cliEnvPath() {
-    return this.#path("runtime", "cli", "COMPILED");
-  }
-
   staticAssetsPath() {
     return this.#path("base", "static", "assets");
   }
@@ -268,30 +261,6 @@ export class BuildConfig {
 
   docsCommonPath() {
     return this.#path("docs", "common");
-  }
-
-  cliEntryPath() {
-    return this.#path("runtime", "cli", "mod.ts");
-  }
-
-  cliMultiUserTestWorkerPath() {
-    return this.#path("runtime", "cli", "lib", "multi-user-test-worker.ts");
-  }
-
-  cliParseWorkerPath() {
-    return this.#path("runtime", "cli", "lib", "view", "parseworker.ts");
-  }
-
-  cliProgramWorkerPath() {
-    return this.#path(
-      "runtime",
-      "cli",
-      "lib",
-      "view",
-      "languages",
-      "typescript",
-      "programworker.ts",
-    );
   }
 
   fusePackagePath() {
@@ -320,10 +289,6 @@ export class BuildConfig {
       ...this.patternPaths(),
       this.staticTypesPath(),
       this.docsCommonPath(),
-      this.cliEntryPath(),
-      this.cliMultiUserTestWorkerPath(),
-      this.cliParseWorkerPath(),
-      this.cliProgramWorkerPath(),
       this.fusePackagePath(),
       ...COMPILE_FINGERPRINT_INPUTS.map((input) =>
         this.#path(...input.split("/"))
@@ -354,22 +319,7 @@ export class BuildConfig {
           ...this.patternPaths(),
         ];
       case "cf":
-        return [
-          this.staticTypesPath(),
-          this.docsCommonPath(),
-          this.fusePackagePath(),
-          // The worker `cf test` spawns in multi-user mode. The compile does
-          // not follow a worker's module, so it is named here.
-          this.cliMultiUserTestWorkerPath(),
-          // The worker `cf view` parses a diff's large files in, which the
-          // compile does not follow either.
-          this.cliParseWorkerPath(),
-          // The worker `cf view` builds its TypeScript program in, which the
-          // compile does not follow either.
-          this.cliProgramWorkerPath(),
-          // The build metadata `runtime/cli/lib/build-info.ts` reads.
-          this.cliEnvPath(),
-        ];
+        return [];
     }
   }
 
@@ -445,29 +395,18 @@ export async function build(
   config: BuildConfig,
   dependencies: BuildDependencies = defaultBuildDependencies,
 ): Promise<void> {
-  let buildError: Error | void;
-  try {
-    // Ensure dist directory exists
-    await dependencies.ensureDistDir(config);
-
-    // The compile-cache version the binary and its shell both bake, computed
-    // once: before the shell build, and before `prepareWorkspace()` rewrites
-    // `deno.jsonc`, which is a compiler input.
-    const compileCacheVersion = await config.compileCacheVersion(config.root);
-    if (config.builds("toolshed")) {
-      await dependencies.buildShell(config, compileCacheVersion);
+  await dependencies.ensureDistDir(config);
+  if (config.builds("toolshed")) {
+    const version = await config.compileCacheVersion(config.root);
+    await dependencies.buildShell(config, version);
+    try {
+      await dependencies.prepareWorkspace(config, version);
+      await dependencies.buildToolshed(config);
+    } finally {
+      await dependencies.revertWorkspace(config);
     }
-    await dependencies.prepareWorkspace(config, compileCacheVersion);
-    if (config.builds("toolshed")) await dependencies.buildToolshed(config);
-    if (config.builds("cf")) await dependencies.buildCli(config);
-  } catch (e: unknown) {
-    buildError = e as Error;
   }
-  await dependencies.revertWorkspace(config);
-  // @ts-ignore This is used after being assigned.
-  if (buildError) {
-    throw buildError;
-  }
+  if (config.builds("cf")) await dependencies.buildCli(config);
 }
 
 async function ensureDistDir(config: BuildConfig): Promise<void> {
@@ -567,28 +506,42 @@ export async function buildCli(
   config: BuildConfig,
   run: RunCommand = runCommand,
 ): Promise<void> {
-  console.log("Building CLI binary...");
-  const { success } = await run(Deno.execPath(), {
-    args: [
-      ...lockedCompileArgs(config),
-      "--output",
-      config.distPath("cf"),
-      // Run `--no-check` here, as the `--include`'d
-      // `es2023.d.ts` file will attempt to be checked
-      // as a non-static asset. Checking should be done
-      // prior to building.
-      "--no-check",
-      ...CF_PERMISSION_FLAGS,
-      ...embedArgs(config, "cf"),
-      config.cliEntryPath(),
-    ],
-    cwd: config.root,
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  if (!success) {
-    throw new Error("Failed to build CLI binary");
+  const core = path.join(config.root, "runtime/core");
+  const steps = [
+    {
+      command: Deno.execPath(),
+      cwd: config.root,
+      args: ["task", "row-assets"],
+    },
+    {
+      command: "cargo",
+      cwd: core,
+      args: [
+        "build",
+        "--locked",
+        "--release",
+        "--target-dir",
+        "target",
+        "-p",
+        "commonfabric-core-cf",
+        "--features",
+        "embed-assets",
+      ],
+    },
+  ];
+  for (const { command, cwd, args } of steps) {
+    const result = await run(command, {
+      cwd,
+      args,
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    if (!result.success) throw new Error("Failed to build CLI binary");
   }
+  await Deno.copyFile(
+    path.join(core, "target/release/cf"),
+    config.distPath("cf"),
+  );
   console.log("CLI binary built successfully");
 }
 
@@ -599,43 +552,7 @@ export async function buildCli(
 export function embedArgs(config: BuildConfig, binary: BinaryName): string[] {
   return [
     ...config.includePaths(binary).flatMap((at) => ["--include", at]),
-    ...[
-      ...config.excludePaths(binary),
-      ...(binary === "cf" ? unusedGrammarDirectories() : []),
-    ].flatMap((at) => ["--exclude", at]),
-  ];
-}
-
-/**
- * Returns the directories in each Tree-sitter grammar package that the pager
- * never reads, which the `cf` binary leaves out: every directory in the
- * package but the one holding its compiled parser, such as generated C source
- * and native builds. The packages are in Deno's npm cache rather than in the
- * repository. `grammars` are the grammars the pager loads. Each directory is
- * listed once, though grammars may share a package.
- */
-export function unusedGrammarDirectories(
-  grammars: readonly Pick<TreeSitterGrammar, "id" | "wasmUrl">[] =
-    treeSitterGrammars,
-): string[] {
-  return [
-    ...new Set(grammars.flatMap((grammar) => {
-      const parser = path.fromFileUrl(grammar.wasmUrl());
-      let root = path.dirname(parser);
-      while (!existsSync(path.join(root, "package.json"))) {
-        if (path.dirname(root) === root) {
-          throw new Error(
-            `No package holds the ${grammar.id} grammar ${parser}`,
-          );
-        }
-        root = path.dirname(root);
-      }
-      const kept = path.relative(root, parser).split(path.SEPARATOR)[0];
-      return Array.from(Deno.readDirSync(root))
-        .filter((entry) => entry.isDirectory && entry.name !== kept)
-        .map((entry) => path.join(root, entry.name))
-        .sort();
-    })),
+    ...config.excludePaths(binary).flatMap((at) => ["--exclude", at]),
   ];
 }
 
@@ -686,10 +603,7 @@ export async function prepareWorkspace(
     denoJsonPath,
     `${JSON.stringify(manifest, null, 2)}\n`,
   );
-  // Write build metadata into the COMPILED files. Included via `--include`
-  // when the toolshed and cf binaries are compiled, so the values travel with
-  // each artifact and can be read at runtime (see
-  // runtime/toolshed/lib/build-info.ts and runtime/cli/lib/build-info.ts).
+  // The toolshed embeds this marker in its Deno build.
   const buildInfo = {
     commitSha: Deno.env.get("COMMIT_SHA") ?? "",
     builtAt: new Date().toISOString(),
@@ -703,14 +617,12 @@ export async function prepareWorkspace(
     // and the default lanes require the define unset
     // (docs/specs/server-side-execution/testing.md §2; the shell define is
     // baked, so a lane on the wrong binary would silently be a mixed
-    // posture). Written to both markers because
-    // they are one file written twice; only the toolshed embeds the shell.
+    // posture).
     shellServerExecutionDefine: Deno.env.get("EXPERIMENTAL_SERVER_EXECUTION") ??
       null,
   };
   const serialized = JSON.stringify(buildInfo, null, 2) + "\n";
   await Deno.writeTextFile(config.toolshedEnvPath(), serialized);
-  await Deno.writeTextFile(config.cliEnvPath(), serialized);
 }
 
 export async function revertWorkspace(config: BuildConfig): Promise<void> {
@@ -728,11 +640,7 @@ export async function revertWorkspace(config: BuildConfig): Promise<void> {
   );
 
   // Remove the COMPILED env files
-  for (const path of [toolshedEnvPath, config.cliEnvPath()]) {
-    if ((await exists(path))) {
-      await Deno.remove(path);
-    }
-  }
+  if (await exists(toolshedEnvPath)) await Deno.remove(toolshedEnvPath);
 }
 
 export interface BuildSignalApi {

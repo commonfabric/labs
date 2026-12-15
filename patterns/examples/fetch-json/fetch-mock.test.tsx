@@ -1,48 +1,93 @@
-// Pattern-test for the CT-1768 fetch-mocking harness support: a test declares an
-// outbound fetch mock via the `fetchMocks` named export, and the runner injects
-// it into `runtime.fetch` so a `fetchJson` resolves against the mock instead of
-// the network. The async fetch chain is driven to completion by the harness's
-// existing `{ settle: true }` step (`runtime.settled()`), after which a value
-// computed from the `fetchJson` result is observable — which it was not before.
-//
-// LLM calls (generateText/generateObject) mock separately via @commonfabric/llm;
-// this seam is for generic `fetchJson` HTTP.
-import { assert, computed, fetchJson, pattern, TESTS } from "commonfabric";
+/** Exercises typed GETs against a queue of offline HTTP bodies. */
 
-export const fetchMocks = [
-  {
-    urlIncludes: "/api/example",
-    contentType: "application/json",
-    body: '{"answer":42,"label":"mocked"}',
-  },
-];
+import { mock, test, wait } from "@commonfabric/pattern-language/test";
 
-export default pattern(() => {
-  const url = computed(() => "https://example.test/api/example");
-  const fetched = fetchJson<{ answer: number; label: string }>({
-    url,
-  });
+import FetchExample from "./fetch-mock.ts";
 
-  // Values gated on the `fetchJson` result — observable only once the mocked
-  // request is driven to completion. Inline-boolean assertions so the reads are
-  // reliable (an intermediate observer computed would infer `unknown`).
-  const result_answer_is_42 = assert(() => fetched.result?.answer === 42);
-  const result_label_is_mocked = assert(() =>
-    fetched.result?.label === "mocked"
-  );
-  const not_pending = assert(() => fetched.pending === false);
-  const no_error = assert(() => fetched.error === undefined);
-
-  return {
-    [TESTS]: [
-      // Drive the in-flight fetchJson (mutex -> mock fetch -> result write) to
-      // completion before the assertions read the result.
-      { settle: true },
-      { assertion: result_answer_is_42 },
-      { assertion: result_label_is_mocked },
-      { assertion: not_pending },
-      { assertion: no_error },
-    ],
-    fetched,
-  };
+/** The example resource supplies both required fields in one response. */
+export const example = test("reads the example answer and label", (t) => {
+  const a = t.owner("Ada");
+  const data = FetchExample({});
+  return [
+    mock("http", { ok: '{"answer":42,"label":"mocked"}' }),
+    a.sees(data.url, "/api/example"),
+    a.sees(data.pending, true),
+    a.sees(data.result, undefined),
+    wait(1),
+    a.sees(data.result, { answer: 42, label: "mocked" }),
+    a.sees(data.pending, false),
+    a.sees(data.error, undefined),
+  ];
 });
+
+/** Idle reads leave the first body queued and clearing drops the last result. */
+export const selection = test("fetches only the selected path", (t) => {
+  const a = t.owner("Ada");
+  const data = FetchExample({ url: "" });
+  return [
+    mock("http", { ok: '{"answer":0,"label":"first"}' }),
+    mock("http", { ok: '{"answer":-3,"label":"second"}' }),
+    a.sees(data.pending, false),
+    a.sees(data.result, undefined),
+    a.sees(data.error, undefined),
+    wait(1),
+    a.sends(data.select, { url: "  " }),
+    a.sees(data.pending, false),
+    wait(1),
+    a.sends(data.select, { url: "/api/one" }),
+    a.sees(data.pending, true),
+    wait(1),
+    a.sees(data.result, { answer: 0, label: "first" }),
+    a.sends(data.select, { url: "/api/two" }),
+    a.sees(data.result, undefined),
+    a.sees(data.pending, true),
+    wait(1),
+    a.sees(data.result, { answer: -3, label: "second" }),
+    a.sends(data.select, { url: "" }),
+    a.sees(data.pending, false),
+    a.sees(data.result, undefined),
+    a.sees(data.error, undefined),
+  ];
+});
+
+/** Both syntax and schema errors clear before the next request settles. */
+export const failures =
+  test("recovers from decode and connector errors", (t) => {
+    const a = t.owner("Ada");
+    const data = FetchExample({});
+    return [
+      mock("http", { ok: "{" }),
+      mock("http", { ok: '{"answer":"42","label":"wrong type"}' }),
+      mock("http", { ok: '{"answer":42}' }),
+      mock("http", { error: "Timeout" }),
+      mock("http", { ok: '{"answer":42,"label":"recovered"}' }),
+      a.sees(data.pending, true),
+      wait(1),
+      a.sees(data.error, "Decode"),
+      a.sees(data.result, undefined),
+      a.sends(data.select, { url: "/wrong" }),
+      a.sees(data.error, undefined),
+      a.sees(data.pending, true),
+      wait(1),
+      a.sees(data.error, "Decode"),
+      a.sees(data.result, undefined),
+      a.sends(data.select, { url: "/missing" }),
+      a.sees(data.pending, true),
+      wait(1),
+      a.sees(data.error, "Decode"),
+      a.sees(data.result, undefined),
+      a.sends(data.select, { url: "/slow" }),
+      a.sees(data.pending, true),
+      wait(1),
+      a.sees(data.pending, false),
+      a.sees(data.error, "Timeout"),
+      a.sees(data.result, undefined),
+      a.sends(data.select, { url: "/valid" }),
+      a.sees(data.error, undefined),
+      a.sees(data.pending, true),
+      wait(1),
+      a.sees(data.result, { answer: 42, label: "recovered" }),
+      a.sees(data.pending, false),
+      a.sees(data.error, undefined),
+    ];
+  });

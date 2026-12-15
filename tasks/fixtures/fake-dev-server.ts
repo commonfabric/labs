@@ -61,10 +61,7 @@ const CHILD_ARGUMENT = "--fake-dev-server-child";
 const args = Deno.args;
 function commandName(): "child" | "shell" | "console" | "toolshed" | "cf" {
   if (args[0] === CHILD_ARGUMENT) return "child";
-  if (
-    (args[0] === "task" && args[1] === "cf") ||
-    args.includes("runtime/cli/mod.ts")
-  ) return "cf";
+  if (args[0] === "id" || args[0] === "piece") return "cf";
   if (
     args.includes("dev-local") ||
     args.some((arg) => arg.endsWith("felt/cli.ts"))

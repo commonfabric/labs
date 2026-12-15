@@ -179,7 +179,6 @@ test("cache-only binary builders install their entrypoint graphs", async () => {
   const config = new BuildConfig({ root, toolshedFlags: [] });
   const expectedEntrypoints = [
     config.toolshedEntryPath(),
-    config.cliEntryPath(),
   ].map((entrypoint) => relative(root, entrypoint).replaceAll("\\", "/"));
   const listedEntrypoints = installAction.match(
     /binary_entrypoints=\(\n(?<paths>(?: +\S+\n)+) +\)/,

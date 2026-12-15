@@ -8,7 +8,7 @@
  * The sibling label tests all build the database IN-FRAME with
  * `sqliteDatabase({ tables })` and hand it straight to `db.query`. This one
  * takes the operator's path instead: the handle is a raw `{ id, tables, rev }`
- * write at the id `deriveDiskHandleId` derives, the file is registered with the
+ * write at a path-derived id, the file is registered with the
  * server, and the handle arrives as the piece's `db` ARGUMENT — so the contract
  * reaches the builtin through an argument whose schema is the opaque `SqliteDb`
  * brand. The pattern never names the file.
@@ -33,7 +33,6 @@ import { fabricFromConvertibleJsValue } from "@commonfabric/data-model";
 import { Identity } from "@commonfabric/identity";
 import { test } from "@commonfabric/test-support/test";
 
-import { deriveDiskHandleId } from "../../cli/lib/sqlite-source.ts";
 import app from "../../toolshed/app.ts";
 import {
   cfcLabelViewForCellWithStatus,
@@ -41,7 +40,13 @@ import {
   cfcLabelViewForResolvedCellWithStatus,
 } from "../src/cfc/label-view.ts";
 import { cfcConfidentialityForObservationNode } from "../src/cfc/observation.ts";
-import { type Cell, entityIdFrom, parseLink, Runtime } from "../src/index.ts";
+import {
+  type Cell,
+  createRef,
+  entityIdFrom,
+  parseLink,
+  Runtime,
+} from "../src/index.ts";
 import { StorageManager } from "../src/storage/cache.deno.ts";
 
 /**
@@ -199,7 +204,9 @@ async function runTest(base: URL, contractArrivesLate: boolean) {
     // the path registered with the server under that id. Raw, because the
     // stored handle must hold its `tables` INLINE — a schema-driven `set` of a
     // proxy would capture them as links no query-side load resolves.
-    const handleId = deriveDiskHandleId(space, diskPath);
+    const handleId =
+      createRef({ disk: { path: diskPath } }, { space, scheme: "sqlite" })
+        .taggedHashString;
     const handle = runtime.getCellFromEntityId(space, entityIdFrom(handleId));
     const writeHandle = (tables: unknown) =>
       runtime.editWithRetry((tx) => {

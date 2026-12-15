@@ -13,38 +13,10 @@ user-invocable: false
 
 # FUSE Hybrid Workflows
 
-**This workflow is evolving.** As we discover new dynamics, update this skill to
-capture them. Offer to do so when patterns emerge that aren't documented here.
-
-## What CF FUSE Does
-
-Mounts a Common Fabric space as a local filesystem. Cells become files and
-directories. Reads and writes are bidirectional — edit a file, the cell updates;
-change a cell in the browser, the file updates within ~1 second.
-
-## Quick Start
-
-```bash
-# Prerequisites
-brew install --cask fuse-t          # macOS only, requires sudo
-
-# Identity (reuse existing, or create a unique one with `id new`)
-ls cf.key || deno run -A runtime/cli/mod.ts id new > cf.key
-
-# Environment
-export CF_API_URL=http://localhost:8000
-export CF_IDENTITY=./cf.key
-
-# Mount
-deno task cf fuse mount /tmp/cf
-
-# Explore a space (connects on demand — any name works)
-ls /tmp/cf/home/pieces/
-ls /tmp/cf/my-space/pieces/
-
-# Unmount
-deno task cf fuse unmount /tmp/cf
-```
+This material describes the Cell filesystem. Its mounting commands require the
+retired Cell tooling. For a compiled deployment, use the Rust `cf` commands in
+`docs/development/cf.md`. The compiled filesystem adapter and its tests live in
+`runtime/fuse/row-mount/`.
 
 ## Filesystem Layout
 

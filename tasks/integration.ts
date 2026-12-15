@@ -8,8 +8,8 @@
  *
  * Examples:
  *   deno task integration              # Run all integration tests
- *   deno task integration cli          # Run only cli integration tests
- *   deno task integration patterns counter  # Run patterns tests matching "counter"
+ *   deno task integration shell        # Run shell integration tests
+ *   deno task integration shell counter  # Run patterns tests matching "counter"
  *
  * Environment:
  *   PORT_OFFSET - If set, uses this offset and stops existing servers first.
@@ -20,7 +20,6 @@ import { walk } from "@std/fs/walk";
 import * as path from "@std/path";
 import { packageDirNamed } from "./package-layout.ts";
 import ports from "@commonfabric/ports" with { type: "json" };
-import { CF_PERMISSION_FLAGS } from "../runtime/cli/lib/cf-permissions.ts";
 import {
   type Environment,
   FragmentWriter,
@@ -60,12 +59,7 @@ const DEFAULT_PACKAGES_WITH_SERVER = [
   "runner",
   "runtime-client",
   "shell",
-  "patterns",
-  "cli",
 ];
-
-// Opt-in suites that mirror CI jobs but rely on more platform-specific setup.
-const OPTIONAL_PACKAGES_WITH_SERVER = ["cli-fuse", "patterns-reload"];
 
 // Packages with integration tests that DON'T need a running server
 const PACKAGES_WITHOUT_SERVER = ["generated-patterns", "pattern-tests"];
@@ -76,26 +70,8 @@ const DEFAULT_PACKAGES = [
   ...PACKAGES_WITHOUT_SERVER,
 ];
 
-const ALL_PACKAGES_WITH_SERVER = [
-  ...DEFAULT_PACKAGES_WITH_SERVER,
-  ...OPTIONAL_PACKAGES_WITH_SERVER,
-];
-
-// All valid integration targets, including opt-in platform-specific suites.
-export const ALL_PACKAGES = [
-  ...DEFAULT_PACKAGES,
-  ...OPTIONAL_PACKAGES_WITH_SERVER,
-];
-
-// Targets that run a script of their own, which takes no name filter.
-const UNFILTERED_PACKAGES = ["cli", "cli-fuse", "patterns-reload"];
-
-// Packages that need HEADLESS=1 for browser tests
-const HEADLESS_PACKAGES = [
-  "shell",
-  "patterns",
-  "patterns-reload",
-];
+export const ALL_PACKAGES = DEFAULT_PACKAGES;
+const HEADLESS_PACKAGES = ["shell"];
 
 /**
  * Runs `cmd` to completion with this process's environment and `env` on top
@@ -264,20 +240,13 @@ export async function startServers(
   return 0;
 }
 
-/**
- * Resolve the cf binary: CF_BINARY env var, or fall back to running
- * the CLI entrypoint via deno.
- */
-function getCfCommand(rootDir: string, env: Environment): string[] {
-  const cfBinary = env("CF_BINARY");
-  if (cfBinary) {
-    return [cfBinary];
-  }
+/** Connector fixtures execute against the Cell runtime used by their hosts. */
+function connectorRunner(rootDir: string): string[] {
   return [
-    "deno",
+    Deno.execPath(),
     "run",
-    ...CF_PERMISSION_FLAGS,
-    path.join(rootDir, "runtime/cli/mod.ts"),
+    "-A",
+    path.join(rootDir, "tasks/connector-tests/run.ts"),
   ];
 }
 
@@ -326,12 +295,12 @@ export function readPatternTestList(text: string): string[] {
   );
 }
 
-/** How many `cf test --compile-only` processes the precompile runs at once. */
+/** How many connector precompile processes the precompile runs at once. */
 const PRECOMPILE_PROCESSES = 5;
 
 /**
  * Compiles every file's program into the compile byte cache through
- * `cf test --compile-only`, ahead of the test runs. The files are sorted by
+ * connector precompile, ahead of the test runs. The files are sorted by
  * path and cut into runs of neighbors, one process each, `concurrency` of
  * them at a time: files that sit together share most of their modules, so
  * each such run compiles those once, and the runs overlap only where a
@@ -343,7 +312,7 @@ const PRECOMPILE_PROCESSES = 5;
  * how many did, and how long it took.
  */
 export async function precompilePatternTests(
-  cfCmd: string[],
+  runner: string[],
   rootDir: string,
   testFiles: readonly string[],
   concurrency: number,
@@ -380,8 +349,7 @@ export async function precompilePatternTests(
       try {
         result = await run(
           [
-            ...cfCmd,
-            "test",
+            ...runner,
             "--compile-only",
             "--root",
             path.join(rootDir, patternRoot(files[0])),
@@ -425,7 +393,7 @@ export async function precompilePatternTests(
 }
 
 /**
- * Find and run all .test.tsx pattern tests via `cf test`, and return each
+ * Find and run all .test.tsx pattern tests via the connector runner, and return each
  * file's result. A failing file's output is printed, and is the message its
  * result carries.
  *
@@ -437,7 +405,7 @@ async function runPatternTests(
   { rootDir, filter, only, seed, host }: PackageRun,
 ): Promise<TestResult[]> {
   const env = hostEnvironment(host);
-  const cfCmd = getCfCommand(rootDir, env);
+  const runner = connectorRunner(rootDir);
   const testFiles = await findPatternTests(rootDir, filter, only);
 
   if (testFiles.length === 0) {
@@ -449,11 +417,11 @@ async function runPatternTests(
 
   // With a cache file to fill, every file's program is compiled before any
   // test runs, several processes at a time, since compiling is all they do.
-  // Each `cf test` child then seeds from that file as it starts, so the time
+  // Each the connector runner child then seeds from that file as it starts, so the time
   // recorded for a file is its own steps' and not its compile's.
   if (env("CF_COMPILE_CACHE_FILE")) {
     await precompilePatternTests(
-      cfCmd,
+      runner,
       rootDir,
       testFiles,
       PRECOMPILE_PROCESSES,
@@ -464,7 +432,7 @@ async function runPatternTests(
 
   // The orchestrator is the one producer of pattern-kind records for this
   // run: it appends a record per file from its own wall clock, and it
-  // clears the records variable in each cf child so the in-runner hook does
+  // clears the records variable in each connector test child so the in-runner hook does
   // not record the same files a second time.
   const recordsFragment = FragmentWriter.openForRun(env);
 
@@ -476,8 +444,7 @@ async function runPatternTests(
     try {
       result = await host.run(
         [
-          ...cfCmd,
-          "test",
+          ...runner,
           "--root",
           path.join(rootDir, patternRoot(testFile)),
           testFile,
@@ -597,9 +564,7 @@ export function filteredTestCommand(
 ): string[] {
   const args = ["deno", "test", "--no-check", "-A", shuffleFlag(seed)];
 
-  if (pkg === "patterns") {
-    args.push("--v8-flags=--max-old-space-size=4096", "--trace-leaks");
-  } else if (pkg === "generated-patterns") {
+  if (pkg === "generated-patterns") {
     args.push("--trace-leaks", "--parallel");
   }
 
@@ -676,7 +641,7 @@ export function integrationRerun(
     ? `EXPERIMENTAL_SERVER_EXECUTION=${opposite.experimentalValue} ` +
       "deno task integration"
     : "deno task integration";
-  if (file === undefined || UNFILTERED_PACKAGES.includes(pkg)) {
+  if (file === undefined) {
     return `${command} ${pkg}`;
   }
   const name = pkg === "pattern-tests"
@@ -737,14 +702,9 @@ export async function runPackageIntegration(
     return { success, code: success ? 0 : 1, tests };
   }
 
-  const packageDirName = pkg === "cli-fuse"
-    ? "cli"
-    : pkg === "patterns-reload"
-    ? "patterns"
-    : pkg;
   const packageDir = path.join(
     rootDir,
-    packageDirNamed(rootDir, packageDirName),
+    packageDirNamed(rootDir, pkg),
   );
 
   const env: Record<string, string> = {
@@ -762,7 +722,7 @@ export async function runPackageIntegration(
   env[RECORDS_DIR_VARIABLE] = spool;
 
   // Add API_URL for packages that need it
-  if (ALL_PACKAGES_WITH_SERVER.includes(pkg)) {
+  if (DEFAULT_PACKAGES_WITH_SERVER.includes(pkg)) {
     env.API_URL = apiUrl;
   }
 
@@ -771,7 +731,7 @@ export async function runPackageIntegration(
   // default carry that posture's variant. What the package's own producers
   // record is marked from the variable, which is empty where there is none.
   const opposite = serverExecutionCiLane("opposite");
-  const variant = ALL_PACKAGES_WITH_SERVER.includes(pkg) &&
+  const variant = DEFAULT_PACKAGES_WITH_SERVER.includes(pkg) &&
       host.env.get("EXPERIMENTAL_SERVER_EXECUTION") ===
         opposite.experimentalValue
     ? opposite.recordVariant
@@ -801,7 +761,7 @@ export async function runPackageIntegration(
   }
   const report = await readResults(spool, {
     kind: "integration",
-    scope: packageDirName,
+    scope: pkg,
     ignoring: earlier,
   });
   for (const warning of report.warnings) {
@@ -831,29 +791,7 @@ async function runPackageCommand(
   run: PackageRun,
 ): Promise<{ success: boolean; code: number }> {
   const { filter, host } = run;
-  if (pkg === "cli") {
-    // CLI uses a special shell script
-    env.CF_CLI_INTEGRATION_USE_LOCAL = "1";
-    return await host.run(
-      ["bash", "./integration/integration.sh"],
-      { cwd: packageDir, env, inheritStdio: true },
-    );
-  } else if (pkg === "cli-fuse") {
-    // Mirror the dedicated GitHub Actions FUSE suite, but keep it opt-in
-    // locally because it depends on platform-specific FUSE setup.
-    env.CF_CLI_INTEGRATION_USE_LOCAL = "1";
-    env.FUSE_DEEP_ENTITY_PROBE = host.env.get("FUSE_DEEP_ENTITY_PROBE") ?? "0";
-    return await host.run(
-      ["bash", "./integration/fuse-exec.sh"],
-      { cwd: packageDir, env, inheritStdio: true },
-    );
-  } else if (pkg === "patterns-reload") {
-    return await host.run(["deno", "task", "integration:reload"], {
-      cwd: packageDir,
-      env,
-      inheritStdio: true,
-    });
-  } else if (filter) {
+  if (filter) {
     return await runFilteredIntegration(
       pkg,
       packageDir,
@@ -890,7 +828,6 @@ Arguments:
   package   Optional. Run tests for a specific package only.
             Available: ${ALL_PACKAGES.join(", ")}
   filter    Optional. Filter test files by name pattern.
-            Only works with deno test packages (not cli or cli-fuse).
 
   --files=<path>    A file naming the pattern tests to run, one path per
                     line, in place of the name filter. This is how a
@@ -899,21 +836,11 @@ Arguments:
 
 Examples:
   deno task integration                       # Run all, auto-cleanup
-  deno task integration cli                   # Run only cli tests
-  deno task integration cli-fuse              # Run the opt-in CLI FUSE suite
-  deno task integration patterns counter      # Filter by test name
-  deno task integration patterns-reload       # Run opt-in pattern reload tests
+  deno task integration shell counter        # Filter by test name
   deno task integration pattern-tests         # Run .test.tsx pattern unit tests
   deno task integration --port-offset=500     # Use specific port offset
-  deno task integration --port-offset=500 cli # Combine options
+  deno task integration --port-offset=500 shell # Combine options
 
-Notes:
-  The default run omits platform-specific suites such as cli-fuse.
-  Use them explicitly when your machine is set up similarly to CI.
-
-Environment:
-  CF_BINARY      - Path to the cf binary (for pattern-tests target).
-                   Falls back to running runtime/cli/mod.ts via deno.
 Server ports (with offset):
   Toolshed:  ${ports.toolshed} + offset
   Shell:     ${ports.shell} + offset
@@ -1073,7 +1000,7 @@ async function runRecorded(
 
   // Check if we need to start servers
   const needsServer = packagesToRun.some((pkg) =>
-    ALL_PACKAGES_WITH_SERVER.includes(pkg)
+    DEFAULT_PACKAGES_WITH_SERVER.includes(pkg)
   );
 
   // An explicit offset is used directly; a generated offset is replaced with a
@@ -1163,7 +1090,9 @@ async function runRecorded(
     } else {
       // Packages that need a server run first, then the ones that do not.
       const ordered = [
-        ...packagesToRun.filter((p) => ALL_PACKAGES_WITH_SERVER.includes(p)),
+        ...packagesToRun.filter((p) =>
+          DEFAULT_PACKAGES_WITH_SERVER.includes(p)
+        ),
         ...packagesToRun.filter((p) => PACKAGES_WITHOUT_SERVER.includes(p)),
       ];
       for (const pkg of ordered) {

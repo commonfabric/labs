@@ -39,8 +39,8 @@ the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
 - `runtime/` holds the program that runs patterns (`runner`) and everything
   built on it. Examples are the storage service (`memory`), the server that
   hosts storage and serves patterns (`toolshed`), the web front end (`shell`),
-  the `cf` command-line tool (`cli`), and a runner for tests that need a browser
-  (`deno-web-test`).
+  the `cf` command-line tool (`core/cf`), and a runner for tests that need a
+  browser (`deno-web-test`).
 - `connectors/` is one package. A connector copies data from an outside service,
   such as GitHub, into Common Fabric. Each connector has a directory here that
   holds the connector, the program that runs the connector on a server, and the
@@ -65,12 +65,9 @@ the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
   - `showcase/` holds larger demonstrations, such as games.
   - `dev/` holds patterns used to develop the platform, such as test fixtures.
 
-  The `patterns/` directory also holds three directories that are not
-  categories. `baselines/` holds a recorded description of each pattern's inputs
-  and outputs, which a check compares each new version against. `integration/`
-  holds the browser tests. `tools/` holds scripts and test helpers.
-  `patterns/README.md` says more about each category, and `patterns/index.md`
-  lists every pattern.
+  [Pattern authoring and verification](patterns/README.md) covers entry modules
+  and tests. The read-only porting reference in `patterns-legacy/` sits outside
+  the workspace.
 
 A package that is deployed as a container image keeps its `Dockerfile` in its
 own directory. The two such files are `runtime/toolshed/Dockerfile` and
@@ -84,10 +81,8 @@ own directory. The two such files are `runtime/toolshed/Dockerfile` and
 - `scripts/` holds scripts that a developer runs by hand. Examples are the
   scripts that start and stop the local servers, and the scripts that export and
   restore the team's Topics board.
-- `bin/` holds two shell scripts, `cf` and `cfsh`, which `deno task install-cf`
-  copies into a directory on `PATH`. Each script runs the `cf` command-line tool
-  from the checkout that contains the current directory. `cfsh` starts the
-  tool's interactive shell.
+- `bin/cf` selects the nearest checkout and builds its Rust binary on demand.
+  `deno task install-cf` copies the wrapper to a directory on PATH.
 
 ## Documentation and agent instructions
 

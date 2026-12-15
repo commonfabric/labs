@@ -144,7 +144,7 @@ export function encodeAddressComponent(address: Address): string {
 /** Returns the shell route for a canonical address in the current deployment. */
 export function rowPath(address: string, embed: boolean) {
   const target = encodeAddressComponent(parseAddressStrict(address));
-  return (embed ? "/.embed/row/" : "/row/") + target;
+  return (embed ? "/.embed/" : "/") + target;
 }
 
 /** Merges a relative path before decoding escaped slashes (RFC 3986 §5.2). */

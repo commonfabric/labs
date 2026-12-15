@@ -1,600 +1,343 @@
-/**
- * A two-player Battleship game for one shared device. Players take turns
- * firing at the opponent's grid, a hand-off screen hides each board while the
- * device is passed, and the game ends when one fleet is sunk, with a button to
- * play again.
- */
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** Two players share one device and hide the boards during each handoff. */
+
 import {
-  action,
-  computed,
-  NAME,
+  type Default,
+  handler,
   pattern,
-  Stream,
+  type PatternState,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+} from "@commonfabric/pattern-language";
 
-import {
-  areAllShipsSunk,
-  buildShipPositions,
-  COLS,
-  createInitialState,
-  findShipAt,
-  type GameState,
-  GRID_INDICES,
-  isShipSunk,
-  ROWS,
-  SHIP_NAMES,
-} from "./schemas.tsx";
-
-// Re-export types for test compatibility
-export type {
-  Coordinate,
-  GameState,
-  PlayerBoard,
-  Ship,
-  ShipType,
-  SquareState,
-} from "./schemas.tsx";
-
-// =============================================================================
-// Types
-// =============================================================================
-
-interface BoardCell {
+/** One position on both boards, with the shots received by each player. */
+interface Square {
+  /** Zero-based row from the top. */
   row: number;
+
+  /** Zero-based column from the left. */
   col: number;
-  bgColor: string;
-  content: string;
-  gridRow: string;
-  gridCol: string;
+
+  /** Coordinate printed in the result of a shot. */
+  label: string;
+
+  /** Player one's ship, or open water. */
+  first: string;
+
+  /** Player two's ship, or open water. */
+  second: string;
+
+  /** Result on player one's board. */
+  shot1: string;
+
+  /** Result on player two's board. */
+  shot2: string;
 }
 
-// =============================================================================
-// Pattern
-// =============================================================================
+/** Shared match state. Both boards are allocated on first reveal. */
+type Match = {
+  /** Player who takes the next turn, or the winner. */
+  currentTurn: Default<number, 1>;
 
-type Input = Record<string, never>;
+  /** Whether the device is between players. */
+  hidden: Default<boolean, true>;
 
-export interface Output {
-  [UI]: VNode;
-  game: Writable<GameState>;
-  fireShot: Stream<{ row: number; col: number }>;
-  passDevice: Stream<void>;
-  playerReady: Stream<void>;
-  resetGame: Stream<void>;
+  /** Whether the previous player is still reading the result. */
+  awaitingPass: Default<boolean, false>;
+
+  /** Whether all seventeen squares of one fleet have been hit. */
+  finished: Default<boolean, false>;
+
+  /** Result or turn prompt on the active screen. */
+  lastMessage: Default<string, "Player 1's turn">;
+
+  /** Board positions in reading order. */
+  squares: Default<Square[], []>;
+};
+
+// deno-lint-ignore ban-types -- These controls have no event fields.
+type Click = {};
+
+/** Returns the first fleet's ship at a coordinate, or empty water. */
+function firstShip(row: number, col: number): string {
+  if (row === 0 && col < 5) return "Carrier";
+  if (row === 2 && col >= 1 && col <= 4) return "Battleship";
+  if (col === 3 && row >= 4 && row <= 6) return "Cruiser";
+  if (row === 5 && col >= 7) return "Submarine";
+  if (col === 5 && row >= 8) return "Destroyer";
+  return "";
 }
 
-export default pattern<Input, Output>((_input) => {
-  const game = new Writable<GameState>(createInitialState());
+/** Returns the second fleet's ship at a coordinate, or empty water. */
+function secondShip(row: number, col: number): string {
+  if (col === 2 && row >= 1 && row <= 5) return "Carrier";
+  if (row === 0 && col >= 6) return "Battleship";
+  if (row === 6 && col <= 2) return "Cruiser";
+  if (col === 4 && row >= 7) return "Submarine";
+  if (row === 9 && col >= 8) return "Destroyer";
+  return "";
+}
 
-  // ---------------------------------------------------------------------------
-  // Actions
-  // ---------------------------------------------------------------------------
-
-  const fireShot = action<{ row: number; col: number }>(({ row, col }) => {
-    const state = game.get();
-
-    // Can't fire if game is over, in transition, or awaiting pass
-    if (state.phase === "finished") return;
-    if (state.viewingAs === null) return;
-    if (state.awaitingPass) return;
-
-    // Can only fire on your turn
-    if (state.currentTurn !== state.viewingAs) return;
-
-    // Target the opponent's board
-    const targetPlayer = state.viewingAs === 1 ? 2 : 1;
-    const targetBoard = targetPlayer === 1 ? state.player1 : state.player2;
-    const shots = targetBoard.shots;
-
-    // Can't fire at same spot twice
-    if (shots[row][col] !== "empty") return;
-
-    // Check if hit
-    const hitShip = findShipAt(targetBoard.ships, { row, col });
-    const newShots = shots.map((r, ri) =>
-      r.map((c, ci) =>
-        ri === row && ci === col ? (hitShip ? "hit" : "miss") : c
-      )
-    );
-
-    const newTargetBoard = { ...targetBoard, shots: newShots };
-
-    // Build message
-    let message = "";
-    const coordStr = `${COLS[col]}${row + 1}`;
-
-    if (hitShip) {
-      if (isShipSunk(hitShip, newShots)) {
-        message = `${coordStr}: Hit! You sunk the ${SHIP_NAMES[hitShip.type]}!`;
-      } else {
-        message = `${coordStr}: Hit!`;
+const ready = handler<Click, Match>((_, s) => {
+  if (!s.hidden || s.finished) return;
+  if (s.squares.length === 0) {
+    for (const row of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+      for (const col of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+        s.squares.push({
+          row,
+          col,
+          label: `${"ABCDEFGHIJ".slice(col, col + 1)}${row + 1}`,
+          first: firstShip(row, col),
+          second: secondShip(row, col),
+          shot1: "empty",
+          shot2: "empty",
+        });
       }
-    } else {
-      message = `${coordStr}: Miss.`;
     }
+  }
+  s.hidden = false;
+  s.lastMessage = `Player ${s.currentTurn}'s turn - fire at the enemy board!`;
+});
 
-    // Check for win
-    const allSunk = areAllShipsSunk(targetBoard.ships, newShots);
+const pass = handler<Click, Match>((_, s) => {
+  if (s.finished || !s.awaitingPass) return;
+  s.hidden = true;
+  s.awaitingPass = false;
+});
 
-    if (allSunk) {
-      game.update({
-        player1: targetPlayer === 1 ? newTargetBoard : state.player1,
-        player2: targetPlayer === 2 ? newTargetBoard : state.player2,
-        phase: "finished",
-        winner: state.currentTurn,
-        lastMessage: `${message} Player ${state.currentTurn} wins!`,
-        viewingAs: state.viewingAs,
-        awaitingPass: false,
-      });
-    } else {
-      const nextTurn = state.currentTurn === 1 ? 2 : 1;
-      game.update({
-        player1: targetPlayer === 1 ? newTargetBoard : state.player1,
-        player2: targetPlayer === 2 ? newTargetBoard : state.player2,
-        currentTurn: nextTurn as 1 | 2,
-        lastMessage: message,
-        viewingAs: state.viewingAs,
-        awaitingPass: true,
-      });
-    }
-  });
+const reset = handler<Click, Match>((_, s) => {
+  for (const sq of s.squares) {
+    sq.shot1 = "empty";
+    sq.shot2 = "empty";
+  }
+  s.currentTurn = 1;
+  s.finished = false;
+  s.hidden = true;
+  s.awaitingPass = false;
+  s.lastMessage = "Player 1's turn";
+});
 
-  const passDevice = action(() => {
-    const state = game.get();
-    if (state.phase === "finished") return;
-    if (!state.awaitingPass) return;
-    game.update({
-      viewingAs: null,
-      awaitingPass: false,
-    });
-  });
+const fire = handler<{ row: number; col: number }, Match>(({ row, col }, s) => {
+  if (s.finished || s.hidden || s.awaitingPass) return;
+  const target = s.squares.find((sq) => sq.row === row && sq.col === col);
+  if (target === undefined) return;
+  const first = s.currentTurn === 1;
+  const prior = first ? target.shot2 : target.shot1;
+  if (prior !== "empty") return;
+  const ship = first ? target.second : target.first;
+  const hit = ship !== "";
+  const sunk = hit &&
+    !s.squares.some((sq) =>
+      sq !== target && (first ? sq.second : sq.first) === ship &&
+      (first ? sq.shot2 : sq.shot1) === "empty"
+    );
+  const won = sunk &&
+    !s.squares.some((sq) =>
+      sq !== target && (first ? sq.second : sq.first) !== "" &&
+      (first ? sq.shot2 : sq.shot1) === "empty"
+    );
+  const result = sunk ? `Hit! You sunk the ${ship}!` : hit ? "Hit!" : "Miss.";
+  const message = `${target.label}: ${result}`;
+  if (first) target.shot2 = hit ? "hit" : "miss";
+  else target.shot1 = hit ? "hit" : "miss";
+  if (won) {
+    s.lastMessage = `${message} Player ${s.currentTurn} wins!`;
+    s.finished = true;
+  } else {
+    s.lastMessage = message;
+    s.currentTurn = first ? 2 : 1;
+    s.awaitingPass = true;
+  }
+});
 
-  const playerReady = action(() => {
-    const state = game.get();
-    if (state.phase === "finished") return;
-    if (state.viewingAs !== null) return;
-    game.update({
-      viewingAs: state.currentTurn,
-      awaitingPass: false,
-      lastMessage:
-        `Player ${state.currentTurn}'s turn - fire at the enemy board!`,
-    });
-  });
+/** Returns the marker visible after a shot. */
+function mark(shot: string): string {
+  return shot === "hit" ? "X" : shot === "miss" ? "O" : "";
+}
 
-  const resetGame = action(() => {
-    game.set(createInitialState());
-  });
+/** Colors untried water alike across the entire opposing board. */
+function tileStyle(shot: string, ownShip: boolean): string {
+  const color = shot === "hit"
+    ? "#dc2626"
+    : shot === "miss"
+    ? "#374151"
+    : ownShip
+    ? "#22c55e"
+    : "#1e3a5f";
+  return `background-color:${color};color:white;border:0;display:grid;place-items:center;font-weight:bold;aspect-ratio:1`;
+}
 
-  // ---------------------------------------------------------------------------
-  // Computed Values
-  // ---------------------------------------------------------------------------
-
-  // Single computed for all display values (accessed via properties)
-  const gameStatus = computed(() => {
-    const state = game.get();
-    return {
-      lastMessage: state.lastMessage,
-      currentTurn: state.currentTurn,
-      viewingAs: state.viewingAs,
-      winner: state.winner,
-      awaitingPass: state.awaitingPass,
-    };
-  });
-
-  // Screen visibility conditions
-  const isTransition = computed(() => game.get().viewingAs === null);
-  const isFinished = computed(() => game.get().phase === "finished");
-
-  // Board cell computation
-  const myBoardCells = computed((): BoardCell[] => {
-    const state = game.get();
-    const viewer = state.viewingAs;
-    if (viewer === null) return [];
-
-    const myBoard = viewer === 1 ? state.player1 : state.player2;
-    const shots = myBoard.shots;
-    const shipPositions = buildShipPositions(myBoard.ships);
-
-    return GRID_INDICES.map(({ row, col }) => {
-      const shotState = shots[row]?.[col] ?? "empty";
-      const hasShip = !!shipPositions[`${row},${col}`];
-      const bgColor = shotState === "hit"
-        ? "#dc2626"
-        : shotState === "miss"
-        ? "#374151"
-        : hasShip
-        ? "#22c55e"
-        : "#1e3a5f";
-      const content = shotState === "hit"
-        ? "X"
-        : shotState === "miss"
-        ? "O"
-        : "";
-      return {
-        row,
-        col,
-        bgColor,
-        content,
-        gridRow: `${row + 2}`,
-        gridCol: `${col + 2}`,
-      };
-    });
-  });
-
-  const enemyBoardCells = computed((): BoardCell[] => {
-    const state = game.get();
-    const viewer = state.viewingAs;
-    if (viewer === null) return [];
-
-    const enemyBoard = viewer === 1 ? state.player2 : state.player1;
-    const shots = enemyBoard.shots;
-
-    return GRID_INDICES.map(({ row, col }) => {
-      const shotState = shots[row]?.[col] ?? "empty";
-      const bgColor = shotState === "hit"
-        ? "#dc2626"
-        : shotState === "miss"
-        ? "#374151"
-        : "#1e3a5f";
-      const content = shotState === "hit"
-        ? "X"
-        : shotState === "miss"
-        ? "O"
-        : "";
-      return {
-        row,
-        col,
-        bgColor,
-        content,
-        gridRow: `${row + 2}`,
-        gridCol: `${col + 2}`,
-      };
-    });
-  });
-
-  // ---------------------------------------------------------------------------
-  // Styles
-  // ---------------------------------------------------------------------------
-
-  const gridContainerStyle = {
-    display: "grid",
-    gridTemplateColumns: "30px repeat(10, 32px)",
-    gap: "2px",
-    backgroundColor: "#000",
-    padding: "2px",
-  };
-
-  const headerCellStyle = {
-    backgroundColor: "#1a1a2e",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    color: "#888",
-    fontSize: "12px",
-    fontWeight: "bold",
-    height: "30px",
-  };
-
-  const baseCellStyle = {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    color: "#fff",
-    fontSize: "16px",
-    fontWeight: "bold",
-    height: "32px",
-    width: "32px",
-  };
-
-  // ---------------------------------------------------------------------------
-  // CSS-based screen visibility (avoid ifElse DOM destruction)
-  // ---------------------------------------------------------------------------
-
-  // Compute display styles for each screen - CSS changes instead of DOM swap
-  const transitionDisplay = computed(() => isTransition ? "flex" : "none");
-  const victoryDisplay = computed(() => isFinished ? "flex" : "none");
-  const gameDisplay = computed(() => {
-    const state = game.get();
-    const showGame = state.phase !== "finished" && state.viewingAs !== null;
-    return showGame ? "block" : "none";
-  });
-
-  // ---------------------------------------------------------------------------
-  // UI Components (now always rendered, visibility via CSS)
-  // ---------------------------------------------------------------------------
-
-  const transitionScreen = (
-    <div
-      style={{
-        display: transitionDisplay,
-        flexDirection: "column",
-        alignItems: "center",
-        justifyContent: "center",
-        minHeight: "60vh",
-        gap: "20px",
-        position: "absolute",
-        top: "0",
-        left: "0",
-        right: "0",
-      }}
-    >
-      <h2 style={{ fontSize: "32px", margin: "0" }}>
-        Pass device to Player {gameStatus.currentTurn}
-      </h2>
-      <p style={{ color: "#94a3b8", fontSize: "18px", margin: "0" }}>
-        Make sure the other player isn't looking!
-      </p>
-      <cf-button onClick={playerReady}>
-        I'm Player {gameStatus.currentTurn} - Ready!
-      </cf-button>
-    </div>
-  );
-
-  const victoryScreen = (
-    <div
-      style={{
-        display: victoryDisplay,
-        flexDirection: "column",
-        alignItems: "center",
-        justifyContent: "center",
-        minHeight: "60vh",
-        gap: "20px",
-        position: "absolute",
-        top: "0",
-        left: "0",
-        right: "0",
-      }}
-    >
-      <h2 style={{ fontSize: "48px", margin: "0", color: "#22c55e" }}>
-        Player {gameStatus.winner} Wins!
-      </h2>
-      <p style={{ color: "#94a3b8", fontSize: "18px", margin: "0" }}>
-        All enemy ships have been sunk!
-      </p>
-      <cf-button onClick={resetGame}>Play Again</cf-button>
-    </div>
-  );
-
-  const gameScreen = (
-    <div
-      style={{
-        display: gameDisplay,
-        position: "absolute",
-        top: "0",
-        left: "0",
-        right: "0",
-      }}
-    >
-      {/* Status bar */}
-      <div
-        style={{
-          textAlign: "center",
-          padding: "12px",
-          backgroundColor: "#1e293b",
-          borderRadius: "8px",
-          marginBottom: "20px",
-          fontSize: "18px",
-        }}
-      >
-        {gameStatus.lastMessage}
-      </div>
-
-      {/* Pass button (shown after firing) */}
-      <div
-        style={{
-          display: computed(() => gameStatus.awaitingPass ? "block" : "none"),
-          textAlign: "center",
-          padding: "16px",
-          marginBottom: "20px",
-          backgroundColor: "#1e40af",
-          borderRadius: "8px",
-        }}
-      >
-        <cf-button onClick={passDevice}>
-          Pass to Player {gameStatus.currentTurn}
-        </cf-button>
-      </div>
-
-      {/* Game boards */}
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "center",
-          gap: "40px",
-          flexWrap: "wrap",
-        }}
-      >
-        {/* My Board (left) */}
-        <div style={{ display: "inline-block" }}>
-          <h3 style={{ textAlign: "center", margin: "0 0 8px 0" }}>
-            Your Fleet
-          </h3>
-          <div style={gridContainerStyle}>
-            <div style={headerCellStyle} />
-            {COLS.map((c, i) => <div key={i} style={headerCellStyle}>{c}</div>)}
-            {ROWS.map((rowIdx) => (
-              <div
-                style={{
-                  ...headerCellStyle,
-                  gridRow: `${rowIdx + 2}`,
-                  gridColumn: "1",
-                }}
-              >
-                {rowIdx + 1}
-              </div>
-            ))}
-            {myBoardCells.map((cell) => (
-              <div
-                style={{
-                  ...baseCellStyle,
-                  gridRow: cell.gridRow,
-                  gridColumn: cell.gridCol,
-                  backgroundColor: cell.bgColor,
-                }}
-              >
-                {cell.content}
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {/* Enemy Board (right) */}
-        <div style={{ display: "inline-block" }}>
-          <h3 style={{ textAlign: "center", margin: "0 0 8px 0" }}>
-            Enemy Waters
-          </h3>
-          <div style={gridContainerStyle}>
-            <div style={headerCellStyle} />
-            {COLS.map((c, i) => <div key={i} style={headerCellStyle}>{c}</div>)}
-            {ROWS.map((rowIdx) => (
-              <div
-                style={{
-                  ...headerCellStyle,
-                  gridRow: `${rowIdx + 2}`,
-                  gridColumn: "1",
-                }}
-              >
-                {rowIdx + 1}
-              </div>
-            ))}
-            {enemyBoardCells.map((cell) => (
-              <div
-                style={{
-                  ...baseCellStyle,
-                  gridRow: cell.gridRow,
-                  gridColumn: cell.gridCol,
-                  backgroundColor: cell.bgColor,
-                  cursor: "pointer",
-                }}
-                onClick={() => fireShot.send({ row: cell.row, col: cell.col })}
-              >
-                {cell.content}
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Legend */}
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "center",
-          gap: "20px",
-          marginTop: "20px",
-          fontSize: "14px",
-          color: "#94a3b8",
-        }}
-      >
-        <span>
-          <span
-            style={{
-              display: "inline-block",
-              width: "16px",
-              height: "16px",
-              backgroundColor: "#22c55e",
-              marginRight: "4px",
-              verticalAlign: "middle",
-            }}
-          />
-          Your Ship
-        </span>
-        <span>
-          <span
-            style={{
-              display: "inline-block",
-              width: "16px",
-              height: "16px",
-              backgroundColor: "#1e3a5f",
-              marginRight: "4px",
-              verticalAlign: "middle",
-            }}
-          />
-          Unknown
-        </span>
-        <span>
-          <span
-            style={{
-              display: "inline-block",
-              width: "16px",
-              height: "16px",
-              backgroundColor: "#dc2626",
-              marginRight: "4px",
-              verticalAlign: "middle",
-              textAlign: "center",
-              color: "#fff",
-              fontSize: "12px",
-              lineHeight: "16px",
-            }}
-          >
-            X
-          </span>
-          Hit
-        </span>
-        <span>
-          <span
-            style={{
-              display: "inline-block",
-              width: "16px",
-              height: "16px",
-              backgroundColor: "#374151",
-              marginRight: "4px",
-              verticalAlign: "middle",
-              textAlign: "center",
-              color: "#fff",
-              fontSize: "12px",
-              lineHeight: "16px",
-            }}
-          >
-            O
-          </span>
-          Miss
-        </span>
-      </div>
-    </div>
-  );
-
-  // ---------------------------------------------------------------------------
-  // Main UI
-  // ---------------------------------------------------------------------------
-
-  return {
-    [NAME]: "Battleship",
-    [UI]: (
-      <div
-        style={{
-          fontFamily: "system-ui, sans-serif",
-          padding: "20px",
-          backgroundColor: "#0f172a",
-          color: "#e2e8f0",
-          minHeight: "100vh",
-          position: "relative",
-        }}
-      >
-        <h1 style={{ textAlign: "center", margin: "0 0 20px 0" }}>
-          BATTLESHIP
-        </h1>
-
-        {/* Screen container - relative positioning for absolute children */}
-        <div style={{ position: "relative", minHeight: "70vh" }}>
-          {victoryScreen}
-          {transitionScreen}
-          {gameScreen}
-        </div>
-
-        {/* Reset button (always visible) */}
-        <div style={{ textAlign: "center", marginTop: "30px" }}>
-          <cf-button onClick={resetGame}>Reset Game</cf-button>
-        </div>
-      </div>
+/** A fixed-fleet match with a separate reveal and handoff on each turn. */
+export default pattern((s: PatternState<Match>) => {
+  const playerReady = ready(s);
+  const passDevice = pass(s);
+  const resetGame = reset(s);
+  const fireShot = fire(s);
+  const viewer = s.awaitingPass ? (s.currentTurn === 1 ? 2 : 1) : s.currentTurn;
+  const playing = !s.hidden && !s.finished;
+  const own = s.squares.filter(() => playing).map((sq) => ({
+    label: sq.label,
+    content: mark(viewer === 1 ? sq.shot1 : sq.shot2),
+    style: tileStyle(
+      viewer === 1 ? sq.shot1 : sq.shot2,
+      (viewer === 1 ? sq.first : sq.second) !== "",
     ),
-    game,
-    fireShot,
-    passDevice,
+  }));
+  const enemy = s.squares.filter(() => playing).map((sq) => ({
+    label: sq.label,
+    row: sq.row,
+    col: sq.col,
+    content: mark(viewer === 1 ? sq.shot2 : sq.shot1),
+    style: tileStyle(viewer === 1 ? sq.shot2 : sq.shot1, false),
+  }));
+  const prompt = `I'm Player ${s.currentTurn} - Ready!`;
+  const victory = `Player ${s.currentTurn} Wins!`;
+  const passLabel = `Pass to Player ${s.currentTurn}`;
+  const axis = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const columns = s.squares.filter((sq) => playing && sq.row === 0);
+  const rows = s.squares.filter((sq) => playing && sq.col === 0);
+  const grid =
+    "display:grid;grid-template-columns:1.5rem repeat(10,minmax(0,1fr));gap:2px";
+  const transitionStyle = `display:${
+    s.hidden ? "flex" : "none"
+  };flex-direction:column`;
+  const victoryStyle = `display:${
+    s.finished ? "flex" : "none"
+  };flex-direction:column`;
+  const gameStyle = `display:${playing ? "block" : "none"}`;
+  const passStyle = `display:${
+    s.awaitingPass ? "block" : "none"
+  };background-color:#1e40af;padding:16px`;
+  return {
+    name: "Battleship",
     playerReady,
+    passDevice,
     resetGame,
+    fireShot,
+    currentTurn: s.currentTurn,
+    viewingAs: s.hidden ? undefined : viewer,
+    winner: s.finished ? s.currentTurn : undefined,
+    phase: s.finished ? "finished" : "playing",
+    awaitingPass: s.awaitingPass,
+    lastMessage: s.lastMessage,
+    shots1: axis.map((row) =>
+      s.squares.length === 0
+        ? axis.map(() => "empty")
+        : s.squares.slice(row * 10, row * 10 + 10).map((sq) => sq.shot1)
+    ),
+    shots2: axis.map((row) =>
+      s.squares.length === 0
+        ? axis.map(() => "empty")
+        : s.squares.slice(row * 10, row * 10 + 10).map((sq) => sq.shot2)
+    ),
+    own,
+    enemy,
+    prompt,
+    victory,
+    passLabel,
+    transitionStyle,
+    victoryStyle,
+    gameStyle,
+    passStyle,
+    [UI]: (
+      <section style="font-family:system-ui;color:#e2e8f0;background-color:#0f172a;text-align:center;padding:20px">
+        <h1>BATTLESHIP</h1>
+        <div style={transitionStyle}>
+          {s.hidden && (
+            <div>
+              <h2>Pass device to Player {s.currentTurn}</h2>
+              <p>Make sure the other player isn't looking!</p>
+              <button
+                type="button"
+                onClick={() => playerReady({})}
+              >
+                {prompt}
+              </button>
+            </div>
+          )}
+        </div>
+        <div style={victoryStyle}>
+          {s.finished && (
+            <div>
+              <h2>{victory}</h2>
+              <p>All enemy ships have been sunk!</p>
+              <button
+                type="button"
+                onClick={() => resetGame({})}
+              >
+                Play Again
+              </button>
+            </div>
+          )}
+        </div>
+        <div style={gameStyle}>
+          {playing && (
+            <div>
+              <p role="status">{s.lastMessage}</p>
+              <div style={passStyle}>
+                {s.awaitingPass && (
+                  <button
+                    type="button"
+                    onClick={() => passDevice({})}
+                  >
+                    {passLabel}
+                  </button>
+                )}
+              </div>
+              <div style="display:flex;gap:2rem;flex-wrap:wrap;justify-content:center">
+                <div style="width:100%;max-width:24rem">
+                  <h3>Your Fleet</h3>
+                  <div style={grid}>
+                    <span />
+                    {columns.map((sq) => <span>{sq.label.slice(0, 1)}</span>)}
+                    {rows.map((sq) => (
+                      <span style={`grid-column:1;grid-row:${sq.row + 2}`}>
+                        {sq.row + 1}
+                      </span>
+                    ))}
+                    {own.map((cell) => (
+                      <span title={cell.label} style={cell.style}>
+                        {cell.content}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div style="width:100%;max-width:24rem">
+                  <h3>Enemy Waters</h3>
+                  <div style={grid}>
+                    <span />
+                    {columns.map((sq) => <span>{sq.label.slice(0, 1)}</span>)}
+                    {rows.map((sq) => (
+                      <span style={`grid-column:1;grid-row:${sq.row + 2}`}>
+                        {sq.row + 1}
+                      </span>
+                    ))}
+                    {enemy.map((cell) => (
+                      <button
+                        type="button"
+                        aria-label={cell.label}
+                        title={cell.label}
+                        style={cell.style}
+                        disabled={s.awaitingPass || cell.content !== ""}
+                        onClick={() =>
+                          fireShot({ row: cell.row, col: cell.col })}
+                      >
+                        {cell.content}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+              <p>
+                <span style="color:#22c55e">■ Your Ship</span>{" "}
+                · Unknown · X Hit · O Miss
+              </p>
+            </div>
+          )}
+        </div>
+        <button type="button" onClick={() => resetGame({})}>Reset Game</button>
+      </section>
+    ),
   };
 });

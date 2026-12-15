@@ -1,7 +1,6 @@
 import { expect } from "@std/expect";
 import { parse as parseJsonc } from "@std/jsonc";
 import { dirname, fromFileUrl } from "@std/path";
-import { DOC_DEMOS } from "../check-verb-session-sync.ts";
 import { namedBenchmarkFiles } from "../check-bench-workflow.ts";
 import { CAUSE_ASSIGNMENT_PARTS } from "../check-cause-assignments.ts";
 import { matchesPatternFilter } from "../pattern-files.ts";
@@ -151,9 +150,8 @@ describe("the repository's gate suites", () => {
     ]);
     // A `**` segment stands for any run of directories, so every
     // package's integration tree reaches the gate reading them.
-    expect(reached("runtime/cli/integration/verb-session-demo.sh")).toEqual([
+    expect(reached("runtime/runner/integration/example.ts")).toEqual([
       "check-no-waitfor",
-      "check-verb-session-sync",
     ]);
     expect(reached("base/static/assets/types/dom.d.ts")).toEqual([
       "check-cfc-types",
@@ -312,12 +310,6 @@ describe("the repository's gate suites", () => {
       } ${at}`;
     const found: string[] = [];
     const declared: string[] = [];
-    for (const { doc, demo } of DOC_DEMOS) {
-      for (const at of [doc, demo]) {
-        found.push(reachedBy("check-verb-session-sync", at));
-        declared.push(`check-verb-session-sync runs for ${at}`);
-      }
-    }
     for (const file of namedBenchmarkFiles()) {
       found.push(reachedBy("check-bench-workflow", file));
       declared.push(`check-bench-workflow runs for ${file}`);

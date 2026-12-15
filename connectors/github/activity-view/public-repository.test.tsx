@@ -15,7 +15,7 @@ import {
   hasText,
   propValue,
   textContent,
-} from "../../../patterns/tools/test-support/vnode-helpers.ts";
+} from "../../vnode-helpers.ts";
 import GithubActivity from "./main.tsx";
 
 export const fetchMocks = [

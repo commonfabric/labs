@@ -4,7 +4,7 @@ import {
   propsOf,
   readValue,
   textContent,
-} from "../../../patterns/tools/test-support/vnode-helpers.ts";
+} from "../../vnode-helpers.ts";
 import {
   RAW_CELL_LOADING_TEXT,
   RAW_SESSION_LOADING_TEXT,

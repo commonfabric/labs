@@ -98,8 +98,8 @@ const TEST_FILE = DENO_TEST_FILE;
  */
 export async function candidateSurfaces(root: string): Promise<string[]> {
   return (await repositoryFiles(root)).filter((file) =>
-    TEST_FILE.test(file) ||
-    (file.endsWith(".sh") && path.dirname(file).endsWith("/integration"))
+    !file.startsWith("patterns-legacy/") && (TEST_FILE.test(file) ||
+      (file.endsWith(".sh") && path.dirname(file).endsWith("/integration")))
   );
 }
 
@@ -111,7 +111,7 @@ export async function candidateSurfaces(root: string): Promise<string[]> {
  */
 const NOT_A_TEST_SURFACE: ReadonlyArray<{ path: string; reason: string }> = [
   {
-    path: "runtime/core/cf-row/tests/fixtures/",
+    path: "runtime/core/cf/tests/fixtures/",
     reason: "pattern test modules run by the native CLI tests",
   },
   {
@@ -161,26 +161,6 @@ const NOT_A_TEST_SURFACE: ReadonlyArray<{ path: string; reason: string }> = [
   {
     path: "runtime/deno-web-test/test/timeout-project/hang.test.ts",
     reason: "a project the harness runs to prove it reports a wedged test",
-  },
-  {
-    path: "runtime/cli/test/fixtures/",
-    reason: "pattern tests the CLI's own tests hand to `cf test`, to check " +
-      "what it reports for each",
-  },
-  {
-    path: "runtime/cli/integration/bulk-ops-demo.sh",
-    reason: "a tour of the bulk commands, quoted by the documentation the " +
-      "verb-session gate holds to it rather than run as a test",
-  },
-  {
-    path: "runtime/cli/integration/read-write-demo.sh",
-    reason: "a tour of the read and write commands, quoted by the " +
-      "documentation the verb-session gate holds to it",
-  },
-  {
-    path: "runtime/cli/integration/verb-session-demo.sh",
-    reason: "the walkthrough the verb-session gate holds the documentation " +
-      "to, read rather than run",
   },
 ];
 

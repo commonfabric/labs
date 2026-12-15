@@ -459,13 +459,6 @@ const exclusions: readonly Exclusion[] = [
       "hold together.",
   },
   {
-    member: "runtime/cli",
-    kind: "source",
-    reason: "The command line's real coverage comes from the integration " +
-      "script rather than from these tests, so a gate on them would fail " +
-      "a change whose lines only the integration script runs.",
-  },
-  {
     member: "runtime/deno-web-test",
     kind: "source",
     reason: "Its tests drive the browser harness end to end.",

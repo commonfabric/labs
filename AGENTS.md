@@ -26,8 +26,8 @@ production import that runs against either order, and
 `deno task check-package-cycles` fails when two packages import each other.
 
 Inside `runtime/`, the packages stack further. `runner` and `memory` are at the
-bottom. `piece`, `html`, and `navigation` come next, then `cf-harness`, `cli`,
-`fuse`, and `state-inspector`, then `toolshed`, `shell`, `lib-shell`, and
+bottom. `piece`, `html`, and `navigation` come next, then `cf-harness`, `fuse`,
+and `state-inspector`, then `toolshed`, `shell`, `lib-shell`, and
 `runtime-client`, and `ui` is at the top. A package imports from its own level
 or a lower one. The other packages in `runtime/`, such as test support and the
 agent runner, sit outside that stack. No check enforces this order, and some
@@ -100,11 +100,12 @@ comments a pull request collects.
 
 ### Running the CLI
 
-The `cf` CLI runs from source through `bin/cf`, which `deno task install-cf`
-puts on PATH once per machine, and `skills/cf/SKILL.md` covers invoking it.
-`deno task cf …` runs the same CLI from any directory inside the checkout and
-needs nothing on PATH, so use it in a shell where `cf` is not found. Only
-`bin/cf` answers `cf which`, which reports the checkout a `cf` would run.
+The Rust CLI in `runtime/core/cf/` runs through `bin/cf`, which
+`deno task install-cf` puts on PATH once per machine, and `skills/cf/SKILL.md`
+covers invoking it. `deno task cf …` runs the same CLI from any directory inside
+the checkout and needs nothing on PATH, so use it in a shell where `cf` is not
+found. Only `bin/cf` answers `cf which`, which reports the checkout a `cf` would
+run.
 
 ### Test-reporting key
 
@@ -115,8 +116,9 @@ worth running once your user contributes regularly
 
 ### Pattern Development
 
-If you are developing patterns, use the `pattern-dev` skill at
-`skills/pattern-dev/SKILL.md`. `docs/common/README.md` indexes the pattern
+The compiled patterns live in `patterns/`. Keep `patterns-legacy/` read-only as
+a porting reference. If you are developing patterns, use the `pattern-dev` skill
+at `skills/pattern-dev/SKILL.md`. `docs/common/README.md` indexes the pattern
 documentation. When authoring or reviewing a skill itself, read
 `docs/development/skill-authoring.md` and `docs/development/skill-audit.md`. For
 reading or changing Topics on Estuary, use `skills/topics/SKILL.md`.
@@ -190,12 +192,12 @@ On macOS, a command that can launch a browser needs unsandboxed execution. Your
 harness reports whether your session is sandboxed: if it is, request unsandboxed
 execution rather than trying the command there first. The browser-launching
 commands are the root `deno task test`; the unfiltered root
-`deno task integration`; unfiltered integration runs for `shell`, `patterns`, or
-`patterns-reload`; `deno task demo`; `deno task test-gap` when what it chose
-includes browser tests; `deno-web-test`; and focused or filtered tests whose
-setup launches Chrome through Astral or `ShellIntegration`. Deno's `-A` flag
-does not escape the outer sandbox, and a browser startup failure caused by that
-sandbox is not test evidence. The complete rule is in
+`deno task integration`; unfiltered integration runs for `shell`;
+`deno task demo`; `deno task test-gap` when what it chose includes browser
+tests; `deno-web-test`; and focused or filtered tests whose setup launches
+Chrome through Astral or `ShellIntegration`. Deno's `-A` flag does not escape
+the outer sandbox, and a browser startup failure caused by that sandbox is not
+test evidence. The complete rule is in
 [`docs/development/TESTING.md`](docs/development/TESTING.md#browser-tests-in-agent-sandboxes).
 
 #### Starting Chrome without the launcher
@@ -217,8 +219,10 @@ pull request will not run; prefer it to choosing tests by hand
 (`docs/development/TESTING.md`, "Running what a pull request leaves out"). The
 type check is its own step: a package's `test` task runs its tests, and whatever
 those happen to type-check on the way is no substitute for checking the
-workspace. Patterns are the exception `deno task check` does not own:
-`deno task cfcheck` is the authoritative pattern type-check.
+workspace. The workspace check uses the pattern language JSX declarations for
+`patterns/`. Run `deno task check-row-patterns` for native verification and
+`bin/cf test patterns/` for the pattern tests. `deno task cfcheck` covers
+connector sources.
 
 A pull request's `ci:` label changes how much its continuous integration runs
 ([details](docs/development/test-selection.md#how-continuous-integration-runs-the-lanes)).
@@ -286,8 +290,6 @@ leaves out; read it when one fails, or before adding a check exemption.
 - `check-address-examples` — a written cell address the reference parser refuses
 - `check-cfc-correspondence` — the runtime's CFC claims against the committed
   specification snapshot
-- `check-verb-session-sync` — a command in the verb-session documents that its
-  demo script does not back
 - `check-single-copy-deps`, `check-unused-deps`, `check-deno-pins` — dependency
   declarations
 - `check-package-cycles` — two packages that import each other
@@ -295,8 +297,7 @@ leaves out; read it when one fails, or before adding a check exemption.
   layer, or from a pattern to a later category
 - `check-completion-slots` — a `cf` option or positional nobody decided about
   completing
-- `check-command-docs` — a `cf` command or shuttle verb that no live document
-  describes
+- `check-command-docs` — a public `cf` command missing help or a manual entry
 - `check-local-program` — a program built from local files without
   `resolveLocalProgram`
 - `check-baselines-append-only` — a pattern baseline deleted rather than added

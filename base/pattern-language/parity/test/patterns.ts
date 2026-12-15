@@ -5,8 +5,8 @@ import { join } from "@std/path";
 import { run } from "./native.ts";
 
 const core = new URL("../../../../runtime/core/", import.meta.url);
-const fixtures = new URL("cf-row/tests/fixtures/parity/", core);
-const rewrites = new URL("../../patterns-row/", core);
+const fixtures = new URL("cf/tests/fixtures/parity/", core);
+const rewrites = new URL("../../patterns/", core);
 
 /** Reads the current checkout so a change to a rewrite reaches its tests. */
 function source(file: string) {
@@ -66,7 +66,7 @@ export async function patternTests() {
       "--quiet",
       "--locked",
       "--bin",
-      "cf-row",
+      "cf",
       "--",
       "test",
       "--json",

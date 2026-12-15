@@ -953,7 +953,7 @@ async fn bound_root_counter_releases_the_current_value_after_rebind_and_restart(
         "main.tsx",
         &[(
             "main.tsx",
-            include_str!("../../../../patterns-row/examples/counter/main.tsx"),
+            include_str!("../../../../patterns/examples/counter/main.tsx"),
         )],
         |lock| [(input(lock), Value::Number(0))].into(),
     )
@@ -1005,7 +1005,7 @@ async fn fresh_root_lunch_poll() {
         "main.tsx",
         &[(
             "main.tsx",
-            include_str!("../../../../patterns-row/apps/lunch-poll/main.tsx"),
+            include_str!("../../../../patterns/apps/lunch-poll/main.tsx"),
         )],
     )
     .await;
@@ -1015,23 +1015,23 @@ fn fabrichat_modules() -> &'static [(&'static str, &'static str)] {
     &[
         (
             "fabrichat/main.tsx",
-            include_str!("../../../../patterns-row/system/fabrichat/main.tsx"),
+            include_str!("../../../../patterns/system/fabrichat/main.tsx"),
         ),
         (
             "fabrichat/logic.ts",
-            include_str!("../../../../patterns-row/system/fabrichat/logic.ts"),
+            include_str!("../../../../patterns/system/fabrichat/logic.ts"),
         ),
         (
             "fabrifile/main.tsx",
-            include_str!("../../../../patterns-row/system/fabrifile/main.tsx"),
+            include_str!("../../../../patterns/system/fabrifile/main.tsx"),
         ),
         (
             "fabrichat/rows.tsx",
-            include_str!("../../../../patterns-row/system/fabrichat/rows.tsx"),
+            include_str!("../../../../patterns/system/fabrichat/rows.tsx"),
         ),
         (
             "fabrichat/pieces.tsx",
-            include_str!("../../../../patterns-row/system/fabrichat/pieces.tsx"),
+            include_str!("../../../../patterns/system/fabrichat/pieces.tsx"),
         ),
     ]
 }
@@ -1075,7 +1075,7 @@ async fn fresh_root_topics() {
         "ui.tsx",
         &[(
             "ui.tsx",
-            include_str!("../../../../patterns-row/apps/topics/ui.tsx"),
+            include_str!("../../../../patterns/apps/topics/ui.tsx"),
         )],
     )
     .await;
@@ -1087,7 +1087,7 @@ async fn fresh_root_shared_note() {
         "main.tsx",
         &[(
             "main.tsx",
-            include_str!("../../../../patterns-row/apps/shared-note/main.tsx"),
+            include_str!("../../../../patterns/apps/shared-note/main.tsx"),
         )],
     )
     .await;
@@ -1337,14 +1337,14 @@ async fn rootless_directory_releases_explicit_browser_instances() {
             "Topics",
             &[(
                 "main.tsx",
-                include_str!("../../../../patterns-row/apps/topics/ui.tsx"),
+                include_str!("../../../../patterns/apps/topics/ui.tsx"),
             )],
         ),
         (
             "LunchPoll",
             &[(
                 "main.tsx",
-                include_str!("../../../../patterns-row/apps/lunch-poll/main.tsx"),
+                include_str!("../../../../patterns/apps/lunch-poll/main.tsx"),
             )],
         ),
         ("FabriChat", fabrichat_modules()),
@@ -2141,9 +2141,9 @@ async fn sender_annotated_home_releases_offline_offers_and_spaces_only_to_the_bo
     use commonfabric_core_compiler::PlanLock;
     use commonfabric_core_store::binding::Store;
 
-    let source = include_str!("../../../../patterns-row/system/home-protocols/main.tsx");
+    let source = include_str!("../../../../patterns/system/home-protocols/main.tsx");
     let source=source.replace("const deliverOffer = handler<\n  { targetSpace: string; invitationId: string; note: string },","import type {AdmitsSender} from '@commonfabric/pattern-language';\nconst deliverOffer = handler<\n  AdmitsSender<{ targetSpace: string; invitationId: string; note: string }>,");
-    let shipped = include_bytes!("../../../../patterns-row/system/home-protocols/root.lock");
+    let shipped = include_bytes!("../../../../patterns/system/home-protocols/root.lock");
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
@@ -2351,7 +2351,7 @@ async fn t_conn_13_one_form() {
         cmd.arg("--compile-mode")
             .arg("in-process")
             .arg(&file)
-            .env_remove("CF_ROW_SIGNING_SEED_FILE");
+            .env_remove("CF_SIGNING_SEED_FILE");
         cmd
     };
     for field in [
@@ -2382,10 +2382,10 @@ async fn t_conn_13_one_form() {
     fs::write(&file, config.to_string()).unwrap();
     let out = command().output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("CF_ROW_SIGNING_SEED_FILE"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CF_SIGNING_SEED_FILE"));
     let mut child = Process(
         command()
-            .env("CF_ROW_SIGNING_SEED_FILE", seed)
+            .env("CF_SIGNING_SEED_FILE", seed)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -2617,7 +2617,7 @@ impl Binary {
         let mut child = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
             .args(["--compile-mode", "in-process"])
             .arg(file)
-            .env("CF_ROW_SIGNING_SEED_FILE", seed)
+            .env("CF_SIGNING_SEED_FILE", seed)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();

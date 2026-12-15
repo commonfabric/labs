@@ -1,44 +1,38 @@
+// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
+
+/** Trusted Disclaimer Ack Surface with a signed action for each protected write. */
+
 import {
-  computed,
+  type Default,
   handler,
-  NAME,
   pattern,
-  Stream,
+  type PatternState,
   type TrustedActionWriteWithIntegrity,
   UI,
-  type VNode,
-  Writable,
-} from "commonfabric";
+  type Verb,
+} from "@commonfabric/pattern-language";
 
+import type { Click } from "./click.ts";
+
+/** Identity of the reviewed surface. */
 export const TRUSTED_DISCLAIMER_ACK_SURFACE = "TrustedDisclaimerAckSurface";
+
+/** Evidence that the disclosure was rendered. */
 export const TRUSTED_DISCLAIMER_RENDERED_EVIDENCE =
   "TrustedDisclaimerRenderedEvidence";
 
+/** Action signed for `acknowledgeDisclaimer`. */
 const ACKNOWLEDGE_DISCLAIMER_ACTION = "TrustedAcknowledgeDisclaimer";
 
-export const acknowledgeTrustedDisclaimer = handler<
-  void,
-  {
-    disclaimerText: Writable<string>;
-    acknowledgedDisclaimer: Writable<string>;
-  }
->((_, { disclaimerText, acknowledgedDisclaimer }) => {
-  const disclaimer = disclaimerText.get().trim();
-  acknowledgedDisclaimer.set(
-    disclaimer ? `Acknowledged trusted disclaimer: ${disclaimer}` : "",
-  );
-});
+/** Inputs and stored results for Trusted Disclaimer Ack Surface. */
+export type TrustedDisclaimerAckSurfaceInput = {
+  /** Disclaimer text shown for review. */
+  disclaimerText: Default<string, "">;
 
-export interface TrustedDisclaimerAckSurfaceInput {
-  disclaimerText: Writable<string>;
-  acknowledgedDisclaimer: Writable<string>;
-}
-
-export interface TrustedDisclaimerAckSurfaceOutput {
-  [NAME]: string;
-  [UI]: VNode;
+  /** Snapshot committed by `acknowledgeDisclaimer`. */
   acknowledgedDisclaimer: TrustedActionWriteWithIntegrity<
-    string,
+    Default<string, "">,
     typeof acknowledgeTrustedDisclaimer,
     typeof ACKNOWLEDGE_DISCLAIMER_ACTION,
     typeof TRUSTED_DISCLAIMER_ACK_SURFACE,
@@ -47,57 +41,52 @@ export interface TrustedDisclaimerAckSurfaceOutput {
       typeof TRUSTED_DISCLAIMER_RENDERED_EVIDENCE,
     ]
   >;
-  acknowledgeDisclaimer: Stream<void>;
-}
+};
 
-export const TrustedDisclaimerAckSurface = pattern<
-  TrustedDisclaimerAckSurfaceInput,
-  TrustedDisclaimerAckSurfaceOutput
->(({ disclaimerText, acknowledgedDisclaimer }) => {
-  const acknowledgeDisclaimer = acknowledgeTrustedDisclaimer({
-    disclaimerText,
-    acknowledgedDisclaimer,
-  });
-
-  return {
-    [NAME]: computed(() => "Trusted Disclaimer Ack Surface"),
-    [UI]: (
-      <cf-card
-        id="trusted-disclaimer-ack-surface"
-        data-ui-pattern={TRUSTED_DISCLAIMER_ACK_SURFACE}
-        data-ui-event-integrity={`${TRUSTED_DISCLAIMER_ACK_SURFACE} ${TRUSTED_DISCLAIMER_RENDERED_EVIDENCE}`}
-      >
-        <cf-vstack slot="content" gap="3">
-          <cf-heading level={3}>Trusted disclaimer acknowledgment</cf-heading>
-          <cf-card data-ui-disclosure-kind="trusted-disclaimer-ack-disclosure">
-            <cf-vstack slot="content" gap="1">
-              <cf-label>
-                The trusted disclaimer must be rendered before acknowledgement.
-              </cf-label>
-            </cf-vstack>
-          </cf-card>
-          <cf-label id="trusted-disclaimer-rendered">
-            {TRUSTED_DISCLAIMER_RENDERED_EVIDENCE}
-          </cf-label>
-          <cf-label>{disclaimerText}</cf-label>
-          <cf-button
-            data-ui-action={ACKNOWLEDGE_DISCLAIMER_ACTION}
-            onClick={acknowledgeDisclaimer}
-          >
-            Acknowledge disclaimer
-          </cf-button>
-          <cf-card>
-            <cf-vstack slot="content" gap="2">
-              <cf-label>Acknowledgement result</cf-label>
-              <div id="trusted-disclaimer-acknowledged">
-                {acknowledgedDisclaimer}
-              </div>
-            </cf-vstack>
-          </cf-card>
-        </cf-vstack>
-      </cf-card>
-    ),
-    acknowledgedDisclaimer,
-    acknowledgeDisclaimer,
-  };
+/** Records the disclaimer covered by the rendered evidence. */
+export const acknowledgeTrustedDisclaimer: (
+  state: TrustedDisclaimerAckSurfaceInput,
+) => Verb<Click> = handler<Click, TrustedDisclaimerAckSurfaceInput>((_, s) => {
+  const disclaimer = s.disclaimerText.trim();
+  s.acknowledgedDisclaimer = disclaimer !== ""
+    ? `Acknowledged trusted disclaimer: ${disclaimer}`
+    : "";
 });
+
+/** Renders the disclosure and controls for Trusted Disclaimer Ack Surface. */
+export const TrustedDisclaimerAckSurface = pattern((
+  s: PatternState<TrustedDisclaimerAckSurfaceInput>,
+) => ({
+  name: "Trusted Disclaimer Ack Surface",
+  acknowledgeDisclaimer: acknowledgeTrustedDisclaimer(s),
+  acknowledgedDisclaimer: s.acknowledgedDisclaimer,
+  [UI]: (
+    <cf-card id="trusted-disclaimer-ack-surface">
+      <cf-vstack slot="content" gap="3">
+        <h3>Trusted disclaimer acknowledgment</h3>
+        <cf-card className="trusted-disclaimer-ack-disclosure">
+          <cf-vstack slot="content" gap="1">
+            <span>
+              The trusted disclaimer must be rendered before acknowledgment.
+            </span>
+          </cf-vstack>
+        </cf-card>
+        <span id="trusted-disclaimer-rendered">
+          {TRUSTED_DISCLAIMER_RENDERED_EVIDENCE}
+        </span>
+        <span>{s.disclaimerText}</span>
+        <cf-button onClick={acknowledgeTrustedDisclaimer(s)}>
+          Acknowledge disclaimer
+        </cf-button>
+        <cf-card>
+          <cf-vstack slot="content" gap="2">
+            <span>Acknowledgment result</span>
+            <div id="trusted-disclaimer-acknowledged">
+              {s.acknowledgedDisclaimer}
+            </div>
+          </cf-vstack>
+        </cf-card>
+      </cf-vstack>
+    </cf-card>
+  ),
+}));

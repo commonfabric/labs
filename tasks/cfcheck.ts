@@ -17,7 +17,7 @@ import {
   type Environment,
   FragmentWriter,
 } from "@commonfabric/test-support/records";
-import { createRuntime } from "../runtime/cli/lib/dev.ts";
+import { createRuntime } from "./connector-tests/runtime.ts";
 import { selectionFor, USAGE } from "./cfcheck-lib.ts";
 import { collectAllPatternFiles, REPO_ROOT } from "./pattern-files.ts";
 import { type CommandOutput, emit } from "./command-output.ts";

@@ -22,7 +22,6 @@ import {
 } from "@commonfabric/test-support/records";
 import type { CapabilityId } from "./ci-capabilities.ts";
 import { loadBinarySuites } from "./test-topology/binaries.ts";
-import { loadCliSuites } from "./test-topology/cli.ts";
 import { coverageGateSuite } from "./test-topology/coverage-gates.ts";
 import { loadGateSuites } from "./test-topology/gates.ts";
 import { loadPackageIntegrationSuites } from "./test-topology/package-integration.ts";
@@ -61,7 +60,6 @@ export async function loadTopology(
     ...await loadUnitSuites(root, RUNS_WHOLE),
     ...await loadPatternSuites(root),
     ...await loadPackageIntegrationSuites(root),
-    ...await loadCliSuites(root),
     ...loadBinarySuites(),
   ];
   // Built from the measured sets the suites above declare.

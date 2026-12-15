@@ -53,10 +53,15 @@
  * `root` is the repository to scan, and defaults to the one holding this file.
  */
 
+import { exists } from "@std/fs/exists";
 import { walk } from "@std/fs/walk";
 import { parse as parseJsonc } from "@std/jsonc";
 import { dirname, fromFileUrl, relative, resolve } from "@std/path";
-import { packageDirOf, withoutPackageParent } from "./package-layout.ts";
+import {
+  packageDirOf,
+  ROW_PATTERNS_DIR,
+  withoutPackageParent,
+} from "./package-layout.ts";
 import { gitLsFiles } from "./repository-files.ts";
 import { runOnRoot } from "./root-argument.ts";
 
@@ -246,6 +251,13 @@ export async function readWorkspace(root: string): Promise<Workspace> {
       }
       break;
     }
+  }
+  // Compiled patterns are a source package without a Deno manifest.
+  if (
+    !members.includes(ROW_PATTERNS_DIR) &&
+    await exists(resolve(root, ROW_PATTERNS_DIR))
+  ) {
+    members.push(ROW_PATTERNS_DIR);
   }
   return { members, names };
 }

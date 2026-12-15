@@ -48,7 +48,7 @@ impl Server {
         installed::synthetic(data, 1, &fixture::fixture());
         let mut child = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
             .arg(file)
-            .env("CF_ROW_SIGNING_SEED_FILE", signer)
+            .env("CF_SIGNING_SEED_FILE", signer)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();

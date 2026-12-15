@@ -55,7 +55,7 @@ export interface Violation {
 /** The category of a pattern file, or undefined for a path in none. */
 function categoryOf(path: string): number | undefined {
   const [top, category] = path.split("/");
-  if (top !== "patterns" && top !== ROW_PATTERNS_DIR) return undefined;
+  if (top !== ROW_PATTERNS_DIR) return undefined;
   const index = PATTERN_CATEGORIES.findIndex((name) => name === category);
   return index === -1 ? undefined : index;
 }
@@ -83,10 +83,7 @@ export async function findViolations(root: string): Promise<Violation[]> {
     if (layerOf(edge.from) < layerOf(edge.to)) violations.push(edge);
   }
   for (
-    const path of await productionPaths(root, {
-      ...workspace,
-      members: [...workspace.members, ROW_PATTERNS_DIR],
-    })
+    const path of await productionPaths(root, workspace)
   ) {
     const from = categoryOf(path);
     if (from === undefined) continue;

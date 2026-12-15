@@ -50,7 +50,7 @@ impl Server {
         fs::write(dir.path().join("server.json"), config.to_string()).unwrap();
         let child = Command::new(SERVER)
             .current_dir(dir.path())
-            .env("CF_ROW_SIGNING_SEED_FILE", "seed")
+            .env("CF_SIGNING_SEED_FILE", "seed")
             .args([
                 "--dev-origin",
                 "https://other.example",
@@ -210,7 +210,7 @@ fn rejects_invalid_cli_and_file_origins_before_opening_the_server() {
         fs::write(dir.path().join("server.json"), config.to_string()).unwrap();
         let output = Command::new(SERVER)
             .current_dir(dir.path())
-            .env("CF_ROW_SIGNING_SEED_FILE", "seed")
+            .env("CF_SIGNING_SEED_FILE", "seed")
             .args(["--dev-origin", cli, "server.json"])
             .output()
             .unwrap();
@@ -235,7 +235,7 @@ fn configured_origins_still_require_a_loopback_listener_for_development() {
     fs::write(dir.path().join("server.json"), config.to_string()).unwrap();
     let output = Command::new(SERVER)
         .current_dir(dir.path())
-        .env("CF_ROW_SIGNING_SEED_FILE", "seed")
+        .env("CF_SIGNING_SEED_FILE", "seed")
         .arg("server.json")
         .output()
         .unwrap();

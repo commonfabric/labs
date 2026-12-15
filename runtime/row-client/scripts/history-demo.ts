@@ -170,7 +170,7 @@ li{display:block;padding:12px;border-bottom:1px solid #edf0f0}li:before{counter-
           await reader.close();
         }
       },
-      { CF_ROW_SIGNING_SEED_FILE: join(dir, "seed") },
+      { CF_SIGNING_SEED_FILE: join(dir, "seed") },
     );
   } finally {
     await Deno.remove(dir, { recursive: true });

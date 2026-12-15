@@ -38,7 +38,7 @@ import { basename } from "@std/path/basename";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { resolveLocalProgram } from "@commonfabric/runner/local-program.deno";
 import { FragmentWriter } from "@commonfabric/test-support/records";
-import { createRuntime } from "../runtime/cli/lib/dev.ts";
+import { createRuntime } from "./connector-tests/runtime.ts";
 import {
   baselineKeysByPattern,
   BASELINES_DIR,

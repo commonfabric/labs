@@ -1,0 +1,1149 @@
+//! Exercises the native test command without a deployment or client identity.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::{fs, path::Path, process::Command};
+
+use commonfabric_core_store::{binding::Store, log};
+use serde_json::Value;
+use tempfile::TempDir;
+
+const TEST: &str = include_str!("../../compiler/tests/fixtures/pattern-test/main.test.ts");
+const PATTERN: &str = include_str!("../../compiler/tests/fixtures/pattern-test/main.tsx");
+
+fn fixture() -> TempDir {
+    scenario(PATTERN, TEST)
+}
+
+fn run(dir: &Path, args: &[&str], code: i32) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_cf"))
+        .current_dir(dir)
+        // A regular file as the temp root makes even short-lived stores fail.
+        .env("TMPDIR", dir.join("main.tsx"))
+        .env_remove("HOME")
+        .env_remove("CF_JOURNAL")
+        .env("CF_SERVER", "invalid")
+        .arg("test")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn prints_the_default_seed_without_a_writable_temp_directory() {
+    let dir = fixture();
+    let output = run(dir.path(), &["main.test.ts"], 0);
+    assert_eq!(output, "seed 0\nPASS a vote is counted once\n");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn a_directory_runs_both_test_extensions_in_name_order() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("another.test.tsx"),
+        TEST.replace("a vote is counted once", "another vote"),
+    )
+    .unwrap();
+    let nested = dir.path().join("nested");
+    fs::create_dir_all(nested.join("empty")).unwrap();
+    fs::write(nested.join("main.tsx"), PATTERN).unwrap();
+    fs::write(
+        nested.join("main.test.ts"),
+        TEST.replace("a vote is counted once", "nested vote"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.path(), nested.join("cycle")).unwrap();
+    let output = run(dir.path(), &["."], 0);
+    assert_eq!(
+        output,
+        "seed 0\nPASS another vote\nPASS a vote is counted once\nPASS nested vote\n"
+    );
+}
+
+#[test]
+fn reports_the_failed_step_and_continues_with_the_next_file() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("mismatch.test.tsx"),
+        TEST.replace("votes: 1", "votes: 2"),
+    )
+    .unwrap();
+    let output = run(
+        dir.path(),
+        &["--seed", "42", "mismatch.test.tsx", "main.test.ts"],
+        1,
+    );
+    assert!(output.contains("seed 42\nFAIL a vote is counted once\n"));
+    assert!(output.contains(
+        r#"mismatch.test.tsx:17:5 ada.sees(tasting.tally, [{ name: "plum", votes: 2 }])"#
+    ));
+    assert!(output.contains("[0].votes: stated 2, read 1\nPASS a vote is counted once"));
+}
+
+#[test]
+fn json_reports_the_failure_and_keeps_distinct_stores_for_both_files() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("mismatch.test.ts"),
+        TEST.replace("votes: 1", "votes: 2"),
+    )
+    .unwrap();
+    let args = [
+        "--json",
+        "--store-dir",
+        "kept",
+        "main.test.ts",
+        "mismatch.test.ts",
+    ];
+    let report: Value = serde_json::from_str(&run(dir.path(), &args, 1)).unwrap();
+    assert_eq!(report["kind"], "TestFailed");
+    assert_eq!(report["seed"], 0);
+    let tests = report["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 2);
+    assert_eq!(tests[0]["passed"], true);
+    assert_eq!(tests[1]["passed"], false);
+    let failure = &tests[1]["failure"];
+    assert_eq!(failure["file"], "mismatch.test.ts");
+    assert_eq!(failure["line"], 17);
+    assert!(
+        failure["detail"]
+            .as_str()
+            .unwrap()
+            .contains("[0].votes: stated 2, read 1")
+    );
+    assert_ne!(tests[0]["store"], tests[1]["store"]);
+    for test in tests {
+        assert!(Path::new(test["store"].as_str().unwrap()).is_file());
+    }
+}
+
+#[test]
+fn compile_errors_prevent_every_file_from_running() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("typo.test.ts"),
+        TEST.replace("tasting.vote,", "tasting.vtoe,"),
+    )
+    .unwrap();
+    let args = ["--store-dir", "kept", "main.test.ts", "typo.test.ts"];
+    let output = run(dir.path(), &args, 2);
+    assert!(output.contains("typo.test.ts:13:23 unknown export or verb `vtoe`"));
+    let report: Value =
+        serde_json::from_str(&run(dir.path(), &["--json", "typo.test.ts"], 2)).unwrap();
+    assert_eq!(report["kind"], "CompileFailed");
+    assert_eq!(report["diagnostics"][0]["line"], 13);
+    assert!(report["tests"].as_array().unwrap().is_empty());
+    assert!(!dir.path().join("kept").exists());
+    run(dir.path(), &[], 2);
+    run(dir.path(), &["main.test.ts", "--seed", "-1"], 2);
+}
+
+#[test]
+fn kept_stores_reopen_and_reproduce_the_batch_log_by_seed() {
+    let dir = fixture();
+    let batches = |seed: u64| {
+        let output = run(
+            dir.path(),
+            &[
+                "main.test.ts",
+                "--json",
+                "--seed",
+                &seed.to_string(),
+                "--store-dir",
+                "kept",
+            ],
+            0,
+        );
+        let report: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(report["seed"], seed);
+        assert_eq!(report["kind"], "Passed");
+        assert_eq!(report["tests"][0]["passed"], true);
+        let path = Path::new(report["tests"][0]["store"].as_str().unwrap());
+        assert!(path.starts_with(dir.path().join("kept").canonicalize().unwrap()));
+        let store = Store::open(path).unwrap();
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                let head = snapshot.image_positions()?;
+                assert!(head.batch > 0);
+                (1..=head.batch)
+                    .map(|n| {
+                        Ok(log::read_batch(snapshot, head.generation, n)?
+                            .unwrap()
+                            .encode()?)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap()
+    };
+    let first = batches(u64::MAX);
+    assert!(first == batches(u64::MAX));
+    assert!(first != batches(0));
+    assert_eq!(fs::read_dir(dir.path().join("kept")).unwrap().count(), 3);
+}
+
+fn scenario(pattern: &str, test: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.tsx"), pattern).unwrap();
+    fs::write(dir.path().join("main.test.ts"), test).unwrap();
+    dir
+}
+
+#[test]
+fn finds_sibling_fields_and_mapped_buttons_in_the_active_projection() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, pattern, type PatternState, type PerSession, UI,
+} from "@commonfabric/pattern-language";
+type State = {
+  pieces: Default<{ title: string }[], []>;
+  query: PerSession<Default<string, "">>;
+  selected: Default<string, "">;
+};
+const search = handler<{ value: string }, State>(({ value }, s) => {
+  s.query = value;
+});
+const add = handler<{ title: string }, State>(({ title }, s) => {
+  s.pieces.push({ title });
+});
+const select = handler<{ title: string }, State>(({ title }, s) => {
+  s.selected = title;
+});
+export default pattern((s: PatternState<State>) => {
+  const choose = select(s);
+  return {
+    add: add(s), selected: s.selected, query: s.query,
+    [UI]: <section>
+      {s.pieces.map((p) => <span>{p.title}</span>)}
+      <input aria-label="Search summaries" onChange={search(s)} />
+      {s.pieces.filter((p) => p.title.includes(s.query.trim())).map((p) => (
+        <div>
+          {p.title !== "" && (
+            <button onClick={() => choose({ title: p.title })}>{p.title}</button>
+          )}
+        </div>
+      ))}
+    </section>,
+  };
+});"#,
+        r#"import { button, field, test } from "@commonfabric/pattern-language/test";
+import Grid from "./main.tsx";
+export const search = test("search summaries", (t) => {
+  const owner = t.owner("Ada");
+  const grid = Grid({});
+  return [
+    owner.fills(field("Search summaries"), " EGGS "),
+    owner.sees(grid.query, " EGGS "),
+  ];
+});
+export const buttons = test("mapped buttons", (t) => {
+  const owner = t.owner("Ada");
+  const grid = Grid({});
+  return [
+    owner.lacks(button("Empty grid", grid)),
+    owner.sends(grid.add, { title: "MILK" }),
+    owner.sends(grid.add, { title: "EGGS" }),
+    owner.presses(button("EGGS", grid)),
+    owner.sees(grid.selected, "EGGS"),
+    owner.fills(field("Search summaries"), " EGGS "),
+    owner.lacks(button("MILK", grid)),
+    owner.presses(button("EGGS", grid)),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS search summaries\nPASS mapped buttons\n"
+    );
+    let path = dir.path().join("main.test.ts");
+    let test = fs::read_to_string(&path).unwrap();
+    fs::write(&path, test.replace(r#"button("MILK""#, r#"button("EGGS""#)).unwrap();
+    let failure = run(dir.path(), &["main.test.ts"], 1);
+    assert!(
+        failure.contains("unexpected or ambiguous control"),
+        "{failure}"
+    );
+    assert!(failure.contains(r#"button "EGGS""#), "{failure}");
+}
+
+#[test]
+fn sessions_isolate_filters_share_preferences_and_commit_space_changes() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, pattern, type PatternState, type PerSession, type PerUser,
+} from "@commonfabric/pattern-language";
+type State = {
+  filter: PerSession<Default<string, "">>;
+  preference: PerUser<Default<string, "">>;
+  archived: Default<boolean, false>;
+};
+const edit = handler<{ text: string }, State>(({ text }, s) => {
+  s.filter = text;
+  s.preference = text;
+});
+const archive = handler<{ value: boolean }, State>(({ value }, s) => {
+  s.archived = value;
+});
+export default pattern((s: PatternState<State>) => ({
+  edit: edit(s), archive: archive(s),
+  filter: s.filter, preference: s.preference, archived: s.archived,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Spaces from "./main.tsx";
+export const tabs = test("two tabs and a writer", (t) => {
+  const owner = t.owner("Ada");
+  const second = owner.session("second");
+  const writer = t.writer("Ben");
+  const spaces = Spaces({});
+  return [
+    owner.sends(spaces.edit, { text: "first" }),
+    second.sees(spaces.filter, ""),
+    second.sees(spaces.preference, "first"),
+    second.sends(spaces.edit, { text: "second" }),
+    owner.sees(spaces.filter, "first"),
+    owner.sees(spaces.preference, "second"),
+    writer.sees(spaces.preference, ""),
+    second.sends(spaces.archive, { value: true }),
+    owner.sees(spaces.archived, true),
+    writer.sees(spaces.archived, true),
+    owner.sends(spaces.archive, { value: false }),
+    second.sees(spaces.archived, false),
+    second.sees(spaces.filter, "second"),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS two tabs and a writer\n"
+    );
+    let plan =
+        commonfabric_core_compiler::compile_test_file(dir.path().join("main.test.ts")).unwrap();
+    let run = |path| {
+        let report = commonfabric_core_workloads::pattern_test::run_test_plan(&plan, 0, path);
+        assert!(report.tests[0].passed, "{report}");
+        report.tests.into_iter().next().unwrap().batch_log
+    };
+    assert!(run(None) == run(Some(dir.path())));
+}
+
+#[test]
+fn binds_current_principal_and_preserves_missing_record_fields() {
+    let dir = scenario(
+        r#"import {
+  type Confidential, type CurrentPrincipal, pattern, type PatternState,
+} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{
+  type: "https://commonfabric.org/cfc/atom/User";
+  subject: CurrentPrincipal;
+}]>;
+type State = { access: Private<{ address?: string; name: string }> };
+export default pattern((s: PatternState<State>) => ({ name: s.access.name }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Directory from "./main.tsx";
+export const access = test("private record", (t) => {
+  const owner = t.owner("Ada");
+  const dir = Directory({ access: { name: "Team" } });
+  return [owner.sees(dir.name, "Team")];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS private record\n"
+    );
+}
+
+#[test]
+fn binds_actors_to_principal_inputs() {
+    let dir = scenario(
+        r#"import { pattern, type PatternState, type Principal } from "@commonfabric/pattern-language";
+type State = { owner: Principal; access: { editor: Principal } };
+export default pattern((s: PatternState<State>, { viewer }) => ({
+  owns: viewer === s.owner, edits: viewer === s.access.editor,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Home from "./main.tsx";
+export const roles = test("principal inputs", (t) => {
+  const owner = t.owner("Ada");
+  const editor = t.writer("Ben");
+  const home = Home({ owner, access: { editor } });
+  return [
+    owner.sees(home.owns, true),
+    owner.sees(home.edits, false),
+    editor.sees(home.owns, false),
+    editor.sees(home.edits, true),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS principal inputs\n"
+    );
+    let path = dir.path().join("main.test.ts");
+    let source = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        source.replace("Home({ owner,", r#"Home({ owner: "Ada","#),
+    )
+    .unwrap();
+    assert!(run(dir.path(), &["main.test.ts"], 2).contains("expected Principal"));
+}
+
+#[test]
+fn decodes_records_and_lists_with_missing_fields() {
+    let dir = scenario(
+        r#"import { handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+type Entry = { amount: number; currency?: string; label: string };
+type Column = { label: string; numeric: boolean };
+type State = { entry: Entry; columns: Column[] };
+const double = handler<Entry, State>((item, s) => {
+  s.entry = { amount: item.amount * 2, label: item.label };
+});
+export default pattern((s: PatternState<State>) => ({
+  double: double(s), entry: s.entry, columns: s.columns.map((c) => ({ label: c.label, numeric: c.numeric })),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Ledger from "./main.tsx";
+export const setup = test("ledger", (t) => {
+  const ada = t.owner("Ada");
+  const ledger = Ledger({
+    entry: { label: "Bread", amount: 4 },
+    columns: [{ label: "Category", numeric: false }, { label: "Cost", numeric: true }],
+  });
+  return [
+    ada.sees(ledger.entry, { amount: 4, currency: undefined, label: "Bread" }),
+    ada.sends(ledger.double, ({ read }) => read(ledger.entry)),
+    ada.sees(ledger.entry, { amount: 8, label: "Bread" }),
+    ada.sees(ledger.columns, [{ label: "Category", numeric: false }, { label: "Cost", numeric: true }]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS ledger\n"
+    );
+}
+
+#[test]
+fn decodes_enum_cases_in_inputs_and_events() {
+    let dir = scenario(
+        r#"import { handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+type Mode = "native" | "light" | "dark";
+type Style = { id?: string; mode: Mode };
+type State = { style?: Style };
+const set = handler<{ style: Style }, State>(({ style }, s) => { s.style = style; });
+export default pattern((s: PatternState<State>) => ({
+  style: s.style, set: set(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Loom from "./main.tsx";
+export const unset = test("unset", (t) => {
+  const ada = t.owner("Ada");
+  const loom = Loom({});
+  return [
+    ada.sees(loom.style, undefined),
+    ada.sends(loom.set, { style: { mode: "dark" } }),
+    ada.sees(loom.style, { mode: "dark" }),
+  ];
+});
+export const theme = test("theme", (t) => {
+  const ada = t.owner("Ada");
+  const loom = Loom({ style: { mode: "dark" } });
+  return [
+    ada.sees(loom.style, { id: undefined, mode: "dark" }),
+    ada.sends(loom.set, { style: { mode: "native", id: "quiet" } }),
+    ada.sees(loom.style, { mode: "native", id: "quiet" }),
+    ada.sees(loom.style, (style) => style !== undefined && style.id === "quiet"),
+    ada.sends(loom.set, { style: { mode: "light" } }),
+    ada.sees(loom.style, { id: undefined, mode: "light" }),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS unset\nPASS theme\n"
+    );
+    let path = dir.path().join("main.test.ts");
+    let source = fs::read_to_string(&path).unwrap();
+    fs::write(&path, source.replace(r#""dark""#, r#""sepia""#)).unwrap();
+    assert!(run(dir.path(), &["main.test.ts"], 2).contains("sepia"));
+}
+
+#[test]
+fn advances_the_shared_note_version() {
+    let dir = scenario(
+        include_str!("../../../../patterns/apps/shared-note/main.tsx"),
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import SharedNote from "./main.tsx";
+export const version = test("shared version", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const note = SharedNote({});
+  return [
+    ada.sees(note.version, 0),
+    ada.sends(note.setContent, { content: "Tea and cake" }),
+    ben.sees(note.content, "Tea and cake"),
+    ben.sees(note.version, 1),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS shared version\n"
+    );
+}
+
+#[test]
+fn moves_comment_ranges_across_shared_text_edits() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, pattern, type PatternState, type Text, type TextRange,
+} from "@commonfabric/pattern-language";
+interface Comment { range?: TextRange }
+type Note = { content: Default<Text, "">; comments: Default<Comment[], []> };
+const setContent = handler<{ content: string }, Note>(({ content }, s) => {
+  s.content.applyChanges([{ from: 0, to: s.content.length, insert: content }]);
+});
+const prepend = handler<{ text: string }, Note>(({ text }, s) => {
+  s.content.applyChanges([{ from: 0, to: 0, insert: text }]);
+});
+const post = handler<{ from: number; to: number; version: number }, Note>((e, s) => {
+  s.comments.push({ range: s.content.range(e.from, e.to, e.version) });
+});
+export default pattern((s: PatternState<Note>) => ({
+  content: s.content.slice(0), version: s.content.version,
+  ranges: s.comments.map((row) => ({ from: row.range?.from, to: row.range?.to })),
+  setContent: setContent(s), prepend: prepend(s), post: post(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import SharedNote from "./main.tsx";
+export const anchors = test("comment range", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const note = SharedNote({});
+  return [
+    ada.sends(note.setContent, { content: "Tea and cake" }),
+    ada.sends(note.post, ({ read }) => ({ from: 8, to: 12, version: read(note.version) })),
+    ben.sees(note.ranges, [{ from: 8, to: 12 }]),
+    ben.sends(note.prepend, { text: "Menu\n" }),
+    ada.sees(note.version, 2),
+    ada.sees(note.ranges, [{ from: 13, to: 17 }]),
+    // An insertion at the start of the old selection belongs inside it.
+    ada.sends(note.post, { from: 0, to: 3, version: 1 }),
+    ben.sees(note.ranges, [{ from: 13, to: 17 }, { from: 0, to: 8 }]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS comment range\n"
+    );
+}
+
+#[test]
+fn seeds_default_collections_and_sends_record_arrays() {
+    let dir = scenario(
+        r#"import { type Default, handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+type Entry = { amount: number; currency?: string; label: string };
+type State = { entries: Default<Entry[], []> };
+const add = handler<{ batch: { amount: number; label: string }[] }, State>((event, s) => {
+  for (const item of event.batch) s.entries.push({ amount: item.amount, label: item.label });
+});
+export default pattern((s: PatternState<State>) => ({
+  add: add(s), labels: s.entries.map((item) => item.label),
+  amounts: s.entries.map((item) => item.amount),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Ledger from "./main.tsx";
+export const setup = test("items", (t) => {
+  const ada = t.owner("Ada");
+  const ledger = Ledger({ entries: [{ label: "Bread", amount: 4 }] });
+  return [
+    ada.sees(ledger.labels, ["Bread"]),
+    ada.sends(ledger.add, { batch: [{ label: "Tea", amount: 3 }] }),
+    ada.sees(ledger.labels, ["Bread", "Tea"]),
+    ada.sees(ledger.amounts, [4, 3]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS items\n"
+    );
+}
+
+const COMPOSER: &str = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { entries: Default<{ title: string }[], []> };
+const append = handler<{message:string}, State>(({message},s) => {
+  s.entries.push({title:message.trim()});
+});
+export default pattern((s:PatternState<State>)=>({
+  titles:s.entries.map(x=>x.title),
+  [UI]:<section>
+    <cf-message-input aria-label="New item" oncf-send={append(s)} />
+    <cf-message-input aria-label="Another" oncf-send={append(s)} />
+    {s.entries.length === 0 && <cf-empty-state message="Nothing here" />}
+    <button className={s.entries.length === 0 ? "empty" : "full"}
+      style={{backgroundColor:s.entries.length === 0 ? "gray" : "blue", opacity:0.5}}>Status</button>
+    {s.entries.map(x=><cf-link-preview url={`https://example.org/${x.title}`} />)}
+  </section>
+}));"#;
+
+const OBSERVE: &str = r#"import {test,field,control,button} from "@commonfabric/pattern-language/test";
+import Board from "./main.tsx";
+export const checks=test("rendered controls", t=>{
+  const ada=t.owner("Ada");
+  const other=ada.session("other");
+  const board=Board({});
+  return [
+    ada.sees(control("cf-empty-state","").message,"Nothing here"),
+    ada.sees(control("cf-link-preview","").count,0),
+    ada.sees(field("New item")["aria-label"],"New item"),
+    ada.sees(button("Status").className,"empty"),
+    ada.sees(button("Status").style.backgroundColor,"gray"),
+    ada.fills(field("New item")," Tea "),
+    other.fills(field("New item"),"Milk"),
+    ada.fills(field("Another"),"Jam"),
+    ada.sees(board.titles,[]),
+    ada.presses(field("New item")),
+    ada.sees(board.titles,["Tea"]),
+    ada.sees(control("cf-empty-state","").count,0),
+    ada.lacks(control("cf-empty-state","")),
+    ada.sees(button("Status").className,"full"),
+    ada.sees(button("Status").style,"background-color:blue;opacity:0.5;"),
+    ada.sees(button("Status").style.backgroundColor,"blue"),
+    ada.sees(control("cf-link-preview","").url,"https://example.org/Tea"),
+    other.presses(field("New item")),
+    ada.presses(field("Another")),
+    ada.sees(control("cf-link-preview","").count,3),
+    ada.sees(control("cf-link-preview","").all.url,[
+      "https://example.org/Tea","https://example.org/Milk","https://example.org/Jam"
+    ]),
+  ];
+});"#;
+
+#[test]
+fn sends_the_selected_sessions_draft_and_reads_current_projected_rows() {
+    let dir = scenario(COMPOSER, OBSERVE);
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS rendered controls\n"
+    );
+}
+
+#[test]
+fn rejects_inaccessible_ambiguous_or_missing_properties_and_consumed_drafts() {
+    for (step, detail) in [
+        (
+            r#"ada.sees(control("cf-link-preview","").url,"x")"#,
+            "ambiguous control",
+        ),
+        (
+            r#"ada.sees(control("cf-empty-state","").message,"x")"#,
+            "control not found",
+        ),
+        (
+            r#"ada.sees(button("Status").title,"x")"#,
+            "missing rendered property",
+        ),
+        (
+            r#"ada.sees(button("Status").className,"empty")"#,
+            "received \"full\"",
+        ),
+        (
+            r#"ada.lacks(control("cf-link-preview",""))"#,
+            "unexpected or ambiguous control",
+        ),
+        (r#"ada.presses(field("New item"))"#, "missing field message"),
+        (
+            r#"t.stranger("Eve").sees(button("Status").className,"full")"#,
+            "read refused",
+        ),
+    ] {
+        let test = OBSERVE.replace("  ];", &format!("  {step},\n  ];"));
+        let dir = scenario(COMPOSER, &test);
+        let failure = run(dir.path(), &["main.test.ts"], 1);
+        assert!(failure.contains(detail), "{failure}");
+    }
+}
+
+#[test]
+fn a_message_cannot_supply_a_sibling_fields_payload() {
+    let pattern = COMPOSER
+        .replace("message:string", "title:string")
+        .replace("{message}", "{title}")
+        .replace("message.trim()", "title.trim()")
+        .replace("<section>", r#"<section><input aria-label="title" />"#);
+    let test = OBSERVE.replace(
+        r#"ada.fills(field("New item")," Tea "),"#,
+        r#"ada.fills(field("title"),"Coffee"), ada.fills(field("New item")," Tea "),"#,
+    );
+    let dir = scenario(&pattern, &test);
+    let failure = run(dir.path(), &["main.test.ts"], 1);
+    assert!(failure.contains("missing field title"), "{failure}");
+}
+
+#[test]
+fn imports_shared_trusted_surfaces_but_keeps_the_test_bundle_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("patterns");
+    let test = root.join("examples/save");
+    let shared = root.join("system/cfc/trusted-surfaces");
+    fs::create_dir_all(&test).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(test.join("main.test.ts"), TEST).unwrap();
+    fs::write(shared.join("mod.ts"), "export * from './library.ts';").unwrap();
+    fs::write(shared.join("library.ts"), "export const title='Save';").unwrap();
+    let entry = test.join("main.tsx");
+    let check = |path: &str, code| {
+        fs::write(&entry, format!("export * from '{path}';\n{PATTERN}")).unwrap();
+        let report: Value =
+            serde_json::from_str(&run(&test, &["--json", "main.test.ts"], code)).unwrap();
+        if code == 0 {
+            assert_eq!(report["kind"], "Passed");
+        } else {
+            assert_eq!(report["diagnostics"][0]["rule"], "PLAN-3");
+            let expected = if path == "../../../outside.ts" {
+                "main.tsx"
+            } else {
+                path
+            };
+            assert_eq!(report["diagnostics"][0]["file"], expected);
+        }
+    };
+    check("../../system/cfc/trusted-surfaces/mod.ts", 0);
+    fs::write(dir.path().join("outside.ts"), "export const outside=1;").unwrap();
+    fs::write(root.join("other.ts"), "export const other=1;").unwrap();
+    check("../../../outside.ts", 2);
+    check("../../other.ts", 2);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("outside.ts"), shared.join("outside.ts"))
+            .unwrap();
+        check("../../system/cfc/trusted-surfaces/outside.ts", 2);
+    }
+}
+
+#[test]
+fn a_review_signs_only_the_selected_enabled_button_for_the_acting_principal() {
+    let app = r#"import {pattern,handler,type PatternState,type Cfc,type CurrentPrincipal,type TrustedActionWriteWithIntegrity,type Default,UI} from "@commonfabric/pattern-language";
+    type State={title:Cfc<TrustedActionWriteWithIntegrity<Default<string,"">,typeof save,"Save","Review",["Review"]>,{ownerPrincipal:CurrentPrincipal}>};
+    const save=handler<{},State>((_,s)=>{s.title="saved";});
+    export default pattern((s:PatternState<State>)=>({title:s.title,[UI]:<div>
+        <cf-button onClick={save(s)}>Plain</cf-button>
+        <cf-button disabled data-ui-action="Save" onClick={save(s)}>Disabled</cf-button>
+        <cf-button data-ui-action="Other" onClick={save(s)}>Other</cf-button>
+        <cf-button data-ui-action="Save" onClick={save(s)}>Reviewed</cf-button>
+    </div>}));"#;
+    let test = r#"import {button,test} from "@commonfabric/pattern-language/test";
+    import App from "./main.tsx";
+    export const presses=test("only a matching review commits",t=>{
+      const a=t.owner("Alice");const b=t.writer("Bob");const p=App({});
+      return [
+        a.presses(button("Plain")).refused("policy"),
+        a.presses(button("Reviewed")).refused("policy"),
+        a.reviews(button("Plain"),"Save","Review",["Review"]).refused("evidence"),
+        a.reviews(button("Disabled"),"Save","Review",["Review"]).refused("evidence"),
+        a.reviews(button("Other"),"Save","Review",["Review"]).refused("evidence"),
+        a.reviews(button("Reviewed"),"Save","Other",["Review"]).refused("evidence"),
+        a.reviews(button("Reviewed"),"Save","Review",["Other"]).refused("evidence"),
+        b.reviews(button("Reviewed"),"Save","Review",["Review"]).refused("policy"),
+        a.sees(p.title,""),
+        a.reviews(button("Reviewed"),"Save","Review",["Review"]),
+        a.sees(p.title,"saved")
+      ];
+    });"#;
+    let dir = scenario(app, test);
+    run(dir.path(), &["main.test.ts"], 0);
+    for (replacement, message) in [
+        ("a.presses(button(\"Reviewed\"))", "refused policy"),
+        (
+            "a.presses(button(\"Missing\")).refused(\"policy\")",
+            "control not found",
+        ),
+        (
+            "a.presses(button(\"Reviewed\")).refused(\"evidence\")",
+            "refused policy",
+        ),
+    ] {
+        let bad = test.replace(
+            r#"a.presses(button("Reviewed")).refused("policy")"#,
+            replacement,
+        );
+        fs::write(dir.path().join("main.test.ts"), bad).unwrap();
+        assert!(run(dir.path(), &["main.test.ts"], 1).contains(message));
+    }
+}
+
+#[test]
+fn projected_authorship_rejects_literal_and_unsigned_descendants() {
+    let app = r#"import {pattern,handler,type PatternState,type Principal,type AuthoredByCurrentUser,type WriteAuthorizedBy,type Default,UI} from "@commonfabric/pattern-language";
+    type State={alice:Principal;body:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof sign>>;copy:Default<string,"hello">};
+    const sign=handler<void,State>((_,s)=>{s.body="hello";});
+    export default pattern((s:PatternState<State>)=>({sign:sign(s),[UI]:
+      <cf-cfc-authorship $value={s.body} author={s.alice} verifyTextIntegrity allowLiteralText={false}
+        requiredTextIntegrity={{kind:"authored-by", subject:s.alice}}><span>{s.body}</span></cf-cfc-authorship>}));"#;
+    let test = r#"import {test,control} from "@commonfabric/pattern-language/test";
+    import Chat from "./main.tsx";
+    export const claims=test("a name cannot certify text",t=>{
+        const alice=t.owner("Alice");const chat=Chat({alice});
+        return [
+          alice.sees(control("cf-cfc-authorship","").authorshipState,"unknown"),
+          alice.sends(chat.sign,undefined),
+          alice.sees(control("cf-cfc-authorship","").authorshipState,"verified")
+        ];
+    });"#;
+    for (child, state) in [
+        ("{s.body}", "verified"),
+        ("hello", "unverified"),
+        ("{s.copy}", "unverified"),
+    ] {
+        let dir = scenario(
+            &app.replace(">{s.body}<", &format!(">{child}<")),
+            &test.replace("verified", state),
+        );
+        run(dir.path(), &["main.test.ts"], 0);
+    }
+    for (options, state) in [
+        ("verifyTextIntegrity", "verified"),
+        ("", "verified"),
+        ("verifyTextIntegrity allowLiteralText", "verified"),
+    ] {
+        let source = app.replace("verifyTextIntegrity allowLiteralText={false}", options);
+        let source = if options.contains("allowLiteralText") {
+            source.replace(">{s.body}<", ">hello<")
+        } else {
+            source
+        };
+        let dir = scenario(&source, &test.replace("verified", state));
+        run(dir.path(), &["main.test.ts"], 0);
+    }
+    let claim = r#"requiredTextIntegrity={{kind:"authored-by", subject:s.alice}}"#;
+    for (options, state) in [("verifyTextIntegrity", "unverified"), ("", "verified")] {
+        let source = app
+            .replace("verifyTextIntegrity allowLiteralText={false}", options)
+            .replace(claim, "");
+        let dir = scenario(&source, &test.replace("verified", state));
+        run(dir.path(), &["main.test.ts"], 0);
+    }
+}
+
+#[test]
+fn an_authorship_requirement_refuses_an_unsigned_write_and_rolls_back_the_batch() {
+    let app = r#"import {pattern,handler,type Default,type PatternState,type Cfc,UI} from "@commonfabric/pattern-language";
+    type State={
+      marker:Default<string,"before">;
+      verifiedMessage:Cfc<Default<string,"">,{integrity:readonly [{kind:"authored-by";subject:"alice"}]}>
+    };
+    const write=handler<void,State>((_,s)=>{s.marker="after";s.verifiedMessage="unsigned";});
+    export default pattern((s:PatternState<State>)=>({write:write(s),marker:s.marker,[UI]:
+      <cf-cfc-render-boundary maxConfidentiality={[]}><span>{s.marker}</span></cf-cfc-render-boundary>}));"#;
+    let test = r#"import {test,control} from "@commonfabric/pattern-language/test";
+    import Chat from "./main.tsx";
+    export const claims=test("an integrity requirement cannot sign",t=>{
+        const alice=t.owner("alice");const chat=Chat({});
+        return [
+          alice.sends(chat.write,undefined).refused("policy"),
+          alice.sees(chat.marker,"before"),
+          alice.sees(control("cf-cfc-render-boundary","").maxConfidentiality,[]),
+          alice.sees(control("cf-cfc-render-boundary","").textContent,"before")
+        ];
+    });"#;
+    let dir = scenario(app, test);
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn exchange_requires_the_imported_manifest_before_running_a_pattern() {
+    let dir = scenario(
+        r#"
+        import {pattern, type PatternState, type PolicyOf, type Confidential, type Default} from "@commonfabric/pattern-language";
+        import {rules as imported} from "./policy.ts";
+        type State = { message: Confidential<Default<string,"private">, readonly [PolicyOf<typeof imported>]> };
+        export default pattern((s: PatternState<State>) => ({message: s.message}));
+    "#,
+        r#"
+        import { test } from "@commonfabric/pattern-language/test";
+        import Message from "./main.tsx";
+        export const read = test("protected message", (t) => {
+            const ada = t.owner("Ada");
+            const page = Message({});
+            return [ada.sees(page.message, "private")];
+        });
+    "#,
+    );
+    let policy = r#"
+        import { cfcPattern, exchangeRule, exchangeRules, THIS_POLICY, v } from "@commonfabric/pattern-language";
+        export const release = exchangeRule({
+            appliesTo: THIS_POLICY,
+            pre: {integrity: [cfcPattern.hasRole(v("who"), THIS_POLICY.subject, "reader")]},
+            post: {addAlternatives: [cfcPattern.user(v("who"))]}
+        });
+        export const rules = exchangeRules([release]);
+    "#;
+    fs::write(dir.path().join("policy.ts"), policy).unwrap();
+    run(dir.path(), &["main.test.ts"], 0);
+    for (source, rule, detail) in [
+        (
+            policy.replace("[release]", "[]"),
+            "LANG-27",
+            "empty exchange rule set",
+        ),
+        (
+            policy.replace("[release]", "[release,release]"),
+            "LANG-27",
+            "local owner",
+        ),
+    ] {
+        fs::write(dir.path().join("policy.ts"), source).unwrap();
+        let report: Value = serde_json::from_str(&run(
+            dir.path(),
+            &["--json", "--store-dir", "kept", "main.test.ts"],
+            2,
+        ))
+        .unwrap();
+        assert_eq!(report["kind"], "CompileFailed");
+        assert_eq!(report["diagnostics"][0]["rule"], rule, "{report}");
+        assert!(
+            report["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(detail)
+        );
+        assert!(report["tests"].as_array().unwrap().is_empty());
+        assert!(!dir.path().join("kept").exists());
+    }
+}
+
+#[test]
+fn module_reader_can_display_but_cannot_publish_a_private_message() {
+    let dir = scenario(
+        r#"import {cfcPattern, Confidential, Default, exchangeRule, exchangeRules, handler,
+        MaxConfidentiality, pattern, PatternState, PolicyOf, THIS_POLICY, v} from "@commonfabric/pattern-language";
+        export const read=exchangeRule({appliesTo:THIS_POLICY,
+            pre:{integrity:[cfcPattern.hasRole(v("who"),THIS_POLICY.subject,"reader")]},
+            post:{addAlternatives:[cfcPattern.user(v("who"))]}});
+        export const rules=exchangeRules([read]);
+        type State={ message: Confidential<Default<string,"secret">,readonly [PolicyOf<typeof rules>]>,
+            output: MaxConfidentiality<Default<string,"">,readonly []> };
+        const publish=handler<void,State>((_,s)=>{ s.output=s.message; });
+        export default pattern((s:PatternState<State>)=>({message:s.message,output:s.output,publish:publish(s)}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+        import App from "./main.tsx";
+        export const read=test("reader",(t)=>{
+            const alice=t.owner("Alice"); const bob=t.reader("Bob"); const page=App({});
+            return [bob.sees(page.message,"secret"),alice.sends(page.publish,undefined).refused("policy"),bob.sees(page.output,"")];
+        });"#,
+    );
+    assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS reader"));
+}
+
+#[test]
+fn a_principal_binding_cannot_replace_a_transformation_clause() {
+    let dir = scenario(
+        r#"import {Confidential, CurrentPrincipal, Default, exchangeRule, exchangeRules,
+            pattern, PatternState, PolicyOf, THIS_POLICY} from "@commonfabric/pattern-language";
+        export function count(value:string):string { return value + "!"; }
+        export const release = exchangeRule({
+            appliesTo: THIS_POLICY,
+            pre: {integrity:[{type:"https://commonfabric.org/cfc/atom/TransformedBy",
+                identity:{kind:"verified",moduleIdentity:THIS_POLICY.moduleIdentity,symbol:"count"}}]},
+            post: {dropClause:true}
+        });
+        export const rules = exchangeRules([release]);
+        type State={message:Confidential<Default<string,"private">,readonly [
+            {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal},
+            PolicyOf<typeof rules>
+        ]>};
+        export default pattern((s:PatternState<State>)=>({message:s.message,result:count(s.message)}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+        import App from "./main.tsx";
+        export const raw=test("raw",t=>{
+            const owner=t.owner("Ada"); const page=App({});
+            return [owner.sees(page.message,"private")];
+        });
+        export const unendorsed=test("unendorsed",t=>{
+            const owner=t.owner("Ada"); const page=App({});
+            return [owner.sees(page.result,"private!")];
+        });"#,
+    );
+    let report: Value =
+        serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+    let tests = report["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 2);
+    for test in tests {
+        assert_eq!(test["failure"]["detail"], "query refused: Refused");
+    }
+}
+
+#[test]
+fn a_public_input_does_not_bypass_an_exported_module_policy() {
+    let dir = scenario(
+        r#"import {Confidential, Default, exchangeRule, exchangeRules, pattern,
+            PolicyOf, THIS_POLICY} from "@commonfabric/pattern-language";
+        export function count(value:string):string {return value+"!";}
+        export const release = exchangeRule({
+            appliesTo: THIS_POLICY,
+            pre: {integrity:[{type:"https://commonfabric.org/cfc/atom/TransformedBy",
+                identity:{kind:"verified",moduleIdentity:THIS_POLICY.moduleIdentity,symbol:"count"}}]},
+            post: {dropClause:true}
+        });
+        export const rules=exchangeRules([release]);
+        type State={message:Default<string,"private">};
+        type Out={message:Confidential<string,readonly [PolicyOf<typeof rules>]>};
+        export default pattern<State,Out>(s=>({message:s.message}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+        import App from "./main.tsx";
+        export const read=test("export floor",t=>{
+            const owner=t.owner("Ada"); const reader=t.reader("Bob"); const page=App({});
+            return [reader.sees(page.message,"private")];
+        });"#,
+    );
+    let report: Value =
+        serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+    assert_eq!(
+        report["tests"][0]["failure"]["detail"],
+        "query refused: Refused"
+    );
+}
+
+#[test]
+fn t_lang_3_reaction_handler_and_optional_view() {
+    let dir = scenario(
+        r#"
+        import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+        type S={ value:Default<number,0>; emoji:Default<boolean,false>; valid:Default<boolean,false> };
+        const react=handler<{text:string; n:number},S>(({text,n},s)=>{
+            s.emoji=/^\p{RGI_Emoji}$/v.test(text);
+            const next=n/2;
+            s.valid=Number.isFinite(next) && Number.isSafeInteger(next) && Number.isInteger(next) && !Number.isNaN(next);
+            s.value=n;
+        });
+        export default pattern((s:PatternState<S>)=>({
+            react:react(s),emoji:s.emoji,valid:s.valid,
+            finite:Number.isFinite([s.value].at(1)), nan:Number.isNaN([s.value].at(1))
+        }));
+    "#,
+        r#"
+        import {test} from "@commonfabric/pattern-language/test";
+        import App from "./main.tsx";
+        export const reactions=test("one emoji",(t)=>{
+            const ada=t.owner("ada");
+            const app=App({});
+            return [
+                ada.sends(app.react,{text:"👨‍👩‍👧‍👦",n:2}),
+                ada.sees(app.emoji,true),ada.sees(app.valid,true),
+                ada.sees(app.finite,false),ada.sees(app.nan,false),
+                ada.sends(app.react,{text:"😀😀",n:3}),
+                ada.sees(app.emoji,false),ada.sees(app.valid,false)
+            ];
+        });
+    "#,
+    );
+    assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS one emoji"));
+}
+
+#[test]
+fn fabrifile_keeps_reference_identity_across_batches_and_removals() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/fabrifile");
+    let report: Value = serde_json::from_str(&run(&dir, &["--json", "main.test.ts"], 0)).unwrap();
+    let tests = report["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 3);
+    assert!(tests.iter().all(|test| test["passed"] == true));
+}
+
+#[test]
+fn file_handlers_observe_byte_length_media_type_and_reference_equality() {
+    let dir = scenario(
+        r#"import { pattern, handler, type PatternState, type BlobRef, type Default } from "@commonfabric/pattern-language";
+type State = {
+    equal: Default<boolean, false>;
+    type: Default<string, "">;
+    size: Default<number, 0>;
+    files: Default<BlobRef[], []>;
+};
+const store = handler<{ first: BlobRef, second: BlobRef }, State>(({ first, second }, s) => {
+    s.equal = first === second;
+    s.type = first.type;
+    s.size = first.size;
+    s.files = [first, second];
+});
+export default pattern((s: PatternState<State>) => ({
+    files: s.files, store: store(s), equal: s.equal, media: s.type, size: s.size,
+}));"#,
+        r#"import { test, mockFile } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const refs = test("file metadata and equality", t => {
+    const owner = t.owner("Ada");
+    const entry = App({});
+    return [
+        owner.sends(entry.store, { first: mockFile("text/plain", "café"), second: mockFile("text/plain", "café") }),
+        owner.sees(entry.equal, true),
+        owner.sees(entry.media, "text/plain"),
+        owner.sees(entry.size, 5),
+        owner.sees(entry.files, [mockFile("text/plain", "café"), mockFile("text/plain", "café")]),
+        owner.sends(entry.store, { first: mockFile("text/plain", "A"), second: mockFile("text/plain", "B") }),
+        owner.sees(entry.equal, false),
+    ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn t_lang_25_read_the_author_after_a_label_only_change() {
+    let dir = scenario(
+        r#"import {handler, pattern, principalOf, type AuthoredByCurrentUser, type WriteAuthorizedBy, type PatternState} from "@commonfabric/pattern-language";
+type State = { message: WriteAuthorizedBy<AuthoredByCurrentUser<string>,typeof write> };
+const write = handler<{body:string},State>(({body},s)=>{ s.message = body; });
+export default pattern((s:PatternState<State>, {viewer})=>({
+  write: write(s), mine: principalOf(s.message,"authored-by") === viewer,
+}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import Room from "./main.tsx";
+export const authors = test("message author", t=>{
+  const a = t.owner("Ada");
+  const b = t.writer("Ben");
+  const room = Room({message:""});
+  return [a.sends(room.write,{body:"same"}), a.sees(room.mine,true), b.sees(room.mine,false),
+    b.sends(room.write,{body:"same"}), a.sees(room.mine,false), b.sees(room.mine,true)];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS message author\n"
+    );
+}
+
+#[test]
+fn t_lang_26_and_t_share_13_personalize_the_view_and_enforce_the_verb() {
+    let dir = scenario(
+        r#"import { type Default, handler, myRole, pattern, type PatternState, type RequiresOwner } from "@commonfabric/pattern-language";
+type Room = { title: Default<string, "Old"> };
+const rename = handler<RequiresOwner<{ title: string }>, Room>(({ title }, s) => { s.title = title; });
+export default pattern((s: PatternState<Room>) => ({ role: myRole(), rename: rename(s), title: s.title }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Room from "./main.tsx";
+export const membership = test("room roles", t => {
+  const owner = t.owner("Ada");
+  const writer = t.writer("Ben");
+  const room = Room({});
+  return [
+    owner.sees(room.role, "owner"),
+    writer.sees(room.role, "writer"),
+    writer.sends(room.rename, { title: "Wrong" }).refused("policy"),
+    owner.sees(room.title, "Old"),
+    owner.sends(room.rename, { title: "New" }),
+    writer.sees(room.title, "New"),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS room roles\n"
+    );
+}

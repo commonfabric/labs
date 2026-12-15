@@ -4,7 +4,10 @@
 
 ## Quick Reference
 
-**Use the scripts** (see the cf skill for full documentation):
+For compiled patterns run `bin/cf dev` and open <http://127.0.0.1:8090/>.
+Use `~/.cf/dev.key` for local development. See [Using cf](cf.md).
+
+The scripts below operate the Cell toolshed and shell.
 
 ```bash
 ./scripts/start-local-dev.sh          # Start both servers
@@ -15,8 +18,6 @@
 ./scripts/restart-local-dev.sh --dangerously-clear-all-spaces # Clear databases/spaces
 ./scripts/start-local-dev.sh --cf-harness    # ...and a cf-harness console
 ./scripts/check-local-dev.sh          # Health check both servers
-./scripts/share-pattern-via-tailscale.sh patterns/apps/lunch-poll/main.tsx  # Host a pattern + share on your tailnet
-./scripts/share-pattern-via-tailscale.sh --down                                 # Tear that down
 ```
 
 ### `--cf-harness`
@@ -95,44 +96,10 @@ descriptive metadata, not a system-pattern update gate. The updater instead
 compiles the downloaded source/import closure and requires its entry identity
 to equal `?identity` before changing the persisted root.
 
-The cf CLI resolves its own commit the same way (baked build metadata for
-compiled binaries, the checkout's HEAD for source runs) and compares it
-against the server's self-reported commit on every server-touching command,
-warning on stderr when the two differ. The server side rides the `/_health`
-response the CLI's health check already fetches (the same value `/api/meta`
-reports), so the check adds no request of its own.
-
-The warning is graded, because the two directions are different problems. A
-cf newer than its server is the normal local-dev state (the checkout moved
-on; the server kept running) and prints nothing on a command that succeeds —
-its note is held for failures, as context naming how far behind the server is.
-Commit distance alone does not establish incompatibility or explain a failure.
-For a local server you control, restarting it from the CLI's checkout aligns
-the versions.
-`cf piece call` suppresses the held note for a confirmed unknown verb, a rejected
-payload, or argument validation that fails before dispatch. A cf **older** than
-its server is the
-dangerous direction — the server speaks a protocol this cf predates — and
-gets a loud OUTDATED warning immediately, success or not. Direction is proven by git ancestry in the checkout's
-history, so it is available to source runs whose history contains the
-server's commit; diverged or unorderable pairs (including compiled binaries)
-get the undirected wording. Set `CF_SKIP_VERSION_CHECK=1` to skip the check
-when running mismatched versions on purpose.
-
-To let teammates interact with a locally-hosted pattern (e.g. "host latest-main
-`<pattern>` locally with `--inspect` and export it over Tailscale"), use
-`share-pattern-via-tailscale.sh`. It starts an isolated toolshed (with
-`--inspect`) + shell on offset ports, deploys the pattern, and `tailscale serve`s
-it (tailnet-only). It launches the shell with `API_URL` set to your MagicDNS name
-— the standard `dev-local` task bakes in `localhost`, which breaks remote
-browsers. Each server runs in a process group of its own, so the servers keep
-running after the script returns, until `--down` stops them. Until the script
-prints the shareable URL, the servers end with it: a failure, Ctrl-C, or a
-hangup or termination signal sent to the script stops every server it started.
-Their logs are in `tmp/share-pattern-via-tailscale/` in the checkout. The script
-refuses to start while a share from the same checkout is running, or while
-anything answers on one of its ports. `--down` turns off the machine's
-`tailscale serve` mapping only in a checkout that has a record of a share.
+The Cell-only sharing helper `scripts/share-pattern-via-tailscale.sh`
+requires `CELL_CLI` to name a separately supplied Cell CLI executable.
+It starts a toolshed and shell on offset ports and shares them through
+Tailscale. Run the script with `--down` to stop a recorded share.
 
 `start-local-dev.sh` validates required commands before launching anything and
 waits for both servers to bind their ports and return HTTP 200 before reporting
@@ -216,57 +183,10 @@ server. See `docs/development/EXPERIMENTAL_OPTIONS.md` for all available flags.
 - `runtime/shell/local-dev-shell.log`
 - `runtime/toolshed/local-dev-toolshed.log`
 
-**CLI identity for local dev:** For normal development — deploying pieces,
-pattern work, anything acting as *you* — mint a unique key:
-```bash
-mkdir -p .cf
-deno run -A runtime/cli/mod.ts id new > .cf/shared-dev.key
-export CF_IDENTITY="$PWD/.cf/shared-dev.key"
-```
-The local toolshed itself runs as the identity derived from the passphrase
-`"implicit trust"`. Derive that key only when the CLI must act as the server's
-operator/admin (deploying system home patterns):
-```bash
-deno run -A runtime/cli/mod.ts id derive "implicit trust" > claude.key
-export CF_IDENTITY="$PWD/claude.key"
-```
-It is a shared, publicly-derivable key — every developer who derives it gets
-the same DID. Never use it against a server other people use, and don't deploy
-your own work as it even locally: it collapses you into the server principal
-(and into one identity for user counting — see
-[`active-user-counting.md`](../features/active-user-counting.md)). Full policy:
-[`shared-identity.md`](../features/shared-identity.md).
+**Cell browser login**
 
-For workflows that touch `PerUser`, `PerSession`, favorites, or home-space
-state, use one shared identity in both browser and CLI. The browser login screen
-can import a CLI PKCS8/PEM key via `Import CLI Key`. See
-[`shared-identity.md`](../features/shared-identity.md).
-
-**First-time browser login:**
-
-When accessing a space for the first time, you'll need to register:
-1. Click "➕ Register". A browser that has signed in before labels this button
-   "➕ Register New Key".
-2. On the "Register with" screen, click "📝 Use Passphrase"
-3. Click "🔑 Generate Passphrase"
-4. Click "🔒 I've Saved It - Continue"
-
-The identity this registers is a new principal, not the one the CLI holds. A
-space the CLI identity created admits only its creator, so for a piece in it
-the shell reports `Slug "<slug>" not found.`, and the console carries
-`AuthorizationError: Principal did:key:... lacks READ on space did:key:...`.
-Either click "📁 Import CLI Key" at step 2 and select the CLI's key file, which
-signs the browser in as the CLI identity
-([`shared-identity.md`](../features/shared-identity.md)), or, with
-`CF_IDENTITY` naming the key that created the space, grant the browser's
-identity access and reload the page:
-```bash
-CF_SPACE="<space DID>" deno task cf acl set "<browser DID>" WRITE
-```
-The browser's DID is the principal the error names;
-`globalThis.app.state().identity?.did()` in the page's console returns it too.
-[Reading and changing a space's ACL](../tutorial/10-identity-and-security.md#reading-and-changing-a-spaces-acl)
-covers the other ACL commands.
+Register a new identity in the local shell or import the matching Cell key
+for an existing space. See [shared identity](../features/shared-identity.md).
 
 For Playwright testing, use:
 ```javascript

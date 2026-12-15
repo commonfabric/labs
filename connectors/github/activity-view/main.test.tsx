@@ -13,7 +13,7 @@ import {
   hasExactText,
   propValue,
   textContent,
-} from "../../../patterns/tools/test-support/vnode-helpers.ts";
+} from "../../vnode-helpers.ts";
 import { renderGithubCommits } from "./tools/commit-list.tsx";
 import GithubActivity, {
   type GithubHostHealth,

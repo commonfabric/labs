@@ -18,64 +18,66 @@ import {
 import { describe, it } from "@commonfabric/test-support/test";
 
 describe("isPatternSource", () => {
+  const fixtureSource = (path: string) =>
+    isPatternSource(path.replace("patterns/", "fixtures/"), "fixtures");
   it("accepts authored .ts and .tsx entries", () => {
-    expect(isPatternSource("patterns/system/notes/note.tsx")).toBe(true);
-    expect(isPatternSource("patterns/system/home/home.tsx")).toBe(true);
-    expect(isPatternSource("patterns/dev/factory-outputs/vehicles.ts")).toBe(
+    expect(fixtureSource("patterns/system/notes/note.tsx")).toBe(true);
+    expect(fixtureSource("patterns/system/home/home.tsx")).toBe(true);
+    expect(fixtureSource("patterns/dev/factory-outputs/vehicles.ts")).toBe(
       true,
     );
   });
 
   it("rejects test files, which are never update targets themselves", () => {
-    expect(isPatternSource("patterns/system/notes/note.test.tsx")).toBe(
+    expect(fixtureSource("patterns/system/notes/note.test.tsx")).toBe(
       false,
     );
-    expect(isPatternSource("patterns/dev/factory-outputs/vehicles.test.ts"))
+    expect(fixtureSource("patterns/dev/factory-outputs/vehicles.test.ts"))
       .toBe(false);
   });
 
   it("rejects non-source files, including the baselines this gate writes", () => {
-    expect(isPatternSource("patterns/README.md")).toBe(false);
+    expect(fixtureSource("patterns/README.md")).toBe(false);
     expect(
-      isPatternSource(
+      fixtureSource(
         "patterns/baselines/a.tsx/20260101T000000Z-x.json",
       ),
     ).toBe(false);
   });
 
   it("rejects the excluded trees and files", () => {
-    expect(isPatternSource("patterns/integration/foo.ts")).toBe(false);
-    expect(isPatternSource("patterns/tools/foo.ts")).toBe(false);
-    expect(isPatternSource("patterns/apps/topics/tools/topics.ts")).toBe(
+    expect(fixtureSource("patterns/integration/foo.ts")).toBe(false);
+    expect(fixtureSource("patterns/tools/foo.ts")).toBe(false);
+    expect(fixtureSource("patterns/apps/topics/tools/topics.ts")).toBe(
       false,
     );
-    expect(isPatternSource("patterns/apps/topics/tools.tsx")).toBe(true);
-    expect(isPatternSource("patterns/system/notes/tools/note.tsx")).toBe(
+    expect(fixtureSource("patterns/apps/topics/tools.tsx")).toBe(true);
+    expect(fixtureSource("patterns/system/notes/tools/note.tsx")).toBe(
       true,
     );
-    expect(isPatternSource("patterns/mod.ts")).toBe(false);
+    expect(fixtureSource("patterns/mod.ts")).toBe(false);
   });
 
   it("rejects authored iframe support modules", () => {
     expect(
-      isPatternSource("patterns/iframe-notes/contract.ts"),
+      fixtureSource("patterns/iframe-notes/contract.ts"),
     ).toBe(false);
-    expect(isPatternSource("patterns/iframe-notes/guest.ts")).toBe(
+    expect(fixtureSource("patterns/iframe-notes/guest.ts")).toBe(
       false,
     );
-    expect(isPatternSource("patterns/iframe-notes/guest.tsx")).toBe(
+    expect(fixtureSource("patterns/iframe-notes/guest.tsx")).toBe(
       false,
     );
-    expect(isPatternSource("patterns/iframe-notes/main.tsx")).toBe(
+    expect(fixtureSource("patterns/iframe-notes/main.tsx")).toBe(
       true,
     );
   });
 
   it("does not reserve iframe support basenames outside iframe patterns", () => {
-    expect(isPatternSource("patterns/notebook/contract.ts")).toBe(
+    expect(fixtureSource("patterns/notebook/contract.ts")).toBe(
       true,
     );
-    expect(isPatternSource("patterns/notebook/guest.ts")).toBe(true);
+    expect(fixtureSource("patterns/notebook/guest.ts")).toBe(true);
     expect(
       isPatternSource("connectors/example/pattern/guest.ts", "."),
     ).toBe(true);
@@ -212,15 +214,15 @@ describe("collectPatternFiles", () => {
   // runner invokes tests from the package directory. Resolve from this file
   // instead so the test does not depend on the working directory.
   const patternsDir = fromFileUrl(
-    new URL("../patterns", import.meta.url),
+    new URL("../connectors/agents/debug-view", import.meta.url),
   );
 
   it("returns a sorted set of real pattern sources and no baselines", async () => {
     const files = await collectPatternFiles(patternsDir);
 
-    expect(files.length).toBeGreaterThan(100);
+    expect(files.length).toBeGreaterThan(0);
     expect([...files].sort()).toEqual(files);
-    expect(files.includes(`${patternsDir}/system/home/home.tsx`)).toBe(true);
+    expect(files.includes(`${patternsDir}/main.tsx`)).toBe(true);
     expect(files.some((f) => f.includes("/baselines/"))).toBe(false);
     expect(files.some((f) => f.endsWith(".test.tsx"))).toBe(false);
     expect(files.some((f) => f.startsWith(`${patternsDir}/integration/`)))
@@ -265,12 +267,11 @@ describe("collectAllPatternFiles", () => {
           "",
         );
       }
-      await Deno.mkdir(join(root, "patterns/a"));
+      await Deno.mkdir(join(root, "patterns/a"), { recursive: true });
       await Deno.writeTextFile(join(root, "patterns/a/a.tsx"), "");
 
       expect(await collectAllPatternFiles(root)).toEqual(
         [
-          "patterns/a/a.tsx",
           ...PATTERN_TREES.map((tree) => `${tree.directory}/z/z.tsx`),
         ].sort(),
       );

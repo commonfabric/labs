@@ -18,8 +18,8 @@ if (!Number.isInteger(port) || port < 0 || port > 65535 || args._.length) {
 }
 
 const workspace = fromFileUrl(root);
-const system = join(workspace, "patterns-row/system");
-const bin = Deno.env.get("CF_ROW_RELEASE_DIR") ??
+const system = join(workspace, "patterns/system");
+const bin = Deno.env.get("CF_RELEASE_DIR") ??
   join(workspace, "runtime/core/target/debug");
 const temp = await Deno.makeTempDir();
 try {

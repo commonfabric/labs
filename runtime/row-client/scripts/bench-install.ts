@@ -40,10 +40,10 @@ const wasm = "commonfabric_core_wasm.wasm";
 
 /** Resolves the fixture loader and bundles the static demo once for all routes. */
 export async function tools(temp: string, release: string, rebuild = false) {
-  const external = Deno.env.has("CF_ROW_RELEASE_DIR") &&
+  const external = Deno.env.has("CF_RELEASE_DIR") &&
     !rebuild;
   const fixture = external
-    ? Deno.env.get("CF_ROW_FIXTURE") ?? join(release, "fixture")
+    ? Deno.env.get("CF_FIXTURE") ?? join(release, "fixture")
     : (await buildFixture(temp, join(client, "demo/fixtures.rs"))).fixture;
   await Deno.stat(fixture);
   const binary = external
@@ -350,7 +350,7 @@ export async function install(
     const child = new Deno.Command(server, {
       cwd: root,
       args: ["--compile-mode", "in-process", config],
-      env: { CF_ROW_SIGNING_SEED_FILE: seed },
+      env: { CF_SIGNING_SEED_FILE: seed },
       stdout: "null",
       stderr: "piped",
     }).spawn();

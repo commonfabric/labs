@@ -31,10 +31,10 @@ import { SigningKey } from "../../row-client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import { publishFiles } from "./row-shell-directory.ts";
 
-const entry = "patterns-row/system/home/main.tsx";
-const chatRoom = "patterns-row/system/fabrichat/main.tsx";
-const chatManager = "patterns-row/system/fabrichat/manager.tsx";
-const systemPatterns = fromFileUrl(new URL("patterns-row/system", root));
+const entry = "patterns/system/home/main.tsx";
+const chatRoom = "patterns/system/fabrichat/main.tsx";
+const chatManager = "patterns/system/fabrichat/manager.tsx";
+const systemPatterns = fromFileUrl(new URL("patterns/system", root));
 
 type MountedRowPage = typeof globalThis & {
   commonfabric: { viewSettled(): Promise<void> };
@@ -99,8 +99,8 @@ async function checkAssets(origin: string, manifest: BuildManifest) {
   for (
     const path of [
       "/",
-      "/row/test",
-      "/.embed/row/test",
+      "/join",
+      "/.embed/test",
       "/spaces/test",
       "/another",
     ]
@@ -152,18 +152,18 @@ async function build(dir: string) {
   });
   expect(result.success, new TextDecoder().decode(result.stderr)).toBe(true);
   const core = new URL("runtime/core/", root);
-  const release = Deno.env.get("CF_ROW_RELEASE");
+  const release = Deno.env.get("CF_RELEASE");
   await run("cargo", [
     "build",
     "--locked",
-    ...(release ? [] : ["--bin", "cf-row"]),
+    ...(release ? [] : ["--bin", "cf"]),
     "--bin",
     "commonfabric-row-server",
     "--bin",
     "commonfabric-compiler",
   ], core);
   const binary = (name: string) =>
-    name === "cf-row" && release
+    name === "cf" && release
       ? release
       : fromFileUrl(new URL("target/debug/" + name, core));
   return { assets, binary, release };
@@ -215,7 +215,7 @@ async function withPatterns(
   const dir = await Deno.makeTempDir();
   try {
     const { assets, binary, release } = await build(dir);
-    const cli = binary("cf-row");
+    const cli = binary("cf");
     const key = join(dir, "owner.key");
     await run(cli, ["keygen", key]);
     await run(cli, [
@@ -1051,7 +1051,7 @@ describe("row-assets", () => {
       const { lineage } = await cli(
         "save",
         address,
-        "patterns-row/apps/topics/ui.tsx",
+        "patterns/apps/topics/ui.tsx",
         "--first",
       );
       const { instance } = await cli("instantiate", address, lineage);
@@ -1072,7 +1072,7 @@ describe("row-assets", () => {
   it("opens the designated root and renders both Battleship boards without renderer issues", () =>
     withPatterns(async ({ page, install, open }) => {
       const game = await install(
-        "patterns-row/showcase/battleship/pass-and-play/main.tsx",
+        "patterns/showcase/battleship/pass-and-play/main.tsx",
         "designate",
       );
       const diagnostics: string[] = [];
@@ -1103,7 +1103,7 @@ describe("row-assets", () => {
           mode === "rootless" ? '{"attachments":[]}' : "{}",
         );
         const poll = await install(
-          "patterns-row/apps/lunch-poll/main.tsx",
+          "patterns/apps/lunch-poll/main.tsx",
           mode,
         );
         const prompt = page.getByText(
@@ -1169,7 +1169,7 @@ describe("row-assets", () => {
       );
       const compiled = await compileRust(entry, dir);
       const key = join(dir, "owner.key");
-      const { did } = JSON.parse(await run(binary("cf-row"), ["keygen", key]));
+      const { did } = JSON.parse(await run(binary("cf"), ["keygen", key]));
       const config = join(dir, "server.json");
       const signing = join(dir, "deployment.seed");
       await Deno.writeFile(
@@ -1194,8 +1194,8 @@ describe("row-assets", () => {
       );
       const serve = (dev: boolean, visit: (host: string) => Promise<void>) =>
         withServer(binary("commonfabric-row-server"), [config], visit, {
-          CF_ROW_SIGNING_SEED_FILE: signing,
-          CF_ROW_DEV_RELOAD: String(dev),
+          CF_SIGNING_SEED_FILE: signing,
+          CF_DEV_RELOAD: String(dev),
         });
       const publish = async () =>
         publishFiles(assets, {
@@ -1207,7 +1207,7 @@ describe("row-assets", () => {
           "index.html": new TextEncoder().encode("<main>Updated</main>"),
         });
       await serve(false, async (host) => {
-        const cli = connectCli(binary("cf-row"), host, dir, key);
+        const cli = connectCli(binary("cf"), host, dir, key);
         const { lineage } = compiled.lock;
         const { address } = await cli("create", "--home", "--root", lineage);
         const saved = await cli("save", address, entry, "--first");
@@ -1333,7 +1333,7 @@ describe("row-assets", () => {
         expect(
           (await verifiedBuild({ base, identity: before.identity })).manifest,
         ).toEqual(next);
-        expect(await (await fetch(origin + "/row/test")).text()).toBe(
+        expect(await (await fetch(origin + "/join")).text()).toBe(
           "<main>Updated</main>",
         );
         const old = manifest.files.find((f) => f.name === "index.html")!;

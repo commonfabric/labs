@@ -118,6 +118,15 @@ export const isCalibrationKey = (key: string): boolean =>
  * chart series, and moving it abandons that series the same way a rename does.
  */
 export const KEY_BENCHMARKS: readonly string[] = [
+  "runtime/memory/test/v2-engine-read.bench.ts > engine read/256 docs at head",
+  "runtime/memory/test/v2-engine-read.bench.ts > engine read/256 docs on a fork",
+  "runtime/piece/test/piece-cold-runtime.bench.ts > PiecesController.getDefaultPattern(runIt=true, fresh runtime)",
+  "runtime/piece/test/piece-cold-runtime.bench.ts > PiecesController.add(single persisted piece, fresh runtime)",
+];
+
+// Keep archived measurements visible under their original series keys.
+// Only the live benchmarks above have to appear in a new report.
+const ARCHIVED_KEYS = [
   "patterns/integration/topic-board-navigation.bench.ts > " +
   "topic board/journey",
   "patterns/integration/topic-board-scale.bench.ts > " +
@@ -134,7 +143,7 @@ export const KEY_BENCHMARKS: readonly string[] = [
  * Selects the product measurements shared by the key tile and its drilldown.
  */
 export const isKeyBenchmark = (key: string): boolean =>
-  KEY_BENCHMARKS.includes(key);
+  KEY_BENCHMARKS.includes(key) || ARCHIVED_KEYS.includes(key);
 
 /** Where the report begins, wherever stdout put it. */
 const REPORT_START = /\{\s*"version"\s*:/;

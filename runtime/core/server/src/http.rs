@@ -865,8 +865,9 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
 fn navigation(path: &str, headers: &HeaderMap) -> bool {
     let mut segments = path.trim_start_matches('/').split('/');
     match segments.next().unwrap_or_default() {
-        "" | "row" => true,
-        ".embed" => segments.next() == Some("row"),
+        "" | "join" => true,
+        ".embed" => segments.next().is_some_and(|part| !part.is_empty()),
+        target if target.starts_with("cf%3A%2F%2F") => true,
         "spaces" => !segments.any(|part| matches!(part, "api" | "ws" | "health")),
         "ws"
         | "health"

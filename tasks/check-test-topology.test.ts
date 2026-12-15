@@ -1521,11 +1521,11 @@ describe("running the check and saying what it found", () => {
 });
 
 describe("compiled row workflow", () => {
-  it("claims only pattern tests run by cf-row and diagnoses duplicate ownership", () => {
-    const path = "patterns-row/apps/example.test.tsx";
+  it("claims only pattern tests run by cf and diagnoses duplicate ownership", () => {
+    const path = "patterns/apps/example.test.tsx";
     const external = compiledRowTest;
     expect(checkTree([], [path], { external })).toEqual([]);
-    expect(checkTree([], ["patterns-row/apps/example_test.ts"], { external }))
+    expect(checkTree([], ["patterns/apps/example_test.ts"], { external }))
       .toHaveLength(1);
     expect(
       checkTree([], [path], {

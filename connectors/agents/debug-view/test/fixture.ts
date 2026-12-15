@@ -23,7 +23,7 @@ import {
   propsOf,
   readValue,
   textContent,
-} from "../../../../patterns/tools/test-support/vnode-helpers.ts";
+} from "../../../vnode-helpers.ts";
 import DebugView, {
   type AgentCommandValue,
   type DebugOutput,

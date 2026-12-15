@@ -10,7 +10,7 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
-import { createRuntime } from "../runtime/cli/lib/dev.ts";
+import { createRuntime } from "./connector-tests/runtime.ts";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import {
   cfcheck,

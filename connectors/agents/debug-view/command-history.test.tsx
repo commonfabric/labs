@@ -4,7 +4,7 @@ import {
   hasText,
   innermostNode,
   isElement,
-} from "../../../patterns/tools/test-support/vnode-helpers.ts";
+} from "../../vnode-helpers.ts";
 import type { AgentCommandValue } from "./main.tsx";
 import { DebugViewFixture } from "./test/fixture.ts";
 

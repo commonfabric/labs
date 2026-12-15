@@ -821,8 +821,8 @@ Options:
   --fabric-space <space>        Name or did:key with --fabric-api-url, or a row address
                                 whose authority supplies the server (omit --fabric-api-url)
   --fabric-identity <path>      PKCS#8 key for a name or did:key, ML-DSA-65 key from
-                                cf-row keygen for a row address
-  --fabric-delegation <file>    Row acts-for link from cf-row delegation issue --out
+                                cf keygen for a row address
+  --fabric-delegation <file>    Row acts-for link from cf delegation issue --out
                                 (required for rows, repeat in issuer order)
   --fabric-deployment <did>     Required deployment DID for a row address
   --fabric-foreign-spaces <json> Operator-admitted foreign space DID-to-host map

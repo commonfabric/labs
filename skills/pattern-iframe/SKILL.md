@@ -64,7 +64,7 @@ What the guides cannot leave to judgment:
   choices the page shows now and its `frontmatter.title` the pattern's name. A
   host that finds patterns by what they hold reads `[FS]` and never the guest's
   DOM, so such a pattern without one is known by its `[NAME]` alone.
-  `patterns/examples/iframe-verb-list/` returns one;
+  `patterns-legacy/examples/iframe-verb-list/` returns one;
   `docs/common/concepts/pattern.md` lists the key and
   `docs/specs/fuse-filesystem/8-fs-projections.md` its shapes.
 - One joint initial `pull()` barrier owns readiness for every resource an action
@@ -78,12 +78,13 @@ What the guides cannot leave to judgment:
   refused. "Images and other assets" in `docs/common/ai/iframe-pattern-guide.md`
   has the rest.
 
-`patterns/examples/iframe-verb-list/` is the smallest complete example, with a
-verb; `patterns/showcase/iframe-signal-atlas/` adds a per-user SQLite database
-and per-session output, `patterns/examples/iframe-cursor-canvas/` a presence
-room, and `patterns/examples/iframe-donut-menu/` pictures shipped as assets.
-`patterns/showcase/iframe-ring-loops/` is the exception, not a template: its
-`main.tsx` composes a `frame.tsx` that `scripts/write-iframe-wrapper.ts`
+`patterns-legacy/examples/iframe-verb-list/` is the smallest complete example,
+with a verb; `patterns-legacy/showcase/iframe-signal-atlas/` adds a per-user
+SQLite database and per-session output,
+`patterns-legacy/examples/iframe-cursor-canvas/` a presence room, and
+`patterns-legacy/examples/iframe-donut-menu/` pictures shipped as assets.
+`patterns-legacy/showcase/iframe-ring-loops/` is the exception, not a template:
+its `main.tsx` composes a `frame.tsx` that `scripts/write-iframe-wrapper.ts`
 generates, along with its `guest.js`. Do not copy its shape into a new pattern.
 
 Run the pattern or add a focused test when behavior, rather than only its data

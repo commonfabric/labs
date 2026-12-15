@@ -1,47 +1,32 @@
-/**
- * Test: the server's `incrementCounter` stream counts and logs each
- * invocation, and its view reports both.
- *
- * Run: deno task cf test patterns/dev/gideon-tests/test-cross-piece-server.test.tsx --root patterns --verbose
- */
-import { action, assert, NAME, pattern, TESTS, UI } from "commonfabric";
-import {
-  countElements,
-  hasText,
-} from "../../tools/test-support/vnode-helpers.ts";
-import CrossPieceServer from "./test-cross-piece-server.tsx";
+/** Records the time of each invocation of a shared counter. */
 
-export default pattern(() => {
-  const server = CrossPieceServer({ counter: 0, invocationLog: [] });
+import { control, test } from "@commonfabric/pattern-language/test";
 
-  const action_invoke = action(() => server.incrementCounter.send());
+import Subject from "./test-cross-piece-server.tsx";
 
-  return {
-    [TESTS]: [
-      { assertion: assert(() => server[NAME] === "Cross-Piece Test Server") },
-      { assertion: assert(() => server.counter === 0) },
-      { assertion: assert(() => server.invocationLog.length === 0) },
-      { assertion: assert(() => hasText(server[UI], "Counter Value: 0")) },
-      { assertion: assert(() => hasText(server[UI], "No invocations yet")) },
-      { assertion: assert(() => countElements(server[UI], "li") === 0) },
-
-      { action: action_invoke },
-      { assertion: assert(() => server.counter === 1) },
-      {
-        assertion: assert(() =>
-          server.invocationLog.length === 1 &&
-          server.invocationLog[0].startsWith("Invoked at ")
-        ),
-      },
-      { assertion: assert(() => hasText(server[UI], "Counter Value: 1")) },
-      { assertion: assert(() => !hasText(server[UI], "No invocations yet")) },
-      { assertion: assert(() => countElements(server[UI], "li") === 1) },
-
-      { action: action_invoke },
-      { assertion: assert(() => server.counter === 2) },
-      { assertion: assert(() => server.invocationLog.length === 2) },
-      { assertion: assert(() => countElements(server[UI], "li") === 2) },
-    ],
-    server,
-  };
+/** The empty message gives way to exactly one list item per send. */
+export const invocations = test("logs two calls to the counter", (t) => {
+  const owner = t.owner("Ada");
+  const subject = Subject({ counter: 0, invocationLog: [] });
+  return [
+    owner.sees(subject.name, "Cross-Piece Test Server"),
+    owner.sees(subject.counter, 0),
+    owner.sees(subject.invocationLog, []),
+    owner.fills(control("status", "Counter Value: 0"), ""),
+    owner.fills(control("note", "No invocations yet"), ""),
+    owner.lacks(control("listitem", "Invocation 1")),
+    owner.sends(subject.incrementCounter, {}),
+    owner.sees(subject.counter, 1),
+    owner.sees(subject.invocationLog, ["Invoked at 2023-11-14T22:13:20.000Z"]),
+    owner.fills(control("status", "Counter Value: 1"), ""),
+    owner.lacks(control("note", "No invocations yet")),
+    owner.fills(control("listitem", "Invocation 1"), ""),
+    owner.lacks(control("listitem", "Invocation 2")),
+    owner.sends(subject.incrementCounter, {}),
+    owner.sees(subject.counter, 2),
+    owner.sees(subject.invocationLog, (rows) => rows.length === 2),
+    owner.fills(control("listitem", "Invocation 1"), ""),
+    owner.fills(control("listitem", "Invocation 2"), ""),
+    owner.lacks(control("listitem", "Invocation 3")),
+  ];
 });
