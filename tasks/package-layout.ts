@@ -13,13 +13,12 @@ import { existsSync } from "@std/fs/exists";
 export const PACKAGE_PARENTS = ["base", "runtime"] as const;
 
 /** Compiled-row sources share the pattern categories and have their own checker. */
-export const ROW_PATTERNS_DIR = "patterns-row";
+export const ROW_PATTERNS_DIR = "patterns";
 
 /** The packages that sit at the top level of the repository. */
 export const TOP_LEVEL_PACKAGES = [
   "connectors",
   "dashboard",
-  "patterns",
   ROW_PATTERNS_DIR,
 ] as const;
 

@@ -549,8 +549,8 @@ deployment DID already in hand, run this from the package directory.
 ```sh
 deno task run -- --model-provider openai-codex --prompt "List the available views" \
   --fabric-space "$ADDRESS" --fabric-deployment "$DEPLOYMENT_DID" \
-  --fabric-identity "$HOME/.cf-row/agent.key" \
-  --fabric-delegation "$HOME/.cf-row/agent.link"
+  --fabric-identity "$HOME/.cf/agent.key" \
+  --fabric-delegation "$HOME/.cf/agent.link"
 ```
 
 - `--fabric-space` (`CF_HARNESS_FABRIC_SPACE`) takes
@@ -565,9 +565,9 @@ deno task run -- --model-provider openai-codex --prompt "List the available view
   the server description at `/.well-known/cf-server`. Failure to verify that
   description ends the run before the model starts.
 - `--fabric-identity` (`CF_HARNESS_FABRIC_IDENTITY`) names the agent's 32-byte
-  ML-DSA-65 seed file from `cf-row keygen`.
+  ML-DSA-65 seed file from `cf keygen`.
 - Repeat `--fabric-delegation` for each binary `acts-for` link written by
-  `cf-row delegation issue --out`, in issuer order. The flags replace the single
+  `cf delegation issue --out`, in issuer order. The flags replace the single
   default file in `CF_HARNESS_FABRIC_DELEGATION`.
 - `--max-confidentiality` sets the read bound when the session opens. Pass a
   JSON array of user DIDs or user atoms. Omitting it or passing `[]` limits the

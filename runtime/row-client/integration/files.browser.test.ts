@@ -78,7 +78,7 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
     const dir = await Deno.makeTempDir();
     resources.defer(() => Deno.remove(dir, { recursive: true }));
     await build(
-      fromFileUrl(new URL("patterns-row/system/fabrifile/main.tsx", root)),
+      fromFileUrl(new URL("patterns/system/fabrifile/main.tsx", root)),
       dir,
       "127.0.0.1:0",
       undefined,

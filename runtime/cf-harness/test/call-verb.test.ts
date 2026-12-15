@@ -1230,7 +1230,7 @@ describe("call-verb", () => {
     const trackerSource = () =>
       Deno.readTextFile(
         new URL(
-          "../../cli/integration/pattern/tracker.tsx",
+          "./fixtures/tracker.tsx",
           import.meta.url,
         ),
       );
@@ -1496,7 +1496,7 @@ describe("call-verb", () => {
           input: {
             sourceText: await Deno.readTextFile(
               new URL(
-                "../../cli/integration/pattern/tracker.tsx",
+                "./fixtures/tracker.tsx",
                 import.meta.url,
               ),
             ),

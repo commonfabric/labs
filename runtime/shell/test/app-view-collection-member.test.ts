@@ -24,11 +24,6 @@ import type { DID } from "@commonfabric/identity";
 import { type AppView, urlToAppView } from "@commonfabric/navigation";
 import { describe, it } from "@commonfabric/test-support/test";
 
-// The reader `cf cell get` takes an address through, which is what a citation
-// the view offers has to satisfy. The CLI's package exports only its command
-// tree, so the module is reached by path.
-import { normalizeLLMFriendlyRef } from "../../cli/lib/llm-friendly-ref.ts";
-
 import { templateBindings } from "./lit-template-markup.ts";
 
 function installBrowserGlobals(): () => void {
@@ -497,11 +492,9 @@ function citedReference(view: AppViewLike): string | undefined {
  * under an origin, as a browser does with the reference pasted after one.
  */
 function readBothWays(reference: string | undefined): {
-  cf: unknown;
   page: AppView;
 } {
   return {
-    cf: normalizeLLMFriendlyRef(String(reference)),
     page: urlToAppView(new URL(`http://page.invalid${reference}`)),
   };
 }
@@ -585,7 +578,6 @@ describe("AppView collection members", () => {
       // Each reader takes it for the collection, the member that collection
       // selects, and the space both are read in, with no binding supplied.
       expect(readBothWays(reference)).toEqual({
-        cf: { pieceId: "top", embeddedSpace: "naming-demo", path: [42] },
         page: {
           spaceName: "naming-demo",
           pieceSlug: "top",
@@ -614,7 +606,6 @@ describe("AppView collection members", () => {
       const reference = citedReference(view);
       expect(reference).toBe(`//${SPACE}/top/42`);
       expect(readBothWays(reference)).toEqual({
-        cf: { pieceId: "top", embeddedSpace: SPACE, path: [42] },
         page: { spaceDid: SPACE, pieceSlug: "top", pieceMember: "42" },
       });
     } finally {
@@ -645,7 +636,6 @@ describe("AppView collection members", () => {
       const reference = citedReference(view);
       expect(reference).toBe(`//${SPACE}/top/42`);
       expect(readBothWays(reference)).toEqual({
-        cf: { pieceId: "top", embeddedSpace: SPACE, path: [42] },
         page: { spaceDid: SPACE, pieceSlug: "top", pieceMember: "42" },
       });
     } finally {
@@ -691,7 +681,6 @@ describe("AppView collection members", () => {
         spaceName,
         reference: `//${cited}/top/42`,
         read: {
-          cf: { pieceId: "top", embeddedSpace: cited, path: [42] },
           page: {
             ...(cited === SPACE ? { spaceDid: SPACE } : { spaceName: cited }),
             pieceSlug: "top",

@@ -48,7 +48,6 @@ import {
   vintageRecordName,
   VINTAGES_DIR,
 } from "../pattern-vintage-layout.ts";
-import { PACKAGE_ROOTS } from "../package-layout.ts";
 
 /** One repository gate: what it is called, and what runs it. */
 export interface Gate {
@@ -261,17 +260,6 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     reachedBy: [],
   },
   {
-    name: "check-verb-session-sync",
-    kind: "gate",
-    run: ["task", "check-verb-session-sync"],
-    reachedBy: [
-      "docs/common/verbs/",
-      "docs/common/workflows/",
-      "runtime/cli/integration/",
-      "tasks/check-verb-session-sync.ts",
-    ],
-  },
-  {
     name: "check-pattern-tiers",
     kind: "gate",
     run: ["task", "check-pattern-tiers"],
@@ -348,33 +336,13 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     name: "check-completion-slots",
     kind: "gate",
     run: ["task", "check-completion-slots"],
-    // The command tree it walks and the two provider tables it
-    // subtracts against.
-    reachedBy: [
-      "runtime/cli/commands/",
-      "runtime/cli/lib/completion/",
-      "tasks/check-completion-slots.ts",
-    ],
+    reachedBy: ["runtime/core/cf/"],
   },
   {
     name: "check-command-docs",
     kind: "gate",
     run: ["task", "check-command-docs"],
-    // The command tree and the shuttle verbs, against the documents
-    // that could describe them: the documentation tree less the two
-    // parts of it no live document sits in, the authored skills, and
-    // the README of each workspace member the root config names.
-    reachedBy: [
-      "deno.jsonc",
-      "docs/",
-      "!docs/history/",
-      "!docs/plans/",
-      ...PACKAGE_ROOTS.map((root) => `${root}/**/README.md`),
-      "runtime/cli/commands/",
-      "runtime/cli/lib/shuttle/",
-      "skills/",
-      "tasks/check-command-docs.ts",
-    ],
+    reachedBy: ["runtime/core/cf/", "docs/development/cf.md"],
   },
   {
     name: "check-cfc-types",

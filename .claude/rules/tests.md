@@ -132,7 +132,7 @@ resolves on the thing actually happening:
 
 - In a browser test: `awaitViewSettled(page)` for "the view is interactive",
   then `waitForText`, `clickCfButton`, `clickCfButtonAndWaitForText` and the
-  rest of `patterns/integration/cfc-browser-helpers.ts`.
+  rest of `patterns-legacy/integration/cfc-browser-helpers.ts`.
 - With no page: resolve a `defer()` from a callback the test already registers
   — a cell sink, a subscription's `next`, the scheduler's `onError`.
 

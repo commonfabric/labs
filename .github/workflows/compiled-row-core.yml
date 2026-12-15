@@ -5,18 +5,18 @@ on:
   push:
     branches: [main]
     paths:
+      - "bin/cf"
       - "runtime/core/**"
       - "runtime/row-client/**"
       - "runtime/shell/**"
       - "runtime/lib-shell/**"
       - "runtime/ui/**"
       - "runtime/cf-harness/**"
-      - "patterns-row/**"
+      - "patterns/**"
       - "runtime/transition/**"
       - "runtime/state-inspector/**"
       - "runtime/fuse/row-mount/**"
       - "runtime/runner/bench/server-controls/**"
-      - "patterns/integration/controls/**"
       - "tasks/check-row-patterns.ts"
       - "tasks/test-topology/compiled-row.ts"
       - ".github/row-binaryen/**"
@@ -74,9 +74,9 @@ jobs:
         if: github.event_name == 'pull_request'
         working-directory: .
         run: |
-          if git diff --quiet HEAD^1 HEAD -- runtime/core runtime/row-client \
-            patterns-row runtime/transition runtime/state-inspector runtime/fuse/row-mount \
-            runtime/runner/bench/server-controls patterns/integration/controls \
+          if git diff --quiet HEAD^1 HEAD -- bin/cf runtime/core runtime/row-client \
+            patterns runtime/transition runtime/state-inspector runtime/fuse/row-mount \
+            runtime/runner/bench/server-controls \
             tasks/check-row-patterns.ts tasks/test-topology/compiled-row.ts .github/row-binaryen \
             base/api/cfc-authoring.ts runtime/html/src/jsx.d.ts 'runtime/ui/src/v2/row-components*.ts' \
             base/pattern-language base/pattern-compiler docs/specs/compiled-row-runtime \
@@ -202,7 +202,7 @@ jobs:
       - name: 🏗️ Build the signed server, CLI and compiler
         if: *browser
         working-directory: runtime/core
-        run: cargo build --locked --bin commonfabric-row-server --bin cf-row --bin commonfabric-compiler
+        run: cargo build --locked --bin commonfabric-row-server --bin cf --bin commonfabric-compiler
 
       - name: 🏗️ Build the browser assets
         if: *browser
@@ -212,8 +212,7 @@ jobs:
         if: *browser
         run: |
           deno task check-row-patterns
-          git ls-files -z 'patterns-row/*.test.ts' 'patterns-row/*.test.tsx' |
-            xargs -0 runtime/core/target/debug/cf-row test --seed "$(deno task -q test-seed)"
+          runtime/core/target/debug/cf test patterns/ --seed "$(deno task -q test-seed)"
 
       - name: Run native client browser and unit tests
         if: *browser
@@ -267,7 +266,7 @@ jobs:
       - name: 🏗️ Build the signed server, CLI and compiler
         if: *browser
         working-directory: runtime/core
-        run: cargo build --locked --bin commonfabric-row-server --bin cf-row --bin commonfabric-compiler
+        run: cargo build --locked --bin commonfabric-row-server --bin cf --bin commonfabric-compiler
 
       - name: 🏗️ Build the browser assets
         if: *browser
@@ -279,7 +278,7 @@ jobs:
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
             runtime/transition/test/ runtime/state-inspector/row/ \
             runtime/fuse/row-mount/ runtime/runner/bench/server-controls/ \
-            patterns/integration/controls/ runtime/core/kernel/test-vectors/ \
+            runtime/core/kernel/test-vectors/ \
             runtime/core/workloads/tests/ base/pattern-compiler/test/flow.test.ts \
             base/pattern-compiler/test/topics.test.ts
 

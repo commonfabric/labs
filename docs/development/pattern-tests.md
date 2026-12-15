@@ -2,26 +2,26 @@
 
 A pattern test describes what each principal does and what that principal
 can observe. The Rust compiler checks the file and produces a test plan.
-`cf-row test` runs the plan in its own process, without a server, socket,
+`cf test` runs the plan in its own process, without a server, socket,
 browser, or JavaScript engine. The plan stays local. Only the pattern and
 its imports enter the test space.
 
 ## Run a test
 
-Build [cf-row](cf-row.md) and put it on your path. From the repository root
+Build [cf](cf.md) and put it on your path. From the repository root
 you can try the [tasting fixture](../../runtime/core/compiler/tests/fixtures/pattern-test/).
 
 ```sh
-(cd runtime/core && cargo build --locked --bin cf-row)
+(cd runtime/core && cargo build --locked --bin cf)
 export PATH="$PWD/runtime/core/target/debug:$PATH"
 cd runtime/core/compiler/tests/fixtures/pattern-test
-cf-row test main.test.ts
-cf-row test --seed 42 --json --store-dir ./stores main.test.ts
+cf test main.test.ts
+cf test --seed 42 --json --store-dir ./stores main.test.ts
 ```
 
-Pass one or more files, for example `cf-row test add.test.ts vote.test.tsx`.
-A directory selects its immediate `.test.ts` and `.test.tsx` files in
-filename order. A directory with no test files fails compilation.
+Pass one or more files, for example `cf test add.test.ts vote.test.tsx`.
+A directory selects `.test.ts` and `.test.tsx` files recursively in path
+order, skipping symbolic links. A directory with no test files fails compilation.
 The command compiles every file before it starts any test. A misspelled
 verb or an event of the wrong type stops the run with a file, line, and
 column. After compilation, a failure stops that test at its first failing
@@ -88,7 +88,7 @@ It uses the core's admission, handler, commit, and labeled read paths.
 ## Reproduce a failure
 
 The command prints the seed and a pass or failure for each test. Change
-`votes: 1` to `votes: 2` in the example and run `cf-row test vote.test.ts`.
+`votes: 1` to `votes: 2` in the example and run `cf test vote.test.ts`.
 The report includes the step's source and location, the received rows,
 and the differing field.
 
@@ -123,9 +123,9 @@ deno test -A --frozen base/pattern-language/parity/ --shuffle=$(deno task -q tes
 ```
 
 Each `patternTest` in a parity map names a test in the
-[native fixtures](../../runtime/core/cf-row/tests/fixtures/parity/).
+[native fixtures](../../runtime/core/cf/tests/fixtures/parity/).
 The suite stages the fixtures with source from the current rewrites in
-one temporary directory, runs `cf-row test --json --seed 42` on those
+one temporary directory, runs `cf test --json --seed 42` on those
 files, and compares the passing names with the maps. Run the suite to
 resolve the fixtures' local imports.
 

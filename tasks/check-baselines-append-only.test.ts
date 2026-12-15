@@ -154,6 +154,7 @@ describe("main()", () => {
     }
     const listed = (paths: readonly string[]) =>
       Promise.resolve(paths.map((path) => `${path}\n`).join(""));
+    if (asked.startsWith("ls-tree ")) return Promise.resolve("");
     const filter = "--diff-filter=D --name-only abc123...HEAD";
     if (asked === `diff --no-renames ${filter}`) {
       return listed([...deleted.removed, ...deleted.moved ?? []]);

@@ -193,9 +193,12 @@ describe("check-test-shuffle", () => {
     });
 
     it("accepts a shell harness whose order is recorded as the test", () => {
-      expect(problemWith("./integration/integration.sh")).toBeUndefined();
-      expect(problemWith("timeout 600 ./integration/fuse-exec.sh"))
-        .toBeUndefined();
+      expect(
+        problemWith("./integration/scenario.sh", [{
+          path: "integration/scenario.sh",
+          reason: "one ordered scenario",
+        }]),
+      ).toBeUndefined();
     });
 
     it("refuses a shell harness nobody has decided about", () => {
@@ -340,7 +343,7 @@ describe("check-test-shuffle", () => {
   describe("a runner written where it is easy to miss", () => {
     it("finds a `deno test` inside a command substitution", () => {
       const problems = commandsOf("echo $(deno test -A)")
-        .map(problemWith)
+        .map((command) => problemWith(command))
         .filter((problem) => problem !== undefined);
       expect(problems).toHaveLength(1);
     });
@@ -390,10 +393,7 @@ describe("check-test-shuffle", () => {
     const TRACKED = [
       "tasks/run-test-batches.ts",
       "runtime/deno-web-test/runner.ts",
-      "runtime/cli/lib/test-runner.ts",
-      "runtime/cli/integration/integration.sh",
-      "runtime/cli/integration/acl.sh",
-      "runtime/cli/integration/fuse-exec.sh",
+      "runtime/core/cf/src/tests_command.rs",
     ];
     const WRITTEN = [
       "run-test-batches.ts deno-web-test/cli.ts cf test",
@@ -423,17 +423,29 @@ describe("check-test-shuffle", () => {
 
     it("names an exemption for a harness the tree no longer holds", () => {
       const stale = staleRecords(
-        TRACKED.filter((file) => file !== "runtime/cli/integration/acl.sh"),
+        TRACKED,
         WRITTEN,
+        [{
+          path: "runtime/example/integration/acl.sh",
+          reason: "one scenario",
+        }],
       );
       expect(stale).toHaveLength(1);
-      expect(stale[0]!.command).toBe("runtime/cli/integration/acl.sh");
+      expect(stale[0]!.command).toBe("runtime/example/integration/acl.sh");
     });
 
     it("names an exemption a second harness of the same name would take", () => {
       const stale = staleRecords(
-        [...TRACKED, "runtime/oven/integration/acl.sh"],
+        [
+          ...TRACKED,
+          "runtime/example/integration/acl.sh",
+          "runtime/oven/integration/acl.sh",
+        ],
         WRITTEN,
+        [{
+          path: "runtime/example/integration/acl.sh",
+          reason: "one scenario",
+        }],
       );
       expect(stale).toHaveLength(1);
       expect(stale[0]!.problem).toContain("runtime/oven/integration/acl.sh");

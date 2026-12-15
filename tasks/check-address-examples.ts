@@ -8,14 +8,7 @@
  * grammar tells you that prose somewhere teaches the spelling it retired.
  *
  * The row client checks `cf://` addresses with `parseAddressStrict()`. Cell
- * references go to the runner's `parseCellReference()`. The CLI reaches it via
- * `normalizeLLMFriendlyRef` in `runtime/cli/lib/llm-friendly-ref.ts`, which
- * parses with it and then adds what a command invocation needs: a piece
- * segment in the CLI's own vocabulary, and a space that agrees with the
- * command's target space. An example in a document is not an invocation — it
- * names no command, it carries no target space, and it writes its piece as a
- * stand-in — so what it answers to is the grammar, and every rule `cf` holds
- * an address's shape to is a rule of the grammar.
+ * references go to the runner's `parseCellReference()`.
  *
  * ## What counts as an address example
  *
@@ -140,21 +133,10 @@ export const EXEMPTIONS: readonly Exemption[] = [
       "one address",
   },
   {
-    file: "runtime/cli/lib/callable.ts",
-    example: "//<space>/<id>@scope",
-    reason: "the doc comment writes the shape a caller reads the parts out " +
-      "of, with a hole in the scope slot, rather than one address",
-  },
-  {
     file: "runtime/navigation/test/view.test.ts",
     example: "/@<space>/<collection>/<member>",
     reason: "a page URL, which keeps the mark the cell reference grammar " +
       "retired",
-  },
-  {
-    file: "skills/cf/SKILL.md",
-    example: "/@my-space/tracker/items",
-    reason: "the bullet quotes it as the spelling the CLI refuses",
   },
   {
     file: "tasks/check-address-examples.ts",
@@ -171,7 +153,10 @@ export const EXEMPTIONS: readonly Exemption[] = [
  * addresses those documents quote are the ones that were current when each was
  * written.
  */
-const EXEMPT_PREFIXES: readonly string[] = ["docs/history/"];
+const EXEMPT_PREFIXES: readonly string[] = [
+  "docs/history/",
+  "patterns-legacy/",
+];
 
 /** Which reader a file this check governs is read by. */
 export type GovernedKind = "markdown" | "source";

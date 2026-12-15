@@ -31,7 +31,6 @@
     "./base/ts-transformers",
     "./runtime/agent-runner",
     "./runtime/cf-harness",
-    "./runtime/cli",
     "./runtime/deno-web-test",
     "./runtime/fuse",
     "./runtime/generated-patterns",
@@ -56,7 +55,6 @@
     "./connectors/github/activity-view",
     "./connectors/github/connector",
     "./connectors/github/host",
-    "./patterns",
     "./tasks",
     "./scripts"
   ],
@@ -101,17 +99,11 @@
     // Reads a specs checkout through git at a named revision and writes the
     // snapshot the gate above reads; the public build never runs it.
     "cfc-spec-snapshot": "deno run --allow-read --allow-write=runtime/runner/src/cfc/kernel --allow-run=git --allow-env=CF_SPECS_DIR,HOME ./tasks/cfc-spec-snapshot.ts",
-    "check-verb-session-sync": "deno run --allow-read ./tasks/check-verb-session-sync.ts",
-    // Building the CLI's command tree is what this walks, and mounting it
-    // resolves the whole CLI — including the SQLite library `cf inspect`
-    // opens spaces with, which is why this needs --allow-ffi.
-    "check-completion-slots": "deno run --allow-read --allow-env --allow-sys --allow-ffi ./tasks/check-completion-slots.ts",
-    "check-command-docs": "deno run --allow-read --allow-env --allow-sys --allow-ffi ./tasks/check-command-docs.ts",
+    "check-completion-slots": "cd runtime/core && cargo test --locked -p commonfabric-core-cf --bin cf surface::completion_slots -- --exact",
+    "check-command-docs": "cd runtime/core && cargo test --locked -p commonfabric-core-cf --bin cf surface::command_docs -- --exact",
     // Reports the docs/ link graph; --allow-write serves its --out flag.
     "docs-links": "deno run --allow-read --allow-write ./scripts/docs-links.ts",
-    "cf": "deno run --allow-run --allow-env --allow-read ./runtime/cli/launcher.ts",
-    // The team's Topics board from the command line; see skills/topics.
-    "topics": "deno run --unstable-lazy-dynamic-imports --allow-net --allow-read --allow-write --allow-env --allow-run ./patterns/apps/topics/tools/topics.ts",
+    "cf": "ROOT=\"$(pwd)\" && cd \"$INIT_CWD\" && \"$ROOT/bin/cf\"",
     "agents-host": "deno run -A ./connectors/agents/host/main.ts",
     "github-host": "deno run -A ./connectors/github/host/main.ts",
     "test": "./tasks/workspace-tests.ts",
@@ -132,10 +124,7 @@
     "integration": "./tasks/integration.ts",
     "demo": "./tasks/demo.ts",
     "dashboard": "deno run --allow-net --allow-run=deno,git --allow-read --allow-write --allow-env dashboard/server.ts",
-    "profile": "./scripts/restart-local-dev.sh --inspect-brk",
-    "cf-profile": "ROOT=\"$(pwd)\" && cd \"$INIT_CWD\" && deno run -A \"$ROOT/runtime/cli/support/profiling/cf-profile.ts\"",
-    "cf-inspect-brk": "bash -lc 'ROOT=\"$(pwd)\" && cd \"$INIT_CWD\" && deno run --inspect-brk --allow-net --allow-ffi --allow-read --allow-write --allow-env --allow-run --allow-sys=networkInterfaces,uid \"$ROOT/runtime/cli/mod.ts\" \"$@\"' --",
-    "cf-profile-brk": "bash -lc 'ROOT=\"$(pwd)\" && cd \"$INIT_CWD\" && deno run --inspect-brk --allow-net --allow-ffi --allow-read --allow-write --allow-env --allow-run --allow-sys=networkInterfaces,uid \"$ROOT/runtime/cli/mod.ts\" \"$@\"' --"
+    "profile": "./scripts/restart-local-dev.sh --inspect-brk"
   },
   "compilerOptions": {
     "jsx": "react-jsx",
@@ -158,11 +147,8 @@
     "**/.cache/",
     "**/coverage/",
     "./docs/history/",
-    "**/.doccheck*",
-    // An iframe pattern's guest bundle, which `deno bundle` writes from the
-    // `guest.ts` or `guest.tsx` beside it and the pattern reads as a data
-    // file. The source is what gets formatted, linted and type-checked.
-    "patterns/*/iframe-*/**/guest.js"
+    "./patterns-legacy/",
+    "**/.doccheck*"
   ],
   "lint": {
     "exclude": [
@@ -214,12 +200,6 @@
       "base/static/assets/",
       "base/ts-transformers/test/fixtures",
       "base/schema-generator/test/fixtures",
-      // Attached data files travel byte-for-byte and their bytes are asserted
-      // on; formatting them would rewrite the thing under test.
-      "runtime/cli/integration/pattern/data/",
-      // Language fixtures reproduce files from the surveyed repositories, and
-      // the viewer is tested on those bytes.
-      "runtime/cli/test/fixtures/view-language/",
       // Generated, and its bytes are compared with what generates it.
       "base/data-model/test/fixtures/fvj1-conformance.json",
       "base/data-model/test/fixtures/hash-conformance.json",
@@ -259,7 +239,6 @@
     "lit": "npm:lit@^3.3.3",
     "multiformats": "npm:multiformats@^14.0.4",
     "turndown": "npm:turndown@^7.2.4",
-    "unicode-case-folding": "npm:unicode-case-folding@1.1.1",
     "zod": "npm:zod@^4.4.3"
   }
 }

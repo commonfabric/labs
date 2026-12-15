@@ -1,23 +1,17 @@
-import { assert, pattern, TESTS } from "commonfabric";
-import DirectRelease from "./direct-release.tsx";
+/** Readers see the default and a separate instance's custom message. */
 
-export default pattern(() => {
-  const defaultRelease = DirectRelease({});
-  const customRelease = DirectRelease({ message: "Review-ready summary" });
+import { test } from "@commonfabric/pattern-language/test";
+import Release from "./direct-release.tsx";
 
-  const assert_default_message = assert(() =>
-    defaultRelease.message === "Private until reader evidence is present"
-  );
-  const assert_custom_message = assert(() =>
-    customRelease.message === "Review-ready summary"
-  );
-
-  return {
-    [TESTS]: [
-      { assertion: assert_default_message },
-      { assertion: assert_custom_message },
-    ],
-    defaultRelease,
-    customRelease,
-  };
-});
+export const messages =
+  test("direct-release grants the space reader both messages", (t) => {
+    const owner = t.owner("Alice");
+    const reader = t.reader("Bob");
+    const initial = Release({});
+    const custom = Release({ message: "Review-ready summary" });
+    return [
+      reader.sees(initial.message, "Private until reader evidence is present"),
+      reader.sees(custom.message, "Review-ready summary"),
+      owner.sees(custom.message, "Review-ready summary"),
+    ];
+  });

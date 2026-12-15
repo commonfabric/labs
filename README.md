@@ -51,11 +51,10 @@ can run their own spaces or use hosted versions.
 2. Clone this repo
 3. Run `mise install` in the repo to install the pinned Deno version
 4. Install the Git hooks: `deno task install-hooks` (optional)
-   - Put `cf` on PATH once: `deno task install-cf`. The copy it installs serves
-     every checkout, and shell completion needs it — see
-     [Installing `cf` on PATH](./runtime/cli/README.md#installing-cf-on-path).
-5. Start local dev servers: `./scripts/start-local-dev.sh`
-6. Access the application at <http://localhost:8000>
+   - Install Rust with rustup. The toolchain is pinned in `runtime/core/`.
+   - Run `deno task install-cf` to put the checkout wrapper on PATH.
+5. Run [`bin/cf dev`](./docs/development/cf.md) to build and start the server.
+6. Open <http://127.0.0.1:8090/> and select `~/.cf/dev.key` to sign in.
 7. If you're contributing regularly, consider setting up a test-reporting key
    (`deno task test-records-key setup`), so your local test runs add to the
    shared history of test durations and flaky tests. There is no rush: a key
@@ -90,8 +89,9 @@ written in Deno2, that provides the distributed runtime and storage.
 **Frontend ([Shell](./runtime/shell))**: A web client interface written with Lit
 Web Components for interacting with Common Fabric spaces.
 
-**CLI (cf)**: Command-line interface for managing pieces, linking patterns, and
-deploying to spaces. Run `deno task cf --help` for command reference.
+**CLI ([cf](./docs/development/cf.md))** manages spaces and runs the server.
+Test the compiled [patterns](./patterns/README.md) with `bin/cf test patterns/`.
+Use `patterns-legacy/` only as a read-only porting reference.
 
 **UI Components ([runtime/ui](./runtime/ui))**: Custom VDOM layer and `cf-`
 prefixed components for pattern UIs.

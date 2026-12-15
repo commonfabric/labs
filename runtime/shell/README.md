@@ -11,7 +11,15 @@
 
 ## Routes
 
-The shell currently supports these browser URL forms:
+The shell served by `cf serve` opens Home at `/`. A product link has one
+percent-encoded canonical address component at the root, or under `/.embed/`
+when embedded. A link may select a panel with the `panel` query parameter. An
+invitation opens `/join` with `address`, `invite`, an optional `instance` and a
+secret fragment. Startup clears the URL to `/join` before sign-in.
+
+### Cell shell routes
+
+The separate Toolshed frontend supports these browser URL forms:
 
 - `/<space-name-or-did>`: opens the space root pattern. A space with no root
   gets one when its owner opens it; anyone else the space admits is told that

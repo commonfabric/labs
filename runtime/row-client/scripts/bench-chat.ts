@@ -162,9 +162,9 @@ export async function reviewSend(
 
 /** Keeps the room and its FabriFile dependency in the same source tree. */
 export async function roomEntry(dir: string, count: number) {
-  const source = resolve(import.meta.dirname!, "../../../patterns-row/system");
+  const source = resolve(import.meta.dirname!, "../../../patterns/system");
   if (count === 30) return join(source, "fabrichat/main.tsx");
-  const system = join(dir, "patterns-row/system");
+  const system = join(dir, "patterns/system");
   await Deno.mkdir(system, { recursive: true });
   await run("cp", [
     "-R",

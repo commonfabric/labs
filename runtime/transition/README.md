@@ -123,10 +123,10 @@ inline replies, and uses creation receipts for parent references.
 
 The [bundled row patterns](patterns/) implement these ordinary write and read
 interfaces. They are standalone applications with limited fields. They do not
-install the full UI bundles under `patterns-row/`, migrate poll votes or
-reconstruct chat attachments. Topic text uses continuation fields to preserve
-long bodies. The event issuer is always the transition principal. A recorded
-author name is data.
+install the full UI bundles under `patterns/`, migrate poll votes or reconstruct
+chat attachments. Topic text uses continuation fields to preserve long bodies.
+The event issuer is always the transition principal. A recorded author name is
+data.
 
 Q24 assigns an absent envelope to space access with bottom confidentiality and
 integrity. Explicit public labels and supported personal messages are counted

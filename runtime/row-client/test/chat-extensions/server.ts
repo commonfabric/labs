@@ -138,13 +138,13 @@ export async function deployment(
   ) => Promise<void>,
 ) {
   const release = resolve(
-    Deno.env.get("CF_ROW_RELEASE_DIR") ??
+    Deno.env.get("CF_RELEASE_DIR") ??
       resolve(
         import.meta.dirname!,
         "../../../core/target/debug",
       ),
   );
-  const cli = join(release, "cf-row");
+  const cli = join(release, "cf");
   const assets = join(dirname(release), "row-assets");
   await using resources = new AsyncDisposableStack();
   const dir = await Deno.makeTempDir();

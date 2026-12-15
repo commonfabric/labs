@@ -253,13 +253,10 @@ and misses others.
 **Names identify chart series.** The dashboard tracks each benchmark by its
 origin file, group, and verbatim name. Renaming a bench or its group breaks
 the series: history stays under the old name and the renamed bench starts
-over. Five of those keys are written out in `KEY_BENCHMARKS` in
-`dashboard/bench-report.ts`: the topic board's `journey`, the 100-topic board
-load, and the `home cold`, `home warm`, and `room` steps of
-[the FabriChat setup benchmark](#setup-steps). The key benchmarks tile trends
-those and nothing else, so moving or renaming one of them costs that tile a
-fifth of what it reads, and moving the FabriChat setup file or renaming its
-group costs three fifths at once. Two things hold that in place:
+over. The live keys in `dashboard/bench-report.ts` cover engine reads at
+the head and on a fork and both cold-runtime piece benchmarks. The dashboard
+also recognizes archived Topic board and FabriChat setup measurements in
+stored reports. The workflow checks the live keys in two places.
 `deno task check-bench-workflow` fails a change that leaves one of those files
 out of the workflow's `deno bench` list, and the validation step fails a run
 whose report is missing any of them, which together keep such a change to a red

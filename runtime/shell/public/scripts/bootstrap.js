@@ -9,10 +9,14 @@ try {
   // Storage can be disabled for an embedded shell.
 }
 
-if (/^\/(?:\.embed\/)?row(?:\/|$)/.test(location.pathname)) {
+if (
+  /^\/(?:$|index\.html$|join(?:\/|$)|(?:\.embed\/)?cf%3A%2F%2F)/.test(
+    location.pathname,
+  )
+) {
   const initial = location.href;
-  if (/^\/row\/join(?:\/|$)/.test(location.pathname)) {
-    history.replaceState(null, "", "/row/join");
+  if (/^\/join(?:\/|$)/.test(location.pathname)) {
+    history.replaceState(null, "", "/join");
   }
   // deno-lint-ignore cf-imports/no-inline-module-import -- Only a row route may load the row component registry.
   const { startRowShell } = await import("/scripts/row.js");

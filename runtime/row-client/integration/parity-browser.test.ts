@@ -99,7 +99,7 @@ async function exercise(
     const seed = join(dir, "seed.json");
     await Deno.writeTextFile(seed, JSON.stringify({ rows }));
     await build(
-      join(workspace, "patterns-row", entry),
+      join(workspace, "patterns", entry),
       dir,
       "127.0.0.1:0",
       seed,
@@ -275,7 +275,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
     const dir = await Deno.makeTempDir();
     try {
       const debug = join(workspace, "runtime/core/target/debug");
-      const system = join(workspace, "patterns-row/system");
+      const system = join(workspace, "patterns/system");
       const assets = await tools(dir, debug);
       const app = await compile(
         join(dir, "room"),

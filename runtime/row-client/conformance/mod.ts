@@ -17,7 +17,7 @@ export { vectorChecks, vectors } from "./vectors.ts";
 async function start(server: string, seed: string, config: string) {
   const child = new Deno.Command(server, {
     args: ["--compile-mode", "in-process", config],
-    env: { CF_ROW_SIGNING_SEED_FILE: seed },
+    env: { CF_SIGNING_SEED_FILE: seed },
     stdout: "null",
     stderr: "piped",
   }).spawn();

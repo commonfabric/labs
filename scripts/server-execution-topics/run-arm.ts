@@ -109,8 +109,6 @@ const patch = await exec("git", ["diff", "HEAD", "--binary"]);
 await Deno.writeTextFile(join(runDir, "worktree.patch"), patch);
 const sourcePaths = [
   "scripts/server-execution-topics/run-arm.ts",
-  "scripts/server-execution-topics/seed-check.ts",
-  "patterns/integration/topic-board-fixture.ts",
 ];
 for (const path of sourcePaths) {
   const destination = join(runDir, "sources", path);

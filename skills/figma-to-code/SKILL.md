@@ -147,5 +147,5 @@ Place the file at: `runtime/ui/src/v2/components/cf-{name}/cf-{name}.figma.ts`
 
 - Mapping files: `runtime/ui/src/v2/components/**/*.figma.ts`
 - Component source: `runtime/ui/src/v2/components/cf-*/cf-*.ts`
-- Component catalog: `patterns/dev/catalog/catalog.tsx`
+- Component catalog: `patterns-legacy/dev/catalog/catalog.tsx`
 - UI component docs: `docs/common/components/COMPONENTS.md`

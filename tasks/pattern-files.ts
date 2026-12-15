@@ -44,7 +44,6 @@ export interface PatternTree {
 
 /** The trees shared by `cfcheck` and the deployment compatibility check. */
 export const PATTERN_TREES: readonly PatternTree[] = [
-  { directory: PATTERNS_DIR },
   ...CONNECTOR_PATTERN_SOURCES.map((source) => ({
     ...source,
     programRoot: ".",
@@ -101,6 +100,9 @@ export function patternKey(path: string, patternsDir?: string): string {
       ? normalizedPath.slice(prefix.length)
       : normalizedPath;
   }
+  if (normalizedPath.startsWith(`${PATTERNS_DIR}/`)) {
+    return normalizedPath.slice(PATTERNS_DIR.length + 1);
+  }
   for (const tree of PATTERN_TREES) {
     const prefix = `${tree.directory}/`;
     if (!normalizedPath.startsWith(prefix)) continue;
@@ -150,6 +152,7 @@ export function isPatternSource(
   if (path.endsWith(".test.ts") || path.endsWith(".test.tsx")) return false;
   const normalized = normalizePatternPath(path).replace(/^\.\//, "");
   if (
+    normalized.split("/").includes("patterns-legacy") ||
     normalized.startsWith(`${ROW_PATTERNS_DIR}/`) ||
     normalized.startsWith(
       `${normalizePatternPath(REPO_ROOT)}/${ROW_PATTERNS_DIR}/`,
@@ -201,6 +204,7 @@ export async function collectPatternFiles(
   dir: string = PATTERNS_DIR,
 ): Promise<string[]> {
   if (
+    normalizePatternPath(dir).split("/").includes("patterns-legacy") ||
     normalizePatternPath(dir).replace(/\/$/, "").split("/").at(-1) ===
       ROW_PATTERNS_DIR
   ) {

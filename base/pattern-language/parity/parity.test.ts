@@ -87,7 +87,7 @@ describe("parity", () => {
     )).rejects.toThrow("failed in rendered");
     expect(ran).toEqual(["plain", "rendered"]);
   });
-  it("checks rewrite functions and controls through `cf-row test`", {
+  it("checks rewrite functions and controls through `cf test`", {
     ignore: !native,
   }, async () => {
     const expected = suites.flatMap(([, { decisions }]) => {

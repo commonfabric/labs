@@ -1,4 +1,4 @@
-# Builds the compiled-row server (cf-row, with the browser build embedded)
+# Builds the compiled-row server (cf, with the browser build embedded)
 # for watershed, the compiled-row runtime's staging host, from each push to
 # compiled-row/v2. Watershed runs builds of this branch under a time-bounded
 # exception to infra's main-only deployment rule (commonfabric/infra
@@ -23,7 +23,7 @@ on:
       - "runtime/ui/**"
       - "runtime/cf-harness/**"
       - "base/content-hash/**"
-      - "patterns-row/**"
+      - "patterns/**"
       - "base/pattern-language/**"
       - "base/pattern-compiler/**"
       - "deno.jsonc"
@@ -68,22 +68,22 @@ jobs:
         name: 🏗️ Build the browser assets
         run: deno task row-assets
 
-      - name: 🏗️ Build cf-row with the browser build embedded
+      - name: 🏗️ Build cf with the browser build embedded
         working-directory: runtime/core
-        run: cargo build --locked --release -p commonfabric-core-cf-row --features embed-assets
+        run: cargo build --locked --release -p commonfabric-core-cf --features embed-assets
 
       - name: Record the binary and its source
         run: |
           mkdir -p "$RUNNER_TEMP/publication"
-          cp runtime/core/target/release/cf-row "$RUNNER_TEMP/publication/cf-row"
+          cp runtime/core/target/release/cf "$RUNNER_TEMP/publication/cf"
           cd "$RUNNER_TEMP/publication"
-          sha256sum cf-row
+          sha256sum cf
           printf '%s\n' "$GITHUB_SHA" > SOURCE_COMMIT
 
       - name: Upload the binary
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: cf-row
+          name: cf
           path: ${{ runner.temp }}/publication/
           if-no-files-found: error
 
@@ -111,14 +111,14 @@ jobs:
         name: Download the binary
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: cf-row
+          name: cf
           path: publication
 
       - name: Select the release binary for the browser tests
         run: |
           test "$(cat publication/SOURCE_COMMIT)" = "$GITHUB_SHA"
-          chmod +x publication/cf-row
-          echo "CF_ROW_RELEASE=$PWD/publication/cf-row" >> "$GITHUB_ENV"
+          chmod +x publication/cf
+          echo "CF_RELEASE=$PWD/publication/cf" >> "$GITHUB_ENV"
 
       - name: 🏗️ Build the standalone server and compiler
         working-directory: runtime/core
@@ -153,17 +153,17 @@ jobs:
         if: github.ref == 'refs/heads/compiled-row/v2'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: publication/cf-row
+          subject-path: publication/cf
 
       - name: Name the publication for infra's releases/watershed.json
         if: github.ref == 'refs/heads/compiled-row/v2'
         run: |
           {
-            echo "### cf-row for watershed"
+            echo "### cf for watershed"
             echo
             echo '```json'
             jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" \
-              --arg sha256 "$(sha256sum publication/cf-row | cut -d' ' -f1)" \
+              --arg sha256 "$(sha256sum publication/cf | cut -d' ' -f1)" \
               '{labs: {repository: "https://github.com/commonfabric/labs", ref: "refs/heads/compiled-row/v2", sha: $sha, run_id: ($run | tonumber), binary_sha256: $sha256}}'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

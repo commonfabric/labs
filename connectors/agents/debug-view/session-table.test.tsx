@@ -1,9 +1,5 @@
 import { action, assert, pattern, TESTS, UI } from "commonfabric";
-import {
-  findNodeByProp,
-  fireClick,
-  textContent,
-} from "../../../patterns/tools/test-support/vnode-helpers.ts";
+import { findNodeByProp, fireClick, textContent } from "../../vnode-helpers.ts";
 import {
   DebugViewFixture,
   sessionRowPrecedes,

@@ -227,7 +227,7 @@ export async function prepare(
     if (!app) {
       const entry = target !== name
         ? await windowedChat(temp, target === "partitioned-chat")
-        : resolve(core, "../../patterns-row", entries[name]);
+        : resolve(core, "../../patterns", entries[name]);
       app = await compile(
         join(temp, "build-" + target),
         release,
@@ -261,7 +261,7 @@ export async function prepare(
         await compile(
           join(temp, "build-home"),
           release,
-          resolve(core, "../../patterns-row", entries.home),
+          resolve(core, "../../patterns", entries.home),
         ),
       );
     }

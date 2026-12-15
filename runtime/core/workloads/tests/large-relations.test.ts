@@ -97,7 +97,7 @@ describe("large-relations", () => {
         ? await compile(
           join(temp, "home-plan-" + size),
           release,
-          resolve(core, "../../patterns-row/system/home/main.tsx"),
+          resolve(core, "../../patterns/system/home/main.tsx"),
         )
         : undefined,
     );

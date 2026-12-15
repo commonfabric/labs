@@ -198,7 +198,9 @@ function parseArgs(args: readonly string[]): {
 export async function runDump(args: readonly string[]): Promise<void> {
   const { root, out, files } = parseArgs(args);
   // Loaded from under `root`, so that the compiler is that checkout's.
-  const { createRuntime } = await import(`${root}/runtime/cli/lib/dev.ts`);
+  const { createRuntime } = await import(
+    `${root}/tasks/connector-tests/runtime.ts`
+  );
   const { resolveLocalProgram } = await import(
     `${root}/runtime/runner/src/harness/local-program.deno.ts`
   );
