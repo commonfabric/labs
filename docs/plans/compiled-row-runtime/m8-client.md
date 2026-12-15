@@ -200,9 +200,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - **Files owned.** `runtime/row-client/src/presence/`, and the relay in
   `runtime/core/server/src/presence/`, which M8.9 hands over.
 - **Rules.** The relay holds nothing but the latest value of each entry,
-  and keeps a set of changed entries for each receiver and no queue. The
-  label check is built as LABEL-106 proposes, marked
-  `RULING-PENDING(LABEL-106)`.
+  and keeps a set of changed entries for each receiver and no queue.
 - **Tests.** T-CLIENT-28, T-LABEL-41, and T-SERVER-17.
 
 ### M8.13 Guest frames
@@ -228,7 +226,6 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
   SQLite. The gate that holds a committed guest script to its source,
   `deno task check-iframe-bundles`, covers the guests of compiled
   patterns in this repository, and each is built with the guest module.
-  LABEL-107 is built as proposed, marked `RULING-PENDING(LABEL-107)`.
 - **Tests.** T-CLIENT-16, T-CLIENT-29, and T-CLIENT-30, in each supported
   browser.
 

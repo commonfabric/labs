@@ -56,6 +56,7 @@ one.
 | An entry of a room goes when its session does, by whatever the transport's keepalive is, and no time removes one. A room is per space | The owner | CLIENT-94, SERVER-58 |
 | Publishing presence is a write, and who may publish is decided as any write is | The owner | LABEL-106: a `writer` publishes by default, and a field's integrity requirements narrow that |
 | A guest frame is granted pointer lock, a gamepad, and media that plays with no gesture only where its declaration asks for each, and never fullscreen | The owner | LANG-133, PLAN-104, CLIENT-74 |
+| A presence entry is released to whoever may read its field, under a label the client derived and the server checked. A guest frame's label starts empty and is the label of what the frame sends | The owner | LABEL-106, LABEL-107 |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
@@ -170,7 +171,6 @@ built as proposed and marked.
 | Outcomes | The parts of an outcome under separate labels. What the sender of an undisclosed outcome learns. An outcome delivered after access changed | CALL-15, CALL-16, CALL-21 | None |
 | Metadata | Who may read an interface. Listings as row-set reads. A name readable by every reader. One result for everything not found | READ-6, READ-15, READ-16, ADDR-15, ADDR-17, SPACE-23 | None |
 | Members | A principal's role where `everyone` has an entry. Several owners, the last owner, no owner by configuration. Adding a member as a release. Removing a member. The members of a home space. Evidence for a verb with no template | SPACE-11 to SPACE-18, SPACE-25 | None |
-| Presence and guest frames | The label of a presence entry. What a guest frame's label starts from, and who is looking | LABEL-106, LABEL-107 | None |
 | Sending without reading | A role that admits a write without a read, and the label of what it writes | SPACE-10, SHARE-14 to SHARE-16 | `sender_role` |
 | Delegation | The acting principal of a device's session. A profile that acts as itself. The acting principal, integrity, and access of an agent's session. A bound a session states for itself. When a revoked delegation stops | IDENT-9 to IDENT-21 | None |
 | Invitations | An invitation addressed to a principal. What a preview shows | SHARE-3, SHARE-9, SHARE-11 | None |

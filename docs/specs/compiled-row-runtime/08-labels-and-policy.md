@@ -469,10 +469,7 @@ timing the engine reports, and an audit record.
   label that the kernel in the browser derived for it, as for any value
   computed from session-scope rows (CLIENT-55). The publication states that
   label, and the server relays the value only where the label flows to the
-  field's. A value read from `present` carries the field's label. What is
-  proposed here is the release of an entry and the relay of a value under a
-  label a client derived, and that part is a row of [Rulings
-  needed](#rulings-needed).
+  field's. A value read from `present` carries the field's label.
 - **LABEL-107.** A guest frame's label
   ([CLIENT-75](09-client-and-rendering.md#guest-frames)) is empty when the
   frame is made, because a frame has no storage and no network and so holds
@@ -487,8 +484,7 @@ timing the engine reports, and an audit record.
   frame carries the frame's label as the label of each argument, and a
   presence value from it carries the frame's label as its label
   (LABEL-106). The commit and the relay check those flows as they check
-  any. This requirement is proposed, and is a row of
-  [Rulings needed](#rulings-needed).
+  any.
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
@@ -1071,6 +1067,8 @@ correspondence procedure, which is where its text and its proof belong.
 | The setting `successor_trust` | It is removed when LABEL-97 is ruled, and the rule then holds in every deployment. Until then it stays, and is off unless set. |
 | A profile that reads with its person's access | A person's key may delegate the person's reads to a profile of the person. A read on the profile's session is admitted where the person may make it within the delegation's scope, what is read keeps the person's label, and nothing is written as the person ([IDENT-24](22-identity-and-delegation.md#representing-a-principal)). It holds with no setting. A scope finer than IDENT-6 states is left open. |
 | Who reads the member list | A principal whose role is `reader` or higher reads the list of a space's members, and a pattern reads it as its reader, labeled with the space (SPACE-16, SPACE-21, LANG-125, LANG-129). The record of membership changes stays with owners. The list is to move under a label of its own, which module 21 lists as an open question. |
+| The label of a presence entry | An entry, with its principal and the fact that its session is connected, is released to every session that may read the presence field. A published value is relayed under the label that the client's kernel derived, where the server finds that the label flows to the field's (LABEL-106). |
+| What a guest frame's label starts from, and who is looking | A frame's label is empty when the frame is made and grows with each thing delivered. The handle of the viewer's own principal adds nothing to it. The frame's label is the label of each argument a guest sends and of each presence value it publishes (LABEL-107). |
 
 ### Parked
 
@@ -1124,8 +1122,6 @@ proposed.
 | The arguments of a reviewed action | LANG-122 lets an argument read the rows of the lists the action sits in, disclosed values, and what the person entered, and nothing else. §3.8.4 requires integrity of the parameters of an intent and does not say which rendered values a parameter may be computed from. |
 | A principal read from a label | LANG-123 and LABEL-104 let a pattern read the subject of an `authored-by` or a `represents-principal` atom as a value, which carries the confidentiality of the labeled value and no integrity. §4.6.4.1 permits a bounded inspection of confidentiality labels and says nothing of reading an integrity atom's subject. |
 | The label and the integrity of bytes a person uploads | LABEL-105 gives the bytes no label apart from the field that holds their reference, and mints `ExternalIngest` at the upload, bound to the bytes' digest. The registry binds that atom to bytes a trusted host boundary admitted and does not name a member's upload as such a boundary, and nothing states that one stored copy may serve two fields with different labels. |
-| The label of a presence entry | LABEL-106 releases an entry, with its principal and the fact that its session is connected, to every session that may read the field, and relays a value under a label that the client's kernel derived and the server checked for flow. The specification defines no state that is shared and never stored, and its rule for a value a client computes covers display and not a relay to other principals. |
-| What a guest frame's label starts from, and who is looking | LABEL-107 starts a frame's label empty, joins into it the label of each thing delivered, gives the handle of the viewer's own principal no label, and makes the frame's label the label of each argument a guest sends and of each presence value it publishes. The ruling on guest frames as opaque functions fixes the output label and says nothing of where it starts or of who is looking. |
 | The members of a home space | SPACE-13 fixes a home space's owner and admits no `reader` or `writer`. §3.6.4 says a personal space has fixed membership and also that it can be converted. |
 | The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |
 | A profile that acts as itself | IDENT-11 and IDENT-12 let a person open a session as a profile through the profile's control statement, with no access of the person's. Not stated. |
