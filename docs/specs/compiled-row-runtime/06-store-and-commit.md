@@ -457,7 +457,11 @@ proposed at 256.
 - **STORE-36.** A reference column holds its target's slot beside its
   target's identifier while the target relation is loaded, so following a
   reference is an array index. A handler, an operator, and a check in a
-  loaded relation make no call into SQLite.
+  loaded relation make no call into SQLite, with one exception: the bytes
+  of a large value that the space's cache does not hold are read from
+  `blobs` (STORE-76). Those bytes are named by their hash and do not
+  change, so the read gives what the image's root holds whatever has
+  committed since.
 - **STORE-37.** A slot is not reused while the relation stays loaded. A
   removed row's slot is marked empty, so a root taken before the removal
   still reads the row.
@@ -763,7 +767,10 @@ after the database is closed and reopened.
   makes no call into SQLite. Building a root after a one-row write copies a
   bounded number of chunks at 100 and at 100,000 rows. Bytes held after a
   relation is dropped return to the level before it was loaded. Two views
-  and ten parameter bindings over one relation hold it once.
+  and ten parameter bindings over one relation hold it once. An operator
+  that reads a large field of 100 loaded rows twice reads `blobs` 100 times
+  and makes no other call into SQLite, and one that reads no large field
+  makes none.
 - **T-STORE-19. A failed write.** The transaction of a batch is made to
   fail. No reader sees the batch, no event is acknowledged, and the space
   reopens at its durable position.
