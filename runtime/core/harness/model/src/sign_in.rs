@@ -79,13 +79,12 @@ impl SignInError {
     /// the refresh token.
     pub fn sign_in_again(&self) -> bool {
         match self {
-            Self::Refused { status, code } => {
-                *status == 401
-                    || matches!(
-                        code.as_deref(),
-                        Some("invalid_grant" | "refresh_token_reused")
-                    )
-            }
+            // A status of 401 alone may be a refusal of the client, which
+            // no sign-in of a person changes.
+            Self::Refused { code, .. } => matches!(
+                code.as_deref(),
+                Some("invalid_grant" | "refresh_token_reused")
+            ),
             _ => false,
         }
     }
@@ -276,20 +275,39 @@ pub(crate) fn account_of(token: &str) -> Option<Secret> {
     (!account.is_empty()).then(|| Secret::new(account))
 }
 
-/// The code of a refusal: a short name the protocol defines. Anything else
-/// the service wrote is left out.
-fn refusal_code(body: &Value) -> Option<String> {
+/// The codes of a refusal that the service's protocol and OAuth define.
+const REFUSAL_CODES: [&str; 14] = [
+    "access_denied",
+    "authorization_pending",
+    "deviceauth_authorization_pending",
+    "expired_token",
+    "invalid_client",
+    "invalid_grant",
+    "invalid_request",
+    "invalid_scope",
+    "refresh_token_reused",
+    "server_error",
+    "slow_down",
+    "temporarily_unavailable",
+    "unauthorized_client",
+    "unsupported_grant_type",
+];
+
+/// What a refusal states as its code, in the service's own words.
+fn stated_code(body: &Value) -> Option<&str> {
     let error = body.get("error")?;
-    let code = error
+    error
         .as_str()
         .or_else(|| error.get("code")?.as_str())
-        .or_else(|| error.get("type")?.as_str())?;
-    let named = !code.is_empty()
-        && code.len() <= 64
-        && code
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
-    named.then(|| code.to_owned())
+        .or_else(|| error.get("type")?.as_str())
+}
+
+/// The code of a refusal, where it is one the protocol defines. Anything
+/// else the service wrote is left out, because it may be a token the
+/// service repeats.
+fn refusal_code(body: &Value) -> Option<String> {
+    let stated = stated_code(body)?;
+    REFUSAL_CODES.contains(&stated).then(|| stated.to_owned())
 }
 
 fn read_tokens(body: &Value) -> Result<Tokens, SignInError> {
@@ -495,7 +513,7 @@ impl SignIn {
             .await?;
         if !(200..300).contains(&status) {
             let code = refusal_code(&body);
-            return match code.as_deref() {
+            return match stated_code(&body) {
                 Some("deviceauth_authorization_pending") => {
                     Ok(DevicePoll::Pending { slow_down: false })
                 }
@@ -799,6 +817,11 @@ mod tests {
             None
         );
         assert_eq!(refusal_code(&json!({ "message": "no" })), None);
+        // A value of the form of a code that is not one of the protocol's
+        // may be a token.
+        let unknown = json!({ "error": "secretToken0123" });
+        assert_eq!(refusal_code(&unknown), None);
+        assert_eq!(stated_code(&unknown), Some("secretToken0123"));
     }
 
     #[test]
@@ -809,7 +832,9 @@ mod tests {
         };
         assert!(refused(400, Some("invalid_grant")).sign_in_again());
         assert!(refused(400, Some("refresh_token_reused")).sign_in_again());
-        assert!(refused(401, None).sign_in_again());
+        assert!(refused(401, Some("invalid_grant")).sign_in_again());
+        assert!(!refused(401, None).sign_in_again());
+        assert!(!refused(401, Some("invalid_client")).sign_in_again());
         assert!(!refused(500, None).sign_in_again());
         assert!(!refused(400, Some("invalid_request")).sign_in_again());
         assert!(!SignInError::Unreachable.sign_in_again());

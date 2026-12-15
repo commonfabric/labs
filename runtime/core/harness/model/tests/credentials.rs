@@ -582,7 +582,7 @@ async fn a_refresh_token_the_service_no_longer_accepts_asks_for_a_new_sign_in() 
             json!({ "error": "invalid_grant", "error_description": "made-up-refresh-0 expired" }),
         ),
         (400, json!({ "error": { "code": "refresh_token_reused" } })),
-        (401, json!({})),
+        (401, json!({ "error": "invalid_grant" })),
     ] {
         let service = Server::start(move |number, _| {
             if number == 0 {
@@ -625,6 +625,29 @@ async fn a_refresh_token_the_service_no_longer_accepts_asks_for_a_new_sign_in() 
             (Boundary::Gateway, Class::gateway())
         );
         assert!(signed.kit.recorded().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_client_does_not_end_a_sign_in() {
+    for (status, refusal) in [
+        (401, json!({ "error": "invalid_client" })),
+        (401, json!({})),
+        (400, json!({ "error": "made-up-refresh-0" })),
+    ] {
+        let service = Server::start(move |number, _| match number {
+            1 => json_response(status, &refusal),
+            _ => json_response(200, &tokens("made-up-account", &number.to_string(), 3600)),
+        });
+        let signed = signed_in(vec![done()], service).await;
+        let gateway = signed.gateways.gateway(&model(), None).unwrap();
+        *signed.environment.now_ms.lock().unwrap() = NOW + 3_600_000;
+        let failure = Ask::default().send(&*gateway).await.unwrap_err();
+        assert_eq!(failure.message, "The sign-in could not be renewed.");
+        assert_eq!(failure.retry_after_ms, None);
+        assert!(!failure_text(&failure).contains("made-up-refresh"));
+        // Once the client is accepted, the stored sign-in is renewed.
+        Ask::default().send(&*gateway).await.unwrap();
     }
 }
 
