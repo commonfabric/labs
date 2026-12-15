@@ -583,6 +583,13 @@
         "tool": {
           "$ref": "#/$defs/ToolName",
           "description": "The tool's name."
+        },
+        "values": {
+          "description": "The values the call passes by handle.",
+          "items": {
+            "$ref": "#/$defs/PassedValue"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -4195,6 +4202,32 @@
         "session",
         "run",
         "call"
+      ],
+      "type": "object"
+    },
+    "PassedValue": {
+      "description": "A value the session holds and its model may not be shown, which a call passes by its handle (AGENT-38). A referent of the value is written `[reference]` in its text.",
+      "properties": {
+        "fields": {
+          "description": "The value's typed fields."
+        },
+        "label": {
+          "$ref": "#/$defs/Label",
+          "description": "The value's label. An endpoint that changes something with the value attaches it (TOOL-9, AH-CFC-18)."
+        },
+        "pointer": {
+          "description": "The reference position of the input the value stands at, as a JSON Pointer. The input holds the handle's identity there.",
+          "type": "string"
+        },
+        "text": {
+          "description": "The value's text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pointer",
+        "label",
+        "text"
       ],
       "type": "object"
     },

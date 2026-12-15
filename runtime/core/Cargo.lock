@@ -743,6 +743,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-external-tools"
+version = "0.0.0"
+dependencies = [
+ "harness-kit",
+ "harness-loop",
+ "harness-records",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "harness-kit"
 version = "0.0.0"
 dependencies = [

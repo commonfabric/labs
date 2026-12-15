@@ -167,7 +167,7 @@ records!(
     ToolOutcome = 2,
     Health = 1,
     ToolList = 2,
-    CallRequest = 1,
+    CallRequest = 2,
     EndpointError = 1,
     // The loop's tools and its classes.
     FinishInput = 1,
