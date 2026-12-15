@@ -212,12 +212,15 @@ of a session of its own (AGENT-39).
 - **AGENT-17.** A model request is retried a bounded number of times, and each
   attempt is an event (AH-LIFE-5). The profile's limits state the number. A
   request is sent again when the connection failed, when a stream ended before
-  its last event, and when the service answered with status 408, 429, or 500 or
-  above. Any other refusal fails the run at once. A response that holds no text
-  and no tool call is a failed attempt and is sent again under the same bound,
-  and a run whose last attempt is such a response fails with a class of its own.
-  A tool call is sent a second time only under its own identifier and only when
-  its descriptor says it is repeatable (TOOL-2).
+  its last event, when the service answered with status 408, 429, or 500 or
+  above, and when a stream holds an error the service marks as overload or rate
+  limiting. A service that refuses a credential the harness can renew is sent
+  the request once more after the renewal, as one of the attempts, and a second
+  refusal fails the run. Any other refusal fails the run at once. A response
+  that holds no text and no tool call is a failed attempt and is sent again
+  under the same bound, and a run whose last attempt is such a response fails
+  with a class of its own. A tool call is sent a second time only under its own
+  identifier and only when its descriptor says it is repeatable (TOOL-2).
 - **AGENT-18.** Canceling a run stops its model request, cancels its tool
   providers' calls and its children, and waits until every process the run
   started has ended. The terminal state is reported after that (AH-LIFE-3). A
@@ -243,19 +246,29 @@ of a session of its own (AGENT-39).
 A _model service_ is the service behind a gateway that runs the model. The
 word _provider_ alone always means a tool provider.
 
-- **AGENT-20.** A gateway adapter takes a request, returns parts as they
-  arrive, and ends with the complete message and the usage the model
-  service reported. It describes what the selected model supports: the
-  context size, native tools, reasoning controls, and whether the service
-  compacts a context itself.
+- **AGENT-20.** A gateway adapter takes a request, returns parts as they arrive,
+  and ends with the complete message and the usage the model service reported.
+  It describes what the selected model supports: the context size, native tools,
+  reasoning controls, and whether the service compacts a context itself. The
+  adapter writes the loop's context into the service's format, and the wording
+  it needs is the adapter's: the loop holds none. It writes a quoted part, a
+  summary, and an outcome that is not a result as a JSON string inside an object
+  of its own, so that no text of theirs can end the marking or be read as a
+  message of the person. A response that names a more specific model than the
+  one selected is accepted, and the usage records both names. A response cut at
+  the service's limit on output fails the attempt and is not sent again.
 - **AGENT-21.** Two adapters are built in: one for a gateway that speaks
   the OpenAI Responses or chat completions format, and one for the Codex
   Responses stream. Which adapter and which format a session uses is stated by
   its configuration and never inferred from a model's name.
-- **AGENT-22.** A failure of a model service does not move a run to
-  another credential, billing route, or data-processing route (AH-INV-5).
-  The owner of the credential a session uses, and where the credential
-  came from, are in the snapshot.
+- **AGENT-22.** A failure of a model service does not move a run to another
+  credential, billing route, or data-processing route (AH-INV-5). A stored
+  credential is bound to the origin it may be sent to and is refused to a
+  gateway at any other. An adapter follows no redirect, and sends nothing over a
+  connection that is not encrypted unless the address is a loopback one or the
+  gateway's entry says so. A renewal that returns another account's credential
+  is refused and not stored. The owner of the credential a session uses, and
+  where the credential came from, are in the snapshot.
 - **AGENT-23.** Usage is recorded for each attempt, with the model, the
   adapter, and the attempt's identifier, as the model service reported it.
   A counter the service did not report is absent and is never zero
@@ -273,12 +286,13 @@ word _provider_ alone always means a tool provider.
   counters of two. The terminal report
   holds what the caller was shown (AH-USAGE-6). The price table is
   configuration.
-- **AGENT-24.** The attribution a request carries to a gateway is passed
-  with the request. No process-wide variable holds it. Its fields are
-  listed in the records crate, are bounded, and hold no prompt text, no
-  tool content, no identifier of a person, and no secret. Each field says
-  whether the caller supplied it or the harness inferred it
-  (AH-DIAG-4).
+- **AGENT-24.** The attribution a request carries to a gateway is passed with
+  the request. No process-wide variable holds it. Its fields are listed in the
+  records crate, are bounded, and hold no prompt text, no tool content, no
+  identifier of a person, and no secret. Each field says whether the caller
+  supplied it or the harness inferred it (AH-DIAG-4). A gateway's entry says
+  whether its requests carry attribution, and a service that is not the
+  deployment's own gateway carries none unless its entry says so.
 - **AGENT-25.** The parts of a response in progress are sent to the
   callers that follow the run as they arrive. The store receives the
   complete message once.
