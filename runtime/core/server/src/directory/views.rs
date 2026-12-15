@@ -538,6 +538,7 @@ impl Live {
         {
             let roles = commonfabric_core_exec::roles::SpaceRoles::new(self.core.store().members());
             let resolver = crate::resolve::Resolver {
+                verified: Some(&peer.verified),
                 authority: &peer.authority,
                 space: self.core.space_id(),
                 actor: peer.session.principal,
@@ -756,6 +757,7 @@ impl Demand {
             }
             let roles = commonfabric_core_exec::roles::SpaceRoles::new(live.core.store().members());
             let resolver = crate::resolve::Resolver {
+                verified: Some(&peer.verified),
                 authority: &peer.authority,
                 space: live.core.space_id(),
                 actor: peer.session.principal,
@@ -767,6 +769,7 @@ impl Demand {
                 Some(row) => Some(row),
                 None => {
                     let resolver = crate::resolve::Resolver {
+                        verified: Some(&peer.verified),
                         actor: peer.reader(live)?,
                         ..resolver
                     };

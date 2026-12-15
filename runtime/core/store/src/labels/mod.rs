@@ -13,9 +13,12 @@ use std::{
     path::PathBuf,
 };
 
-use commonfabric_core_ir::plan::{CodecError, LineageId, PolicyDef, PolicyId};
+use commonfabric_core_ir::plan::{
+    AtomParameter, CodecError, IntegrityExpr, LineageId, PolicyDef, PolicyId, atom_kind,
+};
 use commonfabric_core_kernel::{
-    FactoredLabel, KernelFault, Label, LabelDictionary, LabelId, MemoPosition, TimedLabel,
+    Atom, FactoredLabel, KernelFault, Label, LabelDictionary, LabelId, MemoPosition, TimedLabel,
+    decisions::can_update_store_label,
 };
 use rusqlite::{params, types::ValueRef};
 
@@ -125,6 +128,68 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// A declaration's permanent ID within its owning plan lineage.
 pub type PolicyKey = (LineageId, PolicyId);
+
+/// A writer floor can gain requirements but cannot lose them (§8.12.4.1).
+/// Keep disjunctions intact. An alternative is not itself a requirement.
+fn retains_floor(current: &IntegrityExpr, proposed: &IntegrityExpr) -> bool {
+    fn conjuncts(expr: &IntegrityExpr) -> Vec<&IntegrityExpr> {
+        let mut result = Vec::new();
+        let mut pending = vec![expr];
+        while let Some(term) = pending.pop() {
+            match term {
+                IntegrityExpr::None => (),
+                IntegrityExpr::All { terms } => pending.extend(terms),
+                _ => result.push(term),
+            }
+        }
+        result
+    }
+    let required = conjuncts(proposed);
+    conjuncts(current)
+        .iter()
+        .all(|term| required.contains(term))
+}
+
+/// Store declarations carry requirements separately from value evidence.
+/// Changes to unresolved guards or writer authority need a policy transition.
+fn policy_label(policy: &PolicyDef) -> Result<Label> {
+    let mut label = Label::default();
+    for clause in &policy.confidentiality.clauses {
+        let mut atoms = Vec::new();
+        for atom in &clause.alternatives {
+            if !atom.guards.is_empty() || !atom.evidence.is_empty() {
+                return Err(Error::Write("Unresolved policy constraints"));
+            }
+            atoms.push(match (atom.kind, atom.parameters.as_slice()) {
+                (atom_kind::EXPIRES, [AtomParameter::Time { ticks }])
+                    if clause.alternatives.len() == 1 =>
+                {
+                    Atom::Expires(
+                        (*ticks)
+                            .try_into()
+                            .map_err(|_| Error::Write("Invalid policy expiry"))?,
+                    )
+                }
+                (kind, [AtomParameter::Principal { value }]) => {
+                    let name = String::from_utf16(&value.to_utf16())
+                        .map_err(|_| Error::Write("Invalid policy principal"))?;
+                    match kind {
+                        atom_kind::USER => Atom::User(name),
+                        atom_kind::SERVICE => Atom::Service(name),
+                        atom_kind::DISPLAYABLE_TO_USER => Atom::DisplayableToUser(name),
+                        _ => return Err(Error::Write("Unsupported policy principal")),
+                    }
+                }
+                _ => return Err(Error::Write("Unresolved policy atom")),
+            });
+        }
+        if atoms.is_empty() {
+            return Err(Error::Write("Empty policy clause"));
+        }
+        label.confidentiality.push(atoms);
+    }
+    Ok(label)
+}
 
 /// The space's current declarations keyed by plan lineage and policy ID.
 pub type PolicySet = BTreeMap<PolicyKey, PolicyDef>;
@@ -709,7 +774,17 @@ impl LabelWriteTx<'_, '_> {
 
     /// Appends the declaration admitted by the policy writer and advances its position.
     pub fn record_policy(&mut self, key: PolicyKey, policy: PolicyDef) -> Result<()> {
-        self.mutate(|_, delta, db| {
+        self.mutate(|base, delta, db| {
+            if let Some(prior) = delta.policies.get(&key).or_else(|| base.policies.get(&key))
+                && prior != &policy
+                && (!retains_floor(&prior.integrity, &policy.integrity)
+                    || prior.authorship != policy.authorship
+                    || prior.represented_principal != policy.represented_principal
+                    || prior.authorized_writers != policy.authorized_writers
+                    || !can_update_store_label(&policy_label(prior)?, &policy_label(&policy)?))
+            {
+                return Err(Error::Write("Non-monotone store policy"));
+            }
             let position = next_position(delta.position.policy)?;
             let bytes = codec::encode_policy(key, &policy)?;
             db.execute(

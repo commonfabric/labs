@@ -371,14 +371,6 @@ fn build(
                 l.plan.handlers.get_mut(&capture.handler).unwrap().bound = true;
             }
         }
-        l.outputs(&body_file, body, &root, outputs, &output)?;
-        if l.graph.facts.listing_permissions.contains(&origin) {
-            for (&view, out) in &l.plan.interface.outputs {
-                if !out.fields.is_empty() {
-                    l.plan.interface.listing_exports.insert(view);
-                }
-            }
-        }
         for (key, &handler) in &l.handlers.clone() {
             if let Some(attr) = l.graph.facts.record_policies.get(key).cloned() {
                 let name = l
@@ -393,18 +385,28 @@ fn build(
                 let mut record = Field::new(Ty::Void);
                 record.attributes.push(attr);
                 let policy = l.write_conditions(&name, &record, None)?;
-                l.plan.handlers[&handler].exported_verb.ok_or_else(|| {
-                    error(
-                        "PLAN-50",
-                        "a trusted event requires an exported verb".into(),
-                    )
-                })?;
                 l.plan.interface.trusted_actions.insert(
                     handler,
                     policy
                         .ok_or_else(|| error("PLAN-50", "missing trusted event policy".into()))?,
                 );
             }
+        }
+        l.outputs(&body_file, body, &root, outputs, &output)?;
+        if l.graph.facts.listing_permissions.contains(&origin) {
+            for (&view, out) in &l.plan.interface.outputs {
+                if !out.fields.is_empty() {
+                    l.plan.interface.listing_exports.insert(view);
+                }
+            }
+        }
+        for &handler in l.plan.interface.trusted_actions.keys() {
+            l.plan.handlers[&handler].exported_verb.ok_or_else(|| {
+                error(
+                    "PLAN-50",
+                    "a trusted event requires an exported verb".into(),
+                )
+            })?;
         }
         for (&view, def) in &l.plan.views {
             if let Some(template) = def.template

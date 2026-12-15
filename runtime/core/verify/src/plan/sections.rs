@@ -1172,7 +1172,68 @@ impl Schema<'_> {
                     )?;
                 }
                 Prediction::SessionLocal => {
-                    for &parameter in effects.writes_through_parameters.keys() {
+                    let EventBindingTarget::Handler { handler: id } = event.target else {
+                        return Err(EventPrediction);
+                    };
+                    let captured: PlanKeys<_> = effects
+                        .reads
+                        .through_parameters
+                        .keys()
+                        .filter_map(|param| handler.state.get(param).copied())
+                        .collect();
+                    let mut relations: PlanKeys<_> = effects.reads.relations.clone();
+                    relations.extend(
+                        effects
+                            .reads
+                            .fields
+                            .iter()
+                            .chain(&effects.writes)
+                            .map(|f| f.relation),
+                    );
+                    relations.extend(effects.creates.iter().chain(&effects.removes).copied());
+                    let mut fields: Vec<_> = argument.values().collect();
+                    let mut seen = PlanKeys::new();
+                    while let Some(field) = fields.pop() {
+                        self.charge(1)?;
+                        require(field.requires_integrity.is_none(), EventPrediction)?;
+                        if seen.insert(field.ty)
+                            && let TypeDef::Record { fields: nested } = self.ty(field.ty)?
+                        {
+                            self.charge(nested.len())?;
+                            fields.extend(nested.values());
+                        }
+                    }
+                    require(
+                        !effects.context.contains(&ContextValue::Time)
+                            && !effects.context.contains(&ContextValue::Random)
+                            && effects
+                                .reads
+                                .inputs
+                                .iter()
+                                .all(|input| captured.contains(input))
+                            && effects.reads.queries.is_empty()
+                            && !self.plan.interface.trusted_actions.contains_key(&id)
+                            && !self.plan.interface.event_floors.contains_key(&id)
+                            && !self.plan.interface.member_requirements.contains_key(&id)
+                            && handler.state.values().all(|input| {
+                                self.plan.inputs.get(input).is_some_and(|def| {
+                                    def.wish.is_none() && def.requires_integrity.is_none()
+                                })
+                            })
+                            && handler.exported_verb.is_none_or(|verb| {
+                                self.plan
+                                    .interface
+                                    .verbs
+                                    .get(&verb)
+                                    .is_some_and(|v| v.caller_requirements.is_none())
+                            }),
+                        EventPrediction,
+                    )?;
+                    for &parameter in effects
+                        .writes_through_parameters
+                        .keys()
+                        .chain(effects.reads.through_parameters.keys())
+                    {
                         let RefKind::Writable { row_type, .. } =
                             self.reference(parameter_type(params, parameter)?)?
                         else {
@@ -1180,24 +1241,20 @@ impl Schema<'_> {
                         };
                         let targets = self.relations_for(*row_type);
                         self.charge(targets.len())?;
-                        require(
-                            !targets.is_empty() && targets.iter().all(session),
-                            EventPrediction,
-                        )?;
+                        require(!targets.is_empty(), EventPrediction)?;
+                        relations.extend(targets.iter().copied());
                     }
                     require(
                         effects.effects.is_empty()
                             && effects.sends.is_empty()
-                            && effects.creates_instances.is_empty()
-                            && effects
-                                .writes
-                                .iter()
-                                .map(|f| &f.relation)
-                                .chain(&effects.creates)
-                                .chain(&effects.removes)
-                                .all(|id| self.plan.relations[id].scope == Scope::PerSession),
+                            && effects.creates_instances.is_empty(),
                         EventPrediction,
                     )?;
+                    for id in relations {
+                        let relation = self.relation(id)?;
+                        self.charge(relation.fields.len())?;
+                        require(relation.session_local(), EventPrediction)?;
+                    }
                 }
             }
         } else {

@@ -71,6 +71,12 @@ pub struct IntegrityDerivation {
     pub conclusion: DerivedIntegrity,
 }
 
+/// Verified variable assignments and the evidence context shared by one check.
+pub struct IntegrityCheck<'a, T> {
+    pub bindings: &'a [(&'a str, T)],
+    pub env: IntegrityMatchEnv<'a>,
+}
+
 /// Verified operation context for floor matching.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IntegrityMatchEnv<'a> {
@@ -81,7 +87,7 @@ pub struct IntegrityMatchEnv<'a> {
 }
 
 impl IntegrityMatchEnv<'_> {
-    fn matches(&self, pattern: &IntegrityPattern, witness: &IntegrityAtom) -> bool {
+    pub(crate) fn matches(&self, pattern: &IntegrityPattern, witness: &IntegrityAtom) -> bool {
         if !self.is_bound_to_value(witness) {
             return false;
         }

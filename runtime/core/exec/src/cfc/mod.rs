@@ -213,6 +213,20 @@ pub(crate) fn join(
     labels.join_ids(left, right).map_err(|_| Refusal::Refused)
 }
 
+/// A read observes additional confidentiality without transforming the value.
+pub(crate) fn observe(
+    labels: &mut LabelDictionary,
+    value: &TimedLabel,
+    observation: &TimedLabel,
+) -> Result<TimedLabel, Refusal> {
+    if observation == &labels.public() {
+        return Ok(value.clone());
+    }
+    labels
+        .observe(value, observation)
+        .map_err(|_| Refusal::Refused)
+}
+
 /// Reads of present and absent rows use the same authenticated bound.
 pub(crate) fn membership(
     world: &World,
@@ -255,11 +269,7 @@ pub(crate) fn project_field(
     {
         return Err(Cause::Integrity.refused());
     }
-    // A direct read under a public declaration does not transform the
-    // stored value. A join would discard its principal attestation.
-    if declared != &labels.public() {
-        value.label = join(labels, declared, &value.label)?;
-    }
+    value.label = observe(labels, &value.label, declared)?;
     Ok(value)
 }
 
@@ -461,6 +471,18 @@ pub(crate) fn check_roles(
     Ok(())
 }
 
+/// Selects the write policy whose integrity requirement accompanies the ceiling.
+pub(crate) fn field_write_policy(
+    policies: &ir::RelationPolicies,
+    field: &ir::FieldDef,
+) -> Option<ir::PolicyId> {
+    field
+        .write_ceiling
+        .or(policies.write_ceiling)
+        .or(field.floor)
+        .or(policies.declared_floor)
+}
+
 /// Resolves static declarations locally and dynamic declarations from the
 /// authenticated bindings at this position. Missing evidence fails closed.
 pub(crate) fn resolve(
@@ -544,17 +566,22 @@ pub(crate) fn resolve(
         let p = &def.policies;
         let floor = get(p.declared_floor)?;
         let existence = get(p.existence)?;
+        let mut membership = write(p.write_ceiling)?;
+        // PLAN-87 binds the default membership ceiling to the collection floor.
+        if p.write_ceiling.is_none() && p.existence.is_some() && p.existence == p.declared_floor {
+            membership.ceiling = existence.clone();
+        }
         world.existence.insert(relation, existence);
-        memberships.push((Destination::Membership(relation), write(p.write_ceiling)?));
+        memberships.push((Destination::Membership(relation), membership));
         for (&field, definition) in &def.fields {
             let declared = join(labels, &floor, &get(definition.floor)?)?;
-            world.field_labels.insert((relation, field), declared);
-            let mut destination = write(
-                definition
-                    .write_ceiling
-                    .or(p.write_ceiling)
-                    .or(definition.floor),
-            )?;
+            world
+                .field_labels
+                .insert((relation, field), declared.clone());
+            let mut destination = write(field_write_policy(p, definition))?;
+            if definition.write_ceiling.is_none() && p.write_ceiling.is_none() {
+                destination.ceiling = declared;
+            }
             if let Some(requirement) = definition.ty.requires_integrity {
                 destination.integrity = Some(
                     world

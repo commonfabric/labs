@@ -492,6 +492,7 @@ impl Live {
         let store = self.core.store();
         let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
         let resolver = crate::resolve::Resolver {
+            verified: Some(&peer.verified),
             authority: &peer.authority,
             space: self.core.space_id(),
             actor: peer.session.principal,

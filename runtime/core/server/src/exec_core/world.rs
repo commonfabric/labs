@@ -1,7 +1,7 @@
 //! Materialized execution state local to the single writer thread.
 
 use super::*;
-use commonfabric_core_exec::{RowKey, World, runtime::Destination};
+use commonfabric_core_exec::{RowKey, World};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 
@@ -249,27 +249,6 @@ pub(super) fn rows(
     Ok(rows)
 }
 
-/// Binds the default write ceiling to the declared collection floor
-/// (PLAN-87). Explicit ceilings and integrity requirements stay in force.
-fn bind_collection_floors(plan: &ExecutablePlan, world: &mut World) {
-    for (destination, policy) in &mut world.destinations {
-        let (relation, floor) = match *destination {
-            Destination::Membership(r) => (r, &world.existence[&r]),
-            Destination::Field(r, f) if plan.relations[&r].fields[&f].write_ceiling.is_none() => {
-                (r, &world.field_labels[&(r, f)])
-            }
-            _ => continue,
-        };
-        let declared = &plan.relations[&relation].policies;
-        if declared.write_ceiling.is_none()
-            && declared.existence.is_some()
-            && declared.existence == declared.declared_floor
-        {
-            policy.ceiling = floor.clone();
-        }
-    }
-}
-
 impl Worlds {
     fn make_room(&mut self, plan: &ExecutablePlan, p: PrincipalId, instance: [u8; 32]) {
         let cache_key = (plan.header.lineage, instance, p.0);
@@ -332,7 +311,7 @@ impl Worlds {
             || entry.plan != Some(verified.hash())
             || entry.time > policy.time
             || position != Some(policy.position)
-            || entry.expiry.is_some_and(|t| t <= policy.time as i64);
+            || entry.expiry.is_some_and(|t| t < policy.time as i64);
         if rebuild {
             *entry = Projection::default();
             entry.dictionary.advance_positions(policy.position)?;
@@ -486,7 +465,7 @@ impl Projection {
     ) -> HostResult<()> {
         for row in &changed {
             if let Some(t) = row.row.expiry {
-                if t > policy.time as i64 {
+                if t >= policy.time as i64 {
                     self.expiry = Some(self.expiry.map_or(t, |old| old.min(t)));
                 } else {
                     self.expired.insert(row.relation);
@@ -506,7 +485,6 @@ impl Projection {
                 &mut self.dictionary,
                 &self.classes,
             ))?;
-            bind_collection_floors(plan, &mut self.world);
         } else {
             checked(client::update_rows(
                 &mut self.world,
@@ -621,7 +599,7 @@ mod tests {
             position: labels.position(),
             ..Default::default()
         };
-        for (time, expected) in [(9, 1), (10, 0), (9, 1)] {
+        for (time, expected) in [(9, 1), (10, 1), (11, 0), (9, 1)] {
             policy.time = time;
             let projection = cache
                 .project(&plan, principal, &policy, &labels, image.sequenced(), None)

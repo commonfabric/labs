@@ -51,7 +51,7 @@ pub struct Shape {
 impl Shape {
     /// Resolves names across locks once. Within a lock IDs match directly.
     pub fn bind(&self, source: &Self) -> Result<FieldMap, Refusal> {
-        if self.parameters != source.parameters || (self.allow_skip && !source.allow_skip) {
+        if self.parameters != source.parameters || (source.allow_skip && !self.allow_skip) {
             return Err(Refusal::InvalidInput);
         }
         let mut used = BTreeSet::new();

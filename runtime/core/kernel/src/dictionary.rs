@@ -223,6 +223,26 @@ impl LabelDictionary {
         Ok(label.resolved.as_deref().unwrap_or(&class.0))
     }
 
+    /// Adds the confidentiality of an observation to an unchanged value.
+    pub fn observe(
+        &mut self,
+        value: &TimedLabel,
+        observation: &TimedLabel,
+    ) -> Result<TimedLabel, KernelFault> {
+        let original = self.resolve(value)?;
+        if original.integrity().is_empty() {
+            return self.join_ids(value, observation);
+        }
+        let observed = original.join(self.resolve(observation)?);
+        self.intern(FactoredLabel::new(
+            crate::Label {
+                confidentiality: observed.confidentiality().to_vec(),
+                integrity: original.integrity().to_vec(),
+            },
+            observed.exchange_units().to_vec(),
+        )?)
+    }
+
     /// Joins confidentiality and integrity, including for two equal handles.
     pub fn join_ids(
         &mut self,

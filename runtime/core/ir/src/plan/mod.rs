@@ -353,6 +353,19 @@ record! {
     }
 }
 
+impl RelationDef {
+    /// A local event has no server to establish policy or attest writes.
+    pub fn session_local(&self) -> bool {
+        self.scope == Scope::PerSession
+            && self.policies == RelationPolicies::default()
+            && self.fields.values().all(|field| {
+                field.floor.is_none()
+                    && field.write_ceiling.is_none()
+                    && field.ty.requires_integrity.is_none()
+            })
+    }
+}
+
 tagged! {
     RelationSource {
         0 => Stored,
