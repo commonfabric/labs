@@ -66,6 +66,20 @@ describe("fabrichat-room-list-kept-rooms", () => {
     await fabric?.close();
   });
 
+  /**
+   * The profile `person`'s Home creates for them, as a link from any client,
+   * with no client of theirs left open.
+   */
+  const profileOf = async (person: Identity): Promise<Cell<unknown>> => {
+    const theirs = await openMember(fabric.url, person, 1);
+    try {
+      return await theirs.home.key("profiles").key(0)
+        .asSchema<Cell<unknown>>(HANDLE).pull();
+    } finally {
+      await closeMember(theirs);
+    }
+  };
+
   //
   // Listing the rooms
   //
@@ -139,10 +153,14 @@ describe("fabrichat-room-list-kept-rooms", () => {
 
     it("receives no document from another room's space when it opens a direct room", async () => {
       const { client } = await listing();
+      const profile = await profileOf(bob);
       const manager = client.home.key("chatManager");
       await sendTrusted(client.controller, manager.key("openDirect"), {
         requestId: "direct",
         counterpart: bob.did(),
+        profile: client.controller.runtime.getCellFromLink(
+          profile.getAsNormalizedFullLink(),
+        ),
       }, CHAT_START);
       const outcome = await client.waits.until(
         "the direct room with Bob",
@@ -154,6 +172,9 @@ describe("fabrichat-room-list-kept-rooms", () => {
       await fabric.settle(client.controller);
       const others = [...kept, deleted, revoked];
       expect(outcome.status).toBe("done");
+      const named = await manager.key("requests").key("direct").key("entry")
+        .key("counterpartProfile").asSchema<Cell<unknown>>(HANDLE).pull();
+      expect(named.space).toBe(profile.space);
       expect(arrivedIn(client, others)).toEqual(others.map(() => 0));
     });
   });
@@ -211,14 +232,7 @@ describe("fabrichat-room-list-kept-rooms", () => {
       // Carol, with a Home and a profile of her own, and the person, who
       // starts a direct chat with her by that profile.
       const carol = await identityNamed("carol");
-      const theirs = await openMember(fabric.url, carol, 1);
-      let profile: Cell<unknown>;
-      try {
-        profile = await theirs.home.key("profiles").key(0)
-          .asSchema<Cell<unknown>>(HANDLE).pull();
-      } finally {
-        await closeMember(theirs);
-      }
+      const profile = await profileOf(carol);
       const ada = await openMember(fabric.url, owner, 0);
       try {
         const manager = ada.home.key("chatManager");

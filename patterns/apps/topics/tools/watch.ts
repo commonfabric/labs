@@ -6,8 +6,8 @@
  * frames an animation needs.
  */
 
-import { CSI, type Rgb, term } from "@commonfabric/cli/view/ansi";
-import { palette } from "@commonfabric/cli/view/theme";
+import { CSI, type Rgb, term } from "@commonfabric/cli/tui/ansi";
+import { palette } from "@commonfabric/cli/tui/theme";
 import { appViewToUrlPath, spaceViewRef } from "@commonfabric/navigation";
 import { defaultDisplayFit } from "@commonfabric/html/display-fit-atoms";
 

@@ -33,6 +33,7 @@ import {
 import {
   GARDENER_INPUT_FORMAT,
   type GardenerInput,
+  keepPrivateFor,
   type ObjectGenerator,
   type RewriteChange,
   runPrivacyCheck,
@@ -403,6 +404,7 @@ export async function publishPatternFromDisk(
           ...standalone,
         }),
         ...lineage,
+        ...keepPrivateFor(original.program),
       });
       creditOwed = false;
       creditSent = credit;
@@ -460,6 +462,7 @@ export async function publishPatternFromDisk(
       ...standalone,
     }),
     ...(slot === undefined ? {} : { slot, origin: "self" as const }),
+    ...keepPrivateFor(published.program),
   });
   const stored = await deps.client.getPattern({
     patternId: response.patternId,

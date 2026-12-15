@@ -36,19 +36,21 @@ What the guides cannot leave to judgment:
   load-bearing: pattern discovery uses it to recognize `guest.ts` and
   `guest.tsx` as browser sources rather than pattern entries, and the root
   `deno.jsonc` excludes `guest.js` from fmt, lint, and the type check by it.
-- `main.tsx` is the entry of a pattern that stands alone, one a person places on
-  a loom by itself, and every one of its inputs needs a default to be offered
-  that way. An iframe part that only another pattern composes, such as a canvas
-  fed by streams, gets a name that says what it is (`canvas.tsx`).
+- `docs/common/ai/pattern-defaults.md` applies to an iframe pattern as to any
+  other: read it even when the general guides stay unloaded. It owns what the
+  pattern exposes beyond its page and the naming of a pattern that stands alone;
+  an iframe part fed by streams is, for instance, `canvas.tsx`.
 - The entry is hand-written from the guide's templates. It reads `guest.html`
   and `guest.js` with `dataFile()` and hands `cf-iframe` its cells as one
   `$context={{ ... }}` record. The `$` is what makes them live; a field that is
   a database, a presence room, or a verb is named in `resourceKinds`, since the
   host cannot tell those from a cell on its own.
 - `guest.js` is `deno bundle` output and is kept in the tree: `main.tsx` reads
-  it as it is, so rebundle after every guest change. A React `guest.tsx` names
-  React's JSX factory in pragmas, because the repository's JSX configuration is
-  the pattern runtime's.
+  it as it is, so rebundle after every guest change. In this repository
+  `deno task bundle-iframe-guests` rebuilds every bundle, and
+  `deno task check-iframe-bundles` fails on a stale one. A React `guest.tsx`
+  names React's JSX factory in pragmas, because the repository's JSX
+  configuration is the pattern runtime's.
 - When the pattern exposes an action as a verb, prefer having the guest send
   that verb an event over making the same change through its own cell writes.
   The general guide's "Optional streams" section covers this, including LLM
@@ -58,13 +60,11 @@ What the guides cannot leave to judgment:
   guest subscribes to it alongside the request's other state. The example is in
   `docs/common/ai/iframe-pattern-guide.md`; reporting and confidentiality
   semantics are in `docs/common/capabilities/agent.md`.
-- A pattern whose result is a document, a list, a schedule or a board returns
-  `[FS]` from `main.tsx`, that result as text: a `computed` over the state that
-  gives a `text/markdown` projection, its `content` the names, dates, items and
-  choices the page shows now and its `frontmatter.title` the pattern's name. A
-  host that finds patterns by what they hold reads `[FS]` and never the guest's
-  DOM, so such a pattern without one is known by its `[NAME]` alone.
-  `patterns/examples/iframe-verb-list/` returns one;
+- Where the pattern's result is a document, a list, a schedule or a board (not a
+  game or a 3D scene), `[FS]` is returned from `main.tsx`, a `computed` over the
+  state and never the guest's DOM: a `text/markdown` projection whose `content`
+  is what the page shows now and whose `frontmatter.title` is the pattern's
+  name. `patterns/examples/iframe-verb-list/` returns one;
   `docs/common/concepts/pattern.md` lists the key and
   `docs/specs/fuse-filesystem/8-fs-projections.md` its shapes.
 - One joint initial `pull()` barrier owns readiness for every resource an action

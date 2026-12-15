@@ -5,9 +5,12 @@ description: Guide for developing Common Fabric patterns (TypeScript modules tha
 
 Start with the shared pattern development guidance in:
 
+- `docs/common/ai/pattern-defaults.md`
 - `docs/common/ai/pattern-development-guide.md`
 
-Read that guide first. It is the canonical reference.
+Read both first. The first is what a pattern does when nobody said otherwise,
+and a default belongs there and not in this skill. The second is the canonical
+reference for how to work.
 
 For new or changed behavior, completion includes the whole source lifecycle:
 write automated pattern tests, run every test entry with `cf test`, and attach
@@ -153,12 +156,6 @@ decide what is the viewer's at the leaf. See
 `docs/common/patterns/multi-user-patterns.md#presenting-identity`,
 `docs/common/patterns/multi-user-patterns.md#keep-the-viewer-out-of-shared-derivations`
 and `docs/common/components/COMPONENTS.md#identity-components`.
-
-**What the pattern holds, as text:** a pattern whose result is a document, a
-list, a schedule or a board returns `[FS]`, a `text/markdown` projection
-computed from its state (`docs/specs/fuse-filesystem/8-fs-projections.md`). The
-filesystem view and any host that finds a pattern by what it holds read that
-text, not the UI, so a pattern without it is known by its `[NAME]` alone.
 
 When you're unsure whether a reactive expression site lowers the way you expect,
 inspect the emitted source directly with:

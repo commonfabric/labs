@@ -12,10 +12,10 @@ import {
   sgr,
   type Style,
   term,
-} from "@commonfabric/cli/view/ansi";
-import { glyphFor } from "@commonfabric/cli/view/display";
-import { palette as C } from "@commonfabric/cli/view/theme";
-import { charColumns, columns, graphemes } from "@commonfabric/cli/view/width";
+} from "@commonfabric/cli/tui/ansi";
+import { glyphFor } from "@commonfabric/cli/tui/display";
+import { palette as C } from "@commonfabric/cli/tui/theme";
+import { charColumns, columns, graphemes } from "@commonfabric/cli/tui/width";
 
 /**
  * A run of text drawn in one style, which may link to an address and may

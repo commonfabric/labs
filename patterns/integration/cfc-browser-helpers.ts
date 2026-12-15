@@ -990,8 +990,7 @@ export async function fillCfTextarea(
  * carry whole sample dumps, so a single call can truncate one with nothing to
  * say it did.
  *
- * `@std/io` is not mapped here, so the loop is written out, as
- * `runtime/cli/lib/view/mod.ts` writes it for stdout.
+ * `@std/io` is not mapped here, so the loop is written out.
  *
  * @throws If the stream takes no bytes, rather than looping forever offering
  *   them.

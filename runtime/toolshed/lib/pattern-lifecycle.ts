@@ -22,19 +22,21 @@ import type {
   PatternLifecycleOutcome,
   Server,
 } from "@commonfabric/memory/v2/server";
-import type {
-  ServedFollowReceipt,
-  ServedInstance,
-  ServedInstantiateReceipt,
-  ServedLifecycleReceipts,
-  ServedLifecycleRefusalCode,
-  ServedLifecycleVerbDescriptor,
-  ServedLifecycleVerbRunner,
-  ServedPatternRef,
-  ServedPatternSource,
-  ServedRegistrationOutcome,
-  ServedRegistrationPreparation,
-  ServedSetSourceReceipt,
+import {
+  CALLER_SOURCE_REVISION_ID_FORM,
+  isCallerSourceRevisionId,
+  type ServedFollowReceipt,
+  type ServedInstance,
+  type ServedInstantiateReceipt,
+  type ServedLifecycleReceipts,
+  type ServedLifecycleRefusalCode,
+  type ServedLifecycleVerbDescriptor,
+  type ServedLifecycleVerbRunner,
+  type ServedPatternRef,
+  type ServedPatternSource,
+  type ServedRegistrationOutcome,
+  type ServedRegistrationPreparation,
+  type ServedSetSourceReceipt,
 } from "@commonfabric/piece/ops";
 import type { RuntimeProgram } from "@commonfabric/runner";
 import {
@@ -97,6 +99,10 @@ const lifecycleBodies = {
     repository: z.string().optional(),
     dangerouslyAllowIncompatibleSchema: z.boolean().optional(),
     expectedPattern: patternRefSchema.optional(),
+    expectedRevision: z.string().nullable().optional(),
+    revisionId: z.string().refine(isCallerSourceRevisionId, {
+      message: `A source revision id is ${CALLER_SOURCE_REVISION_ID_FORM}.`,
+    }).optional(),
     origin: z.string().min(1).optional(),
     scope: scopeSchema.optional(),
     start: z.boolean().optional(),
@@ -246,6 +252,7 @@ const SERVED_REFUSAL_CODES: Record<ServedLifecycleRefusalCode, true> = {
   "piece-not-found": true,
   "incompatible": true,
   "source-moved": true,
+  "revision-exists": true,
   "origin-unreachable": true,
 };
 
@@ -675,6 +682,8 @@ export async function processSetSource(
     repository?: string;
     dangerouslyAllowIncompatibleSchema?: boolean;
     expectedPattern?: ServedPatternRef;
+    expectedRevision?: string | null;
+    revisionId?: string;
     origin?: string;
     scope?: PieceScope;
     start?: boolean;
@@ -715,6 +724,12 @@ export async function processSetSource(
       ...(input.expectedPattern === undefined
         ? {}
         : { expectedPattern: input.expectedPattern }),
+      ...(input.expectedRevision === undefined
+        ? {}
+        : { expectedRevision: input.expectedRevision }),
+      ...(input.revisionId === undefined
+        ? {}
+        : { revisionId: input.revisionId }),
       ...(input.origin === undefined ? {} : { origin: input.origin }),
       actingUser: callerDid,
       start: input.start !== false,

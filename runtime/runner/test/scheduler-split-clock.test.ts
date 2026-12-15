@@ -82,6 +82,8 @@ describe("split-clock readiness decisions", () => {
         gates.hasActiveDebounceTimer(action),
       getNextEligibleRunTime: (action: Action, now?: number) =>
         gates.getNextEligibleRunTime(action, now),
+      windowClosesAt: (action: Action, now: number) =>
+        gates.windowClosesAt(action, now),
       isConvergenceHoldActive: () => true,
       isConvergenceBackoffDeferred: () => false,
     } satisfies PullSchedulingState;
@@ -106,6 +108,9 @@ describe("split-clock readiness decisions", () => {
         runnableNow: false,
         nextWakeAt: 150,
         deferredIdleBlocking: true,
+        ...(gate === "backoffUntil" ? {} : {
+          windowHeld: new Map([[state.effects.values().next().value, 150]]),
+        }),
       });
     });
   }

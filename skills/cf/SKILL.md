@@ -57,7 +57,6 @@ what this looks like when it bites.
   value as `null`.
 - ANSI colors are emitted only when stdout is a TTY. Force off with `--no-color`
   or `NO_COLOR=1`; force on (e.g. through a pager) with `FORCE_COLOR=1`.
-  (`cf view` keeps its own `--color` flag.)
 - `-q/--quiet` (on `piece`/`wish` subcommands) suppresses hints and next-step
   blocks on stderr. To also drop runtime warnings, add `--log-level error` (`-q`
   deliberately leaves the log floor alone — scripts parse those warnings).

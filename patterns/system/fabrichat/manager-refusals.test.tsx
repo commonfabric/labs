@@ -1,9 +1,6 @@
 /**
- * What a FabriChat manager refuses. It offers a group room of its user's own
- * to no one named by a profile that attests no one, by something that is no
- * principal, or by a profile and an address that name two different people,
- * and not to the user themselves; each such refusal sends no one anything. It
- * accepts no room through a container that doesn't declare it. It forgets
+ * What a FabriChat manager refuses. It accepts no room through a container
+ * that doesn't declare it. It forgets
  * nothing that is no room, and no room whose entry another client has changed
  * since the list the request came from, whether it holds the room's
  * membership or lists the room from the catalog alone; the room stays listed.
@@ -14,13 +11,9 @@ import {
   type AddIntegrity,
   assert,
   type Cell,
-  currentPrincipal,
-  handler,
   pattern,
-  type RepresentsCurrentUser,
   spaceOf,
   TESTS,
-  type TrustedActionWrite,
   Writable,
 } from "commonfabric";
 import {
@@ -37,7 +30,6 @@ import {
   type ChatContainer,
   type ChatIndexEntry,
   type ChatManagerNotice,
-  type ChatManagerProfile,
   type ChatProfile,
   type ChatRequestOutcome,
   type ChatRoomLink,
@@ -50,41 +42,6 @@ type TestProfile = AddIntegrity<
 >;
 
 const startGesture = { surface: CHAT_START_SURFACE, action: CHAT_START_ACTION };
-
-/** The reviewed surface and action this user writes a profile of theirs from. */
-const PROFILE_SURFACE = "FabriChatTestProfileSurface";
-const PROFILE_ACTION = "FabriChatTestWriteProfile";
-const profileGesture = { surface: PROFILE_SURFACE, action: PROFILE_ACTION };
-
-// A stand-in for another principal, a base58btc key as a principal's is.
-const BOB = "did:key:z6MkBob";
-
-/**
- * A profile labeled with the principal who wrote it, which only
- * `writeOwnProfile` writes, from its reviewed surface.
- */
-type OwnProfile = RepresentsCurrentUser<
-  TrustedActionWrite<
-    ChatManagerProfile,
-    typeof writeOwnProfile,
-    typeof PROFILE_ACTION,
-    typeof PROFILE_SURFACE
-  >
->;
-
-/** What `writeOwnProfile` is bound to. */
-interface ProfileWriteState {
-  /** The profile to write. */
-  profile: Writable<OwnProfile>;
-}
-
-/** Writes a profile of the acting person's own. */
-const writeOwnProfile = handler<unknown, ProfileWriteState>((
-  _event,
-  { profile },
-) => {
-  profile.set({ name: "Tester, again" });
-});
 
 /** The catalog's entry for the space `room` lives in. */
 const entryOf = (
@@ -107,24 +64,21 @@ const reasonOf = (
 export default pattern(() => {
   const profile = Writable.of<TestProfile>({ name: "Tester" });
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
-  const notices = Writable.of<ChatManagerNotice[]>([]);
   const catalog = Writable.of<SharedSpaceCatalogStorage>({
     entries: {},
     offers: {},
   });
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
     requests,
-    outgoingNotices: notices,
+    outgoingNotices: Writable.of<ChatManagerNotice[]>([]),
   });
   // Another manager of this user's, whose room the first lists from the
   // catalog alone, as one listed before memberships were recorded is.
   const otherRequests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const other = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: Writable.of<SharedSpaceCatalogStorage>({
       entries: {},
@@ -137,53 +91,12 @@ export default pattern(() => {
   // A container that declares no conversation.
   const bareContainer = Writable.of<ChatContainer>({});
 
-  // A profile of this user's own, and one no principal wrote as theirs.
-  const own = Writable.of<OwnProfile>();
-  const unattested = Writable.of<ChatManagerProfile>({ name: "Nobody" });
-
   const held = Writable.of<{ room?: Cell<ChatRoomLink> }>({});
   const action_hold = action(() =>
     held.key("room").set(
       requests.key("g-1").key("entry").key("room").resolveAsCell(),
     )
   );
-  const action_offer_to_unattested = action(() =>
-    manager.offerRoom.send({
-      requestId: "o-unattested",
-      room: held.key("room").resolveAsCell(),
-      profile: unattested,
-    })
-  );
-  const action_offer_to_non_principal = action(() =>
-    manager.offerRoom.send({
-      requestId: "o-not-principal",
-      room: held.key("room").resolveAsCell(),
-      member: "not a principal",
-    })
-  );
-  const action_offer_by_mismatched_profile = action(() =>
-    manager.offerRoom.send({
-      requestId: "o-mismatch",
-      room: held.key("room").resolveAsCell(),
-      profile: own,
-      member: BOB,
-    })
-  );
-  const action_offer_by_own_profile = action(() =>
-    manager.offerRoom.send({
-      requestId: "o-own-profile",
-      room: held.key("room").resolveAsCell(),
-      profile: own,
-    })
-  );
-  const action_offer_to_self = action(() =>
-    manager.offerRoom.send({
-      requestId: "o-self",
-      room: held.key("room").resolveAsCell(),
-      member: currentPrincipal() ?? "",
-    })
-  );
-
   // An accept naming the room through a container that doesn't declare it.
   const action_accept_through_bare_container = action(() =>
     manager.accept.send({
@@ -251,30 +164,6 @@ export default pattern(() => {
       },
       { assertion: assert(() => reasonOf(requests, "g-1") === "done") },
       { action: action_hold },
-      {
-        action: writeOwnProfile({ profile: own }),
-        event: {},
-        trustedUi: profileGesture,
-      },
-      { action: action_offer_to_unattested },
-      { action: action_offer_to_non_principal },
-      { action: action_offer_by_mismatched_profile },
-      { action: action_offer_by_own_profile },
-      { action: action_offer_to_self },
-      {
-        assertion: assert(() =>
-          reasonOf(requests, "o-unattested") ===
-            "A member's profile attests no principal." &&
-          reasonOf(requests, "o-not-principal") ===
-            "The member is not a principal." &&
-          reasonOf(requests, "o-mismatch") ===
-            "The profile is not the member's." &&
-          reasonOf(requests, "o-own-profile") ===
-            "The member is this user." &&
-          reasonOf(requests, "o-self") === "The member is this user." &&
-          (notices.get() ?? []).length === 0
-        ),
-      },
       { action: action_accept_through_bare_container },
       { action: action_forget_message_list_through_container },
       { action: action_leave_change_unfinished },

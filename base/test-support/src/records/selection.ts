@@ -1123,8 +1123,3 @@ export function parseManifest(value: unknown): Manifest | undefined {
     ...(health === undefined ? {} : { health }),
   };
 }
-
-/** Serializes a manifest for the store. */
-export function serializeManifest(manifest: Manifest): string {
-  return JSON.stringify(manifest);
-}

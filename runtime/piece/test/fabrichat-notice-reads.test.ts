@@ -31,14 +31,21 @@ import { adoptCatalogRoomsOf } from "../src/ops/adopt-catalog-rooms.ts";
 import { PiecesController } from "../src/ops/pieces-controller.ts";
 
 const owner = await Identity.fromPassphrase("FabriChat notice reads owner");
-const recipient = (await Identity.fromPassphrase(
-  "FabriChat notice reads recipient",
-)).did();
 
 const PATTERNS = fromFileUrl(new URL("../../../patterns/", import.meta.url));
 
-/** How many listed rooms the owner has, each with a notice to `recipient`. */
+/** How many listed rooms the owner has, each with a notice. */
 const LISTED = 3;
+
+/** The counterparts of the owner's listed direct rooms, one per room. */
+const recipients = await Promise.all(
+  Array.from(
+    { length: LISTED },
+    async (_, i) =>
+      (await Identity.fromPassphrase(`FabriChat notice reads recipient ${i}`))
+        .did(),
+  ),
+);
 
 /** What a request's outcome holds, as far as these tests read it. */
 const outcomeSchema = {
@@ -107,24 +114,25 @@ describe("fabrichat-notice-reads", () => {
   /** A listed room with no notice, which a join writes the catalog for. */
   let plain: Cell<unknown>;
 
+  /** The room the catalog lists with no membership, which adoption lists. */
+  let unadopted: Cell<unknown>;
+
   /**
-   * Creates a group naming `members` by principal, and returns its room: one
-   * that names `recipient` is the subject of a notice to them.
+   * Starts the chat `event` asks for on `stream`, and returns its room: a
+   * direct room whose counterpart it names by principal alone is the subject
+   * of a notice to them.
    */
-  const createGroup = async (
+  const start = async (
     home: Cell<unknown>,
-    requestId: string,
-    members: readonly string[] = [recipient],
+    stream: "openDirect" | "createGroup",
+    event: Record<string, unknown> & { requestId: string },
   ): Promise<Cell<unknown>> => {
+    const { requestId } = event;
     await send(
       writer,
       home,
-      ["chatManager", "createGroup"],
-      trusted(
-        { requestId, title: requestId, members },
-        "ChatStartSurface",
-        "ChatStart",
-      ),
+      ["chatManager", stream],
+      trusted(event, "ChatStartSurface", "ChatStart"),
     );
     const outcome = await home.key("chatManager").key("requests").key(
       requestId,
@@ -159,12 +167,25 @@ describe("fabrichat-notice-reads", () => {
         "CreateProfile",
       ),
     );
-    for (let i = 0; i < LISTED; i++) {
-      listed.push(await createGroup(home, `listed-${i}`));
+    for (const [i, counterpart] of recipients.entries()) {
+      listed.push(
+        await start(home, "openDirect", {
+          requestId: `listed-${i}`,
+          counterpart,
+        }),
+      );
     }
-    plain = await createGroup(home, "plain", []);
+    plain = await start(home, "createGroup", {
+      requestId: "plain",
+      title: "plain",
+      members: [],
+    });
     // The last room, with no notice, is the one adoption joins.
-    await createGroup(home, "unadopted", []);
+    unadopted = await start(home, "createGroup", {
+      requestId: "unadopted",
+      title: "unadopted",
+      members: [],
+    });
 
     // The catalog keeps listing the last room, and the manager no longer
     // holds its membership, as when a room reaches the catalog before the
@@ -205,7 +226,9 @@ describe("fabrichat-notice-reads", () => {
     });
     home = await bringUpHome(runtime);
     rosters = listed.map((room) =>
-      runtime.getCellFromLink(room.getAsNormalizedFullLink()).key("roster")
+      runtime.getCellFromLink(room.getAsNormalizedFullLink()).key(
+        "participants",
+      )
     );
     for (const roster of rosters) await roster.pull();
     cancelNotices = home.key("chatManager").key("outgoingNotices").sink(
@@ -270,14 +293,28 @@ describe("fabrichat-notice-reads", () => {
     expect(runs().filter).toBeGreaterThan(0);
   });
 
-  it("runs no reader of a notice's room when adoption lists a room", async () => {
+  it("runs no reader of a notice's room, and starts no piece of the room, when adoption lists a room", async () => {
+    const room = runtime.getCellFromLink(unadopted.getAsNormalizedFullLink());
+    const memberships = home.key("chatManager").key("roomMembership")
+      .asSchema(
+        {
+          type: "array",
+          items: { type: "object", properties: { room: { asCell: ["cell"] } } },
+        } as const,
+      );
+    const spaces = async (): Promise<(string | undefined)[]> =>
+      ((await memberships.pull()) ?? []).map((membership) =>
+        (membership?.room as Cell<unknown> | undefined)?.space
+      );
+    expect(await spaces()).not.toContain(room.space);
     const before = runs().readers;
 
-    const stopped = await adoptCatalogRoomsOf(runtime, home, owner.did());
+    await adoptCatalogRoomsOf(runtime, home, owner.did());
     await runtime.idle();
     await storage.synced();
 
-    expect(stopped).toBe(1);
+    expect(await spaces()).toContain(room.space);
+    expect(runtime.runner.isRunning(room)).toBe(false);
     expect(runs().readers).toBe(before);
     expect(await listedNotices()).toBe(LISTED);
   });

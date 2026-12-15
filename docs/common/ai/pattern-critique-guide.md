@@ -313,6 +313,16 @@ Severity is `minor` when the only current effect is unnecessary coupling.
 Raise it to `major` when the oversized contract causes extra traversal,
 validation, or migration failure.
 
+### 18. Defaults
+
+[`pattern-defaults.md`](pattern-defaults.md) lists what a pattern does unless
+its author was asked otherwise, and ends with how to check a pattern against
+it. Report here what categories 13, 16 and 17 do not already cover, so one
+defect is one finding. Grade a default by what the page says its absence costs
+and who is left unable to reach the pattern. A default the request or the host's
+build instructions set aside, or whose stated condition does not hold, is not a
+finding; say which.
+
 ## Output Format
 
 The review should be emitted as a structured checklist with explicit pass/fail

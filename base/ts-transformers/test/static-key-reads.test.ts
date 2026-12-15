@@ -216,6 +216,28 @@ describe("static-key-reads", () => {
       expect(keyReads(root, "row")).toEqual([["__cfHelpers.SUGGESTIONS"]]);
     });
 
+    it("reads `row[ACTIVITY]` in place, with no lift", async () => {
+      const root = await compile(`
+        import { ACTIVITY, type Activity } from "commonfabric";
+
+        interface ReportsOutput {
+          [ACTIVITY]: Activity[];
+        }
+
+        const Reports = pattern<RowInput, ReportsOutput>(() => ({
+          [ACTIVITY]: [],
+        }));
+
+        export default pattern<RowInput, ReportsOutput>(({ piece }) => {
+          const row = Reports({ piece });
+          return { [ACTIVITY]: row[ACTIVITY] };
+        });
+      `);
+
+      expect(hoistedLifts(root)).toEqual([]);
+      expect(keyReads(root, "row")).toEqual([["__cfHelpers.ACTIVITY"]]);
+    });
+
     it("reads a path below `row[VIEWS]` as one key read", async () => {
       const root = await compile(`
         export default pattern<RowInput, RowView>(({ piece }) => {

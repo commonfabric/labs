@@ -5,7 +5,8 @@
  *
  * Three of the four are `deno test` over a directory of files. The
  * fourth, `pattern-unit`, is `cf test` once per pattern file, run through
- * the integration task because that task is what writes the records; it
+ * the integration launcher, `tasks/integration.ts`, because that launcher
+ * is what writes the records; it
  * is handed the files it should run rather than a name filter, because a
  * selected set is a list of unrelated paths and no filter expresses one.
  */
@@ -14,38 +15,20 @@ import * as path from "@std/path";
 import { PATTERN_TREES } from "../pattern-files.ts";
 import { SERVER_EXECUTION_ON_SKIPS } from "../server-execution-on-skips.ts";
 import { serverExecutionCiLane } from "../server-execution-ci.ts";
-import { memberTestFiles, taskEnvironment } from "./deno-task.ts";
+import { filesIn, memberTestFiles, taskEnvironment } from "./deno-task.ts";
 import {
-  type CommandContext,
+  coverageEnv,
   fileSuite,
   type Invocation,
   type Location,
+  pathSuite,
   reachedByChange,
   type Suite,
   unavailableFrom,
-} from "./suite.ts";
+} from "@commonfabric/ci/suite";
 
-/** Test files directly inside a directory, repository-relative and sorted. */
-async function filesIn(
-  root: string,
-  directory: string,
-  suffix = ".test.ts",
-): Promise<string[]> {
-  const found: string[] = [];
-  try {
-    for await (const entry of Deno.readDir(path.join(root, directory))) {
-      if (entry.isFile && entry.name.endsWith(suffix)) {
-        found.push(`${directory}/${entry.name}`);
-      }
-    }
-  } catch (error) {
-    // A directory the tree does not hold contributes nothing, which is
-    // what a package without integration tests looks like. Anything else
-    // would silently take tests out of the topology, so it is raised.
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  }
-  return found.sort();
-}
+/** Where the authored-pattern instrumentation writes the LCOV it records. */
+const PATTERN_COVERAGE_VARIABLE = "CF_PATTERN_COVERAGE_DIR";
 
 /** Every `.test.tsx` pattern the unit suite runs, repository-relative. */
 async function patternTestFiles(root: string): Promise<string[]> {
@@ -94,55 +77,43 @@ async function patternIntegrationSuites(
     ...await taskEnvironment(`${root}/${packageDir}`, "integration"),
     HEADLESS: "1",
   };
-  const on = unavailableFrom(SERVER_EXECUTION_ON_SKIPS.patterns, packageDir);
-  const defaultLane = serverExecutionCiLane("default", defaultEnabled);
-  const oppositeLane = serverExecutionCiLane("opposite", defaultEnabled);
-  return [
-    fileSuite({
-      id: "pattern-integration",
-      // The baked server rather than one run from source: these drive a
-      // browser at the shell, and the shell is a bundle inside the
-      // binary. A source run answers the API and serves no shell.
-      needs: ["deno", "toolshed-baked", "browser", "compile-cache"],
+  const on = unavailableFrom(
+    SERVER_EXECUTION_ON_SKIPS.patterns,
+    packageDir,
+    records,
+  );
+  // The baked server rather than one run from source: these drive a
+  // browser at the shell, and the shell is a bundle inside the binary. A
+  // source run answers the API and serves no shell.
+  const needs = {
+    default: ["deno", "toolshed-baked", "browser", "compile-cache"],
+    opposite: ["deno", "toolshed-baked-opposite", "browser", "compile-cache"],
+  } as const;
+  return (["default", "opposite"] as const).map((role) => {
+    const lane = serverExecutionCiLane(role, defaultEnabled);
+    const suffix = role === "default" ? "" : "-opposite";
+    return fileSuite({
+      id: `pattern-integration${suffix}`,
+      variant: lane.recordVariant,
+      needs: needs[role],
       // Authored-pattern instrumentation compiles each pattern a second
       // way, and what the browser worker records is the whole of what ran
       // only where that worker is the sole compiler. Server execution puts
       // another one on the server, so the arm running it leaves the
       // authored-pattern measurement to the arm that does not.
-      patternCoverage: !defaultLane.enabled,
+      lcovVariable: lane.enabled ? undefined : PATTERN_COVERAGE_VARIABLE,
       parts: [{
         packageDir,
         flags,
-        env: { ...env, ...defaultLane.environment },
+        env: { ...env, ...lane.environment },
         records,
-        files: defaultLane.enabled
+        files: lane.enabled
           ? files.filter((file) => !on.excluded.has(file))
           : files,
-        unavailable: defaultLane.enabled ? on.unavailable : [],
+        unavailable: lane.enabled ? on.unavailable : [],
       }],
-    }),
-    fileSuite({
-      id: "pattern-integration-opposite",
-      variant: oppositeLane.recordVariant,
-      patternCoverage: !oppositeLane.enabled,
-      needs: [
-        "deno",
-        "toolshed-baked-opposite",
-        "browser",
-        "compile-cache",
-      ],
-      parts: [{
-        packageDir,
-        flags,
-        env: { ...env, ...oppositeLane.environment },
-        records,
-        files: oppositeLane.enabled
-          ? files.filter((file) => !on.excluded.has(file))
-          : files,
-        unavailable: oppositeLane.enabled ? on.unavailable : [],
-      }],
-    }),
-  ].map((suite) => ({
+    });
+  }).map((suite) => ({
     ...suite,
     unitsForChange(changed: ReadonlySet<string>) {
       // Catalog conflict and receipt behavior is exercised by the compiled
@@ -177,31 +148,6 @@ async function patternIntegrationSuites(
       );
     },
   }));
-}
-
-/**
- * Where a suite that builds its own invocation puts what it measures.
- *
- * Two streams, and they are not the same shape. Deno writes V8 profiles
- * into `DENO_COVERAGE_DIR`, which the lane converts afterwards; the
- * authored-pattern instrumentation writes LCOV straight into
- * `CF_PATTERN_COVERAGE_DIR`, which the lane only has to carry. A suite
- * whose runner is `deno test` over a file list gets both from
- * `fileSuite`; these two build their own command lines, so they say it
- * here.
- */
-function coverageEnv(
-  context: CommandContext,
-  slug: string,
-): Record<string, string> {
-  return {
-    ...(context.coverageDir === undefined
-      ? {}
-      : { DENO_COVERAGE_DIR: path.join(context.coverageDir, slug) }),
-    ...(context.patternCoverageDir === undefined
-      ? {}
-      : { CF_PATTERN_COVERAGE_DIR: context.patternCoverageDir }),
-  };
 }
 
 /**
@@ -246,7 +192,7 @@ async function patternReloadSuite(root: string): Promise<Suite> {
         cwd: context.root,
         env: {
           HEADLESS: "1",
-          ...coverageEnv(context, "pattern-reload"),
+          ...coverageEnv(context, "pattern-reload", PATTERN_COVERAGE_VARIABLE),
         },
         results: { kind: "integration", scope: "patterns" },
       }]);
@@ -254,52 +200,23 @@ async function patternReloadSuite(root: string): Promise<Suite> {
   };
 }
 
-/**
- * The pattern unit tests. Each file is one identity, named for its own
- * path, so the file and the identity coincide and there is nothing
- * finer to reach.
- */
+/** The pattern unit tests, run through this repository's `cf test` launcher. */
 async function patternUnitSuite(root: string): Promise<Suite> {
-  const units = await patternTestFiles(root);
-  const known = new Set(units);
-  return {
+  return pathSuite({
     id: "pattern-unit",
-    recordSurfaces: [{ kind: "pattern", scope: "patterns" }],
     needs: ["deno", "cf", "compile-cache"],
-    units,
-    unavailable: [],
-    // Each file is one identity, so a unit holds nothing to leave out.
-    whole: units,
-    locate(record): Location | undefined {
-      if (record.test.v !== undefined) return undefined;
-      if (record.test.k !== "pattern" || record.test.s !== "patterns") {
-        return undefined;
-      }
-      return known.has(record.test.n)
-        ? { level: "unit", unit: record.test.n }
-        : undefined;
-    },
-    async command(requests, context): Promise<Invocation[]> {
-      const lines = requests
-        .map((request) => request.unit)
-        .filter((unit) => known.has(unit));
-      if (lines.length === 0) return [];
-      const listPath = path.join(context.outputDir, "pattern-unit.files");
-      await Deno.mkdir(context.outputDir, { recursive: true });
-      await Deno.writeTextFile(listPath, `${lines.join("\n")}\n`);
-      return [{
-        command: [
-          Deno.execPath(),
-          "task",
-          "integration",
-          `--files=${listPath}`,
-          "pattern-tests",
-        ],
-        cwd: context.root,
-        env: coverageEnv(context, "pattern-unit"),
-      }];
-    },
-  };
+    command: (paths) => [
+      Deno.execPath(),
+      "task",
+      "integration",
+      "pattern-tests",
+      "--",
+      ...paths,
+    ],
+    units: await patternTestFiles(root),
+    records: { kind: "pattern", scope: "patterns" },
+    lcovVariable: PATTERN_COVERAGE_VARIABLE,
+  });
 }
 
 /** The generated-pattern integration tests. */

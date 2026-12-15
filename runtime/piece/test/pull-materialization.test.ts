@@ -21,6 +21,8 @@ import {
   NAME,
   Pattern,
   PatternSetupPostCommitError,
+  PIECE_SOURCE_MOVED,
+  PieceSourceMovedError,
   Runtime,
   type RuntimeProgram,
 } from "@commonfabric/runner";
@@ -8145,7 +8147,7 @@ describe("piece pull materialization", () => {
 
     try {
       const staleUpdate = expect(controller.setPattern(stringProgram)).rejects
-        .toThrow(/pattern changed while the source update was compiling/);
+        .toThrow(PIECE_SOURCE_MOVED);
       await compileEntered.promise;
       await controller.setPattern(numberProgram);
       releaseCompile.resolve();
@@ -8222,7 +8224,7 @@ describe("piece pull materialization", () => {
 
     try {
       const staleUpdate = expect(controller.setPattern(staleProgram)).rejects
-        .toThrow(/pattern changed while the source update was compiling/);
+        .toThrow(PIECE_SOURCE_MOVED);
       await commitEntered.promise;
       await controller.setPattern(winnerProgram);
       releaseCommit.resolve();
@@ -8400,9 +8402,7 @@ describe("piece pull materialization", () => {
       if (pattern === firstPattern) {
         firstRunEntered.resolve();
         await releaseFirstRun.promise;
-        throw new Error(
-          "piece pattern changed while the source update was compiling",
-        );
+        throw new PieceSourceMovedError();
       }
       return await originalRunPatternUpdate(
         pattern,
@@ -8422,7 +8422,7 @@ describe("piece pull materialization", () => {
 
     try {
       const firstUpdate = expect(controller.setPattern(firstProgram)).rejects
-        .toThrow(/pattern changed while the source update was compiling/);
+        .toThrow(PIECE_SOURCE_MOVED);
       await firstRunEntered.promise;
       const winnerReceipt = await controller.setPattern(winnerProgram);
       releaseFirstRun.resolve();

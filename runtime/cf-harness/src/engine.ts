@@ -60,6 +60,14 @@ import type {
   StateNeedToolInput,
   StateNeedToolOutput,
 } from "./tools/state-need.ts";
+import type {
+  GiveValueToolInput,
+  GiveValueToolOutput,
+} from "./tools/give-value.ts";
+import type {
+  StartBrowsingToolInput,
+  StartBrowsingToolOutput,
+} from "./tools/start-browsing.ts";
 import type { PageToolInput } from "./tools/page.ts";
 import {
   dirname,
@@ -106,9 +114,18 @@ import type { HarnessToolContext } from "./tools/types.ts";
 import type { HarnessBrowserHost } from "./contracts/browser-host.ts";
 import type { BrowsingAccess } from "./browsing/access.ts";
 import type {
+  BrowsingRunOutcome,
+  BrowsingRunSpec,
+  BrowsingStartContext,
+  BrowsingStarter,
+} from "./browsing/starter.ts";
+import type {
   BrowsingAgentOutcome,
   BrowsingAgentSpec,
+  BrowsingConsent,
+  BrowsingConsentVerdict,
 } from "./browsing/agents.ts";
+import type { ReadingRunOutcome, ReadingRunSpec } from "./browsing/reading.ts";
 import { browsingCheckerFamilies } from "./browsing/checkers.ts";
 import type { HarnessDocsCorpusRecord } from "./contracts/docs-corpus.ts";
 import {
@@ -435,9 +452,11 @@ export interface BuiltinToolInputMap {
   ask_agent: AskAgentToolInput;
   loom_search_released: LoomSearchReleasedToolInput;
   state_need: StateNeedToolInput;
+  start_browsing: StartBrowsingToolInput;
   browse: BrowseToolInput;
   page: PageToolInput;
   answer: AnswerToolInput;
+  give_value: GiveValueToolInput;
 }
 
 export interface BuiltinToolOutputMap {
@@ -487,9 +506,11 @@ export interface BuiltinToolOutputMap {
   ask_agent: AskAgentToolOutput;
   loom_search_released: LoomSearchReleasedToolOutput;
   state_need: StateNeedToolOutput;
+  start_browsing: StartBrowsingToolOutput;
   browse: BrowsingToolOutput;
   page: BrowsingToolOutput;
   answer: AnswerToolOutput;
+  give_value: GiveValueToolOutput;
 }
 
 /** A structured-result schema and the host path its JSON file is kept at. */
@@ -507,6 +528,38 @@ export type BrowsingAgentRunner = (
   signal: AbortSignal | undefined,
   parentToolCallId: string | undefined,
 ) => Promise<BrowsingAgentOutcome>;
+
+/**
+ * Runs a reading run for the main agent's tool call `parentToolCallId`, and
+ * settles when it ends (CFC BD36).
+ */
+export type ReadingRunRunner = (
+  spec: ReadingRunSpec,
+  signal: AbortSignal | undefined,
+  parentToolCallId: string | undefined,
+) => Promise<ReadingRunOutcome>;
+
+/**
+ * The prompt loop's means of running what `start_browsing` starts, for the
+ * job's agent's tool call `parentToolCallId`.
+ */
+export interface BrowsingStartRunner {
+  continuation: BrowsingStartContext["continuation"];
+  judge: (
+    consent: BrowsingConsent,
+    question: string,
+    told: readonly CfcConfClause[],
+    site: string | null,
+    signal: AbortSignal | undefined,
+    parentToolCallId: string | undefined,
+  ) => Promise<BrowsingConsentVerdict | undefined>;
+  runMain: (
+    spec: BrowsingRunSpec,
+    signal: AbortSignal | undefined,
+    parentToolCallId: string | undefined,
+  ) => Promise<BrowsingRunOutcome>;
+  read: ReadingRunRunner;
+}
 
 export interface CreateHarnessEngineOptions
   extends ResolveHarnessConfigOptions {
@@ -668,6 +721,13 @@ export interface CreateHarnessEngineOptions
    * the ones its role allows. A run has this or {@link browserHost}, never both.
    */
   browsing?: BrowsingAccess;
+
+  /**
+   * How the run's agent starts browsing runs as its children (CFC BD33), for
+   * a job that may: a run with this has neither {@link browserHost} nor
+   * {@link browsing}.
+   */
+  browsingStarter?: BrowsingStarter;
 
   /**
    * Injection seam for skills.sh discovery. When absent, a factory is built
@@ -838,6 +898,9 @@ export class CfHarnessEngine {
   readonly #browserHost?: HarnessBrowserHost;
   readonly #browsing?: BrowsingAccess;
   #browsingAgentRunner?: BrowsingAgentRunner;
+  #readingRunRunner?: ReadingRunRunner;
+  readonly #browsingStarter?: BrowsingStarter;
+  #browsingStartRunner?: BrowsingStartRunner;
   readonly #skillsShSearchClientFactory?: HarnessSkillsShSearchClientFactory;
   readonly #requestClientActions?: HarnessClientActionRequester;
   readonly #skillsShAcquisitionClientFactory?:
@@ -1074,13 +1137,18 @@ export class CfHarnessEngine {
         )
         : undefined);
     this.#openProbeRuntime = options.openProbeRuntime;
-    if (options.browserHost !== undefined && options.browsing !== undefined) {
+    if (
+      [options.browserHost, options.browsing, options.browsingStarter].filter(
+        (option) => option !== undefined,
+      ).length > 1
+    ) {
       throw new Error(
-        "a run has a browser host or browser sessions, never both",
+        "a run has a browser host, browser sessions, or the means to start browsing runs, and never two of them",
       );
     }
     this.#browserHost = options.browserHost;
     this.#browsing = options.browsing;
+    this.#browsingStarter = options.browsingStarter;
     this.#patternIndexClientFactory = patternIndexClientFactory === undefined
       ? undefined
       : cacheHarnessPatternIndexClientFactory(patternIndexClientFactory);
@@ -1673,6 +1741,45 @@ export class CfHarnessEngine {
   }
 
   /**
+   * Gives this run a way to read a need's value at a site (CFC BD36). The
+   * model belongs to the prompt loop, so the loop supplies the runner and the
+   * engine carries it to the tools.
+   */
+  setReadingRunRunner(runner: ReadingRunRunner): void {
+    this.#readingRunRunner = runner;
+  }
+
+  /**
+   * How the run's agent starts browsing runs, or `undefined` when its job may
+   * not.
+   */
+  get browsingStarter(): BrowsingStarter | undefined {
+    return this.#browsingStarter;
+  }
+
+  /**
+   * Gives this run a way to run what its agent starts with `start_browsing`.
+   * The model belongs to the prompt loop, so the loop supplies the runner and
+   * the engine carries it to the tool.
+   */
+  setBrowsingStartRunner(runner: BrowsingStartRunner): void {
+    this.#browsingStartRunner = runner;
+  }
+
+  /**
+   * Records `root` as where the latest browsing run this run's agent started
+   * is recorded, and persists the run state.
+   */
+  async recordBrowsingRun(root: string): Promise<void> {
+    this.#runState = patchHarnessRunState(
+      this.#runState,
+      { browsingRun: root },
+      this.#now(),
+    );
+    await this.persistRunState();
+  }
+
+  /**
    * The run's cached pattern-index factory, or `undefined` when the run has
    * none. A delegating parent hands its factory to the child engine, so a
    * subagent searches and runs indexed patterns through the one client the
@@ -2166,7 +2273,8 @@ export class CfHarnessEngine {
 
   /**
    * Helper for `submit_result`, which writes a validated result to the
-   * configured file, replacing whatever an earlier submission left.
+   * configured file as the model gave it, replacing whatever an earlier
+   * submission left.
    */
   async #recordStructuredResult(
     value: unknown,
@@ -3297,6 +3405,9 @@ export class CfHarnessEngine {
   ) {
     const researchTaskCfcLabel = this.#researchTaskCfcLabel();
     const browsingAgentRunner = this.#browsingAgentRunner;
+    const readingRunRunner = this.#readingRunRunner;
+    const browsingStarter = this.#browsingStarter;
+    const browsingStartRunner = this.#browsingStartRunner;
     const webFetchRecordPath = this.config.webFetchRecordPath;
     return {
       runId: this.#runState.runId,
@@ -3332,6 +3443,40 @@ export class CfHarnessEngine {
               ) => browsingAgentRunner(spec, runSignal, toolCallId),
             }
             : {}),
+          ...(readingRunRunner !== undefined
+            ? {
+              runReadingRun: (spec: ReadingRunSpec, runSignal?: AbortSignal) =>
+                readingRunRunner(spec, runSignal, toolCallId),
+            }
+            : {}),
+        }
+        : {}),
+      ...(browsingStarter !== undefined && browsingStartRunner !== undefined
+        ? {
+          browsingStart: {
+            starter: browsingStarter,
+            observedOutput: this.#runState.toolOutputs.length > 0,
+            continuation: browsingStartRunner.continuation,
+            judge: (
+              consent: BrowsingConsent,
+              question: string,
+              told: readonly CfcConfClause[],
+              site: string | null,
+              runSignal?: AbortSignal,
+            ) =>
+              browsingStartRunner.judge(
+                consent,
+                question,
+                told,
+                site,
+                runSignal,
+                toolCallId,
+              ),
+            runMain: (spec: BrowsingRunSpec, runSignal?: AbortSignal) =>
+              browsingStartRunner.runMain(spec, runSignal, toolCallId),
+            read: (spec: ReadingRunSpec, runSignal?: AbortSignal) =>
+              browsingStartRunner.read(spec, runSignal, toolCallId),
+          },
         }
         : {}),
       handleValueOrigins: this.config.handleValueOrigins,

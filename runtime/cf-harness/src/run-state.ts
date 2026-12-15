@@ -310,6 +310,13 @@ export interface HarnessRunState {
    */
   browses?: BrowsingTask;
 
+  /**
+   * Where the record of the latest browsing run this run's agent started is,
+   * or of the one the run it continues had (CFC BD33), so that a follow-up
+   * may go on from it.
+   */
+  browsingRun?: string;
+
   /** Opening-research intent and recoverable model-context handoff. */
   openingResearch?: HarnessOpeningResearch;
 

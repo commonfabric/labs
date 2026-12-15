@@ -15,6 +15,9 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 import {
+  type DeleteDeps,
+  deleteKept,
+  deleteLines,
   entryHistory,
   historyLines,
   type HistoryRow,
@@ -468,6 +471,25 @@ describe("pattern-history", () => {
       expect(report.version?.seq).toBe(3);
     });
 
+    it("keeps the new head private when the version it restores has a data file that may be the person's own", async () => {
+      const { deps, rollbacks } = await indexWith(entry, {
+        "ver-1": {
+          main: "/count.tsx",
+          files: [
+            { name: "/count.tsx", contents: V1 },
+            { name: "/notes.json", contents: "{}" },
+          ],
+          dataFiles: ["/notes.json"],
+        },
+      });
+
+      await rollbackEntry(entry, "1", {}, deps);
+
+      expect(rollbacks).toEqual([
+        { lineageId: "lin-1", toVersionId: "ver-1", keepPrivate: true },
+      ]);
+    });
+
     it("refuses, writing nothing anywhere, over edits no version keeps", async () => {
       const { deps, rollbacks } = await indexWith();
       await Deno.writeTextFile(entry, "export default () => 99;\n");
@@ -543,6 +565,180 @@ describe("pattern-history", () => {
 
       expect(await Deno.readTextFile(entry)).toBe(V1);
       expect(rollbacks).toHaveLength(1);
+    });
+  });
+
+  describe("deleteKept()", () => {
+    /** An index of one lineage with two versions, recording what it deletes. */
+    const deleting = (more: Partial<PatternIndexLineage> = {}) => {
+      const deleted: unknown[] = [];
+      const client: DeleteDeps["client"] = {
+        listLineages: () =>
+          Promise.resolve({
+            lineages: [
+              lineageOf(summary(2, { head: true }), {
+                slot: "",
+                ...more,
+              }),
+            ],
+          }),
+        listVersions: () =>
+          Promise.resolve({
+            lineageId: "lin-1",
+            versions: [
+              summary(2, { head: true, visibility: "shared" }),
+              summary(1),
+            ],
+          }),
+        deleteVersion: (request) => {
+          deleted.push(request);
+          return Promise.resolve({
+            versionId: request.versionId,
+            deleted: true,
+            lineageDeleted: false,
+            droppedShare: false,
+            ...(request.versionId === "ver-2" ? { head: "ver-1" } : {}),
+          });
+        },
+        deleteLineage: (request) => {
+          deleted.push(request);
+          return Promise.resolve({
+            lineageId: request.lineageId,
+            deleted: true,
+            droppedShares: 1,
+          });
+        },
+      };
+      return { deps: { client, sources: SOURCES }, deleted };
+    };
+    const kept = async () => ({ slot: await entrySlot(entry, SOURCES) });
+    const ofEntry = () => ({ lineage: { entry } });
+
+    it("deletes the one version of the entry's lineage a number names, and says whether it had been shared", async () => {
+      const { deps, deleted } = deleting(await kept());
+
+      const private1 = await deleteKept({ ...ofEntry(), version: "1" }, deps);
+      const shared2 = await deleteKept({ ...ofEntry(), version: "v2" }, deps);
+
+      expect(deleted).toEqual([{ versionId: "ver-1" }, { versionId: "ver-2" }]);
+      expect(private1).toEqual({
+        deleted: "version",
+        versionId: "ver-1",
+        seq: 1,
+        lineageDeleted: false,
+        droppedShare: false,
+        shared: false,
+      });
+      expect(shared2).toMatchObject({ seq: 2, shared: true, newest: 1 });
+    });
+
+    it("deletes nothing for a version number the lineage does not have, or an entry with no lineage", async () => {
+      const { deps, deleted } = deleting(await kept());
+
+      await expect(deleteKept({ ...ofEntry(), version: "7" }, deps)).rejects
+        .toThrow(PatternHistoryError);
+      await expect(
+        deleteKept(
+          { lineage: { entry: join(dir, "other.tsx") }, all: true },
+          deps,
+        ),
+      ).rejects.toThrow(/--lineage takes/);
+      expect(deleted).toEqual([]);
+    });
+
+    it("deletes the entry's whole lineage only when asked for all of it", async () => {
+      const { deps, deleted } = deleting({
+        ...await kept(),
+        sharedVersions: 1,
+      });
+
+      const report = await deleteKept({ ...ofEntry(), all: true }, deps);
+
+      expect(deleted).toEqual([{ lineageId: "lin-1" }]);
+      expect(report).toEqual({
+        deleted: "lineage",
+        lineageId: "lin-1",
+        versions: 2,
+        sharedVersions: 1,
+        droppedShares: 1,
+      });
+    });
+
+    it("deletes from a lineage named by its id, and nothing for an id that is not the caller's", async () => {
+      const { deps, deleted } = deleting();
+
+      await deleteKept({ lineage: { lineageId: "lin-1" }, version: "1" }, deps);
+      await deleteKept({ lineage: { lineageId: "lin-1" }, all: true }, deps);
+      await expect(
+        deleteKept({ lineage: { lineageId: "lin-2" }, all: true }, deps),
+      ).rejects.toThrow(PatternHistoryError);
+
+      expect(deleted).toEqual([{ versionId: "ver-1" }, { lineageId: "lin-1" }]);
+    });
+
+    it("says nothing was deleted when the lineage's versions changed while it ran", async () => {
+      const { deps } = deleting(await kept());
+      for (const status of [404, 409]) {
+        const racing: DeleteDeps = {
+          ...deps,
+          client: {
+            ...deps.client,
+            deleteVersion: () =>
+              Promise.reject(new PatternIndexError("deleteVersion", status)),
+            deleteLineage: () =>
+              Promise.reject(new PatternIndexError("deleteLineage", status)),
+          },
+        };
+
+        await expect(deleteKept({ ...ofEntry(), version: "1" }, racing))
+          .rejects.toThrow(/changed while this ran, so nothing was deleted/);
+        await expect(deleteKept({ ...ofEntry(), all: true }, racing))
+          .rejects.toThrow(/changed while this ran, so nothing was deleted/);
+      }
+    });
+  });
+
+  describe("deleteLines()", () => {
+    const gone = {
+      deleted: "version" as const,
+      versionId: "ver-2",
+      seq: 2,
+      lineageDeleted: false,
+      droppedShare: false,
+      shared: false,
+    };
+
+    it("says a shared version's copy stays readable, and only then", () => {
+      expect(deleteLines(gone)[0]).toBe("Deleted v2 from the index.");
+      expect(deleteLines({ ...gone, shared: true })[0]).toBe(
+        "Deleted v2 from the index. It had been shared: that copy stays readable by anyone holding its id.",
+      );
+    });
+
+    it("says which version is newest now and that the sharing setting covers it, when the newest was deleted", () => {
+      expect(deleteLines({ ...gone, newest: 1 })[0]).toBe(
+        "Deleted v2 from the index. v1 is the newest version now, and your sharing setting covers it: unless it was kept private, it is shared once you have used it in a loom for a day.",
+      );
+    });
+
+    it("says a share still being checked was not shared", () => {
+      expect(deleteLines({ ...gone, droppedShare: true })[0]).toBe(
+        "Deleted v2 from the index. It was still being checked to share, and was not shared.",
+      );
+    });
+
+    it("says how many versions a deleted lineage had and how many stay readable", () => {
+      expect(
+        deleteLines({
+          deleted: "lineage",
+          lineageId: "lin-1",
+          versions: 3,
+          sharedVersions: 1,
+          droppedShares: 0,
+        })[0],
+      ).toBe(
+        "Deleted the pattern's 3 versions from the index. 1 had been shared: what was shared is no longer listed, and stays readable by anyone holding its id.",
+      );
     });
   });
 

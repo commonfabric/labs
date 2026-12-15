@@ -120,6 +120,15 @@ describe("what starting a command reads", () => {
     });
   }
 
+  it("reads no TypeScript compiler for runtime/cli/lib/completion/static.ts", async () => {
+    expect(
+      reachedAmong(
+        await startGraph("runtime/cli/lib/completion/static.ts"),
+        ["npm:/typescript@"],
+      ),
+    ).toEqual([]);
+  });
+
   it("reads a fraction of the runner for the Topics client", async () => {
     const graph = await startGraph("patterns/apps/topics/tools/topics.ts");
     expect(reachedAmong(graph, [

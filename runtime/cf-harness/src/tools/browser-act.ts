@@ -92,7 +92,7 @@ const INPUT_SCHEMA: JSONSchema = {
     valueRef: {
       type: "string",
       description:
-        "For fill, type, and select, instead of value: a value reference from loom_search_released or state_need for this session's site, one state_need released to the task, or the card- reference that stands for a payment card number the person wrote, for a card form.",
+        "For fill, type, and select, instead of value: a value reference from loom_search_released or state_need for this session's site, one state_need released to the task, or the card- reference that stands for a payment card number the person wrote, for a card-number field.",
     },
     key: {
       type: "string",
@@ -151,6 +151,12 @@ export const browserActTool: HarnessToolDefinition<
     const access = context.browsing;
     if (access?.role !== "main") {
       return refuse("browser_act belongs to the main agent", "not_allowed");
+    }
+    if (access.sessions.namesPassage(JSON.stringify(input))) {
+      return refuse(
+        "a passage reference goes only into your answer to the person",
+        "not_allowed",
+      );
     }
     const request = parseRequest(input);
     if (request.error !== undefined) {

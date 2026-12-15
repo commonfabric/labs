@@ -128,6 +128,11 @@ export const resolvePieceTool: HarnessToolDefinition<
               "not-found",
               "That slug does not resolve to a usable piece in this session's space.",
             );
+          case "other-space":
+            return error(
+              "foreign-space",
+              "That slug names a piece in another space. Only pieces in this session's space can be resolved.",
+            );
         }
       }
       return error(

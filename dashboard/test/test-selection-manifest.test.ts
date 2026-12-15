@@ -2,7 +2,6 @@ import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
 import {
   sampleManifest,
-  serializeManifest,
 } from "@commonfabric/test-support/records";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -33,7 +32,7 @@ describe("test-selection-manifest", () => {
       }
       expect(decodeURIComponent(url.pathname)).toBe(`/cf-ci-metadata/${name}`);
       expect(available).toBe(true);
-      return Promise.resolve(new Response(serializeManifest(expected)));
+      return Promise.resolve(new Response(JSON.stringify(expected)));
     });
 
     expect(await newestManifest(LABS_DATASET)).toEqual(expected);

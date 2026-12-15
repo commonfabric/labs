@@ -1,5 +1,5 @@
 import { expect } from "@std/expect";
-import { stripAnsi } from "@commonfabric/cli/view/ansi";
+import { stripAnsi } from "@commonfabric/cli/tui/ansi";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { Canvas } from "./canvas.ts";

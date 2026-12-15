@@ -58,6 +58,8 @@ import type {
   ServingWorkerPolicy,
   WorkerHeartbeat,
 } from "./serving-port-protocol.ts";
+import type { SpaceHostOrigins } from "./owner-space-hosts.ts";
+import type { SeededSpaceHosts } from "./seeded-space-hosts.ts";
 import {
   emptyServingLoopStats,
   registerServingLoopStatsProvider,
@@ -178,6 +180,20 @@ export type ServingWorkerPoolOptions = {
    * sessions with the key that crosses.
    */
   route?: URL;
+
+  /**
+   * The origins at which a space's owner's site table may place their spaces
+   * on their own toolshed (`ExecutorHostOptions.spaceHostOrigins`), which each
+   * worker's host is given.
+   */
+  spaceHostOrigins?: SpaceHostOrigins;
+
+  /**
+   * The spaces at a host the launch names, each with that host
+   * (`ServingRuntimeFactoryOptions.spaceHostMap`), which each worker's
+   * serving runtimes are built with.
+   */
+  spaceHostMap?: SeededSpaceHosts;
 
   /**
    * The compile workers this process shares, which every serving worker's
@@ -619,6 +635,12 @@ export class ServingWorkerPool {
     if (!Number.isInteger(spareWorkers) || spareWorkers < 0) {
       throw new Error(
         `\`spareWorkers\` is ${spareWorkers}; a pool keeps none or more`,
+      );
+    }
+    if (options.spaceHostOrigins !== undefined && options.route === undefined) {
+      throw new Error(
+        "a serving worker pool given space host origins needs a route to " +
+          "each space's owner, as each worker's host does",
       );
     }
     if (options.heapLimitMb !== undefined) {
@@ -1290,6 +1312,12 @@ export class ServingWorkerPool {
       ensureSpaceRoots: this.#options.ensureSpaceRoots,
       experimental: this.#options.experimental,
       route: this.#options.route?.href,
+      ...(this.#options.spaceHostOrigins === undefined
+        ? {}
+        : { spaceHostOrigins: this.#options.spaceHostOrigins.configured }),
+      ...(this.#options.spaceHostMap === undefined
+        ? {}
+        : { spaceHostMap: this.#options.spaceHostMap }),
       compileOnHost: this.#options.moduleCompiler !== undefined,
       compileCacheDir: this.#options.compileCacheDir,
       runBeacon: started.beacon,

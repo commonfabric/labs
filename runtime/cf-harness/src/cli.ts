@@ -28,6 +28,7 @@ import {
   parseHarnessGatewayAuthMode,
   readCeilingsEqual,
 } from "./config.ts";
+import { cfcObservationFitsBound } from "./cfc-observation-policy.ts";
 import {
   createHarnessImageAttachment,
   parseImageAttachmentPaths,
@@ -47,6 +48,7 @@ import {
   mainBrowsingAccess,
   type MainBrowsingInputs,
 } from "./browsing/access.ts";
+import { BrowsingStarter } from "./browsing/starter.ts";
 import {
   readHarnessRunArtifacts,
   resolveHarnessRunPaths,
@@ -73,7 +75,7 @@ import {
   type HarnessSubagentProfile,
 } from "./contracts/subagent.ts";
 import {
-  BROWSING_MAIN_TOOL_IDS,
+  BROWSING_START_TOOL_ID,
   type BuiltinToolId,
   LOOM_COMMAND_TOOL_IDS,
   LOOM_RETRIEVAL_TOOL_IDS,
@@ -473,14 +475,14 @@ export interface RunCfHarnessCliDependencies
    * holds one (the agent runner's local lane, for a job that declared one).
    * The `browser` subagent profile reaches it when the run allows that
    * profile; the CLI itself has no flag that names a host. With
-   * {@link browsing}, the run's main agent manages its sessions instead.
+   * {@link browsing}, the job can start a child run to manage sessions.
    */
   browserHost?: HarnessBrowserHost;
 
   /**
-   * What the embedder knows about the person for the main agent's browsing:
-   * the run's consent, the person's DID, and where receipts go. With
-   * {@link browserHost}, it gives the run the host's sessions.
+   * The person's DID, consent and receipt destination for browsing runs.
+   * The harness requires a {@link browserHost} with these inputs and checks
+   * consent before offering the job the tool to start a browsing run.
    */
   browsing?: MainBrowsingInputs;
 
@@ -1059,14 +1061,15 @@ export const parseCfHarnessCliToolId = (
 
 const parseBuiltinToolIds = (
   values: readonly string[],
-  besides: ReadonlySet<BuiltinToolId>,
+  browsing: MainBrowsingInputs | undefined,
 ): readonly BuiltinToolId[] | undefined => {
   if (values.length === 0) {
     return undefined;
   }
   const parsed = values.map((value) =>
-    parseCfHarnessCliToolId(value) ??
-      [...besides].find((toolId) => toolId === value)
+    browsing !== undefined && value === BROWSING_START_TOOL_ID
+      ? value
+      : parseCfHarnessCliToolId(value)
   );
   if (parsed.some((value) => value === undefined)) {
     throw new Error(
@@ -1807,10 +1810,7 @@ export const parseCfHarnessCliArgs = async (
       ? args["skill-script-execution-target"]
       : undefined,
   );
-  const allowedToolIds = parseBuiltinToolIds(
-    args["allow-tool"],
-    deps.browsing === undefined ? new Set() : BROWSING_MAIN_TOOL_IDS,
-  );
+  const allowedToolIds = parseBuiltinToolIds(args["allow-tool"], deps.browsing);
   const allowedSubagentProfiles = resolveAllowedSubagentProfiles(
     allowedToolIds,
     parseSubagentProfiles(args["allow-subagent-profile"]),
@@ -3869,56 +3869,67 @@ export const runCfHarnessCli = async (
         }
       }
       : undefined;
-    const browsing =
-      deps.browserHost === undefined || deps.browsing === undefined
-        ? undefined
-        : mainBrowsingAccess(
-          deps.browserHost,
-          deps.browsing,
-          parsed.promptSlotRole === "direct-command"
-            ? parsed.prompt
-            : undefined,
-        );
-    if (deps.browsing !== undefined && browsing === undefined) {
+    // The job's agent starts browsing runs as its children (CFC BD33), under
+    // the person's consent to the words that started the job; a job without
+    // that consent starts none. A run with a browser host and no browsing
+    // inputs takes the older one-page path, which this leaves as it is until
+    // that path is deleted. Browsing inputs without a host to browse in are
+    // an embedder's mistake, which starts no run.
+    if (deps.browsing !== undefined && deps.browserHost === undefined) {
       throw new Error(
-        "a run is given browser sessions only with the person's consent to its prompt",
+        "a run is given browsing inputs only with a browser host",
       );
     }
-    // A run with a browser host and no sessions takes the older one-page
-    // path, which this leaves as it is until that path is deleted.
-    if (browsing !== undefined && quotedContext !== undefined) {
-      throw new Error(
-        "a run that browses is given the person's words and nothing else of theirs",
+    const access = deps.browserHost === undefined || deps.browsing === undefined
+      ? undefined
+      : mainBrowsingAccess(
+        deps.browserHost,
+        deps.browsing,
+        parsed.promptSlotRole === "direct-command" ? parsed.prompt : undefined,
       );
-    }
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
-    // In a run that browses, no model reads a payment card number the person
-    // wrote: the prompt, which the person consented to, holds a reference to
-    // each instead, and the earlier prompts its instructions quote, which no
-    // consent of the run covers, words that say what each was. A run with a
-    // browser host but no sessions takes the older one-page path, which this
-    // leaves as it is until that path is deleted.
-    const words = browsing === undefined ? parsed : {
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+    // In a job that may browse, no model reads a payment card number the
+    // person wrote: the prompt, which the person consented to, holds a
+    // reference to each instead, and the instructions and what the person's
+    // screen showed, which no consent of the job covers, words that say what
+    // each was.
+    const screen = access === undefined || quotedContext === undefined
+      ? quotedContext
+      : access.sessions.referenceCards(quotedContext, false);
+    const words = access === undefined ? parsed : {
       ...parsed,
       ...(parsed.prompt !== undefined
-        ? { prompt: browsing.sessions.referenceCards(parsed.prompt, true) }
+        ? { prompt: access.sessions.referenceCards(parsed.prompt, true) }
         : {}),
       ...(parsed.systemPrompt !== undefined
         ? {
-          systemPrompt: browsing.sessions.referenceCards(
+          systemPrompt: access.sessions.referenceCards(
             parsed.systemPrompt,
             false,
           ),
         }
         : {}),
     };
+    const browsingStarter = access === undefined || words.prompt === undefined
+      ? undefined
+      : new BrowsingStarter({
+        sessions: access.sessions,
+        words: words.prompt,
+        // A result schema is the caller's text, a preloaded skill its
+        // author's, and a continued run holds what it was given and read.
+        givenMore: parsed.systemPrompt !== undefined ||
+          quotedContext !== undefined || parsed.imageAttachments.length > 0 ||
+          parsed.inputCells.length > 0 || parsed.skillNames.length > 0 ||
+          parsed.structuredResult !== undefined ||
+          parsed.continueRun !== undefined,
+      });
     const sessionOptions = {
       ...harnessSessionEngineOptions(parsed),
       patternPreview:
         parsed.allowedToolIds?.includes("pattern_preview") === true,
-      ...(browsing !== undefined
-        ? { browsing }
-        : deps.browserHost !== undefined
+      ...(browsingStarter !== undefined
+        ? { browsingStarter }
+        : deps.browserHost !== undefined && deps.browsing === undefined
         ? { browserHost: deps.browserHost }
         : {}),
     };
@@ -3957,15 +3968,11 @@ export const runCfHarnessCli = async (
         rethrowArtifactFailure,
       );
       assertHarnessRootSource(artifacts.runState, mode);
-      // A run that browses goes on only as another that does, and is not
-      // resumed.
-      const browsed = artifacts.runState.browses !== undefined;
-      if (
-        browsed !== (browsing !== undefined) ||
-        (browsed && mode === "resume")
-      ) {
+      // A run that browsed in sessions is gone on from only by the job's
+      // agent that started it, as a browsing run (CFC BD33).
+      if (artifacts.runState.browses !== undefined) {
         throw refuse(
-          "a run that browses continues and is continued only by another, and is not resumed",
+          "a run that browsed in sessions is not continued or resumed as a job",
         );
       }
       // The engine refuses this too: a run recorded on the Docker driver, or
@@ -4183,6 +4190,22 @@ export const runCfHarnessCli = async (
                   ),
               },
             );
+            // A run goes on from another with the label of all that run read
+            // (CFC §13.13.19.14), so only where its own read ceiling and
+            // observation policy admit that label.
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+            const bound = continuedEngine.config.fabricSession;
+            if (
+              !cfcObservationFitsBound(
+                state.cfcModelContext?.label.confidentiality ?? [],
+                bound?.cfcReadMaxConfidentiality,
+                bound,
+              )
+            ) {
+              throw refuse(
+                `run ${artifacts.runState.runId} holds what this run's read ceiling does not admit`,
+              );
+            }
             activateEngine(continuedEngine);
             const explicit = parsed.inputCells.length > 0
               ? parsed.inputCells
@@ -4205,7 +4228,7 @@ export const runCfHarnessCli = async (
                   `fabric grants: unavailable (${describeFailure(error)})\n`,
                 ),
             });
-            if (quotedContext !== undefined) messages.push(quotedContext);
+            if (screen !== undefined) messages.push(screen);
             return { messages, runState: continuedEngine.getRunState() };
           },
         });
@@ -4435,7 +4458,7 @@ export const runCfHarnessCli = async (
           buildStructuredResultSchemaPrompt(effectiveStructuredResult),
         ].flatMap((layer) => layer === undefined ? [] : [layer]),
         contextMessages: orientContextMessages(contextMessages, shape),
-        turnContextMessage: quotedContext,
+        turnContextMessage: screen,
         model: parsed.model,
         maxModelTurns: parsed.maxModelTurns,
         promptSlotBinding,

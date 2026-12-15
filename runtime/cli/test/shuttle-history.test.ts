@@ -13,7 +13,7 @@
 
 import { expect } from "@std/expect";
 
-import { EditBuffer } from "../lib/view/editbuffer.ts";
+import { EditBuffer } from "../lib/tui/editbuffer.ts";
 import { LineHistory, recall } from "../lib/shuttle/history.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 

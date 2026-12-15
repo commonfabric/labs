@@ -219,7 +219,10 @@ Every other rejection is **terminal when encountered**: a `ProtocolError` (the
 server refused the commit's shape), an unmarked `AuthorizationError` (the server
 evaluated the request and denied it), a `PreconditionFailedError` (permanent by
 definition — the client must not retry), a `RowLabelCommitError` (a commit-time
-rule refused the data), a `CfcCommitRefusalError` (the client-side CFC boundary
+rule refused the data), an `UnencodableValueError` (the boundary codec refused a
+value the commit holds, such as a record key past the format's length limit,
+in the memory client as it encoded the commit or in a store that took it in
+process), a `CfcCommitRefusalError` (the client-side CFC boundary
 evaluated the transaction's own reads and writes and refused them before
 storage saw them — and did so on EVERY recorded reason. A refusal is terminal
 only when every reason is a verdict; a reason is a verdict only when its

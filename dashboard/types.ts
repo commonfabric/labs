@@ -50,6 +50,17 @@ export type RunSource = ReturnType<typeof runSource>;
 export const runSourceKey = (source: RunSource): string =>
   `${source.repo} ${source.workflow} ${source.scope}`;
 
+/**
+ * A page that shows one tile on its own, which a link at the foot of the
+ * dashboard opens.
+ */
+export interface TilePage {
+  path: string; // where the page is served
+  title: string; // its name, as plain text: in its tab, at its top, and on the link to it
+  icon: string; // the symbol before its name on the link to it
+  note?: string; // trusted markup at its foot, such as a legend of the tile's marks
+}
+
 export interface Tile {
   // The tile's header on every view (plain text; escaped by the renderer). It
   // is unique among registered tiles, and keys the tile's scheduling and
@@ -62,7 +73,8 @@ export interface Tile {
   repo?: string;
 
   intervalMs: number; // how often collect() runs, per source when runSources is set
-  wide?: boolean; // render full-width below the grid, including before collection
+  // A page of the tile's own, which shows the tile in place of the dashboard.
+  page?: TilePage;
   // Keep the last completed status and values while ignoring intermediate views.
   showOnlyCompletedViews?: boolean;
   // GitHub workflow snapshots that drive this tile. The scheduler refreshes
@@ -89,10 +101,11 @@ export interface Ctx {
   // For a tile collected from run-source snapshots: why the snapshot of that
   // source is missing or out of date, or undefined when it is current.
   runSourceProblem?(source: RunSource): string | undefined;
-  // For a tile collected from run-source snapshots: asks for the tile to be
-  // collected again from the snapshots it was last published from, for when
-  // data of its own has arrived since its last collection. Each ask brings
-  // one more collection, so a tile asks only when such data arrives.
+  // Asks for the tile to be collected again now, ahead of its interval, for
+  // when data of its own has arrived since its last collection. A tile that
+  // reads run sources is collected from the snapshots it was last published
+  // from. Each ask brings one more collection, so a tile asks only when such
+  // data arrives.
   collectAgain?(): void;
   /**
    * The run lists this context reads runs through, which a tile reading runs

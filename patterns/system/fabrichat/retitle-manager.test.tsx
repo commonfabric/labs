@@ -5,7 +5,8 @@
  * for a direct room, which the list otherwise labels with whom it is with.
  * The entry and the catalog hold the new title once the manager next hears of
  * the room, as from a client's `joinRoom` when the person opens it, or from
- * a join the person asks for, with the entry's revision as it was.
+ * a join the person asks for, with the entry's revision as it was. The direct
+ * room is with Bob, whose own profile, written here, the start names.
  */
 import {
   action,
@@ -13,6 +14,7 @@ import {
   assert,
   type Cell,
   equals,
+  multiUserTest,
   pattern,
   spaceOf,
   type Stream,
@@ -25,6 +27,7 @@ import {
   type SharedSpaceCatalogStorage,
   type SharedSpaceEntry,
 } from "../shared-space/shared-space-catalog.ts";
+import { shortDid } from "../social-space/short-did.ts";
 import {
   findNode,
   propsOf,
@@ -32,6 +35,15 @@ import {
 } from "../../tools/test-support/vnode-helpers.ts";
 import { FabriChatManagerCore } from "./manager.tsx";
 import { type SetTitleEvent } from "./room-records.tsx";
+import {
+  introduce,
+  type MaybeDID,
+  namesProfile,
+  profileGesture,
+  type ProfileHolder,
+  profileOf,
+  testRoomProfile,
+} from "./room-test-fixture.ts";
 import {
   CHAT_RETITLE_ACTION,
   CHAT_RETITLE_SURFACE,
@@ -59,8 +71,19 @@ const retitleGesture = {
   action: CHAT_RETITLE_ACTION,
 };
 
-// A stand-in for a principal, a base58btc key as a principal's is.
-const BOB = "did:key:z6MkBob";
+/** What every session receives from the setup. */
+interface Setup {
+  /** Bob's principal, as his own run of a handler finds it. */
+  bobDid: Writable<MaybeDID>;
+
+  /** Bob's own profile, once he has written it. */
+  bobProfile: Writable<ProfileHolder>;
+}
+
+export const setup = pattern(() => ({
+  bobDid: Writable.of<MaybeDID>(""),
+  bobProfile: Writable.of<ProfileHolder>({}),
+}));
 
 /** The rooms the manager created, held apart from its list. */
 interface HeldRooms {
@@ -105,7 +128,8 @@ const catalogEntryOf = (
 ): SharedSpaceEntry | undefined =>
   readSharedSpaceCatalog(catalog).entries[spaceOf(room) ?? ""];
 
-export default pattern(() => {
+// Creates a group room and a direct room with Bob, and retitles each.
+export const alice = pattern<{ setup: Setup }>(({ setup }) => {
   const profile = Writable.of<TestProfile>({ name: "Tester" });
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const catalog = Writable.of<SharedSpaceCatalogStorage>({
@@ -113,7 +137,6 @@ export default pattern(() => {
     offers: {},
   });
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -156,6 +179,7 @@ export default pattern(() => {
 
   return {
     [TESTS]: [
+      { await: "bob-ready" },
       {
         action: manager.createGroup,
         event: { requestId: "g-1", title: "Team", members: [] },
@@ -163,7 +187,11 @@ export default pattern(() => {
       },
       {
         action: manager.openDirect,
-        event: { requestId: "d-1", counterpart: BOB },
+        event: {
+          requestId: "d-1",
+          counterpart: setup.bobDid,
+          profile: profileOf(setup.bobProfile.key("profile")),
+        },
         trustedUi: startGesture,
       },
       { action: action_hold_rooms },
@@ -176,7 +204,14 @@ export default pattern(() => {
           listed(manager.rooms, held.key("direct").get())?.title ===
             undefined &&
           equals(cellLinked(manager[UI], "Team"), held.key("group")) &&
-          equals(cellLinked(manager[UI], `With ${BOB}`), held.key("direct")) &&
+          equals(
+            cellLinked(manager[UI], `With ${shortDid(setup.bobDid.get())}`),
+            held.key("direct"),
+          ) &&
+          namesProfile(
+            listed(manager.rooms, held.key("direct").get()),
+            setup.bobProfile,
+          ) &&
           catalogEntryOf(catalog, held.key("group").get())?.title === "Team" &&
           catalogEntryOf(catalog, held.key("direct").get())?.title === undefined
         ),
@@ -206,7 +241,8 @@ export default pattern(() => {
           equals(cellLinked(manager[UI], "Weekend plans"), held.key("group")) &&
           equals(cellLinked(manager[UI], "Bob and me"), held.key("direct")) &&
           cellLinked(manager[UI], "Team") === undefined &&
-          cellLinked(manager[UI], `With ${BOB}`) === undefined
+          cellLinked(manager[UI], `With ${shortDid(setup.bobDid.get())}`) ===
+            undefined
         ),
       },
       {
@@ -241,3 +277,22 @@ export default pattern(() => {
     ],
   };
 });
+
+// Writes his profile, and hands it over with his principal.
+export const bob = pattern<{ setup: Setup }>(({ setup }) => {
+  const own = testRoomProfile({});
+  const action_hand_profile = action(() =>
+    setup.bobProfile.key("profile").set(profileOf(own.profile))
+  );
+
+  return {
+    [TESTS]: [
+      { action: own.initialize, event: {}, trustedUi: profileGesture },
+      { action: introduce({ me: setup.bobDid }), event: {} },
+      { action: action_hand_profile },
+      { label: "bob-ready" },
+    ],
+  };
+});
+
+export default multiUserTest({ setup, participants: { alice, bob } });

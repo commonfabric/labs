@@ -12,8 +12,13 @@
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
-import { createSession, Identity } from "@commonfabric/identity";
-import { type Cell, type MemorySpace, Runtime } from "@commonfabric/runner";
+import { createSession, type DID, Identity } from "@commonfabric/identity";
+import {
+  ACLManager,
+  type Cell,
+  type MemorySpace,
+  Runtime,
+} from "@commonfabric/runner";
 import {
   markRendererTrustedEvent,
   reviewedActionProvenance,
@@ -152,8 +157,9 @@ describe("fabrichat-room-change-notices", () => {
   const titles = new Map<string, string>();
 
   /**
-   * Has the owner's manager create a group titled `title`, with the sender
-   * as a member, whom the room's space grants `OWNER`, and returns its space.
+   * Has the owner's manager create a group titled `title`, and the owner
+   * grant the sender `OWNER` of its space, as offering it to them does, and
+   * returns its space.
    */
   const createGroup = async (
     home: Cell<unknown>,
@@ -164,7 +170,7 @@ describe("fabrichat-room-change-notices", () => {
       home,
       ["chatManager", "createGroup"],
       trusted(
-        { requestId: title, title, members: [sender] },
+        { requestId: title, title, members: [] },
         "ChatStartSurface",
         "ChatStart",
       ),
@@ -176,6 +182,7 @@ describe("fabrichat-room-change-notices", () => {
       };
     expect(outcome?.status).toBe("done");
     const space = outcome!.entry!.room!.space;
+    await new ACLManager(writer, space as DID).set(sender, "OWNER");
     titles.set(space, title);
     return space;
   };

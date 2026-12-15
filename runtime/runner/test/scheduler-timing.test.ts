@@ -290,6 +290,397 @@ describe("debounce and throttling", () => {
     expect(result.get()).toBe(30);
   });
 
+  it("settled() waits for a debounced re-run that idle() does not", async () => {
+    const source = runtime.getCell<number>(
+      space,
+      "debounce-settled-source",
+      undefined,
+      tx,
+    );
+    source.set(1);
+    const result = runtime.getCell<number>(
+      space,
+      "debounce-settled-result",
+      undefined,
+      tx,
+    );
+    result.set(0);
+    await tx.commit().settled;
+    tx = runtime.edit();
+
+    const computation: Action = (actionTx) => {
+      const value = source.withTx(actionTx).get();
+      result.withTx(actionTx).send(value * 10);
+    };
+    runtime.scheduler.subscribe(
+      computation,
+      {
+        reads: [toMemorySpaceAddress(source.getAsNormalizedFullLink())],
+        shallowReads: [],
+        writes: [toMemorySpaceAddress(result.getAsNormalizedFullLink())],
+      },
+      { debounce: 50 },
+    );
+    const seen: number[] = [];
+    const cancel = result.sink((value) => {
+      seen.push(value);
+    });
+    await runtime.settled();
+    expect(seen.at(-1)).toBe(10);
+
+    source.withTx(tx).send(2);
+    await tx.commit().settled;
+    tx = runtime.edit();
+    let idled = false;
+    void runtime.idle().then(() => {
+      idled = true;
+    });
+    await clock.settle();
+    expect(idled).toBe(true);
+    expect(result.get()).toBe(10);
+
+    await runtime.settled();
+    expect(result.get()).toBe(20);
+    expect(seen.at(-1)).toBe(20);
+    cancel();
+  });
+
+  it("settled() waits for a debounced re-run that another one sets off", async () => {
+    const source = runtime.getCell<number>(
+      space,
+      "debounce-chain-source",
+      undefined,
+      tx,
+    );
+    source.set(1);
+    const middle = runtime.getCell<number>(
+      space,
+      "debounce-chain-middle",
+      undefined,
+      tx,
+    );
+    middle.set(0);
+    const result = runtime.getCell<number>(
+      space,
+      "debounce-chain-result",
+      undefined,
+      tx,
+    );
+    result.set(0);
+    await tx.commit().settled;
+    tx = runtime.edit();
+
+    const first: Action = (actionTx) => {
+      middle.withTx(actionTx).send(source.withTx(actionTx).get() * 10);
+    };
+    const second: Action = (actionTx) => {
+      result.withTx(actionTx).send(middle.withTx(actionTx).get() + 1);
+    };
+    runtime.scheduler.subscribe(
+      first,
+      {
+        reads: [toMemorySpaceAddress(source.getAsNormalizedFullLink())],
+        shallowReads: [],
+        writes: [toMemorySpaceAddress(middle.getAsNormalizedFullLink())],
+      },
+      { debounce: 50 },
+    );
+    runtime.scheduler.subscribe(
+      second,
+      {
+        reads: [toMemorySpaceAddress(middle.getAsNormalizedFullLink())],
+        shallowReads: [],
+        writes: [toMemorySpaceAddress(result.getAsNormalizedFullLink())],
+      },
+      { debounce: 50 },
+    );
+    const cancel = result.sink(() => {});
+    await runtime.settled();
+    expect(result.get()).toBe(11);
+
+    source.withTx(tx).send(2);
+    await tx.commit().settled;
+    tx = runtime.edit();
+    await runtime.settled();
+    expect(middle.get()).toBe(20);
+    expect(result.get()).toBe(21);
+    cancel();
+  });
+
+  it("settled() waits for a throttled re-run that idle() does not", async () => {
+    const source = runtime.getCell<number>(
+      space,
+      "throttle-settled-source",
+      undefined,
+      tx,
+    );
+    source.set(1);
+    const result = runtime.getCell<number>(
+      space,
+      "throttle-settled-result",
+      undefined,
+      tx,
+    );
+    result.set(0);
+    await tx.commit().settled;
+    tx = runtime.edit();
+
+    const computation: Action = (actionTx) => {
+      result.withTx(actionTx).send(source.withTx(actionTx).get() * 10);
+    };
+    runtime.scheduler.subscribe(
+      computation,
+      {
+        reads: [toMemorySpaceAddress(source.getAsNormalizedFullLink())],
+        shallowReads: [],
+        writes: [toMemorySpaceAddress(result.getAsNormalizedFullLink())],
+      },
+      { throttle: 5000 },
+    );
+    const cancel = result.sink(() => {});
+    await runtime.settled();
+    expect(result.get()).toBe(10);
+
+    source.withTx(tx).send(2);
+    await tx.commit().settled;
+    tx = runtime.edit();
+    await runtime.idle();
+    expect(result.get()).toBe(10);
+    await runtime.settled();
+    expect(result.get()).toBe(20);
+    cancel();
+  });
+
+  it("settled() waits again for a node a later window re-dirties", async () => {
+    const source = runtime.getCell<number>(
+      space,
+      "debounce-diamond-source",
+      undefined,
+      tx,
+    );
+    source.set(1);
+    const middle = runtime.getCell<number>(
+      space,
+      "debounce-diamond-middle",
+      undefined,
+      tx,
+    );
+    middle.set(0);
+    const result = runtime.getCell<number>(
+      space,
+      "debounce-diamond-result",
+      undefined,
+      tx,
+    );
+    result.set(0);
+    await tx.commit().settled;
+    tx = runtime.edit();
+
+    // The slow node feeds the fast one, which also reads the source: the fast
+    // one runs on the old middle value first, and again once the slow one
+    // lands.
+    const slow: Action = (actionTx) => {
+      middle.withTx(actionTx).send(source.withTx(actionTx).get() * 10);
+    };
+    const fast: Action = (actionTx) => {
+      result.withTx(actionTx).send(
+        source.withTx(actionTx).get() + middle.withTx(actionTx).get(),
+      );
+    };
+    runtime.scheduler.subscribe(
+      slow,
+      {
+        reads: [toMemorySpaceAddress(source.getAsNormalizedFullLink())],
+        shallowReads: [],
+        writes: [toMemorySpaceAddress(middle.getAsNormalizedFullLink())],
+      },
+      { debounce: 100 },
+    );
+    runtime.scheduler.subscribe(
+      fast,
+      {
+        reads: [
+          toMemorySpaceAddress(source.getAsNormalizedFullLink()),
+          toMemorySpaceAddress(middle.getAsNormalizedFullLink()),
+        ],
+        shallowReads: [],
+        writes: [toMemorySpaceAddress(result.getAsNormalizedFullLink())],
+      },
+      { debounce: 50 },
+    );
+    const cancel = result.sink(() => {});
+    await runtime.settled();
+    expect(result.get()).toBe(11);
+
+    source.withTx(tx).send(2);
+    await tx.commit().settled;
+    tx = runtime.edit();
+    await runtime.settled();
+    expect(result.get()).toBe(22);
+    cancel();
+  });
+
+  it("settled() follows a cycle through two windows until it converges", async () => {
+    const cell = (name: string, value: number) => {
+      const made = runtime.getCell<number>(space, name, undefined, tx);
+      made.set(value);
+      return made;
+    };
+    const source = cell("debounce-cycle-source", 1);
+    const wide = cell("debounce-cycle-wide", 0);
+    const step = cell("debounce-cycle-step", 0);
+    const result = cell("debounce-cycle-result", 0);
+    await tx.commit().settled;
+    tx = runtime.edit();
+
+    // `outer` writes `wide` and `result`; `inner` reads `wide` and feeds
+    // `step` back to `outer`, which converges after one more run of `outer`.
+    const outer: Action = (actionTx) => {
+      const value = source.withTx(actionTx).get();
+      wide.withTx(actionTx).send(value * 10);
+      result.withTx(actionTx).send(value + step.withTx(actionTx).get());
+    };
+    const inner: Action = (actionTx) => {
+      step.withTx(actionTx).send(wide.withTx(actionTx).get() + 1);
+    };
+    runtime.scheduler.subscribe(
+      outer,
+      {
+        reads: [
+          toMemorySpaceAddress(source.getAsNormalizedFullLink()),
+          toMemorySpaceAddress(step.getAsNormalizedFullLink()),
+        ],
+        shallowReads: [],
+        writes: [
+          toMemorySpaceAddress(wide.getAsNormalizedFullLink()),
+          toMemorySpaceAddress(result.getAsNormalizedFullLink()),
+        ],
+      },
+      { debounce: 100 },
+    );
+    runtime.scheduler.subscribe(
+      inner,
+      {
+        reads: [toMemorySpaceAddress(wide.getAsNormalizedFullLink())],
+        shallowReads: [],
+        writes: [toMemorySpaceAddress(step.getAsNormalizedFullLink())],
+      },
+      { debounce: 50 },
+    );
+    const cancel = result.sink(() => {});
+    await runtime.settled();
+    expect(result.get()).toBe(12);
+
+    source.withTx(tx).send(2);
+    await tx.commit().settled;
+    tx = runtime.edit();
+    await runtime.settled();
+    expect(result.get()).toBe(23);
+    cancel();
+  });
+
+  it("settled() resolves when the scheduler is disposed while it waits out a window", async () => {
+    const source = runtime.getCell<number>(
+      space,
+      "debounce-dispose-source",
+      undefined,
+      tx,
+    );
+    source.set(1);
+    const result = runtime.getCell<number>(
+      space,
+      "debounce-dispose-result",
+      undefined,
+      tx,
+    );
+    result.set(0);
+    await tx.commit().settled;
+    tx = runtime.edit();
+
+    const computation: Action = (actionTx) => {
+      result.withTx(actionTx).send(source.withTx(actionTx).get() * 10);
+    };
+    runtime.scheduler.subscribe(
+      computation,
+      {
+        reads: [toMemorySpaceAddress(source.getAsNormalizedFullLink())],
+        shallowReads: [],
+        writes: [toMemorySpaceAddress(result.getAsNormalizedFullLink())],
+      },
+      { debounce: 50 },
+    );
+    const cancel = result.sink(() => {});
+    await runtime.settled();
+
+    source.withTx(tx).send(2);
+    await tx.commit().settled;
+    tx = runtime.edit();
+    let resolved = false;
+    const waiting = runtime.settled().then(() => {
+      resolved = true;
+    });
+    await clock.settle();
+    expect(resolved).toBe(false);
+    runtime.scheduler.dispose();
+    await waiting;
+    expect(result.get()).toBe(10);
+    // Disposed with the window still holding the re-run, it waits for nothing.
+    await runtime.settled(Infinity);
+    cancel();
+  });
+
+  it("settles while a debounce keeps re-arming on a loop an effect drives", async () => {
+    const input = runtime.getCell<number>(
+      space,
+      "debounce-loop-input",
+      undefined,
+      tx,
+    );
+    input.set(0);
+    const output = runtime.getCell<number>(
+      space,
+      "debounce-loop-output",
+      undefined,
+      tx,
+    );
+    output.set(0);
+    await tx.commit().settled;
+    tx = runtime.edit();
+
+    let runCount = 0;
+    const computation: Action = (actionTx) => {
+      runCount++;
+      output.withTx(actionTx).send(input.withTx(actionTx).get() + 1);
+    };
+    runtime.scheduler.subscribe(
+      computation,
+      {
+        reads: [toMemorySpaceAddress(input.getAsNormalizedFullLink())],
+        shallowReads: [],
+        writes: [toMemorySpaceAddress(output.getAsNormalizedFullLink())],
+      },
+      { debounce: 50 },
+    );
+    // Each output becomes the next input, so the computation never stops
+    // owing a re-run behind its debounce.
+    const cancel = output.sink((value) => {
+      const write = runtime.edit();
+      input.withTx(write).send(value);
+      write.commit();
+    });
+
+    await runtime.settled();
+    const runsAtDefault = runCount;
+    expect(runsAtDefault).toBeGreaterThan(1);
+    await runtime.settled(3);
+    expect(runCount - runsAtDefault).toBeLessThanOrEqual(3);
+    expect(runtime.scheduler.hasArmedGateWake()).toBe(true);
+    // The loop runs until it is cut, and the kept-storage dispose after the
+    // test waits for as long as it runs.
+    cancel();
+    runtime.scheduler.unsubscribe(computation);
+  });
+
   it("should cancel debounce timer on unsubscribe", async () => {
     const cell = runtime.getCell<number>(
       space,

@@ -1188,6 +1188,58 @@ export default pattern(() => {
       expect(sent).toEqual([]);
     });
 
+    it("runs a `setsrc` request's revision pin and revision id on the serving runtime, refusing a stale pin, a held id, and an id out of form", async () => {
+      const created = ok(
+        await processInstantiate(deps, alice.did(), {
+          space,
+          program: PROGRAM,
+        }),
+      );
+      const setsrc = (body: Record<string, unknown>) =>
+        processLifecycleCall(deps, {
+          space,
+          principal: alice.did(),
+          sessionId: SESSION,
+          verb: "setsrc",
+          body: {
+            piece: created.pieceId,
+            pattern: created.pattern,
+            start: false,
+            ...body,
+          },
+        });
+
+      const first = await setsrc({ revisionId: "cfs-wire-1" });
+      assert("ok" in first, JSON.stringify(first));
+      expect(first.ok.revisionId).toBe("cfs-wire-1");
+      const second = await setsrc({
+        expectedPattern: created.pattern,
+        expectedRevision: "cfs-wire-1",
+        revisionId: "cfs-wire-2",
+      });
+      assert("ok" in second, JSON.stringify(second));
+      expect(second.ok.revisionId).toBe("cfs-wire-2");
+
+      expect(
+        await setsrc({ expectedRevision: "cfs-wire-1", revisionId: "cfs-x" }),
+      ).toEqual({
+        refusal: {
+          code: "source-moved",
+          message: expect.stringContaining("cfs-wire-2"),
+        },
+      });
+      expect(await setsrc({ revisionId: "cfs-wire-2" })).toEqual({
+        refusal: { code: "revision-exists", message: expect.any(String) },
+      });
+      const runs = host!.stats().lifecycleVerbs.runs;
+      for (const revisionId of ["has space", "none", ""]) {
+        expect(await setsrc({ revisionId })).toEqual({
+          refusal: { code: "invalid-request", message: expect.any(String) },
+        });
+      }
+      expect(host!.stats().lifecycleVerbs.runs).toBe(runs);
+    });
+
     it("returns a verb's refusal under its own code", async () => {
       const outcome = await processLifecycleCall(deps, {
         space,

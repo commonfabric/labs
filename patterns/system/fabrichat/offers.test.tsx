@@ -31,6 +31,7 @@ import PrivateInbox, {
 import type { ShareInboxPiece } from "../profile-home/profile-home.tsx";
 import { FabriChatManagerCore } from "./manager.tsx";
 import { type MessagesValue } from "./room-records.tsx";
+import { profileOf } from "./room-test-fixture.ts";
 import { FabriChatRoomCore } from "./room.tsx";
 import {
   CHAT_ROOM_OFFER_KIND,
@@ -138,12 +139,6 @@ function inboxLinkOf(inbox: unknown): unknown {
   return inbox;
 }
 
-/** A person's own profile, as the profile an event names. */
-function profileOf(profile: unknown): Cell<ChatManagerProfile>;
-function profileOf(profile: unknown): unknown {
-  return profile;
-}
-
 /** A room, as the test reads it: a link, and its participants. */
 type HeldRoom = ChatRoomLink & { participants?: ProfileCell[] };
 
@@ -249,7 +244,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const notices = Writable.of<ChatManagerNotice[]>([]);
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),

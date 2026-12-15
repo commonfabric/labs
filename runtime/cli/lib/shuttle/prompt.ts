@@ -19,9 +19,9 @@
  * that reads is a second thing that runs beside the keys, and it runs beside
  * them the same way and under the same cancel.
  *
- * The line editor is the view substrate's rather than `node:readline`'s.
- * `EditBuffer` (`lib/view/editbuffer.ts`) holds the motions and `decodeKeys`
- * (`lib/view/keys.ts`) supplies the keys, so the bindings are a table — a
+ * The line editor is the TUI substrate's rather than `node:readline`'s.
+ * `EditBuffer` (`lib/tui/editbuffer.ts`) holds the motions and `decodeKeys`
+ * (`lib/tui/keys.ts`) supplies the keys, so the bindings are a table — a
  * value, which a second table can stand beside. The table is `editing.ts`'s
  * rather than this module's, because a view's command line reads the same one
  * (`lens.ts`): a binding added to either is added to both.
@@ -40,8 +40,8 @@
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
-import { EditBuffer } from "../view/editbuffer.ts";
-import type { Key } from "../view/keys.ts";
+import { EditBuffer } from "../tui/editbuffer.ts";
+import type { Key } from "../tui/keys.ts";
 import { completeLine } from "./completion.ts";
 import { apply, codePoints } from "./editing.ts";
 import { LineHistory, recall } from "./history.ts";

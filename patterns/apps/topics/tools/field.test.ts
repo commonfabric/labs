@@ -1,5 +1,5 @@
 import { expect } from "@std/expect";
-import { decodeKeys } from "@commonfabric/cli/view/keys";
+import { decodeKeys } from "@commonfabric/cli/tui/keys";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { breaks, Field } from "./field.ts";

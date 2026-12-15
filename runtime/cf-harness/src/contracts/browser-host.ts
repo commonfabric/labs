@@ -23,6 +23,13 @@
  *   the bound site, and `session-close`, and its results carry no address, no
  *   title, and no text.
  *
+ * Sessions live in a browsing scope: the job's own, which a request that
+ * names no scope addresses, or a scope the harness mints for a reading run
+ * (CFC §13.13.19.13, BD36), which a request names by `scope`. A minted scope
+ * is a namespace of its own: its session names, its `session-list`, and the
+ * URL references its sessions mint are its own, and it holds only
+ * `locked-down` sessions, which the harness closes when the reading run ends.
+ *
  * A site is a scheme and a registrable domain (the domain one level below a
  * public suffix, by the Public Suffix List), written in lowercase ASCII, as in
  * `"https://example.co.uk"`. The host computes every site; the harness only
@@ -50,6 +57,13 @@ export type BrowserHostRef = string;
  * hyphens, and underscores.
  */
 export type BrowserHostSessionName = string;
+
+/**
+ * The name of a browsing scope the harness mints for a reading run:
+ * `reading-` and then one to 56 ASCII letters, digits, hyphens, and
+ * underscores, so that it never equals a scope the command host names.
+ */
+export type BrowserHostScope = string;
 
 /** The kinds of named session, as the file header describes them. */
 export const BROWSER_HOST_SESSION_KINDS = ["read-only", "locked-down"] as const;
@@ -303,6 +317,11 @@ export type BrowserHostPageOperation = Exclude<
 export interface BrowserHostRequest<
   O extends BrowserHostOperation = BrowserHostOperation,
 > {
+  /**
+   * The minted browsing scope the request addresses, or the job's own when
+   * absent. `site-of` concerns no scope, and the host ignores it there.
+   */
+  scope?: BrowserHostScope;
   session?: BrowserHostSessionName;
 
   /**
@@ -603,6 +622,28 @@ export const isBrowserHostSessionName = (
 ): value is BrowserHostSessionName =>
   typeof value === "string" && SESSION_NAME.test(value);
 
+/** Whether `value` is a {@link BrowserHostScope}. */
+export const isBrowserHostScope = (value: unknown): value is BrowserHostScope =>
+  typeof value === "string" && SCOPE.test(value);
+
+/**
+ * `host`, with every request it is sent addressed to the minted browsing
+ * scope `scope`, whatever scope the request named.
+ *
+ * @throws Error when `scope` is not a {@link BrowserHostScope}.
+ */
+export const scopedBrowserHost = (
+  host: HarnessBrowserHost,
+  scope: BrowserHostScope,
+): HarnessBrowserHost => {
+  if (!isBrowserHostScope(scope)) {
+    throw new Error(`not a browsing scope the harness mints: ${scope}`);
+  }
+  return {
+    perform: (request, signal) => host.perform({ ...request, scope }, signal),
+  };
+};
+
 /**
  * Whether `page` is one the named session `session` describes could report: a
  * read-only session's page carries neither `tls` nor `away`, and a locked-down
@@ -640,18 +681,28 @@ export const isHttpsSite = (site: string | null): site is string =>
 
 /**
  * What is wrong with `request` as the harness would send it, or `undefined`
- * when nothing is: a malformed session name, a `session-open` or
+ * when nothing is: a malformed scope or session name, a `session-open` or
  * `session-close` that names no session, a `session-list` or `site-of` that
- * names one, or a `site-of` asking about more than
- * {@link BROWSER_HOST_SITE_OF_MAX_HOSTS} hosts.
+ * names one, a `read-only` session opened in a minted scope, or a `site-of`
+ * asking about more than {@link BROWSER_HOST_SITE_OF_MAX_HOSTS} hosts.
  */
 export const browserHostRequestProblem = (
   request: BrowserHostRequest,
 ): string | undefined => {
-  const { session, operation } = request;
+  const { scope, session, operation } = request;
+  if (scope !== undefined && !isBrowserHostScope(scope)) {
+    return "a scope is `reading-` and 1 to 56 ASCII letters, digits, " +
+      "hyphens, and underscores";
+  }
   if (session !== undefined && !isBrowserHostSessionName(session)) {
     return "a session name is 1 to 64 ASCII letters, digits, hyphens, " +
       "and underscores";
+  }
+  if (
+    scope !== undefined && operation.action === "session-open" &&
+    operation.kind !== "locked-down"
+  ) {
+    return "a minted scope holds only locked-down sessions";
   }
   if (
     (operation.action === "session-open" ||
@@ -675,16 +726,20 @@ export const browserHostRequestProblem = (
 /**
  * The queue a channel orders `request` in, where a withdrawal the host has
  * not acknowledged holds back the requests after it: the session's name, `""`
- * for the unnamed session, or `undefined` for a `session-list` or `site-of`,
- * which concerns the browsing scope rather than a session and so waits in
- * none.
+ * for the unnamed session, each after its minted scope and a colon where the
+ * request names one, or `undefined` for a `session-list` or `site-of`, which
+ * concerns the browsing scope rather than a session and so waits in none.
+ * Neither a scope nor a session name holds a colon, so no two sessions share
+ * a queue.
  */
 export const browserHostQueueOf = (
   request: BrowserHostRequest,
 ): string | undefined =>
   SCOPE_ACTIONS.has(request.operation.action)
     ? undefined
-    : request.session ?? "";
+    : request.scope === undefined
+    ? request.session ?? ""
+    : `${request.scope}:${request.session ?? ""}`;
 
 /**
  * Whether `value` is a result a host could have sent for `request`: a known
@@ -779,6 +834,8 @@ export const isBrowserHostResult = <O extends BrowserHostOperation>(
 };
 
 const SESSION_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+
+const SCOPE = /^reading-[A-Za-z0-9_-]{1,56}$/;
 
 /** The operations about the browsing scope rather than one session. */
 const SCOPE_ACTIONS: ReadonlySet<string> = new Set(["session-list", "site-of"]);

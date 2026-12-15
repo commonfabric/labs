@@ -1,13 +1,13 @@
 /**
  * A text field of a terminal view: one line, or many soft-wrapped to the
  * field's width, edited with the keys a terminal user expects, with undo, and
- * with the cursor placed by a click. The text and the cursor are `cf view`'s
+ * with the cursor placed by a click. The text and the cursor are the CLI TUI's
  * edit buffer; this lays them out and binds keys to them.
  */
 
-import { EditBuffer } from "@commonfabric/cli/view/editbuffer";
-import type { Key } from "@commonfabric/cli/view/keys";
-import type { Style } from "@commonfabric/cli/view/ansi";
+import { EditBuffer } from "@commonfabric/cli/tui/editbuffer";
+import type { Key } from "@commonfabric/cli/tui/keys";
+import type { Style } from "@commonfabric/cli/tui/ansi";
 
 import {
   charColumns,

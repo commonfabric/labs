@@ -8,19 +8,11 @@ import {
 } from "@std/assert";
 import { expect } from "@std/expect";
 import { exists, walk } from "@std/fs";
-import {
-  dirname,
-  fromFileUrl,
-  join,
-  relative,
-  SEPARATOR,
-  toFileUrl,
-} from "@std/path";
+import { fromFileUrl, join, relative, SEPARATOR, toFileUrl } from "@std/path";
 
 import {
   BINARY_NAMES,
   BINARY_SOURCES,
-  type BinaryName,
   build,
   BUILD_HOST_VARIABLES,
   buildCli,
@@ -40,7 +32,6 @@ import {
   runBuildBinaries,
   runBuildWithSignalCleanup,
   type RunCommand,
-  unusedGrammarDirectories,
 } from "./build-binaries.ts";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { test } from "@commonfabric/test-support/test";
@@ -54,8 +45,6 @@ import {
 import { SOURCE_COMPILE_CACHE_RUNTIME_VERSION } from "../runtime/runner/src/compilation-cache/compile-cache-version.ts";
 import { CORPUS_DIR } from "../runtime/runner/src/compilation-cache/compile-cache-output-memo.deno.ts";
 import { computeCompilerOutputVersion } from "../runtime/runner/src/compilation-cache/compile-cache-output-version.deno.ts";
-import { treeSitterGrammars } from "../runtime/cli/lib/view/languages/treesitter/grammars.ts";
-import { shellGrammar } from "../runtime/cli/lib/view/languages/shell/shell.ts";
 
 const FAKE_MANIFEST = `{
   // Frontend-only types, stripped for the shipped binary and restored on revert.
@@ -238,23 +227,6 @@ test("BuildConfig resolves workspace paths against the root", async () => {
       join(root, "runtime", "cli", "lib", "multi-user-test-worker.ts"),
     );
     assertEquals(
-      config.cliParseWorkerPath(),
-      join(root, "runtime", "cli", "lib", "view", "parseworker.ts"),
-    );
-    assertEquals(
-      config.cliProgramWorkerPath(),
-      join(
-        root,
-        "runtime",
-        "cli",
-        "lib",
-        "view",
-        "languages",
-        "typescript",
-        "programworker.ts",
-      ),
-    );
-    assertEquals(
       config.toolshedServingWorkerPath(),
       join(root, "runtime", "toolshed", "lib", "serving-worker.ts"),
     );
@@ -267,8 +239,6 @@ test("BuildConfig resolves workspace paths against the root", async () => {
     assert(
       config.includePaths("toolshed").includes(config.compileWorkerPath()),
     );
-    assert(config.includePaths("cf").includes(config.cliParseWorkerPath()));
-    assert(config.includePaths("cf").includes(config.cliProgramWorkerPath()));
     assertEquals(config.fusePackagePath(), join(root, "runtime", "fuse"));
     assertEquals(config.distDir(), join(root, "dist"));
     assertEquals(config.distPath("cf"), join(root, "dist", "cf"));
@@ -328,31 +298,12 @@ test("the toolshed leaves out the pattern files it never serves", async () => {
     expect(unserved.filter((file) => !isExcluded(file))).toEqual([]);
     expect(served.filter(isExcluded)).toEqual([]);
     expect(config.excludePaths("cf")).toEqual([]);
+    expect(embedArgs(config, "cf")).toEqual(
+      config.includePaths("cf").flatMap((at) => ["--include", at]),
+    );
   } finally {
     await Deno.remove(root, { recursive: true });
   }
-});
-
-test("the cf binary leaves out every grammar package directory but its parser's", () => {
-  const excluded = unusedGrammarDirectories();
-  const repo = fromFileUrl(new URL("../", import.meta.url));
-  const config = new BuildConfig({ root: repo, toolshedFlags: [] });
-  const excludedBy = (binary: BinaryName) => {
-    const args = embedArgs(config, binary);
-    return args.filter((_, index) => args[index - 1] === "--exclude");
-  };
-  assertEquals(excluded.filter((at) => !excludedBy("cf").includes(at)), []);
-  assertEquals(
-    excluded.filter((at) => excludedBy("toolshed").includes(at)),
-    [],
-  );
-  for (const grammar of treeSitterGrammars) {
-    const parser = fromFileUrl(grammar.wasmUrl());
-    assertEquals(excluded.filter((at) => isWithin(at, parser)), []);
-  }
-  const bash = dirname(fromFileUrl(shellGrammar.wasmUrl()));
-  assert(excluded.includes(join(bash, "src")));
-  assert(excluded.includes(join(bash, "prebuilds")));
 });
 
 /** Whether `at` is `parent` or lies beneath it. */
@@ -1259,50 +1210,6 @@ async function logged(step: () => Promise<void>): Promise<string[]> {
   }
   return lines;
 }
-
-test("unusedGrammarDirectories returns every directory of a grammar's package but its parser's, and throws for a grammar in no package", async () => {
-  const root = await Deno.makeTempDir({ prefix: "grammar-package-" });
-  try {
-    await writeFile(`${root}/pkg/package.json`, "{}");
-    await writeFile(`${root}/pkg/wasm/tree-sitter-x.wasm`, "");
-    await writeFile(`${root}/pkg/src/parser.c`, "");
-    await writeFile(`${root}/pkg/README.md`, "");
-    await Deno.mkdir(`${root}/pkg/bindings`);
-    const grammar = (id: string, at: string) => ({
-      id,
-      wasmUrl: () => toFileUrl(at).href,
-    });
-    assertEquals(
-      unusedGrammarDirectories([
-        grammar("x", `${root}/pkg/wasm/tree-sitter-x.wasm`),
-      ]),
-      [`${root}/pkg/bindings`, `${root}/pkg/src`],
-    );
-    assertThrows(
-      () => unusedGrammarDirectories([grammar("y", `${root}/loose/y.wasm`)]),
-      Error,
-      `No package holds the y grammar ${root}/loose/y.wasm`,
-    );
-  } finally {
-    await Deno.remove(root, { recursive: true });
-  }
-});
-
-test("unusedGrammarDirectories lists a package's directories once for grammars that share it", async () => {
-  const root = await Deno.makeTempDir({ prefix: "grammar-package-" });
-  try {
-    await writeFile(`${root}/pkg/package.json`, "{}");
-    await writeFile(`${root}/pkg/tree-sitter-x.wasm`, "");
-    await writeFile(`${root}/pkg/src/parser.c`, "");
-    const wasmUrl = () => toFileUrl(`${root}/pkg/tree-sitter-x.wasm`).href;
-    assertEquals(
-      unusedGrammarDirectories([{ id: "x", wasmUrl }, { id: "y", wasmUrl }]),
-      [`${root}/pkg/src`],
-    );
-  } finally {
-    await Deno.remove(root, { recursive: true });
-  }
-});
 
 test("buildShell moves each build of the shell into the frontend toolshed serves", async () => {
   const root = await makeFakeRepo();

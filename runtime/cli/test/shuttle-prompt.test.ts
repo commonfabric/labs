@@ -34,7 +34,7 @@ import type { FrameCursor } from "../lib/shuttle/lens.ts";
 import { moved } from "./shuttle-place-helpers.ts";
 import { type PromptTerminal, runPrompt } from "../lib/shuttle/prompt.ts";
 import type { Shuttle, VerbDeps } from "../lib/shuttle/vocabulary.ts";
-import type { Key } from "../lib/view/keys.ts";
+import type { Key } from "../lib/tui/keys.ts";
 
 const SPACE = "did:key:z6MkConnectedSpace" as MemorySpace;
 const HANDLE = "of:fid1:abcdefghijklmnop";

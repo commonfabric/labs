@@ -11,7 +11,7 @@
  * recipient's fingerprint.
  *
  *   deno run -A tasks/test-records-mint.ts --recipient <string>
- *     --username <github-login> --out <dir>
+ *     --username <github-login> --revoke <all|none|key-id> --out <dir>
  */
 
 import { delay } from "@std/async/delay";
@@ -22,12 +22,16 @@ import {
   isRecipient,
   recipientFingerprint,
   seal,
-} from "./test-records-crypto.ts";
+} from "@commonfabric/ci/records-crypto";
+import {
+  parseRevocation,
+  type Revocation,
+} from "@commonfabric/ci/personal-key";
 import {
   DATASET_PREFIXES,
-  GCP_PROJECT,
-  storeBucket,
-  storePrefix,
+  KEY_HOLDER_PROJECT,
+  LABS_KEY_NAMES,
+  LABS_STORE,
 } from "./test-records-config.ts";
 
 /**
@@ -38,7 +42,7 @@ export function isGitHubUsername(name: string): boolean {
   return /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(name);
 }
 
-const ACCOUNT_PREFIX = "test-records-gh-";
+const ACCOUNT_PREFIX = LABS_KEY_NAMES.accountPrefix;
 const ACCOUNT_ID_LIMIT = 30;
 
 /**
@@ -122,17 +126,17 @@ export async function ensureServiceAccount(
   username: string,
 ): Promise<string> {
   const accountId = await accountIdFor(username);
-  const email = `${accountId}@${GCP_PROJECT}.iam.gserviceaccount.com`;
+  const email = `${accountId}@${KEY_HOLDER_PROJECT}.iam.gserviceaccount.com`;
   const got = await gcp(
     client,
     "GET",
-    `${IAM}/projects/${GCP_PROJECT}/serviceAccounts/${email}`,
+    `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts/${email}`,
   );
   if (got.status === 404) {
     const created = await gcp(
       client,
       "POST",
-      `${IAM}/projects/${GCP_PROJECT}/serviceAccounts`,
+      `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts`,
       {
         accountId,
         serviceAccount: { displayName: displayNameFor(username) },
@@ -155,7 +159,7 @@ export async function ensureServiceAccount(
     const enabled = await gcp(
       client,
       "POST",
-      `${IAM}/projects/${GCP_PROJECT}/serviceAccounts/${email}:enable`,
+      `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts/${email}:enable`,
       {},
     );
     if (enabled.status !== 200) {
@@ -252,17 +256,21 @@ export function isAccountNotVisible(
   return text.includes(email) && text.includes("does not exist");
 }
 
+/** How many user-managed keys IAM lets one service account hold. */
+export const KEYS_PER_ACCOUNT = 10;
+
 /**
  * Mints one key and returns the key file JSON with cf_username added.
- * Every user-managed key the account held is revoked before the new one
- * is created: a person holds one live key, so re-requesting rotates, and
- * a lost or compromised key stops working as early as it can rather than
- * as late as it can.
+ * Each machine holds a key of its own, so before the new key is created
+ * the mint revokes what `revocation` names: the key this machine is
+ * replacing, every key (the response to a leak), or none (a machine
+ * with no key yet). An account at IAM's limit also loses its oldest
+ * keys, by when they were created.
  *
- * Revoking first is also what makes a failure part way through leave
- * nothing behind. A mint that fails after creating a key would leave one
- * nobody holds, live, counting against the ten a service account may
- * have and visible to no one. A revoke that fails leaves the person with
+ * Revoking first is also what makes a refused revocation leave nothing
+ * behind. Creating first would leave a key nobody holds, live, counting
+ * against the ten a service account may have and visible to no one. A
+ * revoke that fails leaves the person with
  * the key they already had, and a mint that fails after revoking leaves
  * them with none — which their next test run tells them, and which
  * running the setup command again fixes.
@@ -271,8 +279,10 @@ export async function mintKey(
   client: GcpClient,
   email: string,
   username: string,
+  revocation: Revocation,
 ): Promise<string> {
-  const account = `${IAM}/projects/${GCP_PROJECT}/serviceAccounts/${email}`;
+  const account =
+    `${IAM}/projects/${KEY_HOLDER_PROJECT}/serviceAccounts/${email}`;
   const before = await gcp(
     client,
     "GET",
@@ -285,10 +295,23 @@ export async function mintKey(
       }`,
     );
   }
-  const superseded = ((before.json as { keys?: { name?: string }[] })
-    .keys ?? [])
-    .map((key) => key.name)
-    .filter((name): name is string => typeof name === "string");
+  const held = ((before.json as {
+    keys?: { name?: string; validAfterTime?: string }[];
+  }).keys ?? [])
+    .flatMap(({ name, validAfterTime }) =>
+      name === undefined ? [] : [{ name, created: validAfterTime ?? "" }]
+    )
+    .sort((a, b) => a.created < b.created ? -1 : a.created > b.created ? 1 : 0);
+  const named = held.filter((key) =>
+    revocation === "all" ||
+    (revocation !== "none" && key.name.endsWith(`/keys/${revocation.keyId}`))
+  );
+  const kept = held.filter((key) => !named.includes(key));
+  const excess = kept.length - (KEYS_PER_ACCOUNT - 1);
+  const superseded = [
+    ...named,
+    ...kept.slice(0, Math.max(excess, 0)),
+  ].map((key) => key.name);
 
   for (const name of superseded) {
     const deleted = await gcp(client, "DELETE", `${IAM}/${name}`);
@@ -336,19 +359,17 @@ export async function mintKey(
 }
 
 const USAGE = "usage: test-records-mint.ts --recipient <string> " +
-  "--username <github-login> --out <dir>";
+  "--username <github-login> --revoke <all|none|key-id> --out <dir>";
 
 export interface MintRunOptions {
   recipient: string;
   username: string;
+  revoke: Revocation;
   out: string;
   client: GcpClient;
 
   /** GITHUB_OUTPUT file to append the fingerprint line to, when set. */
   githubOutput?: string;
-
-  /** Where the store's bucket and prefix are read from. */
-  env?: Environment;
 }
 
 /**
@@ -358,7 +379,6 @@ export interface MintRunOptions {
  */
 export async function runMint(options: MintRunOptions): Promise<string> {
   const { recipient, out, client } = options;
-  const env = options.env ?? Deno.env.get;
   if (!isRecipient(recipient)) {
     throw new Error(
       "the recipient input is not a cfr1 delivery recipient; " +
@@ -373,23 +393,14 @@ export async function runMint(options: MintRunOptions): Promise<string> {
   // display name, and the key's cf_username all agree however the person
   // typed it into the dispatch form.
   const username = options.username.toLowerCase();
-  const prefix = storePrefix(env);
-  if (!DATASET_PREFIXES.includes(prefix)) {
-    throw new Error(
-      `the configured store prefix ${prefix} is not in ` +
-        "DATASET_PREFIXES; a key minted now could not write where " +
-        "uploads go",
-    );
-  }
-
   const email = await ensureServiceAccount(client, username);
   console.log(`service account: ${email}`);
-  const bucket = storeBucket(env);
+  const { bucket } = LABS_STORE;
   for (const dataset of DATASET_PREFIXES) {
     await ensurePersonFolder(client, bucket, dataset, username, email);
     console.log(`folder ready: ${dataset}/submissions/local/${username}/`);
   }
-  const keyFile = await mintKey(client, email, username);
+  const keyFile = await mintKey(client, email, username, options.revoke);
   const sealed = await seal(recipient, new TextEncoder().encode(keyFile));
   const fingerprint = await recipientFingerprint(recipient);
   await Deno.mkdir(out, { recursive: true });
@@ -409,9 +420,17 @@ export async function runMint(options: MintRunOptions): Promise<string> {
 /** Parses the command line; undefined means a malformed one. */
 export function parseMintArgs(
   argsIn: readonly string[],
-): { recipient: string; username: string; out: string } | undefined {
+):
+  | {
+    recipient: string;
+    username: string;
+    revoke: Revocation;
+    out: string;
+  }
+  | undefined {
   let recipient: string | undefined;
   let username: string | undefined;
+  let revoke: Revocation | undefined;
   let out: string | undefined;
   const args = [...argsIn];
   while (args.length > 0) {
@@ -423,7 +442,14 @@ export function parseMintArgs(
         recipient = value.trim();
         break;
       case "--username":
-        username = value.trim();
+        // Not trimmed: the workflow names its concurrency group with the
+        // login as typed, so a login with stray spaces would mint outside
+        // the group its account's other mints share.
+        username = value;
+        break;
+      case "--revoke":
+        revoke = parseRevocation(value.trim());
+        if (revoke === undefined) return undefined;
         break;
       case "--out":
         out = value;
@@ -432,10 +458,13 @@ export function parseMintArgs(
         return undefined;
     }
   }
-  if (recipient === undefined || username === undefined || out === undefined) {
+  if (
+    recipient === undefined || username === undefined ||
+    revoke === undefined || out === undefined
+  ) {
     return undefined;
   }
-  return { recipient, username, out };
+  return { recipient, username, revoke, out };
 }
 
 /**
@@ -467,7 +496,6 @@ export async function runMintCommand(
       fetchImpl,
       awaitVisibility: () => wait(VISIBILITY_INTERVAL_MS),
     },
-    env,
   };
   const githubOutput = readEnv("GITHUB_OUTPUT", env);
   if (githubOutput !== undefined) runOptions.githubOutput = githubOutput;

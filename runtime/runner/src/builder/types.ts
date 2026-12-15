@@ -26,6 +26,7 @@ import type {
 import type * as DeclaredApi from "@commonfabric/api";
 import type { Schema } from "@commonfabric/api/schema";
 import {
+  ACTIVITY,
   CHIP_UI,
   FRAMEWORK_RESULT_KEYS,
   FS,
@@ -62,6 +63,7 @@ import { AuthSchema, WebhookConfigSchema } from "./schema-lib.ts";
 // reads the same list. They are re-exported here because this is the builder
 // surface a pattern sees them through.
 export {
+  ACTIVITY,
   CHIP_UI,
   FRAMEWORK_RESULT_KEYS,
   FS,
@@ -329,6 +331,13 @@ export type Frame = {
   parent?: Frame;
   cause?: unknown;
   generatedIdCounter: number;
+  /**
+   * Put before each id this frame's counter hands a list element anchored
+   * into a document of its own (`frameAnchorIds()`). Only a runtime's default
+   * frame has one, its own (`pushRuntimeDefaultFrame()`), since its counter
+   * starts at zero in every runtime and it has no cause to tell them apart.
+   */
+  anchorIdPrefix?: string;
   implementationIdentity?: ImplementationIdentity;
   runtime?: Runtime;
   tx?: IExtendedStorageTransaction;

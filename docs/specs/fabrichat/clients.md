@@ -45,13 +45,11 @@ a room to anyone its space doesn't admit.
   the root's `addPiece`, which shows it as a panel.
 - **The people a client offers** when starting a conversation from a social
   space are that space's participants, as claims, until it offers a member set
-  (see [social spaces](README.md#social-spaces)). When starting a group from the
-  person's chats, they are the manager's `people`, the profiles of those the
-  person shares a room with, by the principal each attests. A client reads them
-  from `askedPeople`, and sends `askForPeople` as it opens its picker: until the
-  session asks, `people` and `askedPeople` list no one, and reading them reads
-  no room's roster. A client names each person picked there by profile, in
-  `createGroup`'s `profiles`, so the manager offers them the room.
+  (see [social spaces](README.md#social-spaces)). A group is started with its
+  title alone, naming no one in `createGroup`; a client offers the new room's
+  space to the people the person picks afterward, through the space itself
+  ([offering a social
+  space](../../features/private-inbox.md#offering-a-social-space-from-the-host)).
 - **A notice** says the person has been admitted to a room. Its claim of who
   sent it is unauthenticated. Before sending `accept` for a direct room, a
   client MUST read the principal the room's `about.record` is labeled
@@ -122,7 +120,7 @@ A client that draws natively MUST:
   to offer message controls; handlers authorize the authenticated actor
   against the record's `authored-by` attestation.
 - **Show members from the room's space.** A room's `participants` are its
-  space's participants, as claims, plus its authors. None of them is proof that
+  space's participants, as claims. None of them is proof that
   someone can read the room. A room's membership is its space's, so a client
   asks the space: it shows the member set the space's root offers, which for a
   room in a space of its own is the room's `members`: each principal the
@@ -201,7 +199,6 @@ gesture on the reviewed surface its policy names:
 | add a reaction | room | `sendReaction` | `ChatReactSurface` |
 | remove a reaction | room | `deleteReaction` | `ChatReactSurface` |
 | start a conversation | manager | `openDirect`, `createGroup` | `ChatStartSurface` |
-| add a member | room | `addMember` | `ChatAddMemberSurface` |
 | retitle a room | room | `setTitle` | `ChatRetitleSurface` |
 
 Which of editing, deleting, and obliterating the room takes on each message,
@@ -209,30 +206,23 @@ from the reader, is in the room's `messageRights`, decided by the same rules the
 room admits those acts by. A client reads it there rather than deciding for
 itself, since the room refuses any other.
 
-A client that draws natively sends `addMember` through [the sanctioned issuing
-path](#the-sanctioned-issuing-path) on `ChatAddMemberSurface`, as it sends the
-acts above. It finds the stream in `[VIEWS]`, beside `canAdd`, which says
-whether the reader may add anyone, false in a direct room, and `addRequests`,
-where each add's outcome is recorded under its `requestId` (see
-[`ChatRoomOutput`](ChatRoomOutput.md#addmemberrequestid-string-target--value-string--profile-cellchatprofile)).
-An add that is done carries `delivery` once it is known how the person added was
-told of the room, and until then it is still being delivered: every add that is
-done gets one. Where it is `access-only`, nobody told them, and the client asks
-the adder to send them the room's link. A client offers people to add from its
-user's manager's `askedPeople`, once it has asked for them, and names a person
-picked there by their profile as well as their address, so the manager offers
-the room through that profile. To leave the people already in the room out of
-its add control, it reads the room's `members`, whose principals are exactly
-those the space's access list names, whether or not they have joined.
-
-A client that draws natively retitles a room the same way: it sends `setTitle`
-through the sanctioned issuing path on `ChatRetitleSurface`, finds it in
-`[VIEWS]` beside `titleRequests`, where each retitle's outcome is recorded under
-its `requestId`, and checks that the title has some text in it before sending
-(see
+A client that draws natively retitles a room as it sends the other acts above:
+it sends `setTitle` through the sanctioned issuing path on `ChatRetitleSurface`,
+finds it in `[VIEWS]` beside `titleRequests`, where each retitle's outcome is
+recorded under its `requestId`, and checks that the title has some text in it
+before sending (see
 [`ChatRoomOutput`](ChatRoomOutput.md#settitlerequestid-string-title-string)).
-Any member who can write in the room may retitle it, in a group room or a
-direct one, but not a space's own chat, which is shown by its space's name.
+Any member who can write in the room may retitle it, in a group room or a direct
+one, but not a space's own chat, which is shown by its space's name.
+
+A room offers no add of its own. A client that draws natively offers a room's
+space to someone through the space itself, as its host's share verbs do
+([offering a social
+space](../../features/private-inbox.md#offering-a-social-space-from-the-host)),
+and offers that control only where the room's `canAdd`, in `[VIEWS]`, holds:
+false in a direct room. To leave the people already in the room out of the
+people it offers, it reads the room's `members`, whose principals are exactly
+those the space's access list names, whether or not they have joined.
 
 A client sends to the room's own streams, never through a placement or an
 adapter.
@@ -322,9 +312,7 @@ nothing, and pattern code can reach neither path.
 
 A native reviewed act counts wherever a trusted gesture does ([host
 embedding](../../features/host-embedding.md#11-policy-record-native-reviewed-acts-count-as-trusted-gestures),
-§11), a change to a space's access list included. So adding a member works the
-same way: `addMember` admits someone with `grantSpaceAccess()`, which admits a
-native reviewed act as it admits a gesture on the room's rendered add control.
+§11), a change to a space's access list included.
 
 ## Delivering notices
 

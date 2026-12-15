@@ -165,20 +165,20 @@ the documents watched, so a Topic filed while the view runs is pushed as a
 change to the handle, and the rows are read again. A few hundred watches added
 that way are set again as one, so the watches stay few however long the view
 runs. `events.ts` compares one assembly with the next to name what happened, and
-`screen.ts` draws a frame from that, a row at a time, in `cf view`'s palette,
+`screen.ts` draws a frame from that, a row at a time, in the CLI TUI palette,
 with any character a terminal would act on drawn as the glyph that names it.
 `showBoard` in `watch.ts` is the runner both full-screen views share: it takes
 the terminal, opens the session, follows the board, and draws the frames a view
 asks for, and `watch` is the simplest view it runs. `prose.ts` lays out the
-Markdown a Topic holds with `cf view`'s own Markdown renderer, so the two draw
-it alike, and reflows it to the width at hand: a paragraph's lines are joined
-and wrapped, a list item's or a quote's further rows hang at its indent, a code
-block's lines are cut rather than reflowed, a table is laid out to the width as
-a web browser lays one out, each cell wrapped in its column, and a link, or a
-Topic cited as `top/42`, is a terminal hyperlink. `watch.ts` runs the terminal,
-the session, and the frames an animation needs, drawing only when something
-changes or is still moving, and writing only the rows that changed. The copy is
-saved after every change, so the next command starts from it.
+Markdown a Topic holds with the CLI TUI's Markdown renderer, and reflows it to
+the width at hand: a paragraph's lines are joined and wrapped, a list item's or
+a quote's further rows hang at its indent, a code block's lines are cut rather
+than reflowed, a table is laid out to the width as a web browser lays one out,
+each cell wrapped in its column, and a link, or a Topic cited as `top/42`, is a
+terminal hyperlink. `watch.ts` runs the terminal, the session, and the frames an
+animation needs, drawing only when something changes or is still moving, and
+writing only the rows that changed. The copy is saved after every change, so the
+next command starts from it.
 
 ## `follow` waits for a change to the Topics named
 
@@ -231,14 +231,13 @@ listing the Topics beside a window reading one whole. Every part can be clicked,
 scrolled with the wheel, or reached from the keyboard, and F1 lists the keys. A
 click shows what it holds pressed, a button pushed down, and acts once released
 over it; on a menu or a list the pointer moves its selection, and the keys with
-it. A dialog's button is pressed by its highlighted letter, as in `cf view`:
-alone where no field has the keys, and with Alt anywhere. While a button has the
-focus, Left and Right move it along the dialog's buttons. Where a Mac terminal
-leaves Option as Option, as Terminal and iTerm2 do unless told otherwise, what
-Option types with a key that has an Alt binding counts as Alt, except while
-typing into a field or a search begun in the list.
-`deno task -q topics browse top/42` opens a Topic, which can be named in any of
-the ways the other commands take one.
+it. A dialog's button is pressed by its highlighted letter: alone where no field
+has the keys, and with Alt anywhere. While a button has the focus, Left and
+Right move it along the dialog's buttons. Where a Mac terminal leaves Option as
+Option, as Terminal and iTerm2 do unless told otherwise, what Option types with
+a key that has an Alt binding counts as Alt, except while typing into a field or
+a search begun in the list. `deno task -q topics browse top/42` opens a Topic,
+which can be named in any of the ways the other commands take one.
 
 The list narrows as a search is typed into it (`query.ts`). A plain word matches
 as a `search` term does; `by:` keeps the Topics someone wrote on, `in:` limits
@@ -315,8 +314,8 @@ finished; asking to quit again stops waiting.
 `browser.ts` holds the state, answers keys and clicks, and draws a frame onto a
 grid of cells (`canvas.ts`), each cell knowing what clicking it does, from the
 parts in `widgets.ts`: menus, framed windows with scroll bars, dialogs with
-shadows, and buttons. Text fields edit with `cf view`'s edit buffer
-(`field.ts`), and keys, the mouse, and pastes are read by `cf view`'s decoder.
+shadows, and buttons. Text fields edit with the CLI TUI's edit buffer
+(`field.ts`), and keys, the mouse, and pastes are read by its key decoder.
 
 ## Writes go through `cf`
 

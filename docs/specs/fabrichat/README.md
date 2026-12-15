@@ -124,13 +124,14 @@ provide, the document says so, under the heading "Prerequisites".
 - **Room.** One conversation: a `FabriChatRoom` piece, the chat of a social
   space, which is either created for it, with the room as its root, or an
   existing one.
-- **Member.** A principal the room space's access list names, with an entry
-  of its own at READ, WRITE, or OWNER. The list's `*` entry names no one, so
-  it makes no one a member, though whoever it admits can use the room as its
-  level allows. A member with READ reads only the newest messages; WRITE or
-  OWNER is needed to act. Who is a member changes through the space's own
-  tools, such as the CLI's `cf acl`, and, for a group room in a space of its
-  own, through the room's add control.
+- **Member.** A principal the room space's access list names, with an entry of
+  its own at READ, WRITE, or OWNER. The list's `*` entry names no one, so it
+  makes no one a member, though whoever it admits can use the room as its level
+  allows. A member with READ reads only the newest messages; WRITE or OWNER is
+  needed to act. Who is a member changes through the space's own tools, such as
+  the CLI's `cf acl`, and the offers, removals and invitation links a host makes
+  for the space as a whole ([offering a social
+  space](../../features/private-inbox.md#offering-a-social-space-from-the-host)).
 - **Direct room.** A room created for exactly two members, found by the manager
   from either member's side by the other member's principal.
 - **Group room.** Any other room. Two group rooms can have the same members.
@@ -212,7 +213,11 @@ offers two halves of that:
   pattern in the space reads through `wish({ query: "#default" })`), name
   people, but each entry is a claim: any participant can add any profile, by
   joining the space ([shared-profile rosters](../shared-profile-rosters.md)). A
-  room in a space of its own is that root, and keeps them itself.
+  room in a space of its own is that root, and keeps them itself. The Loom
+  root and such a room offer them the same way, as a link to the roster each
+  stores (`participantsLink()`, in
+  `patterns/system/social-space/participants.ts`), so a reader reads what is
+  stored without deriving the root.
 
 A **member set**, each principal the access list names with the participants
 whose profile is that principal's own (`profileOwnerOf()`), and with none for a
@@ -261,13 +266,12 @@ names the ones it needs, and they are gathered here:
   space with a random DID whose genesis document grants only its creator
   (`{ [creator]: "OWNER" }`), or the grants `inSpace(name, { grants })` names
   as well ([random space identities](../random-space-identities.md)).
-- **Delivering a notice.** A room is offered to its recipient through the share
-  inbox their profile points at when the request that creates it names their
-  profile, as a group picked from the manager's people does. A member whose
-  profile the request doesn't name, or whose profile points at no inbox, is
-  reached by nothing but a notice, and nothing delivers a notice to a principal
-  who shares no space with the sender end to end (see
-  [`FabriChatManager.md`](FabriChatManager.md#first-contact)).
+- **Delivering a notice.** A direct room is offered to its counterpart through
+  the share inbox their profile points at when the `openDirect` that creates it
+  names their profile. A counterpart whose profile the request doesn't name, or
+  whose profile points at no inbox, is reached by nothing but a notice, and
+  nothing delivers a notice to a principal who shares no space with the sender
+  end to end (see [`FabriChatManager.md`](FabriChatManager.md#first-contact)).
 - **Native reviewed acts as trusted gestures.** A client that draws natively
   issues a reviewed act through the sanctioned path
   ([host embedding](../../features/host-embedding.md#10-native-reviewed-controls),
@@ -286,41 +290,48 @@ home pattern holds a manager, and `#chatManager` resolves to it (see
 [`HOME_SPACE`](../../common/conventions/HOME_SPACE.md#chat-manager)). Home's
 **Chats** tab renders the manager: the user's rooms, each a link that opens the
 room as a page of its own, the controls that start a direct or a group chat,
-and, when the session's latest start was refused, the reason. A group's members
-can be typed as chat addresses or picked from the people the user's rooms list,
-each shown by their profile. A refusal of text that isn't a principal also shows
-the text. Where the runtime lacks a prerequisite, the patterns depart from this
-design, as below.
+and, when the session's latest start was refused, the reason. A group is
+started with its title alone, and its creator adds people to it through its
+space, as the shell's people panel does
+([`private-inbox.md`](../../features/private-inbox.md#the-shells-people-panel)).
+A refusal of text that isn't a principal also shows the text. Where the runtime
+lacks a prerequisite, the patterns depart from this design, as below.
 
 ### Access and principals
 
 - **Membership is set at creation, then the space's.** The manager creates a
   space for a conversation with `FabriChatRoom.inSpace()`, with the room as its
   root and the space declaring itself a `fabrichat-room`, naming grants: the
-  creator and each other member OWNER, and everyone WRITE for a group made
-  joinable by its link. After that, who is in it changes through the space's
-  own tools, and, for a group room, through the room's add control, from which
-  any OWNER admits someone as OWNER with `grantSpaceAccess()`. A direct room
-  keeps its two members, so its room offers no add. A client that draws natively can
-  offer it too, through the sanctioned issuing path (see
-  [`clients.md`](clients.md#the-sanctioned-issuing-path)).
+  creator and each other member OWNER, and never everyone. After that, who is in
+  it changes through the space's own tools and the space-level offers, removals
+  and invitation links a host makes ([offering a social
+  space](../../features/private-inbox.md#offering-a-social-space-from-the-host)).
+  The room offers no add of its own: its `canAdd` says only whether its reader
+  may offer the space, which a direct room's reader may not, since its space
+  keeps its two members.
 - **A room keeps its own participants.** A room in a space of its own keeps
   the space's participants through `addParticipant`, the roster's one writer
-  (`patterns/system/loom/participants.tsx`): the manager that creates or
-  accepts the room adds its user, from an event that follows. As a stop-gap, a
-  member whose manager has done neither is not on the roster, and is shown
-  among the participants only once they write, as an author. A room in an
-  existing social space lists that space's participants, then those who
-  joined the room itself.
+  (`patterns/system/loom/participants.tsx`): the manager that creates the
+  room adds its user, and each member it offers the room to by a profile,
+  from an event that follows. Accepting or joining a room adds no one. A
+  member offered the room by no profile, or one the roster misses otherwise,
+  is not on the roster until they open the room in the labs shell, which lists
+  their profile where the roster lists none of theirs
+  ([`private-inbox.md`](../../features/private-inbox.md#joining-a-space-the-user-visits)),
+  or another host sends the room's `joinAsViewer`
+  (`patterns/system/social-space/join-as-viewer.ts`), which lists the sender's
+  own profile, as every social space's root does. A room in an existing
+  social space keeps none: it lists that space's participants, and joining it
+  joins the space, through the root's own `addParticipant`.
 - **Principals.** A handler learns the principal it acts for
   (`currentPrincipal()`), so the manager refuses a direct room with the user
-  themself and leaves them out of a group's other members. The manager takes
-  principals as typed. A room offers a direct chat with each participant
-  whose profile attests a principal (`principalOf()`), except the viewer, by
-  sending that principal to the `openDirect` of the viewer's manager, found
-  with `#chatManager`. `accept` takes a direct room's counterpart from the
-  label on its `about.record`, and refuses one the event names otherwise (see
-  [writers and labels](#writers-and-labels)).
+  themself. The manager takes
+  principals as typed. A room offers a direct chat with each of its members
+  who has a profile, except the viewer, by naming that profile to the
+  `openDirect` of the viewer's manager, found with `#chatManager`, which reads
+  whose it is (`profileOwnerOf()`). `accept` takes a direct room's
+  counterpart from the label on its `about.record`, and refuses one the event
+  names otherwise (see [writers and labels](#writers-and-labels)).
 - **A direct room is labeled by its counterpart's principal.** The manager's
   rendering labels a direct room with no title `With` and its counterpart's
   principal, shortened by `shortDid()`, rather than by the counterpart's
@@ -358,16 +369,15 @@ design, as below.
   room already shared or a start that is refused, commits without one, and
   grants no one access. Such a start may still offer the room it finds to its
   counterpart, since the start that created it and granted them access was the
-  gesture, as the add that admitted a member is for `offerRoom`. The manager's other acts are performed by
-  `commitManager`, with no gesture. A participant's chip in a room sends its
-  click to the viewer's manager's `openDirect` itself, since a reviewed gesture
-  does not carry across a `send` from another handler. It names the participant
-  by their profile, bound as its control's `name`, which crosses into the
-  click's event as the profile's cell; the manager reads the counterpart as
-  the principal whose own profile it is (`profileOwnerOf()`), and offers the
-  room through the
-  share inbox the profile points at. A chip a room rendered before its control
-  named a profile names the participant's principal instead, as
+  gesture. The manager's other acts are performed by `commitManager`, with no
+  gesture. A participant's chip in a room sends its click to the viewer's
+  manager's `openDirect` itself, since a reviewed gesture does not carry across
+  a `send` from another handler. It names the participant by their profile,
+  bound as its control's `name`, which crosses into the click's event as the
+  profile's cell; the manager reads the counterpart as the principal whose own
+  profile it is (`profileOwnerOf()`), and offers the room through the share
+  inbox the profile points at. A chip a room rendered before its control named a
+  profile names the participant's principal instead, as
   `target.dataset.counterpart`, which the manager still reads.
 - **Labels under a gesture.** Messages and reactions are labeled
   `authored-by` under a reviewed gesture, as the design says, and so is
@@ -402,27 +412,31 @@ design, as below.
   ([`private-inbox.md`](../../features/private-inbox.md#the-share-intake)),
   where their manager lists it, and then sends the room to their manager's
   `accept`, with `keepArchived`, which records a direct room in their `direct`.
-  The sender adds to the room's participants each member it offers the room to,
-  and queues a notice only for a member offered nothing. An `openDirect` that
+  The sender adds the counterpart to the room's participants when it offers
+  them the room, and queues a notice only when it offers them nothing. An
+  `openDirect` that
   names `profile` and finds a direct room with a notice for its counterpart
   still waiting offers them the room then, unless its roster lists them, in
   which case it drops the notice. Any other notice whose
   recipient has joined, the one an offer adds them for included, is dropped
   when its sender's manager next joins the room, which reads the room's roster
-  only when it holds a notice of the room. A room is offered only
-  to someone the request names by profile, when the profile points at an inbox:
-  an `openDirect` naming `profile`, a participant's chip, whose click names
-  the participant's profile, or a `createGroup` naming `profiles`, as the
-  manager's group control does for each person picked from its `people`. The
-  manager's direct start control, and the chat addresses typed into its group
-  control, name members by principal.
+  only when it holds a notice of the room. The manager offers a room only to
+  a direct room's counterpart the request names by profile, when the profile
+  points at an inbox: an `openDirect` naming `profile`, as a participant's
+  chip, whose click names the participant's profile, sends. The manager's
+  direct start control names the counterpart by principal. A group's creator
+  offers its space to people through the space itself, and the manager offers
+  a group room to no one.
   Nothing delivers a notice yet (see
   [first contact](FabriChatManager.md#first-contact)), so the manager's
   rendering shows each queued notice with a link to its room, for the room's
   creator to send on, until it is reported delivered or the room's roster
-  lists its recipient. Whoever opens the room's link, and whoever forgot the
-  room, joins it by writing in it: the room sends the writer's manager
-  `joinRoom`, which lists the room, or lists a forgotten one again.
+  lists its recipient. Whoever opens the room's link in the labs shell joins
+  it by the visit, which has Home register and the manager accept a room Home
+  holds no entry for
+  ([visiting rooms](../../features/private-inbox.md#joining-a-space-the-user-visits)).
+  Whoever opens it in another host joins it as that host decides; writing in
+  the room lists it nowhere, and leaves a room the writer forgot forgotten.
 - **The index discovers rooms and keeps individual choices.** The manager
   lists saved standalone rooms from Home's shared-space catalog, and finds
   declared conversations through other saved spaces' root `chatRoom` links.
@@ -433,8 +447,9 @@ design, as below.
   room supplies its container's declaration, and restores an archived room
   unless an acceptance sets `keepArchived`. A successful message or reaction
   sends this declaration to `joinRoom`. The host can also join the declared
-  conversation when the user visits a container
-  ([visiting rooms](../../features/private-inbox.md#joining-a-room-the-user-visits)).
+  conversation when the user visits a container, having Home register a Loom
+  it holds no entry for first
+  ([visiting rooms](../../features/private-inbox.md#joining-a-space-the-user-visits)).
 - **Request ids.** A rendered control sends no `requestId`, and the manager
   uses the event's own key (`eventKey()`), which is the same on every run of
   that event.

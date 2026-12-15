@@ -9,7 +9,7 @@ reason: "Point-in-time measurements of the shipped cf view Jinja path, and of it
 
 This report records what the `cf view` Jinja language costs, measured against
 the operating maximums in the
-[`cf view` language coverage plan](../../../plans/cf-view-language-coverage.md),
+[`cf view` language coverage plan](../../plans/cf-view-language-coverage.md),
 and how well it covers the Jinja templates in the organization's repositories.
 
 A Jinja template is shown as the file it produces, in the language the rest of

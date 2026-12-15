@@ -166,7 +166,6 @@ export default pattern<MainInput, MainOutput>((
 ) => {
   const profile = firstProfileOf(profiles);
   const chats = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog,
     direct,

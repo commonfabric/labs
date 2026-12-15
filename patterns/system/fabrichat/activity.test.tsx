@@ -31,14 +31,11 @@ import { FabriChatManagerCore, type ManagerStreamEvent } from "./manager.tsx";
 import { FabriChatMessageRow } from "./message-row.tsx";
 import {
   type ComposerState,
+  type JoiningManager,
   type MessagesValue,
   type RoomStreamEvent,
 } from "./room-records.tsx";
-import {
-  type ChatRoomOutput,
-  FabriChatRoomCore,
-  type RoomManager,
-} from "./room.tsx";
+import { type ChatRoomOutput, FabriChatRoomCore } from "./room.tsx";
 import {
   CHAT_REACT_ACTION,
   CHAT_REACT_SURFACE,
@@ -162,7 +159,6 @@ const Viewer = pattern<ViewerInput, ViewerOutput>((input) => {
     offers: {},
   });
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -177,11 +173,8 @@ const Viewer = pattern<ViewerInput, ViewerOutput>((input) => {
     roster: setup.roster,
     self,
     manager: {
-      offerRoom: manager.offerRoom,
-      requests: manager.requests,
-      people: manager.people,
       joinRoom: manager.joinRoom,
-    } as RoomManager,
+    } as JoiningManager,
   } as RoomArg);
   const first = FabriChatMessageRow({
     message: setup.messages.key(0),

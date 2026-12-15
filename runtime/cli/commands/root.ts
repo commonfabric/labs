@@ -129,14 +129,6 @@ export const TOP_LEVEL_COMMANDS: readonly TopLevelCommand[] = [
     load: async () => (await import("./space.ts")).space,
   },
   {
-    name: "view",
-    description:
-      "Interactive, syntax-aware pager for transformed patterns, source " +
-      "files and diffs.",
-    arguments: "[file:string]",
-    load: async () => (await import("./view.ts")).view,
-  },
-  {
     name: "exec",
     description:
       "Execute a mounted callable file from a Common Fabric FUSE mount.",

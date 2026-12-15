@@ -108,10 +108,12 @@ needs nothing on PATH, so use it in a shell where `cf` is not found. Only
 
 ### Test-reporting key
 
-If `CF_TEST_RECORDS_KEY_FILE` is unset or names a missing file, mention once per
-session, as a friendly suggestion, that `deno task test-records-key setup` is
-worth running once your user contributes regularly
-(`docs/development/test-records.md`, "Getting a key").
+If `CF_TEST_RECORDS_KEY_FILE` is unset and no reporting key is installed
+(`test-records-key.json` in `$XDG_CONFIG_HOME/commonfabric/`, or in
+`~/.config/commonfabric/` when that variable is unset), or the variable names a
+file that does not exist, mention once per session, as a friendly suggestion,
+that `deno task test-records-key setup` is worth running once your user
+contributes regularly (`docs/development/test-records.md`, "Getting a key").
 
 ### Pattern Development
 
@@ -228,11 +230,11 @@ run.
 
 - `ci: full` runs every test, as `main` does: around sixty lanes of half an hour
   each, roughly fifty times the runner time of an unlabelled run
-  (`deno run -A tasks/ci-lane.ts --lane-count --full` prints the count). It runs
-  up to forty lanes at once on the organization's sixty shared runners, keeping
-  them busy for an hour or more and delaying every other pull request. Use it
-  only when a change can break tests far from the files it edits (the runtime's
-  core, the test harness, the CI workflow, a dependency upgrade) and
+  (`deno task ci lane --lane-count --full` prints the count). It runs up to
+  forty lanes at once on the organization's sixty shared runners, keeping them
+  busy for an hour or more and delaying every other pull request. Use it only
+  when a change can break tests far from the files it edits (the runtime's core,
+  the test harness, the CI workflow, a dependency upgrade) and
   `deno task test-gap` cannot cover that reach. Never use it on a change that
   fixes a flaky test: under this label, flaky tests do not fail the pull
   request.
@@ -306,6 +308,9 @@ leaves out; read it when one fails, or before adding a check exemption.
 - `check-test-aliases` — a test-identity alias line edited, removed, duplicated,
   or cyclic
 - `check-pattern-tiers` — a legacy or fixture pattern without its marker
+- `check-iframe-bundles` — an iframe pattern's committed `guest.js` that differs
+  from what its guest source builds; `deno task bundle-iframe-guests` rebuilds
+  them
 
 The detail behind each gate also lives in `.claude/rules/`, one file per kind of
 file it governs. Claude Code loads the matching rule on its own when it reads a

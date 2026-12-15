@@ -34,8 +34,8 @@
 
 import { unicodeWidth } from "@std/cli/unicode-width";
 
-import { EditBuffer } from "../view/editbuffer.ts";
-import type { Key } from "../view/keys.ts";
+import { EditBuffer } from "../tui/editbuffer.ts";
+import type { Key } from "../tui/keys.ts";
 import { apply } from "./editing.ts";
 import { LineHistory } from "./history.ts";
 import { quoteToken } from "./line.ts";

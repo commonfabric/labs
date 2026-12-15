@@ -1,6 +1,6 @@
 import { join } from "@std/path";
 import { parse as parseJsonc } from "@std/jsonc";
-import { RECORDS_DIR_VARIABLE } from "./records/paths.ts";
+import { RECORDS_DIR_VARIABLE, ROOT_VARIABLE } from "./records/paths.ts";
 import { SKIP_LIST_VARIABLE } from "./records/skip-list.ts";
 
 export interface DenoCommandWithTemporaryLockOptions {
@@ -116,6 +116,7 @@ export async function runDenoCommandWithTemporaryLock(
       env: {
         [RECORDS_DIR_VARIABLE]: "",
         [SKIP_LIST_VARIABLE]: "",
+        [ROOT_VARIABLE]: "",
         ...options.env,
       },
     }).output();

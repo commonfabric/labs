@@ -2,15 +2,16 @@
  * FabriChat's rooms under an enforced access list, across runtimes and under
  * either server-execution posture: a manager creates each room in a space of
  * its own and joins its user to it, and the room's members, and no one else,
- * can read it, unless it is a group made joinable by its link, which anyone
- * can read.
+ * can read it.
  *
  * Four sessions share the harness's space, where the manager lives: the
  * starter, who creates the rooms; a member of the access-test rooms; a
- * stranger, named in none; and an invited sender with a room of their own.
- * A room's space grants its members at creation, so its member
- * reads it with nothing more to do, and the stranger's read is refused, except
- * of a joinable group's.
+ * stranger, named in none; and an invited sender with a room of their own. A
+ * group's space grants its starter alone at creation, and the starter then
+ * grants the member, as offering them its space does; a direct room's space
+ * grants its counterpart at creation, and the start, which names them by their
+ * profile, lists them among its participants. Either way the member reads the
+ * room, and the stranger's read is refused.
  * `fabrichat-manager.test.ts` checks the access list each room's space holds.
  *
  * No toolshed or browser required (Deno workers + in-process storage server).
@@ -25,6 +26,7 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { PROFILE_SPACE_GRANTS } from "./counterpart-fixture.ts";
 import {
   MultiRuntimeHarness,
   type MultiRuntimeSession,
@@ -57,19 +59,15 @@ function writeRefusals(
 // `../system/fabrichat/schemas.tsx` names it.
 const START_ACTION = { surface: "ChatStartSurface", action: "ChatStart" };
 
-// The reviewed action a member is added from, as `../system/fabrichat/schemas.tsx`
-// names it.
-const ADD_MEMBER_ACTION = {
-  surface: "ChatAddMemberSurface",
-  action: "ChatAddMember",
-};
-
 describe("fabrichat spaces across runtimes", () => {
   let harness: MultiRuntimeHarness;
   let starter: MultiRuntimeSession;
   let member: MultiRuntimeSession;
   let stranger: MultiRuntimeSession;
   let invited: MultiRuntimeSession;
+
+  /** The member's own profile, which anyone can read. */
+  let memberProfile: FabricValue;
 
   beforeAll(async () => {
     harness = await MultiRuntimeHarness.create({
@@ -84,6 +82,10 @@ describe("fabrichat spaces across runtimes", () => {
       aclMode: "enforce",
     });
     [starter, member, stranger, invited] = harness.sessions;
+    memberProfile = await member.createOwnProfile(
+      "Member",
+      PROFILE_SPACE_GRANTS,
+    );
     await harness.settle();
   });
 
@@ -93,13 +95,14 @@ describe("fabrichat spaces across runtimes", () => {
 
   /**
    * Has the starter send `event` on the manager's `stream` from its reviewed
-   * start control, checks that the request was done and that the manager
-   * joined the starter to the room it produced, and returns that room's
-   * address.
+   * start control, checks that the request was done and that the room it
+   * produced lists the starter, and whoever's profile named `counterpart` the
+   * event names, and no one else, and returns that room's address.
    */
   async function start(
     stream: "openDirect" | "createGroup",
     event: Record<string, FabricValue> & { requestId: string },
+    counterpart?: string,
   ): Promise<PieceAddress> {
     await starter.send(stream, event, START_ACTION);
     await harness.settle();
@@ -112,18 +115,28 @@ describe("fabrichat spaces across runtimes", () => {
       "room",
     ]);
     // The room starts with no participants, and holds no messages whose
-    // authors it would add, so the one it lists is the starter's join. Under
-    // server execution the join is an event the served start emits, which
-    // commits in a later wave than the start's own, and `settle()` waits only
-    // for the start's; so the wait is for the room to list anyone, and the
-    // assertions then say who.
-    await harness.settleUntil(async () =>
-      (await starter.read(["participants", "length"], { piece: room })) !== 0
+    // authors it would add, so those it lists are the starter's join and the
+    // counterpart's, which either may precede. Under server execution each
+    // join is an event the served start leads to, which commits in a later
+    // wave than the start's own, and `settle()` waits only for the start's; so
+    // the wait is for the room to list as many, and the assertions then say
+    // who.
+    const expected = [
+      "Starter",
+      ...(counterpart === undefined ? [] : [counterpart]),
+    ].toSorted();
+    const listed = async () =>
+      await starter.read(["participants", "length"], {
+        piece: room,
+      }) as number;
+    await harness.settleUntil(async () => (await listed()) >= expected.length);
+    expect(await listed()).toBe(expected.length);
+    const names = await Promise.all(
+      expected.map((_, index) =>
+        starter.read(["participants", index, "name"], { piece: room })
+      ),
     );
-    expect(await starter.read(["participants", "length"], { piece: room }))
-      .toBe(1);
-    expect(await starter.read(["participants", 0, "name"], { piece: room }))
-      .toBe("Starter");
+    expect(names.toSorted()).toEqual(expected);
     return room;
   }
 
@@ -131,8 +144,9 @@ describe("fabrichat spaces across runtimes", () => {
     const room = await start("createGroup", {
       requestId: "g-1",
       title: "Team",
-      members: [member.identity.did()],
+      members: [],
     });
+    await starter.grantOwner(room.space, member.identity.did());
 
     expect(room.space).not.toBe(harness.spaceDid);
     expect(await member.read(["about", "title"], { piece: room }))
@@ -145,11 +159,12 @@ describe("fabrichat spaces across runtimes", () => {
     // The link is part of every manager handler's declared reads, so a room
     // started with one already listed shows that the link reaches nothing a
     // served handler may not read.
-    await start("createGroup", {
+    const counted = await start("createGroup", {
       requestId: "g-count",
       title: "Counted",
-      members: [member.identity.did()],
+      members: [],
     });
+    await starter.grantOwner(counted.space, member.identity.did());
 
     expect(
       await starter.read([
@@ -173,11 +188,12 @@ describe("fabrichat spaces across runtimes", () => {
         "count",
       ]),
     ).toBe(0);
-    await start("createGroup", {
+    const next = await start("createGroup", {
       requestId: "g-count-next",
       title: "Counted next",
-      members: [member.identity.did()],
+      members: [],
     });
+    await starter.grantOwner(next.space, member.identity.did());
     // And raw, through the room the member has read nothing of.
     expect(
       await member.readRaw([
@@ -191,102 +207,40 @@ describe("fabrichat spaces across runtimes", () => {
     ).toBe(0);
   });
 
-  it("lets anyone read a group room made joinable by its link", async () => {
-    const room = await start("createGroup", {
-      requestId: "g-open",
-      title: "Open team",
-      members: [member.identity.did()],
-      joinableByLink: true,
+  it("tells a group room's member they may offer its space, and a direct room's counterpart they may not", async () => {
+    const group = await start("createGroup", {
+      requestId: "g-offer",
+      title: "Offered team",
+      members: [],
     });
-
-    expect(await stranger.read(["about", "title"], { piece: room }))
-      .toBe("Open team");
-  });
-
-  it("lets a group room's member add a stranger from the room's add control", async () => {
-    const room = await start("createGroup", {
-      requestId: "g-add",
-      title: "Growing team",
-      members: [member.identity.did()],
-    });
-    const adding = { target: { value: stranger.identity.did() } };
-
-    // Sent as anything but the person's gesture, the add admits no one.
-    await member.send("addMember", adding, undefined, { piece: room });
-    await harness.settle();
-    await expect(stranger.read(["about", "title"], { piece: room })).rejects
-      .toThrow(`lacks READ on space ${room.space}`);
-
-    // A member admitted at creation holds OWNER, so their own add, from the
-    // room's control, admits the stranger, and the room records it as done
-    // where the member's own views read it. No session here has a chat
-    // manager to tell the stranger of the room, so the add reads as access
-    // alone. The stranger's runtime retains the refusal above; with one
-    // connection per space the refused open closed the connection the
-    // server's `session/admissible` hint would ride, so it retries the space
-    // as its shell's Retry would.
-    await member.send(
-      "addMember",
-      { ...adding, requestId: "add-stranger" },
-      ADD_MEMBER_ACTION,
-      { piece: room },
-    );
-    await harness.settle();
-    await stranger.retrySpaceAccess(room.space);
-    expect(await stranger.read(["about", "title"], { piece: room }))
-      .toBe("Growing team");
-    expect(
-      await member.read(["$VIEWS", "room", "addRequests", "add-stranger"], {
-        piece: room,
-      }),
-    ).toEqual({ status: "done", delivery: "access-only" });
-  });
-
-  it("refuses an add to a direct room, even from its counterpart's own control", async () => {
-    const room = await start("openDirect", {
-      requestId: "d-add",
+    await starter.grantOwner(group.space, member.identity.did());
+    const direct = await start("openDirect", {
+      requestId: "d-offer",
       counterpart: member.identity.did(),
-    });
-    const participants = await member.read(["participants", "length"], {
-      piece: room,
-    });
+      profile: memberProfile,
+    }, "Member");
 
-    // The counterpart holds OWNER, as a member admitted at creation does, and
-    // sends from the room's control, yet a direct room keeps its two members.
-    // Its views say they can't add, and the refusal carries its code.
-    expect(
-      await member.read(["$VIEWS", "room", "canAdd"], { piece: room }),
-    ).toBe(false);
-    await member.send(
-      "addMember",
-      {
-        requestId: "add-to-direct",
-        target: { value: stranger.identity.did() },
-      },
-      ADD_MEMBER_ACTION,
-      { piece: room },
+    // A member granted the group's space holds OWNER, so a group room's views say
+    // they may offer its space to someone, and a direct room's, which keeps
+    // its two members, say they may not.
+    await harness.settleUntil(async () =>
+      (await member.read(["$VIEWS", "room", "canAdd"], { piece: group })) ===
+        true
     );
-    await harness.settle();
     expect(
-      await member.read(["$VIEWS", "room", "addRequests", "add-to-direct"], {
-        piece: room,
-      }),
-    ).toEqual({
-      status: "refused",
-      reason: "A direct chat keeps its two members.",
-      code: "direct-room",
-    });
-    await expect(stranger.read(["about", "kind"], { piece: room })).rejects
-      .toThrow(`lacks READ on space ${room.space}`);
-    expect(await member.read(["participants", "length"], { piece: room }))
-      .toBe(participants);
+      await member.read(["$VIEWS", "room", "canAdd"], { piece: group }),
+    ).toBe(true);
+    expect(
+      await member.read(["$VIEWS", "room", "canAdd"], { piece: direct }),
+    ).toBe(false);
   });
 
   it("lets a direct room's counterpart read it, and refuses a stranger", async () => {
     const room = await start("openDirect", {
       requestId: "d-1",
       counterpart: member.identity.did(),
-    });
+      profile: memberProfile,
+    }, "Member");
 
     expect(room.space).not.toBe(harness.spaceDid);
     expect(await member.read(["about", "kind"], { piece: room }))
@@ -301,18 +255,24 @@ describe("fabrichat spaces across runtimes", () => {
         writeRefusals(await session.loggerCounts())
       ),
     );
+    const profile = await invited.createOwnProfile(
+      "Invited member",
+      PROFILE_SPACE_GRANTS,
+    );
     const room = await start("openDirect", {
       requestId: "d-member-send",
       counterpart: invited.identity.did(),
-    });
-    // Open the room before selecting a profile. The same session's existing
+      profile,
+    }, "Invited member");
+    // Open the room before selecting a profile, which the room listing it
+    // among its participants does not do for them. The same session's existing
     // room must pick up that selection when its member sends.
     expect(await invited.read(["about", "kind"], { piece: room })).toBe(
       "direct",
     );
     expect(await invited.read(["messages", "count"], { piece: room })).toBe(0);
+    expect(await invited.read(["canSend"], { piece: room })).toBe(false);
 
-    const profile = await invited.createOwnProfile("Invited member");
     await invited.client().call("createPiece", {
       programPath: PROFILE_HOLDER_PATH,
       rootPath: ROOT_PATH,

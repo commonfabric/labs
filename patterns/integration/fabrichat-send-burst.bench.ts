@@ -120,20 +120,23 @@ for (const [index, member] of members.entries()) {
 type Room = Awaited<ReturnType<MultiRuntimeSession["link"]>>;
 
 /**
- * Creates a room from the starter's manager naming every other member, and
- * has each member write one message into it, in turn, which joins them and
- * starts the room in their runtime.
+ * Creates a room from the starter's manager, grants every other member its
+ * space, and has each member write one message into it, in turn, which joins
+ * them and starts the room in their runtime.
  */
 async function openRoom(round: number): Promise<Room> {
   const requestId = `burst-room-${round}`;
   await starter.send("createGroup", {
     requestId,
     title: `Burst ${round}`,
-    members: members.slice(1).map((member) => member.identity.did()),
+    members: [],
   }, START_ACTION);
   await harness.settle();
   expect(await starter.read(["requests", requestId, "status"])).toBe("done");
   const room = await starter.link(["requests", requestId, "entry", "room"]);
+  for (const member of members.slice(1)) {
+    await starter.grantOwner(room.space, member.identity.did());
+  }
   for (const [index, member] of members.entries()) {
     await member.send(
       "sendMessage",

@@ -61,6 +61,7 @@ import {
   writePatternCoverageLcov,
 } from "@commonfabric/runner";
 import {
+  CHECKOUT_ROOT,
   patternCoverageCollector,
   patternCoverageDir,
   PATTERNS_ROOT,
@@ -472,6 +473,7 @@ class WorkerClient {
       if (data) collector.ingest(data as unknown as PatternCoverageData);
       await writePatternCoverageLcov(collector, join(directory, coverageFile), {
         root: PATTERNS_ROOT,
+        checkoutRoot: CHECKOUT_ROOT,
         testName: PATTERN_COVERAGE_MULTI_RUNTIME_TEST_NAME,
       });
     }
@@ -666,14 +668,20 @@ export class MultiRuntimeSession {
 
   /**
    * Mint a profile of this session's own, holding `name`, in a space created
-   * for it that admits this session's identity alone, and answer with the
-   * link that reaches it. Its label attests this session's identity with
-   * `represents-principal`, as a Fabric profile's does, so a session the
-   * space refuses can't read whom it attests. The link can be passed back in
-   * a `send` event, as {@link createCell}'s can.
+   * for it that admits this session's identity, and whoever `grants` names,
+   * and answer with the link that reaches it. Its label attests this session's
+   * identity with `represents-principal`, as a Fabric profile's does, so a
+   * session the space refuses can't read whom it attests. The link can be
+   * passed back in a `send` event, as {@link createCell}'s can.
    */
-  async createOwnProfile(name: string): Promise<FabricValue> {
-    return await this.#client.call("createOwnProfile", { name });
+  async createOwnProfile(
+    name: string,
+    grants: ACL = {},
+  ): Promise<FabricValue> {
+    return await this.#client.call("createOwnProfile", {
+      name,
+      grants: grants as FabricValue,
+    });
   }
 
   /**
@@ -702,6 +710,41 @@ export class MultiRuntimeSession {
    */
   async retrySpaceAccess(space: string): Promise<void> {
     await this.#client.call("retrySpaceAccess", { space });
+  }
+
+  /**
+   * Offers `space` to `principal` through the profile at `profile`, as an
+   * OWNER of `space`, by this session's identity, by the space-level offer
+   * the shell's people panel and a service's share verbs make
+   * (`offerSocialSpace()`), as an offer to the person under the key `id` and
+   * `title`, and returns the outcome, without the inbox it names.
+   */
+  async offerSpace(
+    space: string,
+    principal: string,
+    profile: { id: string; space: string; path: readonly string[] },
+    id: string,
+    title: string,
+  ): Promise<Record<string, unknown>> {
+    return await this.#client.call("offerSpace", {
+      space,
+      principal,
+      profile: {
+        id: profile.id,
+        space: profile.space,
+        path: [...profile.path],
+      },
+      id,
+      title,
+    }) as Record<string, unknown>;
+  }
+
+  /**
+   * Grants `user`, a principal's DID, OWNER of `space`, as an OWNER of it, by
+   * this session's identity, as offering someone the space does.
+   */
+  async grantOwner(space: string, user: string): Promise<void> {
+    await this.#client.call("grantOwner", { space, user });
   }
 
   /**

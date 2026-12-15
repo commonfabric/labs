@@ -1234,7 +1234,7 @@ suite will break.
    For a package with tests, `"test"` runs `tasks/run-member-tests.ts`, naming
    the package's `"deno-test"` task, which runs the tests themselves — a
    `deno test` for most packages, or a runner of the package's own; see
-   [TESTING.md](TESTING.md) for why. The `--allow-env` names the two variables
+   [TESTING.md](TESTING.md) for why. The `--allow-env` names the three variables
    the test module `@commonfabric/test-support/test` reads, as `docs/development/test-records.md`
    explains. A package without tests yet uses `"echo 'No tests defined.'"`.
 
@@ -1246,7 +1246,7 @@ suite will break.
      "exports": { ".": "./mod.ts" },
      "tasks": {
        "test": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",
-       "deno-test": "deno test --no-check --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_SKIP_LIST"
+       "deno-test": "deno test --no-check --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_ROOT,CF_TEST_SKIP_LIST"
      }
    }
    ```

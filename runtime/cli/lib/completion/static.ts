@@ -10,7 +10,6 @@ import type { Option } from "@cliffy/command";
 
 import { AGENT_RUN_STATES } from "@commonfabric/runner/agent-run";
 import { CFC_ENFORCEMENT_MODES } from "@commonfabric/runner/cfc";
-import { languageNames } from "../view/languages/language.ts";
 import type { AnyCommand, CompletionLine, PreParseGlobal } from "./line.ts";
 import { longName, PRE_PARSE_GLOBALS } from "./line.ts";
 
@@ -25,8 +24,7 @@ export interface Candidate {
  * long name. Kept here rather than inline in the provider table because these
  * are facts about the CLI's accepted vocabulary, not about live data.
  *
- * `log-level` mirrors `lib/log-level.ts`; `color` mirrors the corresponding
- * `cf view` option. Language names come from the view language registry.
+ * `log-level` mirrors `lib/log-level.ts`.
  *
  * A name here is one option's vocabulary across the whole tree. Two commands
  * declaring the same name with different accepted values would need the
@@ -37,8 +35,6 @@ const ENUMERATED_OPTION_VALUES: Readonly<Record<string, readonly string[]>> = {
   "state": [...AGENT_RUN_STATES],
   "access": ["READ", "WRITE", "OWNER"],
   "log-level": ["debug", "info", "warn", "error", "silent"],
-  "color": ["auto", "always", "never"],
-  "language": languageNames(),
   "cfc-mode": [...CFC_ENFORCEMENT_MODES],
   "cfc-enforcement-mode": [...CFC_ENFORCEMENT_MODES],
   "cfc-flow-labels": ["off", "derive", "observe", "persist"],

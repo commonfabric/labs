@@ -47,9 +47,11 @@ export type BuiltinToolId =
   | "ask_agent"
   | "loom_search_released"
   | "state_need"
+  | "start_browsing"
   | "browse"
   | "page"
-  | "answer";
+  | "answer"
+  | "give_value";
 
 export const DEFAULT_PARENT_TOOL_IDS = [
   "bash",
@@ -97,6 +99,18 @@ export const BROWSING_SUBAGENT_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set(
 );
 
 /**
+ * The tool with which a reading run's main agent gives its need a value (CFC
+ * BD36). Only the harness starts a reading run, so no parent surface offers
+ * it.
+ */
+export const READING_RUN_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set(
+  ["give_value"] as const,
+);
+
+/** A job can start a browsing run. Only that run manages sessions (CFC BD33). */
+export const BROWSING_START_TOOL_ID = "start_browsing" as const;
+
+/**
  * The main agent's browsing tools, which exist only in a run that has a
  * browser host's sessions to manage. None of them reads a page.
  * `loom_search_released` and `state_need` need a command host as well.
@@ -121,6 +135,7 @@ export const BROWSING_MAIN_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set(
 export const BROWSING_RUN_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set([
   ...BROWSING_MAIN_TOOL_IDS,
   ...BROWSING_SUBAGENT_TOOL_IDS,
+  ...READING_RUN_TOOL_IDS,
   "finish_task",
   "report_progress",
   "submit_result",
@@ -143,6 +158,7 @@ export const BROWSING_RUN_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set([
 export const SUBAGENT_ONLY_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set([
   ...PIECE_SOURCE_TOOL_IDS,
   ...BROWSING_SUBAGENT_TOOL_IDS,
+  ...READING_RUN_TOOL_IDS,
 ]);
 
 /** Whether `toolId` is one a parent surface may never offer. */
@@ -293,6 +309,9 @@ export interface HarnessToolBackingAvailability {
 
   /** Whether the run manages a browser host's sessions as the main agent. */
   browsingAvailable?: boolean;
+
+  /** Whether the run's agent may start browsing runs (CFC BD33). */
+  browsingStartAvailable?: boolean;
 }
 
 /** The gated tools this run cannot back, and so does not offer. */
@@ -325,6 +344,7 @@ export const withheldToolIds = (
     ...(availability.progressAvailable ? [] : ["report_progress" as const]),
     ...(availability.clientActionsAvailable ? [] : CLIENT_ACTION_TOOL_IDS),
     ...(availability.browsingAvailable ? [] : BROWSING_MAIN_TOOL_IDS),
+    ...(availability.browsingStartAvailable ? [] : [BROWSING_START_TOOL_ID]),
     ...(availability.browsingAvailable && availability.loomCommandsAvailable
       ? []
       : ["loom_search_released" as const, "state_need" as const]),
@@ -364,6 +384,7 @@ export const parentToolIdsForBacking = (
     ...(availability.progressAvailable ? ["report_progress" as const] : []),
     ...(availability.clientActionsAvailable ? CLIENT_ACTION_TOOL_IDS : []),
     ...(availability.browsingAvailable ? BROWSING_MAIN_TOOL_IDS : []),
+    ...(availability.browsingStartAvailable ? [BROWSING_START_TOOL_ID] : []),
   ].filter((toolId, index, ids) =>
     !withheld.has(toolId) && ids.indexOf(toolId) === index
   );

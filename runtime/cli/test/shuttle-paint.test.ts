@@ -23,7 +23,7 @@ import {
   screenOf,
   takingScreen,
 } from "../lib/shuttle/paint.ts";
-import { glyphFor } from "../lib/view/display.ts";
+import { glyphFor } from "../lib/tui/display.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
 /** The width every case below draws at, unless it says otherwise. */

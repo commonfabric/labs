@@ -3,8 +3,8 @@
  * FabriChat rooms once another client of the person's has derived what reads
  * the rooms: nothing. A client loads a room's documents when a read of its
  * reaches the room, and its bring-up names nothing a node reads past a link
- * into another space, so what the manager's view or its `people` declare of
- * the rooms is read only by whoever reads them. Once another client has
+ * into another space, so what the manager's view declares of the rooms is
+ * read only by whoever reads it. Once another client has
  * archived a container whose chat the person joined, a fresh client leaves
  * the chat out, and still loads nothing in the container's space.
  *
@@ -34,14 +34,12 @@ import {
 } from "./fabrichat-room-fixture.ts";
 import {
   arrivedIn,
-  crossSpaceReads,
   HANDLE,
   heldIn,
   openedOf,
   RoomListServer,
   ROW,
   type Row,
-  serving,
 } from "./fabrichat-room-list-fixture.ts";
 import { once } from "./multi-runtime-harness.ts";
 
@@ -138,7 +136,7 @@ describe("fabrichat-room-list-derived", () => {
         room = link.space as DID;
         const roster = await member.waits.until(
           "the room's roster listing Fay's profile",
-          link.key("roster").asSchema<Cell<unknown>[]>({
+          link.key("participants").asSchema<Cell<unknown>[]>({
             type: "array",
             items: { asCell: ["cell"] },
           }),
@@ -205,68 +203,6 @@ describe("fabrichat-room-list-derived", () => {
     it("lists the room in a fresh client without opening a session to either space", async () => {
       const { room, profileSpace, client } = await labeled();
       expect(openedOf(client, [room, profileSpace])).toEqual([]);
-    });
-  });
-
-  describe("a fresh client once another has read the people list", () => {
-    const read = once(async () => {
-      const { person, rooms } = await fabric.personWithRooms("carol", 2);
-      const reader = await fabric.bootClient({ person });
-      try {
-        // The people list names no one, and reads no roster, until the
-        // session asks for it.
-        await sendVerbEvent(
-          reader.home.key("chatManager").key("askForPeople"),
-          {},
-        );
-        const people = reader.home.key("chatManager").key("people").asSchema({
-          type: "object",
-          additionalProperties: { type: "array", items: HANDLE },
-        });
-        people.sink(() => {});
-        await people.pull();
-        await fabric.settle(reader.controller);
-      } finally {
-        await fabric.dispose(reader.controller);
-      }
-      const before = crossSpaceReads();
-      const client = await fabric.bootClient({ person });
-      await fabric.listRooms(client, rooms.length);
-      // The plan reads the resume pre-sync's cross-space pass made.
-      const crossSpaceReadsAtBringUp = crossSpaceReads() - before;
-      return { rooms, reader, client, crossSpaceReadsAtBringUp };
-    });
-
-    afterAll(() => fabric.disposeClients());
-
-    it("finds the people list reading each room's roster", async () => {
-      // Under server execution the serving loop reads the rosters, and the
-      // reader holds what it derived from them.
-      if (serving) return;
-      const { rooms, reader } = await read();
-      expect(
-        rooms.filter((space) => (reader.arrived.get(space)?.size ?? 0) > 0),
-      )
-        .toEqual(rooms);
-    });
-
-    it("receives no document from any room's space, from bring-up on", async () => {
-      const { rooms, client } = await read();
-      expect(arrivedIn(client, rooms)).toEqual(rooms.map(() => 0));
-      expect(heldIn(client, rooms)).toEqual(rooms.map(() => 0));
-    });
-
-    it("opens no session to any room's space, from bring-up on", async () => {
-      const { rooms, client } = await read();
-      expect(openedOf(client, rooms)).toEqual([]);
-    });
-
-    it("runs no cross-space pass while it brings Home up", async () => {
-      // The serving loop runs in this process under server execution, and
-      // its pass is counted with the clients'.
-      if (serving) return;
-      const { crossSpaceReadsAtBringUp } = await read();
-      expect(crossSpaceReadsAtBringUp).toBe(0);
     });
   });
 
