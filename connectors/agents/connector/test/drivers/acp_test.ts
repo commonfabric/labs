@@ -310,39 +310,6 @@ test("ACP controls are discovered and enforced per session", async () => {
   assertEquals(driver.source.capabilities.setMode, false);
 });
 
-test("ACP startup stops transports missing required capabilities", async () => {
-  for (
-    const agentCapabilities of [
-      { loadSession: true },
-      { sessionCapabilities: { list: {} } },
-    ]
-  ) {
-    let stops = 0;
-    const transport: AcpTransport = {
-      setSessionUpdateSink() {},
-      initialize: () =>
-        Promise.resolve({ protocolVersion: 1, agentCapabilities }),
-      listSessions: () => Promise.resolve({ sessions: [] }),
-      loadSession: () => Promise.resolve({}),
-      resumeSession: () => Promise.resolve({}),
-      prompt: () => Promise.resolve({ stopReason: "end_turn" }),
-      cancel: () => Promise.resolve(),
-      setSessionMode: () => Promise.resolve({}),
-      setSessionConfigOption: () => Promise.resolve({ configOptions: [] }),
-      stop: () => {
-        stops++;
-        return Promise.resolve();
-      },
-    };
-    const driver = new AcpDriver(
-      { id: "acp:invalid", driver: "acp", enabled: true, command: ["fake"] },
-      transport,
-    );
-    await assertRejects(() => driver.start(), Error, "must advertise");
-    assertEquals(stops, 1);
-  }
-});
-
 test("ACP driver stops an adapter blocked during initialization", async () => {
   const initializationStarted = Promise.withResolvers<void>();
   const initialization = Promise.withResolvers<InitializeResponse>();

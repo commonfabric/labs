@@ -75,8 +75,9 @@ export interface SessionSummary {
   archived: boolean | null;
   active: boolean | null;
   /** The id a `start` command named, for a session that start produced
-   * under another id (a desktop start, whose session the app minted); the
-   * workbench that sent the start confirms it through this. */
+   * under another id (a desktop start, whose session the app minted, or an
+   * ACP start, whose session the agent names); the workbench that sent the
+   * start confirms it through this. */
   startedAs?: string;
   raw: Record<string, unknown>;
 }
@@ -345,12 +346,15 @@ export interface AgentDriver {
   /**
    * Starts a new session whose provider identity is `nativeSessionId`, chosen
    * by the caller. A headless start (the default surface) runs `input.text`
-   * as the session's first prompt here. A start on the `desktop` surface
-   * reads provider inventory and opens the Claude Code desktop app with
-   * `input.text` ready to send, but starts no prompt or turn here: the session
-   * exists once the person sends it, under an id the app mints, and the driver
-   * pairs it with this start afterwards (`SessionSummary.startedAs`), answering
-   * with `affectedSession: null` without reporting cancellation readiness.
+   * as the session's first prompt here. A provider that names its own
+   * sessions (ACP) reports the session's identity in `affectedSession` and
+   * lists the session with `nativeSessionId` as `SessionSummary.startedAs`. A
+   * start on the `desktop` surface reads provider inventory and opens the
+   * Claude Code desktop app with `input.text` ready to send, but starts no
+   * prompt or turn here: the session exists once the person sends it, under an
+   * id the app mints, and the driver pairs it with this start afterwards
+   * (`SessionSummary.startedAs`), answering with `affectedSession: null`
+   * without reporting cancellation readiness.
    */
   startSession(
     nativeSessionId: string,

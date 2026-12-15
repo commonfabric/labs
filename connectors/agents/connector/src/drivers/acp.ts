@@ -1,11 +1,14 @@
 import {
   ClientSideConnection,
+  type CloseSessionRequest,
   type InitializeResponse,
   type ListSessionsRequest,
   type ListSessionsResponse,
   type LoadSessionRequest,
   type LoadSessionResponse,
   ndJsonStream,
+  type NewSessionRequest,
+  type NewSessionResponse,
   type PromptRequest,
   type PromptResponse,
   PROTOCOL_VERSION,
@@ -33,6 +36,7 @@ import type {
   SessionPage,
   SessionSummary,
   SourceDescriptor,
+  StartInput,
 } from "../types.ts";
 import { normalizeSourceId } from "../session-contract.ts";
 import { terminateChildProcess } from "../child-process.ts";
@@ -57,6 +61,16 @@ export interface AcpTransport {
    */
   setPermissionHandler?(handler: AcpPermissionHandler): void;
   initialize(signal?: AbortSignal): Promise<InitializeResponse>;
+  /**
+   * Creates a session. A driver over a transport without this method cannot
+   * start sessions.
+   */
+  newSession?(params: NewSessionRequest): Promise<NewSessionResponse>;
+  /**
+   * Closes a session that is open in the agent. A driver over a transport
+   * without this method leaves a session it gave up on open.
+   */
+  closeSession?(params: CloseSessionRequest): Promise<unknown>;
   listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse>;
   loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse>;
   resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse>;
@@ -176,6 +190,13 @@ const ACP_CANCELLED: RequestPermissionResponse = {
   outcome: { outcome: "cancelled" },
 };
 
+/** What an agent's refusal of a request says, with its JSON-RPC code. */
+function refusalText(error: unknown): string {
+  const { code, message } = record(error);
+  if (typeof message !== "string") return String(error);
+  return typeof code === "number" ? `${message} (code ${code})` : message;
+}
+
 function unsupported(message: string): CommandExecutionResult {
   return {
     status: "unsupported",
@@ -254,6 +275,14 @@ class ProcessAcpTransport implements AcpTransport {
     return this.#connection;
   }
 
+  newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
+    return this.#connected().newSession(params);
+  }
+
+  closeSession(params: CloseSessionRequest): Promise<unknown> {
+    return this.#connected().closeSession(params);
+  }
+
   listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
     return this.#connected().listSessions(params);
   }
@@ -315,10 +344,22 @@ export class AcpDriver implements AgentDriver {
   /** Each session's running prompt that decides its permission requests. */
   readonly #permissions = new Map<string, CommandPermissions>();
   /**
-   * The updates of each session the driver loaded to run a prompt, kept until
-   * that prompt ends. No agent can replay a session while its prompt runs
-   * without the replay and the prompt's own updates becoming
-   * indistinguishable, so a read during the prompt answers from this copy.
+   * The sessions this driver created, which stay open in the agent for as
+   * long as it runs: the agent's session ID to the ID the start named.
+   */
+  readonly #startedAs = new Map<string, string>();
+  /**
+   * The updates of each session this driver has seen whole: one it created,
+   * for as long as the agent runs, and one it loaded to run a prompt, until
+   * that prompt ends. An agent that cannot load a session has no other copy,
+   * and no agent can replay a session while its prompt runs without the
+   * replay and the prompt's own updates becoming indistinguishable.
+   *
+   * The record of a created session grows with the session and is freed only
+   * by `stop()`. It is not pruned: for an agent that cannot load it is the
+   * only copy, and for one that can, a later prompt of the session neither
+   * loads nor resumes it, so a read during that prompt has nothing else to
+   * answer from.
    */
   readonly #records = new Map<string, unknown[]>();
   /**
@@ -392,10 +433,8 @@ export class AcpDriver implements AgentDriver {
       this.source.version = this.#initialized.agentInfo?.version ?? undefined;
       this.source.capabilities.inventory = inventory;
       this.source.capabilities.read = read;
-      if (!inventory || !read) {
-        throw new Error(
-          `ACP source ${this.#config.id} must advertise session/list and session/load to sync persisted sessions`,
-        );
+      if (this.#transport.newSession) {
+        this.source.capabilities.startSession = true;
       }
       if (this.#config.acpConcurrentPrompts) {
         this.source.capabilities.midTurnInput = true;
@@ -415,10 +454,24 @@ export class AcpDriver implements AgentDriver {
     for (const permissions of this.#permissions.values()) {
       permissions.controller.abort();
     }
+    // The sessions this driver created end with the agent process.
+    for (const sessionId of this.#startedAs.keys()) {
+      this.#summaries.delete(sessionId);
+    }
+    this.#startedAs.clear();
+    this.#records.clear();
     return this.#transport.stop();
   }
 
   async listSessions(cursor?: string): Promise<SessionPage> {
+    if (this.#initialized && !this.source.capabilities.inventory) {
+      // All this driver knows of an agent that cannot list its sessions.
+      return {
+        sessions: [...this.#startedAs.keys()].flatMap((sessionId) =>
+          this.#summaries.get(sessionId) ?? []
+        ),
+      };
+    }
     if (!cursor) this.#inventorySessionIds.clear();
     const result = await this.#transport.listSessions({
       ...(cursor ? { cursor } : {}),
@@ -431,6 +484,9 @@ export class AcpDriver implements AgentDriver {
       updatedAt: item.updatedAt ?? null,
       archived: null,
       active: null,
+      ...(this.#startedAs.has(item.sessionId)
+        ? { startedAs: this.#startedAs.get(item.sessionId) }
+        : {}),
       raw: { ...item },
     }));
     for (const summary of sessions) {
@@ -440,6 +496,8 @@ export class AcpDriver implements AgentDriver {
     if (!result.nextCursor) {
       for (const sessionId of this.#summaries.keys()) {
         if (this.#inventorySessionIds.has(sessionId)) continue;
+        // An agent need not list a session it has not yet persisted.
+        if (this.#startedAs.has(sessionId)) continue;
         this.#summaries.delete(sessionId);
         this.#sessionModes.delete(sessionId);
         this.#sessionConfigOptions.delete(sessionId);
@@ -449,17 +507,40 @@ export class AcpDriver implements AgentDriver {
     return { sessions, nextCursor: result.nextCursor ?? undefined };
   }
 
-  readSession(nativeSessionId: string): Promise<NativeSessionSnapshot> {
+  readSession(named: string): Promise<NativeSessionSnapshot> {
+    const nativeSessionId = this.#sessionNamed(named);
+    const loads = !this.#initialized || this.source.capabilities.read;
     const summary = this.#summaries.get(nativeSessionId);
     const events = this.#records.get(nativeSessionId);
     // A load while a prompt runs would replay the session among the prompt's
-    // own updates, so a read then answers from what the driver holds.
-    if (summary && events && this.#activePrompts.has(nativeSessionId)) {
+    // own updates, so a read then answers from what the driver holds, as a
+    // read of a session the agent cannot load always does.
+    if (
+      summary && events && (!loads || this.#activePrompts.has(nativeSessionId))
+    ) {
       return Promise.resolve({
         summary,
         events: [...events],
         normalizedMessages: normalizeUpdates(events),
         complete: true,
+        revision: summary.updatedAt ?? undefined,
+      });
+    }
+    if (!loads) {
+      if (!summary) {
+        return Promise.reject(
+          new Error(
+            `ACP source ${this.#config.id} cannot load sessions, and did not start this one: ${nativeSessionId}`,
+          ),
+        );
+      }
+      // A session the agent lists and cannot load: all there is to read of
+      // it is what the inventory said.
+      return Promise.resolve({
+        summary,
+        events: [],
+        normalizedMessages: [],
+        complete: false,
         revision: summary.updatedAt ?? undefined,
       });
     }
@@ -509,6 +590,11 @@ export class AcpDriver implements AgentDriver {
         mcpServers: [],
       });
       this.#rememberSessionControls(nativeSessionId, response);
+      // The replay is newer than what the driver kept of a session it
+      // created.
+      if (this.#records.has(nativeSessionId)) {
+        this.#records.set(nativeSessionId, [...events]);
+      }
       return {
         summary,
         events,
@@ -543,12 +629,23 @@ export class AcpDriver implements AgentDriver {
     if (!summary?.cwd) {
       return unsupported(`ACP session was not listed: ${nativeSessionId}`);
     }
-    const resumes =
-      this.#initialized?.agentCapabilities?.sessionCapabilities?.resume != null;
+    const capabilities = this.#initialized?.agentCapabilities;
+    const resumes = capabilities?.sessionCapabilities?.resume != null;
+    // A session this driver created is already open in the agent.
+    const open = this.#startedAs.has(nativeSessionId);
+    if (!open && !resumes && capabilities?.loadSession !== true) {
+      return unsupported(
+        `ACP agent can neither resume nor load a session it did not start here: ${nativeSessionId}`,
+      );
+    }
     this.#pendingPrompts.add(nativeSessionId);
     try {
       const cwd = summary.cwd;
-      if (options.onEvent || !resumes) {
+      if (open) {
+        // Nothing to prepare.
+      } else if (
+        capabilities?.loadSession === true && (options.onEvent || !resumes)
+      ) {
         // Loading opens the session and replays it, and a read during the
         // prompt answers from that replay. A prompt that reports its events
         // needs this even of an agent that resumes: a load during the prompt
@@ -570,13 +667,13 @@ export class AcpDriver implements AgentDriver {
       return await this.#runPrompt(nativeSessionId, input.text, options);
     } finally {
       this.#pendingPrompts.delete(nativeSessionId);
-      this.#records.delete(nativeSessionId);
+      if (!open) this.#records.delete(nativeSessionId);
     }
   }
 
   /**
-   * Runs `text` as a turn of a session that has been loaded or resumed and has
-   * no connector-owned prompt.
+   * Runs `text` as a turn of a session that is open in the agent and has no
+   * connector-owned prompt.
    */
   async #runPrompt(
     nativeSessionId: string,
@@ -649,16 +746,132 @@ export class AcpDriver implements AgentDriver {
       this.#eventSinks.delete(nativeSessionId);
       this.#permissions.delete(nativeSessionId);
       permissions?.controller.abort();
+      const summary = this.#summaries.get(nativeSessionId);
+      if (kept && summary) {
+        this.#summaries.set(nativeSessionId, {
+          ...summary,
+          updatedAt: new Date().toISOString(),
+        });
+      }
     }
   }
 
-  startSession(): Promise<CommandExecutionResult> {
-    return Promise.resolve(
-      unsupported("ACP has no portable operation that starts a session"),
-    );
+  async startSession(
+    nativeSessionId: string,
+    input: StartInput,
+    options: CommandExecutionOptions = {},
+  ): Promise<CommandExecutionResult> {
+    if (!this.#transport.newSession || !this.#initialized) {
+      return unsupported("ACP source cannot create a session");
+    }
+    if (input.surface !== undefined && input.surface !== "headless") {
+      return unsupported(
+        `ACP starts sessions only headless, not on: ${input.surface}`,
+      );
+    }
+    const cwd = input.cwd ?? this.#config.cwd;
+    if (!cwd) {
+      return unsupported(
+        "An ACP session needs a working directory, from the start or the source",
+      );
+    }
+    let response: NewSessionResponse;
+    try {
+      response = await this.#transport.newSession({ cwd, mcpServers: [] });
+    } catch (error) {
+      return {
+        status: "failed",
+        error: {
+          code: "session-new-failed",
+          message: refusalText(error),
+          retryable: false,
+        },
+        affectedSession: null,
+      };
+    }
+    const sessionId = response.sessionId;
+    if (input.mode !== undefined) {
+      const offered = response.modes?.availableModes.some((mode) =>
+        mode.id === input.mode
+      );
+      if (!offered) {
+        await this.#abandonSession(sessionId);
+        return {
+          ...unsupported(
+            `ACP agent did not offer this mode for the new session: ${input.mode}`,
+          ),
+          affectedSession: null,
+        };
+      }
+      try {
+        await this.#transport.setSessionMode({
+          sessionId,
+          modeId: input.mode,
+        });
+      } catch (error) {
+        await this.#abandonSession(sessionId);
+        return {
+          status: "failed",
+          error: {
+            code: "set-mode-failed",
+            message: refusalText(error),
+            retryable: false,
+          },
+          affectedSession: null,
+        };
+      }
+    }
+    const createdAt = new Date().toISOString();
+    this.#startedAs.set(sessionId, nativeSessionId);
+    this.#summaries.set(sessionId, {
+      nativeSessionId: sessionId,
+      title: input.title ?? null,
+      cwd,
+      createdAt,
+      updatedAt: createdAt,
+      archived: null,
+      active: null,
+      startedAs: nativeSessionId,
+      raw: { sessionId, cwd },
+    });
+    this.#records.set(sessionId, []);
+    this.#rememberSessionControls(sessionId, response);
+    return {
+      ...await this.#runPrompt(sessionId, input.text, options),
+      affectedSession: sessionId,
+    };
   }
 
-  async cancel(nativeSessionId: string): Promise<CommandExecutionResult> {
+  /**
+   * Closes a session the driver created and will not use, in an agent that
+   * closes sessions. The start that created it has failed for its own reason,
+   * so a refusal to close changes nothing.
+   */
+  async #abandonSession(sessionId: string): Promise<void> {
+    const closes =
+      this.#initialized?.agentCapabilities?.sessionCapabilities?.close != null;
+    if (!closes || !this.#transport.closeSession) return;
+    await this.#transport.closeSession({ sessionId }).catch(() => undefined);
+  }
+
+  /**
+   * The agent's ID of the session `named`: a session this driver created
+   * answers to the ID its start named as well as the agent's, and of several
+   * with one start ID the one whose prompt is running.
+   */
+  #sessionNamed(named: string): string {
+    if (this.#summaries.has(named)) return named;
+    let found = named;
+    for (const [sessionId, startedAs] of this.#startedAs) {
+      if (startedAs !== named) continue;
+      found = sessionId;
+      if (this.#activePrompts.has(sessionId)) break;
+    }
+    return found;
+  }
+
+  async cancel(named: string): Promise<CommandExecutionResult> {
+    const nativeSessionId = this.#sessionNamed(named);
     if (!this.#activePrompts.has(nativeSessionId)) {
       return unsupported(
         "ACP cancel is available only for a connector-owned prompt",
@@ -672,7 +885,7 @@ export class AcpDriver implements AgentDriver {
   }
 
   sendInput(
-    nativeSessionId: string,
+    named: string,
     input: PromptInput,
   ): Promise<CommandExecutionResult> {
     if (!this.#config.acpConcurrentPrompts) {
@@ -682,6 +895,7 @@ export class AcpDriver implements AgentDriver {
         ),
       );
     }
+    const nativeSessionId = this.#sessionNamed(named);
     const turn = this.#turns.get(nativeSessionId);
     if (!turn) {
       return Promise.resolve(

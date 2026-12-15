@@ -50,6 +50,7 @@ async function setup(
           sessionCapabilities: { list: {}, ...(resumes ? { resume: {} } : {}) },
         },
       }),
+    newSession: () => Promise.resolve({ sessionId: "minted" }),
     listSessions: () =>
       Promise.resolve({
         sessions: [{ sessionId: "session-1", cwd: "/work/labs" }],
@@ -99,6 +100,38 @@ async function setup(
 
 describe("AcpDriver", () => {
   describe("instance members", () => {
+    describe("startSession()", () => {
+      it("delivers the updates of a started session under the agent's session ID, each with the message ID a `readSession()` gives it", async () => {
+        const update = { ...CHUNK, sessionId: "minted" };
+        const f = await setup([update]);
+        const events: DriverEvent[] = [];
+        const read: NativeSessionSnapshot[] = [];
+        const onEvent = (event: DriverEvent) => {
+          events.push(event);
+        };
+        await f.driver.startSession("chosen-id", { text: "hello" }, {
+          onEvent,
+        });
+        await f.driver.prompt("minted", { text: "again" }, {
+          onEvent,
+          onSessionActive: async () => {
+            read.push(await f.driver.readSession("minted"));
+          },
+        });
+        expect(events.map((event) => event.nativeSessionId)).toEqual([
+          "minted",
+          "minted",
+        ]);
+        expect(events.map((event) => event.native)).toEqual([update, update]);
+        expect(events.map((event) => event.message?.id)).toEqual([
+          "update-1",
+          "update-3",
+        ]);
+        expect(read[0].normalizedMessages.map((message) => message.id))
+          .toEqual(["update-0", "update-1", "update-2", "update-3"]);
+      });
+    });
+
     describe("prompt()", () => {
       it("delivers the prompt's session updates to `onEvent` unmodified and in order", async () => {
         const f = await setup([CHUNK, TOOL]);

@@ -125,7 +125,9 @@ export function providerSessionRetrieval(
         "Call session/list until the matching session ID is found. Keep its " +
         "cwd and additionalDirectories. Call session/load with that sessionId, " +
         "cwd, additionalDirectories, and an empty mcpServers array. Capture the " +
-        "session/update notifications emitted while the load is active.";
+        "session/update notifications emitted while the load is active. An " +
+        "agent that advertises no session/load cannot return them: the " +
+        "connector kept the updates of the sessions it started.";
     default:
       return prefix +
         "Invoke that driver's listSessions and readSession APIs with this " +

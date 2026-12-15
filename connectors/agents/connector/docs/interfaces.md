@@ -158,7 +158,8 @@ after the prompt is the update's position in the replay `loadSession` then
 produces, and an agent may replay a session in fewer updates than it sent:
 Antigravity replays a message it streamed in several chunks as one. A consumer
 of an ACP agent that loads sessions therefore does not match live messages to
-stored ones by ID.
+stored ones by ID. The IDs stay equal for an agent that cannot load sessions,
+whose updates the driver keeps itself.
 
 A driver calls `onEvent` in arrival order and does not await it. A callback that
 throws, or whose promise rejects or never settles, does not change the command's
@@ -355,7 +356,10 @@ claim.
 
 The returned `CollectedSource` contains successful snapshots and structured
 errors. Its `complete` field is true only when enumeration completed, every
-session read succeeded, and every snapshot reported itself complete.
+session read succeeded, every snapshot reported itself complete, and the driver
+reports `capabilities.inventory`. A driver without that capability lists only
+the sessions it created, so a session it does not list is not deleted on its
+word.
 
 `prepareSession(sourceId, snapshot, targetChunkBytes?)` is available when a host
 or another target needs the connector's stable key, chunks, and hashes without
@@ -486,12 +490,13 @@ version, and `DriverCapabilities`.
 
 The capability booleans describe inventory, reads, prompts, cancellation,
 renaming, modes, and configuration options. `startSession` is present and `true`
-for a driver that can start a session, and absent otherwise. `midTurnInput` is
-present and `true` for a driver whose `sendInput()` can reach a running prompt,
-and `usage` for one whose `readUsage()` reports subscription limits. Every
-driver delivers live events and asks for permission decisions, so neither has a
-flag. `modes` lists accepted mode IDs. `configOptions` carries provider-defined
-option descriptions.
+for a driver that can start a session, and absent otherwise. A driver without
+`inventory` lists only sessions it started, and one without `read` reads only
+those. `midTurnInput` is present and `true` for a driver whose `sendInput()` can
+reach a running prompt, and `usage` for one whose `readUsage()` reports
+subscription limits. Every driver delivers live events and asks for permission
+decisions, so neither has a flag. `modes` lists accepted mode IDs.
+`configOptions` carries provider-defined option descriptions.
 
 Unsupported methods still exist on every driver. They return a
 `CommandExecutionResult` with status `unsupported` and a structured error.
@@ -756,30 +761,63 @@ newline-delimited JSON stream over child stdin and stdout. It initializes with
 the current SDK protocol version and identifies itself as
 `commonfabric-agents-connector`.
 
-The agent must advertise both `session/list` and `session/load`. Startup fails
-when either operation is absent. Inventory cursors and summaries pass through
-the ACP SDK types.
+`inventory` is true for an agent that advertises `session/list`, and `read` for
+one that advertises `session/load`. An agent that advertises neither still
+starts: the driver can create sessions in it and prompt them. Inventory cursors
+and summaries pass through the ACP SDK types.
 
-Session reads call `loadSession`. Session update notifications received during
-that call become native events. Their `sessionUpdate` kind, content, and ID
-provide the normalized message view. Loads for one native session are serialized
-because ACP notifications identify only the session, not the request that
-produced them. Loads for different sessions can overlap.
+A start calls `session/new` with the start's directory, or the source's `cwd`,
+and an empty MCP server list, then runs the start's text as the session's first
+prompt. The agent chooses the session ID, so the result names it in
+`affectedSession`, events carry it, and the session's summary carries the ID the
+start named as `startedAs`. `cancel()`, `readSession()`, and `sendInput()`
+accept either ID. A `mode` is set with `session/set_mode` before the first
+prompt. ACP reports a session's modes only once the session exists, so a mode
+the new session does not offer, or one the agent refuses to set, is found after
+`session/new`: the start is then unsupported or failed with
+`affectedSession: null`, the driver keeps nothing of the session, and it calls
+`session/close` when the agent advertises it. An agent without `session/close`
+keeps the empty session. A start with neither directory, or on a surface other
+than `headless`, is unsupported and creates nothing. An agent that refuses
+`session/new`, as one does that needs credentials it does not have, fails the
+start with code `session-new-failed` and the agent's message and error code. The
+driver does not call `authenticate`. ACP has no operation that sets a title, so
+a start's title is kept on the summary the driver holds and is lost when the
+agent lists the session itself.
 
-Prompts open the session first. A prompt with `onEvent` calls `loadSession`, and
-the driver keeps the replayed updates, followed by a `user_message_chunk` update
-holding the prompt text, which is how a replay reports a prompt, and then by the
-prompt's own updates, until the prompt ends. A prompt without `onEvent` calls
-`resumeSession` when the agent advertises it and `loadSession` otherwise.
-Cancellation is available only while a connector-owned prompt is active.
+A session the driver created stays open in the agent process, so later prompts
+for it call neither `resumeSession` nor `loadSession`, and an inventory that
+omits it does not remove it. The driver keeps the updates of such a session,
+preceded for each prompt by a `user_message_chunk` update holding the prompt
+text, which is how a replay reports a prompt. The driver forgets these sessions
+when it stops.
 
-A load never overlaps a prompt whose updates the driver holds, because the
-replay and the prompt's own updates would be indistinguishable. A
+For an agent without `session/list`, `listSessions()` returns the sessions the
+driver created. For an agent without `session/load`, `readSession()` returns the
+updates the driver kept of a session it created. For a session such an agent
+lists and the driver did not create, it returns the listed summary with no
+events and `complete: false`, and it rejects for a session it does not know.
+
+Otherwise session reads call `loadSession`. Session update notifications
+received during that call become native events. Their `sessionUpdate` kind,
+content, and ID provide the normalized message view. Loads for one native
+session are serialized because ACP notifications identify only the session, not
+the request that produced them. Loads for different sessions can overlap.
+
+For the same reason a load never overlaps a prompt whose updates the driver
+holds: one with `onEvent`, or one of a session the driver created. A
 `readSession()` made while such a prompt runs calls no `loadSession`. It returns
 the updates the driver holds, those of the running prompt included. A prompt
-waits for a load of its session that is already in flight before it is sent. A
-read during a resumed prompt loads the session, and its replay can include the
-updates the prompt has produced so far.
+waits for a load of its session that is already in flight before it is sent.
+
+Prompts for a session the driver did not create open it first. A prompt with
+`onEvent` calls `loadSession` when the agent advertises it, which gives the
+driver the session's updates to answer reads from while the prompt runs. A
+prompt without `onEvent` calls `resumeSession` when the agent advertises it and
+`loadSession` otherwise; a read during a resumed prompt loads the session, and
+its replay can include the updates the prompt has produced so far. A prompt is
+unsupported for an agent that advertises neither. Cancellation is available only
+while a connector-owned prompt is active.
 
 With `onEvent`, the driver delivers every session update notification that
 arrives for the session while `prompt` is pending. Updates replayed by the

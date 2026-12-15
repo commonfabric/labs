@@ -246,6 +246,9 @@ the connector snapshot:
   `includeSystemMessages: true`; and
 - `acp` uses `session/list` to recover the session working directory and then
   `session/load`, while collecting the resulting `session/update` notifications.
+  For an agent that advertises no `session/load`, and for a read made while a
+  prompt whose updates the connector holds was running, the events are instead
+  those held updates, which no provider operation returns again.
 
 Provider metadata and native events can therefore be compared directly with the
 Fabric manifest and chunks. Normalized messages are connector-derived values.
