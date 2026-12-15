@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 import { join } from "@std/path";
+import { Identity } from "@commonfabric/identity";
 import { argv, cf } from "./utils.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -71,15 +72,14 @@ describe("argv()", () => {
     const dir = await Deno.makeTempDir();
     try {
       await Deno.mkdir(join(dir, AWKWARD));
-      const file = join(dir, AWKWARD, `${AWKWARD}.ts`);
-      await Deno.writeTextFile(file, "const answer = 42;\n");
-      const { code, stdout } = await cf(
-        argv`view --plain --color never ${file}`,
-      );
+      const file = join(dir, AWKWARD, `${AWKWARD}.key`);
+      const identity = await Identity.generate({ implementation: "noble" });
+      await Deno.writeFile(file, identity.toPkcs8());
+      const { code, stdout } = await cf(argv`id did ${file}`);
       expect(code).toBe(0);
-      expect(stdout.join("\n")).toContain("const answer = 42;");
+      expect(stdout).toEqual([identity.did()]);
 
-      const missing = await cf(argv`view --plain --color never ${`${file}x`}`);
+      const missing = await cf(argv`id did ${`${file}x`}`);
       expect(missing.code).not.toBe(0);
     } finally {
       await Deno.remove(dir, { recursive: true });
