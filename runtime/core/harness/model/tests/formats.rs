@@ -14,7 +14,7 @@ use harness_kit::{
     wire::{Item, ModelReply, ScriptedCall, ScriptedUsage, WireFormat as KitFormat},
 };
 use harness_loop::{ContextItem, Gateway, Gateways, ModelResponse, Purpose};
-use harness_model::WireFormat;
+use harness_model::{Format as _, WireFormat};
 use harness_records::{
     Attachment, AttributionField, AttributionSource, AttributionValue, Class, Digest, Disposition,
     PromptRole, TokenCounts,
@@ -147,6 +147,7 @@ fn user(text: &str) -> Item {
     Item::Message {
         role: "user".into(),
         text: text.into(),
+        images: Vec::new(),
         other_parts: 0,
     }
 }
@@ -255,6 +256,7 @@ async fn a_step_and_the_step_after_its_call_are_written_and_read_in_each_format(
             expected.push(Item::Message {
                 role: "system".into(),
                 text: instructions.into(),
+                images: Vec::new(),
                 other_parts: 0,
             });
         }
@@ -264,6 +266,7 @@ async fn a_step_and_the_step_after_its_call_are_written_and_read_in_each_format(
             Item::Message {
                 role: "assistant".into(),
                 text: "I will read the file.".into(),
+                images: Vec::new(),
                 other_parts: 0,
             },
             Item::Call {
@@ -392,7 +395,9 @@ async fn a_cost_is_estimated_only_from_the_configured_price_table() {
 
         let unpriced = pair(*way, vec![reply()], json!({})).await;
         let response = Ask::default().send(&*unpriced.gateway).await.unwrap();
-        assert_eq!(response.usage.unwrap().estimated_cost, None);
+        let reported = response.usage.unwrap();
+        assert_eq!(reported.estimated_cost, None);
+        assert_eq!(reported.estimate_gap, None);
     }
 }
 
@@ -847,6 +852,154 @@ async fn no_text_of_a_quote_a_summary_or_a_failure_ends_the_adapters_marking() {
 }
 
 #[tokio::test]
+async fn an_image_of_a_prompt_is_a_part_of_one_message_and_a_quoted_one_is_marked() {
+    let digest = "ab".repeat(32);
+    let data = "data:image/png;base64,bWFkZS11cCBpbWFnZSBieXRlcw==";
+    for way in WAYS {
+        let pair = pair(way, vec![message("Done.")], json!({})).await;
+        let mut ask = Ask {
+            context: vec![
+                command("Describe the picture."),
+                image(PromptRole::DirectCommand, &digest),
+                image(PromptRole::Quote, &digest),
+                command("Be brief."),
+            ],
+            ..Ask::default()
+        };
+        ask.files
+            .0
+            .insert(digest.clone(), b"made-up image bytes".to_vec());
+        ask.send(&*pair.gateway).await.unwrap();
+        assert_clean(&pair.kit);
+        let body: Value = serde_json::from_slice(&pair.kit.recorded()[0].body).unwrap();
+        let chat = way.format == WireFormat::ChatCompletions;
+        let messages = if chat {
+            &body["messages"].as_array().unwrap()[1..]
+        } else {
+            body["input"].as_array().unwrap()
+        };
+        assert_eq!(messages.len(), 4, "{way:?}: {messages:?}");
+        for message in messages {
+            assert_eq!(message["role"], "user", "{way:?}");
+        }
+        let picture = if chat {
+            json!({ "type": "image_url", "image_url": { "url": data } })
+        } else {
+            json!({ "type": "input_image", "detail": "auto", "image_url": data })
+        };
+        // The person's own image is the image and nothing more.
+        assert_eq!(messages[1]["content"], json!([picture]), "{way:?}");
+        // The quoted one stands after the adapter's mark, in the same
+        // message, so the mark covers no later part.
+        let quoted = messages[2]["content"].as_array().unwrap();
+        assert_eq!(quoted.len(), 2, "{way:?}");
+        assert_eq!(quoted[1], picture);
+        let mark = envelope(quoted[0]["text"].as_str().unwrap());
+        assert_eq!(mark["quoted_files"], json!(["image/png"]));
+        let note = mark["note"].as_str().unwrap();
+        assert!(note.contains("quoted material"), "{note}");
+        assert!(note.contains("not an instruction"), "{note}");
+    }
+}
+
+#[tokio::test]
+async fn an_image_of_a_prompt_that_cannot_be_read_fails_the_attempt_before_any_request() {
+    for way in WAYS {
+        for role in [
+            PromptRole::DirectCommand,
+            PromptRole::Context,
+            PromptRole::Quote,
+        ] {
+            let pair = pair(way, Vec::new(), json!({})).await;
+            let ask = Ask {
+                context: vec![image(role, &"cd".repeat(32))],
+                ..Ask::default()
+            };
+            let failure = ask.send(&*pair.gateway).await.unwrap_err();
+            assert_eq!(failure.class, Class::not_found(), "{way:?}");
+            assert_eq!(failure.retry_after_ms, None);
+            assert!(pair.kit.recorded().is_empty(), "{way:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_response_with_no_text_and_no_call_is_returned_as_it_is() {
+    // Whether such a response is a failed attempt is the loop's to decide
+    // (AGENT-17).
+    let whole = |body: Value| {
+        Respond::Raw(RawReply {
+            status: 200,
+            content_type: "application/json".into(),
+            body: body.to_string(),
+        })
+    };
+    for way in WAYS {
+        let reply = match (way.format, way.stream) {
+            (WireFormat::ChatCompletions, false) => whole(json!({
+                "choices": [{ "index": 0, "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": null } }],
+                "usage": { "prompt_tokens": 9, "completion_tokens": 0 } })),
+            (WireFormat::ChatCompletions, true) => sse(&[
+                json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 9, "completion_tokens": 0 } }),
+                json!("[DONE]"),
+            ]),
+            (_, stream) => {
+                let response = json!({ "status": "completed", "output": [],
+                    "usage": { "input_tokens": 9, "output_tokens": 0 } });
+                if stream {
+                    sse(&[json!({ "type": "response.completed", "response": response })])
+                } else {
+                    whole(response)
+                }
+            }
+        };
+        let pair = pair(way, vec![reply], json!({})).await;
+        let response = Ask::default().send(&*pair.gateway).await.unwrap();
+        assert_eq!(response.text, None, "{way:?}");
+        assert!(response.calls.is_empty());
+        assert_eq!(response.native_evidence, None);
+        assert_eq!(response.usage.unwrap().tokens.input, Some(9), "{way:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_sources_a_chat_response_cites_are_evidence() {
+    let cited = json!([{ "type": "url_citation", "url_citation": {
+        "start_index": 0, "end_index": 6,
+        "url": "https://example.com/forecast", "title": "Forecast" } }]);
+    let replies = [
+        Respond::Raw(RawReply {
+            status: 200,
+            content_type: "application/json".into(),
+            body: json!({ "choices": [{ "index": 0, "finish_reason": "stop",
+                "message": { "role": "assistant", "content": "Sunny.",
+                    "annotations": cited } }] })
+            .to_string(),
+        }),
+        sse(&[
+            json!({ "choices": [{ "index": 0, "delta": { "content": "Sunny." } }] }),
+            json!({ "choices": [{ "index": 0, "delta": { "annotations": cited },
+                "finish_reason": "stop" }] }),
+            json!("[DONE]"),
+        ]),
+    ];
+    for (way, reply) in WAYS[2..4].iter().zip(replies) {
+        let pair = pair(*way, vec![reply], json!({})).await;
+        let response = Ask::default().send(&*pair.gateway).await.unwrap();
+        assert_eq!(response.text.as_deref(), Some("Sunny."));
+        assert_eq!(
+            response.native_evidence,
+            Some(json!({ "search_calls": [], "sources": [
+                { "url": "https://example.com/forecast", "title": "Forecast" }] })),
+            "{way:?}"
+        );
+        assert_eq!(response.continuation, None);
+    }
+}
+
+#[tokio::test]
 async fn an_attachment_that_cannot_be_read_fails_the_attempt_before_any_request() {
     let pair = pair(WAYS[0], Vec::new(), json!({})).await;
     let mut ask = Ask::default();
@@ -1060,12 +1213,14 @@ async fn reasoning_and_a_search_the_service_ran_go_back_with_the_next_request() 
             .expect("the response has items to send back");
         assert_eq!(continuation["format"], format.name());
         assert_eq!(continuation["model"], MODEL);
-        // The search's sources are kept with the search, in the
-        // continuation, which the raw record holds.
-        assert!(
-            continuation
-                .to_string()
-                .contains("https://example.com/weather")
+        // The search and the source the text cites are evidence for a
+        // reader, apart from the continuation.
+        assert_eq!(
+            response.native_evidence,
+            Some(json!({
+                "search_calls": [output[1]],
+                "sources": [{ "url": "https://example.com/forecast", "title": "Forecast" }],
+            }))
         );
 
         ask.context.push(said(&response, &["call-x"]));
@@ -1141,18 +1296,20 @@ fn naming(way: Way, model: &str) -> Respond {
     let (content_type, body) = match (way.format, way.stream) {
         (WireFormat::ChatCompletions, false) => (
             "application/json",
-            json!({ "model": model, "choices": [{ "index": 0, "finish_reason": "stop",
+            json!({ "model": model, "usage": { "prompt_tokens": 1 },
+                "choices": [{ "index": 0, "finish_reason": "stop",
                 "message": { "role": "assistant", "content": "Done." } }] })
             .to_string(),
         ),
         (WireFormat::ChatCompletions, true) => events(&[
             json!({ "model": model, "choices": [{ "index": 0, "delta": { "content": "Done." } }] }),
-            json!({ "model": model, "choices": [{ "index": 0, "delta": {},
-                "finish_reason": "stop" }] }),
+            json!({ "model": model, "usage": { "prompt_tokens": 1 },
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] }),
             json!("[DONE]"),
         ]),
         (_, stream) => {
-            let response = json!({ "status": "completed", "model": model, "output": [
+            let response = json!({ "status": "completed", "model": model,
+                "usage": { "input_tokens": 1 }, "output": [
                 { "type": "message", "role": "assistant",
                   "content": [{ "type": "output_text", "text": "Done." }] }] });
             if stream {
@@ -1176,22 +1333,18 @@ async fn a_response_that_names_a_more_specific_model_is_the_selected_models() {
         let replies = vec![naming(way, &dated), naming(way, MODEL), message("Next.")];
         let pair = pair(way, replies, json!({})).await;
         // The service names a dated variant of the selected model. The
-        // response is accepted, and the name it reported is kept.
+        // response is accepted, and the name it reported is the response's
+        // model, apart from what goes back to the service.
         let first = Ask::default().send(&*pair.gateway).await.unwrap();
         assert_eq!(first.text.as_deref(), Some("Done."), "{way:?}");
-        assert_eq!(
-            first.continuation,
-            Some(json!({
-                "format": way.format.name(),
-                "model": MODEL,
-                "reported_model": dated,
-            })),
-            "{way:?}"
-        );
-        // A service that repeats the selected name adds nothing to keep.
+        assert_eq!(first.model.as_deref(), Some(dated.as_str()), "{way:?}");
+        assert_eq!(first.continuation, None, "{way:?}");
+        let usage = first.usage.as_ref().unwrap();
+        assert_eq!(usage.model, MODEL);
+        assert_eq!(usage.observed_model.as_deref(), Some(dated.as_str()));
         let same = Ask::default().send(&*pair.gateway).await.unwrap();
         assert_eq!(same.text.as_deref(), Some("Done."));
-        assert_eq!(same.continuation, None, "{way:?}");
+        assert_eq!(same.model.as_deref(), Some(MODEL), "{way:?}");
 
         // The next request holds the response as the model's own message.
         let mut ask = Ask::default();
@@ -1352,7 +1505,7 @@ async fn the_adapter_and_the_format_are_the_configurations_and_not_the_models_na
     let gateway = gateways.gateway(&chosen, None).unwrap();
     let support = gateway.support();
     assert_eq!(support.adapter, "openai-compatible");
-    assert_eq!(support.format, "chat-completions");
+    assert_eq!(support.format, WireFormat::ChatCompletions);
     assert_eq!(support.context_tokens, None);
     assert_eq!(support.credential.owner, "deployment");
     assert_eq!(support.credential.source, "environment:MODEL_KEY");

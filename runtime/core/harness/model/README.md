@@ -17,6 +17,7 @@ service's response back. It links `harness-loop` and `harness-records`, and
 | What the formats share when a context is written | `src/render.rs`      |
 | Failures and their retry classes (AGENT-17)      | `src/failure.rs`     |
 | Usage and cost estimates (AGENT-23)              | `src/usage.rs`       |
+| The evidence of a search a service ran           | `src/evidence.rs`    |
 | The credential file (RUN-21)                     | `src/credentials.rs` |
 | The Codex sign-in and its renewal                | `src/sign_in.rs`     |
 | Secrets and their removal from text              | `src/secret.rs`      |
@@ -143,8 +144,34 @@ sent again (AGENT-20). An attachment that cannot be read keeps the class of the
 fault that read it.
 
 A response that names a more specific model than the selected one, such as a
-dated variant, is the selected model's response. The name is kept in the
-response's continuation, under `reported_model`.
+dated variant, is the selected model's response. The response states the name in
+`model`, and its usage states it in `observed_model` beside the selected one
+(AGENT-20).
+
+A response with no text and no tool call is returned as a response. Whether it
+is a failed attempt is the loop's decision (AGENT-17).
+
+## Evidence of a search
+
+`native_evidence` holds what a search the service ran returned:
+`{"search_calls": [...], "sources": [{"url", "title"}]}`. The calls are the
+service's `web_search_call` items as it wrote them, and the sources are the
+public web addresses the response cites, each once. Calls and sources are each
+bounded to 128 KiB, and sources to 256. An item that does not fit is left out
+whole, and `omitted` counts those. The evidence goes to no request. What the
+service needs back is in the continuation.
+
+A chat completions response states its sources in the `annotations` of its
+message. That form follows the public description of the format, and no
+recording of a real response has checked it.
+
+## Images of a prompt
+
+An image of a prompt part is sent as the format's image part in a message of the
+user. A file cannot be written as a string inside an object, so an image of a
+quoted part follows an object of the adapter in the same message, whose note
+says that the files after it are quoted material (AGENT-20). An image that
+cannot be read fails the attempt before any request.
 
 ### A machine that sleeps
 
@@ -190,7 +217,7 @@ is one JSON object:
 | `path`     | The path the request goes to                                                                          |
 | `sent`     | The body of the request the adapter writes                                                            |
 | `response` | The status, the headers that matter, and the body as `json`, `events`, or `text`                      |
-| `expect`   | The text, calls, parts, counters, and failure the adapter reads                                       |
+| `expect`   | The text, calls, parts, counters, model, evidence, and failure the adapter reads                      |
 
 The test asks the adapter for `request`, serves `response` from a loopback
 address, and compares the body the adapter wrote with `sent` and what it read

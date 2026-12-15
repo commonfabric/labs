@@ -15,18 +15,18 @@ use harness_loop::{
     BoxFuture, Gateway, GatewayFailure, ModelRequest, ModelResponse, ModelSupport, NativeTool,
     Parts, Purpose,
 };
-use harness_records::{Attribution, CredentialBinding};
+use harness_records::{Attribution, CredentialBinding, WireFormat};
 use serde_json::Value;
 
 use crate::{
     chat,
-    config::{Adapter, Entry, ModelEntry, WireFormat},
+    config::{Adapter, Entry, Format, ModelEntry},
     credentials::{Bound, Contents, CredentialError, CredentialFile, Locked, Stored, StoredSignIn},
     failure::{self, Stated},
     http::{Client, Header, HttpError},
     recording::{Exchange, SHOWN_RESPONSE_HEADERS, Tap},
     render,
-    responses::{self, Dialect, FailedRead, Read},
+    responses::{self, Dialect, FailedRead, Read, ServiceReport},
     secret::{Redactor, Secret},
     sign_in::{ORIGINATOR, SignIn, SignInError},
     sse::Events,
@@ -61,10 +61,6 @@ impl Environment for ProcessEnvironment {
 
 /// The path of the request that asks a service to compact a context.
 const COMPACTION_PATH: &str = "/v1/responses/compact";
-
-/// The member of a continuation that holds the model the service says it
-/// used.
-const REPORTED_MODEL: &str = "reported_model";
 
 /// How much of a refusal's body is read to say why the request failed.
 const REFUSAL_BOUND: usize = 64 * 1024;
@@ -261,10 +257,13 @@ impl Held {
         let detail = refusal.detail.clone().unwrap_or_default();
         if self.unproven.tokens().get(&self.key()) == Some(sent) {
             return GatewayFailure {
-                detail: Some(format!(
-                    "{detail} The token came from a renewal of the sign-in, so the sign-in was \
-                     not renewed again."
-                )),
+                detail: Some(
+                    format!(
+                        "{detail} The token came from a renewal of the sign-in, so the sign-in \
+                         was not renewed again."
+                    )
+                    .into(),
+                ),
                 ..refusal
             };
         }
@@ -278,10 +277,13 @@ impl Held {
                 ..refusal
             },
             Err(renewal) => GatewayFailure {
-                detail: Some(format!(
-                    "{detail} After the refusal: {}",
-                    renewal.detail.as_deref().unwrap_or(&renewal.message)
-                )),
+                detail: Some(
+                    format!(
+                        "{detail} After the refusal: {}",
+                        renewal.detail.as_deref().unwrap_or(&renewal.message)
+                    )
+                    .into(),
+                ),
                 usage: refusal.usage,
                 ..renewal
             },
@@ -376,7 +378,7 @@ impl Reader {
 /// An attempt that failed, with what the response reported before it did.
 struct Failed {
     failure: GatewayFailure,
-    usage: Option<Value>,
+    reported: Box<ServiceReport>,
     status: Option<u16>,
 }
 
@@ -384,7 +386,7 @@ impl From<FailedRead> for Failed {
     fn from(failed: FailedRead) -> Self {
         Self {
             failure: failed.failure,
-            usage: failed.usage,
+            reported: failed.reported,
             status: None,
         }
     }
@@ -394,7 +396,7 @@ impl From<GatewayFailure> for Failed {
     fn from(failure: GatewayFailure) -> Self {
         Self {
             failure,
-            usage: None,
+            reported: Box::default(),
             status: None,
         }
     }
@@ -534,7 +536,10 @@ fn refusal(status: u16, reply: &crate::http::Reply, body: &[u8], wait: u64) -> F
     };
     Failed {
         failure,
-        usage: payload.and_then(|payload| payload.get("usage").cloned()),
+        reported: Box::new(ServiceReport {
+            model: payload.as_ref().and_then(responses::reported_model),
+            usage: payload.and_then(|payload| payload.get("usage").cloned()),
+        }),
         status: Some(status),
     }
 }
@@ -563,25 +568,6 @@ impl ModelGateway {
             .config
             .attribution
             .unwrap_or(self.entry.config.adapter == Adapter::OpenaiCompatible)
-    }
-
-    /// Keeps the model the service says it used, where that is another
-    /// name than the selected one, in the continuation of the response. A
-    /// service often names a more specific model than the request did, and
-    /// the response is the selected model's all the same (AGENT-20).
-    fn with_reported_model(
-        &self,
-        continuation: Option<Value>,
-        reported: Option<String>,
-    ) -> Option<Value> {
-        let Some(reported) = reported.filter(|reported| *reported != self.model_name) else {
-            return continuation;
-        };
-        let mut continuation = continuation.unwrap_or_else(
-            || serde_json::json!({ "format": self.format().name(), "model": self.model_name }),
-        );
-        continuation[REPORTED_MODEL] = reported.into();
-        Some(continuation)
     }
 
     /// The headers of a request, and the secrets they hold.
@@ -809,8 +795,9 @@ impl ModelGateway {
         let sent = secrets.first().cloned();
         *redactor = Redactor::new(secrets);
         let pricing = self.pricing();
-        let reported =
-            |usage: Option<&Value>| usage::read(format, usage, &self.model_name, pricing);
+        let reported = |usage: Option<&Value>, observed: Option<&str>| {
+            usage::read(format, usage, &self.model_name, observed, pricing)
+        };
         match self
             .exchange(
                 path,
@@ -826,11 +813,13 @@ impl ModelGateway {
                 if let (Credential::SignIn(held), Some(sent)) = (&self.credential, &sent) {
                     held.accepted(sent);
                 }
-                let reported = reported(read.usage.as_ref());
+                let reported = reported(read.usage.as_ref(), read.reported_model.as_deref());
                 Ok(ModelResponse {
                     text: read.text,
                     calls: read.calls,
-                    continuation: self.with_reported_model(read.continuation, read.reported_model),
+                    continuation: read.continuation,
+                    model: read.reported_model,
+                    native_evidence: read.evidence,
                     // The usage of a compaction is the cost of making it,
                     // and says nothing of the size of what replaced the
                     // context.
@@ -843,7 +832,9 @@ impl ModelGateway {
             }
             Err(failed) => {
                 let mut failure = failed.failure;
-                failure.usage = reported(failed.usage.as_ref()).map(|reported| reported.usage);
+                let service = failed.reported;
+                failure.usage = reported(service.usage.as_ref(), service.model.as_deref())
+                    .map(|reported| Box::new(reported.usage));
                 if let (Credential::SignIn(held), Some(sent)) = (&self.credential, &sent) {
                     match failed.status {
                         Some(401) => failure = held.refused(sent, failure, wait).await,
@@ -869,7 +860,7 @@ impl Gateway for ModelGateway {
         };
         ModelSupport {
             adapter: config.adapter.name().into(),
-            format: config.format.name().into(),
+            format: config.format,
             context_tokens: self.model.context_tokens,
             native_tools: self
                 .model
@@ -908,7 +899,7 @@ impl Gateway for ModelGateway {
             };
             result.map_err(|mut failure| {
                 failure.message = redactor.redact(&failure.message);
-                failure.detail = failure.detail.map(|detail| redactor.redact(&detail));
+                failure.detail = failure.detail.map(|detail| redactor.redact(&detail).into());
                 failure
             })
         })

@@ -8,11 +8,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use harness_loop::{ContextItem, GatewayFailure, ModelRequest, Parts, Purpose, RequestedCall};
-use harness_records::{CallId, PromptRole};
+use harness_records::{Attachment, CallId, PromptRole, WireFormat};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    config::{ModelEntry, WireFormat},
+    config::{Format, ModelEntry},
+    evidence::Evidence,
     failure::{self, Stated},
     render,
 };
@@ -147,6 +148,43 @@ impl<'a> Input<'a> {
         }
     }
 
+    /// A file as a part of a message or of an output.
+    fn file(&self, attachment: &Attachment) -> Result<Value, GatewayFailure> {
+        let url = render::data_url(attachment, self.request.attachments)?;
+        Ok(if render::is_image(attachment) {
+            json!({ "type": "input_image", "detail": "auto", "image_url": url })
+        } else {
+            json!({
+                "type": "input_file",
+                "filename": render::file_name(attachment),
+                "file_data": url,
+            })
+        })
+    }
+
+    /// Writes a part of a prompt as one message of the user.
+    fn prompt(
+        &mut self,
+        role: PromptRole,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> Result<(), GatewayFailure> {
+        let item = if !attachments.is_empty() {
+            let texts = render::before_files(role, text, attachments);
+            let mut parts: Vec<Value> = texts.into_iter().map(text_part).collect();
+            for attachment in attachments {
+                parts.push(self.file(attachment)?);
+            }
+            json!({ "role": "user", "content": parts })
+        } else if role == PromptRole::Quote {
+            user(render::quote(text))
+        } else {
+            user(text)
+        };
+        self.items.push(item);
+        Ok(())
+    }
+
     fn outcome(
         &mut self,
         call: &'a CallId,
@@ -165,16 +203,7 @@ impl<'a> Input<'a> {
         } else {
             let mut parts = vec![text_part(text)];
             for attachment in attachments {
-                let url = render::data_url(attachment, self.request.attachments)?;
-                parts.push(if render::is_image(attachment) {
-                    json!({ "type": "input_image", "detail": "auto", "image_url": url })
-                } else {
-                    json!({
-                        "type": "input_file",
-                        "filename": render::file_name(attachment),
-                        "file_data": url,
-                    })
-                });
+                parts.push(self.file(attachment)?);
             }
             Value::Array(parts)
         };
@@ -198,10 +227,10 @@ fn input(request: &ModelRequest<'_>, dialect: Dialect) -> Result<Vec<Value>, Gat
     for item in request.context {
         match item {
             ContextItem::Prompt {
-                role: PromptRole::Quote,
+                role,
                 text,
-            } => input.items.push(user(render::quote(text))),
-            ContextItem::Prompt { text, .. } => input.items.push(user(text.as_str())),
+                attachments,
+            } => input.prompt(*role, text, attachments)?,
             ContextItem::Summary { text } => input.items.push(user(render::summary(text))),
             ContextItem::Model {
                 text,
@@ -328,6 +357,8 @@ pub(crate) struct Read {
     /// The model the service says it used. A service often names a more
     /// specific one than the request did, such as a dated variant.
     pub(crate) reported_model: Option<String>,
+    /// What a search the service ran returned as evidence.
+    pub(crate) evidence: Option<Value>,
 }
 
 /// The model a response or an event of a stream names.
@@ -385,11 +416,16 @@ pub(crate) fn read_output(
     let mut calls = Vec::new();
     let mut kept = Vec::new();
     let mut carries = false;
+    let mut evidence = Evidence::default();
     let mut seen: BTreeMap<String, (String, String)> = BTreeMap::new();
     for item in items {
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
                 text.push_str(&message_text(item));
+                let parts = item.get("content").and_then(Value::as_array);
+                for part in parts.into_iter().flatten() {
+                    evidence.annotations(part.get("annotations"));
+                }
                 // A message that cites what a search of the service found
                 // is kept whole, so the sources stay with the text. Any
                 // other message is kept as its place among the items.
@@ -452,6 +488,7 @@ pub(crate) fn read_output(
             // A search the service ran is kept with what it reported of
             // it, and goes back in its place among the items.
             Some("web_search_call") => {
+                evidence.call(item);
                 kept.push(item.clone());
                 carries = true;
             }
@@ -470,6 +507,7 @@ pub(crate) fn read_output(
         }),
         usage: None,
         reported_model: None,
+        evidence: evidence.finish(),
     })
 }
 
@@ -526,7 +564,10 @@ pub(crate) fn read_whole(
         .cloned();
     let failed = |failure| FailedRead {
         failure,
-        usage: usage.clone(),
+        reported: Box::new(ServiceReport {
+            usage: usage.clone(),
+            model: reported_model(response),
+        }),
     };
     if !response.is_object() {
         return Err(failed(failure::unreadable(
@@ -551,14 +592,22 @@ pub(crate) fn read_whole(
 #[derive(Debug)]
 pub(crate) struct FailedRead {
     pub(crate) failure: GatewayFailure,
+    pub(crate) reported: Box<ServiceReport>,
+}
+
+/// What a service reported of an attempt that failed.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ServiceReport {
     pub(crate) usage: Option<Value>,
+    /// The model the service says it used.
+    pub(crate) model: Option<String>,
 }
 
 impl From<GatewayFailure> for FailedRead {
     fn from(failure: GatewayFailure) -> Self {
         Self {
             failure,
-            usage: None,
+            reported: Box::default(),
         }
     }
 }
@@ -722,9 +771,13 @@ impl Stream {
             .get("usage")
             .filter(|usage| usage.is_object())
             .cloned();
+        let reported_model = reported_model(&response);
         let failed = |failure| FailedRead {
             failure,
-            usage: usage.clone(),
+            reported: Box::new(ServiceReport {
+                usage: usage.clone(),
+                model: reported_model.clone(),
+            }),
         };
         // The last event's own output is the response where it holds any
         // item. A service that sends its items only as events leaves it
@@ -742,7 +795,7 @@ impl Stream {
         let output = settled(&response, wait).map_err(failed)?;
         let mut read = read_output(&output, self.dialect, model).map_err(failed)?;
         read.usage = usage.clone();
-        read.reported_model = reported_model(&response);
+        read.reported_model.clone_from(&reported_model);
         Ok(read)
     }
 }
@@ -756,7 +809,10 @@ pub(crate) fn read_compaction(response: &Value, model: &str) -> Result<Read, Fai
         .cloned();
     let failed = |what: &str| FailedRead {
         failure: failure::unreadable(what),
-        usage: usage.clone(),
+        reported: Box::new(ServiceReport {
+            usage: usage.clone(),
+            model: reported_model(response),
+        }),
     };
     let Some(output) = response.get("output").and_then(Value::as_array) else {
         return Err(failed("the compaction has no list of output items"));
@@ -781,5 +837,6 @@ pub(crate) fn read_compaction(response: &Value, model: &str) -> Result<Read, Fai
         })),
         usage,
         reported_model: reported_model(response),
+        evidence: None,
     })
 }

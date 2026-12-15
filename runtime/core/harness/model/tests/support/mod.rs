@@ -20,7 +20,8 @@ use harness_loop::{
     ModelRequest, ModelResponse, OfferedTool, Parts, Purpose,
 };
 use harness_model::{
-    Configuration, CredentialFile, Environment, Exchange, ModelGateways, Tap, WireFormat,
+    Configuration, CredentialFile, Environment, Exchange, Format as _, ModelGateways, Tap,
+    WireFormat,
 };
 use harness_records::{
     AttemptId, Attribution, Boundary, CallId, Class, Digest, Disposition, ModelChoice, PromptRole,
@@ -230,6 +231,7 @@ pub fn command(text: &str) -> ContextItem {
     ContextItem::Prompt {
         role: PromptRole::DirectCommand,
         text: text.into(),
+        attachments: Vec::new(),
     }
 }
 
@@ -237,6 +239,20 @@ pub fn prompt(role: PromptRole, text: &str) -> ContextItem {
     ContextItem::Prompt {
         role,
         text: text.into(),
+        attachments: Vec::new(),
+    }
+}
+
+/// A part of a prompt that is an image, as the loop passes it.
+pub fn image(role: PromptRole, digest: &str) -> ContextItem {
+    ContextItem::Prompt {
+        role,
+        text: String::new(),
+        attachments: vec![harness_records::Attachment {
+            digest: Digest::new(digest).unwrap(),
+            media_type: "image/png".into(),
+            bytes: 19,
+        }],
     }
 }
 

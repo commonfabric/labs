@@ -17,7 +17,7 @@ use std::{
 
 use harness_loop::{Gateways, Purpose};
 use harness_model::{
-    WireFormat,
+    Format as _, WireFormat,
     recording::{Expected, Origin, Recording},
 };
 use serde_json::{Value, json};

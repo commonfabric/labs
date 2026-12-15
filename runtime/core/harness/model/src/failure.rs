@@ -156,7 +156,7 @@ pub(crate) fn fails(message: impl Into<String>, detail: Option<String>) -> Gatew
     GatewayFailure {
         class: Class::gateway(),
         message: message.into(),
-        detail,
+        detail: detail.map(Into::into),
         retry_after_ms: None,
         usage: None,
     }
@@ -263,7 +263,7 @@ pub(crate) fn of_fault(fault: Fault) -> GatewayFailure {
     GatewayFailure {
         class: fault.class,
         message: fault.message,
-        detail: fault.detail,
+        detail: fault.detail.map(Into::into),
         retry_after_ms: None,
         usage: None,
     }

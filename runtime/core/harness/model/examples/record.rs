@@ -33,7 +33,7 @@ mod record {
 
     use harness_loop::{Attachments, Canceled, Fault, Gateways, ModelRequest, Parts, Purpose};
     use harness_model::{
-        Configuration, CredentialFile, Exchange, ModelGateways, ProcessEnvironment, Tap,
+        Configuration, CredentialFile, Exchange, Format, ModelGateways, ProcessEnvironment, Tap,
         recording::{Expected, Origin, RecordedResponse, Recording},
     };
     use harness_records::{AttemptId, Boundary, Class, Digest, RunId, SessionId};
@@ -113,12 +113,12 @@ mod record {
             .gateway(&request.model, arguments.get("owner").map(String::as_str))
             .map_err(|fault| fault.message)?;
         let support = gateway.support();
-        if support.format != recording.format.name() {
+        if support.format != recording.format {
             return Err(format!(
                 "the recording is of the format `{}` and the gateway `{}` speaks `{}`",
                 recording.format.name(),
                 request.model.gateway,
-                support.format
+                support.format.name()
             ));
         }
 

@@ -135,7 +135,7 @@ pub struct Tokens {
 /// The listener is bound to the loopback address alone, on the port the
 /// sign-in chose, so no other machine can reach it. It reads one path, and
 /// takes a code only from a request that carries the state this sign-in
-/// started with (AGENT-22).
+/// started with.
 pub struct Authorization {
     /// The address of the page a person signs in on.
     pub url: String,

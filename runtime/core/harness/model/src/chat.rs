@@ -4,14 +4,15 @@
 use std::collections::{BTreeMap, HashMap};
 
 use harness_loop::{ContextItem, GatewayFailure, ModelRequest, Parts, Purpose, RequestedCall};
-use harness_records::{CallId, PromptRole};
+use harness_records::{Attachment, CallId, PromptRole, WireFormat};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    config::{ModelEntry, WireFormat},
+    config::{Format, ModelEntry},
+    evidence::Evidence,
     failure::{self, Stated},
     render,
-    responses::{self, FailedRead, Read},
+    responses::{self, FailedRead, Read, ServiceReport},
 };
 
 /// The controls a profile may state for this format.
@@ -28,6 +29,43 @@ fn continuation_of<'a>(continuation: Option<&'a Value>, model: &str) -> &'a [Val
         })
         .and_then(|continuation| continuation.get("calls")?.as_array())
         .map_or(&[], Vec::as_slice)
+}
+
+/// A file as a part of a message.
+fn file(request: &ModelRequest<'_>, attachment: &Attachment) -> Result<Value, GatewayFailure> {
+    let url = render::data_url(attachment, request.attachments)?;
+    Ok(if render::is_image(attachment) {
+        json!({ "type": "image_url", "image_url": { "url": url } })
+    } else {
+        json!({ "type": "file", "file": {
+            "filename": render::file_name(attachment),
+            "file_data": url,
+        } })
+    })
+}
+
+/// The content of a part of a prompt, which is one message of the user.
+fn prompt(
+    request: &ModelRequest<'_>,
+    role: PromptRole,
+    text: &str,
+    attachments: &[Attachment],
+) -> Result<Value, GatewayFailure> {
+    if attachments.is_empty() {
+        return Ok(if role == PromptRole::Quote {
+            render::quote(text).into()
+        } else {
+            text.into()
+        });
+    }
+    let mut parts: Vec<Value> = render::before_files(role, text, attachments)
+        .into_iter()
+        .map(|text| json!({ "type": "text", "text": text }))
+        .collect();
+    for attachment in attachments {
+        parts.push(file(request, attachment)?);
+    }
+    Ok(parts.into())
 }
 
 /// The `messages` of a request: the instructions and the context.
@@ -47,10 +85,13 @@ fn messages(request: &ModelRequest<'_>) -> Result<Vec<Value>, GatewayFailure> {
         }
         match item {
             ContextItem::Prompt {
-                role: PromptRole::Quote,
+                role,
                 text,
-            } => messages.push(user(render::quote(text))),
-            ContextItem::Prompt { text, .. } => messages.push(user(text.clone())),
+                attachments,
+            } => messages.push(json!({
+                "role": "user",
+                "content": prompt(request, *role, text, attachments)?,
+            })),
             ContextItem::Summary { text } => messages.push(user(render::summary(text))),
             ContextItem::Model {
                 text,
@@ -112,15 +153,7 @@ fn messages(request: &ModelRequest<'_>) -> Result<Vec<Value>, GatewayFailure> {
                     }));
                 }
                 for attachment in attachments {
-                    let url = render::data_url(attachment, request.attachments)?;
-                    attached.push(if render::is_image(attachment) {
-                        json!({ "type": "image_url", "image_url": { "url": url } })
-                    } else {
-                        json!({ "type": "file", "file": {
-                            "filename": render::file_name(attachment),
-                            "file_data": url,
-                        } })
-                    });
+                    attached.push(file(request, attachment)?);
                 }
             }
         }
@@ -207,6 +240,7 @@ fn finish(
     model: &str,
     usage: Option<Value>,
     reported_model: Option<String>,
+    evidence: Evidence,
 ) -> Result<Read, GatewayFailure> {
     let mut requested = Vec::new();
     let mut stated = Vec::new();
@@ -240,6 +274,7 @@ fn finish(
         calls: requested,
         usage,
         reported_model,
+        evidence: evidence.finish(),
     })
 }
 
@@ -263,7 +298,10 @@ pub(crate) fn read_whole(response: &Value, model: &str, wait: u64) -> Result<Rea
         .cloned();
     let failed = |failure| FailedRead {
         failure,
-        usage: usage.clone(),
+        reported: Box::new(ServiceReport {
+            usage: usage.clone(),
+            model: responses::reported_model(response),
+        }),
     };
     let message = response.pointer("/choices/0/message");
     let Some(message) = message.filter(|message| message.is_object()) else {
@@ -282,6 +320,8 @@ pub(crate) fn read_whole(response: &Value, model: &str, wait: u64) -> Result<Rea
     if let Some(refusal) = message.get("refusal").and_then(Value::as_str) {
         text.push_str(refusal);
     }
+    let mut evidence = Evidence::default();
+    evidence.annotations(message.get("annotations"));
     let made = message.get("tool_calls").and_then(Value::as_array);
     let calls = made
         .into_iter()
@@ -301,6 +341,7 @@ pub(crate) fn read_whole(response: &Value, model: &str, wait: u64) -> Result<Rea
         model,
         usage.clone(),
         responses::reported_model(response),
+        evidence,
     )
     .map_err(failed)
 }
@@ -314,6 +355,7 @@ pub(crate) struct Stream {
     reason: Option<String>,
     /// The model the chunks name.
     reported_model: Option<String>,
+    evidence: Evidence,
     done: bool,
 }
 
@@ -353,7 +395,10 @@ impl Stream {
             return match chunk.get("error").and_then(Stated::of) {
                 Some(stated) => Err(FailedRead {
                     failure: failure::stated(&stated, wait),
-                    usage: self.usage.clone(),
+                    reported: Box::new(ServiceReport {
+                        usage: self.usage.clone(),
+                        model: self.reported_model.clone(),
+                    }),
                 }),
                 // The chunk that reports the usage has no choice.
                 None => Ok(()),
@@ -365,6 +410,7 @@ impl Stream {
         let Some(delta) = choice.get("delta") else {
             return Ok(());
         };
+        self.evidence.annotations(delta.get("annotations"));
         for name in ["content", "refusal"] {
             let written = content_text(delta.get(name));
             if !written.is_empty() {
@@ -395,10 +441,13 @@ impl Stream {
 
     /// What the stream held, once its last event has arrived.
     pub(crate) fn finish(self, model: &str, wait: u64) -> Result<Read, FailedRead> {
-        let usage = self.usage;
+        let (usage, reported_model) = (self.usage, self.reported_model);
         let failed = |failure| FailedRead {
             failure,
-            usage: usage.clone(),
+            reported: Box::new(ServiceReport {
+                usage: usage.clone(),
+                model: reported_model.clone(),
+            }),
         };
         if !self.done {
             return Err(failed(failure::cut_short(
@@ -414,7 +463,8 @@ impl Stream {
             self.calls.into_values().collect(),
             model,
             usage.clone(),
-            self.reported_model,
+            reported_model.clone(),
+            self.evidence,
         )
         .map_err(failed)
     }

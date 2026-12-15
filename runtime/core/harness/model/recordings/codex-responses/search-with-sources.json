@@ -133,6 +133,25 @@
   },
   "expect": {
     "text": "A sourced answer.",
+    "native_evidence": {
+      "search_calls": [
+        {
+          "action": {
+            "query": "synthetic public source",
+            "type": "search"
+          },
+          "id": "ws_one",
+          "status": "completed",
+          "type": "web_search_call"
+        }
+      ],
+      "sources": [
+        {
+          "title": "Example source",
+          "url": "https://example.test/source"
+        }
+      ]
+    },
     "continuation": true
   }
 }

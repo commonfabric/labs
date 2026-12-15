@@ -170,6 +170,7 @@
       "input": 30,
       "output": 12
     },
+    "model": "gemini-3.5-flash",
     "context_tokens": 42,
     "continuation": true
   }

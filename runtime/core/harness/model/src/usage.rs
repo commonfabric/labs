@@ -7,10 +7,10 @@
 //! how the service counts cached tokens, and the record keeps the counters
 //! as they were reported.
 
-use harness_records::{CostEstimate, Money, TokenCounts, Usage};
+use harness_records::{CostEstimate, CostGap, Money, TokenCounts, Usage, WireFormat};
 use serde_json::Value;
 
-use crate::config::{CacheCounters, PriceTable, WireFormat};
+use crate::config::{CacheCounters, PriceTable};
 
 /// What a response reports of its use.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,19 +37,37 @@ pub(crate) struct Pricing<'a> {
     pub(crate) cache_counters: CacheCounters,
 }
 
-/// The estimate of a cost from a price table, where the table prices the
-/// model and the service reported every counter the estimate needs.
-fn estimate(pricing: Pricing<'_>, model: &str, tokens: &TokenCounts) -> Option<CostEstimate> {
-    let table = pricing.table?;
-    let prices = table.models.get(model)?;
-    let (input, output) = (tokens.input?, tokens.output?);
-    let (read, write) = (tokens.cache_read?, tokens.cache_write?);
-    let (uncached, all_input) = match pricing.cache_counters {
+/// The estimate of a cost from a price table, or why there is none
+/// (AH-USAGE-4). An estimate needs a price for the model and each of the
+/// four counters it is made from. `unusable` says that the service wrote
+/// one of them as something other than a count.
+fn estimate(
+    table: &PriceTable,
+    cache_counters: CacheCounters,
+    model: &str,
+    tokens: &TokenCounts,
+    unusable: bool,
+) -> Result<CostEstimate, CostGap> {
+    let prices = table.models.get(model).ok_or(CostGap::UnsupportedPricing)?;
+    if unusable {
+        return Err(CostGap::InvalidCounters);
+    }
+    let stated = |counter: Option<u64>| counter.ok_or(CostGap::MissingDetail);
+    let (input, output) = (stated(tokens.input)?, stated(tokens.output)?);
+    let (read, write) = (stated(tokens.cache_read)?, stated(tokens.cache_write)?);
+    let split = match cache_counters {
         // Counters that claim more cached tokens than input tokens
         // contradict each other, and no estimate is made from them.
-        CacheCounters::WithinInput => (input.checked_sub(read)?.checked_sub(write)?, input),
-        CacheCounters::BesideInput => (input, input.checked_add(read)?.checked_add(write)?),
+        CacheCounters::WithinInput => input
+            .checked_sub(read)
+            .and_then(|rest| rest.checked_sub(write))
+            .map(|uncached| (uncached, input)),
+        CacheCounters::BesideInput => input
+            .checked_add(read)
+            .and_then(|sum| sum.checked_add(write))
+            .map(|all| (input, all)),
     };
+    let (uncached, all_input) = split.ok_or(CostGap::InvalidCounters)?;
     let (input_multiplier, output_multiplier) = match &prices.long_context {
         Some(long) if all_input > long.above_input_tokens => {
             (long.input_multiplier, long.output_multiplier)
@@ -65,7 +83,10 @@ fn estimate(pricing: Pricing<'_>, model: &str, tokens: &TokenCounts) -> Option<C
             + priced(write, prices.cache_write))
         + output_multiplier * priced(output, prices.output))
         / 1_000_000.0;
-    amount.is_finite().then(|| CostEstimate {
+    if !amount.is_finite() {
+        return Err(CostGap::InvalidCounters);
+    }
+    Ok(CostEstimate {
         amount,
         currency: table.currency.clone(),
         price_table: table.name.clone(),
@@ -74,11 +95,13 @@ fn estimate(pricing: Pricing<'_>, model: &str, tokens: &TokenCounts) -> Option<C
 }
 
 /// Reads the `usage` member of a response. `model` is the model the request
-/// selected. A response with no usage object reports nothing.
+/// selected, which the estimate is priced by, and `observed` the one the
+/// service says it used. A response with no usage object reports nothing.
 pub(crate) fn read(
     format: WireFormat,
     usage: Option<&Value>,
     model: &str,
+    observed: Option<&str>,
     pricing: Pricing<'_>,
 ) -> Option<Reported> {
     let usage = usage?.as_object()?;
@@ -127,13 +150,38 @@ pub(crate) fn read(
             .checked_add(tokens.output?)?
             .checked_add(beside)
     });
-    let estimated_cost = estimate(pricing, model, &tokens);
+    let written = |value: Option<&Value>| value.is_some_and(|value| !value.is_null());
+    let cached = |name: &str| {
+        usage
+            .get(input_details)
+            .and_then(|details| details.get(name))
+    };
+    let unusable = [
+        (usage.get(input), tokens.input),
+        (usage.get(output), tokens.output),
+        (cached("cached_tokens"), tokens.cache_read),
+        (cached("cache_write_tokens"), tokens.cache_write),
+    ]
+    .into_iter()
+    .any(|(value, counted)| written(value) && counted.is_none());
+    let estimated = pricing
+        .table
+        .map(|table| estimate(table, pricing.cache_counters, model, &tokens, unusable));
+    let (estimated_cost, estimate_gap) = match estimated {
+        Some(Ok(estimate)) => (Some(estimate), None),
+        Some(Err(gap)) => (None, Some(gap)),
+        // With no price table there is nothing to estimate with, and no
+        // gap to explain.
+        None => (None, None),
+    };
     Some(Reported {
         usage: Usage {
             model: model.to_owned(),
+            observed_model: observed.map(str::to_owned),
             tokens,
             reported_cost,
             estimated_cost,
+            estimate_gap,
         },
         context_tokens,
     })
@@ -175,6 +223,7 @@ mod tests {
                 "output_tokens_details": { "reasoning_tokens": 7 },
             })),
             "example-large",
+            None,
             NONE,
         )
         .unwrap();
@@ -202,6 +251,7 @@ mod tests {
                 "completion_tokens_details": { "reasoning_tokens": 7 },
             })),
             "example-large",
+            None,
             NONE,
         )
         .unwrap();
@@ -223,7 +273,7 @@ mod tests {
         for name in ["input_tokens", "output_tokens"] {
             let mut usage = json!({ "input_tokens": 5, "output_tokens": 3 });
             usage.as_object_mut().unwrap().remove(name);
-            let reported = read(WireFormat::Responses, Some(&usage), "m", NONE).unwrap();
+            let reported = read(WireFormat::Responses, Some(&usage), "m", None, NONE).unwrap();
             let tokens = &reported.usage.tokens;
             assert_eq!(tokens.input.is_none(), name == "input_tokens");
             assert_eq!(tokens.output.is_none(), name == "output_tokens");
@@ -246,6 +296,7 @@ mod tests {
                 "output_tokens_details": { "reasoning_tokens": 3.0 },
             })),
             "m",
+            None,
             NONE,
         )
         .unwrap();
@@ -260,13 +311,13 @@ mod tests {
 
     #[test]
     fn a_response_with_no_usage_object_reports_nothing() {
-        assert_eq!(read(WireFormat::Responses, None, "m", NONE), None);
+        assert_eq!(read(WireFormat::Responses, None, "m", None, NONE), None);
         assert_eq!(
-            read(WireFormat::Responses, Some(&json!(null)), "m", NONE),
+            read(WireFormat::Responses, Some(&json!(null)), "m", None, NONE),
             None
         );
         assert_eq!(
-            read(WireFormat::Responses, Some(&json!(12)), "m", NONE),
+            read(WireFormat::Responses, Some(&json!(12)), "m", None, NONE),
             None
         );
     }
@@ -280,6 +331,7 @@ mod tests {
                 "input_tokens_details": { "cached_tokens": 60, "cache_write_tokens": 10 },
             })),
             "m",
+            None,
             NONE,
         )
         .unwrap();
@@ -298,6 +350,7 @@ mod tests {
                 "input_tokens_details": { "cached_tokens": 60, "cache_write_tokens": 10 },
             })),
             "example-large",
+            None,
             Pricing {
                 table: Some(&table),
                 cache_counters: CacheCounters::WithinInput,
@@ -322,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn no_estimate_is_made_without_every_counter_it_needs() {
+    fn a_missing_estimate_states_why() {
         let table = table();
         let pricing = Pricing {
             table: Some(&table),
@@ -332,14 +385,18 @@ mod tests {
             "input_tokens": 100, "output_tokens": 20,
             "input_tokens_details": { "cached_tokens": 60, "cache_write_tokens": 10 },
         });
-        let estimated = |usage: &Value, model: &str| {
-            read(WireFormat::Responses, Some(usage), model, pricing)
+        let gap = |usage: &Value, model: &str| {
+            let usage = read(WireFormat::Responses, Some(usage), model, None, pricing)
                 .unwrap()
-                .usage
-                .estimated_cost
+                .usage;
+            assert_eq!(usage.estimated_cost.is_none(), usage.estimate_gap.is_some());
+            usage.estimate_gap
         };
-        assert!(estimated(&whole, "example-large").is_some());
-        assert!(estimated(&whole, "example-small").is_none());
+        assert_eq!(gap(&whole, "example-large"), None);
+        assert_eq!(
+            gap(&whole, "example-small"),
+            Some(CostGap::UnsupportedPricing)
+        );
         for pointer in [
             "/input_tokens",
             "/output_tokens",
@@ -348,11 +405,47 @@ mod tests {
         ] {
             let mut usage = whole.clone();
             *usage.pointer_mut(pointer).unwrap() = Value::Null;
-            assert!(estimated(&usage, "example-large").is_none(), "{pointer}");
+            assert_eq!(
+                gap(&usage, "example-large"),
+                Some(CostGap::MissingDetail),
+                "{pointer}"
+            );
+            *usage.pointer_mut(pointer).unwrap() = json!(-1);
+            assert_eq!(
+                gap(&usage, "example-large"),
+                Some(CostGap::InvalidCounters),
+                "{pointer}"
+            );
         }
         let mut contradictory = whole.clone();
         contradictory["input_tokens_details"]["cached_tokens"] = json!(95);
-        assert!(estimated(&contradictory, "example-large").is_none());
+        assert_eq!(
+            gap(&contradictory, "example-large"),
+            Some(CostGap::InvalidCounters)
+        );
+        // With no price table there is nothing to estimate with.
+        let usage = read(WireFormat::Responses, Some(&whole), "m", None, NONE)
+            .unwrap()
+            .usage;
+        assert_eq!((usage.estimated_cost, usage.estimate_gap), (None, None));
+    }
+
+    #[test]
+    fn the_selected_and_the_observed_model_are_both_kept() {
+        let usage = read(
+            WireFormat::Responses,
+            Some(&json!({ "input_tokens": 1 })),
+            "example-large",
+            Some("example-large-2026-11-20"),
+            NONE,
+        )
+        .unwrap()
+        .usage;
+        assert_eq!(usage.model, "example-large");
+        assert_eq!(
+            usage.observed_model.as_deref(),
+            Some("example-large-2026-11-20")
+        );
     }
 
     #[test]
@@ -365,6 +458,7 @@ mod tests {
                 "input_tokens_details": { "cached_tokens": 0, "cache_write_tokens": 0 },
             })),
             "example-large",
+            None,
             Pricing {
                 table: Some(&table),
                 cache_counters: CacheCounters::WithinInput,
@@ -386,6 +480,7 @@ mod tests {
                 "input_tokens_details": { "cached_tokens": 60, "cache_write_tokens": 10 },
             })),
             "example-large",
+            None,
             Pricing {
                 table: Some(&table),
                 cache_counters: CacheCounters::BesideInput,

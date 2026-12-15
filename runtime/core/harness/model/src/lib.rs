@@ -16,23 +16,19 @@
 //! next request rides in the response's continuation.
 //!
 //! A credential is sent only to the address its entry of the configuration
-//! states, over a connection that follows no redirect, and reaches no
-//! failure, no `Debug` output, and no record (RUN-21).
+//! states, over a connection that follows no redirect (AGENT-22), and
+//! reaches no failure, no `Debug` output, and no record (RUN-21).
 //!
 //! The harness crates are for the machine a harness runs on. On
 //! WebAssembly this crate is empty.
 
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
-#![allow(
-    clippy::result_large_err,
-    reason = "the failure of an attempt is the loop's `GatewayFailure`, which the gateway trait \
-              returns by value, so the functions that build one return it the same way"
-)]
 
 mod chat;
 pub mod config;
 mod credentials;
+mod evidence;
 mod failure;
 mod gateway;
 mod gateways;
@@ -45,14 +41,16 @@ pub mod sign_in;
 mod sse;
 mod usage;
 
+pub use config::Format;
 pub use config::{
     Adapter, Bounds, CacheCounters, Configuration, CredentialSource, GatewayEntry, LongContext,
-    ModelEntry, NativeToolEntry, PriceTable, Prices, SignInEntry, WireFormat,
+    ModelEntry, NativeToolEntry, PriceTable, Prices, SignInEntry,
 };
 pub use credentials::CredentialFile;
 pub use failure::OUTPUT_LIMIT;
 pub use gateway::{Environment, ProcessEnvironment};
 pub use gateways::{CredentialState, ModelGateways};
+pub use harness_records::WireFormat;
 pub use recording::{Exchange, Tap};
 pub use secret::Secret;
 pub use sign_in::{Authorization, DeviceCode, DevicePoll, SignIn, SignInError, Tokens};

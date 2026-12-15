@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use harness_records::Label;
+use harness_records::{Label, WireFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -45,21 +45,18 @@ impl Adapter {
     }
 }
 
-/// A wire format of a model service (AGENT-21).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WireFormat {
-    /// The OpenAI Responses format, at `POST /v1/responses`.
-    Responses,
-    /// The chat completions format, at `POST /v1/chat/completions`.
-    ChatCompletions,
-    /// The Codex Responses stream, at `POST /backend-api/codex/responses`.
-    CodexResponses,
+/// What this crate knows of a wire format.
+pub trait Format {
+    /// The format's name, as the configuration and a snapshot write it.
+    fn name(self) -> &'static str;
+
+    /// The path a request of this format is sent to, under the gateway's
+    /// address.
+    fn path(self) -> &'static str;
 }
 
-impl WireFormat {
-    /// The format's name, as the configuration and a snapshot write it.
-    pub fn name(self) -> &'static str {
+impl Format for WireFormat {
+    fn name(self) -> &'static str {
         match self {
             Self::Responses => "responses",
             Self::ChatCompletions => "chat-completions",
@@ -67,9 +64,7 @@ impl WireFormat {
         }
     }
 
-    /// The path a request of this format is sent to, under the gateway's
-    /// address.
-    pub fn path(self) -> &'static str {
+    fn path(self) -> &'static str {
         match self {
             Self::Responses => "/v1/responses",
             Self::ChatCompletions => "/v1/chat/completions",
@@ -500,6 +495,15 @@ mod tests {
         assert_eq!(configuration.gateways.len(), 2);
         for (name, entry) in &configuration.gateways {
             entry.checked(name).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_formats_name_is_the_one_the_records_write() {
+        for adapter in Adapter::ALL {
+            for format in adapter.formats() {
+                assert_eq!(serde_json::to_value(format).unwrap(), format.name());
+            }
         }
     }
 

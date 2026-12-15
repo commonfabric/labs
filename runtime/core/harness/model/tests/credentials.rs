@@ -216,14 +216,14 @@ async fn a_sign_in_in_a_browser_ends_with_tokens_in_the_credential_file() {
     let gateway = gateways.gateway(&model(), None).unwrap();
     let support = gateway.support();
     assert_eq!(support.adapter, "codex");
-    assert_eq!(support.format, "codex-responses");
+    assert_eq!(support.format, WireFormat::CodexResponses);
     assert_eq!(support.credential.owner, "alice");
-    assert!(
-        support
-            .credential
-            .source
-            .starts_with("credential-file:account-")
-    );
+    // The account is in the binding as a mark of it, and the source names
+    // only the file.
+    assert_eq!(support.credential.source, "credential-file");
+    let mark = support.credential.account.clone().unwrap();
+    assert_eq!(mark.len(), 12);
+    assert!(mark.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let secrets = secrets_of(home.path());
     for secret in &secrets {
         assert!(!format!("{support:?}").contains(secret.as_str()));
@@ -901,7 +901,8 @@ async fn a_session_does_not_move_to_another_account_or_another_address() {
         .support()
         .credential;
     assert_eq!(rebound.owner, binding.owner);
-    assert_ne!(rebound.source, binding.source);
+    assert_eq!(rebound.source, binding.source);
+    assert_ne!(rebound.account, binding.account);
     assert!(signed.kit.recorded().is_empty());
 
     // The same credential file with an entry of the same name at another
@@ -965,6 +966,7 @@ async fn an_api_key_of_the_credential_file_is_its_owners_alone() {
     let support = gateway.support();
     assert_eq!(support.credential.owner, "alice");
     assert_eq!(support.credential.source, "credential-file");
+    assert_eq!(support.credential.account, None);
     Ask::default().send(&*gateway).await.unwrap();
     assert_eq!(requests.lock().unwrap()[0], Some(format!("Bearer {key}")));
     assert!(gateways.gateway(&model(), Some("bob")).is_err());

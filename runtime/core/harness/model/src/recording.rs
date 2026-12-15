@@ -13,12 +13,11 @@ use harness_loop::{
     ContextCall, ContextItem, GatewayFailure, ModelResponse, OfferedTool, RequestedCall,
 };
 use harness_records::{
-    Attribution, CallId, ModelChoice, PromptRole, ShownOutcome, TokenCounts, ToolName,
+    Attribution, CallId, CostGap, ModelChoice, PromptRole, ShownOutcome, TokenCounts, ToolName,
+    WireFormat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-use crate::config::WireFormat;
 
 /// One request an adapter sent and the response it got, as a [`Tap`] sees
 /// them.
@@ -65,7 +64,7 @@ pub enum Origin {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum RecordedItem {
-    /// A part of a prompt.
+    /// A part of a prompt that is text.
     Prompt {
         /// The part's role.
         role: PromptRole,
@@ -195,6 +194,16 @@ pub struct Expected {
     /// The cost estimated from the price table of the recording's entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost: Option<f64>,
+    /// Why no cost was estimated, where the recording's entry has a price
+    /// table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_gap: Option<CostGap>,
+    /// The model the response says the service used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// What a search the service ran returned as evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_evidence: Option<Value>,
     /// The tokens the context held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
@@ -276,6 +285,7 @@ impl RecordedRequest {
                 RecordedItem::Prompt { role, text } => ContextItem::Prompt {
                     role: *role,
                     text: text.clone(),
+                    attachments: Vec::new(),
                 },
                 RecordedItem::Model {
                     text,
@@ -318,7 +328,7 @@ impl Expected {
     pub fn of(result: &Result<ModelResponse, GatewayFailure>, parts: &[String]) -> Self {
         let usage = match result {
             Ok(response) => response.usage.as_ref(),
-            Err(failure) => failure.usage.as_ref(),
+            Err(failure) => failure.usage.as_deref(),
         };
         let mut expected = Self {
             parts: parts.to_vec(),
@@ -329,6 +339,7 @@ impl Expected {
             estimated_cost: usage
                 .and_then(|usage| usage.estimated_cost.as_ref())
                 .map(|cost| cost.amount),
+            estimate_gap: usage.and_then(|usage| usage.estimate_gap),
             ..Self::default()
         };
         match result {
@@ -336,6 +347,10 @@ impl Expected {
                 expected.text.clone_from(&response.text);
                 expected.calls = response.calls.iter().map(RecordedCall::of).collect();
                 expected.context_tokens = response.context_tokens;
+                expected.model.clone_from(&response.model);
+                expected
+                    .native_evidence
+                    .clone_from(&response.native_evidence);
                 expected.continuation = response.continuation.is_some();
             }
             Err(failure) => {

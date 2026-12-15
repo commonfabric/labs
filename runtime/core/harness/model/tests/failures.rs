@@ -257,7 +257,7 @@ async fn a_failure_a_stream_states_is_retried_only_where_waiting_can_clear_it() 
     let lasting = json!({ "type": "error", "code": "invalid_prompt", "message": "No." });
     let failed = |code: &str| {
         json!({ "type": "response.failed", "response": {
-        "status": "failed", "error": { "code": code, "message": "The response failed." },
+        "status": "failed", "model": format!("{MODEL}-dated"), "error": { "code": code, "message": "The response failed." },
         "usage": { "input_tokens": 11, "output_tokens": 0 } } })
     };
     let cases = [
@@ -277,7 +277,10 @@ async fn a_failure_a_stream_states_is_retried_only_where_waiting_can_clear_it() 
         if event["type"] == "response.failed" {
             // A response that failed after it used tokens still reports
             // them.
-            assert_eq!(failure.usage.as_ref().unwrap().tokens.input, Some(11));
+            let usage = failure.usage.as_ref().unwrap();
+            assert_eq!(usage.tokens.input, Some(11));
+            assert_eq!(usage.model, MODEL);
+            assert_eq!(usage.observed_model, Some(format!("{MODEL}-dated")));
         }
     }
 
@@ -736,7 +739,7 @@ async fn no_text_of_a_failure_or_of_a_refused_configuration_holds_the_credential
             7 => vec![
                 stream_head(),
                 event(&json!({ "type": "response.failed", "response": {
-                "status": "failed", "error": { "code": key, "message": key } } })),
+                "status": "failed", "model": format!("{MODEL}-dated"), "error": { "code": key, "message": key } } })),
             ],
             8 => vec![
                 stream_head(),

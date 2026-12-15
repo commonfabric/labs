@@ -4,13 +4,13 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use harness_loop::{Fault, Gateway, Gateways};
-use harness_records::{Boundary, Class, CredentialBinding, ModelChoice};
+use harness_records::{Boundary, Class, CredentialBinding, ModelChoice, WireFormat};
 use sha2::{Digest as _, Sha256};
 use tokio_rustls::rustls::ClientConfig;
 
 use crate::{
     chat,
-    config::{Adapter, Configuration, CredentialSource, Entry, ModelEntry, WireFormat},
+    config::{Adapter, Configuration, CredentialSource, Entry, Format, ModelEntry},
     credentials::{Bound, CredentialError, CredentialFile, Stored, StoredSignIn},
     failure::configuration,
     gateway::{Credential, Environment, Held, ModelGateway, Unproven},
@@ -269,6 +269,7 @@ impl ModelGateways {
                 CredentialBinding {
                     owner: stated.unwrap_or(DEPLOYMENT).to_owned(),
                     source: "none".into(),
+                    account: None,
                 },
             )),
             CredentialSource::ApiKey {
@@ -307,6 +308,7 @@ impl ModelGateways {
                     CredentialBinding {
                         owner: owner.to_owned(),
                         source: format!("environment:{variable}"),
+                        account: None,
                     },
                 ))
             }
@@ -323,6 +325,7 @@ impl ModelGateways {
                     CredentialBinding {
                         owner: owner.to_owned(),
                         source: "credential-file".into(),
+                        account: None,
                     },
                 ))
             }
@@ -356,7 +359,8 @@ impl ModelGateways {
                 }
                 let binding = CredentialBinding {
                     owner: owner.to_owned(),
-                    source: format!("credential-file:account-{}", account_mark(&stored.account)),
+                    source: "credential-file".into(),
+                    account: Some(account_mark(&stored.account)),
                 };
                 Ok((
                     Credential::SignIn(Box::new(Held {
