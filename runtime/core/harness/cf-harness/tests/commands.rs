@@ -216,6 +216,42 @@ fn run_1_run_is_a_connection_of_the_harness_that_serves_the_home() {
 }
 
 #[test]
+fn run_25_run_starts_the_next_turn_of_a_session_of_the_harness_that_serves_the_home() {
+    let world = World::new(vec![says("Hello."), says("Goodbye.")], json!({}));
+    let serving = world.listen();
+    let mut client = serving.connect("default");
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "Say hello.").unwrap();
+    client.after_runs(&session, 1);
+
+    let next = world.output("run", &["--session", session.as_str(), "Say goodbye."]);
+    assert_eq!(text(&next.stdout), "Goodbye.\n", "{}", text(&next.stderr));
+    // A connection with an entry's secret sees the session no more for it.
+    assert!(serving.connect("default").get(&session).is_err());
+    let mut secret = serving.socket.clone().into_os_string();
+    secret.push(".secret");
+    let mode = std::fs::metadata(secret).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn run_1_run_closes_the_session_it_opened_however_its_turn_came_out() {
+    let sessions = |world: &World| -> Vec<String> {
+        let store = rusqlite::Connection::open(world.store()).unwrap();
+        let mut query = store.prepare("SELECT status FROM session").unwrap();
+        let rows = query.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    // The prompt is above the ceiling of the session, so the turn is refused.
+    let world = World::new(vec![], json!({}));
+    let ada = json!({ "confidentiality": [[{ "user": "did:key:z6MkAda" }]], "integrity": [] });
+    world.configure(&json!({ "connections": { "standard_io": { "default_label": ada } } }));
+    let ran = world.output("run", &["--profile", "main", "Say hello."]);
+    assert_eq!(ran.status.code(), Some(2), "{}", text(&ran.stderr));
+    assert_eq!(sessions(&world), ["closed"]);
+}
+
+#[test]
 fn run_25_run_resumes_a_session_and_starts_its_next_turn() {
     let world = World::new(
         vec![held(says("Hello.")), says("Hello."), says("Goodbye.")],
@@ -279,6 +315,44 @@ fn t_run_15_describe_lists_what_the_harness_has_and_sends_nothing() {
         json!(["list_flavors", "place_order", "finish"])
     );
     assert_eq!(description["profile"]["tools"], json!([]));
+
+    // A child profile is listed with its own tools, powers, and return
+    // apart from its parent's (AH-CAP-2, AH-DEL-2).
+    let schema = json!({ "type": "object", "required": ["flavor"] });
+    let mut helper = world.profile.clone();
+    helper.owes = vec![harness_records::ProfileOwed::Result {
+        schema: schema.clone(),
+    }];
+    helper.limits.model_requests = 3;
+    let mut parent = world.profile.clone();
+    parent.providers.clear();
+    parent.loop_tools = vec![harness_records::LoopTool::Delegate];
+    parent.child_profiles = vec!["helper".into()];
+    world.write_named(&[("main", &parent), ("helper", &helper)]);
+    let printed = world.output("describe", &["--profile", "main"]);
+    let from_home: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    let described = &from_home["profile"];
+    assert_eq!(described["tools_outside_sandbox"], json!(["delegate"]));
+    let child = &described["child_profiles"][0];
+    assert_eq!(child["name"], "helper");
+    let tools = json!(["list_flavors", "place_order", "finish"]);
+    assert_eq!(child["tools"], tools);
+    assert_eq!(child["tools_outside_sandbox"], tools);
+    assert_eq!(child["network"], json!({ "posture": "none" }));
+    assert_eq!(child["limits"]["model_requests"], 3);
+    assert_eq!(child["return_schema"], schema);
+
+    // Both are described alike where a request sends them (RUN-13).
+    world.write_named(&[]);
+    let mut serving = world.serve();
+    let sent = serving.client.raw(
+        "describe",
+        "describe",
+        json!({ "profile": { "inline": parent }, "child_profiles": { "helper": helper } }),
+    );
+    assert_eq!(&sent["result"]["profile"], described, "{sent}");
+    assert!(serving.end().success());
+
     assert!(world.gateway.recorded().is_empty());
     // Nothing was stored.
     let sessions: i64 = rusqlite::Connection::open(world.store())
@@ -329,6 +403,8 @@ fn a_home_a_store_or_a_file_another_user_can_reach_refuses_every_command() {
 #[test]
 fn run_21_the_homes_commands_say_whose_credentials_it_uses_and_show_none() {
     let world = World::new(vec![], json!({}));
+    let unnamed = world.output("auth", &["logout", "kit", "--owner", ""]);
+    assert!(text(&unnamed.stderr).contains("names the credential's owner"));
     let model = world.output("models", &[]);
     assert_eq!(text(&model.stdout), "kit gpt-kit\n");
     world.configure(&json!({ "gateways": { "kit": { "credential": {

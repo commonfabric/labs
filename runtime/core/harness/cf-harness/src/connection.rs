@@ -37,7 +37,10 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::service::{Grant, PAGE, Service, caller, no_session, sent};
+use crate::{
+    service::{Grant, PAGE, Service, caller, no_session, sent},
+    unread,
+};
 
 /// The greatest size of a line: a request whose prompt parts carry images.
 pub const LINE_BYTES: usize = 32 * 1024 * 1024;
@@ -112,22 +115,50 @@ struct Outbound {
 /// The connection's reader is gone.
 struct Gone;
 
+/// Counts the bytes that are written to it, and keeps none.
+struct Counted(usize);
+
+impl std::io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The size of `value` as JSON.
+fn encoded(value: &impl Serialize) -> Result<usize, serde_json::Error> {
+    let mut counted = Counted(0);
+    serde_json::to_writer(&mut counted, value)?;
+    Ok(counted.0)
+}
+
 impl Outbound {
+    /// Waits until `bytes` more may wait to be written. More than the whole
+    /// bound waits until nothing else does, and is then written alone.
+    async fn room(&self, bytes: usize) -> Result<OwnedSemaphorePermit, Gone> {
+        let cost = (bytes + MESSAGE_COST).min(QUEUED_BYTES) as u32;
+        let room = self.room.clone().acquire_many_owned(cost).await;
+        room.map_err(|_| Gone)
+    }
+
     /// Puts a message in the queue once there is room for it, then runs
-    /// `sent` before anything else can be put there.
+    /// `sent` before anything else can be put there. The message is encoded
+    /// when it has its room, so those that wait hold no second copy.
     async fn send_then(&self, message: &Message, sent: impl FnOnce()) -> Result<(), Gone> {
-        let mut line = serde_json::to_vec(message).map_err(|_| Gone)?;
-        line.push(b'\n');
-        let cost = (line.len() + MESSAGE_COST).min(QUEUED_BYTES) as u32;
-        let room = self
-            .room
-            .clone()
-            .acquire_many_owned(cost)
-            .await
-            .map_err(|_| Gone)?;
-        self.queue.send((line, room)).map_err(|_| Gone)?;
+        let room = self.room(encoded(message).map_err(|_| Gone)?).await?;
+        self.put(message, room)?;
         sent();
         Ok(())
+    }
+
+    fn put(&self, message: &Message, room: OwnedSemaphorePermit) -> Result<(), Gone> {
+        let mut line = serde_json::to_vec(message).map_err(|_| Gone)?;
+        line.push(b'\n');
+        self.queue.send((line, room)).map_err(|_| Gone)
     }
 
     async fn send(&self, message: &Message) -> Result<(), Gone> {
@@ -135,6 +166,22 @@ impl Outbound {
     }
 
     async fn respond<T: Serialize>(&self, id: RequestId, result: Result<T, ProtocolError>) {
+        // A caller that is gone is told nothing.
+        let _ = self.answer(id, result).await;
+    }
+
+    async fn answer<T: Serialize>(
+        &self,
+        id: RequestId,
+        result: Result<T, ProtocolError>,
+    ) -> Result<(), Gone> {
+        // The response holds the result's text, so it is made when there is
+        // room for it. Its other members are the identifier and their names.
+        let bytes = match &result {
+            Ok(result) => encoded(result).unwrap_or(0),
+            Err(error) => encoded(error).unwrap_or(0),
+        };
+        let room = self.room(bytes + id.as_str().len() + MESSAGE_COST).await?;
         let response = match result {
             Ok(result) => Response::result(id.clone(), &result).unwrap_or_else(|_| {
                 Response::error(
@@ -144,8 +191,7 @@ impl Outbound {
             }),
             Err(error) => Response::error(id, error),
         };
-        // A caller that is gone is told nothing.
-        let _ = self.send(&Message::Response(response)).await;
+        self.put(&Message::Response(response), room)
     }
 }
 
@@ -516,18 +562,6 @@ impl Following {
     }
 }
 
-/// The member that a failure to decode names, where it names one: a member
-/// that is unknown, missing, or there twice (RUN-14).
-fn field_at_fault(error: &str) -> Option<String> {
-    ["unknown field `", "missing field `", "duplicate field `"]
-        .iter()
-        .find_map(|said| {
-            let (_, rest) = error.split_once(said)?;
-            let (field, _) = rest.split_once('`')?;
-            Some(field.to_owned())
-        })
-}
-
 /// The session a request acts on, by which requests are ordered.
 fn acts_on(call: &Call) -> Option<&SessionId> {
     match call {
@@ -627,7 +661,7 @@ async fn requests(connection: &Arc<Connection>, reader: &mut (impl AsyncBufRead 
             Err(error) => {
                 // A message that is no request has no identifier to respond
                 // to, so the response names none.
-                let message = format!("The line is not a request: {error}.");
+                let message = format!("The line is not a request: {}.", unread::said(&error));
                 out.respond::<()>(RequestId::from(""), Err(caller(Class::invalid(), message)))
                     .await;
                 continue;
@@ -643,12 +677,16 @@ async fn requests(connection: &Arc<Connection>, reader: &mut (impl AsyncBufRead 
                 };
                 let message = match &error {
                     CallError::UnknownMethod(_) => format!("{error}."),
-                    CallError::Params(_) => format!("For `{}`, {error}.", request.method),
+                    CallError::Params(error) => format!(
+                        "The parameters of `{}` cannot be used: {}.",
+                        request.method,
+                        unread::said(error)
+                    ),
                 };
                 let refused = ProtocolError {
                     field: match &error {
                         CallError::UnknownMethod(_) => None,
-                        CallError::Params(error) => field_at_fault(&error.to_string()),
+                        CallError::Params(error) => unread::field(&error.to_string()),
                     },
                     ..caller(class, message)
                 };
@@ -730,4 +768,66 @@ async fn requests(connection: &Arc<Connection>, reader: &mut (impl AsyncBufRead 
     drop(follows);
     // The requests that arrived are completed before the connection ends.
     let _ = handled.acquire_many(REQUESTS as u32).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outbound() -> (
+        Outbound,
+        mpsc::UnboundedReceiver<(Vec<u8>, OwnedSemaphorePermit)>,
+    ) {
+        let (queue, queued) = mpsc::unbounded_channel();
+        let room = Arc::new(Semaphore::new(QUEUED_BYTES));
+        (Outbound { queue, room }, queued)
+    }
+
+    #[tokio::test]
+    async fn a_message_above_the_bound_waits_until_nothing_else_does() {
+        let (out, mut queued) = outbound();
+        out.respond(RequestId::from("small"), Ok("x")).await;
+        let large = "x".repeat(QUEUED_BYTES + 1);
+        let sent = tokio::spawn({
+            let out = out.clone();
+            async move { out.respond(RequestId::from("large"), Ok(large)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // It is not in the queue beside the other, and neither is its text.
+        let (_, held) = queued.recv().await.unwrap();
+        assert!(queued.try_recv().is_err());
+        assert!(!sent.is_finished());
+        drop(held);
+        let (line, held) = queued.recv().await.unwrap();
+        assert!(line.len() > QUEUED_BYTES);
+        sent.await.unwrap();
+        // Nothing joins it.
+        assert_eq!(out.room.available_permits(), 0);
+        drop(held);
+        assert_eq!(out.room.available_permits(), QUEUED_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_message_is_encoded_when_it_has_its_room() {
+        struct Watched(Arc<AtomicU64>);
+        impl Serialize for Watched {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                serializer.serialize_str("held")
+            }
+        }
+        let (out, _queued) = outbound();
+        let all = out.room(QUEUED_BYTES).await.ok().unwrap();
+        let encoded = Arc::new(AtomicU64::new(0));
+        let waiting = tokio::spawn({
+            let (out, watched) = (out.clone(), Watched(encoded.clone()));
+            async move { out.respond(RequestId::from("one"), Ok(watched)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // It was counted, and its text is not kept.
+        assert_eq!(encoded.load(Ordering::SeqCst), 1);
+        drop(all);
+        waiting.await.unwrap();
+        assert_eq!(encoded.load(Ordering::SeqCst), 2);
+    }
 }

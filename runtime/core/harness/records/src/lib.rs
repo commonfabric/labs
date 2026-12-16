@@ -128,7 +128,7 @@ records!(
     NoticeFrame = 1,
     ConnectParams = 1,
     ConnectResult = 1,
-    DescribeParams = 2,
+    DescribeParams = 3,
     CapabilityDescription = 2,
     SessionOpenParams = 2,
     SessionParams = 1,

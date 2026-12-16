@@ -263,9 +263,10 @@ fn describe(mut arguments: Arguments) -> Result<u8, End> {
         let grant = Grant::operator(&configuration);
         let params = DescribeParams {
             profile: Some(profile),
+            ..DescribeParams::default()
         };
         let described = describe::describe(&service, &grant, params).await;
-        service.stop().await;
+        service.stop().await?;
         Ok::<_, End>(described)
     })?;
     match described {
@@ -329,6 +330,7 @@ fn run(mut arguments: Arguments) -> Result<u8, End> {
             Ok(ARGUMENTS)
         }
         Err(run::Stopped::Failed(problem)) => Err(End::Failed(problem)),
+        Err(run::Stopped::Interrupted) => Ok(run::INTERRUPTED),
     }
 }
 
@@ -389,7 +391,13 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
         } else {
             let path = stated.unwrap_or_else(|| home.socket());
             let path = std::path::absolute(&path).map_err(|error| error.to_string())?;
-            let socket = Socket::bind(&path, &configuration).await?;
+            let socket = match Socket::bind(&path, &configuration).await {
+                Ok(socket) => socket,
+                Err(problem) => {
+                    service.stop().await?;
+                    return Err(problem);
+                }
+            };
             eprintln!("cf-harness: listening on {}", path.display());
             let served = socket.serve(
                 service.clone(),
@@ -402,8 +410,9 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
                 reason = service.failure() => Err(reason),
             }
         };
-        service.stop().await;
-        ended.map_err(|reason| format!("The store failed: {reason}."))
+        let stopped = service.stop().await;
+        ended.map_err(|reason| format!("The store failed: {reason}."))?;
+        stopped
     });
     // A read of standard input that waits cannot be stopped, so the runtime
     // does not wait for it.

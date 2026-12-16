@@ -114,7 +114,12 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&unfinished, path)?;
-        File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
+        // The parent of a bare name is an empty path.
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(directory)?.sync_all()
     })();
     if written.is_err() {
         let _ = fs::remove_file(&unfinished);
@@ -137,6 +142,16 @@ mod tests {
     use harness_kit::temp::TempDir;
 
     use super::*;
+
+    #[test]
+    fn a_file_with_a_bare_name_is_written_in_the_working_directory() {
+        let name = format!("harness-private-{}", std::process::id());
+        let written = write(Path::new(&name), b"held");
+        let held = fs::read(&name);
+        let _ = fs::remove_file(&name);
+        written.unwrap();
+        assert_eq!(held.unwrap(), b"held");
+    }
 
     fn mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();

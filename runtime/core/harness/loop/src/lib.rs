@@ -12,6 +12,10 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
 
+// A build without debug assertions is a release, and no release has a defect.
+#[cfg(all(feature = "faults", not(debug_assertions)))]
+compile_error!("The feature `faults` is for tests, and no release has it.");
+
 mod calls;
 mod child;
 pub mod config;

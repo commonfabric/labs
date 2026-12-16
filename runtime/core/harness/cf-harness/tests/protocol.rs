@@ -33,6 +33,45 @@ fn t_run_11_the_socket_and_each_secret_are_readable_by_their_owner_alone() {
 }
 
 #[test]
+fn run_12_only_a_socket_that_a_harness_left_is_replaced() {
+    use std::os::unix::net::UnixListener;
+    let world = World::new(vec![], json!({}));
+    let socket = world.place.home().join("serve.sock");
+    let refused = || {
+        let ran = world.output("serve", &[]);
+        assert_eq!(ran.status.code(), Some(1));
+        assert!(socket.exists());
+    };
+    // Another program's, which listens, and which has ended.
+    let listener = UnixListener::bind(&socket).unwrap();
+    refused();
+    drop(listener);
+    refused();
+    std::fs::remove_file(&socket).unwrap();
+
+    // One that a harness left when it was killed.
+    let mut serving = world.listen();
+    serving.child.kill().unwrap();
+    serving.child.wait().unwrap();
+    assert!(socket.exists());
+    let serving = world.listen();
+    assert!(serving.connect("default").open(None).is_ok());
+
+    // One whose harness goes on, by the lock it holds, though nothing
+    // answers at the path.
+    std::fs::remove_file(&socket).unwrap();
+    drop(UnixListener::bind(&socket).unwrap());
+    let other = World::new(vec![], json!({}));
+    let path = socket.to_str().unwrap();
+    let ran = other.output("serve", &["--socket", path]);
+    assert_eq!(ran.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&ran.stderr).into_owned();
+    assert!(said.contains("Another process listens"), "{said}");
+    assert!(socket.exists());
+    drop(serving);
+}
+
+#[test]
 fn t_run_11_a_connection_is_served_only_after_a_connect_that_presents_a_secret() {
     let world = World::new(vec![], json!({}));
     let serving = world.listen();

@@ -58,6 +58,10 @@ impl Providers for ConfiguredProviders {
     }
 }
 
+/// How long a wait on the machine's clock goes on before it reads the clock
+/// again.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
 /// The machine's clock.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SystemClock;
@@ -72,7 +76,18 @@ impl Clock for SystemClock {
     }
 
     fn at(&self, time: Timestamp) -> BoxFuture<'static, ()> {
-        let left = Duration::from_millis(time.0.saturating_sub(self.now().0));
-        Box::pin(tokio::time::sleep(left))
+        let clock = *self;
+        Box::pin(async move {
+            // The wait is on the clock of the machine and the sleep on a
+            // timer that a change of that clock, or the machine's own sleep,
+            // does not move. So the clock is read again after each.
+            loop {
+                let left = time.0.saturating_sub(clock.now().0);
+                if left == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(left).min(LOOK_AGAIN)).await;
+            }
+        })
     }
 }

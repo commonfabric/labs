@@ -8,9 +8,9 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    ffi::OsStr,
+    fs::{self, File},
     io::{BufWriter, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -20,37 +20,118 @@ use harness_records::{
     TranscriptCall, TranscriptEntry, UsageLedger,
 };
 use harness_store::Store;
+use rustix::fs::{Mode, OFlags};
 use serde::Serialize;
 
 use crate::service::PAGE;
 
-/// A file of an export that is being written.
-struct Unfinished {
-    file: BufWriter<File>,
+/// A directory of an export, held open. Everything in it is made and renamed
+/// through this handle, and no link at a name is followed, so a link that is
+/// put in the place of a directory while the export goes on leads nowhere.
+struct Directory {
+    held: File,
     path: PathBuf,
-    finished: PathBuf,
 }
 
-impl Unfinished {
-    fn create(directory: &Path, name: &str) -> Result<Self, String> {
-        let path = directory.join(format!(".{name}.unfinished"));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+impl Directory {
+    const OPENED: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    fn failed(path: &Path) -> impl Fn(rustix::io::Errno) -> String {
+        let shown = path.display().to_string();
+        move |error| format!("{shown}: {error}")
+    }
+
+    /// Opens the directory at `path`, which is not a link.
+    fn open(path: &Path) -> Result<Self, String> {
+        let held =
+            rustix::fs::open(path, Self::OPENED, Mode::empty()).map_err(Self::failed(path))?;
         Ok(Self {
-            file: BufWriter::new(file),
-            path,
-            finished: directory.join(name),
+            held: held.into(),
+            path: path.to_owned(),
         })
     }
 
-    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.file
-            .write_all(bytes)
+    /// Opens the directory `name` of this one, which is not a link.
+    fn inner(&self, name: &OsStr) -> Result<Self, String> {
+        let path = self.path.join(name);
+        let held = rustix::fs::openat(&self.held, name, Self::OPENED, Mode::empty())
+            .map_err(Self::failed(&path))?;
+        Ok(Self {
+            held: held.into(),
+            path,
+        })
+    }
+
+    /// Makes the directory `name` in this one and opens it. Where there is
+    /// one, it is opened. Where a link or anything else has the name, the
+    /// export fails.
+    fn make(&self, name: impl AsRef<OsStr>) -> Result<Self, String> {
+        let name = name.as_ref();
+        match rustix::fs::mkdirat(&self.held, name, Mode::RWXU) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => self.inner(name),
+            Err(error) => Err(Self::failed(&self.path.join(name))(error)),
+        }
+    }
+
+    fn is_empty(&self) -> Result<bool, String> {
+        let failed = Self::failed(&self.path);
+        for entry in rustix::fs::Dir::read_from(&self.held).map_err(&failed)? {
+            let entry = entry.map_err(&failed)?;
+            if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Makes what was created and renamed in the directory durable.
+    fn sync(&self) -> Result<(), String> {
+        self.held
+            .sync_all()
             .map_err(|error| format!("{}: {error}", self.path.display()))
+    }
+}
+
+/// A file of an export that is being written.
+struct Unfinished<'a> {
+    directory: &'a Directory,
+    file: BufWriter<File>,
+    unfinished: String,
+    name: String,
+}
+
+impl<'a> Unfinished<'a> {
+    fn create(directory: &'a Directory, name: &str) -> Result<Self, String> {
+        let unfinished = format!(".{name}.unfinished");
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let path = directory.path.join(&unfinished);
+        let file = rustix::fs::openat(
+            &directory.held,
+            unfinished.as_str(),
+            flags,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(Directory::failed(&path))?;
+        Ok(Self {
+            directory,
+            file: BufWriter::new(file.into()),
+            unfinished,
+            name: name.to_owned(),
+        })
+    }
+
+    fn failed(&self) -> impl Fn(std::io::Error) -> String + use<> {
+        let shown = self.directory.path.join(&self.name).display().to_string();
+        move |error| format!("{shown}: {error}")
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let failed = self.failed();
+        self.file.write_all(bytes).map_err(failed)
     }
 
     fn line<T: Serialize>(&mut self, record: &T) -> Result<(), String> {
@@ -60,41 +141,42 @@ impl Unfinished {
     }
 
     fn finish(self) -> Result<(), String> {
-        let Self {
-            file,
-            path,
-            finished,
-        } = self;
-        let failed = |error: std::io::Error| format!("{}: {error}", path.display());
-        file.into_inner()
+        let failed = self.failed();
+        let held = &self.directory.held;
+        self.file
+            .into_inner()
             .map_err(|error| failed(error.into_error()))?
             .sync_all()
-            .map_err(failed)?;
-        fs::rename(&path, &finished).map_err(failed)
+            .map_err(&failed)?;
+        rustix::fs::renameat(held, self.unfinished.as_str(), held, self.name.as_str())
+            .map_err(|error| failed(error.into()))
     }
 }
 
-fn document<T: Serialize>(directory: &Path, name: &str, record: &T) -> Result<(), String> {
+fn document<T: Serialize>(directory: &Directory, name: &str, record: &T) -> Result<(), String> {
     let mut file = Unfinished::create(directory, name)?;
     file.write(&serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?)?;
     file.write(b"\n")?;
     file.finish()
 }
 
-fn make(directory: &Path) -> Result<(), String> {
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(directory)
-        .map_err(|error| format!("{}: {error}", directory.display()))
-}
-
 /// The entries of the transcript that `event` gives.
-fn entries(event: &Event) -> Vec<TranscriptEntry> {
+///
+/// A message whose inputs are not one for each of its calls is not a record
+/// the loop wrote, and fails the export: the transcript would leave a call
+/// out.
+fn entries(event: &Event) -> Result<Vec<TranscriptEntry>, String> {
     let bodies = match &event.body {
         EventBody::TurnStarted(started) => prompts(&started.parts),
         EventBody::TurnMessage(message) => prompts(&message.parts),
         EventBody::ModelMessage(message) => {
             let inputs = message.raw.as_ref().map_or(&[][..], |raw| &raw.inputs);
+            if inputs.len() != message.calls.len() {
+                return Err(format!(
+                    "the event {} of {} lacks the inputs of its calls",
+                    event.position, event.session
+                ));
+            }
             vec![TranscriptBody::Model {
                 text: message.text.clone(),
                 calls: message
@@ -120,7 +202,7 @@ fn entries(event: &Event) -> Vec<TranscriptEntry> {
             .collect(),
         _ => Vec::new(),
     };
-    bodies
+    Ok(bodies
         .into_iter()
         .map(|body| TranscriptEntry {
             schema: Stamp::current(),
@@ -130,7 +212,7 @@ fn entries(event: &Event) -> Vec<TranscriptEntry> {
             run: event.run.clone(),
             body,
         })
-        .collect()
+        .collect())
 }
 
 fn prompts(parts: &[harness_records::RecordedPart]) -> Vec<TranscriptBody> {
@@ -143,20 +225,44 @@ fn prompts(parts: &[harness_records::RecordedPart]) -> Vec<TranscriptBody> {
         .collect()
 }
 
-/// Writes the records of `session` and of its children under `directory`,
-/// which the export makes, and returns the path of each file relative to
-/// it. A directory that exists is refused unless it is empty.
+/// Writes the records of `session` and of its children into the directory
+/// `directory`, which the export makes, and returns the path of each file
+/// relative to it. A directory that exists is refused unless it is empty,
+/// and so is a link.
 pub fn write(store: &Store, session: &SessionId, directory: &Path) -> Result<Vec<String>, String> {
-    match fs::read_dir(directory) {
-        Ok(mut held) => {
-            if held.next().is_some() {
-                return Err(format!("{} is not empty", directory.display()));
-            }
-        }
-        Err(_) => make(directory)?,
+    let absolute = std::path::absolute(directory).map_err(|error| error.to_string())?;
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        return Err(format!("{} is no name of a directory", directory.display()));
+    };
+    // The operator named the path, so a link above its last part is
+    // followed.
+    let parent = parent
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", parent.display()))?;
+    write_below(store, session, &parent, Path::new(name))
+}
+
+/// Writes an export into the directory `below` of `root`, as [`write`] does.
+/// Every directory from `root` down is opened by its name in the one above
+/// it, and none may be a link.
+pub(crate) fn write_below(
+    store: &Store,
+    session: &SessionId,
+    root: &Path,
+    below: &Path,
+) -> Result<Vec<String>, String> {
+    let mut parts = below.components().map(|part| part.as_os_str());
+    let last = parts
+        .next_back()
+        .ok_or("the export names no directory of its own")?;
+    let parent = parts.try_fold(Directory::open(root)?, |held, part| held.inner(part))?;
+    let directory = parent.make(last)?;
+    if !directory.is_empty()? {
+        return Err(format!("{} is not empty", directory.path.display()));
     }
     let mut files = Vec::new();
-    session_files(store, session, directory, "", &mut files)?;
+    session_files(store, session, &directory, "", &mut files)?;
+    parent.sync()?;
     files.sort();
     Ok(files)
 }
@@ -164,7 +270,7 @@ pub fn write(store: &Store, session: &SessionId, directory: &Path) -> Result<Vec
 fn session_files(
     store: &Store,
     session: &SessionId,
-    directory: &Path,
+    directory: &Directory,
     prefix: &str,
     files: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -196,7 +302,7 @@ fn session_files(
             }
             next = event.position + 1;
             events.line(&event)?;
-            for entry in entries(&event) {
+            for entry in entries(&event)? {
                 transcript.line(&entry)?;
             }
             match &event.body {
@@ -271,35 +377,29 @@ fn session_files(
     document(directory, "usage.json", &ledger)?;
     wrote("usage.json");
 
-    for digest in outputs(store, session)? {
-        let outputs = directory.join("outputs");
-        if !outputs.exists() {
-            make(&outputs)?;
+    let digests = outputs(store, session)?;
+    if !digests.is_empty() {
+        let outputs = directory.make("outputs")?;
+        for digest in digests {
+            let mut file = Unfinished::create(&outputs, digest.as_str())?;
+            file.write(&store.read_file(session, &digest).map_err(failed)?)?;
+            file.finish()?;
+            wrote(&format!("outputs/{digest}"));
         }
-        let mut file = Unfinished::create(&outputs, digest.as_str())?;
-        file.write(&store.read_file(session, &digest).map_err(failed)?)?;
-        file.finish()?;
-        wrote(&format!("outputs/{digest}"));
+        outputs.sync()?;
     }
 
-    for child in store.children(session).map_err(failed)? {
-        let children = directory.join("children");
-        if !children.exists() {
-            make(&children)?;
+    let stored = store.children(session).map_err(failed)?;
+    if !stored.is_empty() {
+        let children = directory.make("children")?;
+        for child in stored {
+            let own = children.make(child.as_str())?;
+            let prefix = format!("{prefix}children/{child}/");
+            session_files(store, &child, &own, &prefix, files)?;
         }
-        let own = children.join(child.as_str());
-        make(&own)?;
-        session_files(
-            store,
-            &child,
-            &own,
-            &format!("{prefix}children/{child}/"),
-            files,
-        )?;
+        children.sync()?;
     }
-    File::open(directory)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| format!("{}: {error}", directory.display()))
+    directory.sync()
 }
 
 fn no_usage(run: &RunId) -> RunUsageEntry {
@@ -335,4 +435,62 @@ fn outputs(store: &Store, session: &SessionId) -> Result<Vec<Digest>, String> {
     }
     digests.sort();
     Ok(digests)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use harness_kit::temp::TempDir;
+    use harness_records::EventBody;
+
+    use super::*;
+
+    #[test]
+    fn ah_art_3_no_link_in_the_place_of_a_directory_is_followed() {
+        let place = TempDir::new("export").unwrap();
+        let (root, other) = (place.path().join("root"), place.path().join("other"));
+        for directory in [&root, &other] {
+            fs::create_dir(directory).unwrap();
+        }
+        let store = Store::open(&place.path().join("store"), Default::default()).unwrap();
+        let session = SessionId::from("ses-none");
+        // At the destination, and above it once the path was checked.
+        symlink(&other, root.join("link")).unwrap();
+        for below in ["link", "link/one"] {
+            assert!(write_below(&store, &session, &root, Path::new(below)).is_err());
+        }
+        assert!(write(&store, &session, &root.join("link")).is_err());
+
+        // A directory of the export that is replaced while it is written.
+        let held = Directory::open(&root).unwrap().make("export").unwrap();
+        fs::rename(root.join("export"), root.join("moved")).unwrap();
+        symlink(&other, root.join("export")).unwrap();
+        document(&held, "snapshot.json", &"held").unwrap();
+        assert!(root.join("moved/snapshot.json").exists());
+        symlink(&other, root.join("moved/children")).unwrap();
+        assert!(held.make("children").is_err());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_message_that_lacks_the_input_of_a_call_fails_the_export() {
+        let mut event: Event = serde_json::from_value(serde_json::json!({
+            "schema": { "name": "Event", "revision": 2 }, "session": "ses-1", "position": 3,
+            "id": "ses-1-e3", "time": 1, "kind": "model-message",
+            "body": {
+                "response": "r", "attempt": "a",
+                "calls": [{ "call": "call-1", "tool": "list",
+                            "input": { "text": "{}", "bytes": 2, "bound": 256 } }],
+                "raw": { "inputs": [{ "inline": {} }] },
+            },
+        }))
+        .unwrap();
+        assert_eq!(entries(&event).unwrap().len(), 1);
+        let EventBody::ModelMessage(message) = &mut event.body else {
+            unreachable!("the event is a model's message");
+        };
+        message.raw.as_mut().unwrap().inputs.clear();
+        assert!(entries(&event).is_err());
+    }
 }

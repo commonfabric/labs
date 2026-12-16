@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use crate::{
     configuration::Configuration,
     private::{self, Exposure},
+    unread,
 };
 
 /// The variable that names the harness's home.
@@ -101,20 +102,10 @@ fn read<T: DeserializeOwned + Default>(path: &Path, exposure: Exposure) -> Resul
 }
 
 /// Reads `bytes`, the content of the file at `path`. The failure names the
-/// member at fault or the place in the file, and no value of the file: a
-/// profile holds secrets, and one written where another type belongs is a
-/// value too.
+/// field at fault and no value of the file.
 pub fn parse<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T, String> {
-    serde_json::from_slice(bytes).map_err(|error| {
-        let said = error.to_string();
-        let shown = match said.split_once(", expected ") {
-            Some((found, expected)) if found.starts_with("invalid ") => {
-                format!("a value is not what belongs there, which is {expected}")
-            }
-            _ => said,
-        };
-        format!("The file {} cannot be used: {shown}.", path.display())
-    })
+    unread::read(bytes)
+        .map_err(|said| format!("The file {} cannot be used: {said}.", path.display()))
 }
 
 #[cfg(test)]

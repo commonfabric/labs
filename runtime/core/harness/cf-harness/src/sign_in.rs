@@ -41,9 +41,13 @@ fn owner(
             owner.clone()
         }
     };
-    stated.or(configured).ok_or_else(|| {
-        format!("Neither `--owner` nor the gateway `{gateway}` names the credential's owner.")
-    })
+    // An owner with no name is one no session can state.
+    stated
+        .or(configured)
+        .filter(|owner| !owner.is_empty())
+        .ok_or_else(|| {
+            format!("Neither `--owner` nor the gateway `{gateway}` names the credential's owner.")
+        })
 }
 
 fn said(fault: harness_loop::Fault) -> String {

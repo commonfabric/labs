@@ -391,16 +391,19 @@ impl Service {
     }
 
     /// Stops every task, closes every provider, and returns when what was
-    /// recorded is durable. A run in flight stays in flight in the store,
-    /// and the next process resumes it (RUN-25).
-    pub async fn stop(&self) {
+    /// recorded is durable, or with why it is not. A run in flight stays in
+    /// flight in the store, and the next process resumes it (RUN-25).
+    pub async fn stop(&self) -> Result<(), String> {
         let mut tasks = std::mem::take(&mut *lock(&self.tasks));
         tasks.shutdown().await;
         let held: Vec<SessionId> = lock(&self.sessions).keys().cloned().collect();
         for session in held {
             self.harness.forget(&session).await;
         }
-        let _ = self.store.sync().await;
+        self.store
+            .sync()
+            .await
+            .map_err(|error| format!("The store failed: {error}."))
     }
 
     //
@@ -1239,12 +1242,12 @@ impl Service {
         session: &SessionId,
         directory: &str,
     ) -> Refused<ExportResult> {
-        let directory = exportable(&grant.export_roots, Path::new(directory))?;
+        let (root, below) = exportable(&grant.export_roots, Path::new(directory))?;
         self.stored(session)?;
-        let files = crate::export::write(&self.store, session, &directory)
+        let files = crate::export::write_below(&self.store, session, &root, &below)
             .map_err(|problem| export_failed(&problem))?;
         Ok(ExportResult {
-            directory: directory.to_string_lossy().into_owned(),
+            directory: root.join(below).to_string_lossy().into_owned(),
             files,
         })
     }
@@ -1260,9 +1263,11 @@ fn export_failed(problem: &str) -> ProtocolError {
     }
 }
 
-/// `directory`, where it is below one of `roots` once every link above it is
-/// resolved, so that an export writes nothing outside them (AH-ART-3).
-fn exportable(roots: &[PathBuf], directory: &Path) -> Refused<PathBuf> {
+/// The one of `roots` that `directory` is below, once every link above it is
+/// resolved, and its path from there, so that an export writes nothing
+/// outside them (AH-ART-3). The export follows no link on that path, so one
+/// that is put there after this check leads it nowhere.
+fn exportable(roots: &[PathBuf], directory: &Path) -> Refused<(PathBuf, PathBuf)> {
     let refused = || ProtocolError {
         class: Class::authority(),
         message: "The connection may not write to that directory.".into(),
@@ -1285,8 +1290,10 @@ fn exportable(roots: &[PathBuf], directory: &Path) -> Refused<PathBuf> {
     roots
         .iter()
         .filter_map(|root| root.canonicalize().ok())
-        .any(|root| resolved.starts_with(&root) && resolved != root)
-        .then_some(resolved)
+        .find_map(|root| {
+            let below = resolved.strip_prefix(&root).ok()?.to_owned();
+            (!below.as_os_str().is_empty()).then_some((root, below))
+        })
         .ok_or_else(refused)
 }
 
@@ -1349,7 +1356,7 @@ mod tests {
 
         assert_eq!(
             exportable(&roots, &root.join("one")).unwrap(),
-            root.join("one")
+            (root.canonicalize().unwrap(), PathBuf::from("one"))
         );
         for refused in [
             root.clone(),

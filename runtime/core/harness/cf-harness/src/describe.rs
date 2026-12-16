@@ -2,11 +2,13 @@
 //! request. Given a profile, it opens the profile's providers to learn which
 //! tools a session would be offered, and closes them again.
 
+use std::collections::BTreeMap;
+
 use harness_loop::Offer;
 use harness_model::ModelGateways;
 use harness_records::{
     CapabilityDescription, ChildProfileDescription, DescribeParams, EnforcementMode, LoopTool,
-    METHODS, ProfileChoice, ProfileDescription, ProfileOwed, ProtocolError,
+    METHODS, Profile, ProfileChoice, ProfileDescription, ProfileName, ProfileOwed, ProtocolError,
     REPEATABLE_PROFILE_FIELDS, RunsIn, SessionOpenParams, Stamp, ToolDescriptor, ToolName,
     schema_revisions,
 };
@@ -88,10 +90,11 @@ async fn offer(
     service: &Service,
     grant: &Grant,
     profile: ProfileChoice,
+    child_profiles: &BTreeMap<ProfileName, Profile>,
 ) -> Result<Offer, ProtocolError> {
     let params = SessionOpenParams {
         profile,
-        child_profiles: Default::default(),
+        child_profiles: child_profiles.clone(),
         idempotency_key: None,
         credential_owner: None,
         attribution: None,
@@ -112,10 +115,16 @@ pub(crate) async fn describe(
     let Some(profile) = params.profile else {
         return Ok(description);
     };
-    let offered = offer(service, grant, profile).await?;
+    let offered = offer(service, grant, profile, &params.child_profiles).await?;
     let mut child_profiles = Vec::new();
     for name in &offered.profile.child_profiles {
-        let child = offer(service, grant, ProfileChoice::Name(name.clone())).await?;
+        // A child profile the request sends is the one a session opened with
+        // the same would hold (RUN-13).
+        let choice = match params.child_profiles.get(name) {
+            Some(sent) => ProfileChoice::Inline(Box::new(sent.clone())),
+            None => ProfileChoice::Name(name.clone()),
+        };
+        let child = offer(service, grant, choice, &params.child_profiles).await?;
         let (_, tools_outside_sandbox) = divided(&child.tools);
         child_profiles.push(ChildProfileDescription {
             name: name.clone(),

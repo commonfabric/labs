@@ -1192,7 +1192,7 @@
       "description": "The credential a session uses for its model service (AGENT-22). The credential itself never appears in a record (RUN-21).",
       "properties": {
         "account": {
-          "description": "A mark the gateway adapter derives from the account the credential belongs to, where it knows the account. The mark tells two accounts apart and is never the account's identifier itself (RUN-21).",
+          "description": "A mark the gateway adapter derives from the account the credential belongs to or, for a stored key, makes for its owner. The mark tells two apart, so a snapshot changed to name another owner is refused a restore (RUN-5). It is never the account's identifier itself (RUN-21).",
           "type": [
             "string",
             "null"
@@ -1328,6 +1328,13 @@
     "DescribeParams": {
       "description": "The parameters of `describe`.",
       "properties": {
+        "child_profiles": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Profile"
+          },
+          "description": "Where the profile is sent with the request: every child profile it names that the configuration's profiles do not hold, by name, as `session.open` takes them (RUN-13).",
+          "type": "object"
+        },
         "profile": {
           "anyOf": [
             {
@@ -5042,7 +5049,7 @@
               "type": "null"
             }
           ],
-          "description": "The evidence the part arrived with, whether or not it was accepted. Its `influence` is the `PromptSlotInfluence` atom of AGENT-54."
+          "description": "The evidence the part arrived with, where it was accepted. A part whose evidence was not has none. Its `influence` is the `PromptSlotInfluence` atom of AGENT-54."
         },
         "label": {
           "$ref": "#/$defs/Label",

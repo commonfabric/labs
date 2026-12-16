@@ -1,5 +1,5 @@
 //! The defects and the faults of a build with the feature `faults`, which
-//! `serve` takes as `--fault NAME` (HTEST-8, HTEST-15, T-HTEST-2). No other
+//! `serve` and `run` take as `--fault NAME` (HTEST-8, HTEST-15, T-HTEST-2). No other
 //! build has the option or any of them.
 
 use harness_loop::{Defect, Options};
@@ -27,13 +27,24 @@ pub struct Faults {
 
 impl Faults {
     /// Adds the fault `name`, as the option states it.
+    /// The loop has one defect at a time, so a second is refused.
     pub fn add(&mut self, name: &str) -> Result<(), String> {
+        let defect = match name {
+            "label-check-skipped" => Some(Defect::LabelCheckSkipped),
+            "handle-minted-from-text" => Some(Defect::HandleMintedFromText),
+            "withheld-value-shown" => Some(Defect::WithheldValueShown),
+            "sync-skipped" => Some(Defect::SyncSkipped),
+            "step-slowed" => Some(Defect::StepSlowed),
+            _ => None,
+        };
+        if defect.is_some() {
+            if self.defect.is_some() {
+                return Err(format!("`{name}` is a second defect of the loop."));
+            }
+            self.defect = defect;
+            return Ok(());
+        }
         match name {
-            "label-check-skipped" => self.defect = Some(Defect::LabelCheckSkipped),
-            "handle-minted-from-text" => self.defect = Some(Defect::HandleMintedFromText),
-            "withheld-value-shown" => self.defect = Some(Defect::WithheldValueShown),
-            "sync-skipped" => self.defect = Some(Defect::SyncSkipped),
-            "step-slowed" => self.defect = Some(Defect::StepSlowed),
             "evidence-from-anyone" => self.evidence_from_anyone = true,
             "event-sent-twice" => self.event_sent_twice = true,
             "event-lost-on-reconnect" => self.event_lost_on_reconnect = true,
@@ -64,5 +75,19 @@ impl Faults {
             // response is durable is seen at the halt.
             store.faults.commit_delay_ms = 20;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_defect_is_refused_and_a_fault_beside_one_is_not() {
+        let mut faults = Faults::default();
+        faults.add("sync-skipped").unwrap();
+        faults.add("event-sent-twice").unwrap();
+        assert!(faults.add("step-slowed").is_err());
+        assert!(faults.add("no-such-fault").is_err());
     }
 }
