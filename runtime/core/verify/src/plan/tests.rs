@@ -1807,6 +1807,162 @@ fn applies_recompute_only_when_declared() {
     });
 }
 
+const ROOM: RelationId = RelationId(1);
+const PRESENT: QueryId = QueryId(1);
+
+fn presence_fixture() -> ExecutablePlan {
+    let mut plan = query_fixture();
+    plan.interface.outputs.clear();
+    let mut room = plan.relations[&RELATION].clone();
+    room.scope = Scope::PerSession;
+    room.row_type = TypeId(plan.types.len() as u32);
+    let column = room.fields.get_mut(&FIELD).unwrap();
+    column.storage = StorageClass::Presence;
+    column.ty.optional = true;
+    column.default = None;
+    plan.types.push(TypeDef::Row {
+        fields: [(FIELD, column.ty.clone())].into(),
+    });
+    plan.relations.insert(ROOM, room);
+    let principal = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Principal);
+    let row_type = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Record {
+        fields: [(0, field(BOOL)), (1, field(principal)), (2, field(INT))].into(),
+    });
+    let mut query = plan.queries[&QUERY].clone();
+    query.nodes = vec![QueryNode {
+        row_type,
+        operator: Operator::Present {
+            field: FieldUse {
+                relation: ROOM,
+                field: FIELD,
+            },
+        },
+    }];
+    query.output = QueryEdge {
+        node: NodeId(0),
+        row_type,
+    };
+    query.inputs = [ViewInput::Relation { relation: ROOM }].into();
+    query.evaluation = Evaluation::Recompute;
+    plan.queries.insert(PRESENT, query);
+    plan
+}
+
+fn lookup(plan: &mut ExecutablePlan, function: usize, query: QueryId) {
+    let array = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Array {
+        element: plan.queries[&query].output.row_type,
+    });
+    let reader = &mut plan.functions[function];
+    reader.effects.reads.queries.insert(query);
+    reader.body.instructions.push(instruction(
+        Some(array),
+        Operation::Query {
+            query,
+            arguments: vec![],
+            cardinality: Cardinality::Many,
+        },
+    ));
+    if function == 1 {
+        plan.handlers.get_mut(&RECEIVE).unwrap().effects = reader.effects.clone();
+        event_mut(plan).lookups.push(EventLookup {
+            query,
+            parameters: Default::default(),
+        });
+    }
+}
+
+#[test]
+fn session_local_lookup_rejects_stored_reads_alongside_present() {
+    let mut plan = presence_fixture();
+    lookup(&mut plan, 1, PRESENT);
+    event_mut(&mut plan).prediction = Prediction::SessionLocal;
+    mutation(&plan, EventPrediction, |plan| {
+        let query = plan.queries.get_mut(&PRESENT).unwrap();
+        query
+            .inputs
+            .insert(ViewInput::Relation { relation: RELATION });
+        query.nodes.push(QueryNode {
+            row_type: ROW,
+            operator: Operator::Scan { relation: RELATION },
+        });
+    });
+    mutation(&plan, EventPrediction, |plan| {
+        plan.queries
+            .get_mut(&PRESENT)
+            .unwrap()
+            .inputs
+            .insert(ViewInput::Relation { relation: RELATION });
+    });
+}
+
+#[test]
+fn durable_events_and_verbs_reject_present_inside_a_filter() {
+    let mut plan = presence_fixture();
+    lookup(&mut plan, 1, QUERY);
+    let indirect = |plan: &mut ExecutablePlan| {
+        lookup(plan, 3, PRESENT);
+        let input = ViewInput::Relation { relation: ROOM };
+        plan.queries
+            .get_mut(&QUERY)
+            .unwrap()
+            .inputs
+            .insert(input.clone());
+        plan.views.get_mut(&VIEW).unwrap().inputs.insert(input);
+    };
+    mutation(&plan, EventPrediction, indirect);
+    let id = VerbId(1);
+    let handler = plan.handlers.get_mut(&RECEIVE).unwrap();
+    handler.exported_verb = Some(id);
+    plan.interface.verbs.insert(
+        id,
+        ExportVerb {
+            name: ExportName {
+                current: "submit".into(),
+                former: Default::default(),
+            },
+            handler: RECEIVE,
+            argument_row_type: ROW,
+            result: UNIT,
+            effects: handler.effects.clone(),
+            caller_requirements: None,
+            work: WorkCounts {
+                rows_returned: false,
+                changes_since_read: false,
+                relations_scanned: Default::default(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 0,
+            },
+        },
+    );
+    mutation(&plan, InvalidBinding, indirect);
+}
+
+#[test]
+fn presence_rejects_relation_writer_authority() {
+    let plan = presence_fixture();
+    mutation(&plan, InvalidPolicy, |plan| {
+        plan.relations
+            .get_mut(&ROOM)
+            .unwrap()
+            .policies
+            .authorized_writers = Some(POLICY);
+    });
+    mutation(&plan, InvalidPolicy, |plan| {
+        plan.policies.get_mut(&POLICY).unwrap().authorized_writers = Some(Confidentiality {
+            clauses: Default::default(),
+        });
+        plan.relations
+            .get_mut(&ROOM)
+            .unwrap()
+            .policies
+            .write_ceiling = Some(POLICY);
+    });
+}
+
 #[test]
 fn verifies_event_lookups_session_reads_and_prediction() {
     let mut plan = query_fixture();

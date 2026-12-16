@@ -13,11 +13,23 @@ import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
 import { chrome, run, serve, unitOnly, withShell } from "./browser.ts";
 
+// The dual-compiler builder needs an explicit native selection. The
+// native-only builder accepts the same fixture arguments and ignores it.
+const buildNative: (
+  entry: string,
+  directory: string,
+  listen: string,
+  seed: undefined,
+  cacheAssets: boolean,
+  pattern: undefined,
+  compiler: "rust",
+) => ReturnType<typeof build> = build;
+
 describe("T-CLIENT-28", { ignore: unitOnly }, () => {
   it("renders a compiled presence list and sends only the stored drop", async () => {
     const dir = await Deno.makeTempDir();
     try {
-      const args = await build(
+      const args = await buildNative(
         fromFileUrl(new URL("./presence/main.tsx", import.meta.url)),
         dir,
         "127.0.0.1:0",

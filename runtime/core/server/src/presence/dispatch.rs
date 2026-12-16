@@ -4,11 +4,13 @@
 use super::*;
 use commonfabric_core_exec::client::presence::Grant;
 use commonfabric_core_ir::plan::PlanHash;
+use commonfabric_core_kernel::Label;
 use commonfabric_core_protocol::{payload::evidence::Binary, wire::Reader};
 use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
+use tokio::sync::mpsc;
 
 pub(crate) type Reads = BTreeMap<u32, BTreeMap<Room, (PlanHash, Grant)>>;
 
@@ -29,20 +31,38 @@ impl Policy for Decisions {
         self.grants.get(&(id, *room)).is_some_and(|g| g.writable)
     }
     fn flows(&self, room: &Room, bytes: &[u8]) -> bool {
-        let mut reader = Reader::payload(bytes);
-        let Ok(label) = commonfabric_core_kernel::Label::read(&mut reader) else {
+        let Some(label) = decode_label(bytes) else {
             return false;
         };
-        reader.finish().is_ok()
-            && self
-                .grants
-                .iter()
-                .filter(|((_, r), g)| r == room && g.readable)
-                .all(|(_, g)| g.flows(&label))
+        let mut readable = self
+            .grants
+            .iter()
+            .filter(|((_, r), g)| r == room && g.readable)
+            .peekable();
+        readable.peek().is_some() && readable.all(|(_, g)| g.accepts_label(&label))
+    }
+    fn publisher_flows(&self, id: Session, room: &Room, bytes: &[u8]) -> bool {
+        self.grants.get(&(id, *room)).is_some_and(|grant| {
+            grant.writable && decode_label(bytes).is_some_and(|label| grant.flows(&label))
+        })
     }
 }
 
+fn decode_label(bytes: &[u8]) -> Option<Label> {
+    let mut reader = Reader::payload(bytes);
+    let label = Label::read(&mut reader).ok()?;
+    reader.finish().ok()?;
+    Some(label)
+}
+
+struct Membership {
+    session: Session,
+    space: [u8; 32],
+    reads: Reads,
+}
+
 struct State {
+    updates: mpsc::UnboundedReceiver<Membership>,
     hub: PresenceHub<Decisions>,
     start: Instant,
     subscriptions: BTreeMap<(Session, [u8; 32]), BTreeSet<u32>>,
@@ -50,23 +70,32 @@ struct State {
 
 /// The transport polls this relay only after draining sequenced frames.
 #[derive(Clone)]
-pub struct Relay(Arc<Mutex<State>>);
+pub struct Relay {
+    state: Arc<Mutex<State>>,
+    updates: mpsc::UnboundedSender<Membership>,
+}
 
 impl Relay {
     pub(crate) fn new(limits: PresenceLimits) -> Option<Self> {
-        Some(Self(Arc::new(Mutex::new(State {
-            hub: PresenceHub::new(limits, Decisions::default())?,
-            start: Instant::now(),
-            subscriptions: BTreeMap::new(),
-        }))))
+        let (updates, receiver) = mpsc::unbounded_channel();
+        Some(Self {
+            updates,
+            state: Arc::new(Mutex::new(State {
+                updates: receiver,
+                hub: PresenceHub::new(limits, Decisions::default())?,
+                start: Instant::now(),
+                subscriptions: BTreeMap::new(),
+            })),
+        })
     }
 
     pub(crate) fn connect(&self, id: Session, principal: Principal) {
-        self.0.lock().unwrap().hub.connect(id, principal);
+        self.state.lock().unwrap().hub.connect(id, principal);
     }
 
     pub(crate) fn disconnect(&self, id: Session) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        state.drain();
         state.subscriptions.retain(|(session, _), _| *session != id);
         let hub = &mut state.hub;
         hub.disconnect(id);
@@ -76,18 +105,66 @@ impl Relay {
             .retain(|room, _| hub.rooms.contains_key(room));
     }
 
+    /// A space worker enqueues membership before releasing its frames. The
+    /// transport drains it in order before using any cached decision.
     pub(crate) fn replace(&self, id: Session, space: [u8; 32], reads: Reads) {
-        let mut state = self.0.lock().unwrap();
-        if !state.hub.clients.contains_key(&id) {
+        let _ = self.updates.send(Membership {
+            session: id,
+            space,
+            reads,
+        });
+    }
+
+    /// A busy or malformed publication is dropped before durable admission.
+    pub fn publish(&self, id: Session, bytes: &[u8]) -> Publication {
+        let Some(message) = Present::decode(bytes) else {
+            return Publication::Dropped;
+        };
+        let Ok(mut state) = self.state.try_lock() else {
+            return Publication::Dropped;
+        };
+        state.drain();
+        let now = state.start.elapsed();
+        state.hub.publish(id, message, now)
+    }
+
+    /// Advances delivery bookkeeping only for accepted nonblocking sends.
+    pub fn flush(&self, id: Session, send: impl FnMut(Vec<u8>) -> bool) {
+        self.flush_at(id, Instant::now(), send);
+    }
+
+    fn flush_at(&self, id: Session, time: Instant, mut send: impl FnMut(Vec<u8>) -> bool) {
+        let Ok(mut state) = self.state.try_lock() else {
+            return;
+        };
+        state.drain();
+        let now = time.saturating_duration_since(state.start);
+        let rooms = state.hub.subscriptions(id).collect::<Vec<_>>();
+        for room in rooms {
+            state.hub.flush(id, room, now, false, |delta| {
+                delta.encode().is_some_and(&mut send)
+            });
+        }
+    }
+}
+
+impl State {
+    fn drain(&mut self) {
+        while let Ok(update) = self.updates.try_recv() {
+            self.replace(update.session, update.space, update.reads);
+        }
+    }
+
+    fn replace(&mut self, id: Session, space: [u8; 32], reads: Reads) {
+        if !self.hub.clients.contains_key(&id) {
             return;
         }
-        let old = state.subscriptions.remove(&(id, space)).unwrap_or_default();
+        let old = self.subscriptions.remove(&(id, space)).unwrap_or_default();
         if !reads.is_empty() {
-            state
-                .subscriptions
+            self.subscriptions
                 .insert((id, space), reads.keys().copied().collect());
         }
-        let hub = &mut state.hub;
+        let hub = &mut self.hub;
         hub.policy
             .grants
             .retain(|(session, r), _| *session != id || r.space != space);
@@ -116,38 +193,12 @@ impl Relay {
             .plans
             .retain(|room, _| hub.rooms.contains_key(room));
     }
-
-    /// A busy or malformed publication is dropped before durable admission.
-    pub fn publish(&self, id: Session, bytes: &[u8]) -> Publication {
-        let Some(message) = Present::decode(bytes) else {
-            return Publication::Dropped;
-        };
-        let Ok(mut state) = self.0.try_lock() else {
-            return Publication::Dropped;
-        };
-        let now = state.start.elapsed();
-        state.hub.publish(id, message, now)
-    }
-
-    /// Advances delivery bookkeeping only for accepted nonblocking sends.
-    pub fn flush(&self, id: Session, mut send: impl FnMut(Vec<u8>) -> bool) {
-        let Ok(mut state) = self.0.try_lock() else {
-            return;
-        };
-        let now = state.start.elapsed();
-        let rooms = state.hub.subscriptions(id).collect::<Vec<_>>();
-        for room in rooms {
-            state.hub.flush(id, room, now, false, |delta| {
-                delta.encode().is_some_and(&mut send)
-            });
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonfabric_core_kernel::Label;
+    use commonfabric_core_kernel::IntegrityPattern;
     use commonfabric_core_protocol::{
         presence::{Channel, Owner},
         wire::Writer,
@@ -195,6 +246,42 @@ mod tests {
     }
 
     #[test]
+    fn only_a_readable_room_and_the_publishing_actor_can_authorize_flow() {
+        let mut decisions = Decisions::default();
+        let label = Present::decode(&present()).unwrap().label;
+        assert!(!decisions.flows(&ROOM, &label));
+        let required = [IntegrityPattern::AuthoredBy {
+            sender: Some("ada".into()),
+            message_id: None,
+        }];
+        let grant =
+            |name, read| Grant::resolve(Role::Writer, name, read, Label::default(), &required);
+        decisions
+            .grants
+            .insert(([1; 32], ROOM), grant("ada", false));
+        assert!(!decisions.flows(&ROOM, &label));
+        decisions.grants.insert(([1; 32], ROOM), grant("ada", true));
+        decisions.grants.insert(([2; 32], ROOM), grant("bob", true));
+        assert!(decisions.flows(&ROOM, &label));
+        assert!(decisions.publisher_flows([1; 32], &ROOM, &label));
+        assert!(!decisions.publisher_flows([2; 32], &ROOM, &label));
+    }
+
+    #[test]
+    fn a_busy_relay_applies_queued_revocation_before_the_next_publication() {
+        let relay = relay();
+        let id = [1; 32];
+        relay.connect(id, [5; 32]);
+        subscribe(&relay, id, Role::Writer, 1);
+        assert_eq!(relay.publish(id, &present()), Publication::Applied);
+        let busy = relay.state.lock().unwrap();
+        relay.replace(id, ROOM.space, Reads::new());
+        drop(busy);
+        assert_eq!(relay.publish(id, &present()), Publication::Dropped);
+        assert!(relay.state.lock().unwrap().hub.rooms.is_empty());
+    }
+
+    #[test]
     fn t_server_17_window_policy_and_upgrade_remove_entries() {
         let relay = relay();
         let id = [1; 32];
@@ -204,14 +291,24 @@ mod tests {
         subscribe(&relay, id, Role::Writer, 1);
         assert_eq!(relay.publish(id, &present()), Publication::Applied);
         subscribe(&relay, id, Role::Reader, 1);
-        assert!(relay.0.lock().unwrap().hub.rooms[&ROOM].entries.is_empty());
+        relay.state.lock().unwrap().drain();
+        assert!(
+            relay.state.lock().unwrap().hub.rooms[&ROOM]
+                .entries
+                .is_empty()
+        );
         subscribe(&relay, id, Role::Writer, 1);
         assert_eq!(relay.publish(id, &present()), Publication::Applied);
         subscribe(&relay, id, Role::Writer, 2);
-        assert!(relay.0.lock().unwrap().hub.rooms[&ROOM].entries.is_empty());
+        relay.state.lock().unwrap().drain();
+        assert!(
+            relay.state.lock().unwrap().hub.rooms[&ROOM]
+                .entries
+                .is_empty()
+        );
         relay.replace(id, ROOM.space, Reads::new());
         assert_eq!(relay.publish(id, &present()), Publication::Dropped);
-        assert!(relay.0.lock().unwrap().hub.rooms.is_empty());
+        assert!(relay.state.lock().unwrap().hub.rooms.is_empty());
     }
 
     /// Exercise the relay over two binary sockets with explicit test leases.
@@ -235,14 +332,15 @@ mod tests {
             subscribe(&relay, reader, Role::Reader, 1);
             let bytes = a.next().await.unwrap().unwrap().into_data();
             assert_eq!(relay.publish(writer, &bytes), Publication::Applied);
+            let mut time = Instant::now();
             for disconnected in [false, true] {
                 if disconnected {
                     assert!(a.next().await.unwrap().unwrap().is_close());
                     relay.disconnect(writer);
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    time += Duration::from_millis(1);
                 }
                 let mut packet = None;
-                relay.flush(reader, |bytes| {
+                relay.flush_at(reader, time, |bytes| {
                     packet = Some(bytes);
                     true
                 });
@@ -251,7 +349,7 @@ mod tests {
                     .unwrap();
             }
             relay.disconnect(reader);
-            assert!(relay.0.lock().unwrap().hub.rooms.is_empty());
+            assert!(relay.state.lock().unwrap().hub.rooms.is_empty());
         };
         let clients = async {
             let (mut writer, _) = connect_async(&url).await.unwrap();

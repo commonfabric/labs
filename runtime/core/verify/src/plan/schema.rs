@@ -626,9 +626,19 @@ impl<'a> Schema<'a> {
                     def.ty.optional && relation.indexes.is_empty(),
                     InvalidRelationShape,
                 )?;
-                for policy in [def.ty.requires_integrity, def.write_ceiling, def.floor]
-                    .into_iter()
-                    .flatten()
+                require(
+                    relation.policies.authorized_writers.is_none(),
+                    InvalidPolicy,
+                )?;
+                for policy in [
+                    def.ty.requires_integrity,
+                    def.write_ceiling,
+                    def.floor,
+                    relation.policies.write_ceiling,
+                    relation.policies.declared_floor,
+                ]
+                .into_iter()
+                .flatten()
                 {
                     require(
                         self.plan

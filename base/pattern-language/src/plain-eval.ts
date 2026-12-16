@@ -138,6 +138,7 @@ export class PlainPresence {
             set(initial);
           }
           Object.defineProperty(state, name, {
+            enumerable: true,
             get() {
               check();
               const value = room.get(session)?.value;

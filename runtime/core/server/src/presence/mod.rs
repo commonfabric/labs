@@ -25,6 +25,11 @@ pub trait Policy {
         self.may_write(principal, room)
     }
     fn flows(&self, room: &Room, label: &[u8]) -> bool;
+    /// A room-wide label decision can be shared, but a writer's evidence
+    /// belongs to its session.
+    fn publisher_flows(&self, _id: Session, _room: &Room, _label: &[u8]) -> bool {
+        true
+    }
 }
 
 /// A publication has no effect on the session's event or delivery sequence.
@@ -234,8 +239,9 @@ impl<P: Policy> PresenceHub<P> {
         // policy position. Forget the decision with the last such entry.
         if !rx.writable
             || !(prior.is_some_and(|e| e.label == m.label)
-                || live.entries.values().any(|e| e.label == m.label)
-                || self.policy.flows(&m.room, &m.label))
+                || (self.policy.publisher_flows(id, &m.room, &m.label)
+                    && (live.entries.values().any(|e| e.label == m.label)
+                        || self.policy.flows(&m.room, &m.label))))
         {
             rx.not_relayed = true;
             return NotRelayed;
@@ -426,11 +432,11 @@ fn reconcile(
     }
     rx.readable = true;
     rx.writable = policy.session_write(id, principal, &room);
-    if live
-        .entries
-        .get(&id)
-        .is_some_and(|e| !rx.writable || !policy.flows(&room, &e.label))
-    {
+    if live.entries.get(&id).is_some_and(|e| {
+        !rx.writable
+            || !policy.publisher_flows(id, &room, &e.label)
+            || !policy.flows(&room, &e.label)
+    }) {
         live.entries.remove(&id);
         rx.not_relayed = true;
     }

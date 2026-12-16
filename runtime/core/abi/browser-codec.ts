@@ -551,19 +551,20 @@ function gestures(
 function publications(render: RenderBatch, tail: Bytes): RenderBatch {
   if (!tail.length) return render;
   const r = new FrameReader(tail, "payload");
-  const publications = r.list(() => ({
-    kind: "present" as const,
-    subId: r.u32(),
-    room: {
+  const publications = r.list(() => {
+    const subId = r.u32();
+    const room = {
       space: r.bytes(32).toHex(),
       ownerKind: "instance" as const,
       owner: r.bytes(32).toHex(),
       field: r.u32(),
       channel: r.bool() ? "caret" as const : "field" as const,
-    },
-    label: r.blob(),
-    value: r.bool() ? r.blob() : undefined,
-  }));
+    };
+    const label = r.blob();
+    const value = r.bool() ? r.blob() : undefined;
+    const membership = { kind: "present" as const, subId, room };
+    return label.length ? { ...membership, label, value } : membership;
+  });
   r.end();
   return { ...render, publications };
 }

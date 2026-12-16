@@ -41,6 +41,7 @@ struct Client {
     peer: Weak<Peer>,
     session: Arc<Session>,
     output: mpsc::Receiver<Outbound>,
+    presence_position: Option<commonfabric_core_kernel::MemoPosition>,
 }
 
 pub(super) struct Engine {
@@ -295,6 +296,7 @@ impl Live {
                 peer: Arc::downgrade(peer),
                 session,
                 output,
+                presence_position: None,
             });
         }
         match &message {
@@ -372,6 +374,17 @@ impl Live {
                     peer.closed.cancel();
                     continue;
                 }
+                if let Some(relay) = peer.presence.get()
+                    && let Some(reads) = engine.core.presence_updates(
+                        client.session.acting,
+                        engine.id,
+                        peer.verified.cap(),
+                        running.policy_position(),
+                        &mut client.presence_position,
+                    )
+                {
+                    relay.replace(peer.id, engine.id, reads);
+                }
                 while let Ok(wake) = client.output.try_recv() {
                     if let Some(bytes) = client.session.next_write(Some(wake)) {
                         if let Ok(message) = crate::protocol::ServerMessage::decode(&bytes) {
@@ -392,14 +405,6 @@ impl Live {
                             peer.send(with_generation(bytes, generation)?);
                         }
                     }
-                }
-                if let Some(relay) = peer.registry.relay() {
-                    let reads = engine.core.presence_reads(
-                        client.session.acting,
-                        engine.id,
-                        peer.verified.cap(),
-                    );
-                    relay.replace(peer.id, engine.id, reads);
                 }
                 if client.session.begin_resync() {
                     queue.resync(client.session.acting.id);

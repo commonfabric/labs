@@ -381,7 +381,7 @@ impl Schema<'_> {
                     self.plan
                         .queries
                         .get(q)
-                        .is_some_and(QueryDef::reads_presence)
+                        .is_some_and(|query| !query.presence_fields(self.plan).is_empty())
                 }),
                 InvalidBinding,
             )?;
@@ -1488,7 +1488,7 @@ impl Schema<'_> {
                         self.plan
                             .queries
                             .get(id)
-                            .is_some_and(QueryDef::reads_presence)
+                            .is_some_and(|query| !query.presence_fields(self.plan).is_empty())
                     }),
                 EventPrediction,
             )?;
@@ -1543,6 +1543,27 @@ impl Schema<'_> {
                     let EventBindingTarget::Handler { handler: id } = event.target else {
                         return Err(EventPrediction);
                     };
+                    // A local lookup can consume only room snapshots. A declared
+                    // input alone cannot prove that all the operators are local.
+                    for &id in &effects.reads.queries {
+                        let query = self.query(id)?;
+                        self.charge(query.nodes.len() + query.inputs.len())?;
+                        let mut rooms = PlanKeys::new();
+                        for node in &query.nodes {
+                            let Operator::Present { field } = &node.operator else {
+                                return Err(EventPrediction);
+                            };
+                            rooms.insert(ViewInput::Relation {
+                                relation: field.relation,
+                            });
+                        }
+                        require(
+                            !rooms.is_empty()
+                                && rooms == query.inputs
+                                && query.parameters.is_empty(),
+                            EventPrediction,
+                        )?;
+                    }
                     let captured: PlanKeys<_> = effects
                         .reads
                         .through_parameters
@@ -1579,12 +1600,6 @@ impl Schema<'_> {
                                 .inputs
                                 .iter()
                                 .all(|input| captured.contains(input))
-                            && effects.reads.queries.iter().all(|q| {
-                                self.plan
-                                    .queries
-                                    .get(q)
-                                    .is_some_and(QueryDef::reads_presence)
-                            })
                             && !self.plan.interface.trusted_actions.contains_key(&id)
                             && !self.plan.interface.event_floors.contains_key(&id)
                             && !self.plan.interface.member_requirements.contains_key(&id)

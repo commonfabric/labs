@@ -220,7 +220,10 @@ export class RowDriver {
   /** Sends a best-effort publication for a subscribed room. */
   present(message: PresentMessage) {
     const limits = this.#welcome?.limits.presence;
-    if (!limits || (message.value?.length ?? 0) > limits.maxPresenceBytes) {
+    if (
+      !this.#welcome?.offers?.includes("presence") || !limits ||
+      (message.value?.length ?? 0) > limits.maxPresenceBytes
+    ) {
       return false;
     }
     try {

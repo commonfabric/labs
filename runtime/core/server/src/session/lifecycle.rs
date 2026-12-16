@@ -311,6 +311,7 @@ impl Deployment {
             *self.key.redaction_key(),
         )
         .map_err(|_| invalid())?;
+        let principal = verified.principal().digest();
         let acting = verified.principal().to_string();
 
         let requirements = Requirements {
@@ -360,11 +361,6 @@ impl Deployment {
             requirements.understands.iter().any(|f| f == FEATURE)
                 && registry.features.offers.iter().any(|f| f == FEATURE)
         });
-        if presence.is_some()
-            && let Some(relay) = self.sessions.relay()
-        {
-            relay.connect(public_id, verified.principal().digest());
-        }
         registry.sessions.insert(
             token,
             Active {
@@ -380,7 +376,14 @@ impl Deployment {
             ClientKind::Row => commonfabric_core_store::sequencer::BatchLimits::default().max_bytes,
         };
         let welcome = Control::Welcome {
-            offers: registry.features.offers.clone(),
+            // Only a transport with a presence dispatcher can advertise it.
+            offers: registry
+                .features
+                .offers
+                .iter()
+                .filter(|f| *f != FEATURE)
+                .cloned()
+                .collect(),
             principal: acting,
             expires,
             renewal_nonce,
@@ -395,6 +398,12 @@ impl Deployment {
             token,
             server_signature: proof.to_vec(),
         };
+        drop(registry);
+        if presence.is_some()
+            && let Some(relay) = self.sessions.relay()
+        {
+            relay.connect(public_id, principal);
+        }
         Ok((
             Lease {
                 presence,

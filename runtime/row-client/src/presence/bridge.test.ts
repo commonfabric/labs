@@ -1,6 +1,7 @@
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
+import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { type Bytes, FrameReader, FrameWriter } from "../protocol/binary.ts";
 import type { Peer } from "../protocol/collaborative.ts";
 import {
@@ -22,6 +23,7 @@ describe("PresenceBridge", () => {
   } as const;
   const welcome: Welcome = {
     kind: "welcome",
+    offers: ["base", "presence"],
     session: 5,
     principal,
     expires: 100n,
@@ -48,13 +50,13 @@ describe("PresenceBridge", () => {
     subId: 1,
     label: Uint8Array.of(1),
   };
-  function setup() {
+  function setup(session = welcome) {
     const sent: Bytes[] = [];
     const received: Bytes[] = [];
     const carets: Peer[][] = [];
     const frames: ((ms: number) => void)[] = [];
     const bridge = new PresenceBridge(
-      welcome,
+      session,
       (b) => !!sent.push(b),
       (b) => received.push(b),
       (_, p) => carets.push(p),
@@ -108,6 +110,79 @@ describe("PresenceBridge", () => {
       r.endMessage();
     }
   });
+  it("leaves editor traffic on the text transport when only limits are present", () => {
+    const { bridge, frames } = setup({ ...welcome, offers: ["base"] });
+    bridge.update([{ ...publication, room: { ...room, channel: "caret" } }]);
+    const address = { kind: "editor", subId: 1, view: 2, hole: 3 } as const;
+    expect(bridge.editor({ ...address, action: "join" })).toBe(false);
+    expect(
+      bridge.editor({
+        ...address,
+        action: "publish",
+        name: "",
+        version: 1n,
+        from: 0,
+        to: 0,
+      }),
+    ).toBe(false);
+    expect(bridge.editor({ ...address, action: "leave" })).toBe(false);
+    expect(frames).toHaveLength(0);
+  });
+
+  it("decodes a read-only room and an explicit empty snapshot from the core", () => {
+    const batch = (ids: number[]) => {
+      const w = new FrameWriter("payload");
+      w.u32(0);
+      w.u32(0);
+      w.u64(0xffffffffffffffffn);
+      w.list(ids, (id) => {
+        w.u32(id);
+        w.bytes(Uint8Array.fromHex(room.space));
+        w.bytes(Uint8Array.fromHex(room.owner));
+        w.u32(room.field);
+        w.u8(0);
+        w.blob(Uint8Array.of());
+        w.u8(0);
+      });
+      return browserCoreCodec.decodeChanges(w.finish()).publications;
+    };
+    expect(batch([1])).toEqual([{ kind: "present", subId: 1, room }]);
+    expect(batch([])).toEqual([]);
+  });
+
+  it("receives remote entries after a refused write and drops absent subscriptions", () => {
+    const { bridge, frames, sent, received } = setup();
+    const remote = encodePresence({
+      kind: "presence",
+      room,
+      status: "delta",
+      changed: [{ number: 7n, principal, value: Uint8Array.of(42) }],
+      removed: [],
+    });
+    bridge.update([{ ...publication, value: Uint8Array.of(3) }]);
+    bridge.update([{ kind: "present", room, subId: 1 }]);
+    frames.shift()!(0);
+    expect(sent).toHaveLength(0);
+    bridge.receive(remote);
+    expect(received).toHaveLength(1);
+    bridge.update([{ ...publication, subId: 2 }]);
+    bridge.receive(remote);
+    expect(received).toHaveLength(2);
+    bridge.update([]);
+    bridge.receive(remote);
+    expect(received).toHaveLength(2);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("does not republish a stale value after leaving the final room", () => {
+    const { bridge, sent, frames } = setup();
+    bridge.update([{ ...publication, value: Uint8Array.of(3) }]);
+    bridge.update([]);
+    bridge.update([publication]);
+    frames.shift()!(0);
+    expect(sent).toHaveLength(0);
+  });
+
   it("keeps caret versions and entry numbers while ignoring client names", () => {
     const { bridge, carets, frames, sent } = setup();
     const caret = { ...room, channel: "caret" } as const;

@@ -151,6 +151,34 @@ function replace(
 
 describe("plan-codec", () => {
   describe("Rust wire parity", () => {
+    it("round-trips presence fields, collaborative text and room reads", () => {
+      const rust = decodeExecutablePlan(RUST_EXECUTABLE);
+      const relation = rust.relations.get(1)!;
+      const column = relation.fields.get(1)!;
+      const query = rust.queries.get(0)!;
+      const plan: ExecutablePlan = {
+        ...rust,
+        relations: new Map([[1, {
+          ...relation,
+          fields: new Map([
+            [1, { ...column, storage: { variant: "Presence" } }],
+            [2, { ...column, storage: { variant: "CollaborativeText" } }],
+          ]),
+        }]]),
+        queries: new Map([[0, {
+          ...query,
+          nodes: [{
+            rowType: query.nodes[0].rowType,
+            operator: { variant: "Present", field: { relation: 1, field: 1 } },
+          }],
+          output: { ...query.output, node: 0 },
+        }]]),
+      };
+      expect(decodeExecutablePlan(encodeExecutablePlan(plan).bytes)).toEqual(
+        plan,
+      );
+    });
+
     it("encodes only nonempty sender handler sets in canonical order", () => {
       const plan = decodeExecutablePlan(RUST_EXECUTABLE);
       const encode = (senderHandlers: Set<number>) =>

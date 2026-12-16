@@ -5,9 +5,6 @@ use commonfabric_core_exec::client::presence::Publication;
 
 pub(super) fn append(core: &mut Core, output: &mut Writer, deadline: Option<bool>) {
     let publications = core.browser.publications();
-    if publications.is_empty() {
-        return;
-    }
     // Keep the whole extension optional, including when the render batch
     // already occupies the full message budget.
     let encoded = (|| -> Result<_> {
@@ -31,7 +28,12 @@ pub(super) fn append(core: &mut Core, output: &mut Writer, deadline: Option<bool
             w.bytes(&instance)?;
             w.u32(field)?;
             w.byte(u8::from(caret))?;
-            evidence::encode(&mut w, &label)?;
+            // The empty label blob is reserved for membership without a write.
+            if let Some(label) = label {
+                evidence::encode(&mut w, &label)?;
+            } else {
+                blob_out(&mut w, &[])?;
+            }
             w.byte(u8::from(value.is_some()))?;
             if let Some(value) = value {
                 let mut raw = Writer::payload();

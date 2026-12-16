@@ -42,6 +42,10 @@ limit, respectively. For text, the value limit counts UTF-16 code units. Each
 unit occupies two wire bytes in addition to the field's four-byte count. A
 missing tag leaves that budget unspecified.
 
+The client uses the presence relay only when the authenticated `welcome` offers
+`presence` in tag 9 and supplies its limits in tag 12. With limits alone, the
+editor continues to send carets over the collaborative text transport.
+
 ### Several sessions on one connection (CONN-24)
 
 A `welcome` may state the positive u32 session limit in tag 8. Without it the
@@ -104,6 +108,19 @@ An instance reference is tag 0 and a u32 explicit mount, or tag 1 and an
 instance reference followed by a u32 region number. A list reference is an
 instance reference followed by a u32 list number. The TypeScript adapter
 represents binary identifiers as lowercase hex.
+
+### Presence in render replies
+
+A `submit` or `tick` reply can end with a list of all subscribed rooms. Before
+that list, `tick` writes the deadline or u64 maximum if none exists. An omitted
+list leaves membership unchanged. A list of length zero removes every
+subscription from the relay bridge.
+
+Each item contains the u32 subscription, 32-byte space, 32-byte instance, u32
+field, a channel byte (0 for a field, 1 for a caret), a label blob and an
+optional value blob. An empty label blob keeps the room readable and carries no
+write. For a field with a label, an absent value clears the entry. The editor
+supplies caret values separately.
 
 ## Source on demand
 

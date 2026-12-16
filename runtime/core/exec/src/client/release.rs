@@ -117,6 +117,11 @@ impl Recipient {
         self.events.get(id).copied()
     }
 
+    /// The position of the last successfully admitted image.
+    pub fn policy_position(&self, id: u32) -> Option<MemoPosition> {
+        Some(self.subscriptions.get(&id)?.policy.position)
+    }
+
     pub fn views(&self, id: u32) -> Option<&views::Image> {
         Some(&self.subscriptions.get(&id)?.views)
     }
@@ -585,6 +590,41 @@ impl First {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn presence_requirements(
+    policies: &PlanTable<PolicyId, PolicyDef>,
+    policy: &BrowserPolicy,
+    relation: &RelationPolicies,
+    def: &FieldDef,
+) -> Result<Vec<commonfabric_core_kernel::IntegrityPattern>, Refusal> {
+    if relation.authorized_writers.is_some() {
+        return Err(Refusal::Refused);
+    }
+    let mut required = Vec::new();
+    for id in [
+        def.ty.requires_integrity,
+        def.write_ceiling,
+        def.floor,
+        relation.write_ceiling,
+        relation.declared_floor,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let declaration = policies.get(&id).ok_or(Refusal::Refused)?;
+        if declaration.authorized_writers.is_some() {
+            return Err(Refusal::Refused);
+        }
+        if let Some(patterns) = policy.floors.get(&id).filter(|p| !p.is_empty()) {
+            required.extend_from_slice(patterns);
+        } else if declaration.integrity != IntegrityExpr::None {
+            return Err(Refusal::Refused);
+        }
+    }
+    Ok(required)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Recipient {
     /// Resolves the current subscription against exactly the labels admitted
     /// with its image. No room identifier comes from the publisher.
@@ -622,7 +662,7 @@ impl Recipient {
         let mut grants = Vec::new();
         for field in fields {
             let def = &plan.relations[&field.relation].fields[&field.field];
-            let label = &world.field_labels[&(field.relation, field.field)];
+            let label = presence::declared(&world, &field)?;
             let declared = views::portable(&labels, label)?;
             let mut readable = labels
                 .can_access_id(&display, label)
@@ -632,15 +672,8 @@ impl Recipient {
                     binding == &field && world.may_receive_presence(&mut labels, &display, *input)
                 });
             }
-            let mut required = Vec::new();
-            for policy in [def.ty.requires_integrity, def.write_ceiling]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(patterns) = sub.policy.floors.get(&policy) {
-                    required.extend_from_slice(patterns);
-                }
-            }
+            let relation = &plan.relations[&field.relation].policies;
+            let required = presence_requirements(&plan.policies, &sub.policy, relation, def)?;
             let mut grant = presence::Grant::resolve(
                 role,
                 &self.session.principal,
@@ -648,14 +681,86 @@ impl Recipient {
                 declared,
                 &required,
             );
-            if def
-                .write_ceiling
-                .is_some_and(|p| plan.policies[&p].authorized_writers.is_some())
+            for id in [relation.write_ceiling, def.write_ceiling]
+                .into_iter()
+                .flatten()
             {
-                grant.writable = false;
+                let ceiling = world.policies.get(&id).ok_or(Refusal::Refused)?;
+                grant.ceilings.push(views::portable(&labels, ceiling)?);
             }
             grants.push((field, grant));
         }
         Ok(grants)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod presence_tests {
+    use super::*;
+    use commonfabric_core_kernel::IntegrityPattern;
+
+    #[test]
+    fn presence_requires_every_declared_floor_and_refuses_handler_authority() {
+        let id = PolicyId(1);
+        let mut policies = PlanTable::from([(
+            id,
+            PolicyDef {
+                confidentiality: Confidentiality {
+                    clauses: Default::default(),
+                },
+                integrity: IntegrityExpr::All { terms: vec![] },
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: None,
+            },
+        )]);
+        let mut relation = RelationPolicies::default();
+        let mut def = FieldDef {
+            ty: FieldType {
+                ty: TypeId(1),
+                optional: true,
+                requires_integrity: None,
+            },
+            nested_path: None,
+            storage: StorageClass::Presence,
+            default: None,
+            floor: None,
+            write_ceiling: None,
+        };
+        let by = IntegrityPattern::AuthoredBy {
+            sender: Some("ada".into()),
+            message_id: None,
+        };
+        for slot in 0..5 {
+            def.ty.requires_integrity = (slot == 0).then_some(id);
+            def.write_ceiling = (slot == 1).then_some(id);
+            def.floor = (slot == 2).then_some(id);
+            relation.write_ceiling = (slot == 3).then_some(id);
+            relation.declared_floor = (slot == 4).then_some(id);
+            let mut policy = BrowserPolicy::default();
+            let check =
+                |policy: &BrowserPolicy| presence_requirements(&policies, policy, &relation, &def);
+            assert_eq!(check(&policy), Err(Refusal::Refused));
+            policy.floors.insert(id, vec![]);
+            assert_eq!(check(&policy), Err(Refusal::Refused));
+            policy.floors.insert(id, vec![by.clone()]);
+            assert_eq!(check(&policy), Ok(vec![by.clone()]));
+        }
+        let policy = BrowserPolicy::default();
+        let declaration = policies.get_mut(&id).unwrap();
+        declaration.integrity = IntegrityExpr::None;
+        declaration.authorized_writers = Some(Confidentiality {
+            clauses: Default::default(),
+        });
+        assert_eq!(
+            presence_requirements(&policies, &policy, &relation, &def),
+            Err(Refusal::Refused)
+        );
+        relation.declared_floor = None;
+        relation.authorized_writers = Some(id);
+        assert_eq!(
+            presence_requirements(&policies, &policy, &relation, &def),
+            Err(Refusal::Refused)
+        );
     }
 }
