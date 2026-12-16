@@ -969,6 +969,10 @@ pub fn run_world_with(
     };
     let acted = act(scenario, &mut session, &mut failures);
     session.take_up(Doing::Wait);
+    gateway.settle_writes();
+    for endpoint in &endpoints {
+        endpoint.settle_writes();
+    }
     let acted_until = clock::now();
     let events = session.request(|session| session.events());
     let export = if options.export

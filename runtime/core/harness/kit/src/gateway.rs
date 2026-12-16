@@ -713,6 +713,17 @@ impl Gateway {
         self.shared.names
     }
 
+    /// Wait for any response currently being written to record its departure
+    /// time so clocks read afterward order at or after the last response.
+    pub(crate) fn settle_writes(&self) {
+        let state = self.shared.lock();
+        let (_state, _waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, WRITE_LIMIT, |state| state.writing > 0)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+
     /// Every request received so far, in the order they arrived. A response
     /// that is being written has left before this returns, so the time a
     /// request's response left is there once the peer has read the response.
