@@ -185,7 +185,12 @@ cf read "$app/count"
   ```
 
   For a change in spelling that preserves the field's identity, use
-  `--rename fields/4252057499:profile=principal` instead.
+  `--rename fields/4252057499:profile=principal` instead. Combine decisions
+  in one command when the same upgrade also drops a field. For example,
+  to keep the ID of `profile` and reserve the ID of `alias`, pass both
+  `--rename fields/4252057499:profile=principal` and
+  `--retire fields/4252057499:alias` to each command. A successful
+  `check` leaves the lock on disk untouched.
 - `source SPACE PLAN_HASH` fetches an owner's saved entry, module texts,
   lock and compiler information directly. It needs no running instance or
   subscription. A plan without source returns `no-source`.

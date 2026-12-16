@@ -531,11 +531,11 @@ fn check_and_save_identify_an_incompatible_upgrade_and_preserve_the_source() {
 #[test]
 fn confirmed_field_edits_upgrade_the_same_lineage() {
     const V1: &str = r#"import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
-type Person = {name:string; profile:Default<string,"">};
+type Person = {name:string; profile:Default<string,"">; alias:Default<string,"">};
 type State = {people:Default<Person[],[]>};
 export const Poll = pattern((s:PatternState<State>)=>({count:s.people.length}));
 "#;
-    let s = Server::start();
+    let s = unified_server();
     let entry = s.dir.path().join("poll.ts");
     for flag in ["--retire", "--rename"] {
         let created = s.ok(&["create"]);
@@ -553,7 +553,13 @@ export const Poll = pattern((s:PatternState<State>)=>({count:s.people.length}));
             .to_string();
         let old = &lock["fields"][&relation]["active"]["profile"];
         assert!(old.is_number());
-        fs::write(&entry, V1.replace("profile", "principal")).unwrap();
+        let alias = &lock["fields"][&relation]["active"]["alias"];
+        assert!(alias.is_number());
+        fs::write(
+            &entry,
+            V1.replace("profile", "principal").replace("alias", "email"),
+        )
+        .unwrap();
         let section = format!("fields/{relation}");
         let edit = if flag == "--rename" {
             format!("{section}:profile=principal")
@@ -569,7 +575,16 @@ export const Poll = pattern((s:PatternState<State>)=>({count:s.people.length}));
                 assert!(diagnostic["message"].as_str().unwrap().contains(name));
             }
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
-            let result = s.ok(&[args.as_slice(), &[flag, &edit]].concat());
+            // One confirmed change leaves another ambiguous removal in the same scope.
+            let partial = [args.as_slice(), &[flag, &edit]].concat();
+            let rejected = s.run(1, &partial, 4);
+            assert_eq!(rejected["diagnostics"][0]["rule"], "PLAN-11", "{rejected}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            let result = s.ok(&[
+                partial.as_slice(),
+                &["--retire", &format!("{section}:alias")],
+            ]
+            .concat());
             if command == "check" {
                 assert_eq!(result["status"], "checked");
                 assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -581,11 +596,17 @@ export const Poll = pattern((s:PatternState<State>)=>({count:s.people.length}));
             let fields = &updated["fields"][&relation];
             let new = &fields["active"]["principal"];
             assert!(new.is_number());
+            assert!(fields["active"]["email"].is_number());
+            assert_ne!(fields["active"]["email"], *alias);
+            let retired = fields["retired"].as_array().unwrap();
+            assert!(retired.contains(alias));
             if flag == "--rename" {
                 assert_eq!(new, old);
+                assert_eq!(retired.len(), 1);
             } else {
                 assert_ne!(new, old);
-                assert_eq!(fields["retired"], json!([old]));
+                assert!(retired.contains(old));
+                assert_eq!(retired.len(), 2);
             }
         }
     }
@@ -3073,8 +3094,7 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     assert_eq!(syncs, [3, 1], "{events:?}");
 }
 
-#[test]
-fn unified_server_installs_a_live_root_and_bounds_each_creator() {
+fn unified_server() -> Server {
     let dir = tempfile::tempdir().unwrap();
     let binary = env!("CARGO_BIN_EXE_cf");
     let root = dir.path();
@@ -3118,7 +3138,12 @@ fn unified_server_installs_a_live_root_and_bounds_each_creator() {
             .spawn()
             .unwrap(),
     );
-    let s = Server::listening(process, dir, deployment);
+    Server::listening(process, dir, deployment)
+}
+
+#[test]
+fn unified_server_installs_a_live_root_and_bounds_each_creator() {
+    let s = unified_server();
     let entry = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../patterns/system/home/main.tsx"
