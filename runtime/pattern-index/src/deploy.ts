@@ -36,6 +36,7 @@ import {
   PatternIndexError,
   type PatternIndexProgram,
 } from "./client.ts";
+import { completeProgram } from "./data-files.ts";
 
 /**
  * Supplies the index client a deploy reads through. A factory rather than a
@@ -51,23 +52,28 @@ export type PatternIndexClientFactory = () => Promise<PatternIndexClient>;
  * failure whose cause is nowhere near the omission.
  */
 export const runtimeProgramFromIndex = (
-  program: PatternIndexProgram,
-): RuntimeProgram => ({
-  main: program.main,
-  files: program.files.map((file) => ({
-    name: file.name,
-    contents: file.contents,
-  })),
-  ...(program.mainExport !== undefined
-    ? { mainExport: program.mainExport }
-    : {}),
-  ...(program.sourceRoots !== undefined
-    ? { sourceRoots: [...program.sourceRoots] }
-    : {}),
-  ...(program.dataFiles !== undefined
-    ? { dataFiles: [...program.dataFiles] }
-    : {}),
-});
+  fetched: PatternIndexProgram,
+): RuntimeProgram => {
+  // A data file of the person's own version made on another machine has no
+  // contents here; compiling without it would run into its absence later.
+  const program = completeProgram(fetched);
+  return {
+    main: program.main,
+    files: program.files.map((file) => ({
+      name: file.name,
+      contents: file.contents,
+    })),
+    ...(program.mainExport !== undefined
+      ? { mainExport: program.mainExport }
+      : {}),
+    ...(program.sourceRoots !== undefined
+      ? { sourceRoots: [...program.sourceRoots] }
+      : {}),
+    ...(program.dataFiles !== undefined
+      ? { dataFiles: [...program.dataFiles] }
+      : {}),
+  };
+};
 
 /**
  * The published patterns a program composes, read off the `cf:pattern:<id>`

@@ -134,5 +134,8 @@ export async function openPatternIndexClient(
     signer: options.signer,
     ...(options.fetchFn === undefined ? {} : { fetchFn: options.fetchFn }),
     ...(chain === undefined ? {} : { proofs: indexProofs(chain) }),
+    // The store this machine keeps the index's state in keeps a private
+    // version's data files too (`data-files.ts`).
+    dataFileStore: store,
   });
 }

@@ -23,6 +23,12 @@ import type { PatternIndexFetch } from "./http-fetch.ts";
 import type { PatternIndexAdmitRole, PatternIndexRole } from "./roles.ts";
 import { encodeHex } from "@std/encoding/hex";
 import { sha256 } from "@commonfabric/content-hash";
+import {
+  type PatternIndexDataFileStore,
+  restoreDataFiles,
+  withheldDataFiles,
+  withholdDataFiles,
+} from "./data-files.ts";
 
 /** Own and publication-bounded inherited evidence computed by the index. */
 export interface PatternIndexSignals {
@@ -274,13 +280,28 @@ export interface PatternIndexProgramFile {
 }
 
 /**
+ * A data file of a private version, kept on its owner's machine: its name and
+ * the SHA-256 of its contents, which the index holds instead of them
+ * (`data-files.ts`).
+ */
+export interface PatternIndexWithheldFile {
+  name: string;
+  sha256: string;
+}
+
+/**
  * The published program, in the shape a `RuntimeProgram` is assembled from.
  * Present only when `getPattern` was asked for source.
  */
 export interface PatternIndexProgram {
   main: string;
   mainExport?: string;
-  files: readonly PatternIndexProgramFile[];
+
+  /**
+   * A file read back may be withheld: a data file of the caller's own
+   * version whose contents were never on this machine.
+   */
+  files: readonly (PatternIndexProgramFile | PatternIndexWithheldFile)[];
   sourceRoots?: readonly string[];
   dataFiles?: readonly string[];
 }
@@ -852,6 +873,9 @@ export interface PatternIndexPublishLineageRequest {
    * that refusal, and nothing is named.
    */
   versionId?: string;
+
+  /** The contents of that version's withheld data files; see `shareVersion`. */
+  dataFiles?: readonly PatternIndexProgramFile[];
 }
 
 export interface PatternIndexPublishLineageResponse {
@@ -1158,6 +1182,9 @@ export interface PatternIndexPublishResponse {
 /** An owner's request that a pattern be considered for discovery. */
 export interface PatternIndexRequestListingRequest {
   patternId: string;
+
+  /** The contents of the version's withheld data files; see `shareVersion`. */
+  dataFiles?: readonly PatternIndexProgramFile[];
 }
 
 /**
@@ -1438,6 +1465,22 @@ export interface PatternIndexClientOptions {
    * sync can run longer.
    */
   githubOidc?: () => Promise<string>;
+
+  /**
+   * Where a publish keeps the data files it withholds, and a read finds
+   * them again (`data-files.ts`). A client without one refuses to publish a
+   * program with a data file to withhold, rather than send or lose it.
+   */
+  dataFileStore?: PatternIndexDataFileStore;
+}
+
+/** How a publish sends a program's data files. */
+export interface PatternIndexPublishOptions {
+  /**
+   * `send` for a pattern public by design (a repository's, a seeded building
+   * block), whose data files go up with it. Withheld otherwise.
+   */
+  dataFiles?: "send";
 }
 
 /** A JSON object's own property, or `undefined` for anything else. */
@@ -1466,10 +1509,18 @@ const programProblem = (program: unknown): string | undefined => {
   const files = ownField(program, "files");
   if (!Array.isArray(files)) return "program.files is not an array";
   for (const [index, file] of files.entries()) {
-    for (const key of ["name", "contents"]) {
-      if (typeof ownField(file, key) !== "string") {
-        return `program.files[${index}].${key} is not a string`;
-      }
+    if (typeof ownField(file, "name") !== "string") {
+      return `program.files[${index}].name is not a string`;
+    }
+    const contents = ownField(file, "contents");
+    const hash = ownField(file, "sha256");
+    if ((contents === undefined) === (hash === undefined)) {
+      return `program.files[${index}] carries neither or both of contents and sha256`;
+    }
+    if (typeof (contents ?? hash) !== "string") {
+      return `program.files[${index}].${
+        contents === undefined ? "sha256" : "contents"
+      } is not a string`;
     }
   }
   for (const key of ["sourceRoots", "dataFiles"]) {
@@ -1499,6 +1550,7 @@ export class PatternIndexClient {
   readonly #signer: FirstPartyHttpSigner;
   readonly #proofs?: readonly string[];
   readonly #githubOidc?: () => Promise<string>;
+  readonly #dataFileStore?: PatternIndexDataFileStore;
 
   constructor(options: PatternIndexClientOptions) {
     // The function name is appended to the base's path, so a base carrying a
@@ -1529,6 +1581,7 @@ export class PatternIndexClient {
       this.#proofs = [...options.proofs];
     }
     this.#githubOidc = options.githubOidc;
+    this.#dataFileStore = options.dataFileStore;
   }
 
   /**
@@ -1650,18 +1703,22 @@ export class PatternIndexClient {
    * @throws PatternIndexError when the answer carries a program without the
    * shape of a {@link PatternIndexProgram}, naming what is missing.
    */
-  getPattern(request: PatternIndexGetRequest): Promise<PatternIndexPattern> {
-    return this.#call<PatternIndexPattern>(
-      "getPattern",
-      {
-        ...(request.ref !== undefined
-          ? { ref: request.ref }
-          : { patternId: request.patternId }),
-        ...(request.includeSource !== undefined
-          ? { includeSource: request.includeSource }
-          : {}),
-      },
-      (answer) => programProblem(ownField(answer, "program")),
+  async getPattern(
+    request: PatternIndexGetRequest,
+  ): Promise<PatternIndexPattern> {
+    return await this.#restored(
+      await this.#call<PatternIndexPattern>(
+        "getPattern",
+        {
+          ...(request.ref !== undefined
+            ? { ref: request.ref }
+            : { patternId: request.patternId }),
+          ...(request.includeSource !== undefined
+            ? { includeSource: request.includeSource }
+            : {}),
+        },
+        (answer) => programProblem(ownField(answer, "program")),
+      ),
     );
   }
 
@@ -1721,8 +1778,17 @@ export class PatternIndexClient {
     });
   }
 
+  /**
+   * Publishes a version. Each data file that may hold the person's own data
+   * is withheld (`data-files.ts`): kept in the client's store, and sent as
+   * its hash, unless `options.dataFiles` says `send`.
+   *
+   * @throws Error when there is a data file to withhold and the client has
+   *   no store to keep it in.
+   */
   async publishPattern(
     request: PatternIndexPublishRequest,
+    options: PatternIndexPublishOptions = {},
   ): Promise<PatternIndexPublishResponse> {
     // The index places a synced version in its path's lineage itself.
     if (
@@ -1734,6 +1800,7 @@ export class PatternIndexClient {
         "a publish with a repository source names no predecessor, lineage or slot",
       );
     }
+    const program = await this.#withheld(request.program, options);
     const schemas = {
       ...(request.argumentSchema !== undefined
         ? { argumentSchema: request.argumentSchema }
@@ -1744,7 +1811,7 @@ export class PatternIndexClient {
     };
     return await this.#call<PatternIndexPublishResponse>("publishPattern", {
       patternId: request.patternId,
-      program: request.program,
+      program,
       meta: {
         ...(request.directQuery !== undefined
           ? { directQuery: request.directQuery }
@@ -1787,6 +1854,33 @@ export class PatternIndexClient {
         ? { deployedTo: pieceRef("deployedTo", request.deployedTo) }
         : {}),
     });
+  }
+
+  async #withheld(
+    program: PatternIndexProgram,
+    options: PatternIndexPublishOptions,
+  ): Promise<PatternIndexProgram> {
+    if (options.dataFiles === "send") return program;
+    if (this.#dataFileStore === undefined) {
+      if (withheldDataFiles(program).length === 0) return program;
+      throw new Error(
+        "this pattern index client keeps no data files, so it cannot keep a version's data files off the index",
+      );
+    }
+    return await withholdDataFiles(program, this.#dataFileStore);
+  }
+
+  /** `answer` with the withheld files the store holds put back. */
+  async #restored<T extends { program?: PatternIndexProgram }>(
+    answer: T,
+  ): Promise<T> {
+    if (answer.program === undefined || this.#dataFileStore === undefined) {
+      return answer;
+    }
+    return {
+      ...answer,
+      program: await restoreDataFiles(answer.program, this.#dataFileStore),
+    };
   }
 
   /** Withdraws the lineages of repository paths that are gone. */
@@ -1940,10 +2034,16 @@ export class PatternIndexClient {
   }
 
   /** One of the caller's versions, with its source when asked. */
-  getVersion(
+  async getVersion(
     request: PatternIndexGetVersionRequest,
   ): Promise<PatternIndexVersion> {
-    return this.#call("getVersion", { ...request });
+    return await this.#restored(
+      await this.#call<PatternIndexVersion>(
+        "getVersion",
+        { ...request },
+        (answer) => programProblem(ownField(answer, "program")),
+      ),
+    );
   }
 
   /**
@@ -1960,10 +2060,17 @@ export class PatternIndexClient {
    * Asks that one of the caller's versions be checked and shared anonymously,
    * on `channel` (stable when unsaid). On a source already shared, it moves
    * the channel: `stable` promotes the newest shared version, and is refused
-   * (409 `not_newest`) for an older one.
+   * (409 `not_newest`) for an older one. A version whose data files were withheld is shared only with their
+   * contents in `dataFiles` (`withheldDataFiles`), which the index checks
+   * against their hashes and puts in the public record alone; without them
+   * it refuses, 409 `data_withheld`.
    */
   shareVersion(
-    request: { versionId: string; channel?: PatternIndexChannel },
+    request: {
+      versionId: string;
+      channel?: PatternIndexChannel;
+      dataFiles?: readonly PatternIndexProgramFile[];
+    },
   ): Promise<PatternIndexShareVersionResponse> {
     return this.#call("shareVersion", { ...request });
   }

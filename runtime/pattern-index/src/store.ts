@@ -1,7 +1,10 @@
 /**
  * What `cf` keeps on this machine about one pattern index: the key the
  * person's membership is rooted at, the chains other keys act through, and
- * which pattern each entry file last published as.
+ * which pattern each entry file last published as. It also keeps the
+ * contents of the data files a private version withholds from the index
+ * (`data-files.ts`), under `data-files/<sha256>`; they are the person's own
+ * data, kept as privately as the root key.
  *
  * The root key is made for the index alone and never doubles as the
  * person's Common Fabric identity, so nothing the index learns about the
@@ -71,6 +74,7 @@ const PENDING_MOVE = "pending-root-move";
 const NOTED_NOT_JOINED = "noted-not-joined";
 const SLOT_KEY = "slot.key";
 const KEEPS_VERSIONS = "keeps-versions";
+const DATA_FILES = "data-files";
 
 /**
  * The directory every index's store lives under, one subdirectory per index
@@ -463,6 +467,41 @@ export class PatternIndexStore {
     } catch {
       throw new Error(`${join(this.#dir, name)} is not JSON`);
     }
+  }
+
+  /**
+   * Keeps a withheld data file's contents under their SHA-256, which the
+   * caller computed (`dataFileSha256`); contents already kept are left as
+   * they are.
+   */
+  async keepDataFile(sha256: string, contents: string): Promise<void> {
+    const path = this.#dataFilePath(sha256);
+    await this.#ensureDir();
+    await Deno.mkdir(join(this.#dir, DATA_FILES), {
+      recursive: true,
+      mode: 0o700,
+    });
+    const temp = `${path}.${crypto.randomUUID()}.tmp`;
+    await Deno.writeTextFile(temp, contents, { createNew: true, mode: 0o600 });
+    await Deno.rename(temp, path);
+  }
+
+  /** A withheld data file's contents by their SHA-256, or `undefined` for none kept. */
+  async readDataFile(sha256: string): Promise<string | undefined> {
+    await this.#checkPrivate();
+    try {
+      return await Deno.readTextFile(this.#dataFilePath(sha256));
+    } catch (error) {
+      if (isNotFound(error)) return undefined;
+      throw error;
+    }
+  }
+
+  #dataFilePath(sha256: string): string {
+    if (!/^[0-9a-f]{64}$/.test(sha256)) {
+      throw new Error("a data file is kept by its SHA-256, in lowercase hex");
+    }
+    return join(this.#dir, DATA_FILES, sha256);
   }
 
   /** Writes beside and renames, so a reader never sees half a file. */

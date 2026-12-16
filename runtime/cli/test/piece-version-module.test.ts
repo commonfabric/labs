@@ -25,6 +25,7 @@ const RECORDED: VersionOutcome = {
     seq: 3,
   },
   dataFileCount: 0,
+  keptHere: 0,
   personalDataFiles: [],
 };
 
