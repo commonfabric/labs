@@ -58,9 +58,14 @@ export declare namespace JSX {
   interface IntrinsicElements extends
     Omit<
       NativeIntrinsic,
+      | "cf-chip"
       | "cf-code-editor"
       | "cf-file"
+      | "cf-heading"
+      | "cf-list-item"
+      | "cf-separator"
       | "cf-submit-input"
+      | "cf-text"
       | "img"
       | "audio"
       | "video"
@@ -99,6 +104,75 @@ export declare namespace JSX {
     "cf-principal-input": {
       "oncf-change"?: (event: { value: Principal }) => void;
     };
+    // The display controls below take plain values. A view binding already
+    // follows its source, so none of them accepts a cell.
+    "cf-text":
+      & Omit<
+        NativeIntrinsic["cf-text"],
+        "variant" | "tone" | "block" | "truncate"
+      >
+      & {
+        variant?:
+          | "caption"
+          | "body-compact"
+          | "body"
+          | "body-large"
+          | "heading-sm"
+          | "heading-md"
+          | "heading-lg";
+        tone?:
+          | "default"
+          | "muted"
+          | "tertiary"
+          | "disabled"
+          | "primary"
+          | "success"
+          | "warning"
+          | "error";
+        block?: boolean;
+        truncate?: boolean;
+      };
+    "cf-heading":
+      & Omit<NativeIntrinsic["cf-heading"], "level" | "noMargin">
+      & { level?: number; noMargin?: boolean };
+    "cf-separator":
+      & Omit<NativeIntrinsic["cf-separator"], "orientation" | "decorative">
+      & { orientation?: "horizontal" | "vertical"; decorative?: boolean };
+    "cf-chip":
+      & Omit<
+        NativeIntrinsic["cf-chip"],
+        | "label"
+        | "color"
+        | "variant"
+        | "size"
+        | "removable"
+        | "interactive"
+        | "oncf-remove"
+        | "oncf-click"
+      >
+      & {
+        label?: string;
+        color?: "neutral" | "primary" | "accent" | "danger";
+        size?: "xs" | "sm" | "md" | "lg" | "xl";
+        removable?: boolean;
+        interactive?: boolean;
+        "oncf-remove"?: (event: Record<string, never>) => void;
+        "oncf-click"?: (event: Record<string, never>) => void;
+      };
+    "cf-list-item":
+      & Omit<
+        NativeIntrinsic["cf-list-item"],
+        "label" | "description" | "expandable" | "expanded" | "disabled"
+      >
+      & {
+        label?: string;
+        description?: string;
+        expandable?: boolean;
+        expanded?: boolean;
+        disabled?: boolean;
+        "oncf-click"?: (event: { label: string }) => void;
+        "oncf-expand"?: (event: { expanded: boolean }) => void;
+      };
     "cf-code-editor":
       & Omit<
         NativeIntrinsic["cf-code-editor"],
