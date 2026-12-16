@@ -127,29 +127,32 @@ fn t_htest_8_an_interrupted_run_is_the_same_whether_the_kit_or_the_harness_is_sl
     // on with the scenario. In the first pace the kit is late, in the second
     // the replies are.
     let time = Duration::from_millis(150);
-    for pace in [
-        Pace {
-            pause: time,
-            ..Pace::default()
-        },
-        Pace {
-            delay: time,
-            ..Pace::default()
-        },
-    ] {
+    let late = Pace {
+        pause: time,
+        ..Pace::default()
+    };
+    let slow = Pace {
+        delay: time,
+        ..Pace::default()
+    };
+    std::thread::scope(|scope| {
         for scenario in [
             "message-a-canceled-run-never-sent-is-context-of-the-next-turn",
             "message-reaches-the-model-with-its-next-request",
             "canceling-a-run-cancels-its-pending-call",
         ] {
-            let swept = sweep_at(&named(scenario), &binary(&[]), pace).unwrap();
-            assert!(
-                swept.failures.is_empty(),
-                "{scenario} at {pace:?}: {:#?}",
-                swept.failures
-            );
+            for pace in [late, slow] {
+                scope.spawn(move || {
+                    let swept = sweep_at(&named(scenario), &binary(&[]), pace).unwrap();
+                    assert!(
+                        swept.failures.is_empty(),
+                        "{scenario} at {pace:?}: {:#?}",
+                        swept.failures
+                    );
+                });
+            }
         }
-    }
+    });
 }
 
 #[test]
