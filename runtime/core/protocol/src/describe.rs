@@ -26,6 +26,18 @@ pub struct Described {
     pub lineage: LineageId,
     pub plan_hash: PlanHash,
     pub exports: Vec<Export>,
+    pub indexes: Vec<DeclaredIndex>,
+}
+
+/// An exported query expression and its physical order, without source text
+/// or the value of a filter parameter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeclaredIndex {
+    pub relation: u32,
+    pub index: u32,
+    pub query: u32,
+    pub expression: String,
+    pub keys: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -357,6 +369,23 @@ impl Described {
             export.write(&mut w).ok()?;
         }
         let body = w.finish();
+        let indexes = if self.indexes.is_empty() {
+            None
+        } else {
+            let mut w = Writer::payload();
+            count(&mut w, self.indexes.len()).ok()?;
+            for read in &self.indexes {
+                w.u32(read.relation).ok()?;
+                w.u32(read.index).ok()?;
+                w.u32(read.query).ok()?;
+                put(&mut w, &read.expression).ok()?;
+                count(&mut w, read.keys.len()).ok()?;
+                for key in &read.keys {
+                    put(&mut w, key).ok()?;
+                }
+            }
+            Some(w.finish())
+        };
         let encoded = self
             .existence
             .as_ref()
@@ -373,6 +402,7 @@ impl Described {
                 Some(&body),
                 encoded.as_deref(),
                 (!evidence.is_empty()).then_some(&evidence),
+                indexes.as_deref(),
             ],
         )
     }
@@ -392,6 +422,7 @@ impl Described {
             Some(body),
             entry,
             evidence,
+            indexes,
         ] = r.optional_fields().ok()?
         else {
             return None;
@@ -418,6 +449,23 @@ impl Described {
         .ok()?;
         r.finish().ok()?;
         evidence.map(Reader::finish).transpose().ok()?;
+        let indexes = if let Some(bytes) = indexes {
+            let mut r = Reader::payload(bytes);
+            let reads = list(&mut r, |r| {
+                Ok(DeclaredIndex {
+                    relation: r.u32()?,
+                    index: r.u32()?,
+                    query: r.u32()?,
+                    expression: string(r)?,
+                    keys: list(r, string)?,
+                })
+            })
+            .ok()?;
+            r.finish().ok()?;
+            reads
+        } else {
+            vec![]
+        };
         Some(Self {
             seq,
             existence,
@@ -425,6 +473,7 @@ impl Described {
             lineage: LineageId(lineage.try_into().ok()?),
             plan_hash: PlanHash(hash.try_into().ok()?),
             exports,
+            indexes,
         })
     }
 }

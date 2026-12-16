@@ -17,11 +17,11 @@ mod tests;
 use std::collections::BTreeSet;
 
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_exec::eval::indexed::{SortedWindow, sorted_window};
+use commonfabric_core_exec::eval::indexed::{Bound, SortedWindow, sorted_window_for};
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::{Clearance, Label};
+use commonfabric_core_kernel::{Clearance, FactoredLabel, Label};
 use commonfabric_core_store::{
-    binding::{Row, Snapshot, Window},
+    binding::{Row, Snapshot},
     labels::LabelStore,
     schema::{RelationKey, Value},
 };
@@ -39,6 +39,12 @@ pub(in crate::directory) struct Named {
     /// The relations an event appends to. It creates rows in them and has no
     /// other effect on them, where a move counts as a removal.
     appends: BTreeSet<RelationId>,
+}
+
+impl Named {
+    pub(super) fn indexed(&self) -> bool {
+        self.window.is_some()
+    }
 }
 
 /// Both views and verbs can reach additional rows through imported interfaces.
@@ -76,12 +82,25 @@ fn local_fields(plan: &ExecutablePlan, relation: RelationId) -> bool {
 
 /// The relations a read of `view` names. A view with a template mounts
 /// further views, so a read of one is not bounded.
-pub(super) fn view(plan: &ExecutablePlan, view: ViewId) -> Option<Named> {
+pub(super) fn view(
+    plan: &ExecutablePlan,
+    view: ViewId,
+    caller: &[Literal],
+    count: Option<u32>,
+) -> Option<Named> {
     let view = plan.views.get(&view)?;
     // A field kept for each session is joined to a row after the load, by
     // the row's identifier, so such a relation is loaded whole.
-    let window =
-        sorted_window(plan, view.query).filter(|window| local_fields(plan, window.relation));
+    let window = sorted_window_for(plan, view.query, caller)
+        .filter(|window| local_fields(plan, window.relation))
+        .map(|mut window| {
+            // A client cursor needs the rows through the anchor. A first
+            // page can stop at its count when the index supplies the order.
+            if window.sorted && window.rows.is_none() {
+                window.rows = count;
+            }
+            window
+        });
     view.template.is_none().then(|| Named {
         relations: collections(plan, view.inputs.iter().cloned()),
         window,
@@ -199,80 +218,114 @@ pub(super) fn loaded(plan: &ExecutablePlan, lock: Option<&[u8]>, named: Named) -
     })
 }
 
-/// The rows a window reads through its index: from the start of the index
-/// in each class, as many of the instance's live rows as the window can
-/// hold. `keep` says whether a row is one the projection loads. Returns
-/// `None` where the projection has to scan the relation to answer as it
-/// would have: a class of the index is withheld from `clearance`, a row's
-/// sort field is NaN, which the comparison and the index order differently,
-/// or the rows of other instances outnumber this one's at the start of the
-/// index.
+/// The same two alternatives as the projection's row check. A grant
+/// supplies its own clearance and ceiling, never one half of either test.
+pub(super) struct Viewer<'a> {
+    pub store: &'a LabelStore,
+    pub clearance: &'a Clearance,
+    pub has_read_grant: bool,
+    pub grant: Option<Clearance>,
+    pub admits: &'a dyn Fn(&Label) -> bool,
+    pub delegated: &'a dyn Fn(&Label) -> bool,
+}
+
+impl Viewer<'_> {
+    /// A read bound applies to every stored label before evaluation.
+    /// Check headers only when a class in the dictionary could refuse
+    /// the projection, even on a row outside the requested range.
+    pub(super) fn projection_admitted(
+        &self,
+        snapshot: &Snapshot<'_>,
+        key: RelationKey,
+        owner: &[u8; 32],
+    ) -> commonfabric_core_store::binding::Result<bool> {
+        let permits = |id| {
+            if self.has_read_grant {
+                self.allows(id)
+            } else {
+                admits_class(id, resolved_class(self.store, id), self.admits)
+            }
+        };
+        let allowed = (0..)
+            .map_while(|id| self.store.class_shape(id).map(|_| permits(id)))
+            .collect::<Vec<_>>();
+        if allowed.iter().all(|&ok| ok) {
+            return Ok(true);
+        }
+        snapshot.projection_admitted(key, owner, |id| allowed.get(id as usize) == Some(&true))
+    }
+
+    pub(super) fn withheld_membership(
+        &self,
+        snapshot: &Snapshot<'_>,
+        key: RelationKey,
+        owner: &[u8; 32],
+        time: i64,
+    ) -> commonfabric_core_store::binding::Result<Option<u32>> {
+        use commonfabric_core_store::schema::Index;
+        Ok(snapshot
+            .projection_classes(key, Index::Owner, time, owner)?
+            .into_iter()
+            .find(|&class| !self.allows(class)))
+    }
+
+    fn allows(&self, id: u32) -> bool {
+        let shape = resolved_class(self.store, id);
+        admits_class(id, shape, |label| {
+            let Some(shape) = shape else { return false };
+            (self.admits)(label)
+                && (self.clearance.allows(shape)
+                    || self.grant.as_ref().is_some_and(|c| c.allows(shape))
+                        && (self.delegated)(label))
+        })
+    }
+}
+
+/// A strict query cannot silently omit a withheld contributor (LABEL-39).
+/// The ordinary evaluator decides ambiguous cases. No seek, including a
+/// NaN probe, runs in a class outside the viewer's authority.
 pub(super) fn window_rows(
     snapshot: &Snapshot<'_>,
-    store: &LabelStore,
-    clearance: &Clearance,
+    viewer: &Viewer<'_>,
     key: RelationKey,
     window: &SortedWindow,
     time: i64,
-    keep: impl Fn(&Row) -> bool,
+    owner: &[u8; 32],
+    prefix: &[Option<Value>],
 ) -> commonfabric_core_store::binding::Result<Option<Vec<Row>>> {
-    // A projection keeps a row through the second it expires in, and the
-    // store's seek counts that row as expired, so the seek starts a second
-    // earlier.
-    let classes = snapshot.live_classes(key, window.index, time.saturating_sub(1))?;
-    let readable = |class: &u32| {
-        store
-            .label(*class)
-            .and_then(|label| store.dictionary().resolve(label).ok())
-            .is_some_and(|shape| clearance.allows(shape))
-    };
-    if !classes.iter().all(readable) {
-        return Ok(None);
-    }
-    let page = |class, prefix, limit, after: Option<&_>| {
-        snapshot.ordered_page(
-            key,
-            Window {
-                index: window.index,
-                class,
-                prefix,
-                reverse: false,
-                limit,
-            },
-            after,
-        )
-    };
-    // The comparison finds NaN equal to every number, where the index
-    // orders it after every number. The index ties the two zeros, as the
-    // comparison does.
-    let unordered = [Some(Value::Number(Number::new(f64::NAN).bits()))];
-    let mut rows = vec![];
-    // Rows read past the window, before the scan is the cheaper answer.
-    let spare = 4 * window.rows + 64;
-    for class in classes {
-        if !page(class, &unordered, 1, None)?.is_empty() {
-            return Ok(None);
+    window.seek(snapshot, key, owner, time, prefix, |class| {
+        viewer.allows(class)
+    })
+}
+
+/// Resolves the same singleton and default as the evaluator. A missing
+/// value, an expired binding or withheld provenance requires ordinary evaluation.
+pub(super) fn prefix(
+    window: &SortedWindow,
+    policy: &super::BrowserPolicy,
+    rows: &[super::ConfirmedRow],
+    viewer: &Viewer<'_>,
+) -> Option<Vec<Option<Value>>> {
+    let value = match &window.equality {
+        None => return Some(vec![]),
+        Some((_, Bound::Value(v))) => v,
+        Some((_, Bound::Input(input))) => {
+            let addr = policy.inputs.get(input)?;
+            let row = &rows.iter().find(|r| r.relation == addr.relation)?.row;
+            if row.expiry.is_some_and(|end| end < policy.time as i64)
+                || !viewer.allows(row.labels.existence)
+                || !viewer.allows(
+                    *row.field_labels
+                        .get(&addr.field.0)
+                        .unwrap_or(&row.labels.derived),
+                )
+            {
+                return None;
+            }
+            row.fields.get(&addr.field.0)?
         }
-        let (mut kept, mut read, mut after) = (0, 0, None);
-        while kept < window.rows {
-            let batch = page(class, &[], (window.rows - kept) as u32, after.as_ref())?;
-            if batch.is_empty() {
-                break;
-            }
-            for (_, cursor, row) in batch {
-                read += 1;
-                if keep(&row) {
-                    kept += 1;
-                    rows.push(row);
-                }
-                after = Some(cursor);
-            }
-            if read > window.rows + spare {
-                return Ok(None);
-            }
-        }
-    }
-    Ok(Some(rows))
+    };
+    Some(vec![Some(value.clone())])
 }
 
 /// The relations a projection scans for a request that names `named`.
@@ -346,16 +399,20 @@ pub(super) fn admits_every_class(store: &LabelStore, peer: &Peer) -> bool {
     (0..)
         .map_while(|id| store.class_shape(id).map(|_| id))
         .all(|id| {
-            let shape = store
-                .label(id)
-                .and_then(|label| store.dictionary().resolve(label).ok());
-            admits_class(id, shape, |label| peer.verified.admits_label(label))
+            admits_class(id, resolved_class(store, id), |label| {
+                peer.verified.admits_label(label)
+            })
         })
+}
+
+/// A class with unbound expiry slots has no label for projection admission.
+pub(super) fn resolved_class(store: &LabelStore, id: u32) -> Option<&FactoredLabel> {
+    store.dictionary().resolve(store.label(id)?).ok()
 }
 
 fn admits_class(
     id: u32,
-    shape: Option<&commonfabric_core_kernel::FactoredLabel>,
+    shape: Option<&FactoredLabel>,
     admits: impl FnOnce(&Label) -> bool,
 ) -> bool {
     let Some(shape) = shape else { return false };

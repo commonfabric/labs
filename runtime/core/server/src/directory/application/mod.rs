@@ -458,6 +458,8 @@ impl Execution<'_> {
         let mut borrowed = std::collections::BTreeSet::new();
         let mut contextual = context::Rows::new();
         let mut append_positions = BTreeMap::new();
+        let mut pending_window = None;
+
         let (mut bindings, positions) = if let Some((view, image)) = &installed.branch {
             // The store offers checked point reads on a branch. Enumerate
             // candidates from the retained base and the staged overlay keys.
@@ -533,17 +535,25 @@ impl Execution<'_> {
                 },
             )
         } else {
-            let loaded = named
-                .filter(|_| {
-                    reads::bounded(
-                        installed.ui.is_some(),
-                        configured,
-                        peer.map(|p| p.verified.has_read_grant()),
-                        || peer.is_some_and(|p| reads::admits_every_class(&store, p)),
-                    )
-                })
-                .and_then(|named| reads::loaded(plan, installed.lock.as_deref(), named));
-            let clearance = crate::describe::clearance_at(actor, &store, time);
+            let loaded = named.and_then(|named| {
+                if configured || installed.ui.is_some() || peer.is_none() {
+                    return None;
+                }
+                let mut load = reads::loaded(plan, installed.lock.as_deref(), named)?;
+                if !reads::bounded(
+                    false,
+                    false,
+                    peer.map(|p| p.verified.has_read_grant()),
+                    || peer.is_some_and(|p| reads::admits_every_class(&store, p)),
+                ) {
+                    // Keep every other relation subject to the projection's
+                    // admission checks when the peer has a restricted scope.
+                    let target = load.window.as_ref()?.relation;
+                    load.scanned
+                        .extend(plan.relations.keys().copied().filter(|r| *r != target));
+                }
+                Some(load)
+            });
             let bindings = reader
                 .read(|snapshot| {
                     let id = Id::from_bytes(instance);
@@ -666,25 +676,10 @@ impl Execution<'_> {
                                 }
                                 continue;
                             };
-                            let live = |row: &commonfabric_core_store::binding::Row| {
-                                owns(relation, row.owner)
-                                    && row.partition == 0
-                                    && row.expiry.is_none_or(|end| end.0 >= time as i64)
-                            };
-                            if let Some(rows) = reads::window_rows(
-                                snapshot,
-                                &store,
-                                &clearance,
-                                key,
-                                window,
-                                time as i64,
-                                live,
-                            )? {
-                                for row in rows {
-                                    collect(key, row);
-                                }
-                                continue;
-                            }
+                            // The equality input can belong to a later
+                            // singleton. Resolve it after binding all inputs.
+                            pending_window = Some((key, window.clone()));
+                            continue;
                         }
                         for mut row in snapshot.scan_relation(key)? {
                             if let Some(source) = collection {
@@ -901,6 +896,65 @@ impl Execution<'_> {
             target.row.fields.insert(address.field.0, v.value.clone());
             target.row.field_labels.insert(address.field.0, v.label);
         }
+        let mut withheld_membership = None;
+        if let Some((key, window)) = pending_window {
+            let relation = window.relation;
+            let peer = peer?;
+            let viewer = reads::Viewer {
+                store: &store,
+                clearance: &clearance,
+                has_read_grant: peer.verified.has_read_grant(),
+                grant: delegated.map(|p| crate::describe::clearance_at(p, &store, time)),
+                admits: &|label| peer.verified.admits_label(label),
+                delegated: &|label| peer.verified.admits_read_label(label),
+            };
+            let prefix = reads::prefix(&window, &policy, &rows, &viewer);
+            let selected = reader
+                .read(|snapshot| {
+                    if !viewer.projection_admitted(snapshot, key, &instance)? {
+                        // A grant outside this space requires actor clearance only
+                        // if Home supplies a fallback. Let the full load decide.
+                        if viewer.has_read_grant && viewer.grant.is_none() {
+                            return snapshot.scan_relation(key).map(Some);
+                        }
+                        return Ok(None);
+                    }
+                    if let Some(prefix) = prefix
+                        && let Some(found) = reads::window_rows(
+                            snapshot,
+                            &viewer,
+                            key,
+                            &window,
+                            time as i64,
+                            &instance,
+                            &prefix,
+                        )?
+                    {
+                        return Ok(Some(found));
+                    }
+                    // Strict scans observe every live row's existence.
+                    // The owner index carries exactly that label. Let the
+                    // evaluator observe a withheld membership without
+                    // decoding any row from the withheld class.
+                    if let Some(class) =
+                        viewer.withheld_membership(snapshot, key, &instance, time as i64)?
+                    {
+                        withheld_membership = Some((relation, class));
+                        return Ok(Some(vec![]));
+                    }
+                    snapshot.scan_relation(key).map(Some)
+                })
+                .ok()??;
+            rows.extend(
+                selected
+                    .into_iter()
+                    .filter(|row| row.owner == instance && row.partition == 0)
+                    .map(|row| ConfirmedRow {
+                        relation,
+                        row: row.into(),
+                    }),
+            );
+        }
         let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
             ui::local_rows(plan, &policy, &rows)
         } else {
@@ -908,8 +962,12 @@ impl Execution<'_> {
         };
         labels.advance_positions(store.position()).ok()?;
         let mut classes = BTreeMap::new();
-        for &id in policy.bindings.values() {
-            let shape = store.class_shape(id)?;
+        for &id in policy
+            .bindings
+            .values()
+            .chain(withheld_membership.as_ref().map(|(_, id)| id))
+        {
+            let shape = reads::resolved_class(&store, id)?;
             classes.insert(id, labels.intern(ui::portable(shape)?).ok()?);
         }
         for row in &rows {
@@ -920,7 +978,7 @@ impl Execution<'_> {
                 .chain([&row.labels.existence, &row.labels.derived])
             {
                 if let std::collections::btree_map::Entry::Vacant(slot) = classes.entry(id) {
-                    let shape = store.dictionary().resolve(store.label(id)?).ok()?;
+                    let shape = reads::resolved_class(&store, id)?;
                     if !shape.exchange_units().is_empty() {
                         return None;
                     }
@@ -945,6 +1003,12 @@ impl Execution<'_> {
             vec![]
         };
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        if let Some((relation, class)) = withheld_membership {
+            let label = labels
+                .join_ids(world.existence.get(&relation)?, &classes[&class])
+                .ok()?;
+            world.existence.insert(relation, label);
+        }
         world.append_positions = append_positions.into_iter().collect();
         let mut origins = BTreeMap::new();
         for item in patterns {

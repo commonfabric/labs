@@ -66,6 +66,7 @@ counts every request since the restart, so that it includes waking the space.
 | `event.update_by_key`                               | `upsert` of one message whose key is stored, at keys spread over the store                                       |
 | `event.unrelated_value`                             | A write to one value that no message row depends on                                                              |
 | `read.rows_with_key.after_write`                    | The messages of one conversation, after that conversation is selected                                            |
+| `work.rows_with_key`                                | Rows read and decoded, pages read, and expected message count for each successful conversation read              |
 | `read.search.rare_term`, `read.search.common_terms` | The first 50 hits for a token one message holds, and for three common words                                      |
 | `fresh.write_to_subscriber`                         | From sending one new message until a subscriber of the conversation list has it                                  |
 | `memory.*`                                          | The server's resident memory after the figures at a size, and with the subscriber                                |

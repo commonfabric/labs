@@ -261,6 +261,21 @@ pub(crate) fn describe_plan(
         plan,
         remaining: 65536,
     };
+    let caller = |schema: &mut Schema, parameters: &[Parameter]| {
+        parameters
+            .iter()
+            .filter(|p| p.source == ParameterSource::Caller)
+            .map(|p| {
+                Some(Field {
+                    id: p.id.0,
+                    name: p.id.0.to_string(),
+                    optional: false,
+                    label: "dynamic".into(),
+                    ty: schema.ty(p.ty, 0)?,
+                })
+            })
+            .collect::<Option<_>>()
+    };
     let mut exports = Vec::new();
     let interface = &plan.interface;
     if access.can_read() {
@@ -271,7 +286,7 @@ pub(crate) fn describe_plan(
                 name: name(&out.name.current)?,
                 kind: ExportKind::Output,
                 description: None,
-                parameters: vec![],
+                parameters: caller(&mut schema, &plan.queries[&q].parameters)?,
                 rows: Some(schema.rows(out.row_type, q, Some(out))?),
                 event: None,
                 result: None,
@@ -304,26 +319,12 @@ pub(crate) fn describe_plan(
             });
         }
         for (id, q) in &interface.queries {
-            let parameters = q
-                .parameters
-                .iter()
-                .filter(|p| p.source == ParameterSource::Caller)
-                .map(|p| {
-                    Some(Field {
-                        id: p.id.0,
-                        name: p.id.0.to_string(),
-                        optional: false,
-                        label: "dynamic".into(),
-                        ty: schema.ty(p.ty, 0)?,
-                    })
-                })
-                .collect::<Option<_>>()?;
             exports.push(Export {
                 id: id.0,
                 name: name(&q.name.current)?,
                 kind: ExportKind::Query,
                 description: None,
-                parameters,
+                parameters: caller(&mut schema, &q.parameters)?,
                 rows: Some(schema.rows(q.row_type, q.query, None)?),
                 event: None,
                 result: None,
@@ -455,7 +456,73 @@ pub(crate) fn describe_plan(
             }
         }
     }
+    let mut indexes = vec![];
+    for export in &exports {
+        let query = match export.kind {
+            ExportKind::Output | ExportKind::View => plan.views.get(&ViewId(export.id))?.query,
+            ExportKind::Query => interface.queries.get(&ExportQueryId(export.id))?.query,
+            _ => continue,
+        };
+        let Some(read) = interface.index_reads.get(&query) else {
+            continue;
+        };
+        let IndexDef::Ordered { keys } = &plan.relations[&read.relation].indexes[&read.index]
+        else {
+            return None;
+        };
+        let keys = keys
+            .iter()
+            .map(|key| {
+                let name = match key.column {
+                    OrderColumn::Field { field } => format!("field({})", field.0),
+                    OrderColumn::InputOrder => "input-order".into(),
+                    OrderColumn::RowIdentity => "row-id".into(),
+                };
+                format!(
+                    "{name} {}",
+                    if key.direction == Direction::Ascending {
+                        "asc"
+                    } else {
+                        "desc"
+                    }
+                )
+            })
+            .collect();
+        let expr = commonfabric_core_verify::row_lookup(plan, query)?;
+        let mut expression = export.name.clone();
+        if let Some(eq) = expr.equality {
+            let source = match eq.argument {
+                QueryArgument::Constant { id } => format!("constant({})", id.0),
+                QueryArgument::Parameter { id } => format!("parameter({})", id.0),
+                _ => return None,
+            };
+            let member = eq.member.map_or_else(String::new, |n| format!(".{n}"));
+            expression.push_str(&format!(
+                " filter(field({}) === {source}{member})",
+                eq.field.0
+            ));
+        }
+        if let Some((field, direction)) = expr.sort {
+            let order = if direction == Direction::Ascending {
+                "asc"
+            } else {
+                "desc"
+            };
+            expression.push_str(&format!(" sort(field({}) {order})", field.0));
+        }
+        if expr.window.is_some() {
+            expression.push_str(" slice");
+        }
+        indexes.push(commonfabric_core_abi::describe::DeclaredIndex {
+            relation: read.relation.0,
+            index: read.index.0,
+            query: query.0,
+            expression,
+            keys,
+        });
+    }
     Some(Described {
+        indexes,
         existence: None,
         seq: 1,
         request_id: request.request_id,

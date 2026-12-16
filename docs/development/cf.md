@@ -284,7 +284,10 @@ which principal reads it.
 
 - `resolve ADDRESS` prints the canonical target and kind.
   `describe ADDRESS` lists visible exports, types and requirements for an
-  instance.
+  instance. Its `indexes` array pairs each indexed window or equality filter
+  with the query expression, relation and index IDs, and ordered key columns.
+  Expressions that share an index have separate entries. Parameters and
+  constants appear by ID so the description reveals no filter values.
 - `read VIEW` requests one window. `follow VIEW` keeps the session open,
   renews its lease and prints the first window and subsequent deltas until
   interrupted or disconnected. Both accept `--count N` (default 100 or the

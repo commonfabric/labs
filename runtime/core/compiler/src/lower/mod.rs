@@ -415,6 +415,7 @@ fn build(
             }
         }
         l.outputs(&body_file, body, &root, outputs, &output)?;
+        l.declare_window_indexes();
         if l.graph.facts.listing_permissions.contains(&origin) {
             for (&view, out) in &l.plan.interface.outputs {
                 if !out.fields.is_empty() {

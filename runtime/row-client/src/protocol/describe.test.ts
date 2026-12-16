@@ -66,6 +66,29 @@ describe("describe", () => {
     );
   });
 
+  it("round trips the declared indexes of exported expressions", () => {
+    const reply = decodeDescription(
+      Uint8Array.fromHex(vectors.reads.delivery.interface),
+    );
+    if (reply.kind !== "described") throw new TypeError("Expected interface");
+    const message = {
+      ...reply,
+      indexes: [{
+        relation: 1,
+        index: 2,
+        query: 3,
+        expression: "thread",
+        keys: [
+          "field(4) asc",
+          "field(5) desc",
+          "input-order asc",
+          "row-id asc",
+        ],
+      }],
+    };
+    expect(decodeDescription(encodeDescription(message))).toEqual(message);
+  });
+
   for (const v of [...vectors.reads.accepted, ...vectors.reads.skipped]) {
     it(
       ("canonical" in v ? "skips unknown fields on " : "round trips ") + v.name,

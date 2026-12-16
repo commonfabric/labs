@@ -145,6 +145,9 @@ impl WindowRead<'_> {
         while let Some(Reverse((_, i))) = heap.pop() {
             let (class, stream) = &mut streams[i];
             let (key, cursor, row) = stream.next().expect("heap holds stream heads");
+            if row.visibility.get(&self.index) != Some(class) {
+                return Err(Refusal::Refused);
+            }
             if row.expiry.is_none_or(|t| t > self.now) {
                 if skipped < self.offset {
                     skipped += 1;
@@ -250,8 +253,8 @@ impl WindowRead<'_> {
 use super::{EvalCounters, Evaluator, QueryOutput};
 use commonfabric_core_ir::plan::{
     Comparison, Direction, ExecutablePlan, Exit, FieldId, IndexDef, Operation, Operator,
-    OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RelationSource, RowSetMode,
-    Scope, TypeDef, ValueId, WindowAnchor,
+    OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope, TypeDef,
+    ValueId, WindowAnchor,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use std::collections::BTreeMap;
@@ -272,6 +275,22 @@ impl EqualitySeek {
         let [parameter] = query.parameters.as_slice() else {
             return None;
         };
+        if parameter.source == ParameterSource::Caller
+            && let Some(read) = commonfabric_core_verify::row_lookup(plan, id)
+            && let Some(eq) = read.equality
+            && eq.member.is_none()
+            && matches!(eq.argument,QueryArgument::Parameter{id} if id == parameter.id)
+            && let Some(declaration) = plan.interface.index_reads.get(&id)
+            && plan.relations[&read.relation].scope == Scope::PerSpace
+        {
+            return Some(Self {
+                relation: RelationKey {
+                    lineage: plan.header.lineage,
+                    relation: read.relation,
+                },
+                index: Index::Declared(declaration.index.0),
+            });
+        }
         let [scan, filter, ..] = query.nodes.as_slice() else {
             return None;
         };
@@ -557,119 +576,277 @@ impl Evaluator<'_> {
     }
 }
 
-/// The most rows a window read from an index gives its reader. A window
-/// that ends further in is answered by a pass.
-const SORTED_WINDOW_ROWS: usize = 1024;
-
-/// A query whose rows an index of the store selects: a window over a sort
-/// of a stored relation's rows by one number field.
+/// A verified selection of stored rows. An unbounded equality reads just
+/// the equal range and leaves input order to the ordinary evaluator.
+#[derive(Clone)]
 pub struct SortedWindow {
-    /// The relation the query reads.
     pub relation: RelationId,
-    /// The index the plan declares for the sort (PLAN-101).
     pub index: Index,
-    /// How many rows from the start of the index hold the window.
-    pub rows: usize,
+    pub rows: Option<u32>,
+    pub sorted: bool,
+    pub equality: Option<(FieldId, Bound)>,
 }
 
-/// Recognizes a query that reads a relation only as a window over a sort by
-/// one number field, with an index declared for it (PLAN-101, STORE-38).
-/// Evaluated on the first `rows` rows of the index, in every class, the
-/// query gives what it gives on the whole relation, unless a row's field is
-/// NaN, which the comparison and the index order differently.
-pub fn sorted_window(plan: &ExecutablePlan, id: QueryId) -> Option<SortedWindow> {
-    let query = plan.queries.get(&id)?;
-    let (scan, sort, window, tail) = match query.nodes.as_slice() {
-        [scan, sort, window] => (scan, sort, window, None),
-        [scan, sort, window, tail] => (scan, sort, window, Some(tail)),
-        _ => return None,
-    };
-    let (
-        Operator::Scan { relation },
-        Operator::Sort {
-            from: sorted,
-            compare,
-        },
-        Operator::Window { spec, from },
-    ) = (&scan.operator, &sort.operator, &window.operator)
-    else {
-        return None;
-    };
-    // The one node that may follow reads the window's rows and nothing
-    // else of the space.
-    if let Some(tail) = tail {
-        let Operator::Map {
-            from,
-            function,
-            sub_key: None,
-        } = &tail.operator
-        else {
-            return None;
-        };
-        let reads = &plan.functions.get(function.0 as usize)?.effects.reads;
-        if from.node.0 != 2
-            || reads.relations.iter().any(|read| read != relation)
-            || reads.fields.iter().any(|read| read.relation != *relation)
-            || !reads.queries.is_empty()
-            || !reads.inputs.is_empty()
-        {
-            return None;
+#[derive(Clone)]
+pub enum Bound {
+    Value(Value),
+    Input(commonfabric_core_ir::plan::InputId),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SortedWindow {
+    /// Returns candidates for the ordinary evaluator from one pinned
+    /// projection snapshot. The host checks both clearance and read bounds
+    /// with the label dictionary at that position. A withheld contributor
+    /// or an ambiguous observation requires the strict evaluation path.
+    pub fn seek(
+        &self,
+        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+        key: RelationKey,
+        owner: &[u8; 32],
+        time: i64,
+        prefix: &[Option<Value>],
+        allows: impl Fn(u32) -> bool,
+    ) -> commonfabric_core_store::binding::Result<Option<Vec<commonfabric_core_store::binding::Row>>>
+    {
+        use commonfabric_core_ir::plan::Number;
+        use commonfabric_core_store::binding::Window;
+        if key.relation != self.relation || prefix.len() != usize::from(self.equality.is_some()) {
+            return Ok(None);
         }
-    }
-    let definition = plan.relations.get(relation)?;
-    // A slice's bounds are its start and its end, as whole numbers from
-    // zero up.
-    let bound = |argument: &QueryArgument| {
-        let QueryArgument::Constant { id } = argument else {
-            return None;
+        let classes = snapshot.projection_classes(key, self.index, time, owner)?;
+        if classes.iter().any(|&class| !allows(class)) {
+            return Ok(None);
+        }
+        let page = |class, prefix: &[Option<Value>], limit| {
+            snapshot.scoped_window(
+                key,
+                Window {
+                    index: self.index,
+                    class,
+                    prefix,
+                    reverse: false,
+                    limit,
+                },
+                Some((owner, time)),
+            )
         };
-        match plan.constants.get(id.0 as usize)? {
-            commonfabric_core_ir::plan::Constant::Value {
-                value: commonfabric_core_ir::plan::Literal::Number { value },
-                ..
-            } => {
-                let value = f64::from_bits(value.bits());
-                (value >= 0.0 && value.fract() == 0.0 && value <= SORTED_WINDOW_ROWS as f64)
-                    .then_some(value as usize)
+        // The comparator observes the order labels even for a one-row slice.
+        let mut limit = self
+            .rows
+            .unwrap_or(u32::MAX)
+            .max(if self.sorted { 2 } else { 1 });
+        if self.sorted && limit != u32::MAX {
+            // Subtraction treats NaN as tied with every value. In this case
+            // let the comparator see the whole equal range in input order.
+            let mut unordered = prefix.to_vec();
+            unordered.push(Some(Value::Number(Number::new(f64::NAN).bits())));
+            for &class in &classes {
+                if !page(class, &unordered, 1)?.is_empty() {
+                    if prefix.is_empty() {
+                        return Ok(None);
+                    }
+                    limit = u32::MAX;
+                    break;
+                }
             }
-            _ => None,
         }
-    };
-    let rows = bound(&spec.count)?;
-    if let Some(start) = &spec.offset {
-        bound(start)?;
+        let mut batches = vec![Vec::new(); classes.len()];
+        if classes.len() <= 1 || limit == u32::MAX {
+            for (batch, &class) in batches.iter_mut().zip(&classes) {
+                *batch = page(class, prefix, limit)?;
+            }
+        } else {
+            // Each class contributes its head to strict observations.
+            // Advance only the winning stream, keeping at most one extra
+            // head per other class beyond the global window.
+            let next = |i: usize, after: Option<&Cursor>| {
+                snapshot
+                    .scoped_ordered_page(
+                        key,
+                        Window {
+                            index: self.index,
+                            class: classes[i],
+                            prefix,
+                            reverse: false,
+                            limit: 1,
+                        },
+                        after,
+                        Some((owner, time)),
+                    )
+                    .map(|mut rows| rows.pop())
+            };
+            let mut heap = BinaryHeap::new();
+            let mut cursors = vec![None; classes.len()];
+            for (i, batch) in batches.iter_mut().enumerate() {
+                if let Some((order, cursor, row)) = next(i, None)? {
+                    cursors[i] = Some(cursor);
+                    batch.push(row);
+                    heap.push(Reverse((order, i)));
+                }
+            }
+            for _ in 1..limit {
+                let Some(Reverse((_, i))) = heap.pop() else {
+                    break;
+                };
+                if let Some((order, cursor, row)) = next(i, cursors[i].as_ref())? {
+                    cursors[i] = Some(cursor);
+                    batches[i].push(row);
+                    heap.push(Reverse((order, i)));
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        let mut matches = 0;
+        let mut needs_comparison = false;
+        for (class, mut batch) in classes.into_iter().zip(batches) {
+            let matched = !batch.is_empty();
+            matches += batch.len();
+            if !matched {
+                // Strict membership observes existence and evaluates the
+                // predicate even when no row passes it. Carry one nonmatch
+                // through the evaluator to retain those observations.
+                batch = page(class, &[], 1)?;
+            }
+            if class != 0
+                && !batch.iter().any(|row| {
+                    row.labels.existence == class
+                        || self.equality.as_ref().is_some_and(|(field, _)| {
+                            row.field_labels
+                                .get(&field.0)
+                                .copied()
+                                .unwrap_or(row.labels.derived)
+                                == class
+                        })
+                })
+            {
+                // The visibility label also includes the sort key. It covers
+                // the whole class only if the evaluator actually compares it.
+                if !matched || !self.sorted {
+                    return Ok(None);
+                }
+                needs_comparison = true;
+            }
+            for row in batch {
+                if row.visibility.get(&self.index) != Some(&class)
+                    || row.owner != *owner
+                    || row.partition != 0
+                    || row.expiry.is_some_and(|t| t.0 < time)
+                    || !allows(row.labels.existence)
+                    || !allows(row.labels.derived)
+                    || row.field_labels.values().any(|&label| !allows(label))
+                {
+                    return Ok(None);
+                }
+                rows.push(row);
+            }
+        }
+        Ok((!needs_comparison || matches >= 2).then_some(rows))
     }
-    if sorted.node.0 != 0
-        || from.node.0 != 1
-        || query.output.node.0 as usize + 1 != query.nodes.len()
-        || !query.parameters.is_empty()
-        || definition.scope != Scope::PerSpace
-        || !matches!(definition.source, RelationSource::Stored)
+}
+
+/// Selects the physical index for a verified row expression. Parameters
+/// supplied by a singleton are bound by the host at the read snapshot.
+pub fn sorted_window(plan: &ExecutablePlan, id: QueryId) -> Option<SortedWindow> {
+    sorted_window_for(plan, id, &[])
+}
+
+pub fn sorted_window_for(
+    plan: &ExecutablePlan,
+    id: QueryId,
+    caller: &[commonfabric_core_ir::plan::Literal],
+) -> Option<SortedWindow> {
+    use commonfabric_core_ir::plan::{Constant, Literal};
+    let query = plan.queries.get(&id)?;
+    let read = commonfabric_core_verify::row_lookup(plan, id)?;
+    let relation = read.relation;
+    let definition = plan.relations.get(&relation)?;
+    if definition.scope != Scope::PerSpace
         || query.row_set_mode != RowSetMode::Strict
-        || !matches!(spec.anchor, WindowAnchor::Slice)
-        || spec.direction != Direction::Ascending
-        || spec.order.len() != 2
-        || spec.order[0].column != OrderColumn::InputOrder
-        || spec.order[1].column != OrderColumn::RowIdentity
-        || spec
-            .order
-            .iter()
-            .any(|key| key.direction != Direction::Ascending)
         || !plain_columns(plan, definition)
     {
         return None;
     }
-    let (sorted, field, direction) = commonfabric_core_verify::row_field_sort(plan, *compare)?;
-    let keys = commonfabric_core_verify::sorted_window_key(field, direction);
-    let index = definition.indexes.iter().find_map(|(&id, index)| {
-        matches!(index, IndexDef::Ordered { keys: declared } if *declared == keys)
-            .then_some(Index::Declared(id.0))
-    })?;
-    (sorted == *relation).then_some(SortedWindow {
-        relation: *relation,
-        index,
+    let index = if let Some(declared) = plan.interface.index_reads.get(&id) {
+        (declared.relation == relation).then_some(declared.index)?
+    } else {
+        definition.indexes.iter().find_map(|(&id, index)| {
+            matches!(index,IndexDef::Ordered{keys} if read.accepts(definition,keys)).then_some(id)
+        })?
+    };
+    let literal = |id: commonfabric_core_ir::plan::ConstantId| {
+        let Constant::Value { value, .. } = plan.constants.get(id.0 as usize)? else {
+            return None;
+        };
+        Some(value)
+    };
+    let bound = |arg: &QueryArgument| {
+        let QueryArgument::Constant { id } = arg else {
+            return None;
+        };
+        let Literal::Number { value } = literal(*id)? else {
+            return None;
+        };
+        let value = f64::from_bits(value.bits());
+        (value >= 0. && value.fract() == 0. && value <= u32::MAX as f64).then_some(value as u32)
+    };
+    let rows = if let Some(window) = read.window {
+        if let Some(start) = window.offset {
+            bound(&start)?;
+        }
+        Some(bound(&window.count)?)
+    } else {
+        None
+    };
+    let selection = |equality| SortedWindow {
+        relation,
+        index: Index::Declared(index.0),
         rows,
-    })
+        sorted: read.sort.is_some(),
+        equality,
+    };
+    let equality = if let Some(eq) = read.equality {
+        let value = match eq.argument {
+            QueryArgument::Constant { id } => Some(literal(id)?),
+            QueryArgument::Parameter { id } => {
+                let [param] = query.parameters.as_slice() else {
+                    return None;
+                };
+                if param.id != id {
+                    return None;
+                }
+                match param.source {
+                    ParameterSource::Caller => Some(caller.first()?),
+                    ParameterSource::Input { input }
+                        if eq.member.is_none() && plan.inputs.get(&input)?.wish.is_none() =>
+                    {
+                        return Some(selection(Some((eq.field, Bound::Input(input)))));
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }?;
+        let value = if let Some(member) = eq.member {
+            let Literal::Record { fields } = value else {
+                return None;
+            };
+            &fields.iter().find(|f| f.field == member)?.value
+        } else {
+            value
+        };
+        let datum = super::constant_datum(value, &LabelDictionary::new().public());
+        Some((
+            eq.field,
+            Bound::Value(
+                crate::client::encode_field(plan, definition.fields[&eq.field].ty.ty, &datum)
+                    .ok()?,
+            ),
+        ))
+    } else {
+        None
+    };
+    Some(selection(equality))
 }
 
 /// Whether every field of the relation is a scalar the index's reader

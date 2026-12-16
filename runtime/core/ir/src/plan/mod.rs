@@ -688,9 +688,20 @@ tagged! {
     }
 }
 
+record! {
+    /// The physical key for a query expression in the interface (PLAN-101).
+    IndexRead {
+        relation: RelationId,
+        index: SearchIndexId,
+    }
+}
+
 /// Portable exports and work by relation, handler input, and expression site.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InterfaceDef {
+    /// Each query ID names the complete expression, including its filter,
+    /// comparator and bounds. Several expressions may use one index.
+    pub index_reads: PlanMap<QueryId, IndexRead>,
     pub module_policies: PlanMap<[u8; 32], ModulePolicy>,
     pub transformations: PlanMap<FunctionId, Transformation>,
     pub outputs: PlanTable<ViewId, ExportOutput>,
@@ -816,6 +827,10 @@ impl Wire for InterfaceDef {
             writer.tag(0xf8)?;
             self.owner_handlers.write(writer)?;
         }
+        if !self.index_reads.is_empty() {
+            writer.tag(0xf7)?;
+            self.index_reads.write(writer)?;
+        }
         Ok(())
     }
 
@@ -913,6 +928,13 @@ impl Wire for InterfaceDef {
             reader.tag()?;
             interface.owner_handlers = Wire::read(reader)?;
             if interface.owner_handlers.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf7) {
+            reader.tag()?;
+            interface.index_reads = Wire::read(reader)?;
+            if interface.index_reads.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }

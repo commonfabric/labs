@@ -298,10 +298,22 @@ impl Snapshot<'_> {
 
     /// Returns up to the requested number of rows in one class and key range.
     pub fn window(&self, relation: RelationKey, window: Window<'_>) -> Result<Vec<Row>> {
+        self.scoped_window(relation, window, None)
+    }
+
+    /// Restricts the ordered range before LIMIT and decoding. A projection
+    /// keeps a row through its expiry second, as client materialization does.
+    pub fn scoped_window(
+        &self,
+        relation: RelationKey,
+        window: Window<'_>,
+        scope: Option<(&[u8; 32], i64)>,
+    ) -> Result<Vec<Row>> {
         let schema = self.catalog.schema(relation)?;
         let Some((query, access)) = window_query(relation, schema, &window)? else {
             return Ok(Vec::new());
         };
+        let query = query.scoped(scope);
         if window.limit == 0 {
             return Ok(Vec::new());
         }
@@ -334,6 +346,16 @@ struct Seek {
 }
 
 impl Seek {
+    fn scoped(self, scope: Option<(&[u8; 32], i64)>) -> Self {
+        match scope {
+            None => self,
+            Some((owner, now)) => self.constrain(
+                "owner = ? AND part = 0 AND (expiry IS NULL OR expiry >= ?)",
+                [blob(owner), integer(now)],
+            ),
+        }
+    }
+
     fn constrain(mut self, filter: &str, parameters: impl IntoIterator<Item = Sql>) -> Self {
         self.filters.push_str(" AND ");
         self.filters.push_str(filter);
@@ -1342,6 +1364,60 @@ fn blob(value: &[u8]) -> Sql {
 impl Snapshot<'_> {
     /// Jumps over each complete class using the leading index component.
     pub fn live_classes(&self, relation: RelationKey, index: Index, now: i64) -> Result<Vec<u32>> {
+        self.index_classes(relation, index, now, None)
+    }
+
+    /// Checks the labels that projection admission would see on every
+    /// owned row, including non-key fields. Reads no field values.
+    pub fn projection_admitted(
+        &self,
+        relation: RelationKey,
+        owner: &[u8; 32],
+        admits: impl Fn(u32) -> bool,
+    ) -> Result<bool> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        let mut columns = vec![String::from("exist"), String::from("deriv")];
+        columns.extend(schema.fields.keys().map(|id| format!("l_{id}")));
+        let sql = format!(
+            "SELECT {} FROM {table} WHERE owner=? AND part=0",
+            columns.join(", ")
+        );
+        let mut allowed = true;
+        self.db.scan(&sql, params![owner], |row| {
+            for i in 0..columns.len() {
+                if row
+                    .get::<_, Option<u32>>(i)?
+                    .is_some_and(|class| !admits(class))
+                {
+                    allowed = false;
+                    break;
+                }
+            }
+            Ok(allowed)
+        })?;
+        Ok(allowed)
+    }
+
+    /// The classes contributing to a projection, including rows whose
+    /// expiry falls in the current second.
+    pub fn projection_classes(
+        &self,
+        relation: RelationKey,
+        index: Index,
+        now: i64,
+        owner: &[u8; 32],
+    ) -> Result<Vec<u32>> {
+        self.index_classes(relation, index, now, Some(owner))
+    }
+
+    fn index_classes(
+        &self,
+        relation: RelationKey,
+        index: Index,
+        now: i64,
+        owner: Option<&[u8; 32]>,
+    ) -> Result<Vec<u32>> {
         let name = index_name(index);
         let schema = self.catalog.schema(relation)?;
         if !schema.indexes.contains_key(&name) {
@@ -1349,15 +1425,20 @@ impl Snapshot<'_> {
         }
         let table = schema.table(relation);
         let physical = physical_index(&table, &name, false);
+        let scope = if owner.is_some() {
+            "(expiry IS NULL OR expiry>=?2) AND part=0 AND owner=?3"
+        } else {
+            "(expiry IS NULL OR expiry>?2) AND ?3 IS NULL"
+        };
         let sql = format!(
             "SELECT v_{name} FROM {table} INDEXED BY {physical}
-            WHERE v_{name}>? AND (expiry IS NULL OR expiry>?) ORDER BY v_{name} LIMIT 1"
+            WHERE v_{name}>?1 AND {scope} ORDER BY v_{name} LIMIT 1"
         );
         let mut classes = vec![];
         let mut previous = -1i64;
         while let Some(class) = self
             .db
-            .query(&sql, params![previous, now], |r| r.get::<_, u32>(0))?
+            .query(&sql, params![previous, now, owner], |r| r.get::<_, u32>(0))?
             .pop()
         {
             classes.push(class);
@@ -1412,6 +1493,18 @@ impl Snapshot<'_> {
         window: Window<'_>,
         after: Option<&crate::image::Cursor>,
     ) -> Result<Vec<(Vec<u8>, crate::image::Cursor, Row)>> {
+        self.scoped_ordered_page(relation, window, after, None)
+    }
+
+    /// Applies the projection scope to both the first page and every
+    /// suffix seek when advancing a class in the merge.
+    pub fn scoped_ordered_page(
+        &self,
+        relation: RelationKey,
+        window: Window<'_>,
+        after: Option<&crate::image::Cursor>,
+        scope: Option<(&[u8; 32], i64)>,
+    ) -> Result<Vec<(Vec<u8>, crate::image::Cursor, Row)>> {
         use crate::image::Cursor;
         let schema = self.catalog.schema(relation)?;
         let Some((query, access)) = window_query(relation, schema, &window)? else {
@@ -1439,9 +1532,9 @@ impl Snapshot<'_> {
             rows: vec![],
         };
         if let Some(cursor) = after {
-            read.resume(relation, &window, cursor)?;
+            read.resume(relation, &window, cursor, scope)?;
         } else {
-            read.seek(&query, window.prefix.len())?;
+            read.seek(&query.scoped(scope), window.prefix.len())?;
         }
         let table = schema.table(relation);
         let mut result = Vec::new();
@@ -1481,6 +1574,7 @@ impl WindowRead<'_> {
         relation: RelationKey,
         window: &Window<'_>,
         cursor: &crate::image::Cursor,
+        scope: Option<(&[u8; 32], i64)>,
     ) -> Result<()> {
         for ((&(column, _), value), expected) in self
             .access
@@ -1511,6 +1605,7 @@ impl WindowRead<'_> {
             else {
                 continue;
             };
+            let seek = seek.scoped(scope);
             let Some(&(column, desc)) = self.access.keys.get(pos) else {
                 self.seek(
                     &seek.constrain("id > ?", [Sql::Blob(cursor.id.to_vec())]),
