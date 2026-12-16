@@ -724,6 +724,9 @@ impl SpaceInstance {
 
     pub(super) fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
         let bytes = self.executable_bytes(hash)?.ok_or(INVALID)?;
+        if content_hash(&bytes) != hash.0 {
+            return Err(INVALID);
+        }
         Ok(decode_executable(&bytes)?)
     }
 }
@@ -886,7 +889,10 @@ impl SpaceInstance {
         };
         let prior = current
             .as_ref()
-            .map(verify_plan)
+            .zip(previous)
+            .map(|(plan, saved)| {
+                commonfabric_core_verify::PlanSchema::stored(plan, saved.plan_hash)
+            })
             .transpose()
             .map_err(|_| INVALID)?;
         let verified = prior.as_ref().unwrap_or(&candidate);

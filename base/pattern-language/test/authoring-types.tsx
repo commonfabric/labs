@@ -735,6 +735,68 @@ export const presentation = (
 // @ts-expect-error Style declarations are flat.
 export const nestedStyle = <div style={{ color: { value: "red" } }} />;
 
+type Picked = { picked: string; count: number };
+const pickLabel = handler<{ label: string }, Picked>((event, state) => {
+  state.picked = event.label;
+});
+// deno-lint-ignore ban-types -- A chip's events carry no data.
+const countChip = handler<{}, Picked>((_, state) => {
+  state.count = state.count + 1;
+});
+const needsValue = handler<{ value: string }, Picked>((event, state) => {
+  state.picked = event.value;
+});
+const clear = handler<void, Picked>((_, state) => {
+  state.picked = "";
+});
+
+/** The display controls take plain values and bind their own events. */
+export const displayControls = (state: Picked) => {
+  const count = countChip(state);
+  return (
+    <div>
+      <cf-heading level={2} noMargin>Title</cf-heading>
+      <cf-text variant="caption" tone="muted" block truncate slot="header">
+        Note
+      </cf-text>
+      <cf-separator orientation="vertical" decorative />
+      <cf-chip
+        label={state.picked}
+        color="primary"
+        size="sm"
+        removable
+        interactive
+        oncf-click={count}
+        oncf-remove={clear(state)}
+      />
+      <cf-chip label="Bob" oncf-remove={() => count({})} />
+      <cf-list-item label="Clear" oncf-click={clear(state)} />
+      <cf-list-item
+        label="Settings"
+        description="Preferences"
+        expandable
+        oncf-click={() => pickLabel(state)({ label: "Settings" })}
+      />
+      {/* @ts-expect-error A text tone is one of the declared names. */}
+      <cf-text tone="loud" />
+      {/* @ts-expect-error The chip's sizes are the component's own. */}
+      <cf-chip size="s" />
+      {/* @ts-expect-error The chip no longer takes a variant. */}
+      <cf-chip variant="primary" />
+      {/* @ts-expect-error A heading level is a number. */}
+      <cf-heading level="2" />
+      {/* @ts-expect-error A list item's click carries no value. */}
+      <cf-list-item oncf-click={needsValue(state)} />
+      {/* @ts-expect-error The pattern set the label, so the click does not echo it. */}
+      <cf-list-item label="Settings" oncf-click={pickLabel(state)} />
+      {/* @ts-expect-error A chip's click carries no label. */}
+      <cf-chip oncf-click={pickLabel(state)} />
+      {/* @ts-expect-error A list item's expansion carries no label. */}
+      <cf-list-item oncf-expand={pickLabel(state)} />
+    </div>
+  );
+};
+
 type SharedNote = {
   body: Default<Text, "">;
   cursor?: Anchor;

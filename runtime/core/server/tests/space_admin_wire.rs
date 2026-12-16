@@ -238,6 +238,106 @@ async fn read(
 }
 
 #[tokio::test]
+async fn t_space_12_native_client_requires_confirmation_and_records_membership_across_restart() {
+    use commonfabric_core_client::{Client, Credentials, Journal, Surface, parse_lenient};
+    use commonfabric_core_store::binding::Store;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (owner, target) = setup(&server).await;
+    drop(owner);
+    let journal = dir.path().join("journal");
+    let mut client = Client::connect(
+        &format!("ws://{}", server.addr),
+        Arc::new(Credentials {
+            signer: key(1),
+            chain: vec![],
+            scope: None,
+            deployment: Some(key(99).did().clone()),
+        }),
+        Journal(journal.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    let verb = |name: &str| {
+        parse_lenient(
+            &format!("cf://{}/{}/~space/{name}", server.addr, did(&target.0)),
+            None,
+        )
+        .unwrap()
+    };
+    let grant = json!({"subject":hex::encode(id(3)), "role":Role::Reader as u8});
+    let revoke = json!({"subject":hex::encode(id(3))});
+    let declined = client
+        .call_reviewed(
+            &verb("grant"),
+            grant.clone(),
+            [1; 32],
+            Surface::Native,
+            &mut |terms| {
+                assert_eq!(
+                    terms["arguments"],
+                    json!({"subject":did(&id(3)),"role":"reader"})
+                );
+                Ok(false)
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(declined.to_string().contains("evidence"));
+    assert!(
+        client
+            .call_reviewed(
+                &verb("leave"),
+                json!({}),
+                [1; 32],
+                Surface::Native,
+                &mut |_| panic!("Unexpected review")
+            )
+            .await
+            .is_err()
+    );
+    assert!(!journal.exists());
+    for (name, args, n) in [("grant", grant, 2), ("revoke", revoke, 3)] {
+        let mut confirmed = false;
+        let reply = client
+            .call_reviewed(&verb(name), args, [n; 32], Surface::Native, &mut |terms| {
+                assert_eq!(terms["principal"], did(&id(1)));
+                assert_eq!(terms["verb"], name);
+                assert_eq!(terms["arguments"]["subject"], did(&id(3)));
+                assert!(terms["expires_at_ms"].as_u64().unwrap() > now());
+                confirmed = true;
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        assert!(confirmed);
+        assert_eq!(reply.json["status"], "committed", "{:?}", reply.json);
+    }
+    drop(client);
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    assert_eq!(subscribe(&mut owner, target, 4).await.positions.space, 3);
+    server.stop().await;
+    let path = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+    let space = core::SpaceInstance::open(Store::open(path).unwrap(), true).unwrap();
+    let changes = space.changes(PrincipalId(id(1))).unwrap();
+    assert_eq!(changes.len(), 3);
+    for (change, cause) in changes[1..]
+        .iter()
+        .zip([core::ChangeCause::Grant, core::ChangeCause::Revoke])
+    {
+        assert_eq!(change.subject, person(3));
+        assert_eq!(change.cause, cause);
+        assert_eq!(change.surface, Some(Surface::Native));
+        assert!(change.evidence_digest.is_some());
+    }
+}
+
+#[tokio::test]
 async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -518,7 +618,14 @@ async fn administration_branch_and_reviewed_recovery() {
         invoke(&mut owner, denied).await.outcomes[0].kind,
         Outcome::Refused { .. }
     ));
-    let proof = evidence(1, target.0, SpaceVerbId::Recover, &args, challenge);
+    let proof = evidence_on(
+        ReviewSurface::Native,
+        1,
+        target.0,
+        SpaceVerbId::Recover,
+        &args,
+        challenge,
+    );
     let mut recover = event(target, 6, SpaceVerbId::Recover, args, Some(proof));
     let recovered = invoke(&mut owner, recover.clone()).await;
     assert!(
@@ -1143,6 +1250,312 @@ async fn invoke_unit(socket: &mut Socket, target: Space, name: &str, nonce: u8) 
     assert_eq!(result(&invoke(socket, verb).await), &Value::Unit);
 }
 
+async fn assert_hidden(socket: &mut Socket, app: Space, view: u32) {
+    assert!(matches!(
+        read(socket, app, view, vec![], None).await,
+        ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::NotFound,
+            ..
+        })
+    ));
+}
+
+async fn public_profile(scope: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, type PatternState, type Default, type Confidential, type CurrentPrincipal, type SCOPE, type JSX, UI}
+    from '@commonfabric/pattern-language';
+type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+type State = {
+    displayName: Default<string,"Ada">;
+    draft: SCOPE<Confidential<Default<string,"unpublished">, Owner>>;
+    preference: SCOPE<Confidential<Default<boolean,false>, readonly [{
+        type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+    }]>>;
+};
+export const Profile = pattern((s: PatternState<State>): {
+    name: string; privateDraft: Confidential<string, Owner>; [UI]: JSX.Element;
+} => ({name: s.displayName, privateDraft: s.draft, [UI]: <p>{s.displayName}</p>}));
+"#.replace("SCOPE", scope).replace("OWNER", &did(&id(1)));
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let name = lock.views.active["entry#Profile.name"];
+    let draft = lock.views.active["entry#Profile.privateDraft"];
+    let mut owner = server.connect(1).await;
+    commit(
+        &mut owner,
+        target,
+        4,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let scope = Scope {
+        role: Ceiling::Reader,
+        ..Scope::ALL
+    };
+    let (mut capped, welcome) = server
+        .scoped(3, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(welcome, Control::Welcome { .. }));
+    assert_value(
+        &rows(&mut capped, app, name, None).await,
+        Value::text(&"Ada".into()),
+    );
+    assert_hidden(&mut capped, app, draft).await;
+    for actor in [2, 3] {
+        let mut member = server.connect(actor).await;
+        assert_value(
+            &rows(&mut member, app, name, None).await,
+            Value::text(&"Ada".into()),
+        );
+        assert_value(
+            &subscribe(&mut member, app, name).await.rows,
+            Value::text(&"Ada".into()),
+        );
+        let public_view = lock.views.active["entry#Profile.[UI]"];
+        assert_value(
+            &rows(&mut member, app, public_view, None).await,
+            Value::text(&"Ada".into()),
+        );
+        assert_hidden(&mut member, app, draft).await;
+        let denied = exchange(&mut member, subscription(app.0, app.1, draft)).await;
+        assert!(matches!(
+            ServerMessage::decode(&denied).unwrap(),
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::NotFound,
+                ..
+            })
+        ));
+    }
+    assert_value(
+        &rows(&mut owner, app, draft, None).await,
+        Value::text(&"unpublished".into()),
+    );
+    for actor in [1, 2] {
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), actor).await;
+        socket::subscription(
+            browser,
+            app.0.to_vec(),
+            instance.clone(),
+            false,
+            lock.views.active["entry#Profile.[UI]"],
+        )
+        .await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn public_profile_with_confidential_user_draft() {
+    public_profile("PerUser").await;
+}
+
+#[tokio::test]
+async fn public_profile_with_confidential_session_draft() {
+    public_profile("PerSession").await;
+}
+
+#[tokio::test]
+async fn confidential_drafts_follow_the_authenticated_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Confidential,
+    type CurrentPrincipal, type PerUser} from '@commonfabric/pattern-language';
+type State = {draft: PerUser<Confidential<Default<string,"empty">, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}]>>};
+const edit = handler<void,State>((_,s)=>{s.draft="unpublished";});
+export const Profile = pattern((s: PatternState<State>) => ({
+    edit: edit(s), draft: s.draft
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let draft = lock.views.active["entry#Profile.draft"];
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "edit", 5).await;
+    assert_value(
+        &rows(&mut server.connect(2).await, app, draft, None).await,
+        Value::text(&"empty".into()),
+    );
+    assert_value(
+        &rows(&mut owner, app, draft, None).await,
+        Value::text(&"unpublished".into()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn browser_keeps_user_drafts_separate_after_a_directory_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Confidential,
+    type CurrentPrincipal, type PerUser, UI} from '@commonfabric/pattern-language';
+type Draft = {body: Confidential<string, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}]>};
+type State = {title: Default<string,"Drafts">; drafts: PerUser<Default<Draft[],[]>>};
+const edit = handler<void,State>((_,s)=>{s.drafts.push({body:"unpublished"});});
+export const Profile = pattern((s: PatternState<State>) => ({
+    edit: edit(s), draft: s.drafts.map(d => d.body), [UI]: <p>{s.title}{s.drafts.length}</p>
+}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let draft = lock.views.active["entry#Profile.draft"];
+    let view = lock.views.active["entry#Profile.[UI]"];
+    // Only named members get their principal labels at engine startup.
+    commit(
+        &mut server.connect(1).await,
+        target,
+        4,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
+    let browser = |actor| socket::authenticate_url(format!("ws://{}/ws", server.addr), actor);
+    let (mut owner, first) = socket::subscription(
+        browser(1).await,
+        app.0.to_vec(),
+        instance.clone(),
+        true,
+        view,
+    )
+    .await;
+    assert_value(&first.rows, Value::text(&"Drafts".into()));
+    let database = sharded_path(&dir.path().join("directory/data"), app.0).join("space.sqlite");
+    let db =
+        rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let classes = || {
+        db.query_row("SELECT count(*) FROM label_dict", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .unwrap()
+    };
+    let before = classes();
+    let mut reader = server.connect(3).await;
+    assert!(ids(&rows(&mut reader, app, draft, None).await).is_empty());
+    assert!(classes() > before);
+    let mut edit = event(app, 5, SpaceVerbId::Leave, vec![0; 4], None);
+    edit.plan = Some(first.dictionaries.plans[4..36].try_into().unwrap());
+    assert_eq!(lock.handlers.active.len(), 1);
+    edit.handler = *lock.handlers.active.values().next().unwrap();
+    let frame = invoke(&mut owner, edit).await;
+    assert_eq!(result(&frame), &Value::Unit);
+    assert_value(&frame.deltas[0].delta, Value::Number(1f64.to_bits()));
+    let (_, first) = socket::subscription(
+        browser(3).await,
+        app.0.to_vec(),
+        instance.clone(),
+        false,
+        view,
+    )
+    .await;
+    assert_value(&first.rows, Value::Number(0));
+    assert!(ids(&rows(&mut reader, app, draft, None).await).is_empty());
+    assert_value(
+        &rows(&mut server.connect(1).await, app, draft, None).await,
+        Value::text(&"unpublished".into()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sole_representation_policy_attests_the_issuer() {
+    representation_policy("RepresentsCurrentUser<Principal>", false).await;
+}
+
+#[tokio::test]
+async fn representation_floor_requires_the_readers_own_principal() {
+    representation_policy(
+        r#"RequiresIntegrity<RepresentsCurrentUser<Principal>, readonly [{
+            kind: "represents-principal"; subject: CurrentPrincipal
+        }]>"#,
+        true,
+    )
+    .await;
+}
+
+async fn representation_policy(field: &str, requires_reader: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Principal,
+    type RepresentsCurrentUser, type RequiresIntegrity, type CurrentPrincipal} from '@commonfabric/pattern-language';
+type State = {profiles: Default<{principal: FIELD}[], []>};
+const add = handler<void,State>((_,s,{issuer})=>{s.profiles.push({principal:issuer});});
+export const Profile = pattern((s: PatternState<State>) => ({
+    add: add(s), people: s.profiles.map(p => p.principal)
+}));
+"#.replace("FIELD", field);
+    let (frame, lock, _) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", &source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let people = lock.views.active["entry#Profile.people"];
+    let mut owner = server.connect(1).await;
+    assert!(ids(&rows(&mut owner, app, people, None).await).is_empty());
+    invoke_unit(&mut owner, app, "add", 5).await;
+    assert_value(&rows(&mut owner, app, people, None).await, principal(1));
+    if requires_reader {
+        assert_hidden(&mut server.connect(2).await, app, people).await;
+    } else {
+        assert_value(
+            &rows(&mut server.connect(2).await, app, people, None).await,
+            principal(1),
+        );
+    }
+    let mut stranger = server.connect(3).await;
+    assert_hidden(&mut stranger, app, people).await;
+    let start = now() / 1000 * 1000;
+    let scope = Scope {
+        spaces: commonfabric_core_identity::Covered::Only(vec![key(11).did().clone()]),
+        ..Scope::ALL
+    };
+    let link = Delegation::issue(
+        &key(1),
+        key(4).did().clone(),
+        Kind::ActsFor,
+        scope,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let (mut delegate, welcome) = server.open(4, vec![link.encode().unwrap()]).await;
+    assert!(matches!(welcome, Control::Welcome { .. }));
+    assert_hidden(&mut delegate, app, people).await;
+    server.stop().await;
+}
+
 /// LABEL-98 and LABEL-104 preserve both the private reader and the attested identity.
 #[tokio::test]
 async fn private_home_profile_attests_only_its_owner_across_spaces() {
@@ -1514,7 +1927,11 @@ struct Inbox {
 
 impl Inbox {
     async fn install(owner: &mut Socket, target: Space) -> Self {
-        let (saved, o) = save(owner, target, INBOX, None, options(1, Condition::First)).await;
+        Self::install_source(owner, target, INBOX).await
+    }
+
+    async fn install_source(owner: &mut Socket, target: Space, source: &str) -> Self {
+        let (saved, o) = save(owner, target, source, None, options(1, Condition::First)).await;
         let SaveResult::Accepted { lock, .. } = saved else {
             panic!("{saved:?} {o:?}")
         };
@@ -2658,6 +3075,107 @@ async fn lookup_address(s: &mut Socket, address: String) -> Resolved {
     ResolvedMessage::decode(&exchange(s, request).await)
         .unwrap()
         .result
+}
+
+#[test]
+fn t_share_10_creation_policy_accepts_zero_and_rejects_invalid_sender_bounds() {
+    use serde_json::json;
+
+    let policy: CreationPolicy = serde_json::from_value(json!({
+        "sender_rows":0, "sender_rows_per_principal":0,
+        "sender_bytes":0, "sender_bytes_per_principal":0,
+    }))
+    .unwrap();
+    assert_eq!(policy.sender_rows, Some(0));
+    assert_eq!(policy.sender_rows_per_principal, Some(0));
+    assert_eq!(policy.sender_bytes, Some(0));
+    assert_eq!(policy.sender_bytes_per_principal, Some(0));
+    for key in [
+        "sender_rows",
+        "sender_rows_per_principal",
+        "sender_bytes",
+        "sender_bytes_per_principal",
+    ] {
+        for invalid in [json!(-1), json!(0.5), json!("64")] {
+            assert!(serde_json::from_value::<CreationPolicy>(json!({(key):invalid})).is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn t_share_10_sender_storage_survives_restart_and_owner_pruning_returns_capacity() {
+    use serde_json::json;
+
+    // A constant payload larger than the blob threshold makes the byte
+    // limit independent of request size and physical blob deduplication.
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Principal,
+  type AdmitsSender} from '@commonfabric/pattern-language';
+type State = {owner:Principal; items:Default<{title:string}[],[]>};
+const deliver = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"FIRST"});});
+const other = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"SECOND"});});
+const prune = handler<{},State>((_,s)=>{
+  for (const item of s.items.filter((item)=>item.title==="FIRST")) s.items.remove(item);
+});
+const record = handler<{},State>((_,s)=>{s.items.push({title:"recorded"});});
+export const Inbox = pattern((s:PatternState<State>,{viewer})=>{
+  const items = s.items.filter((_)=>viewer===s.owner);
+  return {summary:items.length,deliver:deliver(s),other:other(s),prune:prune(s),record:record(s)};
+});
+"#
+    .replace("FIRST", &"a".repeat(1024))
+    .replace("SECOND", &"b".repeat(1024));
+    let budget = |frame: FrameMessage| {
+        assert!(
+            matches!(&frame.replies[0].kind, Outcome::Receipt(r)
+            if matches!(&r.disposition, Disposition::Refused {reason} if reason.class()==ReasonClass::Budget)),
+            "{frame:?}"
+        );
+    };
+    let accepted = |frame: FrameMessage| assert_eq!(result(&frame), &Value::Unit);
+    for policy in [
+        json!({"sender_rows_per_principal":2,"sender_rows":3}),
+        json!({"sender_bytes_per_principal":2500,"sender_bytes":3700}),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Binary::launch(dir.path(), policy.clone());
+        let mut owner = server.socket(1).await;
+        let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+        let app = Inbox::install_source(&mut owner, target, &source).await;
+        for n in [2, 3] {
+            commit(
+                &mut owner,
+                target,
+                n + 2,
+                SpaceVerb::Grant(person(n), Role::Sender),
+            )
+            .await;
+        }
+        let mut first = server.socket(2).await;
+        let mut second = server.socket(3).await;
+        accepted(invoke(&mut first, app.call(10, "deliver")).await);
+        accepted(invoke(&mut first, app.call(11, "deliver")).await);
+        budget(invoke(&mut first, app.call(12, "deliver")).await);
+        accepted(invoke(&mut second, app.call(13, "other")).await);
+        budget(invoke(&mut second, app.call(14, "other")).await);
+        accepted(invoke(&mut owner, app.call(15, "record")).await);
+        drop(server);
+
+        let server = Binary::launch(dir.path(), policy);
+        let mut owner = server.socket(1).await;
+        let mut first = server.socket(2).await;
+        let mut second = server.socket(3).await;
+        budget(invoke(&mut second, app.call(16, "other")).await);
+        let summary = rows(&mut owner, app.app, app.export("summary"), None).await;
+        assert_value(&summary, Value::Number(4f64.to_bits()));
+        accepted(invoke(&mut owner, app.call(17, "prune")).await);
+        accepted(invoke(&mut first, app.call(18, "deliver")).await);
+        accepted(invoke(&mut second, app.call(19, "other")).await);
+        budget(invoke(&mut first, app.call(20, "deliver")).await);
+        accepted(invoke(&mut owner, app.call(21, "deliver")).await);
+        let summary = rows(&mut owner, app.app, app.export("summary"), None).await;
+        assert_value(&summary, Value::Number(5f64.to_bits()));
+    }
 }
 
 #[tokio::test]

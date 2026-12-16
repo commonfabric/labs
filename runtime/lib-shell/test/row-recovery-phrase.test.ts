@@ -9,7 +9,34 @@ import {
 } from "@commonfabric/lib-shell/row";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import vectors from "../../core/identity/tests/vectors/recovery-phrases.json" with {
+  type: "json",
+};
+
+const seedOf = (hex: string) => Uint8Array.fromHex(hex);
+
 describe("recovery-phrase", () => {
+  it("encodes and decodes the vectors the Rust identity crate also reads", () => {
+    expect(vectors.encodings.length).toBeGreaterThanOrEqual(6);
+    for (const { seed, phrase, did } of vectors.encodings) {
+      expect(recoveryPhraseFromSeed(seedOf(seed))).toBe(phrase);
+      expect(signingKeyFromRecoveryPhrase(phrase).did).toBe(did);
+      expect(signingKeyFromSeed(seedOf(seed)).did).toBe(did);
+    }
+    for (const { phrase, seed } of vectors.accepted) {
+      expect(signingKeyFromRecoveryPhrase(phrase).did).toBe(
+        signingKeyFromSeed(seedOf(seed)).did,
+      );
+    }
+    for (const { phrase, reason } of vectors.refused) {
+      expect(() => signingKeyFromRecoveryPhrase(phrase)).toThrow(
+        reason === "word-count"
+          ? /^Enter all 24 recovery words\.$/
+          : /^Invalid recovery phrase\. Check the words and their order\.$/,
+      );
+    }
+  });
+
   it("returns the English BIP39 vector for 256 zero bits", () => {
     expect(recoveryPhraseFromSeed(new Uint8Array(32))).toBe(
       "abandon ".repeat(23) + "art",

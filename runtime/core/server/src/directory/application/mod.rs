@@ -2,6 +2,7 @@
 //! checked projections and durable receipts cross the socket boundary.
 
 mod compose;
+pub use compose::Child;
 mod context;
 mod demand;
 pub(super) mod inputs;
@@ -74,7 +75,12 @@ struct Executable {
 
 impl Worker {
     /// Each resident space retains only its most recent immutable code.
-    pub(super) fn executable(&self, hash: PlanHash, bytes: Vec<u8>) -> Option<Arc<ExecutablePlan>> {
+    pub(super) fn executable(
+        &self,
+        store: &Store,
+        hash: PlanHash,
+        bytes: Vec<u8>,
+    ) -> Option<Arc<ExecutablePlan>> {
         let mut cached = self.executable.borrow_mut();
         if let Some(entry) = cached.as_ref()
             && entry.hash == hash
@@ -85,6 +91,11 @@ impl Worker {
         let plan = decode_executable(&bytes).ok()?;
         if executable_hash(&plan).ok()? != hash {
             return None;
+        }
+        if plan.sub_plans.is_empty() {
+            commonfabric_core_verify::verify_plan(&plan).ok()?;
+        } else {
+            self.assets(store, hash).ok()?.entries.get(&hash)?;
         }
         let plan = Arc::new(plan);
         *cached = Some(Executable {
@@ -190,6 +201,9 @@ impl Live {
         let Some(plan) = self.instance_plan(peer, instance, None) else {
             return Ok(self);
         };
+        if plan.plan.policies.is_empty() {
+            return Ok(self);
+        }
         let bindings = self
             .reader
             .borrow_mut()
@@ -215,6 +229,9 @@ impl Live {
                 }
                 Ok(())
             })?;
+            if let Some(engine) = &mut self.engine {
+                engine.paused().replace_labels(labels);
+            }
             self.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
                 store,
                 settings.sender_role,
@@ -680,10 +697,12 @@ impl Execution<'_> {
         } else if let Some(ui) = ui {
             ui.bind(plan, &mut policy, &store, actor)?;
         } else if inputs::uses_principal(plan)
-            || plan
-                .policies
-                .values()
-                .any(|p| p.authorized_writers.is_some())
+            || plan.policies.values().any(|p| {
+                p.authorized_writers.is_some()
+                    || p.authorship.is_some()
+                    || p.represented_principal.is_some()
+                    || p.integrity != IntegrityExpr::None
+            })
         {
             Ui {
                 inputs: None,
@@ -961,6 +980,17 @@ pub(crate) fn bind_inputs(
         return Some(());
     }
     let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
+    bind_locked_inputs(plan, &lock, policy, bindings, rows, public)
+}
+
+pub(crate) fn bind_locked_inputs(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    policy: &mut BrowserPolicy,
+    bindings: &BTreeMap<InputId, Binding>,
+    rows: &mut Vec<ConfirmedRow>,
+    public: &commonfabric_core_kernel::TimedLabel,
+) -> Option<()> {
     let mut resolved = 0;
     for (path, &number) in &lock.relations.active {
         let relation = RelationId(number);

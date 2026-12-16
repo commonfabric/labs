@@ -10,6 +10,7 @@ publish = false
 wasm-js = ["dep:getrandom"]
 
 [dependencies]
+bip39 = { version = "2", default-features = false, features = ["std", "unicode-normalization", "zeroize"] }
 bs58 = "0.5"
 fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65"] }
 hkdf = "0.12"

@@ -266,7 +266,7 @@ async fn setup(
     )
     .await?;
     let home = client.home_address()?.to_string();
-    install::home(&mut client, entry, None).await?;
+    install::home(&mut client, Some(entry), None, args.home_entry.is_none()).await?;
     if args.agent {
         let agent = local.join("agent.key");
         if !agent.try_exists()? {

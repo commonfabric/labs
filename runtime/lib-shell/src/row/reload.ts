@@ -129,6 +129,11 @@ export class RowSession {
     this.#resend();
   }
 
+  /** Sends every unsettled event again after its connection was replaced. */
+  reconnected() {
+    this.#resend();
+  }
+
   /** Stops retry scheduling when the tab releases its connection. */
   close() {
     this.#paused = true;

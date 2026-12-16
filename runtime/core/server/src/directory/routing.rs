@@ -507,7 +507,7 @@ impl Shared {
         if home && write {
             if let Some(live) = slot.live.as_ref() {
                 if live.engine.is_none() {
-                    self.homes.load(live.core.store(), id)?;
+                    self.homes.load(&live.core, id)?;
                 }
             } else {
                 self.homes.remove(id);
@@ -521,7 +521,7 @@ impl Shared {
         result
     }
 
-    fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
+    pub(super) fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
         let targets = {
             let mut watchers = self.watchers.lock().unwrap();
             let Some(entries) = watchers.get_mut(&home) else {
@@ -841,10 +841,10 @@ impl Shared {
             }
             return slot.update(|live| live.engine_turn(peer, message, &self.policy));
         }
-        if peer.engine
-            && branch.is_none()
+        // Row clients and browser mounts resolve the same viewer-dependent
+        // classes, including on the first one-shot read by a new member.
+        if branch.is_none()
             && access.can_read()
-            && peer.verified.unrestricted()
             && !peer.session.acts_for
             && let Request::View(ClientMessage::Subscribe(m), _) = &request
             && m.instance != live.instance

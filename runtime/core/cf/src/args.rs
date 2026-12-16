@@ -38,7 +38,7 @@ pub struct Cli {
     /// Fresh event identifier in hex
     #[arg(long, global = true)]
     pub event_id: Option<String>,
-    /// Read one explicit yes from stdin for a scripted review
+    /// Allow a redirected review prompt while reading yes from a terminal
     #[arg(long, global = true)]
     pub confirm_stdin: bool,
     #[command(subcommand)]
@@ -195,8 +195,10 @@ pub struct Follow {
 #[derive(Subcommand)]
 pub enum Home {
     /// Create the authenticated principal's home and install its root
+    #[command(alias = "create")]
     Setup {
-        entry: PathBuf,
+        /// Use the bundled Home when no entry is supplied
+        entry: Option<PathBuf>,
         #[arg(long)]
         lock: Option<PathBuf>,
     },
@@ -283,10 +285,17 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         store_dir: Option<PathBuf>,
     },
-    /// Generate a private seed and print its DID
-    Keygen { path: PathBuf },
+    /// Generate a private seed, or restore one from a recovery phrase, and print its DID
+    Keygen {
+        path: PathBuf,
+        /// Write the seed that the recovery phrase on standard input encodes
+        #[arg(long)]
+        from_recovery_phrase: bool,
+    },
     /// Print the signing key’s DID
     Identity,
+    /// Print the signing key’s DID and the 24 words that restore it
+    RecoveryPhrase,
     /// Sign a genesis and create a space
     Create {
         #[arg(long)]

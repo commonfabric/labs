@@ -442,6 +442,26 @@ export const plainAuthoringMatrix: readonly AuthoringCase[] = [
       },
     ),
   },
+  {
+    exports: "Profile",
+    test: admitted(
+      `
+      import type { Profile } from "@commonfabric/pattern-language";
+      export function probe(profile: Profile) {
+        return profile.displayName;
+      }
+      `,
+      "Ada",
+      {
+        probes: [{
+          name: "probe",
+          inputs: () => ({
+            args: [{ principal: {}, displayName: "Ada" }],
+          }),
+        }],
+      },
+    ),
+  },
 ];
 
 /** Declarations that need host support or a separate fixture context. */
@@ -451,8 +471,8 @@ export const excludedAuthoringExports = new Map<string, string>([
     "Host operations declared without a JavaScript implementation",
   ),
   ...excluded(
-    "members myRole onInsert principalOf",
-    "Viewer, member list and row label fixtures in plain-eval and members tests",
+    "Presence members myRole onInsert present principalOf",
+    "Presence, viewer, member list and row label fixtures in plain-eval and members tests",
   ),
   ...excluded(
     "CFC_ATOM_TYPE CFC_CANONICAL_ALIAS_NAMES CFC_CONCEPT_KIND CFC_FUSE_ATOM_CLASS CFC_RUNTIME_SUBJECT CfcCanonicalAliasName",

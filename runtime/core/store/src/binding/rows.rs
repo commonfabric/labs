@@ -633,6 +633,9 @@ impl Writer<'_> {
                     self.update_aggregates(relation, prior.as_ref(), Some(row))?;
                 }
             }
+            if insert.is_none() {
+                super::sender::refresh(self.db, relation, schema, row)?;
+            }
             write_values(self.db, self.catalog, &table, &table, schema, row, insert)?;
             clear_row_deadlines(self.db, relation, &row.id)
         })
@@ -663,6 +666,7 @@ impl Writer<'_> {
             for hash in hashes {
                 release_blob(self.db, &hash)?;
             }
+            super::sender::remove(self.db, (relation, *id))?;
             clear_row_deadlines(self.db, relation, id)?;
             if self.catalog.collaborative {
                 crate::sequencer::text::remove(self.db, relation, *id)?;

@@ -4,6 +4,7 @@ import { expect } from "@std/expect";
 import { dirname, fromFileUrl } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
+import { parseAddressStrict } from "@commonfabric/row-client/address";
 import {
   type Bytes,
   decodeSpaceMessage,
@@ -15,8 +16,12 @@ import {
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
 
-import { receive } from "../../row-client/conformance/matrix.ts";
-import { withServer } from "../../row-client/integration/browser.ts";
+import {
+  addArguments,
+  committed,
+  receive,
+} from "../../row-client/conformance/matrix.ts";
+import { run, withServer } from "../../row-client/integration/browser.ts";
 import {
   createSpace,
   instantiate,
@@ -24,6 +29,7 @@ import {
 import { RowDriver } from "../../row-client/src/driver/mod.ts";
 import { buildFixture } from "../../row-client/scripts/native-fixture.ts";
 import { spaceDatabase } from "../../row-client/scripts/space-path.ts";
+import { buildShell } from "../../row-client/src/boot/assets.ts";
 import {
   assetPath,
   buildManifest,
@@ -31,9 +37,15 @@ import {
 import { authenticateSocket } from "../../row-client/src/host/transport.ts";
 import {
   didFromDigest,
+  parseDid,
   SigningKey,
 } from "../../row-client/src/identity/mod.ts";
-import { connect, type Deployment, receipt } from "./row-shell-wire.ts";
+import {
+  connect,
+  type Deployment,
+  receipt,
+  resolveRoot,
+} from "./row-shell-wire.ts";
 
 /** Publishes a minimal replacement inventory for native signing and client verification. */
 async function publish(dir: string) {
@@ -66,6 +78,36 @@ export async function publishFiles(
 
 type Installed = Deployment & { space: string; instance: string };
 
+/**
+ * Returns an installer that builds `entry` as the page module, with the
+ * dedicated worker and the core from the same checkout, and publishes them
+ * as the deployment's signed build.
+ */
+export function installBuild(entry: string) {
+  return async (dir: string, identity: string) => {
+    await Deno.mkdir(dir);
+    const wasm = "commonfabric_core_wasm.wasm";
+    const [{ js, worker }] = await Promise.all([
+      buildShell(entry),
+      run("bash", ["runtime/core/wasm/build-browser.sh", dir + "/" + wasm]),
+    ]);
+    const files = {
+      "index.html": new TextEncoder().encode(
+        `<!doctype html><meta charset=utf-8><link rel="icon" href="data:,">` +
+          `<meta name="server" content="${identity}"><main></main>` +
+          '<script type="module" src="/main.js"></script>',
+      ),
+      "main.js": js,
+      "worker.js": worker,
+      [wasm]: await Deno.readFile(dir + "/" + wasm),
+    };
+    for (const [name, bytes] of Object.entries(files)) {
+      if (name !== wasm) await Deno.writeFile(dir + "/" + name, bytes);
+    }
+    return publishFiles(dir, files);
+  };
+}
+
 /** Installs the conformance root on a stopped directory and instantiates it as owner. */
 export async function withDirectory(
   owner: SigningKey,
@@ -80,6 +122,7 @@ export async function withDirectory(
     identity: string,
   ) => Promise<ReturnType<typeof buildManifest>> = publish,
   devReload = false,
+  settings: Record<string, unknown> = {},
 ) {
   const dir = await Deno.makeTempDir();
   try {
@@ -103,6 +146,7 @@ export async function withDirectory(
       }),
     );
     const config = {
+      ...settings,
       server: identity,
       static_dir: dir + "/public",
       data_dir: dir,
@@ -230,4 +274,32 @@ export async function checkSender(dir: string) {
   }).output();
   expect(result.success).toBe(true);
   return Number(new TextDecoder().decode(result.stdout));
+}
+
+/** The grouped template renders one button for each key already present. */
+export async function seedCounter(
+  deployment: Deployment,
+  key: SigningKey,
+  address: string,
+) {
+  await using owner = await connect(deployment);
+  const { socket } = owner;
+  await authenticateSocket(socket, { key, identity: deployment.identity });
+  const space = parseDid(parseAddressStrict(address).space!)!.toHex();
+  const root = await resolveRoot(socket, { space, address });
+  const event = {
+    kind: "event" as const,
+    space,
+    instance: root.instance,
+    handler: root.handler,
+    planHash: root.description.planHash,
+    clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+    createdAtMs: Date.now(),
+    dependencies: [],
+    sessionValues: new Uint8Array(),
+    arguments: addArguments(7),
+  };
+  socket.send(encodeMessage(event));
+  committed(event, (await receipt(socket)).outcomes[0]);
+  return root;
 }

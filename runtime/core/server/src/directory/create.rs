@@ -15,7 +15,7 @@ use commonfabric_core_abi::space::{CreateResult, Genesis, PROOF_BYTES};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
 use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_store::binding::Store;
+use commonfabric_core_store::binding::{SenderLimits, Store};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
@@ -68,6 +68,14 @@ pub struct CreationPolicy {
     #[serde(default)]
     pub sender_rate: Option<u32>,
     #[serde(default)]
+    pub sender_rows: Option<u64>,
+    #[serde(default)]
+    pub sender_rows_per_principal: Option<u64>,
+    #[serde(default)]
+    pub sender_bytes: Option<u64>,
+    #[serde(default)]
+    pub sender_bytes_per_principal: Option<u64>,
+    #[serde(default)]
     pub preview_rate: Option<u32>,
 
     /// Plan hashes whose verified template bindings the deployment endorses.
@@ -113,6 +121,20 @@ pub(super) struct Live {
 }
 
 impl CreationPolicy {
+    pub(super) fn sender_limits(&self) -> SenderLimits {
+        let defaults = SenderLimits::default();
+        SenderLimits {
+            rows: self.sender_rows.unwrap_or(defaults.rows),
+            rows_per_principal: self
+                .sender_rows_per_principal
+                .unwrap_or(defaults.rows_per_principal),
+            bytes: self.sender_bytes.unwrap_or(defaults.bytes),
+            bytes_per_principal: self
+                .sender_bytes_per_principal
+                .unwrap_or(defaults.bytes_per_principal),
+        }
+    }
+
     pub(super) fn configure(&self, core: &mut SpaceInstance) {
         core.set_ingress_journal(record_bound);
         core.set_invitation_settings(space_instance::InvitationSettings {
@@ -964,7 +986,7 @@ impl Shared {
 
     fn prepare_live(&self, id: SpaceId, live: &Live, home: bool) -> HostResult<()> {
         if home {
-            self.homes.load(live.core.store(), id)?;
+            self.homes.load(&live.core, id)?;
         }
         self.ingress
             .lock()

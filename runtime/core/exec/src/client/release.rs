@@ -468,6 +468,15 @@ impl Release<'_> {
             &mut dictionary,
             &classes,
         )?;
+        // Session rows are synthesized from plan literals. Only defaults read
+        // by this projection can reach a sink. Every transmitted row, including
+        // support for a nested view, still needs a complete clearance check.
+        let mounted = std::iter::once(request.view).chain(views.keys().map(|&(id, _)| id));
+        let session_fields = views::session_fields(
+            plan,
+            policy,
+            mounted.filter(|id| plan.views.contains_key(id)),
+        );
         for (key, row) in &world.rows {
             let def = &plan.relations[&key.relation];
             let base = cfc::membership(&world, key.relation, &mut dictionary)?;
@@ -483,6 +492,15 @@ impl Release<'_> {
                 }
             }
             for (field, value) in &row.fields {
+                if def.scope == Scope::PerSession
+                    && !def.presence()
+                    && !session_fields.contains(&FieldUse {
+                        relation: key.relation,
+                        field: *field,
+                    })
+                {
+                    continue;
+                }
                 let value = cfc::project_field(
                     &world,
                     (key.relation, *field),

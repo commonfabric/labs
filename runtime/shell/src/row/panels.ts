@@ -3,6 +3,7 @@
 import {
   type DeviceIdentity,
   didFromDigest,
+  interfaceView,
   newSpace,
   type RowDriver,
   type RowSession,
@@ -316,21 +317,9 @@ export async function displayPanels(
     return;
   }
   const designation = result.target;
-  const ui = description.exports.find((e) =>
-    e.name === "[UI]" && e.kind !== "verb" &&
-    (designation.kind === "instance" ||
-      designation.kind === "export" && designation.export === e.id)
-  );
+  const ui = interfaceView(result, description);
   if (!state.panel && ui && mount) {
-    await mount(app, {
-      space: result.space,
-      instance,
-      view: ui.id,
-      subId: 1,
-      parameters: new Uint8Array(),
-      window: { cursor: new Uint8Array(), count: 65536 },
-      includeChanges: false,
-    });
+    await mount(app, ui);
     return;
   }
   const view = description.exports.find((e) =>

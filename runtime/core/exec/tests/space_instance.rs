@@ -459,9 +459,15 @@ fn t_space_9_only_a_sole_owner_can_confirm_deletion_and_every_message_then_misse
     let mut s = dir.create(ID, false);
     committed(reviewed(&mut s, A, 1, Grant(Principal(B), Owner)));
     refused(reviewed(&mut s, A, 2, Delete(ID)), Guard);
+    let delete = Delete(ID);
+    let pending = signed(review(&mut s, A, delete.id(), delete.args_digest()), A);
     committed(reviewed(&mut s, B, 3, Grant(Principal(A), Reader)));
     refused(reviewed(&mut s, B, 4, Delete([8; 32])), Guard);
-    refused(reviewed(&mut s, A, 5, Delete(ID)), Policy);
+    assert!(matches!(
+        s.reviews().issue_nonce(ID, delete.id(), A, false, 100, 20),
+        Err(ReviewError::Refused(reason)) if reason.class() == NotFound
+    ));
+    refused(call(&mut s, A, 5, delete, Some(&pending)), Policy);
     committed(reviewed(&mut s, B, 6, Delete(ID)));
     let check = |s: &mut SpaceInstance| {
         assert!(s.deleted());
@@ -486,6 +492,12 @@ fn t_space_9_only_a_sole_owner_can_confirm_deletion_and_every_message_then_misse
 
 #[test]
 fn t_space_12_rejects_each_invalid_review_before_and_after_reopening() {
+    for surface in [ReviewSurface::Terminal, ReviewSurface::Native] {
+        reject_invalid_reviews(surface);
+    }
+}
+
+fn reject_invalid_reviews(surface_kind: ReviewSurface) {
     let dir = Fixture::new();
     let mut s = dir.create(ID, false);
     committed(reviewed(&mut s, A, 1, Grant(Principal(B), Owner)));
@@ -503,7 +515,10 @@ fn t_space_12_rejects_each_invalid_review_before_and_after_reopening() {
             matches!(s.reviews().issue_nonce(ID, verb, A, true, 100, 20),
             Err(ReviewError::Refused(reason)) if reason.class() == Evidence)
         );
-        let valid = review(&mut s, A, verb, digest);
+        let valid = Review {
+            surface: surface_kind,
+            ..review(&mut s, A, verb, digest)
+        };
         let other = if verb == SpaceVerbId::Grant {
             SpaceVerbId::Revoke
         } else {
@@ -578,7 +593,7 @@ fn t_space_12_rejects_each_invalid_review_before_and_after_reopening() {
             time,
         ];
         cases.push((verb, evidence, invalid));
-        outstanding.push((verb, signed(review(&mut s, A, verb, digest), A)));
+        outstanding.push((verb, signed(valid, A)));
     }
     let check = |s: &mut SpaceInstance| {
         for (verb, evidence, invalid) in &cases {
@@ -615,14 +630,83 @@ fn t_space_12_rejects_each_invalid_review_before_and_after_reopening() {
             .verify_and_consume_evidence(&Crypto, session(A), *verb, digest, Some(fresh), 120)
             .unwrap();
     }
+    let reject_replay = |s: &mut SpaceInstance| {
+        for (verb, fresh) in &outstanding {
+            assert!(
+                matches!(s.reviews().verify_and_consume_evidence(&Crypto, session(A), *verb, digest, Some(fresh), 120),
+                Err(ReviewError::Refused(reason)) if reason.class() == Evidence)
+            );
+        }
+    };
+    reject_replay(&mut s);
     drop(s);
-    let mut s = dir.open();
-    for (verb, fresh) in &outstanding {
-        assert!(
-            matches!(s.reviews().verify_and_consume_evidence(&Crypto, session(A), *verb, digest, Some(fresh), 120),
-            Err(ReviewError::Refused(reason)) if reason.class() == Evidence)
+    reject_replay(&mut dir.open());
+}
+
+#[test]
+fn t_space_12_native_changes_retain_the_signed_surface_in_the_space_log() {
+    use commonfabric_core_exec::space_instance::{InvitationSettings, Invite};
+    use commonfabric_core_store::log::read_batch;
+
+    let dir = Fixture::new();
+    let mut s = dir.create(ID, false);
+    s.set_invitation_settings(InvitationSettings {
+        invitation_by_secret: false,
+        max_lifetime_ms: 100,
+    });
+    let mut expected = Vec::new();
+    for (n, verb) in [
+        Grant(Principal(B), Reader),
+        Revoke(Principal(B)),
+        SpaceVerb::Invite(Invite {
+            id: [8; 16],
+            role: Reader,
+            addressee: Some(B),
+            max_uses: 1,
+            expires_at_ms: 150,
+            note: "Join",
+            secret: None,
+        }),
+        Delete(ID),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let proof = signed(
+            Review {
+                surface: ReviewSurface::Native,
+                ..review(&mut s, A, verb.id(), verb.args_digest())
+            },
+            A,
         );
+        committed(call(&mut s, A, n as u8 + 1, verb, Some(&proof)));
+        let mut bytes = space_review_signing_bytes(&proof.review);
+        bytes.extend(proof.signature);
+        let mut record = vec![ReviewSurface::Native as u8];
+        record.extend(content_hash(&bytes));
+        expected.push(record);
     }
+    // Deletion closes every view. Inspect the committed inputs before the
+    // directory removes the space file.
+    let check = |s: &SpaceInstance| {
+        assert!(s.deleted());
+        let logged = s
+            .store()
+            .read(|snapshot| {
+                let head = snapshot.image_positions()?;
+                let mut records = vec![];
+                for batch in 1..=head.batch {
+                    let record = read_batch(snapshot, head.generation, batch)?.unwrap();
+                    records.extend(record.events.into_iter().filter_map(|e| e.evidence));
+                }
+                Ok(records)
+            })
+            .unwrap();
+        assert_eq!(logged, expected);
+    };
+    check(&s);
+    drop(s);
+    check(&dir.open());
 }
 
 #[test]

@@ -376,8 +376,11 @@ Static SVG templates accept only geometry and literal presentation attributes.
 Links opening a new tab force `rel="noopener noreferrer"`. The `cf-markdown`
 display renders headings, emphasis, code, lists, quotes and HTTP(S) links
 through DOM constructors. Raw HTML remains text. The display wrappers
-`cf-theme`, `cf-screen`, `cf-card`, `cf-badge`, `cf-avatar` and
-`cf-profile-badge` provide default styling and slots. The renderer's vocabulary
+`cf-theme`, `cf-screen`, `cf-card`, `cf-badge`, `cf-avatar`, `cf-profile-badge`,
+`cf-text` and `cf-heading` provide default styling and slots, and `cf-separator`
+draws a styled divider. `cf-chip` sends `cf-click` and `cf-remove` and
+`cf-list-item` sends `cf-click` without data a compiled handler reads, and a
+list item sends its `expanded` state with `cf-expand`. The renderer's vocabulary
 is independent of the elements accepted by the native compiler.
 
 A trusted sink checks the policy on a `TrustedValue` before writing its string

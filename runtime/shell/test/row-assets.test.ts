@@ -274,8 +274,12 @@ async function withPatterns(
             subject: string,
             role: string,
           ) {
-            const child = new Deno.Command(cli, {
+            const child = new Deno.Command("python3", {
               args: [
+                fromFileUrl(
+                  new URL("runtime/core/tests/terminal_input.py", root),
+                ),
+                cli,
                 "--server",
                 "ws://" + host,
                 "--key",

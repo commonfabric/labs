@@ -81,6 +81,19 @@ The `data-ui-action` attribute takes a nonempty quoted string on `button`,
 `cf-button`, `cf-submit-input` and `cf-pattern-install`. It identifies the
 control in the DOM. A name by itself supplies no gesture evidence.
 
+The display controls `cf-text`, `cf-heading`, `cf-separator`, `cf-chip` and
+`cf-list-item` take plain values of the component's own types, such as a text's
+`variant` and `tone` from their named lists and a heading's numeric `level`. A
+name outside a list and a component attribute the table does not declare are
+each a compile error. The attributes every element takes, such as `className`,
+`slot`, `role` and `aria-label`, are accepted too. A handler bound to one of
+their events reads only fields the control sends. A control sends only what the
+person entered (CLIENT-30), not a property the pattern set, so a chip's
+`cf-click` and `cf-remove` and a list item's `cf-click` send nothing, and a list
+item's `cf-expand` sends `expanded`. A handler that takes `void` binds to any of
+them, and one that needs the label binds it from the view, as in
+`oncf-click={() => pick({ label: item.label })}`.
+
 The component table accepts `cf-empty-state`, `cf-link-preview`,
 `cf-message-input` and `cf-image-input`. Their property bindings require public
 values. A preview URL must also pass the HTTP or HTTPS destination check.

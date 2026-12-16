@@ -31,6 +31,13 @@ type Report = (
 ) => void;
 type Fault = "unknown-target" | "invalid-change";
 
+/** The events each control's binding accepts only from the control itself. */
+const OWN_EVENTS = new Map([
+  ["cf-chip", ["cf-click", "cf-remove"]],
+  ["cf-list-item", ["cf-click", "cf-expand"]],
+  ["cf-tabs", ["cf-change"]],
+]);
+
 const EDITING_EVENTS = new Set([
   "beforeinput",
   "cf-change",
@@ -949,9 +956,11 @@ export class Renderer {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
     }
-    // Controls in a panel also emit cf-change. Only the group selects a tab.
+    // These events describe the control that sends them. The same event from
+    // a control nested inside, such as a tab panel's cf-change or a chip in a
+    // list item, belongs to that control's own binding.
     if (
-      element.localName === "cf-tabs" && event.type === "cf-change" &&
+      OWN_EVENTS.get(element.localName)?.includes(event.type) &&
       !Object.is(event.target, element)
     ) return;
     if (event.type === "submit") event.preventDefault();

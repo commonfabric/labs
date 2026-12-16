@@ -44,12 +44,35 @@ impl Homes {
     }
 
     /// Reconstruct a parked home from its durable instance and label table.
-    pub fn load(&self, store: &Store, id: [u8; 32]) -> HostResult<()> {
+    pub fn load(
+        &self,
+        core: &commonfabric_core_exec::space_instance::SpaceInstance,
+        id: [u8; 32],
+    ) -> HostResult<()> {
+        let store = core.store();
         let Some(root) = store.read(|s| s.root_instance())? else {
             self.remove(id);
             return Ok(());
         };
-        let assets = PlanAssets::from_store(store, root.plan)?;
+        let assets = match PlanAssets::from_store(store, root.plan) {
+            Ok(assets) => assets,
+            Err(error) => {
+                self.remove(id);
+                use commonfabric_core_verify::PlanRejection;
+                match error.downcast_ref::<PlanRejection>() {
+                    None | Some(PlanRejection::Encoding(_) | PlanRejection::HashMismatch) => {
+                        return Err(error);
+                    }
+                    Some(reason) => {
+                        eprintln!(
+                            "Home plan {} unavailable: {reason}",
+                            crate::auth::hex(&root.plan.0)
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        };
         if store.installation(root.lineage)?.is_none() {
             // Directory-created instances bind inputs from the saved lock
             // and the instance table, including values supplied at creation.
@@ -62,7 +85,8 @@ impl Homes {
                 partition: partition(actor),
                 ..Default::default()
             };
-            let (bindings, lock, mut rows) = store.read(|s| {
+            let lock = core.lineage_lock(root.lineage)?;
+            let (bindings, mut rows) = store.read(|s| {
                 let mut rows = Vec::new();
                 for (&relation, def) in &plan.relations {
                     if def.scope == Scope::PerSession {
@@ -81,13 +105,7 @@ impl Homes {
                         }
                     }
                 }
-                Ok((
-                    s.bindings(root.id)?,
-                    s.source_bundle(root.plan)?
-                        .and_then(|v| v.files)
-                        .map(|f| f.lock),
-                    rows,
-                ))
+                Ok((s.bindings(root.id)?, rows))
             })?;
             if crate::directory::application::bind_inputs(
                 plan,
@@ -117,7 +135,10 @@ impl Homes {
                 .insert(id, Home::Ready(Arc::new(snapshot)));
             return Ok(());
         }
-        let seed = install::bindings(store, root.lineage)?;
+        let seed = install::bindings(
+            store,
+            assets.entries[&root.plan].installed.verified().executable(),
+        )?;
         let mut host = BrowserBindings::new(assets, vec![PrincipalId(id)], seed);
         host.roots.space = id;
         host.roots.roles = SpaceRoles::new(store.members());
