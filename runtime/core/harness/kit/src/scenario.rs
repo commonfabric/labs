@@ -311,6 +311,12 @@ pub struct Fixtures {
     /// (RUN-13).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, ProfileSource>,
+    /// Changes of what the harness's configuration says of a gateway, by
+    /// the name a profile states: a merge patch of its entry, or null for a
+    /// gateway the configuration does not name. A price table is one
+    /// (AGENT-6, AGENT-23).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub gateways: Map<String, Value>,
     /// The tool endpoints the kit serves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<EndpointScript>,

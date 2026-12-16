@@ -28,7 +28,7 @@
 //! sandbox is of the second tier and does not run through this adapter.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -209,7 +209,7 @@ fn policy_of(
         || profile
             .attachments
             .as_ref()
-            .is_some_and(|bounds| *bounds != today_attachment_bounds())
+            .is_some_and(|bounds| !same_bounds(bounds, &today_attachment_bounds()))
         || profile.idle_ms.is_some()
         || profile.pending_ms.is_some()
     {
@@ -248,6 +248,15 @@ fn policy_of(
             profile.child_profiles.iter().map(|name| name.as_str()).collect::<Vec<_>>(),
         "cfcEnforcementMode": enforcement(profile.enforcement),
     }))
+}
+
+/// Whether two profiles' bounds admit the same attachments. The order of the
+/// media types says nothing.
+fn same_bounds(one: &AttachmentBounds, other: &AttachmentBounds) -> bool {
+    let types = |bounds: &AttachmentBounds| -> BTreeSet<String> {
+        bounds.media_types.iter().cloned().collect()
+    };
+    one.max_bytes == other.max_bytes && types(one) == types(other)
 }
 
 /// The bounds today's harness tests an image against, which it takes from no
@@ -425,6 +434,9 @@ struct TodaySession {
     earlier: Vec<Value>,
     /// The identifiers that processes that were killed minted.
     minted_earlier: Vec<String>,
+    /// The process group of each process that was killed. What such a
+    /// process started may still be there.
+    groups_earlier: Vec<u32>,
     requests: u64,
     turns: u64,
     turn: Option<String>,
@@ -474,6 +486,9 @@ impl Driver for Today {
     }
 
     fn start(&self, setup: &Setup<'_>) -> Result<Box<dyn Session>, DriverError> {
+        if !setup.gateways.is_empty() {
+            return unsupported("a gateway's entry of the configuration");
+        }
         let names = self.names();
         let profile = setup.profile;
         let base = crate::scenario::kit_base_profile().map_err(failed)?;
@@ -506,6 +521,7 @@ impl Driver for Today {
             )?,
             earlier: Vec::new(),
             minted_earlier: Vec::new(),
+            groups_earlier: Vec::new(),
             requests: 0,
             turns: 0,
             turn: None,
@@ -975,6 +991,7 @@ impl Session for TodaySession {
         self.earlier.extend(current);
         let minted = self.minted();
         self.minted_earlier.extend(minted);
+        self.groups_earlier.push(self.process.child.id());
         Ok(())
     }
 
@@ -1009,7 +1026,11 @@ impl Session for TodaySession {
     }
 
     fn left_running(&mut self) -> Result<usize, DriverError> {
-        crate::binary::left_running(self.process.child.id())
+        self.groups_earlier
+            .iter()
+            .chain([&self.process.child.id()])
+            .map(|group| crate::binary::left_running(*group))
+            .sum::<std::io::Result<usize>>()
             .map_err(|error| DriverError::Failed(error.to_string()))
     }
 }

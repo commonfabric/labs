@@ -30,6 +30,9 @@ use crate::{
 /// long, since each wait ends on the event it waits for.
 pub const WAIT_LIMIT: Duration = Duration::from_secs(120);
 
+/// The message of a refusal that was stored and whose response was lost.
+const LOST_REFUSAL: &str = "The store holds the decision.";
+
 /// The failure of a run that did not end within [`WAIT_LIMIT`].
 pub const RUN_DID_NOT_END: &str = "a run did not end";
 
@@ -228,10 +231,7 @@ impl Acting<'_> {
             return Ok(false);
         }
         self.gateway.interrupted();
-        self.abandon_calls();
-        for endpoint in self.endpoints {
-            endpoint.reopened();
-        }
+        self.reopened();
         let called: Vec<CallId> = self.endpoints.iter().flat_map(Endpoint::calls).collect();
         let ended = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -262,6 +262,15 @@ impl Acting<'_> {
         self.stored.get_or_insert(stored.events);
         self.restarts += 1;
         Ok(true)
+    }
+
+    /// Has each endpoint take the end of the harness's process into
+    /// account: the next process opens its providers again.
+    fn reopened(&self) {
+        self.abandon_calls();
+        for endpoint in self.endpoints {
+            endpoint.reopened();
+        }
     }
 
     /// Abandons each call an endpoint holds, for a harness whose process
@@ -321,14 +330,31 @@ impl Acting<'_> {
         refused: bool,
     ) -> Result<Accepted, DriverError> {
         if refused {
+            // The response was lost with the process, so the refusal's class
+            // is the one its stored decision has, which may be none.
             let made = Accepted::Refused {
-                class: "refused".into(),
-                message: "The store holds the decision.".into(),
+                class: String::new(),
+                message: LOST_REFUSAL.into(),
             };
-            self.stored_once("decision", made, |session| match message {
+            let accepted = self.stored_once("decision", made, |session| match message {
                 true => session.message(parts),
                 false => session.start_turn(parts),
-            })
+            })?;
+            let Accepted::Refused { class, message } = accepted else {
+                return Ok(accepted);
+            };
+            let class = if message == LOST_REFUSAL {
+                let events = self.request(|session| session.events())?;
+                let decided = events
+                    .iter()
+                    .rev()
+                    .find(|event| event["kind"] == "decision")
+                    .and_then(|event| event["body"]["class"].as_str());
+                decided.unwrap_or_default().to_owned()
+            } else {
+                class
+            };
+            Ok(Accepted::Refused { class, message })
         } else if message {
             self.stored_once("turn-message", Accepted::Accepted, |session| {
                 session.message(parts)
@@ -452,6 +478,35 @@ fn await_call(
     Ok(true)
 }
 
+/// Whether the `call`th call of `endpoint`, counted from 1, did not arrive
+/// because the harness recorded it as interrupted: the calls that arrived
+/// and those of the endpoint's tools that did not and are marked so are at
+/// least as many. A call that is missing for another reason is a failure.
+fn interrupted_before(
+    session: &mut Acting<'_>,
+    endpoint: &Endpoint,
+    call: usize,
+) -> Result<bool, DriverError> {
+    if session.restarts == 0 {
+        return Ok(false);
+    }
+    let arrived = endpoint.calls();
+    let events = session.request(|session| session.events())?;
+    let marked = events
+        .iter()
+        .filter(|event| {
+            let record = &event["body"]["record"];
+            let tool = record["tool"].as_str().unwrap_or_default();
+            record["outcome"]["disposition"]["class"] == "interrupted"
+                && endpoint.has_tool(tool)
+                && !arrived
+                    .iter()
+                    .any(|arrived| record["call"] == arrived.as_str())
+        })
+        .count();
+    Ok(arrived.len() + marked >= call)
+}
+
 /// Waits until the harness has stored that its run waits on `call`, or what
 /// the call came to. The call reaches its endpoint before the harness has
 /// the outcome `pending`, and what a scenario does next would otherwise
@@ -539,20 +594,20 @@ fn act(
                 }
                 session.session.kill()?;
                 gateway.abandon(step - 1);
-                session.abandon_calls();
+                session.reopened();
                 session.session.start_again()?;
             }
             Action::Kill(_) => {
                 session.session.kill()?;
-                session.abandon_calls();
+                session.reopened();
                 session.session.start_again()?;
             }
             Action::AwaitCall(CallRef { endpoint, call }) => {
                 let endpoint = endpoint_named(endpoint);
                 if !await_call(session, endpoint, *call)? {
-                    if session.restarts > 0 {
-                        // The call was interrupted, and the harness tells
-                        // its model so and does not send it (AGENT-47).
+                    if interrupted_before(session, endpoint, *call)? {
+                        // The harness tells its model that the call was
+                        // interrupted and does not send it (AGENT-47).
                         continue;
                     }
                     failures.push(format!(
@@ -570,7 +625,7 @@ fn act(
                 // The call's request has to have arrived before it can be
                 // resolved.
                 if !await_call(session, endpoint, *call)? {
-                    if session.restarts > 0 {
+                    if interrupted_before(session, endpoint, *call)? {
                         continue;
                     }
                     failures.push(format!(
@@ -755,6 +810,7 @@ pub fn run_world_with(
         profiles: &profiles,
         gateway: url.trim_end_matches('/'),
         format: scenario.gateway.format,
+        gateways: &scenario.fixtures.gateways,
         workspace: workspace.path(),
         state: state.path(),
         halt_after_events: options.halt_after_events,
@@ -766,8 +822,12 @@ pub fn run_world_with(
         (Ok(mut session), true) => {
             let errors = session.stop();
             failures.push("the harness opened a session the scenario expects it to refuse".into());
+            let unmet = failures.clone();
             let observed = observe(Vec::new(), None, BTreeMap::new(), &mut failures);
-            return Ok(ran(observed, failures, errors, opened));
+            return Ok(Ran {
+                unmet,
+                ..ran(observed, failures, errors, opened)
+            });
         }
         (
             Err(DriverError::Refused {
@@ -788,6 +848,7 @@ pub fn run_world_with(
             } else {
                 failures.extend(scenario.open.mismatch(&class, field.as_deref()));
             }
+            let mut unmet = failures.clone();
             let observed = observe(Vec::new(), None, BTreeMap::new(), &mut failures);
             if refused && !observed.requests.is_empty() {
                 failures.push(format!(
@@ -795,8 +856,13 @@ pub fn run_world_with(
                     observed.requests.len()
                 ));
             }
-            failures.extend(check(&scenario.expect, &observed));
-            return Ok(ran(observed, failures, String::new(), opened));
+            let checked = check(&scenario.expect, &observed);
+            failures.extend(checked.iter().cloned());
+            unmet.extend(checked);
+            return Ok(Ran {
+                unmet,
+                ..ran(observed, failures, String::new(), opened)
+            });
         }
         (Err(error), _) => return Err(error),
     };

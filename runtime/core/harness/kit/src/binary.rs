@@ -42,7 +42,7 @@ use crate::{
     driver::{Accepted, Captures, Driver, DriverError, Session, Setup},
     expect::Export,
     names::NameTable,
-    scenario::{Evidence, Part},
+    scenario::{Evidence, Part, merge},
     schema,
     wire::WireFormat,
 };
@@ -265,6 +265,8 @@ pub fn configuration(setup: &Setup<'_>, place: &Place) -> Value {
             .collect();
         gateway["models"][&profile.model.model] = json!({ "native_tools": native });
     }
+    let mut gateways = json!(gateways);
+    merge(&mut gateways, &Value::Object(setup.gateways.clone()));
     json!({
         "gateways": gateways,
         "surfaces": { SURFACE: [SUBJECT] },
@@ -1065,7 +1067,14 @@ impl Session for BinarySession {
         // The handles a session's model was shown are in its handle table,
         // and the name of a file is the digest of a content that may hold
         // any of these. The export alone has both (RUN-10).
-        if let Ok(export) = self.exported() {
+        let export = self.exported().unwrap_or_else(|error| {
+            // Without these two runs would be compared with less than they
+            // hold, so the run fails.
+            self.breaches
+                .push(format!("the identifiers of the run are not known: {error}"));
+            Export::new()
+        });
+        {
             for (path, bytes) in &export {
                 if let Some((_, digest)) = path.rsplit_once("outputs/") {
                     self.identifiers.insert(digest.to_owned());

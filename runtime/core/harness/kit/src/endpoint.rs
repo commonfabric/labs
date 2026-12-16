@@ -58,9 +58,15 @@ pub struct ScriptedOutcome {
     /// given this entry's outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold: bool,
+    /// For how many milliseconds the endpoint works on the call before it
+    /// responds. Two calls that are sent at the same time then overlap.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub takes_ms: u64,
     /// Whether the endpoint fails instead: it refuses the call's request
     /// with the status 500 and an error that holds the text of the entry's
-    /// outcome as its message for an operator (AGENT-14).
+    /// outcome as its message for an operator (AGENT-14). The entry stays
+    /// the next one of its tool, so every later call of the tool is refused
+    /// as well.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fails: bool,
 }
@@ -79,8 +85,8 @@ pub struct EndpointScript {
     /// its description where the scenario states one (AGENT-28).
     pub tools: Vec<DescribedTool>,
     /// The descriptors `GET /tools` returns from its second request on,
-    /// where they differ (TOOL-42). In the interruption sweep the count
-    /// starts again with each process of the harness: one that opens its
+    /// where they differ (TOOL-42). The count starts again with each
+    /// process of the harness: one that opens its
     /// providers again and finds other tools refuses the session (TOOL-1),
     /// and nothing would be left to compare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +230,10 @@ fn body<T: Serialize>(value: &T) -> Response {
     )
 }
 
+fn is_zero(number: &u64) -> bool {
+    *number == 0
+}
+
 fn is_pending(outcome: &ToolOutcome) -> bool {
     matches!(outcome.disposition, Disposition::Pending { .. })
 }
@@ -234,6 +244,8 @@ enum Started {
     Answered(Response),
     /// It holds the request, with no outcome decided.
     Held,
+    /// The response the call gets once the endpoint has worked on it.
+    Takes(Duration, Response),
 }
 
 impl Shared {
@@ -308,7 +320,10 @@ impl Shared {
                 canceled: false,
             },
         );
-        Started::Answered(body(&outcome))
+        match entry.takes_ms {
+            0 => Started::Answered(body(&outcome)),
+            takes => Started::Takes(Duration::from_millis(takes), body(&outcome)),
+        }
     }
 }
 
@@ -355,6 +370,12 @@ impl Handler for Shared {
                 })),
                 ("POST", "/calls", _) => match self.start_call(&mut state, &request) {
                     Started::Answered(response) => response,
+                    Started::Takes(time, response) => {
+                        drop(state);
+                        std::thread::sleep(time);
+                        state = self.lock();
+                        response
+                    }
                     Started::Held => {
                         // The request waits until the kit abandons it.
                         // Between two looks at that, the handler looks at
@@ -587,6 +608,17 @@ impl Endpoint {
         self.shared.changed.notify_all();
     }
 
+    /// Whether the endpoint describes a tool named `tool`.
+    pub fn has_tool(&self, tool: &str) -> bool {
+        let described = |tools: &[DescribedTool]| {
+            tools
+                .iter()
+                .any(|described| described.descriptor.name.as_str() == tool)
+        };
+        let script = &self.shared.script;
+        described(&script.tools) || script.later_tools.as_deref().is_some_and(described)
+    }
+
     /// Whether the `call`th call, counted from 1, was answered `pending`.
     pub fn returns_pending(&self, call: usize) -> bool {
         let state = self.shared.lock();
@@ -692,6 +724,7 @@ mod tests {
                     repeats_input: false,
                     hold: false,
                     fails: false,
+                    takes_ms: 0,
                 },
                 ScriptedOutcome {
                     tool: ToolName::new("list_flavors").unwrap(),
@@ -700,6 +733,7 @@ mod tests {
                     repeats_input: false,
                     hold: false,
                     fails: false,
+                    takes_ms: 0,
                 },
                 ScriptedOutcome {
                     tool: ToolName::new("confirm_order").unwrap(),
@@ -710,6 +744,7 @@ mod tests {
                     repeats_input: false,
                     hold: false,
                     fails: false,
+                    takes_ms: 0,
                 },
             ],
         }

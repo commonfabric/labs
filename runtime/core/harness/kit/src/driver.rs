@@ -18,7 +18,7 @@
 use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
 
 use harness_records::{CapturedCommand, Digest, Label, Profile, PromptEvidence};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{expect::Export, names::NameTable, scenario::Part, wire::WireFormat};
 
@@ -46,11 +46,19 @@ impl fmt::Display for DriverError {
         match self {
             Self::Unsupported(what) => write!(formatter, "not supported by this harness: {what}"),
             Self::Failed(what) => write!(formatter, "the harness failed: {what}"),
-            Self::Refused { class, message, .. } => {
+            Self::Refused {
+                class,
+                message,
+                field,
+            } => {
                 write!(
                     formatter,
                     "the harness refused the session: {class}: {message}"
-                )
+                )?;
+                match field {
+                    Some(field) => write!(formatter, " (`{field}`)"),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -137,6 +145,10 @@ pub struct Setup<'a> {
     pub gateway: &'a str,
     /// The wire format the driver states for that gateway.
     pub format: WireFormat,
+    /// What the harness's configuration says of a gateway beside what the
+    /// kit states of each: a merge patch of its entry, by its name, or null
+    /// for one the configuration does not name.
+    pub gateways: &'a Map<String, Value>,
     /// A directory that holds the files of the scenario's sandbox fixture,
     /// which the driver gives the harness as the source of the profile's
     /// first mount. It is the same path in both worlds of a scenario.

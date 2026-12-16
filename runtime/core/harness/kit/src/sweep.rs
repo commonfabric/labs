@@ -56,33 +56,37 @@ fn is_interrupted(event: &Value) -> bool {
             .is_some_and(|class| class == "interrupted")
 }
 
-/// The members in which a record of the harness states a time, as a count of
-/// milliseconds. Two runs differ in each, and two events of one millisecond
-/// in one run can be of two in another, so a time is left out of the
-/// comparison and not numbered.
-const TIMES: [&str; 5] = ["time", "started", "ended", "opened", "deadline"];
+/// Where a record of the harness states a time, as a count of milliseconds,
+/// from the start of the document: an event, a line of the transcript, a
+/// terminal report, or a snapshot. Two runs differ in each, and two events of
+/// one millisecond in one run can be of two in another, so a time is left out
+/// of the comparison and not numbered. A member of one of these names
+/// anywhere else, as in a tool's input, is no time of the harness's.
+const TIMES: [&str; 10] = [
+    "/time",
+    "/started",
+    "/ended",
+    "/opened",
+    "/body/started",
+    "/body/ended",
+    "/body/record/started",
+    "/body/record/ended",
+    "/body/report/started",
+    "/body/report/ended",
+];
 
 /// `line` with each time of a record written as `<time>`. A line that is no
 /// JSON is returned as it is.
 fn timeless(line: &[u8]) -> Vec<u8> {
-    fn replace(value: &mut Value) {
-        match value {
-            Value::Array(items) => items.iter_mut().for_each(replace),
-            Value::Object(members) => {
-                for (name, member) in members {
-                    if member.is_u64() && TIMES.contains(&name.as_str()) {
-                        *member = Value::from("<time>");
-                    } else {
-                        replace(member);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
     match serde_json::from_slice::<Value>(line) {
         Ok(mut value) if value.is_object() => {
-            replace(&mut value);
+            for pointer in TIMES {
+                if let Some(time) = value.pointer_mut(pointer)
+                    && time.is_u64()
+                {
+                    *time = Value::from("<time>");
+                }
+            }
             value.to_string().into_bytes()
         }
         _ => line.to_vec(),
@@ -199,15 +203,10 @@ pub fn comparable(export: &Export, identifiers: &[String]) -> Vec<(String, Vec<V
         .collect()
 }
 
-/// Compares an interrupted run with the run that was not interrupted
-/// (HTEST-15), and returns each difference as a sentence.
-pub fn compare(whole: &Ran, interrupted: &Ran) -> Vec<String> {
+/// Each tool that did not take effect as often in the interrupted run as in
+/// the other, as a sentence.
+fn compare_effects(whole: &Ran, interrupted: &Ran) -> Vec<String> {
     let mut differences = Vec::new();
-    differences.extend(compare_lines(
-        "the events",
-        &event_lines(whole),
-        &event_lines(interrupted),
-    ));
     for endpoint in &whole.observed.endpoints {
         let other = interrupted
             .observed
@@ -243,6 +242,19 @@ pub fn compare(whole: &Ran, interrupted: &Ran) -> Vec<String> {
             }
         }
     }
+    differences
+}
+
+/// Compares an interrupted run with the run that was not interrupted
+/// (HTEST-15), and returns each difference as a sentence.
+pub fn compare(whole: &Ran, interrupted: &Ran) -> Vec<String> {
+    let mut differences = Vec::new();
+    differences.extend(compare_lines(
+        "the events",
+        &event_lines(whole),
+        &event_lines(interrupted),
+    ));
+    differences.extend(compare_effects(whole, interrupted));
     let empty = Export::new();
     let files = |ran: &Ran| {
         comparable(
@@ -280,17 +292,66 @@ fn is_end(event: &Value) -> bool {
     )
 }
 
-/// Whether the first `stored` events of a run end with a caller's message
-/// that no attempt of a model request follows.
-fn message_waited(whole: &Ran, stored: usize) -> bool {
-    whole
-        .observed
-        .events
+/// The place of a caller's message that arrived while a model request was in
+/// flight, where the first `stored` events of a run hold the message and no
+/// attempt after it.
+fn message_waited(whole: &Ran, stored: usize) -> Option<usize> {
+    let held = whole.observed.events.get(..stored)?;
+    let place = held.iter().rposition(|event| {
+        event["kind"] == "turn-message" && event["body"]["source"] == "caller"
+    })?;
+    held[place..]
         .iter()
-        .take(stored)
-        .rev()
-        .take_while(|event| event["kind"] != "model-attempt")
-        .any(|event| event["kind"] == "turn-message" && event["body"]["source"] == "caller")
+        .all(|event| event["kind"] != "model-attempt")
+        .then_some(place)
+}
+
+/// Compares a run that was interrupted while a caller's message waited, the
+/// event at `place`, with the run that was not (HTEST-15). The request that
+/// was in flight did not hold the message. The one the resumed run sends in
+/// its place holds it, so the one response is missing that the message
+/// overtook, and everything before it and the run's end are the same.
+fn compare_waited(whole: &Ran, interrupted: &Ran, place: usize) -> Vec<String> {
+    let (first, second) = (event_lines(whole), event_lines(interrupted));
+    let before = |lines: &[Vec<u8>]| lines[..lines.len().min(place + 1)].to_vec();
+    let mut differences = Vec::new();
+    differences.extend(compare_lines(
+        "the events up to the message",
+        &before(&first),
+        &before(&second),
+    ));
+    let count = |ran: &Ran, kind: &str| {
+        let events = ran.observed.events.iter();
+        events.filter(|event| event["kind"] == kind).count()
+    };
+    let (whole_steps, steps) = (
+        count(whole, "model-message"),
+        count(interrupted, "model-message"),
+    );
+    if steps + 1 != whole_steps && steps != whole_steps {
+        differences.push(format!(
+            "the interrupted run has {steps} responses, and the run that was not interrupted has \
+             {whole_steps}"
+        ));
+    }
+    let end = |ran: &Ran| {
+        let last = ran.observed.events.iter().rev().find(|event| is_end(event));
+        last.map(|event| {
+            (
+                event["kind"].clone(),
+                event["body"]["report"]["outcome"].clone(),
+            )
+        })
+    };
+    if end(whole) != end(interrupted) {
+        differences.push(format!(
+            "the interrupted run ended with {:?}, and the run that was not interrupted with {:?}",
+            end(interrupted),
+            end(whole)
+        ));
+    }
+    differences.extend(compare_effects(whole, interrupted));
+    differences
 }
 
 /// The events of a run's session and, from its export, those of each child,
@@ -356,26 +417,25 @@ fn interrupted_calls(of: &[Vec<Value>], interrupted: &[Vec<Value>]) -> Vec<Value
 /// The events after it have other positions. The events are compared without
 /// all of these. The tool took effect at most as often (AGENT-47).
 ///
-/// Where the call was canceled in the run that was not interrupted, the two
-/// runs have nothing in common after it: the interrupted call no longer
-/// keeps its run waiting, so the request to cancel finds the run elsewhere,
-/// or ended. The run has to have ended.
+/// Where the call was canceled in the run that was not interrupted, the
+/// interrupted call no longer keeps its run waiting, so the request to cancel
+/// finds the run elsewhere, or ended. The two runs are then compared up to
+/// the first event of either about the cancellation or the interrupted call,
+/// and the run has to have ended.
 fn compare_interrupted(whole: &Ran, interrupted: &Ran) -> Vec<String> {
     let marked = sessions_events(interrupted);
     let unmarked = sessions_events(whole);
-    let canceled = interrupted_calls(&unmarked, &marked).iter().any(|call| {
+    let of_whole = interrupted_calls(&unmarked, &marked);
+    let canceled = of_whole.iter().any(|call| {
         unmarked.iter().flatten().any(|event| {
             event["body"]["record"]["call"] == *call
                 && event["body"]["record"]["outcome"]["disposition"]["class"] == "cancelled"
         })
     });
-    if canceled {
-        let ended = interrupted.observed.events.iter().any(is_end);
-        return if ended {
-            Vec::new()
-        } else {
-            vec!["the resumed run did not end".into()]
-        };
+    let ended = interrupted.observed.events.iter().any(is_end);
+    let mut differences = Vec::new();
+    if canceled && !ended {
+        differences.push("the resumed run did not end".to_owned());
     }
     let events = |ran: &Ran| -> Vec<Vec<Vec<u8>>> {
         let sessions = sessions_events(ran);
@@ -383,6 +443,16 @@ fn compare_interrupted(whole: &Ran, interrupted: &Ran) -> Vec<String> {
         sessions
             .into_iter()
             .map(|mut events| {
+                if canceled {
+                    let apart = events.iter().position(|event| {
+                        let record = &event["body"]["record"]["call"];
+                        let subject = &event["body"]["subject"]["call"];
+                        event["kind"] == "cancel-requested"
+                            || calls.contains(record)
+                            || calls.contains(subject)
+                    });
+                    events.truncate(apart.unwrap_or(events.len()));
+                }
                 events.retain(|event| {
                     event["kind"] != "status-changed"
                         && !(event["kind"] == "decision" && event["body"]["check"] == "ceiling")
@@ -411,8 +481,16 @@ fn compare_interrupted(whole: &Ran, interrupted: &Ran) -> Vec<String> {
             })
             .collect()
     };
-    let (first, second) = (events(whole), events(interrupted));
-    let mut differences = Vec::new();
+    let (mut first, mut second) = (events(whole), events(interrupted));
+    if canceled {
+        // The request to cancel is of one of the two before the other has
+        // come to the call.
+        for (first, second) in first.iter_mut().zip(&mut second) {
+            let length = first.len().min(second.len());
+            first.truncate(length);
+            second.truncate(length);
+        }
+    }
     if first.len() != second.len() {
         differences.push(format!(
             "the interrupted run has {} children, and the run that was not interrupted has {}",
@@ -582,14 +660,13 @@ fn sweep_worlds(
                         // interrupted one stands for.
                         found.retain(|failure| !ran.unmet.contains(failure));
                         found.extend(compare_interrupted(whole, &ran));
-                    } else if message_waited(whole, ran.stored.unwrap_or(boundary)) {
-                        // The request that was in flight when the message
-                        // arrived did not hold it. The one the resumed run
-                        // sends is the next one, and holds it (RUN-7).
+                    } else if let Some(place) =
+                        message_waited(whole, ran.stored.unwrap_or(boundary))
+                    {
+                        // What the scenario states of its requests is of a
+                        // run that sent one more.
                         found.retain(|failure| !ran.unmet.contains(failure));
-                        if !ran.observed.events.iter().any(is_end) {
-                            found.push("the resumed run did not end".into());
-                        }
+                        found.extend(compare_waited(whole, &ran, place));
                     } else {
                         found.extend(compare(whole, &ran));
                     }

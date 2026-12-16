@@ -457,10 +457,30 @@ impl Handler for Shared {
         // after it are sent again in their turn. A request of a run that was
         // canceled has no attempt either, and is not sent again.
         let unstored = std::mem::take(&mut state.unstored);
-        let resent = unstored
-            .iter()
-            .position(|earlier| state.recorded[*earlier].body == state.recorded[index].body);
-        if let Some(place) = resent
+        let alike: Vec<usize> = (0..unstored.len())
+            .filter(|place| state.recorded[unstored[*place]].body == state.recorded[index].body)
+            .collect();
+        // Several are alike where each but the last failed and was sent
+        // again. Where one of those was answered, it was canceled, and which
+        // of them the harness sends again cannot be told.
+        let answered = |place: &usize| {
+            state.recorded[unstored[*place]].step.is_some_and(|step| {
+                matches!(&self.script.steps[step].respond,
+                    Respond::Message(reply) if reply.text.is_some() || !reply.calls.is_empty())
+            })
+        };
+        if alike
+            .split_last()
+            .is_some_and(|(_, earlier)| earlier.iter().any(answered))
+        {
+            return refuse(
+                state,
+                format!(
+                    "request {number}: more than one request before it may be the one it repeats"
+                ),
+            );
+        }
+        if let Some(place) = alike.first().copied()
             && let Some(step) = state.recorded[unstored[place]].step
         {
             state.next = step;
@@ -1135,6 +1155,20 @@ mod tests {
         assert_eq!(codes(2), [502, 200]);
         assert_eq!(gateway.recorded_once().len(), 3);
         assert!(gateway.problems().is_empty());
+    }
+
+    #[test]
+    fn htest_15_a_request_that_may_repeat_either_of_two_fails_the_run() {
+        let steps = vec![message("Too late."), message("Second turn.")];
+        let gateway = gateway(WireFormat::Responses, steps);
+        let body = json!({ "model": "m", "input": "the same" });
+        for _ in 0..2 {
+            assert_eq!(post(&gateway, "/v1/responses", &body).status, 200);
+        }
+        gateway.interrupted();
+        gateway.resumed(0);
+        assert_eq!(post(&gateway, "/v1/responses", &body).status, 400);
+        assert!(gateway.problems()[0].contains("may be the one it repeats"));
     }
 
     #[test]

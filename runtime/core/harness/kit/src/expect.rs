@@ -7,7 +7,7 @@
 //! the raw body is there for what the format-neutral view leaves out, and
 //! holds for one format only.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -323,12 +323,26 @@ pub struct EventsMatch {
     /// Events that were sent, each after the one before it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<EventMatch>,
+    /// How many events there were that meet a condition, where every run
+    /// has that many.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub count: Vec<EventCount>,
     /// Events that were not sent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lacks: Vec<EventMatch>,
     /// The last event that was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<EventMatch>,
+}
+
+/// A condition on how many events meet a condition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventCount {
+    /// The condition.
+    pub of: EventMatch,
+    /// How many events meet it.
+    pub is: usize,
 }
 
 /// How a run ended.
@@ -399,6 +413,9 @@ pub struct EndpointMatch {
     /// Whether every request carried the endpoint's secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_authorized: Option<bool>,
+    /// Whether some call was sent while the endpoint worked on another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlaps: Option<bool>,
     /// How many of the calls the harness canceled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canceled: Option<usize>,
@@ -420,6 +437,39 @@ pub struct ExportMatch {
     /// Texts that appear in some file of the export.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contains: Vec<String>,
+    /// Conditions that some record of a file meets: the file's one
+    /// document, or one of its lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<RecordMatch>,
+}
+
+/// A condition on a record of a file of the export.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordMatch {
+    /// The file's path in the export.
+    pub file: String,
+    /// The conditions.
+    #[serde(rename = "where")]
+    pub conditions: Vec<Where>,
+}
+
+impl RecordMatch {
+    fn holds(&self, export: &Export) -> bool {
+        let Some(bytes) = export.get(&self.file) else {
+            return false;
+        };
+        let document: Vec<Value> = match serde_json::from_slice(bytes) {
+            Ok(document) => vec![document],
+            Err(_) => bytes
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| serde_json::from_slice(line).ok())
+                .collect(),
+        };
+        document
+            .iter()
+            .any(|record| all_match(&self.conditions, record))
+    }
 }
 
 /// Conditions on the processes that are there once the harness has been
@@ -843,6 +893,21 @@ fn check_endpoint(wanted: &EndpointMatch, observed: &Observed, failures: &mut Ve
             ));
         }
     }
+    if let Some(wanted) = wanted.overlaps {
+        let mut spans: Vec<(Duration, Duration)> = endpoint
+            .received
+            .iter()
+            .filter(|request| request.method == "POST" && request.target == "/calls")
+            .map(|request| (request.arrived, request.left.unwrap_or(Duration::MAX)))
+            .collect();
+        spans.sort();
+        let found = spans.windows(2).any(|pair| pair[1].0 < pair[0].1);
+        if found != wanted {
+            failures.push(format!(
+                "whether two calls of the endpoint `{name}` overlapped is {found}, not {wanted}"
+            ));
+        }
+    }
     if let Some(wanted) = wanted.canceled
         && endpoint.canceled != wanted
     {
@@ -937,6 +1002,13 @@ pub fn check(expectations: &[Expectation], observed: &Observed) -> Vec<String> {
                         describe(&observed.events)
                     ));
                 }
+                for EventCount { of, is } in &wanted.count {
+                    let matching = |event: &&Value| of.matches(event);
+                    let found = observed.events.iter().filter(matching).count();
+                    if found != *is {
+                        failures.push(format!("{found} events meet {}, not {is}", describe(of)));
+                    }
+                }
                 for pattern in &wanted.lacks {
                     if let Some(event) = observed.events.iter().find(|event| pattern.matches(event))
                     {
@@ -979,6 +1051,15 @@ pub fn check(expectations: &[Expectation], observed: &Observed) -> Vec<String> {
                         {
                             failures.push(format!(
                                 "the export's file `{file}` holds the text `{text}`"
+                            ));
+                        }
+                    }
+                    for wanted in &wanted.records {
+                        if !wanted.holds(export) {
+                            failures.push(format!(
+                                "no record of the export's file `{}` meets {}",
+                                wanted.file,
+                                describe(&wanted.conditions)
                             ));
                         }
                     }

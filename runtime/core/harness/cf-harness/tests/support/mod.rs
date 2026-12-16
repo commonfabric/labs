@@ -126,6 +126,7 @@ impl World {
             profiles: &Default::default(),
             gateway: url.trim_end_matches('/'),
             format: WireFormat::Responses,
+            gateways: &Default::default(),
             workspace: &workspace,
             state: root.path(),
             halt_after_events: None,

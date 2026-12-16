@@ -169,6 +169,9 @@ fn run_command(arguments: &[String], sweeps: bool) -> Result<bool, String> {
         // event, and it has no option that ends it at one.
         return Err("`sweep` takes `--binary PATH`".into());
     }
+    if harness == Harness::Today && !faults.is_empty() {
+        return Err("`--fault` is of a harness of `--binary PATH`".into());
+    }
     // Against today's harness, a run of a whole tier is of the scenarios
     // marked as kept (T-HTEST-7).
     let kept_only = harness == Harness::Today;
@@ -290,6 +293,15 @@ mod tests {
             })
         );
         assert_eq!(options(&["--today"]).unwrap().tier, 1);
+    }
+
+    #[test]
+    fn a_run_names_the_faults_of_a_harness_binary() {
+        let named = options(&["--binary", "bin/harness", "--fault", "a", "--fault", "b"]);
+        assert_eq!(named.unwrap().faults, ["a", "b"]);
+        assert!(options(&["--binary", "bin/harness", "--fault"]).is_err());
+        let today = run_command(&arguments(&["--today", "--fault", "a"]), false);
+        assert!(today.unwrap_err().contains("`--fault`"));
     }
 
     #[test]
