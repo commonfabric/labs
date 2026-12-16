@@ -513,7 +513,7 @@
       "T-AGENT-10",
       "T-RUN-12"
     ],
-    "rest": "All of it (T-RUN-12)."
+    "rest": "All of it, with the notices of a person's home space that a worker follows: no worker exists yet (T-RUN-12)."
   },
   {
     "id": "RUN-18",
@@ -551,6 +551,14 @@
     "tests": [
       "T-RUN-12"
     ]
+  },
+  {
+    "id": "RUN-28",
+    "package": "H.13",
+    "tests": [
+      "T-RUN-12"
+    ],
+    "rest": "All of it: no worker exists yet, so nothing writes a run's progress to a request's row."
   },
   {
     "id": "TOOL-4",

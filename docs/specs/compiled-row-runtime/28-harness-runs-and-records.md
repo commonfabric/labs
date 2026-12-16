@@ -207,11 +207,13 @@ that view is a row of
 [What this asks of the engine](26-agent-harness.md#what-this-asks-of-the-engine),
 and this section is built on its proposal.
 
-- **RUN-15.** With `serve --requests ADDRESS`, the harness holds a chain of
-  delegations for each person it serves, opens an engine session for each,
-  and follows the view that lists that person's requests
-  ([READ-14](19-interface-and-reads.md)). It takes no request of a person
-  it holds no chain for. For each request it takes:
+- **RUN-15.** With `serve --requests`, the harness holds a chain of
+  delegations for each person it serves, opens an engine session for each, and
+  follows the notices in that person's home space
+  ([EFFECT-64](10-effects-and-agents.md)), which it finds from the person's
+  principal. It reaches each request through its notice's reference
+  ([READ-14](19-interface-and-reads.md)). It takes no request of a person it
+  holds no chain for. For each request it takes:
 
   1. It claims the request by a verb whose guard on the row's version
      admits one claimant ([STORE-22](06-store-and-commit.md)). The claim
@@ -247,6 +249,14 @@ and this section is built on its proposal.
   one's log. The effects of the interrupted run stand, the request's row records
   each claimant, and the new run's first prompt says, as context, that an
   earlier run may have acted.
+- **RUN-28.** Where a request asks for progress
+  ([EFFECT-63](10-effects-and-agents.md)), the worker writes each message
+  that the run reports with `report_progress` to the request's row, by a
+  verb whose guard admits only the claimant the row names. It sends at
+  most one such event in each interval its configuration states, always
+  with the latest message, so a run that reports often writes few rows.
+  A write of progress that is refused cancels nothing: the run goes on,
+  and the next renewal decides whether the claim still holds.
 
 ### Records
 
@@ -446,17 +456,6 @@ Each test runs through
 - **A page's sign-in.** RUN-12 gives the console the socket's secret. A
   console that several people use needs each of them to be a principal, and
   a ceiling per person (RUN-10) needs to come from who they are.
-- **The pattern that holds requests.** RUN-15 needs a pattern with a view
-  of requests, a verb that claims, and a verb that records a result. Which
-  pattern that is, and whether it ships with the engine, is for M9 to
-  state.
-- **Where a worker's chains come from.** RUN-15 has a harness hold a chain
-  for each person it serves. How a person gives a worker one, and how a
-  worker learns of a new person, is not specified.
 - **One store for several harness processes.** RUN-16 gives one process
   the store. Two harnesses on one machine use two work roots. Whether they
   should share one is open, and RUN-27 would change with it.
-- **Requests across spaces.** A person's requests in several spaces are
-  listed through their home space
-  ([XSPACE-9](12-across-spaces-and-servers.md)). Whether a worker follows
-  one view there or one view in each space is open.
