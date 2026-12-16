@@ -1403,8 +1403,14 @@ mod tests {
             b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0"
         );
         let tick = b"CRAB\x01\0\0\0\0\0\0\0\0";
-        assert_eq!(core.tick(tick), b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x08\0");
+        assert_eq!(
+            core.tick(tick),
+            b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x08\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
+        );
         assert_eq!(core.deliver(&request)[5], 1);
-        assert_eq!(core.tick(tick), b"CRAB\x01\0\0\0\0\0\0\0\0\0");
+        assert_eq!(
+            core.tick(tick),
+            b"CRAB\x01\0\0\0\0\0\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
+        );
     }
 }
