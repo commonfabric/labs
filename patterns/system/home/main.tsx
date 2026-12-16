@@ -17,7 +17,6 @@ import {
   chooseProfile,
   createPiece,
   createProfile,
-  dismissOffer,
   editChatName,
   editProfileName,
   editQuery,
@@ -32,7 +31,6 @@ import {
   join,
   leave,
   matches,
-  offer,
   openSpace,
   pin,
   publishChatProfile,
@@ -52,6 +50,14 @@ import {
   toggleTask,
   withdrawChatProfile,
 } from "./model.ts";
+import {
+  blockSender,
+  dismissOffer,
+  listedOffers,
+  offer,
+  pruneOffers,
+  unblockSender,
+} from "./inbox.ts";
 
 /** The owner sees the manager. Other viewers receive only an unavailable message. */
 export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
@@ -87,8 +93,11 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     { id: "deleted", label: "Deleted" },
     { id: "other", label: "Other states" },
   ];
+  const listed = new Set(
+    listedOffers(state.offers, state.choices, state.blocked),
+  );
   const activeOffers = state.offers.filter((row) =>
-    viewer === state.owner && !state.choices.some((c) => c.delivery === row)
+    viewer === state.owner && listed.has(row)
   );
   const first = viewer !== state.owner || state.defaultProfile !== ""
     ? undefined
@@ -137,12 +146,22 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     activeOffers: activeOffers.map((row) => ({
       delivery: row,
       did: row.did,
+      fromName: row.fromName,
+      fromPrincipal: row.fromPrincipal,
+      id: row.id,
       instance: row.instance,
       invitationId: row.invitationId,
       note: row.note,
+      title: row.title,
     })),
+    blockedSenders: state.blocked.filter(() => viewer === state.owner).map((
+      row,
+    ) => ({ who: row.who })),
     acceptOffer: acceptOffer(state),
     dismissOffer: dismissOffer(state),
+    blockSender: blockSender(state),
+    unblockSender: unblockSender(state),
+    pruneOffers: pruneOffers(state),
     join: join(state),
     leave: leave(state),
     offer: offer(state),
@@ -244,7 +263,13 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                     <h2 style="margin:0;font-size:19px">My Spaces</h2>
                     {activeOffers.map((item) => (
                       <p>
-                        Invitation · {item.note} · {item.did}
+                        Invitation ·{" "}
+                        {item.title === "" ? "" : item.title + " · "}
+                        {item.note === "" ? "" : item.note + " · "}
+                        {item.did}
+                        {" · from "}
+                        {item.fromName === "" ? "" : item.fromName + " "}
+                        <cf-principal value={item.fromPrincipal} />
                       </p>
                     ))}
                     {state.spaces.length === 0 && (
@@ -580,8 +605,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                         type="button"
                         data-ui-action="CreateProfile"
                         style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                        onClick={() =>
-                          newProfile({ name: state.profileName })}
+                        onClick={() => newProfile({ name: state.profileName })}
                       >
                         Create profile
                       </button>

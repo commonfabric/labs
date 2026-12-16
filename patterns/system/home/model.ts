@@ -1,7 +1,6 @@
 /** Owner-checked actions and the private rows shared across Home panels. */
 
 import {
-  type AdmitsSender,
   type Confidential,
   type CurrentPrincipal,
   type Default,
@@ -16,6 +15,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 import type { Piece, Refusal, SharedSpace } from "./cards.tsx";
+import { type InboxState, listedOffers, type Offer } from "./inbox.ts";
 
 interface Favorite {
   piece: Piece;
@@ -73,7 +73,7 @@ interface Journal {
 }
 
 /** The owner's private directory and activity. */
-interface HomeInput {
+interface HomeInput extends InboxState {
   /** Optional custom heading for the owner's directory. */
   directory: PerSpace<Private<Default<{ label: string }[], []>>>;
 
@@ -99,8 +99,6 @@ interface HomeInput {
   spaceActs: PerSpace<Private<Default<SpaceAct[], []>>>;
   receipts: PerSpace<Private<Default<{ runId: string; step: string }[], []>>>;
   protocolRuns: PerSpace<Private<Default<ProtocolRun[], []>>>;
-  choices: PerSpace<Private<Default<{ delivery: Offer }[], []>>>;
-  offers: MaxConfidentiality<Default<Offer[], []>, readonly []>;
   spaces: PerSpace<Private<Default<Space[], []>>>;
   defaultAppUrl: Preference;
   tab: PerSession<Private<Default<string, "spaces">>>;
@@ -162,15 +160,6 @@ interface ProtocolRun {
   complete: boolean;
 }
 
-/** Delivery from an authenticated sender, awaiting the owner's choice. */
-interface Offer {
-  fromPrincipal: Principal;
-  did: string;
-  instance: string;
-  invitationId: string;
-  note: string;
-}
-
 /** The membership seen at the beginning guards a delayed directory write. */
 type Directory = Pick<HomeInput, "owner" | "protocolRuns" | "spaces">;
 
@@ -214,31 +203,17 @@ const leave = handler<
   });
 });
 
-// A sender can append without learning whether any other offer exists.
-const offer = handler<
-  AdmitsSender<
-    { did: string; instance: string; invitationId: string; note: string }
-  >,
-  Pick<HomeInput, "offers">
->(({ did, instance, invitationId, note }, state, { issuer }) => {
-  state.offers.push({
-    fromPrincipal: issuer,
-    did,
-    instance,
-    invitationId,
-    note,
-  });
-});
-
 const acceptOffer = handler<
-  { delivery: Offer },
-  Pick<HomeInput, "owner" | "choices" | "offers" | "spaces" | "protocolRuns">
+  RequiresOwner<{ delivery: Offer }>,
+  Pick<
+    HomeInput,
+    "owner" | "blocked" | "choices" | "offers" | "spaces" | "protocolRuns"
+  >
 >(({ delivery }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
-  const item = state.offers.find((r) => r === delivery);
-  if (
-    item === undefined || state.choices.some((c) => c.delivery === delivery)
-  ) return;
+  const item = listedOffers(state.offers, state.choices, state.blocked)
+    .find((row) => row === delivery);
+  if (item === undefined) return;
   state.choices.push({ delivery });
   const row = state.spaces.find((r) => r.did === item.did);
   state.protocolRuns.push({
@@ -250,17 +225,6 @@ const acceptOffer = handler<
     membershipId: row === undefined ? "" : row.membershipId,
     complete: false,
   });
-});
-
-const dismissOffer = handler<
-  { delivery: Offer },
-  Pick<HomeInput, "owner" | "choices" | "offers">
->(({ delivery }, state, { issuer }) => {
-  requireOwner(state.owner, issuer);
-  const item = state.offers.find((r) => r === delivery);
-  if (
-    item !== undefined && !state.choices.some((c) => c.delivery === delivery)
-  ) state.choices.push({ delivery });
 });
 
 // Commit the directory change and completion together. The entry identifier
@@ -682,7 +646,6 @@ export {
   chooseProfile,
   createPiece,
   createProfile,
-  dismissOffer,
   editChatName,
   editProfileName,
   editQuery,
@@ -695,7 +658,6 @@ export {
   filterMembership,
   join,
   leave,
-  offer,
   openSpace,
   pin,
   publishChatProfile,

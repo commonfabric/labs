@@ -70,6 +70,8 @@ function check(type: StructuralType, value: ResultValue): void {
       const name = type.name.split("(")[0];
       if (
         name === value.kind ||
+        // Stored principals carry the DID as an opaque index key.
+        (name === "principal" && value.kind === "opaque") ||
         ((name === "string" || name === "principal") &&
           value.kind === "text") ||
         (["date", "time"].includes(type.name) && value.kind === "int")

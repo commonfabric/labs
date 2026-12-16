@@ -1,5 +1,6 @@
 /** Reads the personal directory's projected lists and invokes its public verbs. */
 
+import { spaceDigest } from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
   type Described,
@@ -77,6 +78,17 @@ function field<T extends "text" | "ref" | "bool">(
   const column = row.get(id);
   if (column?.kind !== kind) throw new Error("Incomplete directory row");
   return column.value as T extends "bool" ? boolean : string;
+}
+
+/** Checks the sender DID whether the projection carries text or its stored bytes. */
+function senderDid(value: ResultValue | undefined): string {
+  const did = value?.kind === "opaque"
+    ? new TextDecoder("utf-8", { fatal: true }).decode(value.value)
+    : value?.kind === "text"
+    ? value.value
+    : "";
+  spaceDigest(did);
+  return did;
 }
 
 /** Binds durable list reads and atomic completion to the same root. */
@@ -176,9 +188,13 @@ export function personalDirectory(port: DirectoryPort) {
       return (await list("activeOffers")).map((row) => ({
         delivery: field(row, 0, "ref"),
         did: field(row, 1, "text"),
-        instance: field(row, 2, "text"),
-        invitationId: field(row, 3, "text"),
-        note: field(row, 4, "text"),
+        fromName: field(row, 2, "text"),
+        fromPrincipal: senderDid(row.get(3)),
+        id: field(row, 4, "text"),
+        instance: field(row, 5, "text"),
+        invitationId: field(row, 6, "text"),
+        note: field(row, 7, "text"),
+        title: field(row, 8, "text"),
       }));
     },
     join: (
@@ -199,13 +215,21 @@ export function personalDirectory(port: DirectoryPort) {
       begin("acceptOffer", payload({ relation: offers, id })),
     dismiss: (id: string) =>
       write("dismissOffer", payload({ relation: offers, id })),
+
+    /** Sends this home an offer of `did`, which replaces an earlier one. */
     offer: (
       did: string,
       instance: string,
       invitationId: string,
       note: string,
       id?: string,
-    ) => write("offer", payload(did, instance, invitationId, note), id),
+    ) =>
+      write(
+        "offer",
+        payload(did, "", did, instance, invitationId, note, ""),
+        id,
+      ),
+
     record: (run: Run, entry: Membership, id: string) =>
       write(
         "recordSpace",

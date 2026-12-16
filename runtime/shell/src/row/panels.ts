@@ -263,7 +263,13 @@ export async function displayPanels(
       };
     }
     for (const offer of await personal.offers()) {
-      const line = element("p", offer.note + " · " + offer.did + " ");
+      const sender = [offer.fromName.trim(), offer.fromPrincipal]
+        .filter(Boolean).join(" ");
+      const line = element(
+        "p",
+        [offer.title, offer.note, offer.did, "from " + sender]
+          .filter((part) => part !== "").join(" · ") + " ",
+      );
       action(line, "Accept invitation", async () => {
         await acceptRowOffer(
           await target(offer.did, offer.instance),

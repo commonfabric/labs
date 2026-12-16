@@ -390,7 +390,7 @@ fn install_home(mode: &str) {
     // Replaying an upgrade needs the old NoteCard and its replacement.
     if mode == "in-process" {
         let directory = patterns.join("system/home");
-        for file in ["main.tsx", "model.ts"] {
+        for file in ["main.tsx", "model.ts", "inbox.ts"] {
             fs::copy(directory.join(file), s.dir.path().join(file)).unwrap();
         }
         let cards = fs::read_to_string(directory.join("cards.tsx")).unwrap();
@@ -3485,7 +3485,7 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         s.run(1, &["save", base, setup[2], "--lock", "home.lock"], 26)["class"],
         "guard"
     );
-    for file in ["main.tsx", "model.ts", "cards.tsx"] {
+    for file in ["main.tsx", "model.ts", "cards.tsx", "inbox.ts"] {
         let text = fs::read_to_string(directory.join(file)).unwrap();
         fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
     }

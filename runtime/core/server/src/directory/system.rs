@@ -84,6 +84,10 @@ pub static HOME_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
                 include_str!("../../../../../patterns/system/home/cards.tsx"),
             ),
             (
+                "inbox.ts",
+                include_str!("../../../../../patterns/system/home/inbox.ts"),
+            ),
+            (
                 "model.ts",
                 include_str!("../../../../../patterns/system/home/model.ts"),
             ),
