@@ -85,6 +85,61 @@ fn directory(path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
+type Identity = (u64, u64);
+
+/// A directory and its parents, independent of case and host path aliases.
+struct Location {
+    id: Identity,
+    parents: Vec<Identity>,
+}
+
+impl Location {
+    fn resolve(path: &Path) -> Result<Self, Fault> {
+        let path = path.canonicalize().map_err(|_| invalid())?;
+        let identity = |path: &Path| {
+            let meta = path.metadata().map_err(|_| invalid())?;
+            if !meta.is_dir() {
+                return Err(invalid());
+            }
+            Ok((meta.dev(), meta.ino()))
+        };
+        Ok(Self {
+            id: identity(&path)?,
+            parents: path
+                .ancestors()
+                .skip(1)
+                .map(identity)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Requires the resolved skill source to match the link-free directory walk.
+    fn skill(path: &Path) -> Result<Self, Fault> {
+        let dir = directory(path).map_err(|_| invalid())?;
+        let location = Self::resolve(path)?;
+        let meta = dir.metadata().map_err(|_| invalid())?;
+        if location.id != (meta.dev(), meta.ino()) {
+            return Err(invalid());
+        }
+        Ok(location)
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.id == other.id || self.parents.contains(&other.id) || other.parents.contains(&self.id)
+    }
+}
+
+/// Keeps both local skills and registry mirrors separate from session data.
+fn check_root(root: &Path, home: &Path, work: &Path) -> Result<(), Fault> {
+    let root = Location::skill(root)?;
+    for path in [home, work] {
+        if root.overlaps(&Location::resolve(path)?) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn read(root: &Path, relative: &str) -> io::Result<Vec<u8>> {
     let mut dir = directory(root)?;
     let mut parts = relative.split('/').peekable();
@@ -112,6 +167,8 @@ fn read(root: &Path, relative: &str) -> io::Result<Vec<u8>> {
 struct Budget {
     entries: usize,
     bytes: usize,
+    #[cfg(test)]
+    before_publish: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Budget {
@@ -222,9 +279,22 @@ impl Skill {
         (!changed || self.commit.is_none()).then_some((bytes, changed))
     }
 
+    /// Verifies the manifest and every resource against the configured pin.
+    fn load_pinned(source: &Path, pin: &Pin, budget: &mut Budget) -> Result<Self, Fault> {
+        let header = budget.bytes(source, "SKILL.md").map_err(|_| invalid())?;
+        let m = manifest(&header)
+            .filter(|m| m.name == pin.skill)
+            .ok_or_else(invalid)?;
+        let skill = Self::load(source, budget, m)?;
+        if skill.digest != pin.digest || skill.files.get("SKILL.md") != Some(&Digest::of(&header)) {
+            return Err(invalid());
+        }
+        Ok(skill)
+    }
+
     // A configured registry is a local mirror indexed by immutable commit.
     // Only the files whose manifest hashes to the configured pin are installed.
-    fn acquire(pin: &Pin, home: &Path, budget: &mut Budget) -> Result<Self, Fault> {
+    fn acquire(pin: &Pin, home: &Path, work: &Path, budget: &mut Budget) -> Result<Self, Fault> {
         if !valid_name(&pin.skill)
             || !matches!(pin.commit.len(), 40 | 64)
             || !pin.commit.bytes().all(|b| b.is_ascii_hexdigit())
@@ -232,6 +302,7 @@ impl Skill {
         {
             return Err(invalid());
         }
+        check_root(&pin.registry, home, work)?;
         let store = home.join("skills");
         fs::create_dir_all(&store).map_err(|_| invalid())?;
         directory(&store).map_err(|_| invalid())?;
@@ -242,14 +313,7 @@ impl Skill {
         } else {
             pin.registry.join(&pin.commit).join(&pin.skill)
         };
-        let header = budget.bytes(&source, "SKILL.md").map_err(|_| invalid())?;
-        let m = manifest(&header)
-            .filter(|m| m.name == pin.skill)
-            .ok_or_else(invalid)?;
-        let mut skill = Self::load(&source, budget, m)?;
-        if skill.digest != pin.digest || skill.files.get("SKILL.md") != Some(&Digest::of(&header)) {
-            return Err(invalid());
-        }
+        let mut skill = Self::load_pinned(&source, pin, budget)?;
         if !installed {
             let stage = tempfile::tempdir_in(&store).map_err(|_| invalid())?;
             for path in skill.files.keys() {
@@ -260,7 +324,26 @@ impl Skill {
                 fs::create_dir_all(dest.parent().unwrap()).map_err(|_| invalid())?;
                 fs::write(dest, bytes).map_err(|_| invalid())?;
             }
-            fs::rename(stage.path(), &target).map_err(|_| invalid())?;
+            #[cfg(test)]
+            if let Some(before_publish) = budget.before_publish.take() {
+                before_publish();
+            }
+            match fs::rename(stage.path(), &target) {
+                Ok(()) => {
+                    let _ = stage.keep();
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+                    ) || target.exists() =>
+                {
+                    // Another session published first. The index already accounts
+                    // for this pin, so bound the second scan independently.
+                    skill = Self::load_pinned(&target, pin, &mut Budget::default())?;
+                }
+                Err(_) => return Err(invalid()),
+            }
         }
         skill.directory = target;
         skill.commit = Some(pin.commit.clone());
@@ -271,15 +354,16 @@ impl Skill {
         let sandbox = profile.providers.iter().any(
             |p| matches!(&p.source,ProviderSource::BuiltIn{provider,..} if provider=="sandbox"),
         );
+        let location = Location::skill(&self.directory)?;
         for mount in &profile.mounts {
-            let source = Path::new(&mount.source);
-            if self.directory.starts_with(source) || source.starts_with(&self.directory) {
+            let source = Location::resolve(Path::new(&mount.source))?;
+            if location.overlaps(&source) {
                 if mount.writable || mount.label.as_ref().unwrap_or(&Label::default()) != label {
                     return Err(fault(
                         "A skill mount must be read-only and carry its source label.",
                     ));
                 }
-                if self.directory == source {
+                if location.id == source.id {
                     self.guest = Some(mount.target.clone());
                 }
             }
@@ -325,19 +409,14 @@ impl Registry {
         let mut budget = Budget::default();
         for pin in &settings.pins {
             if profile.skills.contains(&pin.skill) {
-                let skill = Skill::acquire(pin, home, &mut budget)?;
+                let skill = Skill::acquire(pin, home, work, &mut budget)?;
                 if registry.skills.insert(pin.skill.clone(), skill).is_some() {
                     return Err(invalid());
                 }
             }
         }
         for root in &settings.roots {
-            if [home, work]
-                .iter()
-                .any(|p| root.starts_with(p) || p.starts_with(root))
-            {
-                return Err(invalid());
-            }
+            check_root(root, home, work)?;
             registry.visit(root, 0, &profile.skills, &mut budget)?;
         }
         for skill in registry.skills.values_mut() {
@@ -408,6 +487,196 @@ mod tests {
 
     const HEADER: &str = "---\r\nname: starter\r\ndescription: >-\r\n  Feed\r\n  the starter\r\nallowed-tools: [extra]\r\n---\r\nText";
 
+    fn profile() -> SnapshotProfile {
+        let mut profile: SnapshotProfile =
+            serde_json::from_str(include_str!("../../kit/scenarios/profiles/child.json")).unwrap();
+        profile.skills = vec!["starter".into()];
+        profile
+    }
+
+    fn pin_at(registry: PathBuf) -> Pin {
+        let commit = "ab".repeat(20);
+        let source = registry.join(&commit).join("starter");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("SKILL.md"), HEADER).unwrap();
+        let files = json!({"SKILL.md": Digest::of(HEADER.as_bytes())});
+        Pin {
+            registry,
+            commit,
+            skill: "starter".into(),
+            digest: Digest::of(&serde_json::to_vec(&files).unwrap()),
+        }
+    }
+
+    #[test]
+    fn discovery_excludes_home_and_work_through_aliases_in_both_directions() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let mut profile = profile();
+        profile.providers.clear();
+        profile.mounts.clear();
+        for name in ["home", "work"] {
+            fs::create_dir_all(base.join(name).join("skills")).unwrap();
+        }
+        let discover = |root: PathBuf, home: PathBuf, work: PathBuf| {
+            let settings = serde_json::from_value(json!({"roots":[root]})).unwrap();
+            Registry::discover(&settings, &profile, &home, &work, &Label::default())
+        };
+        let home = base.join("home");
+        let work = base.join("work");
+        let alias = base.join("alias");
+        symlink(&base, &alias).unwrap();
+        let separate = base.join("separate");
+        fs::create_dir(&separate).unwrap();
+        assert!(discover(separate, home.clone(), work.clone()).is_ok());
+        assert!(discover(alias.join("separate"), home.clone(), work.clone()).is_err());
+        assert!(discover(home.join("skills"), alias.join("home"), work.clone()).is_err());
+        assert!(discover(work.clone(), home.clone(), alias.join("work/skills")).is_err());
+        if base.join("HOME").is_dir() {
+            assert!(discover(base.join("HOME/skills"), home.clone(), work.clone()).is_err());
+            assert!(discover(base.join("WORK"), home, work.join("skills")).is_err());
+        }
+    }
+
+    #[test]
+    fn pinned_registries_must_be_outside_home_and_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let work = base.join("work");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&work).unwrap();
+        let mut profile = profile();
+        profile.providers.clear();
+        profile.mounts.clear();
+        let mut mirrors = vec![home.join("mirror"), work.join("mirror"), base.clone()];
+        if base.join("HOME").is_dir() {
+            mirrors.push(base.join("HOME/mirror"));
+        }
+        for registry in mirrors {
+            let settings = Settings {
+                roots: vec![],
+                pins: vec![pin_at(registry)],
+                host_scripts: BTreeMap::new(),
+            };
+            assert!(
+                Registry::discover(&settings, &profile, &home, &work, &Label::default()).is_err()
+            );
+            assert!(!home.join("skills").exists());
+        }
+    }
+
+    fn mounted_skill(base: &Path) -> Skill {
+        let path = base.join("skills/starter");
+        fs::create_dir_all(path.join("scripts")).unwrap();
+        fs::write(path.join("SKILL.md"), HEADER).unwrap();
+        Skill::load(
+            &path,
+            &mut Budget::default(),
+            manifest(HEADER.as_bytes()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn mount_rejects_writable_or_mislabeled_aliases_at_any_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let mut skill = mounted_skill(&base);
+        let mut profile = profile();
+        profile.providers.clear();
+        let private: Label = serde_json::from_value(json!({
+            "confidentiality":[[{"user":"ada"}]], "integrity":[]
+        }))
+        .unwrap();
+        let mut aliases = vec![base.join("alias")];
+        symlink(base.join("skills"), &aliases[0]).unwrap();
+        if base.join("SKILLS").is_dir() {
+            aliases.push(base.join("SKILLS"));
+        }
+        for alias in aliases {
+            for source in [
+                alias.clone(),
+                alias.join("starter"),
+                alias.join("starter/scripts"),
+            ] {
+                profile.mounts[0].source = source.display().to_string();
+                profile.mounts[0].writable = true;
+                assert!(skill.mount(&profile, &Label::default()).is_err());
+                profile.mounts[0].writable = false;
+                assert!(skill.mount(&profile, &private).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn mount_accepts_an_exact_read_only_alias_for_the_sandbox() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let mut skill = mounted_skill(&base);
+        let mut profile = profile();
+        profile.mounts[0].writable = false;
+        let mut source = temp.path().join("skills/starter");
+        if source == skill.directory {
+            source = base.join("alias");
+            symlink(&skill.directory, &source).unwrap();
+        }
+        profile.mounts[0].source = source.display().to_string();
+        skill.mount(&profile, &Label::default()).unwrap();
+        assert_eq!(skill.guest.as_deref(), Some("/workspace"));
+    }
+
+    #[test]
+    fn concurrent_acquisitions_verify_the_same_installation() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let pin = pin_at(base.join("mirror"));
+        let home = base.join("home");
+        fs::create_dir(&home).unwrap();
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let acquire = || {
+            let ready = ready.clone();
+            let mut budget = Budget {
+                before_publish: Some(Box::new(move || {
+                    ready.wait();
+                })),
+                ..Budget::default()
+            };
+            Skill::acquire(&pin, &home, &home, &mut budget)
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(acquire);
+            let second = scope.spawn(acquire);
+            for thread in [first, second] {
+                let skill = thread.join().unwrap().unwrap();
+                assert_eq!(skill.digest, pin.digest);
+                assert_eq!(skill.resource("SKILL.md").unwrap().0, HEADER.as_bytes());
+            }
+        });
+        assert_eq!(fs::read_dir(home.join("skills")).unwrap().count(), 1);
+        let cached = Skill::acquire(&pin, &home, &home, &mut Budget::default()).unwrap();
+        assert_eq!(cached.digest, pin.digest);
+        assert!(Skill::acquire(&pin, &home, &pin.registry, &mut Budget::default()).is_err());
+    }
+
+    #[test]
+    fn a_conflicting_installation_must_match_the_pin() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let pin = pin_at(base.join("mirror"));
+        let home = base.join("home");
+        fs::create_dir(&home).unwrap();
+        let target = home.join("skills").join(pin.digest.as_str());
+        let mut budget = Budget {
+            before_publish: Some(Box::new(move || {
+                fs::create_dir(&target).unwrap();
+                fs::write(target.join("SKILL.md"), HEADER.replace("Feed", "Other")).unwrap();
+            })),
+            ..Budget::default()
+        };
+        assert!(Skill::acquire(&pin, &home, &home, &mut budget).is_err());
+    }
+
     #[test]
     fn discovery_is_bounded_ordered_and_explicit() {
         let temp = tempfile::tempdir().unwrap();
@@ -447,7 +716,7 @@ mod tests {
                     &[],
                     &mut Budget {
                         entries: ENTRIES,
-                        bytes: 0
+                        ..Budget::default()
                     }
                 )
                 .is_err()
@@ -503,7 +772,8 @@ mod tests {
         let path = "scripts/feed.sh";
         fs::write(source.join(path), "feed").unwrap();
         let home = root.join("home");
-        assert!(Skill::acquire(&pin, &home, &mut Budget::default()).is_err());
+        fs::create_dir(&home).unwrap();
+        assert!(Skill::acquire(&pin, &home, &home, &mut Budget::default()).is_err());
         let local = Skill::load(
             &source,
             &mut Budget::default(),
@@ -511,12 +781,12 @@ mod tests {
         )
         .unwrap();
         pin.digest = local.digest;
-        let installed = Skill::acquire(&pin, &home, &mut Budget::default()).unwrap();
+        let installed = Skill::acquire(&pin, &home, &home, &mut Budget::default()).unwrap();
         assert!(!installed.approved(path, &Digest::of(b"feed")));
         assert_eq!(installed.resource(path).unwrap().0, b"feed");
         fs::write(installed.directory.join(path), "changed").unwrap();
         assert!(installed.resource(path).is_none());
         pin.commit = "main".into();
-        assert!(Skill::acquire(&pin, &home, &mut Budget::default()).is_err());
+        assert!(Skill::acquire(&pin, &home, &home, &mut Budget::default()).is_err());
     }
 }

@@ -1,7 +1,7 @@
 //! One anonymous GET. The checked socket carries the original host's TLS
 //! identity and Host header. Dropping the future drops the connection.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use http_body_util::{BodyExt, Empty};
 use hyper::{
@@ -14,7 +14,7 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{
     TlsConnector,
-    rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
+    rustls::{ClientConfig, RootCertStore, client::Resumption, pki_types::ServerName},
 };
 
 use crate::{
@@ -139,6 +139,28 @@ async fn exchange(
     }
 }
 
+/// Returns the TLS configuration shared by anonymous HTTPS requests.
+fn tls_config() -> Result<Arc<ClientConfig>, Error> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone());
+    }
+    #[expect(deprecated, reason = "The workspace uses ring for TLS.")]
+    let builder = ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| Error::Network)?;
+    let config = CONFIG.get_or_init(|| {
+        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut config = builder.with_root_certificates(roots).with_no_client_auth();
+        // Each anonymous request starts a fresh session, even for the same host.
+        config.resumption = Resumption::disabled();
+        Arc::new(config)
+    });
+    Ok(config.clone())
+}
+
 pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result<Reply, Error> {
     let uri: Uri = url.parse().map_err(|_| Error::Blocked)?;
     let tls = match uri.scheme_str() {
@@ -176,16 +198,7 @@ pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result
     let stream = network.connect(address).await?;
     if tls {
         let server = ServerName::try_from(host).map_err(|_| Error::Blocked)?;
-        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        #[expect(deprecated, reason = "The workspace uses ring for TLS.")]
-        let config = ClientConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| Error::Network)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let io = TlsConnector::from(Arc::new(config))
+        let io = TlsConnector::from(tls_config()?)
             .connect(server, stream)
             .await
             .map_err(|_| Error::Network)?;
@@ -193,4 +206,9 @@ pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result
     } else {
         exchange(stream, &uri, max).await
     }
+}
+
+#[test]
+fn https_requests_share_the_tls_configuration() {
+    assert!(Arc::ptr_eq(&tls_config().unwrap(), &tls_config().unwrap()));
 }
