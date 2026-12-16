@@ -1266,10 +1266,18 @@ describe("runHarnessJob()", () => {
         viewDigest: "sha256:text",
         site: "https://dentists.example",
         credentialed: false,
-        urlDigest: "sha256:address",
         observedAt: "2026-12-15T10:00:00.000Z",
+        harness: {
+          type: "https://commonfabric.org/cfc/atom/Builtin" as const,
+          name: "browser-passage-v1" as const,
+        },
       };
-      const addressClause = { anyOf: [read, { type: "address-of", read }] };
+      const addressClause = {
+        type: "https://commonfabric.org/cfc/atom/Resource",
+        class: "url-address",
+        subject: "did:key:zPerson",
+        scope: { site: "https://dentists.example" },
+      };
       const { result } = await runScripted(spec, (context) => {
         const { sessions } = context.loopOptions.engine!.browsingStarter!;
         const mint = (text: string) =>

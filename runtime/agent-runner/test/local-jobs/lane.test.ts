@@ -3163,9 +3163,12 @@ describe("local-jobs/lane", () => {
           viewDigest: "sha256:text",
           site: "https://dentists.example",
           credentialed: false,
-          urlDigest: "sha256:address",
           secure: true as const,
           observedAt: "2026-12-15T10:00:00.000Z",
+          harness: {
+            type: "https://commonfabric.org/cfc/atom/Builtin",
+            name: "browser-passage-v1",
+          },
         };
         const passage = {
           ref: "passage-1",
@@ -3174,7 +3177,14 @@ describe("local-jobs/lane", () => {
           label: { confidentiality: ["did:key:zSpace"], integrity: [observed] },
           address: {
             url: "https://dentists.example/near",
-            label: { confidentiality: ["did:key:zSpace", "address"] },
+            label: {
+              confidentiality: ["did:key:zSpace", {
+                type: "https://commonfabric.org/cfc/atom/Resource",
+                class: "url-address",
+                subject: "did:key:zSpace",
+                scope: { site: "https://dentists.example" },
+              }],
+            },
           },
         };
         const cited = enqueue("a", DECLARED);

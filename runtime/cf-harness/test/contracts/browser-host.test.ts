@@ -431,6 +431,24 @@ describe("browser-host", () => {
         }
       });
 
+      it("returns true for a page that names its document, or does not", () => {
+        for (const page of [PAGE, { ...PAGE, document: "doc-1" }]) {
+          expect(isBrowserHostResult({ status: "ok", page }, RELOAD))
+            .toBe(true);
+        }
+      });
+
+      it("returns false for a document that is empty or not a string", () => {
+        for (const document of ["", 7, null]) {
+          expect(
+            isBrowserHostResult(
+              { status: "ok", page: { ...PAGE, document } },
+              RELOAD,
+            ),
+          ).toBe(false);
+        }
+      });
+
       it("returns false for tls that is not a boolean, tls on the unnamed session's page, or an away page without tls false", () => {
         const unnamed: BrowserHostRequest = { operation: { action: "reload" } };
         const old = { url: "https://shop.example/", title: "Shop" };

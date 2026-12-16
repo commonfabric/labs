@@ -559,8 +559,11 @@ describe("local-jobs/store", () => {
               viewDigest: "sha256:text",
               site: "https://dentists.example",
               credentialed: false,
-              urlDigest: "sha256:address",
               observedAt: "2026-12-15T10:00:00.000Z",
+              harness: {
+                type: "https://commonfabric.org/cfc/atom/Builtin",
+                name: "browser-passage-v1",
+              },
             }],
           },
           address: {

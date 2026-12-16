@@ -1564,28 +1564,47 @@ with a run of text, at most 500 characters, at most 50 in an answer
 (§13.13.19.13, BD34). The text must appear, white space aside, in what a read
 of a page's content (a snapshot, or a `get` of its text or title) showed the
 agent, on a page of one site with no frame of another; the harness finds the
-latest such read and mints a passage reference holding the text, with each
-run of white space one space, that page's site, and the label of what the
+latest such read and mints a passage reference holding the text as that read
+showed it, line breaks included, that page's site, and the label of what the
 agent had read joined with that read's. Text no such read showed it, such as
 a script's result or an address, is refused.
 
 From its record of that read, and never from a model, the harness also gives
 the passage the integrity atom that CFC BD34 names, `BrowserObserved` with
-`view: "passage"`: the digest of the text, the site, whether the session was
-locked-down (`credentialed`), the digest of the page's address without its
-fragment, `secure: true` where the host reported that the page loaded over
-https with a certificate it accepted (a locked-down session's page, today),
-and `observedAt`, when the harness recorded the read. Each is that of the
-read the text was found in. The atom says that this text was in what that
-read showed, which the harness may have shortened, of a page of that site at
-that address and time. It does not say who wrote the text, that it is true,
-or that the site is an authority on it, and the text does not carry
-`NetworkProvenance`. The atom is bound to the whole text by its digest, so a
-value that repeats part of a passage does not carry it. The passage also
-keeps the page's address, without its fragment, labeled with the passage's
-label and the `url-address` clause of the site (CFC BD24), since an address
-can hold an account's identifier or a signed query. The person's display
-admits that clause, so it can link to the page; no other reader does.
+`view: "passage"`: `viewDigest`, which is `sha256:` and the 64 lowercase hex
+digits of the SHA-256 of the UTF-8 text with each run of white space one
+space; the site; whether the session was locked-down (`credentialed`);
+`secure: true` where the host reported that the page loaded over https with a
+certificate it accepted, which it reports for a locked-down session's page
+only; `observedAt`, when the harness recorded the read, from the run's clock;
+and `harness`, the `Builtin` `browser-passage-v1`. Each is that of the read
+the text was found in. The atom says that this text was in what that read
+showed, which the harness may have shortened, of a document of that site at
+that time. It names neither the page's address nor a digest of it, which a
+guess at an address could match. It does not say who wrote the text, that it
+is true, that the run did not send it to the site, or that the site is an
+authority on it, and the text does not carry `NetworkProvenance`. The atom is
+bound to the whole text by its digest, so a value that repeats part of a
+passage does not carry it.
+
+The harness gives no atom to a passage from a document that an agent of the
+run may have put text into: one it ran `evaluate` in, gave input with
+`fill`, `type`, `select` or `press`, or handed to the person, and the
+document a locked-down session taken over from an earlier job shows when the
+run takes it over. `BrowsingSessions` records these per document, by the
+`document` the browser host names on each page. A document the host newly
+commits starts clean; a `history.pushState` keeps the document. A host that
+names no documents leaves every later document of such a session without
+the atom. Such a passage keeps its text and label.
+
+The passage also keeps the page's address, without its fragment, labeled
+with the passage's label and the `url-address` clause of the site (CFC BD24),
+since an address can hold an account's identifier or a signed query. The
+person's display admits that clause, so it can link to the page; no other
+reader does. It is the address the host reported, which a page's script can
+set by `history.pushState`. Where the host reported only the page's origin,
+as it does for a document opened from a handle's value, the passage keeps no
+address.
 The main agent asks for one with a `{ "type": "passage" }` leaf. The main agent holds the token and never the text: its
 own label takes the presence of the token, as with any typed answer.
 
@@ -1596,10 +1615,12 @@ into no question, action, need, address or search. When the run completes,
 the runner keeps the passages the answer cites, once each, in the order first
 cited and at most 50 of them, as `passage` events
 `{ ref, site, text, label, address }`, where `label.integrity` holds the
-`BrowserObserved` atom and `address` is `{ url, label }`, and the job's record
-lists them as `passages`. A passage stored before passages carried their
-address has neither `address` nor `label.integrity`; a later job reads its
-text by its label, with no claim of where it came from. A browsing run's answer is its
+`BrowserObserved` atom where the passage has one and `address` is
+`{ url, label }` where it has one, and the job's record lists them as
+`passages`, so the address is kept at rest with the job's record under its
+label. A passage without `label.integrity`, because the run wrote into its
+document or because it was stored before passages carried the atom, is read
+by its label alone, with no claim of where it came from. A browsing run's answer is its
 text, since such a run has no result schema.
 CFS's `agent.job-status` passes the list through, and the Weaver shows each
 cited passage as plain quoted text beside its site, with fixed words saying
@@ -1607,8 +1628,7 @@ that the page wrote it; a token with no entry shows a fixed placeholder. A
 later job of the same person that reads the answer may read a passage's text
 and its `BrowserObserved` where its ceiling and observation policy admit the
 passage's label, which keeps the page's two caveats; reading takes the label
-(CFC BD35). It does not read the address, which the atom names only by
-digest.
+(CFC BD35). It does not read the address, which the atom does not name.
 Otherwise it sees the bare token.
 
 #### Receipts

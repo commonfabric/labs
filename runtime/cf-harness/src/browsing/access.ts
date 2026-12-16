@@ -62,16 +62,19 @@ export class BrowsingAnswerSlot {
    * `observedAt`, under `confidentiality`, so that a passage the agent
    * selects from it can be found, when the page is on one site and has no
    * frame of another, so that the text is that site's. `credentialed` says
-   * whether the session is locked-down. The page's address and whether it
-   * loaded securely are the host's, as the result reported them.
+   * whether the session is locked-down, and `written` whether an agent of the
+   * run may have put text into the page's document. The page's address and
+   * whether it loaded securely are the host's, as the result reported them;
+   * an address the host gave by its origin alone is none.
    */
   notePageText(
     page: BrowserHostPage,
     text: string,
     confidentiality: readonly CfcConfClause[],
-    { credentialed, observedAt }: {
+    { credentialed, observedAt, written }: {
       credentialed: boolean;
       observedAt: string;
+      written: boolean;
     },
   ): void {
     const { site } = page;
@@ -79,31 +82,37 @@ export class BrowsingAnswerSlot {
       site !== null && site !== undefined &&
       (page.sites ?? [site]).every((each) => each === site)
     ) {
+      const url = withoutFragment(page.url);
       this.#texts.push({
-        text: spaced(text),
+        text,
         site,
         confidentiality,
-        url: withoutFragment(page.url),
+        ...(URL.parse(url)?.origin !== url ? { url } : {}),
         ...(page.tls === true ? { secure: true as const } : {}),
         credentialed,
         observedAt,
+        written,
       });
     }
   }
 
   /**
    * Where the agent was shown `passage`: the latest read whose text holds
-   * it, white space aside, with the passage as that read holds it, or
-   * `undefined` when no read showed it.
+   * it, white space aside, with the passage as that read shows it, its line
+   * breaks included, and as it is compared, each run of white space one
+   * space, or `undefined` when no read showed it.
    */
   passageSource(
     passage: string,
-  ): (BrowsingPageRead & { passage: string }) | undefined {
+  ): (BrowsingPageRead & { passage: string; spaced: string }) | undefined {
     const wanted = spaced(passage);
-    const read = this.#texts.findLast(({ text }) => text.includes(wanted));
+    if (wanted === "") return undefined;
+    const read = this.#texts.findLast(({ text }) =>
+      spaced(text).includes(wanted)
+    );
     if (read === undefined) return undefined;
-    const { text: _text, ...facts } = read;
-    return { ...facts, passage: wanted };
+    const { text, ...facts } = read;
+    return { ...facts, passage: asShown(text, wanted), spaced: wanted };
   }
 
   /** Records that the agent was given the URL reference `token`. */
@@ -125,16 +134,19 @@ export class BrowsingAnswerSlot {
 /**
  * What the harness recorded of one read of a page's content: the page's
  * site, the label of what the read showed, the page's address without its
- * fragment, whether the host reported that it loaded over https with a
- * certificate it accepted, whether the session is locked-down, and when.
+ * fragment where the host gave more than its origin, whether the host
+ * reported that it loaded over https with a certificate it accepted, whether
+ * the session is locked-down, when, and whether an agent of the run may have
+ * put text into its document.
  */
 export interface BrowsingPageRead {
   site: string;
   confidentiality: readonly CfcConfClause[];
-  url: string;
+  url?: string;
   secure?: true;
   credentialed: boolean;
   observedAt: string;
+  written: boolean;
 }
 
 /** What a run may do in its browsing scope. */
@@ -291,6 +303,16 @@ export const mainBrowsingAccess = (
 
 /** `text` with each run of white space one space, and none at its ends. */
 const spaced = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+/**
+ * The run of `text` that `wanted`, which has each run of white space one
+ * space, stands for, with the white space `text` has there.
+ */
+const asShown = (text: string, wanted: string): string =>
+  new RegExp(
+    wanted.split(" ").map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("\\s+"),
+  ).exec(text)?.[0] ?? wanted;
 
 /** `url` without its fragment, which never reached the network. */
 const withoutFragment = (url: string): string => {

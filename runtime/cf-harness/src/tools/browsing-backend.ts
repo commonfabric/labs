@@ -450,7 +450,8 @@ export const performOnSession = async (
   ) {
     slot.notePageText(result.page, output, confidentiality, {
       credentialed: lockedDown,
-      observedAt: new Date().toISOString(),
+      observedAt: context.now(),
+      written: sessions.wroteInto(session.name, result.page),
     });
   }
   return {

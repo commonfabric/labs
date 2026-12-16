@@ -832,7 +832,7 @@ describe("browsing tools", () => {
         .toEqual([expect.objectContaining({
           ref: token,
           site: "https://dentists.example",
-          text: "Dr. Lee, 1 Main St",
+          text: "Dr. Lee,   1 Main St",
         })]);
       expect(sessions.passagesIn(`See ${token}.`)).toEqual([]);
       expect(asked).toMatchObject({ status: "error", code: "not_allowed" });

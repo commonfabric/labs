@@ -124,37 +124,46 @@ export const urlAddressAtom = (
 export const BROWSER_OBSERVED_ATOM_TYPE =
   "https://commonfabric.org/cfc/atom/browser/BrowserObserved";
 
+/** The harness code that mints a passage's `BrowserObserved` (CFC BD34). */
+export const BROWSER_PASSAGE_HARNESS = {
+  type: "https://commonfabric.org/cfc/atom/Builtin",
+  name: "browser-passage-v1",
+} as const;
+
 /**
  * What a passage's text lets a reader believe (CFC BD34): that the harness
  * found this text, with each run of white space read as one space, in the
- * view a read showed the agent, which the harness may have shortened, where
- * every frame of the page was on `site`; the page's address, by digest; when
- * the harness recorded that read; and, where `secure` is set, that the page
- * loaded over https with a certificate the engine accepted with no
- * exception. Every field is that of the read the text was found in, from the
- * harness's record, never from a model. It claims neither the bytes the site
- * sent, nor the text of the whole page, nor who wrote the text, nor that it
- * is true, nor that the site is an authority on it. It is bound to the whole
- * text by `viewDigest`, so a value that repeats part of the passage does not
- * carry it.
+ * view a read showed the agent, which the harness may have shortened, of a
+ * document every frame of which was on `site`, and which no agent of the run
+ * had run a script in, given input or handed to the person; when the harness
+ * recorded that read; and, where `secure` is set, that the document loaded
+ * over https with a certificate the engine accepted with no exception. Every
+ * field is that of the read the text was found in, from the harness's
+ * record, never from a model. It names neither the page's address nor a
+ * digest of it, which a guess could match. It claims neither the bytes the
+ * site sent, nor the text of the whole page, nor who wrote the text, nor
+ * that the run did not send it to the site, nor that it is true, nor that
+ * the site is an authority on it. It is bound to the whole text by
+ * `viewDigest`, so a value that repeats part of the passage does not carry
+ * it.
  */
 export type BrowserObservedPassageAtom = {
   type: typeof BROWSER_OBSERVED_ATOM_TYPE;
   view: "passage";
 
-  /** The digest of the passage's text. */
+  /** The digest of the passage's text, white space read as one space. */
   viewDigest: string;
   site: string;
 
   /** Whether the page was read in a locked-down session. */
   credentialed: boolean;
 
-  /** The digest of the page's committed address, its fragment dropped. */
-  urlDigest: string;
+  /** Reported by the host for a locked-down session's page only. */
   secure?: true;
 
   /** When the harness recorded the read, as an RFC 3339 time. */
   observedAt: string;
+  harness: typeof BROWSER_PASSAGE_HARNESS;
 };
 
 /**

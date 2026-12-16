@@ -368,21 +368,24 @@ export interface HarnessJobOptions {
 
 /**
  * A passage a job's result cites (CFC BD34): its reference as the result
- * writes it, `[[<ref>]]`, the site of the page it was selected from, its text,
- * and its label: the confidentiality of what its subagent had read, and as
- * integrity the `BrowserObserved` atom that says what a reader may believe of
- * where the text came from. `address` is the page's address, without its
- * fragment, under its own label, which only the person's display admits (CFC
- * BD24, BD34), so that it can link to the page. A later job of the same person
- * reads the text where its ceiling admits its label (CFC BD35), and the atom,
- * which names the address only by digest.
+ * writes it, `[[<ref>]]`, the site of the page it was selected from, its text
+ * with its line breaks, and its label: the confidentiality of what its
+ * subagent had read, and as integrity the `BrowserObserved` atom that says
+ * what a reader may believe of where the text came from, which is absent
+ * where an agent of the run may have put the text into the page. `address`
+ * is the page's address, without its fragment, under its own label, which
+ * only the person's display admits (CFC BD24, BD34), so that it can link to
+ * the page; it is absent where the host reported the page by its origin
+ * alone. A later job of the same person reads the text where its ceiling
+ * admits its label (CFC BD35), and the atom, which names neither the address
+ * nor a digest of it.
  */
 export interface HarnessJobPassage {
   ref: string;
   site: string;
   text: string;
   label: IFCLabel;
-  address: { url: string; label: IFCLabel };
+  address?: { url: string; label: IFCLabel };
 }
 
 /** How a job ended. */
@@ -829,12 +832,20 @@ export const runHarnessJob = async (
             text: passage.text,
             label: {
               confidentiality: [...passage.confidentiality],
-              integrity: [passage.observed],
+              ...(passage.observed !== undefined
+                ? { integrity: [passage.observed] }
+                : {}),
             },
-            address: {
-              url: passage.address.url,
-              label: { confidentiality: [...passage.address.confidentiality] },
-            },
+            ...(passage.address !== undefined
+              ? {
+                address: {
+                  url: passage.address.url,
+                  label: {
+                    confidentiality: [...passage.address.confidentiality],
+                  },
+                },
+              }
+              : {}),
           }))
           : [];
       };

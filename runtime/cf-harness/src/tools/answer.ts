@@ -24,6 +24,7 @@ import type { BrowserHostPage } from "../contracts/browser-host.ts";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import {
   BROWSER_OBSERVED_ATOM_TYPE,
+  BROWSER_PASSAGE_HARNESS,
   browsingCeilingOf,
   browsingTextDigest,
   urlAddressAtom,
@@ -189,7 +190,8 @@ const answerResolvers = (
     site: (site) => answer.sawSite(site),
     // A passage is text a page showed the agent, shown beside that page's
     // site, and carries what the agent had read and that page's label. What
-    // it claims of the page is the harness's record of the read.
+    // it claims of the page is the harness's record of the read, and it
+    // claims nothing where the run may have put the text there itself.
     passage: async (text) => {
       const source = answer.passageSource(text);
       if (source === undefined) return undefined;
@@ -199,23 +201,31 @@ const answerResolvers = (
         text: source.passage,
         site: source.site,
         confidentiality,
-        observed: {
-          type: BROWSER_OBSERVED_ATOM_TYPE,
-          view: "passage",
-          viewDigest: await browsingTextDigest(source.passage),
-          site: source.site,
-          credentialed: source.credentialed,
-          urlDigest: await browsingTextDigest(source.url),
-          ...(source.secure === true ? { secure: true } : {}),
-          observedAt: source.observedAt,
-        },
-        address: {
-          url: source.url,
-          confidentiality: [
-            ...confidentiality,
-            urlAddressAtom(sessions.person, source.site),
-          ],
-        },
+        ...(!source.written
+          ? {
+            observed: {
+              type: BROWSER_OBSERVED_ATOM_TYPE,
+              view: "passage",
+              viewDigest: await browsingTextDigest(source.spaced),
+              site: source.site,
+              credentialed: source.credentialed,
+              ...(source.secure === true ? { secure: true } : {}),
+              observedAt: source.observedAt,
+              harness: BROWSER_PASSAGE_HARNESS,
+            },
+          }
+          : {}),
+        ...(source.url !== undefined
+          ? {
+            address: {
+              url: source.url,
+              confidentiality: [
+                ...confidentiality,
+                urlAddressAtom(sessions.person, source.site),
+              ],
+            },
+          }
+          : {}),
       });
     },
     urlRef: (written) => answer.holdsUrlToken(written) ? written : undefined,
