@@ -648,6 +648,7 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
         plan_hash: plan,
         exports: vec![query, verb],
         existence: None,
+        indexes: vec![],
     };
     send(peer, 0, description.encode().unwrap()).await
 }
