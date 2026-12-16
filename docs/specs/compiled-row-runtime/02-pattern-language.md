@@ -732,6 +732,44 @@ ends.
 - **LANG-57.** View state, such as a draft or an expanded flag, is a field
   with a scope type, usually `PerSession`. There is no second kind of state
   for views.
+- **LANG-138.** A link is the element `a`, and the type of its `href` decides
+  what it opens. A reference to an instance or to a row, in the instance's
+  space or in another, makes an _inside link_: it asks the host to show what
+  the reference designates. A `string` makes an _outside link_: a location
+  with the scheme `http` or `https`. A string is never read as an address
+  ([ADDR-16](18-addresses.md#resolution)), so no text becomes an inside link
+  (DATA-8). An `href` that is `undefined` opens nothing, and the element is
+  drawn as its children. `href` on an `a` is the only attribute of the
+  language that names a place for the host to open. Each of these is a compile
+  error: a `target`, `rel`, `download`, or `ping` attribute on an `a`; an
+  `href` of any other type, a reference to a field, a verb, or a pattern
+  included; and an `action` on a form. The standard library has no function
+  that opens a location. The spellings are placeholders.
+
+  ```text
+  rooms.map((room) => <li><a href={room}>{room.title}</a></li>);
+
+  <a href={bookmark.url}>{bookmark.label}</a>
+  ```
+- **LANG-139.** A handler asks the host to show what it made or chose by
+  returning `open(reference)`, where the reference is to an instance or to a
+  row, as a handler that adds a room returns `open` of the row it added. The
+  verb's result type is then `Opened<T>`, and the result of a committed event
+  is the reference (CALL-11). Only the client whose person sent the event by a
+  gesture acts on it
+  ([CLIENT-109](09-client-and-rendering.md#links-and-the-title)). To every
+  other caller, a rule, another handler, a row client, or an agent, the result
+  is the reference and nothing more. `open` is written only as the operand of
+  a handler's `return`. Anywhere else it is a compile error, so a derived
+  value, a rule, and a handler that does not return it open nothing.
+- **LANG-140.** A pattern supplies a title as the `[TITLE]` property of the
+  record it returns, beside `[UI]`: a derived `string`, or `undefined` for
+  none. Like `[UI]`, it is a key of an object literal and of no written type.
+  It is an output of the pattern, and the plan's interface lists it with the
+  kind `title` ([READ-4](19-interface-and-reads.md#describing)), so a row
+  client reads it as it reads any output. The pattern that applies another
+  reads that pattern's title as `applied[TITLE]`. A title of any other type is
+  a compile error.
 
 ### Composition
 
@@ -1800,6 +1838,18 @@ implementation plan sets out.
   whose event reads a field of the user scope fails to compile, and the same
   call with `PerUser` around its result type compiles to an issue in the user
   scope.
+- **T-LANG-31. Links, opening, and the title.** A pattern lists rooms, each as
+  an `a` whose `href` is the room's row, shows a bookmark as an `a` whose
+  `href` is the bookmark's string, exports a verb that returns `open` of a
+  room it adds, and gives `[TITLE]` from a field. Its plan holds one hole of
+  the inside-link class over a reference, one hole of the outside-link class
+  over a string, a verb whose result type is `Opened`, and an output of the
+  kind `title`. In plain evaluation the verb's result is the room, and the
+  title reads as the field and changes with it. Each of these fails to
+  compile: a `target` and a `rel` on an `a`, an `href` that is a number, an
+  `href` that is a verb reference, an `action` on a form, `open` in a derived
+  value, `open` of a string, `open` that is not the operand of a `return`, a
+  `[TITLE]` that is a number, and `[TITLE]` in a written type.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored

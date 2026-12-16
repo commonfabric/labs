@@ -514,6 +514,21 @@ timing the engine reports, and an audit record.
   presence value from it carries the frame's label as its label
   (LABEL-106). The commit and the relay check those flows as they check
   any.
+- **LABEL-109.** A title and the address of an inside link are values shown to
+  the viewer, and each is checked as any hole is, the address under the label
+  its reference carries (DATA-12). Following a link sends a value out: an
+  outside link sends its URL to the site the URL names, and an inside link
+  whose target is on another deployment sends that deployment the address, as
+  the person ([ADDR-5](18-addresses.md#the-authority)). Each is a release of
+  that value, and what admits it is the person's own activation of a link that
+  only a viewer who may read the value is shown. Nothing is sent before the
+  person acts ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
+  An activation is consent to what the person could see. An outside URL needs
+  no review where it is a constant of the plan, or where it carries a person's
+  authorship and reached the hole unchanged (LABEL-46). Any other URL was
+  composed by a pattern's code, by a connector's response, or by a model, and
+  may hold data that the link's text does not show, so the host shows it whole
+  before it opens. The server states which, with the hole's value.
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
@@ -965,6 +980,16 @@ requirements are changed to say so when this engine implements D13.
   not relayed. A field that requires an entry to be a taster's relays no entry
   of another writer. A principal whose role is `sender` publishes nothing and
   is sent nothing.
+- **T-LABEL-42. Links and labels.** Two members read a list of bookmarks, and
+  one of them may not read one row. That member's bytes hold neither the URL
+  nor a refusal that differs from an absent row's, in two worlds that differ
+  only in that row. A URL that a person typed and a handler stored unchanged
+  is sent with no review asked, as is a URL that is a constant of the plan. A
+  URL that a handler built from a constant and a field, a URL from a
+  connector's response, and a URL in a model's result are each sent with a
+  review asked. An inside link whose reference was taken from a list the
+  viewer may not read is refused though its target is public. No request
+  leaves the client for any of these before an activation.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is
@@ -1142,6 +1167,7 @@ proposed.
 | Binding a prompt slot | LABEL-101 proposes the evidence that binds a role to one capture and the lifetime of its influence. The specification has to settle which fields and checks are required. |
 | Admission by origin | LABEL-102 extends the ingest row above. The confidentiality added by each origin and the distinct claims of URL and tool receipts need a ruling. |
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |
+| Opening a link | LABEL-109 treats a person's activation of a link as the release of an outside URL to its site and of an address to another deployment, and asks for a review of a URL that no person authored. The specification has no rule for a release a viewer makes by following a link |
 | The acting principal of a sent event | CORE-102 runs an event one handler sends to another instance's verb as the principal of the event that caused it, with the sender's plan counted in its integrity. The specification has to say whose authority a sent event carries. |
 | The labels of a text field's version, its anchors, and presence in it | LABEL-95 gives an anchor's offset the join of its writer's label and the text field's label, gives the version the field's label, and releases carets only to sessions that may read the field. The specification has to state what a position in a labeled text reveals. |
 | An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality. The specification has to state it, and what the outcome's label is. One consequence to decide: a reader that requires integrity over a collection is refused by any member that permits no `skip`, though the reader chose the requirement. Whether the reader's own requirement is enough to drop such a row is part of this ruling. |

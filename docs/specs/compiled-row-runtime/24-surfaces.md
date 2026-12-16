@@ -181,7 +181,7 @@ the shell serves the same build and holds no key of the person.
 | Tell a guest who is looking and who is in the space | LANG-135, CLIENT-103 | Each is given only where the pattern's contract asks for it, as profile records in which a principal is an opaque handle. |
 | Ship pictures, fonts, sounds, and WebAssembly with a guest | PLAN-104, CLIENT-104, CLIENT-105 | The files are bytes of the bundle, covered by the plan's hash, fetched by the client, and handed to the frame with no request leaving it. |
 | Tell a deleted space from one the person may not open | Not served | SPACE-23 and ADDR-15 return one refusal for both, to every principal. |
-| Let a pattern move the page to another instance, set its title, or open an outside location | Not served | No module states what a pattern may ask of the shell beyond drawing and events. |
+| Let a pattern move the page to another instance, set its title, or offer an outside location | LANG-138 to LANG-140, CLIENT-108 to CLIENT-111 | The pattern supplies a link typed by a reference or a string, a result to open, and a title, and the shell acts on the person's own activation: it moves its location, sets the page's title, or opens a new tab that has no opener. |
 | Show the engine's counts, timings, and traces in the page | Not served | SERVER-40 and LABEL-34 keep them from every session, and an owner reads a plan's source with `source` (LIFE-72). |
 | Read a space with no identity | Not served | Every session is authenticated (SERVER-13), and a preview with no principal is an open question of module 23. |
 
@@ -262,6 +262,8 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Keep a standing share of a person's connector data | SPACE-10, SHARE-2 | The rows carry a label that names the space, which every `reader` or higher satisfies when it reads, and the record of consent is the product's. |
 | Retry any step after a lost response | CALL-10, CALL-18, CALL-20, CALL-23 | Every step is an event with a client event identifier, and its recorded outcome is its receipt. |
 | Move an instance to a newer version of its pattern | LIFE-64, LIFE-15, LIFE-71, FOLLOW-25 | An owner sends a `save` with a condition on the revision it read, or an `apply` of a release, and every instance of the lineage in the space moves in that one event. |
+| Draw an instance in a page of its own and decide where its links lead | IDENT-22, CLIENT-108, CLIENT-109 | The mount hands the application each address a person asked to open and each title, and the application moves its own page or does not. |
+| Read an instance's title with no view | LANG-140, READ-4 | The title is an output that the interface lists with the kind `title`. |
 | Give a space a kind | Not served | SPACE-3 gives a space no kind beside its root lineage. |
 | Have a root follow a newer version with no save by an owner | FOLLOW-9, FOLLOW-10, FOLLOW-21, FOLLOW-27 | An owner records a follow of the root's lineage once, from any session of theirs or through an agent, and the server installs each later release of its publisher as that owner. |
 | Know that a pattern has a newer version, and what it adds | FOLLOW-19, FOLLOW-33, FOLLOW-35, FOLLOW-51 | The `follows` view shows owners the staged release, its changes, and its difference in reach, and the difference of each release installed. |
@@ -323,7 +325,7 @@ browser. It holds no compiler, because a plan is compiled on the server
 | Read a root's style without drawing the root | READ-10, READ-11 | A read of the root's exported output returns the selected fields and holds no subscription. |
 | Show a panel from a space on another deployment | ADDR-3, ADDR-5 | The client opens a session with the deployment the panel's address names. |
 | Scope an error to one view | CALL-14, READ-14 | A refusal names its event or its subscription, so one panel's failure is not the root's. |
-| Receive a navigation request or a title from a pattern | Not served | No module states what a pattern may ask of its host beyond drawing and events. |
+| Receive a request to show an address, a request to open an outside location, or a title from a pattern | CLIENT-108, CLIENT-109, CLIENT-111 | A mount hands each to the application and changes nothing of the application's page. |
 | Preview or read with no identity | Not served | SHARE-8 needs an authenticated session, and a preview with no principal is an open question of module 23. |
 
 ## Services outside a space
@@ -379,7 +381,6 @@ is undecided.
 | Print a rendered view from a row client | The command line | READ-12. |
 | Keep and publish versions of a pattern outside a space | The command line | FOLLOW-1 publishes from a space. A place outside one is open in module 13, "Finding a pattern". |
 | Read the cause of a fault as the pattern's owner | The command line | SERVER-37. The cause is in the operator's log and in the file the inspector reads. |
-| Let a pattern move the page, set its title, or open an outside location | The shell, Web Weaver | No module covers it. |
 | Show the engine's counts, timings, and traces in the page | The shell | SERVER-40, LABEL-34. |
 | Learn a deployment's invitation limits before issuing | CFS and Loom | CONN-3 lists no limits. The limits are configuration with no default (module 23). |
 | Carry a suggested profile and picture in an invitation | CFS and Loom | SHARE-3. |

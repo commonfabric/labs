@@ -151,6 +151,9 @@ of the specification is named neither by a work package nor here.
 | T-LABEL-41 | M8.12 |
 | T-LANG-30 | The language lane's L.11 for the compile errors and L.7 for plain evaluation, and M7.3 and M7.4 for the lowering |
 | T-VIEW-27 | M9.4, with the rule that runs as its writer |
+| T-LANG-31 | The language lane's L.11 for the compile errors and L.7 for plain evaluation, and M7.3 for the lowering |
+| T-CLIENT-31 | M8.14 |
+| T-LABEL-42 | M8.14 |
 | T-EFFECT-21 | M9.4 for the issue, M9.6 for the request, and H.13 for the worker |
 | T-LANG-29 | The language lane's L.11 for the compile errors and L.8 for the flow check, M7.5 for the guest node, and M8.13 |
 | T-PLAN-26 | M7.10 for files in a bundle, and M7.7 for the verifier |

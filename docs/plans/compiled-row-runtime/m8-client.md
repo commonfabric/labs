@@ -229,6 +229,30 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - **Tests.** T-CLIENT-16, T-CLIENT-29, and T-CLIENT-30, in each supported
   browser.
 
+### M8.14 Links and the title
+
+- [ ] **Goal.** A pattern's inside links, outside links, opened results,
+      and title reach the host application, which acts on the person's
+      own activation. The shell moves its location and sets the page's
+      title. A mount in another page hands each request and each title
+      to the application and changes nothing of that page.
+- **Needs.** M8.2, M8.4, M8.6 for the host's own surface, and
+  [M7.3](m7-compiler.md) for the two sink classes, the `Opened` result
+  type, and the title output.
+- **Read first.** Client and rendering: "Links and the title". Pattern
+  language: LANG-138 to LANG-140. Labels and policy: LABEL-109.
+  Addresses: ADDR-11, ADDR-16, and ADDR-21.
+- **Files owned.** The link binding and the title in
+  `runtime/row-client/src/`, the requests a mount hands its application
+  in `runtime/lib-shell/src/row/mount.ts`, and the shell's handling of
+  them in `runtime/shell/src/row/`.
+- **Rules.** The mount sets no location, history entry, or title, and
+  opens no window, in a page it does not own. No pattern in this
+  repository builds a location of the shell from an address as text. The
+  review of LABEL-109 is built as proposed and marked
+  `RULING-PENDING(LABEL-109)`.
+- **Tests.** T-CLIENT-31 and T-LABEL-42, in each supported browser.
+
 ### M8.7 The figures
 
 - [ ] **Goal.** Every end-to-end target, on compiled patterns, in browsers,
@@ -246,6 +270,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - M8.11 is merged with T-CLIENT-22 passing.
 - M8.12 is merged with T-CLIENT-28 and T-SERVER-17 passing.
 - M8.13 is merged with T-CLIENT-16, T-CLIENT-29, and T-CLIENT-30 passing.
+- M8.14 is merged with T-CLIENT-31 and T-LABEL-42 passing.
 - The three end-to-end rows of
   [the mixed-kind targets](../../specs/compiled-row-runtime/01-targets-and-measurement.md#mixed-kind-targets)
   hold in browsers on the mixed list and the mixed board. These two run
