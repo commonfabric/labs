@@ -4718,7 +4718,7 @@ fn computations_and_captured_verb_state_cannot_read_display_columns() {
             Hole {
                 field: FIELD,
                 ty: STRING,
-                sink,
+                sink: sink.clone(),
             },
         );
         let function = FunctionId(3);
@@ -4783,6 +4783,46 @@ fn computations_and_captured_verb_state_cannot_read_display_columns() {
             };
             bindings.clear();
         }
+        // A compute function cannot escape the whole view row (whose fields
+        // include the reserved display column) through its return type.
+        let sig = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Signature {
+            parameters: vec![ROW],
+            result: ROW,
+        });
+        let identity = FunctionId(plan.functions.len() as u32);
+        let id_fn = self::function(sig, vec![ROW], FunctionKind::Pure);
+        plan.functions.push(id_fn.clone());
+        let mut via_event = query_fixture();
+        via_event
+            .templates
+            .get_mut(&TEMPLATE)
+            .unwrap()
+            .holes
+            .insert(
+                HoleId(0),
+                Hole {
+                    field: FIELD,
+                    ty: STRING,
+                    sink,
+                },
+            );
+        via_event.types.push(TypeDef::Signature {
+            parameters: vec![ROW],
+            result: ROW,
+        });
+        via_event.functions.push(id_fn);
+        event_mut(&mut via_event)
+            .arguments
+            .insert(FIELD, EventArgument::Compute { function: identity });
+        assert_eq!(check(&via_event), Err(InvalidTemplate));
+        let TemplateNode::Application { bindings, .. } =
+            &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+        else {
+            unreachable!()
+        };
+        bindings.insert(InputId(0), Binding::Compute { function: identity });
+        assert_eq!(check(&plan), Err(InvalidTemplate));
     }
 }
 

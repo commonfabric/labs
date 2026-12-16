@@ -418,6 +418,20 @@ impl Schema<'_> {
         reserved: &PlanSet<(ViewId, FieldId)>,
     ) -> Check {
         let row_type = self.view(view)?.row_type;
+        let result = self.function_signature(function)?.1;
+        let mut seen_types = PlanSet::new();
+        let mut stack = vec![result];
+        while let Some(ty) = stack.pop() {
+            if !seen_types.insert(ty) {
+                continue;
+            }
+            self.charge(1)?;
+            require(ty != row_type, InvalidTemplate)?;
+            schema::visit_types(self.ty(ty)?, |child| {
+                stack.push(child);
+                Ok(())
+            })?;
+        }
         let mut seen = PlanSet::new();
         let mut functions = vec![function];
         while let Some(id) = functions.pop() {
