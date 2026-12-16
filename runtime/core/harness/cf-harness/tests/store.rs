@@ -200,7 +200,8 @@ fn t_run_5_a_snapshot_changed_to_name_another_owner_with_a_stored_key_is_refused
 
 #[test]
 fn run_25_a_run_whose_session_is_refused_a_restore_fails_and_names_what_differs() {
-    let changes: [(&str, fn(&mut Value)); 5] = [
+    type Change = (&'static str, fn(&mut Value));
+    let changes: [Change; 5] = [
         ("workspace", |snapshot| {
             snapshot["workspace"] = json!("/a-value-of-the-snapshot");
         }),

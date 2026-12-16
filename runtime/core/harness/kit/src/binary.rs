@@ -681,6 +681,7 @@ impl Driver for Binary {
             exports: 0,
             turns: 0,
             canceled: false,
+            groups_earlier: Vec::new(),
             breaches: Vec::new(),
             held: Vec::new(),
         };
@@ -750,6 +751,9 @@ struct BinarySession {
     turns: usize,
     /// Whether the run in flight was canceled.
     canceled: bool,
+    /// The process group of each process that has ended. What such a
+    /// process started may still be there.
+    groups_earlier: Vec<u32>,
     /// What broke a committed schema, in the processes that have ended and
     /// in the exports.
     breaches: Vec<String>,
@@ -1030,6 +1034,7 @@ impl Session for BinarySession {
 
     fn start_again(&mut self) -> Result<(), DriverError> {
         self.process.ended();
+        self.groups_earlier.push(self.process.child.id());
         self.breaches.extend(self.process.connection.breaches());
         let received = self.process.connection.received();
         self.held.extend(events_of(&received).cloned());
@@ -1114,6 +1119,11 @@ impl Session for BinarySession {
     }
 
     fn left_running(&mut self) -> Result<usize, DriverError> {
-        left_running(self.process.child.id()).map_err(failed)
+        self.groups_earlier
+            .iter()
+            .chain([&self.process.child.id()])
+            .map(|group| left_running(*group))
+            .sum::<std::io::Result<usize>>()
+            .map_err(failed)
     }
 }
