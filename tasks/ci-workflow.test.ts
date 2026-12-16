@@ -1858,6 +1858,7 @@ test("both browser jobs build the same assets before running native tests", asyn
       "deno task check-iframe-bundles",
       "deno task check-row-patterns",
       "cf test patterns/",
+      "cf test runtime/core/workloads/mail/main.test.ts",
       "runtime/cf-harness/src/row-adapter/",
     ]
   ) assertStringIncludes(commands, command);

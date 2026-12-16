@@ -271,6 +271,7 @@ jobs:
           deno task check-iframe-bundles
           deno task check-row-patterns
           runtime/core/target/debug/cf test patterns/ --seed "$(deno task -q test-seed)"
+          runtime/core/target/debug/cf test runtime/core/workloads/mail/main.test.ts --seed "$(deno task -q test-seed)"
 
       - name: 🧪 Run native client browser and unit tests
         if: *browser
