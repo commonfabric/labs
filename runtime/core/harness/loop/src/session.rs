@@ -1395,6 +1395,12 @@ impl Harness {
             Ok(run) => run.execute().await,
             Err(failure) => Err(failure),
         };
+        #[cfg(feature = "faults")]
+        if self.setup().options.defect == Some(crate::config::Defect::RunLetGoLate) {
+            let clock = &self.setup().clock;
+            let later = clock.now().0.saturating_add(200);
+            clock.at(harness_records::Timestamp(later)).await;
+        }
         flight.driving.store(false, Ordering::Release);
         if result.is_ok() {
             *lock(&live.flight) = None;

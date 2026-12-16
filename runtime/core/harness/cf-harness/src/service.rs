@@ -1084,6 +1084,12 @@ impl Service {
         let _lifecycle = slot.lifecycle.lock().await;
         self.used(&session, &slot);
         self.opened(&session).await?;
+        // A caller that follows the session sees the end of its run as soon
+        // as it is durable, which is before the task that carried the run
+        // has ended. A turn it starts then is not refused as busy.
+        if !self.stored(&session)?.in_flight {
+            Self::run_ended(&slot).await;
+        }
         self.go_on(&session, &slot).await?;
         self.store_images(&session, &parts).await?;
         let _held = self.surfaces.hold(&grant.commands, &session, &parts);

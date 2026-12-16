@@ -69,6 +69,9 @@ pub enum Defect {
     SyncSkipped,
     /// Each step takes 5 ms longer.
     StepSlowed,
+    /// The harness lets go of a run 200 ms after its end is durable, which
+    /// is no defect: a caller may act on the end in that time (RUN-3).
+    RunLetGoLate,
 }
 
 /// The loop's bounds that a deployment's configuration states and no

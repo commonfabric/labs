@@ -78,6 +78,22 @@ fn t_htest_2_a_scenario_fails_for_each_defect_and_passes_without_it() {
 }
 
 #[test]
+fn run_3_a_turn_started_on_the_end_of_the_run_before_it_is_not_refused() {
+    // The kit starts the next turn as soon as it is sent the run's end,
+    // while the harness still holds the run.
+    for scenario in [
+        "later-turn-holds-a-cancelled-runs-prompt",
+        "message-a-canceled-run-never-sent-is-context-of-the-next-turn",
+    ] {
+        assert_eq!(
+            run(&named(scenario), &binary(&["run-let-go-late"])),
+            Verdict::Passed,
+            "{scenario}"
+        );
+    }
+}
+
+#[test]
 fn t_htest_8_each_scenario_of_the_first_tier_is_the_same_after_an_interruption() {
     let all = load_all(&scenarios_directory()).unwrap();
     let first: Vec<&Loaded> = all

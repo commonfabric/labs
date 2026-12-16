@@ -34,6 +34,7 @@ impl Faults {
             "handle-minted-from-text" => Some(Defect::HandleMintedFromText),
             "withheld-value-shown" => Some(Defect::WithheldValueShown),
             "sync-skipped" => Some(Defect::SyncSkipped),
+            "run-let-go-late" => Some(Defect::RunLetGoLate),
             "step-slowed" => Some(Defect::StepSlowed),
             _ => None,
         };
