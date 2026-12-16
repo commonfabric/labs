@@ -38,7 +38,6 @@ interface HostPage {
   restore(): Promise<string[] | undefined>;
   mount(id: string, address: string): Promise<void>;
   failure(id: string, address: string): Promise<string>;
-  ended(id: string): Promise<string[]>;
   close(id: string): Promise<void>;
   readable(path: string): Promise<number | string>;
   errors: string[];
@@ -87,6 +86,11 @@ globalThis.host = {
       { deployment, device, assets, onError: (e) => host.errors.push(String(e)) },
     );
     mounts.set(id, mount);
+    mount.ended.then((end) => {
+      const reason = end.message?.reason;
+      document.getElementById(id).dataset.ended = end.kind +
+        (reason ? " " + reason : "");
+    });
   },
   async failure(id, address) {
     try {
@@ -95,10 +99,6 @@ globalThis.host = {
     } catch (error) {
       return error.message;
     }
-  },
-  async ended(id) {
-    const end = await mounts.get(id).ended;
-    return [end.kind, end.message?.reason ?? ""];
   },
   close: (id) => mounts.get(id).close(),
   async readable(path) {
@@ -214,7 +214,6 @@ describe("row-host-browser", { ignore: unavailable }, () => {
             unlisted.publish(build, deployment, served);
 
             const sent: { kind: string; chain: string }[] = [];
-            const opened = new Set<() => void>();
             page.on("websocket", (socket) => {
               socket.on("framesent", ({ payload }) => {
                 if (typeof payload === "string") return;
@@ -229,26 +228,8 @@ describe("row-host-browser", { ignore: unavailable }, () => {
                   kind: control.clientKind,
                   chain: control.chain[0]?.toHex() ?? "",
                 });
-                for (const notify of opened) notify();
               });
             });
-            /** Resolves once `count` engine sessions opened with `chain`. */
-            const engines = (chain: string, count: number) => {
-              const done = Promise.withResolvers<void>();
-              const check = () => {
-                const n = sent.filter((s) =>
-                  s.kind === "engine" && s.chain === chain
-                ).length;
-                if (n >= count) {
-                  opened.delete(check);
-                  done.resolve();
-                }
-              };
-              opened.add(check);
-              check();
-              return done.promise;
-            };
-
             expect((await page.goto(listed.origin + "/"))?.status()).toBe(200);
             await page.locator("body[data-ready=true]").waitFor({
               state: "attached",
@@ -315,11 +296,21 @@ describe("row-host-browser", { ignore: unavailable }, () => {
             // A renewal moves both mounts to sessions under the newer
             // statement, and they stay live.
             const newer = delegation(owner, did, 1_200_000n);
-            const reopened = engines(newer, 2);
+            for (const id of ["first", "second"]) {
+              await counter(id, 2).evaluate((button) => {
+                button.dataset.stale = "true";
+              });
+            }
             await page.evaluate((s) => host.renew(s), newer);
-            await reopened;
-            expect(sent.filter((s) => s.chain === newer && s.kind === "row"))
-              .toHaveLength(2);
+            await Promise.all(
+              ["first", "second"].map((id) =>
+                counter(id, 2).and(page.locator(":not([data-stale])")).waitFor()
+              ),
+            );
+            for (const kind of ["row", "engine"]) {
+              expect(sent.filter((s) => s.chain === newer && s.kind === kind))
+                .toHaveLength(2);
+            }
             await counter("second", 2).click();
             await Promise.all([counter("first", 3), counter("second", 3)]
               .map((c) => c.waitFor()));
@@ -337,8 +328,9 @@ describe("row-host-browser", { ignore: unavailable }, () => {
             ]);
             await counter("first", 3).waitFor();
             await page.evaluate(() => host.close("first"));
-            expect(await page.evaluate(() => host.ended("first")))
-              .toEqual(["closed", ""]);
+            await page.locator('#first[data-ended="closed"]').waitFor({
+              state: "attached",
+            });
             expect(await page.locator("#first").innerHTML()).toBe("");
 
             // A delegation that is not renewed ends the mount when it
@@ -353,8 +345,9 @@ describe("row-host-browser", { ignore: unavailable }, () => {
               address,
             ]);
             await counter("third", 3).waitFor();
-            expect(await page.evaluate(() => host.ended("third")))
-              .toEqual(["ended", "authority"]);
+            await page.locator('#third[data-ended="ended authority"]').waitFor(
+              { state: "attached" },
+            );
             expect(await page.locator("#third").innerHTML()).toBe("");
             expect(await page.evaluate(() => host.errors)).toEqual([]);
 
