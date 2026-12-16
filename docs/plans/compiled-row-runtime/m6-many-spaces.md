@@ -81,6 +81,8 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
 - **Rules.** The contract is checked when the binding is made. Parameters
   and requested fields are sent to the source. Identifiers of one space's
   dictionary are never compared with another's.
+- **Tests.** T-XSPACE-16, the non-wish read cases of T-XSPACE-17, and
+  T-LABEL-43's cross-space membership cases.
 
 ### M6.3 Rules across spaces, and two commits
 
@@ -105,7 +107,9 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
 - **Files owned.** `runtime/core/server/src/directory/`.
 - **Tests.** A parked space with a due rule is woken at its time. A parked
   space with nothing due holds no memory and no open file, by measurement.
-  The directory's memory per parked space is reported.
+  The directory's memory per parked space is reported. T-STORE-31's
+  read-only wake and watermark cases, T-XSPACE-17's parked catch-up and
+  wake cases, and T-SERVER-18's wake-policy and cold-chain telemetry cases.
 
 ### M6.5 Threads and fairness
 
@@ -128,6 +132,8 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
   [M11](m11-lifecycle-and-rewrite.md) and is run there. A count shows that
   the number of space workers does not grow with the number of open spaces.
   A fault in one space's handler leaves every other space serving.
+  T-SERVER-18's topological wave scheduling and background catch-up
+  fairness cases.
 
 ### M6.7 Root instances, home spaces, and wishes
 
@@ -145,8 +151,8 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
   Until the compiler lowers `Wish`, the tests state wishes in
   hand-written plans.
 - **Tests.** T-DATA-24 and T-LABEL-33, written first, the second case of
-  T-SERVER-11, and T-XSPACE-16, T-XSPACE-17, T-SERVER-18, and T-LABEL-43's
-  cross-space membership cases.
+  T-SERVER-11, the wish cases of T-XSPACE-16 and T-XSPACE-17, and
+  T-VIEW-28's unified wish and link cases.
 
 ### M6.6 The figures, and Gate A's record
 

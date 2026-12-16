@@ -168,12 +168,12 @@ of the specification is named neither by a work package nor here.
 | T-CLIENT-24 | M7.5 for the mark and the compile errors, and M8.6 for zero-round-trip gesture evidence and disclosure recomputation |
 | T-CLIENT-32 | M8.6 for key-indexed signatures, speculative burst overlays, and revert on missing seal |
 | T-CONN-16 | The contracts lane's C.2 |
-| T-STORE-30 | M2.3 for signer interning, and M8.6 for sealed bursts |
+| T-STORE-30 | M8.6 for interned signers and sealed bursts |
 | T-STORE-31 | M2.4 for speculative live-root isolation, M6.4 for read-only wakes and watermarks, and M8.6 for deadline revert |
 | T-VIEW-28 | M6.7 for unified wish and link views, and M8.6 for provisional deltas |
 | T-LABEL-43 | M6.2 for point space membership, and M8.6 for speculative micro-frame bounds |
 | T-SERVER-18 | M6.4 and M6.5 for wave scheduling, wake policy, and cold-chain telemetry |
-| T-XSPACE-16, T-XSPACE-17 | M6.2 and M6.7 |
+| T-XSPACE-16, T-XSPACE-17 | M6.2 and M6.7 for reads and wishes, M6.4 for parked catch-up and read-only wakes, and M10 for the cross-server cases |
 | T-TGT-15 | M6.6 for multi-hop waves and wake counts, and M8.7 for zero-round-trip signed actions and burst seals |
 | T-LABEL-18 | M3.4 for the slice's policies, and M5.1 for the rest, until M12 removes today's runtime |
 | T-STORE-22 | M2, in the package that writes the event record, and M8.6 for evidence of a gesture |

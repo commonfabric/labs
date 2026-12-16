@@ -587,9 +587,11 @@ A _position_ is a point in a space's order of commits.
   commit ever depends on an unsealed micro-frame.
 - **STORE-89.** When a session seals its open micro-frame chain with an
   ML-DSA-65 batch signature ([CLIENT-115](09-client-and-rendering.md)), the
-  sequencer commits the chain's coalesced writes against the durable root
-  in one transaction with one sync (STORE-26, STORE-80), recording the
-  chain steps and the batch signature in `batch_log` and advancing the
+  sequencer checks `(principal, target, retry_key = burst_id)` in
+  `events_retry` (STORE-15) and, if unrecorded, commits the chain's
+  coalesced writes against the durable root in one transaction with one
+  sync (STORE-26, STORE-80), recording the `events` row under `burst_id`,
+  the chain steps, and the batch signature in `batch_log` and advancing the
   durable root. When a chain's seal deadline passes without a valid
   signature, when its session ends, or when the client equivocates on the
   chain digest ([CLIENT-116](09-client-and-rendering.md)), the space drops

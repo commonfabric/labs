@@ -111,9 +111,9 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - **Files owned.** `runtime/row-client/src/trusted/` and the matching
   checks in `runtime/core/kernel/`, under the correspondence gate.
 - **Tests.** T-LABEL-11, T-CLIENT-24, T-CLIENT-27, T-CLIENT-32, T-STORE-30,
-  T-STORE-31's speculative-burst cases, T-VIEW-28, and T-LABEL-43's
-  speculative-bound cases, and the cases of T-CLIENT-20 and T-LABEL-38 for
-  evidence.
+  T-STORE-31's speculative-burst cases, T-VIEW-28's provisional-delta
+  cases, and T-LABEL-43's speculative-bound cases, and the cases of
+  T-CLIENT-20 and T-LABEL-38 for evidence.
 
 ### M8.8 The UI package and the shell without the replaced packages
 

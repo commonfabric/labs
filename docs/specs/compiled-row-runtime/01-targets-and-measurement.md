@@ -766,9 +766,12 @@ separately.
   relation. A burst of 32 micro-frames followed by one seal performs zero
   syncs before the seal and one ML-DSA-65 verification and one sync at the
   seal, and its wire overhead per micro-frame and per indexed signature
-  holds the bounds table. In a hot diamond ($C \to \{B_1, B_2\} \to A$)
-  with 1,000 parked derived-export consumers also bound to $C$, a commit in
-  $C$ evaluates $A$ once and opens zero parked files.
+  holds the bounds table. With 16 active viewer classes subscribed to a
+  10,000-row open space, the space's arena grows by at most 64 KiB per
+  additional viewer class beyond its user-partition rows. In a hot diamond
+  ($C \to \{B_1, B_2\} \to A$) with 1,000 parked derived-export consumers
+  also bound to $C$, a commit in $C$ evaluates $A$ once and opens zero
+  parked files.
 
 ## Open questions
 
