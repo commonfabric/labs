@@ -4,7 +4,9 @@
 /**
  * A profile: the name and picture a principal shows to others, as the root of
  * a space of its own. The space's owners grant `everyone` the `reader` role
- * to make it public and revoke that entry to make it private.
+ * to make it public and revoke that entry to make it private, through the
+ * shell's own member controls or `cf grant`: `cf-space-act` takes a
+ * principal, not `everyone`.
  */
 
 import {
@@ -59,14 +61,21 @@ interface ProfileState {
 
 type Records = Pick<ProfileState, "records">;
 
+/** The record whose label attests the principal it names, if any. */
+function current(records: Stored[]): Stored | undefined {
+  return records.find((r) =>
+    principalOf(r.principal, "represents-principal") === r.principal
+  );
+}
+
 /** Replaces the one record with the owner's name, keeping the picture. */
 const rename = handler<RequiresOwner<{ displayName: string }>, Records>(
   ({ displayName }, state, { issuer }) => {
     const name = displayName.trim();
     if (name === "") throw new Error("Enter a name.");
-    const old = state.records.at(0);
+    const old = current(state.records);
     const picture = old === undefined ? undefined : old.picture;
-    for (const record of state.records) state.records.remove(record);
+    if (old !== undefined) state.records.remove(old);
     state.records.push({ principal: issuer, displayName: name, picture });
   },
 );
@@ -76,7 +85,7 @@ const setPicture = handler<
   RequiresOwner<{ files: { name: string; file: BlobRef }[] }>,
   Records
 >(({ files }, state, { issuer }) => {
-  const record = state.records.at(0);
+  const record = current(state.records);
   const image = files.find((entry) => entry.file.type.startsWith("image/"));
   if (record === undefined) throw new Error("Enter a name first.");
   if (image === undefined) throw new Error("Choose an image.");
@@ -91,7 +100,7 @@ const setPicture = handler<
 
 const clearPicture = handler<RequiresOwner<void>, Records>(
   (_, state, { issuer }) => {
-    const record = state.records.at(0);
+    const record = current(state.records);
     if (record === undefined) return;
     const name = record.displayName;
     state.records.remove(record);
@@ -110,9 +119,7 @@ const editDraft = handler<
 export const Profile = pattern(
   (state: PatternState<ProfileState>, { viewer }) => {
     const me = viewer;
-    const record = state.records.find((r) =>
-      principalOf(r.principal, "represents-principal") === r.principal
-    );
+    const record = current(state.records);
     const save = rename(state);
     const owner = myRole() === "owner";
     return {
@@ -121,8 +128,10 @@ export const Profile = pattern(
         displayName: record.displayName,
         picture: record.picture,
       },
+
       /** Whether the profile names the viewer. */
       mine: record !== undefined && record.principal === me,
+
       rename: save,
       setPicture: setPicture(state),
       clearPicture: clearPicture(state),
@@ -133,7 +142,7 @@ export const Profile = pattern(
             : (
               <cf-hstack align="center" gap="2">
                 {record.picture === undefined
-                  ? <cf-avatar>{record.displayName.slice(0, 1)}</cf-avatar>
+                  ? <cf-avatar name={record.displayName} />
                   : <img src={record.picture} alt={record.displayName} />}
                 <strong>{record.displayName}</strong>
                 <cf-principal value={record.principal} />
