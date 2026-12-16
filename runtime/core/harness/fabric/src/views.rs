@@ -126,6 +126,14 @@ fn projection(
                 Edit::Update {
                     id, label, fields, ..
                 } => {
+                    let row_label = label.clone().ok_or("Missing baseline row label")?;
+                    let label = fields.values().flatten().flat_map(|f| &f.labels).fold(
+                        row_label,
+                        |l, b| if l == *b { l } else { join_labels(&l, b) },
+                    );
+                    let label = Label(label);
+                    // The delegate comparison influences even an empty listing.
+                    labels.push(label.clone());
                     let item = updates.next().ok_or("Missing update")?;
                     let mut data = item["fields"].clone();
                     if let Some(delegate) = delegate {
@@ -134,12 +142,6 @@ fn projection(
                         }
                         data = json!({"lineage":data["2"],"created_at":data["5"],"root":data["6"]});
                     }
-                    let row_label = label.clone().ok_or("Missing baseline row label")?;
-                    let label = fields.values().flatten().flat_map(|f| &f.labels).fold(
-                        row_label,
-                        |l, b| if l == *b { l } else { join_labels(&l, b) },
-                    );
-                    let label = Label(label);
                     let path = format!("/rows/{}", rows.len());
                     let identity =
                         client::at(address, Entity::Row(*id.as_bytes()), vec![])?.to_string();
@@ -169,7 +171,6 @@ fn projection(
                             }
                         }
                     }
-                    labels.push(label);
                     rows.push(json!({(kind):null,"fields":data}));
                 }
                 _ => {}
@@ -361,7 +362,9 @@ impl Engine {
         let e = d
             .exports
             .iter()
-            .find(|e| e.kind != ExportKind::Verb && e.name == name)
+            .find(|e| {
+                e.kind != ExportKind::Verb && e.name == name && catalog::allowed(e, &d, &self.scope)
+            })
             .ok_or_else(invalid)?;
         let args = if row {
             let Some(Entity::Row(id)) = addr.entity() else {
@@ -371,7 +374,13 @@ impl Engine {
         } else {
             arguments(call, e, true)?
         };
-        self.read(&base, e, args, false).await
+        let description = catalog::description(&d)?;
+        let mut out = self.read(&base, e, args, false).await?;
+        out.label = Some(join(
+            out.label.as_ref().unwrap_or(&self.ceiling),
+            &description,
+        ));
+        Ok(out)
     }
 }
 
@@ -436,6 +445,50 @@ mod tests {
         let out = projection(&space, vec![page], Some(&schema), None, &Label::default()).unwrap();
         assert_eq!(out.referents[1].shape, "relation/37");
         assert_eq!(out.referents[2].kind, "instance");
+    }
+
+    #[test]
+    fn t_tool_17_20_an_excluded_instance_taints_the_listing() {
+        use commonfabric_core_protocol::{outcome::Value as Data, payload::server};
+
+        let owner = SigningKey::from_seed(&[3; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        let private = |seed| {
+            let mut label = Label::default();
+            let user = SigningKey::from_seed(&[seed; 32]);
+            label
+                .0
+                .confidentiality
+                .push(vec![Atom::User(user.did().to_string())]);
+            label
+        };
+        let row = private(1);
+        let delegate = private(2);
+        let mut w = Writer::payload();
+        for word in [0, 1, 4, 0, 1] {
+            w.u32(word).unwrap();
+        }
+        w.byte(2).unwrap();
+        w.bytes(&[8; 32]).unwrap();
+        w.byte(1).unwrap();
+        w.u32(0).unwrap();
+        evidence::encode(&mut w, &row.0).unwrap();
+        w.u32(1).unwrap();
+        w.u32(7).unwrap();
+        w.bytes(&[1, 0, 1]).unwrap();
+        server::values(&mut w, &Data::Bytes([4; 32].to_vec()), 0).unwrap();
+        w.u32(1).unwrap();
+        w.u32(1).unwrap();
+        evidence::encode(&mut w, &delegate.0).unwrap();
+        w.u32(0).unwrap();
+        let page = Delivery {
+            changes: decode_projection(&w.finish(), false).unwrap(),
+            json: json!({"edits":[{"op":"update","fields":{"7":hex::encode([4;32])}}]}),
+        };
+        let out = projection(&space, vec![page], None, Some([5; 32]), &Label::default()).unwrap();
+        assert!(out.referents.is_empty());
+        assert_eq!(out.view.unwrap().fields, Some(json!({"rows":[]})));
+        assert_eq!(out.label, Some(join(&row, &delegate)));
     }
 
     #[test]

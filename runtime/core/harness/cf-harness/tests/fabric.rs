@@ -334,13 +334,16 @@ mod peer;
 #[ignore = "requires a separately built cf executable"]
 fn t_tool_20_instances_are_limited_to_the_agent_and_reused_by_handle() {
     let b = Bakery::start();
-    let source = BAKERY
-        .replace("interface State {", "interface State {title:string;")
-        .replace("const Bakery =", "const NamedBakery =")
-        .replace(
-            "orders:state.orders",
-            "heading:state.title, orders:state.orders",
-        );
+    let owner = b.home.split('/').next_back().unwrap();
+    // The session's write floor must fit the destination of the order.
+    let source = r#"import {pattern, handler, type PatternState, type Confidential, type Default} from "@commonfabric/pattern-language";
+type Orders = Confidential<Default<{bread:string}[], []>, readonly [{
+    type:"https://commonfabric.org/cfc/atom/User"; subject:"OWNER"
+}]>;
+interface State {title:string; orders:Orders}
+const order = handler<{bread: string}, State>(({bread}, state) => { state.orders.push({bread}); });
+export const NamedBakery = pattern((state: PatternState<State>) => ({heading:state.title, order:order(state)}));"#
+        .replace("OWNER", owner);
     fs::write(b.dir.path().join("named.tsx"), source).unwrap();
     let saved = b.owner(&["save", &b.home, "named.tsx", "--first"]);
     let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
@@ -363,7 +366,7 @@ fn t_tool_20_instances_are_limited_to_the_agent_and_reused_by_handle() {
         "fabric_read",
         "fabric_remove",
     ]);
-    profile["ceiling"] = json!({"confidentiality":[[{"user":b.home.split('/').next_back().unwrap()}]],"integrity":[]});
+    profile["ceiling"] = json!({"confidentiality":[[{"user":owner}]],"integrity":[]});
     let handle = "{{capture.shop}}";
     let mut describe = calls("fabric_describe", json!({"instance":handle}));
     describe["capture"] = json!([{"name":"shop","output_of":0,"pointer":"/instance"}]);
@@ -398,7 +401,7 @@ fn t_tool_20_instances_are_limited_to_the_agent_and_reused_by_handle() {
     let events = c.after_runs(&id, 1);
     assert_eq!(
         states(&events),
-        ["ok", "ok", "ok", "ok", "ok", "ok", "refused", "ok"],
+        ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok"],
         "{events:#?}"
     );
     let requests = world.gateway.recorded();

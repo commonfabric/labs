@@ -138,7 +138,10 @@ impl Engine {
             }
         };
         let mut out = events::outcome(reply, &self.ceiling, false, e.result.as_ref())?;
-        out.label = Some(self.ceiling.clone());
+        out.label = Some(views::join(
+            out.label.as_ref().unwrap_or(&self.ceiling),
+            &self.ceiling,
+        ));
         Ok(out)
     }
 }

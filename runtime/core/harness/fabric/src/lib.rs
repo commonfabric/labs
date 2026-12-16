@@ -73,16 +73,26 @@ fn fault(class: Class, detail: impl ToString) -> Fault {
     }
 }
 
+fn authority_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let reason = match error.downcast_ref::<ClientError>() {
+        Some(
+            ClientError::Unreachable(reason)
+            | ClientError::Refused {
+                class: Some(reason),
+                ..
+            },
+        ) => Some(reason.as_str()),
+        _ => error
+            .downcast_ref::<client::Failure>()
+            .and_then(|f| f.0["reason"].as_str()),
+    };
+    matches!(reason, Some("authentication" | "authority" | "expired"))
+        || error.is::<commonfabric_core_identity::IdentityError>()
+}
+
 fn failure(error: Box<dyn std::error::Error + Send + Sync>) -> Fault {
-    let authority = error.downcast_ref::<client::Failure>().is_some_and(|f| {
-        matches!(
-            f.0["reason"].as_str(),
-            Some("authentication" | "authority" | "expired")
-        )
-    }) || error.is::<commonfabric_core_identity::IdentityError>()
-        || matches!(error.downcast_ref(), Some(ClientError::Unreachable(s)) if s == "authority" || s == "expired");
     fault(
-        if authority {
+        if authority_error(&*error) {
             Class::authority()
         } else {
             Class::fault()
@@ -149,7 +159,7 @@ impl Fabric {
                     .client
                     .reconnect()
                     .await
-                    .map_err(|e| fault(Class::authority(), e))?;
+                    .map_err(|e| failure(e.into()))?;
             }
             engine.run = Some(call.context.run.clone());
         }
@@ -165,7 +175,7 @@ impl Fabric {
                 };
                 let class = match status["status"].as_str() {
                     Some("plan-changed") => {
-                        return engine.changed().await.map(Some).map_err(failure);
+                        return engine.changed(call).await.map(Some).map_err(failure);
                     }
                     Some("usage") => Class::invalid(),
                     Some("not-found") => Class::not_found(),
@@ -195,7 +205,11 @@ enum Phase {
 }
 
 impl Engine {
-    async fn connect(settings: &Settings, opening: Opening<'_>) -> Result<Self> {
+    async fn connect(
+        settings: &Settings,
+        opening: Opening<'_>,
+        bound: Vec<MlDsa65Did>,
+    ) -> Result<Self> {
         let target = parse_lenient(&settings.target, None)?;
         if target.entity().is_none() || !target.tokens().is_empty() || target.space().is_none() {
             return Err("Expected a Fabric instance address".into());
@@ -214,7 +228,7 @@ impl Engine {
             .map(|p| Ok(Delegation::decode(&fs::read(p)?)?))
             .collect::<Result<Vec<_>>>()?;
         let mut scope = chain.last().ok_or("Missing delegation")?.scope.clone();
-        scope.reads = Some(reads(&ceiling)?);
+        scope.reads = Some(bound);
         scope.further = false;
         let actor = verify_chain(&chain, signer.did(), Some(&scope), client::now(), |_| false)?;
         if !actor.acts_for || !scope.spaces.contains(&target.space().unwrap().parse()?) {
@@ -275,7 +289,13 @@ impl Provider for Fabric {
                     "Fabric requires the server mediator",
                 ));
             }
-            let engine = Engine::connect(&self.settings, opening)
+            let bound = reads(&opening.profile.ceiling).map_err(|e| Fault {
+                boundary: Boundary::Configuration,
+                class: Class::configuration(),
+                message: "The Fabric session cannot express this read ceiling.".into(),
+                detail: Some(e.to_string()),
+            })?;
+            let engine = Engine::connect(&self.settings, opening, bound)
                 .await
                 .map_err(failure)?;
             let tools = engine.catalog.tools.values().cloned().collect();

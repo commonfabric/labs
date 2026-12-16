@@ -667,6 +667,7 @@ struct Opening {
 }
 
 struct Proof {
+    requires_write_bound: bool,
     client_nonce: [u8; 16],
     principal: MlDsa65Did,
     bound: Option<u64>,
@@ -712,10 +713,11 @@ impl Opening {
             None
         };
         let client_nonce = random()?;
+        let requires_write_bound = actor.acts_for && actor.scope.reads.is_some();
         let open = Control::Open(Open {
             kind: ClientKind::Row,
             understands: vec!["base".into(), WRITE_BOUND.into(), LOCK_EDITS.into()],
-            requires: if actor.acts_for && actor.scope.reads.is_some() {
+            requires: if requires_write_bound {
                 vec!["base".into(), WRITE_BOUND.into()]
             } else {
                 vec!["base".into()]
@@ -732,6 +734,7 @@ impl Opening {
             client: None,
         });
         self.proof = Some(Proof {
+            requires_write_bound,
             client_nonce,
             principal: actor.principal,
             bound,
@@ -991,6 +994,9 @@ impl Connection {
                     || self.leases.contains_key(&id)
                 {
                     return Err("Invalid session principal or number".into());
+                }
+                if proof.requires_write_bound && !offers.iter().any(|name| name == WRITE_BOUND) {
+                    return Err("Session did not negotiate acts-for-write-bound".into());
                 }
                 self.limit = route.max_sessions.or(self.limit);
                 let routes = Arc::new(Routes::default());

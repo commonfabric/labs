@@ -11,12 +11,9 @@
 //! package. An entry can stand beside scenarios that check part of what it
 //! names. The package that owes the scenario removes the entry when its
 //! scenarios check the rest, and the gate of module 29 requires the list to
-//! be empty at the cutover. `other-checks.json` states the check of what no
-//! scenario can check: of a whole clause or requirement, or of a part of one
-//! that scenarios list, and then which part. An entry that stands beside
-//! scenarios and names no part fails the script, and so do one that names a
-//! part where no scenario lists the rest, and one for something that is owed
-//! a scenario.
+//! be empty at the cutover. A check in `other-checks.json` alongside a scenario
+//! or an owed entry states which part it checks. The owed entry names the
+//! rest and the report counts the identifier as owed.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -51,7 +48,7 @@ pub struct Owed {
 pub struct OtherCheck {
     /// The clause or requirement.
     pub id: String,
-    /// The part it checks, where scenarios check the rest.
+    /// The part it checks, where scenarios or an owed entry cover the rest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<String>,
     /// The check, as a sentence.
@@ -123,7 +120,7 @@ pub struct Report {
     /// How many a scenario lists and a stated other check is for the rest of.
     /// They are among `listed`.
     pub listed_with_other: usize,
-    /// How many have a stated other check and no scenario.
+    /// How many have a stated other check alone.
     pub other: usize,
 }
 
@@ -287,13 +284,21 @@ pub fn check(inputs: &Inputs) -> Report {
                 entry.id
             ));
         }
-        if owed.contains_key(&entry.id) {
-            failures.push(format!(
-                "{} has a stated other check and an entry in the owed list",
-                entry.id
-            ));
-        }
         let part = entry.part.as_deref().map(str::trim);
+        if let Some(remaining) = owed.get(&entry.id) {
+            if part.is_none_or(str::is_empty)
+                || remaining
+                    .rest
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                failures.push(format!(
+                    "{} needs both the part checked and the rest owed",
+                    entry.id
+                ));
+            }
+            continue;
+        }
         match (listed.contains(&entry.id), part) {
             (true, None | Some("")) => failures.push(format!(
                 "a scenario lists {}, and its other check does not say which part it checks",
@@ -320,7 +325,7 @@ pub fn check(inputs: &Inputs) -> Report {
                     .entry(entry.package.clone())
                     .or_default() += 1;
             }
-            (false, _) if other.contains_key(id) => report.other += 1,
+            (false, None) if other.contains_key(id) => report.other += 1,
             (false, Some(entry)) => {
                 *report.owed_only.entry(entry.package.clone()).or_default() += 1;
             }
@@ -545,6 +550,34 @@ mod tests {
         assert_eq!(stated(text, &["AGENT-", "TOOL-"]), set(&["AGENT-7"]));
         assert_eq!(stated(text, &["AH-"]), set(&["AH-CFC-12a"]));
         assert_eq!(table_rows(text), set(&["AH-CFC-12a", "AH-INV-1"]));
+    }
+
+    #[test]
+    fn partial_checks_keep_the_remaining_work_in_the_owed_counts() {
+        let mut changed = inputs();
+        changed.other[0].id = "AGENT-7".into();
+        changed.requirements.remove("AGENT-8");
+        changed.other[0].part = Some("The mediator boundary.".into());
+        for listed in [false, true] {
+            if listed {
+                changed.scenarios[0].requirements.push("AGENT-7".into());
+            }
+            changed.owed[0].rest = None;
+            assert!(!failures(&changed).is_empty());
+            changed.owed[0].rest = Some("The sandbox boundary.".into());
+            let report = check(&changed);
+            assert!(report.failures.is_empty(), "{:?}", report.failures);
+            assert_eq!(report.other, 0);
+            let counts = if listed {
+                report.listed_and_owed
+            } else {
+                report.owed_only
+            };
+            assert_eq!(counts["H.5"], 1);
+            changed.other[0].part = None;
+            assert!(!failures(&changed).is_empty());
+            changed.other[0].part = Some("The mediator boundary.".into());
+        }
     }
 
     #[test]

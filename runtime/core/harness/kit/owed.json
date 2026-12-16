@@ -343,6 +343,14 @@
     "rest": "The powers on the host that a child's profile has. `tests/commands.rs` of `harness-binary` checks the rest (T-RUN-15)."
   },
   {
+    "id": "AH-DIAG-1",
+    "package": "H.6",
+    "tests": [
+      "T-RUN-13"
+    ],
+    "rest": "Failures at the sandbox boundary."
+  },
+  {
     "id": "AH-INT-5",
     "package": "H.6",
     "tests": [
@@ -504,6 +512,14 @@
     ]
   },
   {
+    "id": "RUN-23",
+    "package": "H.6",
+    "tests": [
+      "T-RUN-13"
+    ],
+    "rest": "Failures at the sandbox boundary."
+  },
+  {
     "id": "RUN-27",
     "package": "H.13",
     "tests": [
@@ -654,6 +670,14 @@
     "tests": [
       "T-TOOL-17"
     ]
+  },
+  {
+    "id": "TOOL-34",
+    "package": "H.10",
+    "tests": [
+      "T-TOOL-17"
+    ],
+    "rest": "The signed index request belongs to H.10."
   },
   {
     "id": "TOOL-35",

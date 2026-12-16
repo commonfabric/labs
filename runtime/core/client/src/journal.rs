@@ -404,6 +404,44 @@ impl Client {
     /// Queries a journaled call with the labels released to this session.
     pub async fn outcome_labeled(&mut self, id: Id) -> Result<LabeledOutcome> {
         let entry = self.entry(id)?;
+        let result = self.query_entry(&entry, id).await?;
+        self.record(entry, result).await
+    }
+
+    /// Looks up a verb once without recording a receipt or replaying it.
+    /// Saves have no outcome query, so only their local receipt is available.
+    pub async fn probe_labeled(&mut self, id: Id) -> Result<Option<LabeledOutcome>> {
+        let entry = self.entry(id)?;
+        if entry.verb == "save"
+            && matches!(
+                SourceMessage::decode_with(&hex::decode(&entry.request)?),
+                Some((SourceMessage::SavePattern { .. }, _))
+            )
+        {
+            let path = self
+                .journal
+                .0
+                .join(format!("{}.receipt", entry.client_event_id));
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            let json: Json = serde_json::from_reader(file)?;
+            if json["client_event_id"] != entry.client_event_id || json["address"] != entry.target {
+                return Err(ClientError::Journal("Save receipt mismatch".into()).into());
+            }
+            return Ok(Some(LabeledOutcome {
+                json,
+                ..Default::default()
+            }));
+        }
+        let mut result = self.query_entry(&entry, id).await?;
+        Self::annotate(&entry, &mut result.json)?;
+        Ok(Some(result))
+    }
+
+    async fn query_entry(&mut self, entry: &Entry, id: Id) -> Result<LabeledOutcome> {
         let Ok((ClientMessage::Event(event), _, branch)) =
             ClientMessage::decode_scoped(&hex::decode(&entry.request)?)
         else {
@@ -413,10 +451,8 @@ impl Client {
             .into());
         };
         let address = parse_lenient(&entry.target, None)?;
-        let result = self
-            .query_labeled(&address, query_target(&event, branch)?, id)
-            .await?;
-        self.record(entry, result).await
+        self.query_labeled(&address, query_target(&event, branch)?, id)
+            .await
     }
 
     pub async fn query(&mut self, address: &Address, target: Id, id: Id) -> Result<Json> {
@@ -481,7 +517,7 @@ impl Client {
         .await?
     }
 
-    fn settle(journal: &Journal, entry: &Entry, result: &mut Json) -> Result<()> {
+    fn annotate(entry: &Entry, result: &mut Json) -> Result<()> {
         result["client_event_id"] = json!(entry.client_event_id);
         result["address"] = json!(entry.target);
         if entry.reserved && result["status"] == "committed" {
@@ -499,6 +535,11 @@ impl Client {
                 _ => (),
             }
         }
+        Ok(())
+    }
+
+    fn settle(journal: &Journal, entry: &Entry, result: &mut Json) -> Result<()> {
+        Self::annotate(entry, result)?;
         if !matches!(
             result["status"].as_str(),
             Some("busy" | "admitted" | "not-recorded")
