@@ -97,3 +97,47 @@ fn labels_in_nested_reference_bindings_are_translated_with_deadlines() {
     assert!(reader.resolve(&label).is_err());
     assert!(source.resolve(delivered).is_err());
 }
+
+#[test]
+fn a_source_audience_follows_nested_values_without_erasing_principal_evidence() {
+    use commonfabric_core_exec::{Datum, Value, across::transfer_observing};
+    use commonfabric_core_kernel::{Atom, IntegrityAtom, Label, LabelDictionary};
+    let mut source = LabelDictionary::new();
+    let mut reader = LabelDictionary::new();
+    let proof = IntegrityAtom::RepresentsPrincipal {
+        subject: "Ada".into(),
+    };
+    let original = source
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("Ben".into())]],
+            integrity: vec![proof.clone()],
+        })
+        .unwrap();
+    let audience = reader
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("Ada".into()), Atom::User("Ben".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    let field = Datum::new(Value::Int(42), original.clone());
+    let record = Datum::new(Value::Record([(1, field)].into()), source.public());
+    let optional = Datum::new(Value::Some(record), source.public());
+    let result = transfer_observing(&optional, &source, &mut reader, &audience).unwrap();
+    let Value::Some(record) = &*result.value else {
+        panic!()
+    };
+    let Value::Record(fields) = &*record.value else {
+        panic!()
+    };
+    assert_eq!(result.label, audience);
+    assert_eq!(record.label, audience);
+    let translated = reader
+        .intern(source.resolve(&original).unwrap().clone())
+        .unwrap();
+    let expected = reader.observe(&translated, &audience).unwrap();
+    assert_eq!(fields[&1].label, expected);
+    assert_eq!(
+        reader.resolve(&fields[&1].label).unwrap().integrity(),
+        &[proof]
+    );
+}

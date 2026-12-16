@@ -296,21 +296,21 @@ impl Runner<'_> {
             for (key, row) in &snap.world.rows {
                 for (&field, v) in &row.fields {
                     let ty = plan.relations[&key.relation].fields[&field].ty.ty;
-                    if let TypeDef::Reference {
-                        kind: RefKind::Instance { interface },
-                    } = plan.types[ty.0 as usize]
-                        && let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) =
-                            *v.value
-                        && let Some(provider) =
-                            self.instances.iter().position(|i| i.id == *id.as_bytes())
-                    {
-                        edges.insert(
-                            (provider, interface),
-                            self.labels
-                                .join_ids(&row.existence, &v.label)
-                                .map_err(debug)?,
-                        );
-                    }
+                    commonfabric_core_exec::instances::visit_handles(
+                        &plan,
+                        ty,
+                        v,
+                        &row.existence,
+                        &mut self.labels,
+                        &mut |id, interface, label| {
+                            if let Some(provider) =
+                                self.instances.iter().position(|i| i.id == *id.as_bytes())
+                            {
+                                edges.insert((provider, interface), label);
+                            }
+                        },
+                    )
+                    .map_err(debug)?;
                 }
             }
             for ((provider, interface), label) in edges {
@@ -705,71 +705,112 @@ impl Runner<'_> {
         ty: TypeId,
         event: &Expr,
     ) -> Result<Datum> {
-        let index = target.instance;
-        let instance = &self.instances[index];
-        let plan = instance.plan.verified();
-        let Shape::Verb(schema) = &instance.source.outputs[&target.name] else {
+        let source = self.instances[target.instance].source;
+        let Shape::Verb(schema) = &source.outputs[&target.name] else {
             return Err("expected verb".into());
         };
-        let (Shape::Record(names), TypeDef::Row { fields }, Expr::Record(values)) =
-            (&**schema, &plan.types[ty.0 as usize], event)
-        else {
-            let v = self.eval(actor, event, &mut vec![])?;
-            return value::input_datum(
-                &self.instances[index].plan.verified(),
-                ty,
-                &v,
-                &self.labels.public(),
-                Some(schema),
-            );
-        };
-        let schema = names
-            .iter()
-            .zip(fields)
-            .map(|((name, shape), (&id, f))| {
-                (
-                    values.get(name),
-                    shape,
-                    f.optional,
-                    id,
-                    f.ty,
-                    matches!(
-                        plan.types[f.ty.0 as usize],
-                        TypeDef::Reference {
-                            kind: RefKind::RowRef { .. }
-                        }
-                    ),
+        self.event_value(actor, target.instance, ty, schema, event)
+    }
+
+    // Keep typed references out of the JSON expression evaluator, including
+    // inside record and array literals.
+    fn event_value(
+        &mut self,
+        actor: usize,
+        index: usize,
+        ty: TypeId,
+        mut shape: &Shape,
+        expr: &Expr,
+    ) -> Result<Datum> {
+        let optional = matches!(shape, Shape::Optional(_));
+        while let Shape::Optional(inner) = shape {
+            shape = inner;
+        }
+        let plan = self.instances[index].plan.verified();
+        let value = match (&plan.types[ty.0 as usize], shape, expr) {
+            (
+                TypeDef::Reference {
+                    kind: RefKind::Instance { .. },
+                },
+                Shape::Instance,
+                Expr::Instance(provider),
+            ) => {
+                let id = self.instances.get(*provider).ok_or("missing provider")?.id;
+                Value::Reference(commonfabric_core_exec::Reference::Handle(
+                    commonfabric_core_ir::identity::Id::from_bytes(id),
+                ))
+            }
+            (
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. },
+                },
+                _,
+                _,
+            ) => return self.row_argument(actor, index, expr),
+            (TypeDef::Optional { .. }, _, Expr::Undefined) => Value::Undefined,
+            (
+                TypeDef::Optional { value },
+                _,
+                Expr::Record(_) | Expr::Array(_) | Expr::Instance(_),
+            ) => Value::Some(self.event_value(actor, index, *value, shape, expr)?),
+            (TypeDef::Array { element }, Shape::Array(item), Expr::Array(items)) => {
+                let element = *element;
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|e| self.event_value(actor, index, element, item, e))
+                        .collect::<Result<_>>()?,
                 )
-            })
-            .collect::<Vec<_>>();
-        let mut args = PlanTable::new();
-        for (expr, shape, optional, id, ty, reference) in schema {
-            let Some(expr) = expr else { continue };
-            let v = if let Expr::Instance(provider) = expr {
-                let id =
-                    commonfabric_core_ir::identity::Id::from_bytes(self.instances[*provider].id);
-                Datum::new(
-                    Value::Reference(commonfabric_core_exec::Reference::Handle(id)),
-                    self.labels.public(),
-                )
-            } else if reference {
-                self.row_argument(actor, index, expr)?
-            } else {
+            }
+            (
+                definition @ (TypeDef::Row { .. } | TypeDef::Record { .. }),
+                Shape::Record(names),
+                Expr::Record(values),
+            ) => {
+                let fields: Vec<_> = match definition {
+                    TypeDef::Row { fields } => fields
+                        .iter()
+                        .map(|(id, f)| (id.0, f.ty, f.optional))
+                        .collect(),
+                    TypeDef::Record { fields } => fields
+                        .iter()
+                        .map(|(&id, f)| (id, f.ty, f.optional))
+                        .collect(),
+                    _ => unreachable!(),
+                };
+                if fields.len() != names.len() {
+                    return Err("invalid event record schema".into());
+                }
+                let mut record = PlanTable::new();
+                for ((name, shape), (id, ty, optional)) in names.iter().zip(fields) {
+                    let Some(expr) = values.get(name) else {
+                        continue;
+                    };
+                    if optional && matches!(expr, Expr::Undefined) {
+                        continue;
+                    }
+                    let value = self.event_value(actor, index, ty, shape, expr)?;
+                    if !optional || !matches!(*value.value, Value::Undefined) {
+                        record.insert(id, value);
+                    }
+                }
+                Value::Record(record)
+            }
+            _ => {
                 let v = self.eval(actor, expr, &mut vec![])?;
                 if optional && v.is_null() {
-                    continue;
+                    return Ok(Datum::new(Value::Undefined, self.labels.public()));
                 }
-                value::input_datum(
+                return value::input_datum(
                     &self.instances[index].plan.verified(),
                     ty,
                     &v,
                     &self.labels.public(),
                     Some(shape),
-                )?
-            };
-            args.insert(id.0, v);
-        }
-        Ok(Datum::new(Value::Record(args), self.labels.public()))
+                );
+            }
+        };
+        Ok(Datum::new(value, self.labels.public()))
     }
 
     // A row's identity comes from a delivered export. A structural copy of
@@ -847,39 +888,32 @@ impl Runner<'_> {
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
         let mut edges = vec![];
-        if let Value::Record(fields) = &*arg.value
-            && let TypeDef::Row { fields: schema } =
-                &plan.types[plan.handlers[&handler].argument_row_type.0 as usize]
+        if commonfabric_core_exec::instances::visit_handles(
+            &plan,
+            plan.handlers[&handler].argument_row_type,
+            &arg,
+            &self.labels.public(),
+            &mut self.labels,
+            &mut |id, interface, label| edges.push((id, interface, label)),
+        )
+        .is_err()
         {
-            for (&field, v) in fields {
-                if let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) = *v.value
-                    && let TypeDef::Reference {
-                        kind: RefKind::Instance { interface },
-                    } = plan.types[schema[&FieldId(field)].ty.0 as usize]
-                {
-                    let Some(provider) = self.instances.iter().position(|i| i.id == *id.as_bytes())
-                    else {
-                        return Ok(refused(ReasonClass::NotFound));
-                    };
-                    if !role.can_read()
-                        || !plan.accepts_slot(interface, &self.instances[provider].plan.verified())
-                    {
-                        return Ok(refused(ReasonClass::NotFound));
-                    }
-                    edges.push((provider, interface));
-                }
-            }
+            return Ok(refused(ReasonClass::Invalid));
         }
-        for (provider, interface) in edges {
+        for (id, interface, label) in edges {
+            let Some(provider) = self.instances.iter().position(|i| i.id == *id.as_bytes()) else {
+                return Ok(refused(ReasonClass::NotFound));
+            };
+            if !role.can_read()
+                || !self.instances[index]
+                    .plan
+                    .verified()
+                    .accepts_slot(interface, &self.instances[provider].plan.verified())
+            {
+                return Ok(refused(ReasonClass::NotFound));
+            }
             if self
-                .project_instance(
-                    actor,
-                    index,
-                    &mut snap,
-                    provider,
-                    interface,
-                    arg.label.clone(),
-                )
+                .project_instance(actor, index, &mut snap, provider, interface, label)
                 .is_err()
             {
                 return Ok(refused(ReasonClass::NotFound));

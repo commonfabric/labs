@@ -216,14 +216,21 @@ impl Client {
     async fn resolve_instances(&mut self, entry: &Entry) -> Result<()> {
         if !entry.instances.is_empty() {
             let target = parse_lenient(&entry.target, None)?;
-            self.lookup(&at(
+            let base = at(
                 &target,
                 target.entity().ok_or("Missing entity")?.clone(),
                 vec![],
-            )?)
-            .await?;
-            for address in &entry.instances {
-                self.lookup(&parse_lenient(address, None)?).await?;
+            )?;
+            // A sender cannot resolve the target, and a committed receipt
+            // survives a revoked provider. Admission decides redelivery.
+            for address in std::iter::once(Ok(base))
+                .chain(entry.instances.iter().map(|s| parse_lenient(s, None)))
+            {
+                if let Err(error) = self.lookup(&address?).await
+                    && !crate::read::not_found(&*error)
+                {
+                    return Err(error);
+                }
             }
         }
         Ok(())

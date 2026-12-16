@@ -367,7 +367,12 @@ impl Live {
                         registry,
                     )
                 };
+                // A busy source gives no evidence of absence. Leave the event
+                // retryable under the same ID, without committing a refusal.
                 let mut prepared = match prepared {
+                    _ if !self.application.busy_sources.borrow().is_empty() => {
+                        Err(ReasonClass::Unavailable)
+                    }
                     Err(class @ (ReasonClass::Invalid | ReasonClass::NotFound)) => Err(class),
                     Err(class) => Ok((
                         EventOverlay::new(invocation(
@@ -885,7 +890,7 @@ impl Execution<'_> {
                         peer,
                         &mut host,
                         &verified,
-                        (edge.0, edge.1, argument.label.clone()),
+                        (edge.0, edge.1, &mut argument.label.clone()),
                         external.get(&edge.0).copied(),
                         &mut labels,
                     )

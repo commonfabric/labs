@@ -80,7 +80,8 @@ It uses the core's admission, handler, commit, and labeled read paths.
   event field, pass a pattern applied in this test, as in
   `ben.sends(loom.addPanel, { label: "Ideas", piece: note })` with
   `const note = Note({ title: "Ideas" })`. The runner checks the provider's
-  exports and the actor's read access.
+  exports and the actor's read access for each instance, including those
+  inside record and array literals.
 - `ada.sees(view, expected)` checks the fields you state. A list compares
   every row in order. Import `including` to require a subset in any order.
   Use a predicate such as `rows => rows.every(row => row.votes > 0)` for a

@@ -39,6 +39,12 @@ pub(crate) struct Target {
     pub export: Export,
 }
 
+pub(crate) fn not_found(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<Failure>()
+        .is_some_and(|f| f.0["status"] == "not-found")
+}
+
 impl Client {
     pub(crate) fn check_authority(&self, address: &Address) -> Result<()> {
         if address.authority() != &self.authority {
@@ -176,14 +182,34 @@ impl Client {
             address.entity().ok_or("Missing entity")?.clone(),
             vec![],
         )?;
-        let (base, instance, kind) = self.lookup(&instance_address).await?;
-        let Kind::Instance { plan, .. } = kind else {
-            return Err(usage("Expected instance").into());
+        let (base, instance, description) = match self.lookup(&instance_address).await {
+            Ok((base, instance, Kind::Instance { plan, .. })) => {
+                let description = self.interface(&base, instance).await?;
+                if description.plan_hash != plan {
+                    return Err(Failure(json!({"status":"plan-changed"})).into());
+                }
+                (base, instance, description)
+            }
+            Ok(_) => return Err(usage("Expected instance").into()),
+            // A sender can describe callable verbs on a known instance ID
+            // even when the server withholds address resolution.
+            Err(error) if verb && not_found(&*error) => {
+                let Some(Entity::Row(id)) = instance_address.entity() else {
+                    return Err(error);
+                };
+                let description = match self.interface(&instance_address, *id).await {
+                    Err(e)
+                        if e.downcast_ref::<Failure>()
+                            .is_some_and(|f| f.0["class"] == "not-found") =>
+                    {
+                        return Err(error);
+                    }
+                    result => result?,
+                };
+                (instance_address.clone(), *id, description)
+            }
+            Err(error) => return Err(error),
         };
-        let description = self.interface(&base, instance).await?;
-        if description.plan_hash != plan {
-            return Err(Failure(json!({"status":"plan-changed"})).into());
-        }
         let mut candidates = description
             .exports
             .iter()

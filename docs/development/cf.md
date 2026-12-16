@@ -311,7 +311,11 @@ which principal reads it.
   address on this deployment, a space address for its designated root, or
   a local `cfrow1:` ID or 64 hex digits. For example,
   `addPanel` takes a `piece` address for an instance that exports a title.
-  The caller must be able to read the piece. Other viewers need their own access to open it.
+  The caller must be able to read the piece. Other viewers need their own
+  access to open it. Across spaces, an export carries the source space's
+  reader restrictions. A handler that branches on a private export cannot
+  write the result to a public row. A sender can call an admitted verb
+  using its full instance ID even when the target cannot be resolved by name.
   Each call starts with the session defaults. Draft resets stay
   local to that call. The response includes `client_event_id` and `outcome_target`.
 
@@ -333,7 +337,9 @@ and retry once within the server's retry window.
   mean the server trimmed the record.
 - `replay ID` resends the journaled request to the same deployment within
   its retry window. Use this for a lost `save` or `create` reply too.
-  A new event ID would request a separate action.
+  A committed call can still return its receipt after you lose access to
+  an instance passed as an argument. A new event ID would request a separate
+  action.
 
 ## History
 

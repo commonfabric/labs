@@ -74,13 +74,22 @@ impl Live {
     // Never wait for another writer while holding this space. Keep successful
     // turns until publication so source membership cannot change at commit.
     fn source(&self, space: super::super::SpaceId) -> Option<std::cell::Ref<'_, Live>> {
-        let directory = self.application.directory.upgrade()?;
-        let mut sources = self.application.sources.borrow_mut();
-        if let std::collections::btree_map::Entry::Vacant(slot) = sources.entry(space) {
-            let mut turn = directory.available(space)?;
-            turn.slot.wake(&directory, space).ok()?;
-            slot.insert(turn);
-        }
+        let worker = &self.application;
+        worker.remote_dependencies.borrow_mut().insert(space);
+        let directory = worker.directory.upgrade()?;
+        let mut sources = worker.sources.borrow_mut();
+        let turn = match sources.entry(space) {
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let Some(turn) = directory.available(space) else {
+                    worker.busy_sources.borrow_mut().insert(space);
+                    return None;
+                };
+                slot.insert(turn)
+            }
+        };
+        turn.slot.wake(&directory, space).ok()?;
+        turn.slot.live.as_mut()?.application.homes = directory.homes.clone();
         drop(sources);
         std::cell::Ref::filter_map(self.application.sources.borrow(), |s| {
             s[&space].slot.live.as_deref()
@@ -93,7 +102,7 @@ impl Live {
         peer: &Peer,
         host: &mut Frame,
         reader: &commonfabric_core_exec::VerifiedPlan,
-        edge: (Id, InterfaceId, commonfabric_core_kernel::TimedLabel),
+        edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
         labels: &mut LabelDictionary,
     ) -> Option<()> {
@@ -109,6 +118,19 @@ impl Live {
             (self, handle)
         };
         let role = peer.access(live).filter(|role| role.can_read())?;
+        // SPACE-10 is implicit only inside the source. Guard availability
+        // before checking the instance, including absent optional exports.
+        let audience = if external.is_some() {
+            let readers = super::super::views::members_label(live);
+            if readers.confidentiality.iter().any(Vec::is_empty) {
+                return None;
+            }
+            let audience = labels.intern(readers).ok()?;
+            *label = labels.observe(label, &audience).ok()?;
+            audience
+        } else {
+            labels.public()
+        };
         let target = live.instance_plan(peer, *id.as_bytes(), None)?;
         // A public handle must never reveal a protected existence label.
         if target.existence != Default::default() {
@@ -136,7 +158,7 @@ impl Live {
         let site = crate::exec_core::composition::ReferenceSite {
             handle,
             interface,
-            label,
+            label: label.clone(),
             role,
         };
         frame
@@ -146,7 +168,7 @@ impl Live {
                 &pd,
                 &live.application.identity,
                 labels,
-                Some(&mut nested.labels),
+                Some((&mut nested.labels, audience)),
                 &mut host.world,
                 &host.session,
             )
@@ -189,20 +211,23 @@ impl Live {
         let mut targets = BTreeMap::new();
         for (key, row) in &current.world.rows {
             for (&field, v) in &row.fields {
-                let Value::Reference(Reference::Handle(id)) = *v.value else {
-                    continue;
-                };
                 let ty = installed.plan.relations[&key.relation].fields[&field].ty.ty;
-                if let TypeDef::Reference {
-                    kind: RefKind::Instance { interface },
-                } = installed.plan.types[ty.0 as usize]
-                {
-                    targets.entry(id).or_insert_with(Vec::new).push((
-                        key.clone(),
-                        field,
-                        interface,
-                    ));
-                }
+                commonfabric_core_exec::instances::visit_handles(
+                    &installed.plan,
+                    ty,
+                    v,
+                    &row.existence,
+                    &mut current.labels,
+                    &mut |id, interface, mark| {
+                        targets.entry(id).or_insert_with(Vec::new).push((
+                            key.clone(),
+                            field,
+                            interface,
+                            mark,
+                        ));
+                    },
+                )
+                .ok()?;
             }
         }
         if targets.is_empty() {
@@ -223,19 +248,14 @@ impl Live {
                 .ok()?;
             if let Some(address) = external {
                 current.dependencies.insert(address.space);
-                for (row, field, interface) in edges {
-                    let occurrence = &host.world.rows[&row];
-                    let mark = current
-                        .labels
-                        .join_ids(&occurrence.existence, &occurrence.fields[&field].label)
-                        .ok()?;
+                for (_, _, interface, mut mark) in edges {
                     if self
                         .project_handle(
                             peer,
                             &mut host,
                             &d.plan,
-                            (id, interface, mark.clone()),
-                            Some(address),
+                            (id, interface, &mut mark),
+                            external,
                             &mut current.labels,
                         )
                         .is_none()
@@ -257,12 +277,7 @@ impl Live {
                 continue;
             }
             let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
-                for (row, field, interface) in edges {
-                    let occurrence = &host.world.rows[&row];
-                    let mark = current
-                        .labels
-                        .join_ids(&occurrence.existence, &occurrence.fields[&field].label)
-                        .ok()?;
+                for (_, _, interface, mark) in edges {
                     let contract = d.plan.interface.requires.get(&interface)?;
                     for export in
                         std::iter::once(None).chain(contract.outputs.keys().copied().map(Some))
@@ -284,8 +299,12 @@ impl Live {
                     ),
                 );
             }
-            if edges.iter().all(|(_, _, interface)| {
-                d.plan
+            if edges.iter().all(|(row, field, interface, _)| {
+                matches!(
+                    *host.world.rows[row].fields[field].value,
+                    Value::Reference(Reference::Handle(_))
+                ) && d
+                    .plan
                     .interface
                     .requires
                     .get(interface)
@@ -306,7 +325,32 @@ impl Live {
             let frame = nested.frame(target.hash)?;
             current.labels = nested.labels;
             current.dependencies.extend(nested.dependencies);
-            for (row, field, interface) in edges {
+            for (row, field, interface, mark) in edges {
+                // Nested occurrences have no column of their own to bind.
+                if !matches!(
+                    *host.world.rows[&row].fields[&field].value,
+                    Value::Reference(Reference::Handle(_))
+                ) {
+                    let site = crate::exec_core::composition::ReferenceSite {
+                        handle: id,
+                        interface,
+                        label: mark,
+                        role: peer.access(self)?,
+                    };
+                    frame
+                        .project_reference(
+                            &d.plan,
+                            site,
+                            &pd,
+                            &self.application.identity,
+                            &mut current.labels,
+                            None,
+                            &mut host.world,
+                            &host.session,
+                        )
+                        .ok()?;
+                    continue;
+                }
                 let contract = d.plan.interface.requires.get(&interface)?;
                 let input = host.world.inputs.iter().find_map(|(i, (k, f))| {
                     if *k != row || *f != field {
@@ -321,11 +365,6 @@ impl Live {
                         }
                     })
                 });
-                let occurrence = &host.world.rows[&row];
-                let mark = current
-                    .labels
-                    .join_ids(&occurrence.existence, &occurrence.fields[&field].label)
-                    .ok()?;
                 let has_view = crate::http::root_view(&target.plan).is_some();
                 let flag = |b| commonfabric_core_exec::Datum::new(Value::Bool(b), mark.clone());
                 host.world
@@ -868,4 +907,55 @@ pub(super) fn capture(
         instance: captured.instance,
         bindings: captured.inputs,
     })
+}
+
+#[tokio::test]
+async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
+    use commonfabric_core_abi::space::{CreateResult, Genesis};
+    use commonfabric_core_identity::SigningKey;
+    let root = tempfile::tempdir().unwrap();
+    let directory = crate::directory::Directory::open(
+        root.path(),
+        CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let create = |seed| {
+        let key = SigningKey::from_seed(&[seed; 32]);
+        let id = key.did().digest();
+        let mut genesis = Genesis {
+            space_id: id,
+            first_owner: id,
+            root: None,
+            created_at_ms: 0,
+            signature: vec![],
+        };
+        genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        assert!(matches!(
+            directory.create(PrincipalId(id), &genesis).unwrap(),
+            CreateResult::Created { .. }
+        ));
+        id
+    };
+    let target = create(1);
+    let provider = create(2);
+    let mut turn = directory.shared.turn(target).await;
+    let held = directory.shared.turn(provider).await;
+    let live = turn.slot.live.as_mut().unwrap();
+    live.application.directory = Arc::downgrade(&directory.shared);
+    assert!(live.source(provider).is_none());
+    assert!(live.application.busy_sources.borrow().contains(&provider));
+    assert!(
+        live.application
+            .remote_dependencies
+            .borrow()
+            .contains(&provider)
+    );
+    drop(held);
+    assert_eq!(live.source(provider).unwrap().core.space_id(), provider);
+    assert!(directory.shared.available(provider).is_none());
+    live.application.sources.get_mut().clear();
+    assert!(directory.shared.available(provider).is_some());
 }

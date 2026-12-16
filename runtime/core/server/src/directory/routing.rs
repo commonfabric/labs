@@ -2,7 +2,7 @@
 //! queues preserve that order across sockets, including a principal's own event.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -529,26 +529,34 @@ impl Shared {
 
     // Register dependencies before releasing the source turns so no
     // membership change can fall between a baseline and its first delta.
-    fn finish_sources(&self, live: &mut Live) {
+    fn finish_sources(self: &Arc<Self>, live: &mut Live) {
         live.application.directory = Default::default();
-        let sources = std::mem::take(live.application.sources.get_mut());
-        if sources.is_empty() {
+        let _turns = std::mem::take(live.application.sources.get_mut());
+        let dependencies = std::mem::take(live.application.remote_dependencies.get_mut());
+        let busy = std::mem::take(live.application.busy_sources.get_mut());
+        if dependencies.is_empty() {
             return;
         }
+        let id = live.core.space_id();
+        let mut retry = BTreeSet::new();
         let mut watchers = self.watchers.lock().unwrap();
         for (&peer, sub) in &live.subscribers {
-            for &source in sources.keys() {
-                if sub.demands.values().any(|d| {
-                    d.application
-                        .as_ref()
-                        .is_some_and(|read| read.dependencies.contains(&source))
-                }) {
+            for read in sub.demands.values().filter_map(|d| d.application.as_ref()) {
+                for &source in read.dependencies.intersection(&dependencies) {
                     watchers
                         .entry(source)
                         .or_default()
-                        .insert((live.core.space_id(), peer), sub.peer.clone());
+                        .insert((id, peer), sub.peer.clone());
+                    if busy.contains(&source) {
+                        retry.insert(source);
+                    }
                 }
             }
+        }
+        drop(watchers);
+        // A contended baseline may have missed the last source commit.
+        for source in retry {
+            self.refresh_sources(id, source, dependencies.clone());
         }
     }
 
@@ -569,34 +577,50 @@ impl Shared {
                 .collect::<std::collections::BTreeSet<_>>()
         };
         for id in targets {
-            let directory = self.clone();
-            self.tasks.spawn(async move {
-                // The committing turn can still hold its own writer.
-                drop(directory.turn(home).await);
-                let mut turn = directory.turn(id).await;
-                let permit = tokio::select! {
-                    _ = directory.stop.cancelled() => return,
-                    permit = directory.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
-                };
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    if turn.slot.live.is_some()
-                        && let Err(e) = turn
-                            .slot
-                            .update(|mut live| {
-                                live.application.directory = Arc::downgrade(&directory);
-                                let mut live = live.refresh_home(home, &directory.policy)?;
-                                directory.finish_sources(&mut live);
-                                Ok(live)
-                            })
-                    {
-                        eprintln!("Home refresh failed: {e}");
-                    }
-                })
-                .await
-                .ok();
-            });
+            self.refresh_sources(id, home, BTreeSet::new());
         }
+    }
+
+    // Acquire all known writers in space order before refreshing. Additional
+    // sources discovered during projection still use nonblocking acquisition.
+    fn refresh_sources(
+        self: &Arc<Self>,
+        id: SpaceId,
+        home: SpaceId,
+        mut spaces: BTreeSet<SpaceId>,
+    ) {
+        let directory = self.clone();
+        self.tasks.spawn(async move {
+            spaces.extend([id, home]);
+            let mut turns = BTreeMap::new();
+            for space in spaces {
+                let turn = tokio::select! {
+                    _ = directory.stop.cancelled() => return,
+                    turn = directory.turn(space) => turn,
+                };
+                turns.insert(space, turn);
+            }
+            let mut turn = turns.remove(&id).expect("target turn");
+            let permit = tokio::select! {
+                _ = directory.stop.cancelled() => return,
+                permit = directory.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
+            };
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if turn.slot.live.is_some()
+                    && let Err(e) = turn.slot.update(|mut live| {
+                        live.application.directory = Arc::downgrade(&directory);
+                        live.application.homes = directory.homes.clone();
+                        *live.application.sources.get_mut() = turns;
+                        let mut live = live.refresh_home(home, &directory.policy)?;
+                        directory.finish_sources(&mut live);
+                        Ok(live)
+                    })
+                {
+                    eprintln!("Home refresh failed: {e}");
+                }
+            }).await.ok();
+        });
     }
 
     // The dispatcher holds the writer during network attempts. Local
@@ -1650,6 +1674,8 @@ impl Live {
                             positions: demand.positions(self.positions_for(&peer, demand.branch)),
                             delta,
                         });
+                        true
+                    } else if demand.application.as_ref().is_some_and(|r| r.deferred) {
                         true
                     } else {
                         ended.push((sub, demand.request));

@@ -31,7 +31,7 @@ impl Frame {
         provider: &Declaration,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
-        source_labels: Option<&mut LabelDictionary>,
+        source_labels: Option<(&mut LabelDictionary, TimedLabel)>,
         world: &mut World,
         session: &Session,
     ) -> HostResult<()> {
@@ -68,11 +68,14 @@ impl Frame {
                     return Err("Mismatched export".into());
                 }
                 let name = String::from_utf16(&output.name.current.to_utf16())?;
-                if let Some(source) = source_labels.as_deref_mut() {
+                if let Some((source, audience)) = source_labels.as_mut() {
                     self.export(provider, identity, source, &name, &mut counters)
                         .ok()
                         .and_then(|p| {
-                            commonfabric_core_exec::across::transfer(&p.datum, source, labels).ok()
+                            commonfabric_core_exec::across::transfer_observing(
+                                &p.datum, source, labels, audience,
+                            )
+                            .ok()
                         })
                 } else {
                     self.export(provider, identity, labels, &name, &mut counters)
@@ -80,7 +83,7 @@ impl Frame {
                         .map(|p| p.datum)
                 }
             } else {
-                Some(Datum::new(Value::Undefined, labels.public()))
+                Some(Datum::new(Value::Undefined, label.clone()))
             };
             projected.push((slot, value));
         }

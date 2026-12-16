@@ -31,6 +31,7 @@ pub(crate) struct Read {
     recipient: Recipient,
     pub positions: Positions,
     pub(in crate::directory) unchanged: bool,
+    pub(in crate::directory) deferred: bool,
     pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
 }
 
@@ -208,6 +209,7 @@ impl Read {
             }),
             positions: Positions::default(),
             unchanged: false,
+            deferred: false,
             dependencies: Default::default(),
         })
     }
@@ -228,6 +230,20 @@ impl Read {
             .filter(|p| p.hash == self.hash)
     }
 
+    // Keep the previous delivery until the directory holds all source turns.
+    fn defer(
+        &mut self,
+        live: &Live,
+        delta: bool,
+        dependencies: &std::collections::BTreeSet<[u8; 32]>,
+    ) -> bool {
+        self.deferred = delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow());
+        if self.deferred {
+            self.dependencies.extend(dependencies);
+        }
+        self.deferred
+    }
+
     pub fn release(
         &mut self,
         live: &Live,
@@ -237,19 +253,20 @@ impl Read {
         tables: &mut Dictionaries,
         delta: bool,
     ) -> Option<Vec<u8>> {
+        self.deferred = false;
         // The first release shares the subscription's authenticated turn.
         // Every subsequent release reopens the branch under live authority.
         let mut installed = match self.initial.take() {
             Some(plan) => *plan,
             None => self.current(live, peer, demand.branch)?,
         };
-        if let Some(browser) = &mut self.browser {
+        if self.browser.is_some() {
             installed.ui = Some(super::Ui::load(
                 live.core.store(),
                 &installed.plan,
                 self.instance,
             )?);
-            browser.attach(
+            self.browser.as_mut()?.attach(
                 live,
                 peer,
                 demand.branch.unwrap_or(0),
@@ -257,9 +274,12 @@ impl Read {
                 self.hash,
             );
             let projection = live.projection(peer, self.instance, &installed, true)?;
-            self.positions = projection.positions;
-            self.dependencies.clone_from(&projection.dependencies);
-            let bytes = browser.release(
+            if self.defer(live, delta, &projection.dependencies) {
+                return None;
+            }
+            let positions = projection.positions;
+            let mut dependencies = projection.dependencies.clone();
+            let bytes = self.browser.as_mut()?.release(
                 live,
                 peer,
                 demand,
@@ -268,10 +288,16 @@ impl Read {
                 &mut self.recipient,
                 &installed,
                 projection,
-                &mut self.dependencies,
+                &mut dependencies,
                 delta,
-            )?;
-            return Some(bytes);
+            );
+            if bytes.is_none() {
+                self.defer(live, delta, &dependencies);
+                return None;
+            }
+            self.positions = positions;
+            self.dependencies = dependencies;
+            return bytes;
         }
         if self.delivery.is_none() {
             self.sponsor(live, &installed, crate::lifecycle::now() as i64)?;
@@ -314,6 +340,9 @@ impl Read {
             installed.plan.queries[&installed.plan.views[&self.slot].query].row_set_mode
                 == commonfabric_core_ir::plan::RowSetMode::Skip,
         )?;
+        if self.defer(live, delta, &dependencies) {
+            return None;
+        }
         let (caller, display) = policy.session(&session, 0, &labels).ok()?;
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
