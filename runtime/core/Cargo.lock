@@ -788,6 +788,7 @@ dependencies = [
  "harness-loop",
  "harness-model",
  "harness-records",
+ "harness-sandbox",
  "harness-store",
  "rusqlite",
  "rustix",
@@ -868,6 +869,21 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "harness-sandbox"
+version = "0.0.0"
+dependencies = [
+ "commonfabric-core-kernel",
+ "harness-loop",
+ "harness-records",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
 ]
 
 [[package]]
@@ -2510,6 +2526,7 @@ dependencies = [
  "deranged",
  "num-conv",
  "powerfmt",
+ "serde_core",
  "time-core",
  "time-macros",
 ]

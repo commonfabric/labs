@@ -525,6 +525,9 @@ impl Run {
                 () = &mut over => break,
             }
         }
+        if !canceled && provider.owns_processes() {
+            cancel.await;
+        }
         // A call that is still pending has no outcome yet.
         answered?
             .ok()

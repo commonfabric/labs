@@ -18,7 +18,7 @@ use crate::configuration::DestinationLabels;
 
 /// The providers built into the binary, by the name a profile's entry
 /// states, which the capability description lists (RUN-2).
-pub(crate) const BUILT_IN_PROVIDERS: &[&str] = &[];
+pub(crate) const BUILT_IN_PROVIDERS: &[&str] = &["sandbox"];
 
 /// The named profiles of the configuration (AGENT-44).
 pub(crate) struct NamedProfiles(pub(crate) BTreeMap<ProfileName, Profile>);
@@ -39,12 +39,23 @@ impl Destinations for LabeledDestinations {
 }
 
 /// Makes the provider of a profile's entry.
-pub(crate) struct ConfiguredProviders;
+pub(crate) struct ConfiguredProviders(pub(crate) std::path::PathBuf);
 
 impl Providers for ConfiguredProviders {
+    fn validate(&self, entry: &ProviderEntry) -> Result<(), Fault> {
+        if matches!(&entry.source, ProviderSource::BuiltIn { provider, .. } if provider == "sandbox")
+        {
+            harness_sandbox::Sandbox::new(entry, &self.0)?;
+        }
+        Ok(())
+    }
+
     fn provider(&self, entry: &ProviderEntry) -> Result<Arc<dyn Provider>, Fault> {
         match &entry.source {
             ProviderSource::ToolEndpoint(_) => Ok(Arc::new(ExternalTools::new(entry)?)),
+            ProviderSource::BuiltIn { provider, .. } if provider == "sandbox" => {
+                Ok(Arc::new(harness_sandbox::Sandbox::new(entry, &self.0)?))
+            }
             ProviderSource::BuiltIn { provider, .. } => {
                 let shown: String = provider.chars().take(80).collect();
                 Err(Fault {

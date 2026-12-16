@@ -24,6 +24,7 @@ harness-external-tools = { path = "../external-tools" }
 harness-loop = { path = "../loop" }
 harness-model = { path = "../model" }
 harness-records = { path = "../records" }
+harness-sandbox = { path = "../sandbox" }
 harness-store = { path = "../store" }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }

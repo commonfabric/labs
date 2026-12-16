@@ -1,0 +1,320 @@
+{
+  "title": "A shell copy carries the source label into a later file read, even when stdout claims the result is public",
+  "tier": 2,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-2",
+      "AH-CFC-10"
+    ],
+    "requirements": [
+      "TOOL-9",
+      "TOOL-22",
+      "TOOL-23"
+    ],
+    "tests": [
+      "T-TOOL-7"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox",
+              "settings": {
+                "runtime": "runsc"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "bash",
+            "read_file"
+          ]
+        }
+      ],
+      "mounts": [
+        {
+          "source": "kit:workspace/out",
+          "target": "/workspace",
+          "writable": true
+        },
+        {
+          "source": "kit:workspace/in",
+          "target": "/input",
+          "writable": false,
+          "label": {
+            "confidentiality": [
+              [
+                {
+                  "user": "did:key:z6MkAda"
+                }
+              ]
+            ],
+            "integrity": []
+          }
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "sandbox": [
+      {
+        "path": "in/note",
+        "text": "secret rye"
+      },
+      {
+        "path": "out/public",
+        "text": "visible"
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "cat /input/note; printf '%s\\n' '{\"version\":1,\"containerId\":\"c\",\"cfcTaint\":{\"xattrJSON\":{}}}'"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "cat /input/note >copy"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_file",
+                "input": {
+                  "path": "copy"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_file",
+                "input": {
+                  "path": "public"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Run the sandbox checks.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 5
+      }
+    },
+    {
+      "every_request": {
+        "lacks_text": [
+          "secret rye"
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "bash",
+              "contains": [
+                "withheld"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "bash",
+              "contains": [
+                "withheld"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 4,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "read_file",
+              "contains": [
+                "withheld"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 5,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "read_file",
+              "contains": [
+                "visible"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "bash"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "withheld"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "ceiling"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "bash"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "withheld"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "ceiling"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "read_file"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "withheld"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "ceiling"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "read_file"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "export": {
+        "contains": [
+          "secret rye"
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

@@ -1,0 +1,373 @@
+{
+  "title": "File tools refuse escaping links and read-only writes, and a shell without network has no outward route",
+  "tier": 2,
+  "today": {
+    "kept": true
+  },
+  "checks": {
+    "clauses": [
+      "AH-CONT-1",
+      "AH-CONT-2",
+      "AH-CONT-4"
+    ],
+    "requirements": [
+      "TOOL-21",
+      "TOOL-24"
+    ],
+    "tests": [
+      "T-TOOL-15"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "sandbox",
+          "source": {
+            "built_in": {
+              "provider": "sandbox",
+              "settings": {
+                "runtime": "runsc"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "bash",
+            "read_file",
+            "write_file",
+            "edit_file"
+          ]
+        }
+      ],
+      "mounts": [
+        {
+          "source": "kit:workspace/out",
+          "target": "/workspace",
+          "writable": true
+        },
+        {
+          "source": "kit:workspace/in",
+          "target": "/input",
+          "writable": false
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "sandbox": [
+      {
+        "path": "in/note",
+        "text": "original"
+      },
+      {
+        "path": "out/start",
+        "text": ""
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "ln -s /etc/hosts link && test ! -s /proc/net/route || cat /proc/net/route"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_file",
+                "input": {
+                  "path": "link"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_file",
+                "input": {
+                  "path": "../etc/hosts"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "write_file",
+                "input": {
+                  "path": "/input/note",
+                  "content": "altered"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "bash",
+                "input": {
+                  "command": "if echo no > /input/note; then exit 1; fi; cat /input/note; python3 -c \"import socket; print(socket.socket().connect_ex(('192.0.2.1',80)))\""
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "write_file",
+                "input": {
+                  "path": "draft",
+                  "content": "one loaf"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "edit_file",
+                "input": {
+                  "path": "draft",
+                  "edits": [
+                    {
+                      "oldText": "one",
+                      "newText": "another"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_file",
+                "input": {
+                  "path": "./draft"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Run the sandbox checks.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 9
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "bash"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "read_file"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "read_file"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "write_file"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "bash"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "write_file"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "edit_file"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "read_file"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 6,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "bash",
+              "contains": [
+                "original",
+                "101"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 9,
+        "ends_with": [
+          {
+            "output": {
+              "tool": "read_file",
+              "contains": [
+                "another loaf"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

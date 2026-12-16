@@ -895,6 +895,7 @@ pub fn run_world_with(
 
     let url = gateway.url();
     let started = driver.start(&Setup {
+        tier: scenario.tier,
         profile: &profile,
         profiles: &profiles,
         gateway: url.trim_end_matches('/'),

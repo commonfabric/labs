@@ -201,3 +201,52 @@ cargo build -p harness-binary -p harness-kit
 HARNESS_KIT_DUMP=dump target/debug/harness-kit run \
   --binary target/debug/cf-harness finish-ends-the-turn-with-its-message
 ```
+
+## Sandbox
+
+A sandbox entry in `providers` names its runtime, even if the entry is optional.
+For example, this entry offers all five tools.
+
+```json
+{
+  "name": "sandbox",
+  "source": {
+    "built_in": {
+      "provider": "sandbox",
+      "settings": { "runtime": "runsc" }
+    }
+  },
+  "trust": "mediator",
+  "required": true,
+  "tools": ["bash", "read_file", "write_file", "edit_file", "view_image"]
+}
+```
+
+The profile supplies the mounts, working directory and network posture.
+`settings.hidden` can list absolute paths under the mounts. A hidden directory
+and the work root are omitted from the guest's directory listings. Their parents
+expose only the existing regular files and directories, with no creation of
+siblings there. Use a separate writable directory for new files.
+
+The harness uses the CFC fork of `runsc` and the kitchen-sink image. On Linux
+the store is `~/.local/share/runsc-cfc`. On Apple silicon the shim runs commands
+in the VM at `CFC_VM_HOME`, which defaults to
+`~/Library/Application Support/cfc-vm`. The operator can set
+`CF_HARNESS_RUNSC_BINARY`, `CF_HARNESS_SANDBOX_ROOTFS` and
+`CF_HARNESS_RUNSC_CFC_POLICY` to absolute paths. File tools use Python 3 inside
+the guest. The shell runs `/bin/sh`.
+
+With network posture `none` a command has its own loopback. Under `constrained`
+Linux uses pasta to forward only the named loopback destinations, each written
+as `127.0.0.1:PORT`. The macOS VM cannot isolate forwarded ports from its
+general network and refuses that posture. A general network requires the open
+internet destination. Named terminals are available under `observe` and
+`disabled` without pasta. Each keeps its own directory and ends when the
+provider closes.
+
+Descriptor 3 carries the conversation label and evidence. The shell can access
+every mount, so its initial confidentiality includes every mount's label, even
+for commands that leave those files untouched. A file tool takes the label of
+the mount it walks. The runtime tracks further reads and writes and reports the
+resulting label on descriptor 4. An enforcing session withholds an outcome with
+no readable record.

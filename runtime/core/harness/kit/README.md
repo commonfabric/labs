@@ -354,7 +354,15 @@ every file of an export is checked against the committed schemas
 (`src/schema.rs`), and one outside its schema fails the run (T-RUN-8).
 
 A scenario whose profile names a built-in provider that `describe` does not list
-is `unsupported`. Today that is each scenario with the provider `sandbox`.
+is `unsupported`. The binary lists `sandbox`. The first tier checks its tool
+descriptors and refusals with an executable that always fails if called. The
+second tier uses the [installed driver](../cf-harness/README.md#sandbox) and
+passes the runtime paths to the harness. Run it with
+`harness-kit run --binary PATH --tier 2`. A missing installation fails this run.
+
+A record expectation can name `children/*/events.jsonl` to check an event in a
+child's export without knowing its session identifier. The parent's event stream
+contains the outcome of delegation.
 
 `Connection`, `prepare`, and `command` of the same file are public: the tests of
 `harness-binary` use them for what one session on one connection cannot show.

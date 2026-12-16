@@ -3,12 +3,12 @@
 
 use std::{
     collections::BTreeSet,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 use harness_records::{
     Boundary, CallId, Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode,
-    EventBody, Failure, HandleSource, Limits, LoopClass, ModelView, ParentRef, Profile,
+    EventBody, Failure, HandleSource, Limits, LoopClass, ModelView, Mount, ParentRef, Profile,
     ProfileChoice, ProfileName, ProfileOwed, PromptPart, PromptRole, RunOutcome, SessionId,
     SnapshotProfile, Span, Subject, ToolDescriptor, ToolOutcome, Verdict,
     event::{ChildCompleted, ChildStarted},
@@ -125,10 +125,13 @@ fn wider<S, T>(child: &Profile<S>, parent: &Profile<T>) -> Option<&'static str> 
     // Each of the child's mounts is a part of one of its parent's, and is
     // writable only where that one is.
     let mounted = child.mounts.iter().all(|mount| {
-        parent
-            .mounts
-            .iter()
-            .any(|held| inside(&mount.source, &held.source) && (held.writable || !mount.writable))
+        parent.mounts.iter().any(|held| {
+            inside(&mount.source, &held.source)
+                && (held.writable || !mount.writable)
+                && held.label.as_ref().is_none_or(|label| {
+                    labels::within(label, &mount.label.clone().unwrap_or_default())
+                })
+        })
     });
     if !mounted {
         return Some("mounts");
@@ -137,6 +140,30 @@ fn wider<S, T>(child: &Profile<S>, parent: &Profile<T>) -> Option<&'static str> 
         return Some("enforcement");
     }
     None
+}
+
+/// The directory on the host that `directory`, a path of the sandbox,
+/// resolves to: the source of the mount it is in, with the rest of the path.
+/// A profile with no mount has no sandbox to resolve in, and its working
+/// directory is the host's.
+pub fn workspace(mounts: &[Mount], directory: &str) -> String {
+    mounts
+        .iter()
+        .filter_map(|mount| {
+            let rest = Path::new(directory).strip_prefix(&mount.target).ok()?;
+            Some((mount.target.len(), Path::new(&mount.source).join(rest)))
+        })
+        .max_by_key(|(length, _)| *length)
+        .map_or_else(
+            || directory.to_owned(),
+            // Joining an empty rest adds a separator to the end.
+            |(_, path)| {
+                path.components()
+                    .collect::<PathBuf>()
+                    .to_string_lossy()
+                    .into_owned()
+            },
+        )
 }
 
 /// Whether `path` is `root` or below it, read as it is written. A path
@@ -170,7 +197,20 @@ fn inside_mounts<S>(profile: &Profile<S>) -> bool {
 pub(crate) fn check_profiles(
     resolve: &dyn Fn(&ProfileName) -> Option<Profile>,
     profile: &Profile,
+    providers: &dyn crate::Providers,
 ) -> Result<(), Failure> {
+    let validate = |profile: &Profile, prefix: &str| {
+        for (index, entry) in profile.providers.iter().enumerate() {
+            if let Err(fault) = providers.validate(entry) {
+                return Err(Failure {
+                    field: Some(format!("{prefix}providers.{index}").into()),
+                    ..fault.into()
+                });
+            }
+        }
+        Ok(())
+    };
+    validate(profile, "")?;
     if !inside_mounts(profile) {
         return Err(failure::configuration_at(
             "working_directory",
@@ -180,7 +220,8 @@ pub(crate) fn check_profiles(
     let mut seen = BTreeSet::new();
     let mut next = Vec::new();
     check_children(resolve, profile, &mut seen, &mut next)?;
-    while let Some(parent) = next.pop() {
+    while let Some((name, parent)) = next.pop() {
+        validate(&parent, &format!("child_profiles.{name}."))?;
         check_children(resolve, &parent, &mut seen, &mut next)?;
     }
     Ok(())
@@ -192,7 +233,7 @@ fn check_children(
     resolve: &dyn Fn(&ProfileName) -> Option<Profile>,
     parent: &Profile,
     seen: &mut BTreeSet<ProfileName>,
-    next: &mut Vec<Profile>,
+    next: &mut Vec<(ProfileName, Profile)>,
 ) -> Result<(), Failure> {
     for name in &parent.child_profiles {
         let Some(child) = resolve(name) else {
@@ -217,7 +258,7 @@ fn check_children(
             ));
         }
         if seen.insert(name.clone()) {
-            next.push(child);
+            next.push((name.clone(), child));
         }
     }
     Ok(())
@@ -370,7 +411,7 @@ impl Run {
                     credential_owner: Some(self.live.snapshot.credential.owner.clone()),
                     attribution: self.live.snapshot.attribution.clone(),
                     caller: None,
-                    workspace: self.live.snapshot.workspace.clone(),
+                    workspace: workspace(&child.mounts, &child.working_directory),
                     salt: Some(digest_bytes(&salt)),
                 };
                 let parent = self.parent_ref(prepared);

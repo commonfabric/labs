@@ -100,6 +100,7 @@ fn failed(what: impl std::fmt::Display) -> DriverError {
 /// The places of one run's harness.
 #[derive(Clone, Debug)]
 pub struct Place {
+    real_sandbox: bool,
     home: PathBuf,
     exports: PathBuf,
 }
@@ -179,6 +180,7 @@ pub fn placed(profile: &Profile, workspace: &Path) -> Profile {
 /// scripted gateway, the kit's surface, and what a connection may do, and for a gateway that takes a sign-in, the credential file.
 pub fn prepare(setup: &Setup<'_>) -> std::io::Result<Place> {
     let place = Place {
+        real_sandbox: setup.tier == crate::scenario::Tier::Second,
         home: setup.state.join("home"),
         exports: setup.state.join("exports"),
     };
@@ -278,8 +280,8 @@ pub fn configuration(setup: &Setup<'_>, place: &Place) -> Value {
     })
 }
 
-/// A command of the binary over the home of `place`, with no setting of the
-/// developer's.
+/// A command of the binary over the home of `place`. Only the second
+/// tier inherits the operator's sandbox paths.
 pub fn command(path: &Path, place: &Place, name: &str) -> Command {
     let mut command = Command::new(path);
     command
@@ -291,6 +293,30 @@ pub fn command(path: &Path, place: &Place, name: &str) -> Command {
         // The harness and everything it starts are one group of processes,
         // by which the kit finds what a run left.
         .process_group(0);
+    if place.real_sandbox {
+        for key in [
+            "HOME",
+            "PATH",
+            "CFC_VM_HOME",
+            "CF_HARNESS_RUNSC_BINARY",
+            "CF_HARNESS_SANDBOX_ROOTFS",
+            "CF_HARNESS_RUNSC_CFC_POLICY",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    } else {
+        // Tier one checks descriptors and refusals. A call that reaches
+        // the driver must fail, even on a machine with runsc installed.
+        command
+            .env("CF_HARNESS_RUNSC_BINARY", "/usr/bin/false")
+            .env("CF_HARNESS_SANDBOX_ROOTFS", &place.exports)
+            .env(
+                "CF_HARNESS_RUNSC_CFC_POLICY",
+                place.home.join("configuration.json"),
+            );
+    }
     if let Some(directory) = std::env::var_os("TMPDIR") {
         command.env("TMPDIR", directory);
     }

@@ -31,6 +31,7 @@ mod session;
 pub mod signal;
 mod usage;
 
+pub use child::workspace;
 #[cfg(feature = "faults")]
 pub use config::Defect;
 pub use config::{Capture, Destinations, Notices, Options, Profiles, Setup, Surfaces};

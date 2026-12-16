@@ -20,7 +20,7 @@ use harness_kit::{
     gateway::{Gateway, Script},
     http::{Address, Bind},
     names::NameTable,
-    scenario::{Part, kit_base_profile, merge},
+    scenario::{Part, Tier, kit_base_profile, merge},
     temp::TempDir,
     wire::WireFormat,
 };
@@ -88,7 +88,11 @@ impl World {
     /// A world whose gateway serves `steps`. `change` is a merge patch of
     /// the kit's base profile.
     pub fn new(steps: Vec<Value>, change: Value) -> Self {
-        Self::with(steps, change, None)
+        Self::with(steps, change, None, Tier::First)
+    }
+
+    pub fn sandbox(steps: Vec<Value>, change: Value) -> Self {
+        Self::with(steps, change, None, Tier::Second)
     }
 
     pub fn with_bakery(steps: Vec<Value>) -> Self {
@@ -98,13 +102,14 @@ impl World {
     /// A world whose endpoint holds each response for `delay` milliseconds.
     pub fn with_endpoint(steps: Vec<Value>, script: EndpointScript, delay: u64) -> Self {
         let delay = std::time::Duration::from_millis(delay);
-        Self::with(steps, json!({}), Some((script, delay)))
+        Self::with(steps, json!({}), Some((script, delay)), Tier::First)
     }
 
     fn with(
         steps: Vec<Value>,
         change: Value,
         endpoint: Option<(EndpointScript, std::time::Duration)>,
+        tier: Tier,
     ) -> Self {
         let script: Script =
             serde_json::from_value(json!({ "format": "responses", "steps": steps })).unwrap();
@@ -133,6 +138,7 @@ impl World {
         let profile = binary::placed(&serde_json::from_value(profile).unwrap(), &workspace);
         let url = gateway.url();
         let place = binary::prepare(&Setup {
+            tier,
             profile: &profile,
             profiles: &Default::default(),
             gateway: url.trim_end_matches('/'),
