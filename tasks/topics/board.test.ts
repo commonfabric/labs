@@ -2,7 +2,7 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { assemble, load, refresh, rowsOf, save } from "./board.ts";
+import { assemble, load, readWindows, refresh, rowsOf, save } from "./board.ts";
 import { changes, record } from "./follow.ts";
 import { searchTopics, topicRecord } from "./mirror.ts";
 import { checkIndexedText, find, split } from "./write.ts";
@@ -71,6 +71,39 @@ describe("Topics board", () => {
       address: first,
       value: "one",
     }]);
+  });
+  it("advances the query by live row count and stops on an empty page", async () => {
+    const field = { 0: "example" };
+    const page = (addresses: string[]) => ({
+      generation: 1,
+      status: "first",
+      edits: [
+        { op: "place", address: first, at: 0 },
+        {
+          op: "update",
+          address: first,
+          fields: {
+            42: addresses.map((address) => ({ 0: address, 1: field })),
+          },
+        },
+      ],
+    });
+    const parameters: string[] = [];
+    const pages = [page([first, second]), page([])];
+    const result = await readWindows((params) => {
+      parameters.push(params);
+      return Promise.resolve(pages.shift());
+    });
+    expect(parameters).toEqual([
+      "01000000030000000000000000",
+      "01000000030000000000000040",
+    ]);
+    expect(result).toEqual([{ address: first, value: field }, {
+      address: second,
+      value: field,
+    }]);
+    await expect(readWindows(() => Promise.resolve(page([first])))).rejects
+      .toThrow(/twice/);
   });
   it("rejects incomplete windows and missing parents", () => {
     expect(() =>

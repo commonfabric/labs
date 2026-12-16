@@ -18,7 +18,7 @@ export const discussion =
         }],
       }),
       ben.sees(board.revision, 1),
-      ben.sees(board.threads, [{
+      ben.sees(board.topics, [{
         author: "Ada",
         title: "Lunch",
         number: 1,

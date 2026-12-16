@@ -8,11 +8,11 @@ import { resolve } from "@std/path/resolve";
 import { z } from "zod";
 
 import { sha256 } from "@commonfabric/content-hash";
+import { FrameWriter } from "@commonfabric/row-client/protocol";
 
 import { discussion, type Topic } from "./mirror.ts";
 
 const launcher = fromFileUrl(new URL("../../bin/cf", import.meta.url));
-const pageSize = 512;
 const row = z.string().regex(/^cf:\/\/[^/]+\/[^/]+\/cfrow1:[a-f0-9]{64}$/);
 const page = z.object({
   status: z.literal("first"),
@@ -123,31 +123,41 @@ export function rowsOf(data: z.infer<typeof page>) {
   }));
 }
 
-async function read(board: Board, view: string) {
+// cf read accepts a positional literal list in --parameters. The board
+// queries each take a single numeric offset into the live rows.
+function offset(start: number) {
+  const writer = new FrameWriter("payload");
+  writer.u32(1);
+  writer.u8(3);
+  writer.f64(start);
+  return writer.finish().toHex();
+}
+
+const windowRows = z.array(
+  z.object({ 0: row, 1: z.record(z.string(), z.unknown()) }),
+);
+
+/** Reads consecutive windows of live rows up to the first empty result. */
+export async function readWindows(
+  fetchPage: (parameters: string) => Promise<unknown>,
+) {
   const rows = [];
   const seen = new Set<string>();
-  let cursor: string | undefined;
   for (;;) {
-    const data = page.parse(
-      await cf(
-        board,
-        "read",
-        board.address + "/" + view,
-        "--count",
-        String(pageSize),
-        ...cursor ? ["--after", cursor] : [],
-      ),
-    );
-    const batch = rowsOf(data);
-    for (const item of batch) {
-      if (seen.has(item.address)) {
+    const data = page.parse(await fetchPage(offset(rows.length)));
+    const result = rowsOf(data);
+    if (result.length !== 1) {
+      throw new Error("Expected one Topics query result.");
+    }
+    const batch = windowRows.parse(result[0].value);
+    if (!batch.length) return rows;
+    for (const { 0: address, 1: value } of batch) {
+      if (seen.has(address)) {
         throw new Error("A row occurred twice while paging the Topics board.");
       }
-      seen.add(item.address);
-      rows.push(item);
+      seen.add(address);
+      rows.push({ address, value });
     }
-    if (batch.length < pageSize) return rows;
-    cursor = batch[batch.length - 1].address.slice(-64);
   }
 }
 
@@ -184,7 +194,17 @@ async function discussions(board: Board) {
   // Bound the work in flight while reading a large board.
   const views = [];
   for (const view of ["threads", "replies", "links", "mentions"]) {
-    views.push(await read(board, view));
+    views.push(
+      await readWindows((parameters) =>
+        cf(
+          board,
+          "read",
+          board.address + "/" + view,
+          "--parameters",
+          parameters,
+        )
+      ),
+    );
   }
   return assemble(views);
 }

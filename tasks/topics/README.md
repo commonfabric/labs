@@ -22,12 +22,15 @@ task, `--identity FILE` overrides the configured key file.
 ## Reading a discussion
 
 Each shared edit increments the board revision, including edits through the
-browser. The client compares revisions across all pages before publishing a new
-copy. A concurrent edit can interrupt a sync. Run sync again if this happens.
-Follow subscribes to the revision using `cf follow` and compares live row
-addresses with the saved discussions. Each follow reports net changes between
-observations. A comment posted and retracted between observations leaves no live
-row.
+browser. Each discussion query accepts a numeric offset into its live rows. It
+selects up to 512 rows before constructing their result records, keeping the
+intermediate projection within the runtime budget. The client advances by the
+returned row count until the first empty page and compares revisions before
+publishing a new copy. A concurrent edit can interrupt a sync. Run sync again if
+this happens. Follow subscribes to the revision using `cf follow` and compares
+live row addresses with the saved discussions. Each follow reports net changes
+between observations. A comment posted and retracted between observations leaves
+no live row.
 
 The local copy is under `commonfabric/topics` in `$XDG_CACHE_HOME` or
 `~/.cache`, scoped to the server, deployment pin, instance and signer.

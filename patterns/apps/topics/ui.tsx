@@ -410,40 +410,61 @@ export const Topics = pattern((state: PatternState<Board>) => {
     })),
     // A single subscription can wake clients for edits anywhere on the board.
     revision: state.revision ?? 0,
-    threads: state.topics.map((row) => ({
-      activity: row.lastActivityAt,
-      author: row.filed.by.name,
-      body: row.continuation.length === 0
-        ? row.body
-        : row.body.slice(0, row.body.length - row.continuation.join("").length),
-      continuation: row.continuation,
-      filed: row.filed.at,
-      number: row.number,
-      title: row.title,
-    })),
-    replies: state.comments.filter((row) => row.retracted === undefined).map((
-      row,
-    ) => ({
-      author: row.posted.by.name,
-      continuation: row.continuation,
-      posted: row.posted.at,
-      text: row.text,
-      topic: row.topic,
-    })),
-    links: state.links.filter((row) => row.retracted === undefined).map((
-      row,
-    ) => ({
-      author: row.posted.by.name,
-      caption: row.caption,
-      kind: row.kind,
-      posted: row.posted.at,
-      topic: row.topic,
-      url: row.url,
-    })),
-    mentions: state.mentions.map((row) => ({
-      source: row.source,
-      target: row.target,
-    })),
+    // Slice before projecting so the server bounds intermediate records too.
+    threads: (start: number) =>
+      state.topics.slice(start, start + 512).map((row) => ({
+        address: row,
+        value: {
+          activity: row.lastActivityAt,
+          author: row.filed.by.name,
+          body: row.continuation.length === 0 ? row.body : row.body.slice(
+            0,
+            row.body.length - row.continuation.join("").length,
+          ),
+          continuation: row.continuation,
+          filed: row.filed.at,
+          number: row.number,
+          title: row.title,
+        },
+      })),
+    replies: (start: number) =>
+      state.comments.filter((row) => row.retracted === undefined).slice(
+        start,
+        start + 512,
+      ).map((
+        row,
+      ) => ({
+        address: row,
+        value: {
+          author: row.posted.by.name,
+          continuation: row.continuation,
+          posted: row.posted.at,
+          text: row.text,
+          topic: row.topic,
+        },
+      })),
+    links: (start: number) =>
+      state.links.filter((row) => row.retracted === undefined).slice(
+        start,
+        start + 512,
+      ).map((
+        row,
+      ) => ({
+        address: row,
+        value: {
+          author: row.posted.by.name,
+          caption: row.caption,
+          kind: row.kind,
+          posted: row.posted.at,
+          topic: row.topic,
+          url: row.url,
+        },
+      })),
+    mentions: (start: number) =>
+      state.mentions.slice(start, start + 512).map((row) => ({
+        address: row,
+        value: { source: row.source, target: row.target },
+      })),
     retractLink: dropLink,
     retractComment: dropComment,
     cite,
