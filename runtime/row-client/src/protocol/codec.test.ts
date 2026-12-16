@@ -203,17 +203,23 @@ describe("codec", () => {
         }
       }
     });
-    it("matches the core terminal grant signing domain", () => {
-      const signed = spaceReviewSigningBytes({
+    it("binds each surface to the core grant signing domain (T-SPACE-12)", () => {
+      const grant = {
         space: "09".repeat(32),
-        verbId: 1,
         arguments: Uint8Array.fromHex(
           "02000000010000000520000000" + "02".repeat(32) + "020000000701000000",
         ),
         nonce: "08".repeat(32),
         gestureTimeMs: 101n,
-        surface: "terminal",
-      });
+        verbId: 1 as const,
+      };
+      const signed = spaceReviewSigningBytes({ ...grant, surface: "terminal" });
+      expect(spaceReviewSigningBytes({ ...grant, surface: "shell" }).at(-1))
+        .toBe(1);
+      expect(spaceReviewSigningBytes({ ...grant, surface: "native" }).toHex())
+        .toBe(
+          corpus.spaces.nativeGrant,
+        );
       expect(new Uint8Array(sha256(signed)).toHex()).toBe(
         "28d2b4fa1a80d0ece1014705d3e2589b58e29137b409772e3e386869f29697de",
       );

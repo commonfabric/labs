@@ -238,6 +238,106 @@ async fn read(
 }
 
 #[tokio::test]
+async fn t_space_12_native_client_requires_confirmation_and_records_membership_across_restart() {
+    use commonfabric_core_client::{Client, Credentials, Journal, Surface, parse_lenient};
+    use commonfabric_core_store::binding::Store;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (owner, target) = setup(&server).await;
+    drop(owner);
+    let journal = dir.path().join("journal");
+    let mut client = Client::connect(
+        &format!("ws://{}", server.addr),
+        Arc::new(Credentials {
+            signer: key(1),
+            chain: vec![],
+            scope: None,
+            deployment: Some(key(99).did().clone()),
+        }),
+        Journal(journal.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    let verb = |name: &str| {
+        parse_lenient(
+            &format!("cf://{}/{}/~space/{name}", server.addr, did(&target.0)),
+            None,
+        )
+        .unwrap()
+    };
+    let grant = json!({"subject":hex::encode(id(3)), "role":Role::Reader as u8});
+    let revoke = json!({"subject":hex::encode(id(3))});
+    let declined = client
+        .call_reviewed(
+            &verb("grant"),
+            grant.clone(),
+            [1; 32],
+            Surface::Native,
+            &mut |terms| {
+                assert_eq!(
+                    terms["arguments"],
+                    json!({"subject":did(&id(3)),"role":"reader"})
+                );
+                Ok(false)
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(declined.to_string().contains("evidence"));
+    assert!(
+        client
+            .call_reviewed(
+                &verb("leave"),
+                json!({}),
+                [1; 32],
+                Surface::Native,
+                &mut |_| panic!("Unexpected review")
+            )
+            .await
+            .is_err()
+    );
+    assert!(!journal.exists());
+    for (name, args, n) in [("grant", grant, 2), ("revoke", revoke, 3)] {
+        let mut confirmed = false;
+        let reply = client
+            .call_reviewed(&verb(name), args, [n; 32], Surface::Native, &mut |terms| {
+                assert_eq!(terms["principal"], did(&id(1)));
+                assert_eq!(terms["verb"], name);
+                assert_eq!(terms["arguments"]["subject"], did(&id(3)));
+                assert!(terms["expires_at_ms"].as_u64().unwrap() > now());
+                confirmed = true;
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        assert!(confirmed);
+        assert_eq!(reply.json["status"], "committed", "{:?}", reply.json);
+    }
+    drop(client);
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    assert_eq!(subscribe(&mut owner, target, 4).await.positions.space, 3);
+    server.stop().await;
+    let path = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+    let space = core::SpaceInstance::open(Store::open(path).unwrap(), true).unwrap();
+    let changes = space.changes(PrincipalId(id(1))).unwrap();
+    assert_eq!(changes.len(), 3);
+    for (change, cause) in changes[1..]
+        .iter()
+        .zip([core::ChangeCause::Grant, core::ChangeCause::Revoke])
+    {
+        assert_eq!(change.subject, person(3));
+        assert_eq!(change.cause, cause);
+        assert_eq!(change.surface, Some(Surface::Native));
+        assert!(change.evidence_digest.is_some());
+    }
+}
+
+#[tokio::test]
 async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -518,7 +618,14 @@ async fn administration_branch_and_reviewed_recovery() {
         invoke(&mut owner, denied).await.outcomes[0].kind,
         Outcome::Refused { .. }
     ));
-    let proof = evidence(1, target.0, SpaceVerbId::Recover, &args, challenge);
+    let proof = evidence_on(
+        ReviewSurface::Native,
+        1,
+        target.0,
+        SpaceVerbId::Recover,
+        &args,
+        challenge,
+    );
     let mut recover = event(target, 6, SpaceVerbId::Recover, args, Some(proof));
     let recovered = invoke(&mut owner, recover.clone()).await;
     assert!(

@@ -176,7 +176,19 @@ impl Server {
     }
 
     fn command(&self, n: u8, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cf"));
+        let cli = env!("CARGO_BIN_EXE_cf");
+        let mut cmd = if args.contains(&"--confirm-stdin") {
+            let mut terminal = Command::new("python3");
+            terminal
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../tests/terminal_input.py"
+                ))
+                .arg(cli);
+            terminal
+        } else {
+            Command::new(cli)
+        };
         cmd.current_dir(self.dir.path())
             .env_remove("CF_KEY_FILE")
             .env("CF_SEED", hex::encode([n; 32]))
@@ -703,6 +715,16 @@ fn signed_directory_lifecycle() {
             .any(|e| e["client_event_id"] == id && e["outcome"]["status"] == "committed")
     );
     s.run(1, &["grant", space, &did(2), "reader"], 27);
+    let mut piped = s
+        .command(1, &["grant", space, &did(2), "reader"])
+        .arg("--confirm-stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    piped.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    assert_eq!(piped.wait_with_output().unwrap().status.code(), Some(27));
     s.run(2, &["resolve", space], 11);
     s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
     s.run(2, &["read", &view], 0);

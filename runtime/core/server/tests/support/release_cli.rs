@@ -59,7 +59,19 @@ impl<'a> Server<'a> {
         )
     }
     pub fn command(&self, n: u8, args: &[&str]) -> Command {
-        let mut cmd = Command::new(self.cli);
+        let cli = self.cli;
+        let mut cmd = if args.contains(&"--confirm-stdin") {
+            let mut terminal = Command::new("python3");
+            terminal
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../tests/terminal_input.py"
+                ))
+                .arg(cli);
+            terminal
+        } else {
+            Command::new(cli)
+        };
         cmd.current_dir(self.root)
             .env_remove("CF_KEY_FILE")
             .env("CF_SEED", hex::encode([n; 32]))

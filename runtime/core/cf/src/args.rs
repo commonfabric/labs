@@ -38,7 +38,7 @@ pub struct Cli {
     /// Fresh event identifier in hex
     #[arg(long, global = true)]
     pub event_id: Option<String>,
-    /// Read one explicit yes from stdin for a scripted review
+    /// Allow a redirected review prompt while reading yes from a terminal
     #[arg(long, global = true)]
     pub confirm_stdin: bool,
     #[command(subcommand)]

@@ -120,11 +120,8 @@ export function spaceReviewSigningBytes(review: {
   arguments: Bytes;
   nonce: string;
   gestureTimeMs: bigint;
-  surface: "shell" | "terminal";
+  surface: "shell" | "terminal" | "native";
 }): Bytes {
-  if (review.surface !== "shell" && review.surface !== "terminal") {
-    throw new TypeError("Invalid review surface");
-  }
   return field((w) => {
     w.bytes(new TextEncoder().encode("cf-space-review/v1\0"));
     writeHash(w, review.space);
@@ -140,7 +137,16 @@ export function spaceReviewSigningBytes(review: {
     );
     writeHash(w, review.nonce);
     w.u64(review.gestureTimeMs);
-    w.u8(review.surface === "shell" ? 1 : 2);
+    switch (review.surface) {
+      case "shell":
+        return w.u8(1);
+      case "terminal":
+        return w.u8(2);
+      case "native":
+        return w.u8(3);
+      default:
+        throw new TypeError("Invalid review surface");
+    }
   });
 }
 

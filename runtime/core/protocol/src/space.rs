@@ -368,6 +368,8 @@ mod event {
             surface: match r.byte().ok()? {
                 1 => ReviewSurface::Shell,
                 2 => ReviewSurface::Terminal,
+                // RULING-PENDING(SPACE-25) Q22 covers native space verbs only.
+                3 => ReviewSurface::Native,
                 _ => return None,
             },
         };
