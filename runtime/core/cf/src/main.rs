@@ -29,6 +29,8 @@ mod keys;
 #[cfg(not(target_arch = "wasm32"))]
 mod releases;
 #[cfg(not(target_arch = "wasm32"))]
+mod session;
+#[cfg(not(target_arch = "wasm32"))]
 mod space;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../tests/support/surface.rs"]
@@ -236,6 +238,11 @@ async fn run(cli: Cli) -> Result<Value> {
         Resolve { address: a } => client.resolve(&address(a)?).await,
         Describe { address: a } => client.describe(&address(a)?).await,
         Read(v) => client.read(&address(&v.address)?, view(v)?).await,
+        Session => {
+            tokio::task::LocalSet::new()
+                .run_until(session::run(client))
+                .await
+        }
         Follow(f) if f.lineage.is_none() && !f.standing => {
             if f.mode.is_some() || f.hold_ms.is_some() || f.keep_source {
                 return Err(usage("Provide a lineage or --standing for release settings").into());

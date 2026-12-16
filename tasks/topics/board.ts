@@ -1,4 +1,4 @@
-/** Reads complete, revision-consistent discussions through the signed CLI. */
+/** Selects a board and joins the rows of a discussion. */
 
 import { dirname } from "@std/path/dirname";
 import { fromFileUrl } from "@std/path/from-file-url";
@@ -8,27 +8,13 @@ import { resolve } from "@std/path/resolve";
 import { z } from "zod";
 
 import { sha256 } from "@commonfabric/content-hash";
-import { FrameWriter } from "@commonfabric/row-client/protocol";
 
-import { discussion, type Topic } from "./mirror.ts";
+import type { Topic } from "./topic.ts";
 
-const launcher = fromFileUrl(new URL("../../bin/cf", import.meta.url));
-const row = z.string().regex(/^cf:\/\/[^/]+\/[^/]+\/cfrow1:[a-f0-9]{64}$/);
-const page = z.object({
-  status: z.literal("first"),
-  generation: z.number(),
-  edits: z.array(z.object({
-    op: z.enum(["place", "update"]),
-    address: row,
-    at: z.number().optional(),
-    fields: z.record(z.string(), z.unknown()).optional(),
-  })),
-});
-const snapshot = z.object({
-  version: z.string(),
-  topics: z.array(discussion),
-});
-
+export const launcher = fromFileUrl(new URL("../../bin/cf", import.meta.url));
+export const row = z.string().regex(
+  /^cf:\/\/[^/]+\/[^/]+\/cfrow1:[a-f0-9]{64}$/,
+);
 /** One signed session configuration and its principal-specific storage. */
 export interface Board {
   address: string;
@@ -98,72 +84,7 @@ export async function cf(
   return JSON.parse(output);
 }
 
-/** Pairs placements with their single projected field, excluding referenced rows. */
-export function rowsOf(data: z.infer<typeof page>) {
-  const fields = new Map<string, unknown>();
-  const placed = [];
-  for (const edit of data.edits) {
-    if (edit.op === "place") {
-      if (edit.at === undefined) throw new Error("Missing row position.");
-      placed.push({ address: edit.address, at: edit.at });
-    } else {
-      const values = Object.values(edit.fields ?? {});
-      if (values.length !== 1 || fields.has(edit.address)) {
-        throw new Error("Unexpected Topics projection.");
-      }
-      fields.set(edit.address, values[0]);
-    }
-  }
-  if (fields.size !== placed.length) {
-    throw new Error("Incomplete Topics projection.");
-  }
-  return placed.sort((a, b) => a.at - b.at).map(({ address }) => ({
-    address,
-    value: fields.get(address),
-  }));
-}
-
-// cf read accepts a positional literal list in --parameters. The board
-// queries each take a single numeric offset into the stored rows.
-function offset(start: number) {
-  const writer = new FrameWriter("payload");
-  writer.u32(1);
-  writer.u8(3);
-  writer.f64(start);
-  return writer.finish().toHex();
-}
-
-const windowResult = z.object({
-  0: z.int().nonnegative(),
-  1: z.array(z.object({ 0: row, 1: z.record(z.string(), z.unknown()) })),
-});
-
-/** Follows the board's next offset even across fully retracted windows. */
-export async function readWindows(
-  fetchPage: (parameters: string) => Promise<unknown>,
-) {
-  const rows = [];
-  const seen = new Set<string>();
-  let start = 0;
-  for (;;) {
-    const data = page.parse(await fetchPage(offset(start)));
-    const result = rowsOf(data);
-    if (result.length !== 1) {
-      throw new Error("Expected one Topics query result.");
-    }
-    const { 0: next, 1: batch } = windowResult.parse(result[0].value);
-    for (const { 0: address, 1: value } of batch) {
-      if (seen.has(address)) {
-        throw new Error("A row occurred twice while paging the Topics board.");
-      }
-      seen.add(address);
-      rows.push({ address, value });
-    }
-    if (!next) return rows;
-    if (next <= start) throw new Error("The Topics page did not advance.");
-    start = next;
-  }
-}
+type Rows = { address: string; value: unknown }[];
 
 // The compiler numbers nested record fields in lexical order. The outer
 // projection ID depends on the installation's lock.
@@ -192,28 +113,6 @@ const link = z.object({
   5: z.string(),
 });
 const edge = z.object({ 0: row, 1: row });
-
-async function discussions(board: Board) {
-  // A cold space loads the same installation for each signed session.
-  // Bound the work in flight while reading a large board.
-  const views = [];
-  for (const view of ["threads", "replies", "links", "mentions"]) {
-    views.push(
-      await readWindows((parameters) =>
-        cf(
-          board,
-          "read",
-          board.address + "/" + view,
-          "--parameters",
-          parameters,
-        )
-      ),
-    );
-  }
-  return assemble(views);
-}
-
-type Rows = ReturnType<typeof rowsOf>;
 
 /** Joins the four projections by permanent row address at a single revision. */
 export function assemble([threads, replies, links, mentions]: Rows[]) {
@@ -265,10 +164,10 @@ export function assemble([threads, replies, links, mentions]: Rows[]) {
   for (const { address, value } of mentions) {
     const r = edge.parse(value);
     const source = topic(r[0]);
-    const target = topic(r[1]);
+    const target = r[1];
     // Imported batches can contain multiple edges to the same destination.
-    if (!source.edges[target.address]) source.mentions.push(target.address);
-    source.edges[target.address] = address;
+    if (!source.edges[target]) source.mentions.push(target);
+    source.edges[target] = address;
   }
   return [...topics.values()];
 }
@@ -294,65 +193,5 @@ export async function load(path: string): Promise<unknown> {
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return;
     throw error;
-  }
-}
-
-async function version(board: Board) {
-  const result = page.parse(
-    await cf(board, "read", board.address + "/revision"),
-  );
-  return result.generation + "/" + z.int().parse(rowsOf(result)[0]?.value);
-}
-
-/** Checks the live revision before reusing a copy and across all read windows. */
-export async function refresh(
-  board: Board,
-  options: { offline?: boolean; rebuild?: boolean } = {},
-): Promise<Topic[]> {
-  const cached = options.rebuild
-    ? undefined
-    : snapshot.optional().parse(await load(board.path));
-  if (options.offline) {
-    if (!cached) throw new Error("No local copy. Run topics sync first.");
-    return cached.topics;
-  }
-  const start = await version(board);
-  if (cached?.version === start) return cached.topics;
-  const topics = await discussions(board);
-  if (await version(board) !== start) {
-    throw new Error("The board changed during sync. Run sync again.");
-  }
-  await save(board.path, { version: start, topics });
-  return topics;
-}
-
-/** Follows revisions on one connection, including its initial delivery. */
-export async function* updates(board: Board) {
-  const stop = new AbortController();
-  const child = new Deno.Command(launcher, {
-    signal: stop.signal,
-    args: ["follow", board.address + "/revision"],
-    env: board.env,
-    stdout: "piped",
-    stdin: "null",
-  }).spawn();
-  try {
-    let pending = "";
-    for await (
-      const chunk of child.stdout.pipeThrough(new TextDecoderStream())
-    ) {
-      const lines = (pending + chunk).split("\n");
-      pending = lines.pop()!;
-      for (const line of lines) {
-        z.object({ status: z.enum(["first", "delta"]) }).parse(
-          JSON.parse(line),
-        );
-        yield await refresh(board);
-      }
-    }
-    throw new Error("The Topics subscription ended.");
-  } finally {
-    stop.abort();
-    await child.status;
   }
 }

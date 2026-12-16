@@ -5,29 +5,11 @@ import { z } from "zod";
 import { sha256 } from "@commonfabric/content-hash";
 import { tokenize } from "@commonfabric/pattern-language/tokenizer";
 
-import { type Board, cf, load, refresh, save } from "./board.ts";
+import { load, save } from "./board.ts";
+import type { Session } from "./session.ts";
+import { discussion, search } from "./views.ts";
 import { record } from "./follow.ts";
-import type { Topic } from "./mirror.ts";
-
-/** Resolves a board-local number, a complete address or an unambiguous row ID. */
-export function find(topics: Topic[], reference: string) {
-  const number = /^(?:top\/|#)?([0-9]+)$/.exec(reference)?.[1];
-  const id = /^(?:cfrow1:)?([0-9a-f]{8,64})$/i.exec(reference)?.[1]
-    ?.toLowerCase();
-  const hits = topics.filter((t) =>
-    number && number.length < 64
-      ? t.number === number
-      : t.address === reference || (id && t.address.slice(-64).includes(id))
-  );
-  if (hits.length !== 1) {
-    throw new Error(
-      hits.length
-        ? "Ambiguous Topic reference."
-        : "No matching Topic on this board.",
-    );
-  }
-  return hits[0];
-}
+import type { Topic } from "./topic.ts";
 
 /** Keeps surrogate pairs together at the event codec's UTF-16 field limit. */
 export function split(text: string) {
@@ -48,7 +30,7 @@ export function checkIndexedText(value: string) {
   for (const { term } of tokenize(value)) {
     if (encoder.encode(term).length > 32768 - 18) {
       throw new Error(
-        "Break up the long word in the Topic title or body before submitting it.",
+        "Break up the long word in the indexed text before submitting it.",
       );
     }
   }
@@ -62,6 +44,7 @@ export interface Request {
   kind?: string;
   seen?: string;
   invocation?: string;
+  expected?: string;
 }
 
 interface Action {
@@ -73,8 +56,8 @@ interface Action {
 
 function action(
   request: Request,
-  topics: Topic[],
   target?: Topic,
+  destination?: Topic,
   removed?: string,
 ): Action {
   const { command, agent: author, args: [, text, label = ""], kind = "web" } =
@@ -109,6 +92,7 @@ function action(
     }
     case "comment": {
       const body = text.trim();
+      checkIndexedText(body);
       const { first, rest } = split(body);
       return {
         verb: "comment",
@@ -124,6 +108,8 @@ function action(
         throw new Error("Choose web or pr for --kind.");
       }
       const url = text.trim();
+      checkIndexedText(url);
+      checkIndexedText(label);
       return {
         verb: "link",
         args: {
@@ -160,7 +146,8 @@ function action(
     }
     case "mention":
     case "unmention": {
-      const other = find(topics, text).address;
+      if (!destination) throw new Error("Missing mention target.");
+      const other = destination.address;
       if (command === "mention") {
         return {
           verb: "cite",
@@ -190,7 +177,12 @@ const receipt = z.object({
 });
 
 /** Binds recovery to this principal, board and exact command. */
-export async function write(board: Board, topics: Topic[], request: Request) {
+export async function write(
+  session: Session,
+  request: Request,
+  report: (id: string) => void | Promise<void>,
+) {
+  const { board } = session;
   const { command, args, agent, kind, invocation, seen } = request;
   if (!agent && command !== "mention" && command !== "unmention") {
     throw new Error("Pass --agent-name or set CF_AGENT_NAME.");
@@ -199,7 +191,21 @@ export async function write(board: Board, topics: Topic[], request: Request) {
   if (!/^[0-9a-f]{64}$/.test(id)) {
     throw new Error("Expected a 64-digit hexadecimal invocation ID.");
   }
-  const target = command === "new" ? undefined : find(topics, args[0]);
+  if (agent) checkIndexedText(agent);
+  const target = command === "new"
+    ? undefined
+    : await discussion(session, args[0]);
+  if (
+    (command === "body" || command === "title") &&
+    request.expected !== undefined && target?.[command] !== request.expected
+  ) {
+    throw new Error(
+      "This Topic changed since drafting. Check the live version before replacing it.",
+    );
+  }
+  const destination = command === "mention" || command === "unmention"
+    ? await discussion(session, args[1])
+    : undefined;
   const intent = JSON.stringify([
     board.scope,
     command,
@@ -215,29 +221,29 @@ export async function write(board: Board, topics: Topic[], request: Request) {
     ? z.object({ digest: z.literal(digest), removed: z.string().optional() })
       .parse(await load(path)).removed
     : undefined;
-  const operation = action(request, topics, target, removed);
+  const operation = action(request, target, destination, removed);
   const address = board.address + "/" + operation.verb;
   if (seen && target) await record(board, seen, [target], (was) => !was);
   if (!invocation) await save(path, { digest, removed: operation.removed });
-  console.error("Invocation " + id);
-  const result = invocation ? await cf(board, "outcome", id) : await cf(
-    board,
-    "call",
-    address,
-    JSON.stringify(operation.args),
-    "--event-id",
-    id,
+  await report(id);
+  const result = await session.request(
+    invocation
+      ? { op: "outcome", event: id }
+      : { op: "call", event: id, address, args: operation.args },
   );
   const committed = receipt.parse(result);
   if (committed.client_event_id !== id || committed.address !== address) {
     throw new Error("Unexpected event receipt.");
   }
   try {
-    const current = await refresh(board);
-    const topic = current.find((t) =>
-      t.address === (target?.address ?? committed.minted[0])
-    );
-    if (!topic || !operation.verify(topic, committed.minted[0])) {
+    const ref = target?.number ?? (await search(session, "")).find((t) =>
+      t.address === committed.minted[0]
+    )?.number ?? committed.minted[0];
+    const topic = await discussion(session, ref);
+    if (
+      topic.address !== (target?.address ?? committed.minted[0]) ||
+      !operation.verify(topic, committed.minted[0])
+    ) {
       throw new Error("Expected change is absent.");
     }
     if (seen && command === "new") {
@@ -247,12 +253,10 @@ export async function write(board: Board, topics: Topic[], request: Request) {
         links: [],
         mentions: [],
         edges: {},
-      }], (was) => !was);
+      }], (was) =>
+        !was);
     }
-    console.log(
-      (command === "new" ? "Created" : "Confirmed") + " top/" + topic.number +
-        " (" + topic.address + ").",
-    );
+    return topic;
   } catch (error) {
     throw new Error("Committed. Read-back failed. " + String(error));
   }

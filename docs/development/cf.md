@@ -361,6 +361,21 @@ which principal reads it.
   outer view's rows. Nested windows participate in projection checks. The
   reply excludes the browser template, handlers and nested window data.
   Open the instance address in a browser to interact with the UI.
+- `cf session` shares a signed connection across concurrent requests. Send
+  one JSON object per line on stdin, with an increasing positive integer
+  `id` and an `op`. Each output line contains that `id` and a `reply` in
+  the corresponding command's JSON format. Replies can interleave.
+  - `read` and `follow` take an `address` and optional `parameters`, `count`
+    and `after` as for `read`. For example,
+    `{"id":1,"op":"follow","address":"VIEW"}` starts a stream. Substitute
+    a view address for `VIEW`. Send `{"id":1,"op":"cancel"}` to stop it.
+    Ignore any replies already in flight for that ID.
+  - `call` takes an `address`, an `args` record and an explicit hex event
+    ID in `event`. A request requiring interactive consent is declined.
+    `outcome` takes the same `event` to look up a journaled result.
+  - Closing stdin ends subscriptions and drains outstanding requests.
+    If the connection fails, start a new session, reopen views and check
+    outstanding event IDs with `outcome` before retrying a write.
 - `call VERB [JSON]` sends an argument record, defaulting to `{}`. Match
   the field names or numeric IDs from `describe`. For example, for a verb
   whose text field has ID 1, use `cf call "$app/add" '{"1":"milk"}'`.

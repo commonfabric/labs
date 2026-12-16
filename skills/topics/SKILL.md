@@ -29,18 +29,20 @@ digits. An instance address selects a board. A row address selects one Topic.
 
 ```sh
 deno task -q topics search
-deno task -q topics search --in title --exclude '^\[RESOLVED' 'paging|cursor'
+deno task -q topics search paging cursor --limit 10
 deno task -q topics similar < issue.md
 deno task -q topics show top/42 top/7 --last 10
 deno task -q topics show top/42 --seen "$seen"
 deno task -q topics follow top/42 --seen "$seen" --only comment
 ```
 
-Search terms are case-insensitive regular expressions. Every term must match
-somewhere in a Topic. Use `similar` with the proposed body to check for related
-Topics before filing. `--json` and `--offline` apply to search, similar and
-show. An offline read may be stale. `sync --rebuild` replaces the private local
-copy.
+Search runs on the live board. With no terms it lists recent activity. Use
+words, with the last word matching prefixes. All words must match the same
+filing, live comment or live link, including its author's display name. Filing
+matches come first, followed by comment and link matches. The task shows 20
+Topics by default and accepts up to 50. Use `similar` with a proposed body to
+find related Topics by relevance before filing. Use `--json` with search,
+similar and show. The result count covers the returned search window.
 
 Choose a private file for `$seen` per board, signer and watch. Follow reports
 changes since the recorded baseline, or waits for a matching change and exits. A

@@ -11,8 +11,9 @@ Set `TOPICS_BOARD` to the **instance** returned by `cf instantiate` for
 [the interactive board](../../patterns/apps/topics/ui.tsx). Obtain the address
 for a migrated board from its operator. The independent logic entry and the
 offline transition rehearsal have different exports. Confirm that
-`bin/cf describe "$TOPICS_BOARD"` lists `revision`, `threads`, `replies`,
-`links` and `mentions`. Each board has its own numbering.
+`bin/cf describe "$TOPICS_BOARD"` lists `activity`, `matches`, `replies`,
+`resources`, `related`, `lookup`, `revision` and `detail`. Each board has its
+own numbering.
 
 Configure `CF_KEY_FILE` and the expected `CF_DEPLOYMENT`. The client uses
 `CF_SERVER` when supplied. Otherwise it uses the board authority with `wss://`,
@@ -21,37 +22,46 @@ task, `--identity FILE` overrides the configured key file.
 
 ## Reading a discussion
 
-Each shared edit increments the board revision, including edits through the
-browser. Each discussion query reads up to 512 stored rows, then omits retracted
-rows and projects the live records. The client follows the returned offset even
-when every row on a page has been retracted. A next offset of zero ends the
-query. The client compares revisions before publishing a new copy. A concurrent
-edit can interrupt a sync. Run sync again if this happens. Follow subscribes to
-the revision using `cf follow` and compares live row addresses with the saved
-discussions. Each follow reports net changes between observations. A comment
-posted and retracted between observations leaves no live row.
-
-The local copy is under `commonfabric/topics` in `$XDG_CACHE_HOME` or
-`~/.cache`, scoped to the server, deployment pin, instance and signer.
-`--offline` still uses `cf identity` locally. The copy, seen files and journal
-can contain discussion text. Invocation records keep a digest and any removed
-row address. Protect them like the
-[cf journal](../../docs/development/cf.md#recover-a-lost-reply).
-
-Search uses live comments and links. Similarity uses the cosine of word weights
-over the title twice and the body once. The weight is
-`(1 + log(count)) * log((topics + 1) / (topicsWithWord + 1))`. A word in every
-Topic has zero weight. JSON thread numbers count live comments from one,
+The task opens one signed `cf session` per command. The terminal subscribes to
+the visible list and the open discussion. A detail page holds the body and up to
+128 live comments, links and outgoing references each. The task checks that all
+pages have the same board revision. Thread numbers count live comments from one,
 including earlier comments omitted by a display filter.
+
+`show --seen FILE` records the selected discussions for `follow`. Follow
+subscribes to the board revision and compares those discussions by permanent row
+address. Changes are net changes between observations. A comment posted and
+retracted between observations leaves no live row.
+
+## Searching
+
+`search` lists recent activity. With words it uses the board's full-text
+indexes. All words must match one filing, comment or link. The final word can be
+a prefix. Each index returns up to 50 ranked hits. The task merges filings
+first, then live comments and links, dropping duplicate Topics and stopping
+at 50. A display name is searchable with its contribution. `similar` uses up to
+32 distinct words from the input and ranks titles and bodies matching any of
+them. Titles have double weight. The JSON `matching` count covers that bounded
+result after title exclusions, before `--limit`. Split words longer than 32,750
+bytes after index normalization.
 
 ## Using the terminal
 
-Run `browse` to search, open a Topic by number, or type `refresh` to read the
-board again. Use `new` or `reply 42` for short interactive writes. The prompt
-asks for confirmation before dispatch. Use the command line and stdin for
-multiline Markdown. Titles and bodies are indexed for browser searches. Split
-exceptionally long words that exceed the index term limit of 32,750 bytes after
-search normalization.
+Run `browse` or `browse top/42`. Type to search, press Enter to read and Tab to
+switch panes. Left and right page through activity. F1 shows shortcuts. Ctrl-G
+opens a number, Ctrl-N starts a Topic and F2 replies. In the reader, use `e` to
+edit the body, `r` to rename, `l` to link and `m` to mention. Ctrl-S reviews a
+draft and Enter submits. Escape keeps it and Ctrl-D discards it. Ctrl-C quits
+after any outstanding write settles. If a submission loses its receipt, Ctrl-S
+and Enter check the same invocation. Discarding an unresolved draft also
+discards its recovery ID from the editor. Only one browser can edit drafts for
+the same board and signer at a time. If the session disconnects, reopen the
+task.
+
+The terminal keeps read timestamps and drafts under `commonfabric/topics` in
+`$XDG_CACHE_HOME` or `~/.cache`, scoped to the server, deployment pin, instance
+and signer. Reading and searching require a connection. Drafts, seen files and
+the cf journal may contain discussion text. Keep them private.
 
 ## Verifying writes
 

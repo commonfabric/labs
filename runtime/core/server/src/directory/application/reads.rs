@@ -34,6 +34,7 @@ use crate::{
 /// The relations a request names, and the one among them that it reads only
 /// as a window of an index.
 pub(in crate::directory) struct Named {
+    pub(super) posting_query: Option<QueryId>,
     seeks: BTreeSet<(RelationId, SearchIndexId)>,
     relations: BTreeSet<RelationId>,
     window: Option<SortedWindow>,
@@ -54,7 +55,7 @@ impl Named {
     }
 
     pub(super) fn indexed(&self) -> bool {
-        self.window.is_some() || self.search.is_some()
+        self.window.is_some() || self.search.is_some() || self.posting_query.is_some()
     }
 }
 
@@ -117,6 +118,8 @@ pub(super) fn view(
         .filter(|site| local_fields(plan, site.relation))
         .map(|site| (view.query, site.relation));
     view.template.is_none().then(|| Named {
+        posting_query: commonfabric_core_exec::eval::postings::Site::new(plan, query, 0)
+            .map(|_| view.query),
         seeks: Default::default(),
         relations: collections(plan, view.inputs.iter().cloned()),
         window,
@@ -186,6 +189,7 @@ pub(super) fn handler(
     });
     relations.extend(mandatory);
     Some(Named {
+        posting_query: None,
         seeks,
         appends: effects.creates.difference(&relations).copied().collect(),
         relations,
@@ -232,6 +236,7 @@ impl Loaded {
 /// them.
 pub(super) fn loaded(plan: &ExecutablePlan, lock: Option<&[u8]>, named: Named) -> Option<Loaded> {
     let Named {
+        posting_query: _,
         mut seeks,
         mut relations,
         window,

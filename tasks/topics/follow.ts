@@ -4,8 +4,10 @@ import { dirname } from "@std/path/dirname";
 
 import { z } from "zod";
 
-import { type Board, load, save, updates } from "./board.ts";
-import { discussion, type Topic } from "./mirror.ts";
+import { type Board, load, save } from "./board.ts";
+import type { Session } from "./session.ts";
+import { ConcurrentEdit, discussion as readDiscussion } from "./views.ts";
+import { discussion, type Topic } from "./topic.ts";
 
 /** Kinds accepted by the follow filter. */
 export const kinds = [
@@ -105,17 +107,26 @@ export async function record(
 
 /** Prints matching changes once and advances the baseline for filtered events too. */
 export async function follow(
-  board: Board,
+  session: Session,
   path: string,
-  select: (topics: Topic[]) => Topic[],
+  refs: string[],
   agent?: string,
   only?: readonly string[],
   match?: RegExp,
 ) {
   let waiting = false;
-  for await (const topics of updates(board)) {
+  for await (const _revision of session.follow("revision")) {
+    let topics: Topic[];
+    try {
+      topics = await Promise.all(
+        refs.map((ref) => readDiscussion(session, ref)),
+      );
+    } catch (error) {
+      if (error instanceof ConcurrentEdit) continue;
+      throw error;
+    }
     let reported = false;
-    await record(board, path, select(topics), (was, topic) => {
+    await record(session.board, path, topics, (was, topic) => {
       if (was) {
         for (const change of changes(was, topic, topics)) {
           if (

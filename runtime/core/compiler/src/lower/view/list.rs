@@ -154,6 +154,13 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<QueryArgument> {
         let (base, params) = self.projection.as_ref().unwrap();
         let (e, negative) = Self::bound_operand(e);
+        if !negative
+            && let Some(Binding::Local(value)) = self.binding(base, e)
+            && let Some(param) = params.get(value.id.0 as usize)
+            && param.source == ParameterSource::Caller
+        {
+            return Ok(pipe.parameter(param));
+        }
         let name = match self.binding(base, e) {
             Some(Binding::Field(n)) => Some(n),
             Some(Binding::Local(v)) => base
@@ -798,6 +805,68 @@ impl<'a> Lower<'a, '_> {
             }
         }
         Ok(Some((edge, spec)))
+    }
+
+    /// Keep a mapped search in the query pipeline so a caller can supply
+    /// the search text without materializing the collection as an array.
+    pub(super) fn caller_collection(
+        &mut self,
+        f: &Frame,
+        e: &'a Expression<'a>,
+        params: &[Parameter],
+    ) -> Result<bool> {
+        let Expression::CallExpression(map) = e.get_inner_expression() else {
+            return Ok(false);
+        };
+        if !matches!(self.graph.operation(&f.file,map)?,Ty::Method(_,name) if name=="map") {
+            return Ok(self.collection_rows(f, e)?.is_some());
+        }
+        let Some(member) = map.callee.as_member_expression() else {
+            return Ok(false);
+        };
+        let source = member.object();
+        if !self
+            .collection_rows(f, source)?
+            .is_some_and(|rows| rows.search)
+        {
+            return Ok(false);
+        }
+        // Computed search text and indexed callbacks require the scalar evaluator.
+        let mut stage = map.as_ref();
+        loop {
+            match self.graph.operation(&f.file, stage)? {
+                Ty::Author(name) if name == "searchText" => {
+                    let Some(text) = stage.arguments.get(1).and_then(Argument::as_expression)
+                    else {
+                        return Ok(false);
+                    };
+                    return Ok(
+                        matches!(self.binding(f,text),Some(Binding::Local(v)) if params.get(v.id.0 as usize).is_some_and(|p|p.source==ParameterSource::Caller)),
+                    );
+                }
+                Ty::Method(_, name) if name == "filter" || name == "map" => {
+                    if !matches!(stage.arguments.as_slice(),[Argument::ArrowFunctionExpression(cb)] if cb.params.items.len()==1)
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ty::Method(_, name)
+                    if name == "slice"
+                        && stage
+                            .arguments
+                            .iter()
+                            .all(|a| matches!(a, Argument::NumericLiteral(_))) => {}
+                _ => return Ok(false),
+            }
+            let Some(member) = stage.callee.as_member_expression() else {
+                return Ok(false);
+            };
+            let Expression::CallExpression(previous) = member.object().get_inner_expression()
+            else {
+                return Ok(false);
+            };
+            stage = previous;
+        }
     }
 
     /// Recognizes stages that preserve the rows of a stored collection.

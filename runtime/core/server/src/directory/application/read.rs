@@ -513,6 +513,10 @@ impl Read {
             session,
             mut world,
             search,
+            mounted,
+            configured,
+            borrowed,
+            external_fields,
             mut labels,
             positions,
             mut dependencies,
@@ -545,11 +549,23 @@ impl Read {
             && search.is_none()
             && world.rows.len() > 1_000
             && installed.branch.is_none()
-            && commonfabric_core_exec::eval::postings::Site::windowed(
+            && !mounted.sites.contains_key(&query)
+            && (commonfabric_core_exec::eval::postings::Site::windowed(
                 &installed.plan,
                 &installed.plan.queries[&query],
             )
-            .is_some();
+            .is_some()
+                || (!configured
+                    && commonfabric_core_exec::eval::postings::Site::new(
+                        &installed.plan,
+                        &installed.plan.queries[&query],
+                        0,
+                    )
+                    .is_some_and(|site| {
+                        !borrowed.contains(&site.relation)
+                            && super::reads::local_fields(&installed.plan, site.relation)
+                            && !external_fields.iter().any(|f| f.relation == site.relation)
+                    })));
         let search = if reference {
             live.reader
                 .borrow_mut()
@@ -668,30 +684,24 @@ impl Read {
         };
         let template = installed.plan.views[&view].template.is_some();
 
-        let mut image = match super::ui::view_image(
-            &installed.plan,
-            &subscription,
-            &eval,
-            &display,
-            &mut labels,
-            template,
-        ) {
-            Ok(image) => image,
-            Err(reached) => {
-                // The session learns the bound only where it may be shown
-                // every row the evaluation was given.
-                let visible = reached.bound.is_some()
-                    && world.rows.iter().all(|(_, row)| {
-                        row.fields
-                            .values()
-                            .map(|field| &field.label)
-                            .chain([&row.existence])
-                            .all(|label| labels.can_access_id(&display, label) == Ok(true))
-                    });
-                *failure = Some((reached, visible));
-                return None;
-            }
-        };
+        let mut image =
+            match mounted.image(live, &subscription, &eval, &display, &mut labels, template)? {
+                Ok(image) => image,
+                Err(reached) => {
+                    // The session learns the bound only where it may be shown
+                    // every row the evaluation was given.
+                    let visible = reached.bound.is_some()
+                        && world.rows.iter().all(|(_, row)| {
+                            row.fields
+                                .values()
+                                .map(|field| &field.label)
+                                .chain([&row.existence])
+                                .all(|label| labels.can_access_id(&display, label) == Ok(true))
+                        });
+                    *failure = Some((reached, visible));
+                    return None;
+                }
+            };
         live.release_links(peer, &installed.plan, &mut image, &mut dependencies);
         for packed in image.values() {
             if !peer.verified.admits_label(&packed.existence)

@@ -2,10 +2,19 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { assemble, load, readWindows, refresh, rowsOf, save } from "./board.ts";
+import { assemble, load } from "./board.ts";
+import {
+  numberOf,
+  observe,
+  relatedTerms,
+  watchSearch,
+  Window,
+} from "./views.ts";
+import { reader } from "./browse.ts";
+import { parameters } from "./session.ts";
 import { changes, record } from "./follow.ts";
-import { searchTopics, topicRecord } from "./mirror.ts";
-import { checkIndexedText, find, split } from "./write.ts";
+import { topicRecord } from "./topic.ts";
+import { checkIndexedText, split } from "./write.ts";
 
 const space = "cf://localhost:8090/did:peer:example/cfrow1:";
 const first = space + "a".repeat(64);
@@ -58,61 +67,43 @@ function board() {
 
 describe("Topics board", () => {
   it("joins placements to updates by address across reordered edits", () => {
-    expect(rowsOf({
-      generation: 1,
-      status: "first",
-      edits: [
-        { op: "place", address: first, at: 1 },
-        { op: "place", address: second, at: 0 },
-        { op: "update", address: first, fields: { 120: "one" } },
-        { op: "update", address: second, fields: { 120: "two" } },
-      ],
-    })).toEqual([{ address: second, value: "two" }, {
-      address: first,
-      value: "one",
-    }]);
-  });
-  it("follows offsets across empty pages and stops on the last nonempty page", async () => {
-    const field = { 0: "example" };
-    const page = (next: number, addresses: string[]) => ({
-      generation: 1,
+    const view = new Window();
+    expect(view.apply({
       status: "first",
       edits: [
         { op: "place", address: first, at: 0 },
-        {
+        { op: "place", address: second, at: 1 },
+        { op: "update", address: second, fields: { 120: "two" } },
+        { op: "update", address: first, fields: { 120: "one" } },
+      ],
+    })).toEqual([{ 120: "one" }, { 120: "two" }]);
+    expect(
+      view.apply({
+        status: "delta",
+        edits: [{ op: "place", address: second, at: 0 }, {
           op: "update",
           address: first,
-          fields: {
-            42: {
-              0: next,
-              1: addresses.map((address) => ({ 0: address, 1: field })),
-            },
-          },
-        },
-      ],
-    });
-    const parameters: string[] = [];
-    const pages = [page(512, []), page(0, [first, second])];
-    const result = await readWindows((params) => {
-      parameters.push(params);
-      return Promise.resolve(pages.shift());
-    });
-    expect(parameters).toEqual([
-      "01000000030000000000000000",
-      "01000000030000000000008040",
-    ]);
-    expect(result).toEqual([{ address: first, value: field }, {
-      address: second,
-      value: field,
-    }]);
-    await expect(readWindows(() => Promise.resolve(page(512, [first])))).rejects
-      .toThrow(/twice/);
-    await expect(readWindows(() => Promise.resolve(page(512, [])))).rejects
-      .toThrow(/advance/);
+          fields: { 42: "title" },
+        }],
+      }),
+    ).toEqual([{ 120: "two" }, { 120: "one", 42: "title" }]);
+    expect(
+      view.apply({
+        status: "delta",
+        edits: [{ op: "remove", address: first }],
+      }),
+    ).toEqual([{ 120: "two" }]);
+  });
+  it("encodes strings as UTF-16 and detail fields in lexical order", () => {
+    expect(parameters("🍎")).toBe("0100000004020000003cd84edf");
+    expect(parameters({ start: 0, number: 1 })).toBe(
+      "0100000009020000000000000003000000000000f03f01000000030000000000000000",
+    );
+    expect(relatedTerms("The query query for storage")).toBe("query storage");
   });
   it("rejects incomplete windows and missing parents", () => {
     expect(() =>
-      rowsOf({
+      new Window().apply({
         generation: 1,
         status: "first",
         edits: [{ op: "place", address: first, at: 0 }],
@@ -130,27 +121,118 @@ describe("Topics board", () => {
       ])
     ).toThrow(/missing Topic/);
   });
-  it("resolves numbers and row IDs on this board and rejects ambiguous fragments", () => {
-    const topics = board();
+  it("resolves numbers and row IDs on this board and rejects ambiguous fragments", async () => {
+    const session = {
+      read: () =>
+        Promise.resolve({
+          status: "first",
+          edits: [
+            { op: "place", address: first, at: 0 },
+            {
+              op: "update",
+              address: first,
+              fields: { 42: { 0: [{ 0: first, 1: 7 }, { 0: second, 1: 42 }] } },
+            },
+          ],
+        }),
+    };
     for (
       const ref of [
         "#42",
         "42",
-        "top/42",
+        "top/042",
         second,
         second.slice(-71),
         "bbbbbbbb",
       ]
     ) {
-      expect(find(topics, ref).address).toBe(second);
+      expect(await numberOf(session, ref)).toBe(42);
     }
-    expect(() => find(topics, "aaaaaaaa")).toThrow(/Ambiguous/);
-    expect(() => find(topics, "bbbbbbb")).toThrow();
-    expect(() => find(topics, second.replace("8090", "8091"))).toThrow();
+    await expect(numberOf(session, "aaaaaaaa")).rejects.toThrow(/Ambiguous/);
+    await expect(numberOf(session, "bbbbbbb")).rejects.toThrow();
+    await expect(numberOf(session, second.replace("8090", "8091"))).rejects
+      .toThrow();
+  });
+  it("delivers direct search hits before secondary results and ignores superseded updates", async () => {
+    const stop = new AbortController();
+    type Packet = { status: string; edits: unknown[] };
+    const sources = new Map<string, ReadableStreamDefaultController<Packet>>();
+    const session = {
+      follow: (name: string) =>
+        new ReadableStream<Packet>({
+          start: (c) => {
+            sources.set(name, c);
+          },
+        }),
+    };
+    const firstSeen = Promise.withResolvers<void>();
+    const updates: string[][] = [];
+    const watching = watchSearch(session, "pie", stop.signal, (list) => {
+      updates.push(list.map((t) => t.title));
+      firstSeen.resolve();
+    });
+    const result = {
+      status: "first",
+      edits: [{ op: "place", address: first, at: 0 }, {
+        op: "update",
+        address: first,
+        fields: {
+          40: { 0: 500, 1: first, 2: "Ada", 3: 2, 4: 200, 5: 7, 6: "Pie" },
+        },
+      }],
+    };
+    sources.get("matches")!.enqueue(result);
+    await firstSeen.promise;
+    expect(updates).toEqual([["Pie"]]);
+    stop.abort();
+    sources.get("replies")!.enqueue(result);
+    for (const source of sources.values()) source.close();
+    await watching;
+    expect(updates).toHaveLength(1);
+  });
+  it("skips an interrupted detail page and delivers the next complete revision", async () => {
+    function result(revision: number, n: number) {
+      const replies = Array.from(
+        { length: n },
+        (_, i) => ({
+          0: space + i.toString(16).padStart(64, "0"),
+          1: { 0: "Ben", 1: [], 2: 200, 3: "Hello", 4: first },
+        }),
+      );
+      const thread = {
+        0: first,
+        1: { 0: 500, 1: "Ada", 2: "Body", 3: [], 4: 100, 5: 7, 6: "Pie" },
+      };
+      return {
+        status: "first",
+        edits: [{ op: "place", address: first, at: 0 }, {
+          op: "update",
+          address: first,
+          fields: {
+            42: { 0: [], 1: [], 2: replies, 3: revision, 4: [thread] },
+          },
+        }],
+      };
+    }
+    const session = {
+      follow: () => ReadableStream.from([result(1, 128), result(2, 1)]),
+      read: () => Promise.resolve(result(2, 0)),
+    };
+    const topics = await Array.fromAsync(observe(session, 7));
+    expect(topics.map((t) => t.comments.length)).toEqual([1]);
+  });
+  it("renders author and body text without passing terminal controls through", () => {
+    const topic = board()[1];
+    topic.createdBy = "Ada\x1b[31m";
+    topic.body = "\x1b]0;title\x07";
+    const text = reader(topic, 42).flat().map((s) => s.text).join("");
+    expect(text).toContain("Ada");
+    expect(text).not.toContain("\x1b");
+    expect(text).not.toContain("\x07");
   });
   it("keeps thread numbering, timestamps and continued text when filtering", () => {
     const topics = board();
-    const t = find(topics, "7");
+    const t = topics[1];
     expect(t.body).toBe("Apple Pie");
     expect(t.createdAt).toBe(100000);
     expect(t.comments[0].body).toBe("Cold");
@@ -163,13 +245,10 @@ describe("Topics board", () => {
       number: 2,
       sentAt: 500000,
     }]);
-    expect(searchTopics(topics, [/Cold/, /Fix/]).map((h) => h.topic.number))
-      .toEqual(["7"]);
-    expect(searchTopics(topics, [/cold/i], { fields: ["title"] })).toEqual([]);
   });
   it("reports changed comment text once under its original row identity", () => {
     const topics = board();
-    const before = find(topics, "7");
+    const before = topics[1];
     const after = structuredClone(before);
     after.comments[0].body = "Revised";
     expect(changes(before, after, topics)).toEqual([{
@@ -179,7 +258,7 @@ describe("Topics board", () => {
   });
   it("reports only the removed row when the first comment is retracted", () => {
     const topics = board();
-    const before = find(topics, "7");
+    const before = topics[1];
     const after = { ...before, comments: before.comments.slice(1) };
     expect(changes(before, after, topics)).toEqual([{
       kind: "retracted",
@@ -187,7 +266,7 @@ describe("Topics board", () => {
       author: undefined,
     }]);
   });
-  it("keeps private snapshots and prevents a different signer from consuming the watch", async () => {
+  it("keeps private baselines and prevents a different signer from consuming the watch", async () => {
     const dir = await Deno.makeTempDir();
     try {
       const client = {
@@ -197,8 +276,6 @@ describe("Topics board", () => {
         path: dir + "/board",
       };
       const topics = board();
-      await save(client.path, { version: "1/3", topics });
-      expect(await refresh(client, { offline: true })).toEqual(topics);
       const path = dir + "/seen";
       await record(client, path, topics, () => true);
       const original = await load(path);

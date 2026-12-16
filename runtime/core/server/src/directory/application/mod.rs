@@ -503,6 +503,7 @@ impl Execution<'_> {
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
         let mut pending_window = None;
+        let posting_query = named.as_ref().and_then(|n| n.posting_query);
         let mut pending_search = None;
 
         let (mut bindings, positions) = if let Some((view, image)) = &installed.branch {
@@ -1153,12 +1154,19 @@ impl Execution<'_> {
         } else {
             vec![]
         };
-        // A mounted template can use text search in several nested
-        // views. Only complete, unmodified stored collections can use the
-        // head's postings and corpus statistics.
+        // A projection that reads fields after ranking still needs its
+        // source rows. It can use the same postings as a mounted template
+        // when the stored collection is complete and unmodified.
         let mut mounted = MountedSearch::default();
-        if skip && installed.ui.is_some() && installed.branch.is_none() {
+        let template = skip && installed.ui.is_some();
+        if (template || posting_query.is_some())
+            && pending_search.is_none()
+            && installed.branch.is_none()
+        {
             for (&query, def) in &plan.queries {
+                if !template && Some(query) != posting_query {
+                    continue;
+                }
                 let Some(candidate) =
                     commonfabric_core_exec::eval::postings::Site::new(plan, def, 0)
                 else {

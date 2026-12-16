@@ -2,18 +2,18 @@
 
 import { parseArgs } from "@std/cli/parse-args";
 
-import { type Board, boardFor, pathOf, refresh, updates } from "./board.ts";
+import { boardFor, pathOf } from "./board.ts";
+import { browse } from "./browse.ts";
 import { follow, kinds, record } from "./follow.ts";
 import {
-  FIELDS,
   formatTopic,
   formatTopicLine,
-  searchTopics,
-  type Topic,
+  type Listing,
   topicRecord,
-} from "./mirror.ts";
-import { similarTopics } from "./similar.ts";
-import { find, write } from "./write.ts";
+} from "./topic.ts";
+import { Session } from "./session.ts";
+import { activity, discussion, search } from "./views.ts";
+import { write } from "./write.ts";
 
 const help = `Usage: deno task -q topics <command> [options]
 
@@ -21,18 +21,16 @@ Set TOPICS_BOARD to the cf:// instance and CF_KEY_FILE to your authorized
 signing key. CF_SERVER, CF_DEPLOYMENT and CF_JOURNAL work as in cf.
 -i, --identity FILE overrides CF_KEY_FILE.
 
-  search [regex...]        Match every term, most recent activity first.
-      --in FIELDS          Comma-separated ${FIELDS.join(", ")}.
-  similar [text]           Rank shared words in titles and bodies.
-      -n, --limit N        List up to N matches (default 20).
-      --exclude REGEX      Exclude matching titles (repeatable).
+  search [words...]        Match words and the last prefix, or list activity.
+  similar [text]           Rank related titles and bodies by relevant words.
+      -n, --limit N        List up to N matches (default 20, maximum 50).
+      --exclude REGEX      Exclude matching titles from the top 50 (repeatable).
   show TOPIC...            Read by top/42, 42, #42, row address or unique ID
                            fragment of at least eight hex digits.
       --last N             Last N live comments, numbered in the full thread.
       --comments-since DATE  Only comments since this date or time.
       --seen FILE          Record these threads for follow.
-  --json, --offline        Available with search, similar and show.
-  sync [--rebuild]         Refresh the local copy and print its path.
+  --json                   Available with search, similar and show.
   follow TOPIC... --seen FILE  Print changes since last seen or wait for one.
       --only KINDS         Comma-separated ${kinds.join(", ")}.
       --match REGEX        Match change text. Filtered changes count as seen.
@@ -57,10 +55,9 @@ original outcome. Running it without the ID requests another write.`;
 
 const authored = ["agent-name", "seen", "invocation"];
 const options: Record<string, readonly string[]> = {
-  search: ["json", "offline", "in", "limit", "exclude"],
-  similar: ["json", "offline", "limit", "exclude"],
-  show: ["json", "offline", "last", "comments-since", "seen"],
-  sync: ["rebuild"],
+  search: ["json", "limit", "exclude"],
+  similar: ["json", "limit", "exclude"],
+  show: ["json", "last", "comments-since", "seen"],
   follow: ["seen", "agent-name", "match", "only"],
   browse: ["agent-name"],
   watch: [],
@@ -103,75 +100,11 @@ function count(given?: string) {
   return n;
 }
 
-function line(t: Topic) {
+function line(t: Listing) {
   return formatTopicLine(t, {
     now: Date.now(),
     timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
   });
-}
-
-function listing(t: Topic) {
-  const { number, address, title, createdAt, createdBy, lastActivityAt } = t;
-  return {
-    number,
-    address,
-    title,
-    createdAt,
-    createdBy,
-    lastActivityAt,
-    comments: t.comments.length,
-  };
-}
-
-/** Interactive commands share the same signed write and verification path. */
-async function browse(
-  board: Board,
-  topics: Topic[],
-  initial?: string,
-  agent?: string,
-) {
-  if (!Deno.stdin.isTerminal()) throw new Error("Run browse in a terminal.");
-  let term: string | null = initial ?? "";
-  while (term !== null && term !== "q") {
-    try {
-      const reply = /^reply (\S+)$/.exec(term);
-      if (term === "new" || reply) {
-        const target = reply ? find(topics, reply[1]) : undefined;
-        const title = target ? "top/" + target.number : prompt("Title")?.trim();
-        const text = title && prompt(target ? "Comment on " + title : "Body");
-        if (
-          title && text?.trim() &&
-          confirm(target ? "Post comment?" : "File Topic?")
-        ) {
-          await write(board, topics, {
-            command: target ? "comment" : "new",
-            args: [title, text],
-            agent: agent || prompt("Author")?.trim(),
-          });
-          topics = await refresh(board);
-        }
-      } else if (
-        /^(?:top\/|#)?\d+$/.test(term) || term.startsWith("cf://") ||
-        term.startsWith("cfrow1:")
-      ) {
-        const t = find(topics, term);
-        console.log(formatTopic(t, t.address));
-      } else {
-        if (term === "refresh") {
-          topics = await refresh(board);
-          term = "";
-        }
-        console.log(
-          searchTopics(topics, [pattern(term)]).slice(0, 20).map((hit) =>
-            line(hit.topic)
-          ).join("\n"),
-        );
-      }
-    } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error));
-    }
-    term = prompt("Search, Topic number, new, reply NUMBER, refresh or q");
-  }
 }
 
 async function main() {
@@ -183,7 +116,6 @@ async function main() {
       "invocation",
       "limit",
       "kind",
-      "in",
       "exclude",
       "last",
       "comments-since",
@@ -191,7 +123,7 @@ async function main() {
       "only",
       "match",
     ],
-    boolean: ["json", "offline", "rebuild", "help"],
+    boolean: ["json", "help"],
     collect: ["exclude"],
     alias: { i: "identity", n: "limit", h: "help" },
     unknown: (arg) => {
@@ -210,15 +142,12 @@ async function main() {
       "invocation",
       "limit",
       "kind",
-      "in",
       "last",
       "comments-since",
       "seen",
       "only",
       "match",
       "json",
-      "offline",
-      "rebuild",
       "exclude",
     ] as const
   ) {
@@ -244,7 +173,6 @@ async function main() {
     search: [0, Infinity],
     similar: [1],
     show: [1, Infinity],
-    sync: [0],
     watch: [0],
     browse: [0, 1],
     follow: [1, Infinity],
@@ -257,36 +185,31 @@ async function main() {
   const agent = (f["agent-name"] ?? Deno.env.get("CF_AGENT_NAME"))?.trim();
   const seen = f.seen === undefined ? undefined : pathOf(f.seen);
   const board = await boardFor(f.identity);
-  const select = (topics: Topic[]) => args.map((arg) => find(topics, arg));
+  await using session = new Session(board);
   if (command === "follow") {
     if (!seen) throw new Error("Pass --seen FILE to follow.");
     return await follow(
-      board,
+      session,
       seen,
-      select,
+      args,
       agent,
       list(f.only, kinds),
       f.match ? pattern(f.match) : undefined,
     );
   }
   if (command === "watch") {
-    for await (const topics of updates(board)) {
-      console.log(
-        searchTopics(topics, []).slice(0, 20).map((hit) => line(hit.topic))
-          .join("\n"),
-      );
+    for await (const topics of activity(session)) {
+      console.log(topics.slice(0, 20).map(line).join("\n"));
     }
     return;
   }
-  const topics = await refresh(board, f);
-  if (command === "sync") {
-    return console.log(topics.length + " Topics in " + board.path);
-  }
   if (command === "browse") {
-    return await browse(board, topics, args[0], agent);
+    return await browse(session, args[0], agent);
   }
   if (command === "show") {
-    const selected = select(topics);
+    const selected = await Promise.all(
+      args.map((ref) => discussion(session, ref)),
+    );
     const date = f["comments-since"];
     const since = date === undefined
       ? undefined
@@ -304,50 +227,30 @@ async function main() {
   if (command === "search" || command === "similar") {
     const limit = count(f.limit) ?? 20;
     const exclude = f.exclude.map(pattern);
-    const hits = command === "search"
-      ? searchTopics(topics, args.map(pattern), {
-        fields: list(f.in, FIELDS),
-        exclude,
-      })
-      : similarTopics(topics, args[0], { exclude });
-    const listed = hits.slice(0, limit);
+    if (limit > 50) throw new Error("Choose a limit of 50 or less.");
+    const hits = (await search(session, args.join(" "), command === "similar"))
+      .filter((t) => !exclude.some((re) => re.test(t.title)));
+    const topics = hits.slice(0, limit);
     if (f.json) {
-      console.log(
-        JSON.stringify(
-          {
-            matching: hits.length,
-            topics: listed.map((hit) => ({
-              ...listing(hit.topic),
-              ...("snippets" in hit
-                ? { matches: hit.snippets }
-                : { similarity: hit.similarity, shared: hit.shared }),
-            })),
-          },
-          null,
-          2,
-        ),
-      );
+      console.log(JSON.stringify({ matching: hits.length, topics }, null, 2));
     } else {
-      for (const hit of listed) {
-        console.log(line(hit.topic));
-        for (
-          const snippet of "snippets" in hit
-            ? hit.snippets
-            : ["Shared words: " + hit.shared.join(", ")]
-        ) console.log("    " + snippet);
-      }
-      console.log(hits.length + " of " + topics.length + " Topics match.");
+      for (const topic of topics) console.log(line(topic));
+      console.log(topics.length + " Topics shown.");
     }
     return;
   }
-  await write(board, topics, {
+  const topic = await write(session, {
     command,
     args,
     agent,
     seen,
     kind: f.kind,
     invocation: f.invocation,
-  });
+  }, (id) => console.error("Invocation " + id));
+  console.log(
+    (command === "new" ? "Created" : "Confirmed") + " top/" + topic.number +
+      " (" + topic.address + ").",
+  );
 }
 
 if (import.meta.main) {

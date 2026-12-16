@@ -537,7 +537,8 @@ impl Browser {
         }
         let mut image = projection
             .mounted
-            .image(live, &request, &eval, &display, labels, project)?;
+            .image(live, &request, &eval, &display, labels, project)?
+            .ok()?;
         windows.origins = projection.origins;
         if project {
             let collected =
@@ -797,12 +798,12 @@ impl MountedSearch {
         display: &commonfabric_core_kernel::Clearance,
         labels: &mut LabelDictionary,
         directory: bool,
-    ) -> Option<views::Image> {
+    ) -> Option<Result<views::Image, ReadFailure>> {
         let mut render = |evaluator: &Evaluator| {
-            view_image(eval.plan(), request, evaluator, display, labels, directory).ok()
+            view_image(eval.plan(), request, evaluator, display, labels, directory)
         };
         if self.sites.is_empty() {
-            return render(eval);
+            return Some(render(eval));
         }
         live.reader
             .borrow_mut()
@@ -815,7 +816,7 @@ impl MountedSearch {
                 };
                 Ok(render(&eval.with_postings(&postings)))
             })
-            .ok()?
+            .ok()
     }
 }
 

@@ -2610,6 +2610,49 @@ fn install_newest(s: &Server, source: &str) -> (String, String, Value) {
     (space, app, saved)
 }
 
+/// A client can search, write and replace one subscription on one lease.
+/// Check the projected search against an independent full scan.
+#[test]
+fn session_follows_parameterized_search_through_a_write() {
+    let s = Server::checking_loads();
+    let source=NEWEST.replace("import {pattern,", "import {searchText,pattern,").replace("  count:s.items.length,", r#"  hits:(text:string)=>searchText(s.items,text,{fields:row=>[row.key],prefix:true}).slice(0,50).map(hit=>hit.row.key),"#);
+    let (_, app, _) = install_newest(&s, &source);
+    let mut process = Process(
+        s.command(1, &["session"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = process.0.stdin.take().unwrap();
+    let mut lines = BufReader::new(process.0.stdout.take().unwrap()).lines();
+    let mut receive = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    let mut send = |v: Value| writeln!(stdin, "{v}").unwrap();
+    let hits = format!("{app}/hits");
+    let parameters = "0100000004040000007400720065006500";
+    send(json!({"id":1,"op":"follow","address":hits,"parameters":parameters}));
+    let first = receive();
+    assert_eq!(first["reply"]["status"], "first", "{first}");
+    send(
+        json!({"id":2,"op":"call","address":format!("{app}/fill"),"event":"71".repeat(32),"args":{"rows":[{"0":1,"1":"trees"},{"0":2,"1":"fruit"}]}}),
+    );
+    let mut replies = [receive(), receive()];
+    replies.sort_by_key(|v| v["id"].as_u64());
+    assert_eq!(replies[0]["reply"]["status"], "delta", "{replies:?}");
+    assert_eq!(replies[1]["reply"]["status"], "committed");
+    send(json!({"id":1,"op":"cancel"}));
+    send(json!({"id":3,"op":"read","address":format!("{app}/absent")}));
+    let error = receive();
+    assert_eq!(error["id"], 3);
+    assert_eq!(error["reply"]["status"], "not-found", "{error}");
+    send(json!({"id":4,"op":"read","address":hits,"parameters":parameters}));
+    let reply = receive();
+    assert_eq!(reply["id"], 4);
+    assert_eq!(column(&reply["reply"]), vec![json!("trees")]);
+    drop(stdin);
+    assert!(process.0.wait().unwrap().success());
+}
+
 /// A literal search, an authored offset, and a second instance exercise
 /// the same subscription path as parameterized mail search.
 fn search_window(s: &Server, size: usize) -> u64 {
@@ -2617,7 +2660,8 @@ fn search_window(s: &Server, size: usize) -> u64 {
         .replace("import {pattern,", "import {searchText,pattern,")
         .replace(
             "  count:s.items.length,",
-            r#"  total:searchText(s.items,"word",{fields:(row)=>[row.key]}).length,
+            r#"  mapped:(q:string)=>searchText(s.items,q,{fields:r=>[r.key]}).slice(0,5).map(h=>h.row.key),
+  total:searchText(s.items,"word",{fields:(row)=>[row.key]}).length,
   hits:searchText(s.items,"word",{fields:(row)=>[row.key]}).slice(3,8),
   past:searchText(s.items,"word",{fields:(row)=>[row.key]}).slice(1000,1010),"#,
         );
@@ -2637,6 +2681,13 @@ fn search_window(s: &Server, size: usize) -> u64 {
         let reply = s.ok(&["read", &address]);
         assert_eq!(reply["rows"].as_array().map(Vec::len), Some(0), "{reply}");
     }
+    let mapped = s.ok(&[
+        "read",
+        &format!("{app}/mapped"),
+        "--parameters",
+        "01000000040400000077006f0072006400",
+    ]);
+    assert_eq!(column(&mapped).len(), 5);
     let count = s.ok(&["read", &format!("{app}/total")]);
     assert_eq!(scalar(&count).as_f64(), Some(1000.0), "{count}");
     let cursor = parse_lenient(count["rows"][0].as_str().unwrap(), None).unwrap();

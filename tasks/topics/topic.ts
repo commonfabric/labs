@@ -2,9 +2,7 @@
 
 import { z } from "zod";
 
-import { minOf } from "@commonfabric/collections/math";
-
-/** A complete discussion as stored in the private offline copy and seen file. */
+/** A complete discussion as stored in a private follow baseline. */
 export const discussion = z.object({
   address: z.string(),
   number: z.string(),
@@ -35,134 +33,18 @@ export const discussion = z.object({
 export type Topic = z.infer<typeof discussion>;
 type TopicComment = Topic["comments"][number];
 
-/** A Topic that matched a search, with the lines that matched. */
-export interface SearchHit {
-  topic: Topic;
-  snippets: string[];
-}
-
-/** Lines of context shown for each matching Topic. */
-const SNIPPETS_PER_TOPIC = 3;
-
-/** Characters of a matching line shown around its first match. */
-const SNIPPET_WIDTH = 200;
-
-/**
- * The Topics matching every one of `patterns` somewhere in the title, the
- * body, a comment, a link, or the name of an author, or in those of them
- * `fields` names, newest activity first, less those whose titles match a
- * pattern of `exclude`. Retracted comments and links are not searched. With
- * no patterns, every Topic not excluded matches.
- */
-export function searchTopics(
-  topics: readonly Topic[],
-  patterns: readonly RegExp[],
-  { fields = FIELDS, exclude = [] }: SearchScope = {},
-): SearchHit[] {
-  const hits: SearchHit[] = [];
-  for (const topic of topics) {
-    if (exclude.some((pattern) => matches(topic.title, pattern))) continue;
-    const sections = topicSections(topic).filter(({ field }) =>
-      fields.includes(field)
-    );
-    if (!patterns.every((p) => sections.some(({ text }) => matches(text, p)))) {
-      continue;
-    }
-    const snippets = sections.flatMap(({ field, label, text }) =>
-      field === "title" || field === "authors"
-        ? []
-        : text.split("\n").flatMap((line) => {
-          const at = firstMatch(line, patterns);
-          return at === undefined ? [] : [`${label}: ${excerpt(line, at)}`];
-        })
-    ).slice(0, SNIPPETS_PER_TOPIC);
-    hits.push({ topic, snippets });
-  }
-  return hits.sort((a, b) => b.topic.lastActivityAt - a.topic.lastActivityAt);
-}
-
-/** The parts of a Topic a search term can match. */
-export const FIELDS = [
-  "title",
-  "body",
-  "comments",
-  "links",
-  "authors",
-] as const;
-
-/** One of {@link FIELDS}. */
-export type Field = typeof FIELDS[number];
-
-/** Where a search looks, and which Topics it leaves out by their titles. */
-export interface SearchScope {
-  /** The parts a term may match, every part when not given. */
-  fields?: readonly Field[];
-
-  /** Patterns a Topic's title matches to be left out. */
-  exclude?: readonly RegExp[];
-}
-
-/**
- * The searchable parts of a Topic: each is one of {@link FIELDS}, with a
- * label a match is shown under and the text it matches.
- */
-function topicSections(
-  topic: Topic,
-): { field: Field; label: string; text: string }[] {
-  const comments = presentComments(topic);
-  const links = topic.links;
-  return [
-    { field: "title", label: "title", text: topic.title },
-    { field: "body", label: "body", text: topic.body },
-    ...comments.map((comment, index) => ({
-      field: "comments" as const,
-      label: `comment ${index + 1} (${comment.author})`,
-      text: comment.body,
-    })),
-    ...links.map((link) => ({
-      field: "links" as const,
-      label: "link",
-      text: `${link.label} ${link.url}`,
-    })),
-    ...[
-      topic.createdBy,
-      ...comments.map((comment) => comment.author),
-      ...links.map((link) => link.addedBy),
-    ].map((text) => ({ field: "authors" as const, label: "author", text })),
-  ];
-}
-
-/**
- * Whether `pattern` matches `text`, searching from its start whatever the
- * pattern's `lastIndex`, which this leaves as it was. `RegExp.prototype.test`
- * instead starts a global or sticky pattern at its `lastIndex` and moves it.
- */
-export function matches(text: string, pattern: RegExp): boolean {
-  return text.search(pattern) >= 0;
-}
-
-function firstMatch(
-  line: string,
-  patterns: readonly RegExp[],
-): number | undefined {
-  const found = patterns.map((pattern) => line.search(pattern)).filter((at) =>
-    at >= 0
-  );
-  return found.length === 0 ? undefined : minOf(found);
-}
-
-function excerpt(line: string, at: number): string {
-  const trimmed = line.trim();
-  const offset = at - (line.length - line.trimStart().length);
-  if (trimmed.length <= SNIPPET_WIDTH) return trimmed;
-  const start = Math.max(
-    0,
-    Math.min(offset - 60, trimmed.length - SNIPPET_WIDTH),
-  );
-  const end = start + SNIPPET_WIDTH;
-  return (start > 0 ? "…" : "") + trimmed.slice(start, end) +
-    (end < trimmed.length ? "…" : "");
-}
+/** The fields a result row needs without downloading a discussion. */
+export type Listing =
+  & Pick<
+    Topic,
+    | "address"
+    | "number"
+    | "title"
+    | "createdAt"
+    | "createdBy"
+    | "lastActivityAt"
+  >
+  & { comments: number };
 
 /** The moment a listing is made, and the time zone it is read in. */
 export interface Now {
@@ -219,8 +101,8 @@ function count(n: number, noun: string): string {
  * One line naming a Topic: its number, when it was last active as seen at
  * `now`, its title, and its size.
  */
-export function formatTopicLine(topic: Topic, now: Now): string {
-  const present = presentComments(topic).length;
+export function formatTopicLine(topic: Listing, now: Now): string {
+  const present = topic.comments;
   return `top/${topic.number}  ${when(topic.lastActivityAt, now)}  ` +
     topic.title +
     (present === 0 ? "" : `  [${count(present, "comment")}]`);
