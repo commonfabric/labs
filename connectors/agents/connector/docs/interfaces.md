@@ -45,6 +45,7 @@ normalized or Fabric APIs.
 | `codexTransport`        | `stdio`, `managed`, or `proxy`                                                                                                                                                             |
 | `codexSocket`           | Optional socket passed to Codex proxy mode                                                                                                                                                 |
 | `allowDangerFullAccess` | Explicit permission for Claude bypass mode and unrestricted Codex turns                                                                                                                    |
+| `acpConcurrentPrompts`  | States that the ACP agent takes a `session/prompt` for a session whose prompt is still running, and adds it to that turn. The ACP driver then offers `sendInput()`                         |
 
 `createAgentDriver(config)` selects the class named by `config.driver`. It does
 not start the driver. Each bundled driver trims and lowercases `config.id` when
@@ -87,6 +88,11 @@ interface AgentDriver {
     key: string,
     value: unknown,
   ): Promise<CommandExecutionResult>;
+  sendInput?(
+    nativeSessionId: string,
+    input: PromptInput,
+  ): Promise<CommandExecutionResult>;
+  readUsage?(): Promise<UsageReport | null>;
 }
 ```
 
@@ -112,6 +118,209 @@ the provider operation has started. This callback refreshes every command target
 while the provider operation remains active. Drivers that can report active
 provider state through `readSession()` keep that state observable until the
 refresh finishes.
+
+### Live events
+
+`CommandExecutionOptions.onEvent` receives every provider event of one prompt or
+start as a `DriverEvent`:
+
+```ts
+interface DriverEvent {
+  nativeSessionId: string;
+  sequence: number;
+  native: unknown;
+  message?: LiveMessage;
+  usage?: UsageReport;
+}
+```
+
+`sequence` counts the events of that command from 0 without gaps. `native` is
+the provider's own value, unmodified: a Claude `SDKMessage`, a Codex App Server
+notification with its `method` and `params`, or an ACP `SessionNotification`.
+
+`message` is present when the event is a message, or part of one, that the
+stored session also holds. It is a `NormalizedMessage` without `rawIndex`,
+derived by the code that derives `normalizedMessages` in `readSession()`.
+`partial: true` marks an event that reports a message still being produced; the
+message arrives again, complete, in a later event. `usage` is present when the
+event reports subscription limits, as "Subscription limits" describes.
+
+| Driver | Events with `message`                                                    | `message.id`                                       |
+| ------ | ------------------------------------------------------------------------ | -------------------------------------------------- |
+| Claude | `user`, `assistant`, `system`; `stream_event` (partial)                  | The message `uuid`, which the stored message keeps |
+| Codex  | `item/completed`; `item/started` and `item/agentMessage/delta` (partial) | The item ID, which the stored item keeps           |
+| ACP    | Every session update                                                     | `update-<n>`, the update's position in the session |
+
+ACP session updates carry no identity of their own. A live ID is the update's
+position among the updates the driver holds for the session, which is the ID a
+`readSession()` made while the prompt runs gives the same update. An ID read
+after the prompt is the update's position in the replay `loadSession` then
+produces, and an agent may replay a session in fewer updates than it sent:
+Antigravity replays a message it streamed in several chunks as one. A consumer
+of an ACP agent that loads sessions therefore does not match live messages to
+stored ones by ID.
+
+A driver calls `onEvent` in arrival order and does not await it. A callback that
+throws, or whose promise rejects or never settles, does not change the command's
+result or delay it. A consumer that needs back-pressure queues events itself.
+The provider's terminal event, a Claude `result` or a Codex `turn/completed`, is
+delivered before the command's promise resolves. No event is delivered after it
+resolves. A command that `stop()` ends delivers no terminal event, and its
+result is `unknown`.
+
+`partialMessages: true` additionally asks for token-level events where the
+provider makes them optional. Only Claude does: the driver then sets the SDK's
+`includePartialMessages`. Without `onEvent` the option has no effect. Codex
+always sends its message deltas.
+
+### Permission requests
+
+`CommandExecutionOptions.onPermissionRequest` decides the permission requests a
+provider raises during one prompt or start:
+
+```ts
+interface PermissionRequest {
+  id: string;
+  nativeSessionId: string;
+  tool: string;
+  title?: string;
+  input: unknown;
+  options: PermissionOption[];
+  native: unknown;
+}
+
+interface PermissionOption {
+  id: string;
+  label: string;
+  kind: "allow-once" | "allow-always" | "deny-once" | "deny-always" | "other";
+}
+
+interface PermissionDecision {
+  outcome: "allow" | "deny";
+  optionId?: string;
+  message?: string;
+  native?: Record<string, unknown>;
+}
+```
+
+`tool`, `title`, and `input` say what will run. `options` are the provider's
+choices in its order. `native` carries the provider's request as the driver
+received it: for Claude the `canUseTool` arguments as
+`{ toolName, input, ...options }` without the abort signal, for Codex the server
+request's `{ method, params }` without its JSON-RPC ID, and for ACP the
+`session/request_permission` parameters. `id` is the provider's own identity for
+the request and is stable for its life.
+
+| Driver | `id`                        | `tool`                           | `input`                                           | `options`                                                                          |
+| ------ | --------------------------- | -------------------------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Claude | The tool use ID             | The tool name                    | The tool input                                    | `allow`, `deny`, and `allow-always` when the SDK suggests rules                    |
+| Codex  | The approval ID, or item ID | `commandExecution`, `fileChange` | `command` and `cwd`, or `changes` and `grantRoot` | The request's `availableDecisions`, or accept, accept for session, decline, cancel |
+| Codex  | The item or call ID         | The server request's method      | The request's `params`                            | None                                                                               |
+| ACP    | The tool call ID            | The tool call's kind             | The tool call's `rawInput`                        | The agent's options under their own option IDs                                     |
+
+`{ outcome: "allow" }` and `{ outcome: "deny" }` are complete decisions. They
+select the first `allow-once` or `deny-once` option. `optionId` selects another
+offered option; one that is not offered, or whose kind contradicts the outcome,
+is ignored. A denial of a request with no `deny-once` option selects the first
+option that denies. An allowance is never widened that way: a request whose only
+allowance is `allow-always` is granted only by naming that option, and an allow
+decision that selects nothing is not granted (Codex declines the request, ACP
+cancels it). `message` reaches the agent with a Claude denial. `native` fields
+are added to the provider answer the driver builds, for answers the options
+cannot express, such as a Claude `updatedInput`. They cannot turn a denial into
+an allowance: the field that states a denial is the driver's. An allowance may
+name a different Codex `decision` that way.
+
+The second Codex row is a server request that is not an approval, such as one
+that asks the user a question. It has no options, and the outcome alone cannot
+answer it: `native` is the request's result, and a decision without `native`
+refuses the request with a JSON-RPC error.
+
+A callback that throws, rejects, or returns no outcome denies the request. The
+callback's `signal` aborts when the request no longer needs a decision: the
+command was cancelled, the provider withdrew the request, the command ended, or
+the driver stopped. The driver then answers the provider itself, and ignores a
+decision that arrives later. Requests do not hold up event delivery or one
+another. A request holds its own turn until the callback settles or the signal
+aborts, so a callback that does neither holds the command open until it is
+cancelled.
+
+Without the callback, each driver answers as its provider section describes.
+Codex and ACP requests are not granted. Claude applies the session's permission
+mode, which grants what that mode grants.
+
+### Input to a running prompt
+
+`sendInput(nativeSessionId, input)` gives further user input to the prompt or
+start the driver is running for that session, without waiting for it to end. A
+driver that can do so reports `capabilities.midTurnInput`. The method is
+optional, and a driver that has it returns `unsupported` when the session has no
+running command able to take input. A caller that may send input starts the
+command with `acceptInput`: a provider that has to open a command differently to
+take input (Claude) does so only then, and one that does not (Codex, ACP)
+ignores the option.
+
+A `succeeded` result means the provider accepted the input, not that the agent
+has acted on it. The provider decides whether the input changes the turn in
+progress or runs as a turn after it. Either way the input belongs to the running
+command: its events reach that command's `onEvent`, and the command's promise
+resolves only after the turn that took the input up.
+
+| Driver | How input is given                                   | When it is accepted                                                |
+| ------ | ---------------------------------------------------- | ------------------------------------------------------------------ |
+| Claude | A further user message on the query's input sequence | While a command started with `acceptInput` is running              |
+| Codex  | `turn/steer`, naming the running turn                | While a turn this connector started is running                     |
+| ACP    | A further `session/prompt` for the session           | While a prompt runs, for a source that sets `acpConcurrentPrompts` |
+
+`CommandExecutionOptions.acceptInput` exists because Claude must be told when a
+query starts whether more input will follow. Codex and ACP ignore the option.
+`cancel()` and `stop()` end a command together with any input the provider has
+not taken up, although `sendInput()` returned `succeeded` for it.
+
+ACP defines no input to a running prompt, so the ACP driver reports
+`midTurnInput` and sends input only for a source whose configuration states that
+its agent takes a concurrent prompt. The ACP section describes what the driver
+then relies on.
+
+### Subscription limits
+
+A provider account that runs under a subscription has limits on how much work it
+accepts in a window of time. A `UsageReport` holds the limits a provider
+reported at one moment, with the provider's payload as `native`:
+
+```ts
+interface UsageLimit {
+  window: string;
+  usedPercent: number | null;
+  resetsAt: string | null;
+  status?: "allowed" | "warning" | "rejected";
+}
+```
+
+`window` is `five-hour` or `seven-day` for those windows, and otherwise a name
+made from the provider's own. `usedPercent` is a percentage, which passes 100
+when the provider lets use run past the limit. `resetsAt` is an ISO 8601
+instant. Either is `null` when the provider did not say.
+
+A report reaches a caller in two ways. An event that carries limits has them as
+`DriverEvent.usage`, and `readUsage()` returns the current report, or `null`
+when there is none. A driver that has the method reports `capabilities.usage`.
+
+| Driver | Events with `usage`                                              | `readUsage()`                                                        |
+| ------ | ---------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Claude | `rate_limit_event`, which reports one limit                      | The last limit any query reported for each window, `null` before any |
+| Codex  | `account/rateLimits/updated`, delivered to every running command | The answer to `account/rateLimits/read`, `null` when it is refused   |
+| ACP    | None                                                             | Not available                                                        |
+
+Claude reports the limit that currently applies, and only when a query runs, so
+a Claude report can hold neither every window nor a share used. A
+`rate_limit_event` whose status is `allowed` has been seen to carry no
+`utilization`, and its limit then has `usedPercent: null`. The `native` of a
+Claude `readUsage()` report is the array of the events it was made from. Its
+`status` is Claude's own. A Codex `status` is derived: a limit is `rejected`
+once its `usedPercent` reaches 100 and `allowed` below that. The remaining
+fields of either provider, such as Claude's overage state and Codex's plan and
+credits, are in `native` only.
 
 ### Collection
 
@@ -277,8 +486,12 @@ version, and `DriverCapabilities`.
 
 The capability booleans describe inventory, reads, prompts, cancellation,
 renaming, modes, and configuration options. `startSession` is present and `true`
-for a driver that can start a session, and absent otherwise. `modes` lists
-accepted mode IDs. `configOptions` carries provider-defined option descriptions.
+for a driver that can start a session, and absent otherwise. `midTurnInput` is
+present and `true` for a driver whose `sendInput()` can reach a running prompt,
+and `usage` for one whose `readUsage()` reports subscription limits. Every
+driver delivers live events and asks for permission decisions, so neither has a
+flag. `modes` lists accepted mode IDs. `configOptions` carries provider-defined
+option descriptions.
 
 Unsupported methods still exist on every driver. They return a
 `CommandExecutionResult` with status `unsupported` and a structured error.
@@ -392,8 +605,21 @@ Cancellation during that metadata lookup marks the pending prompt and prevents
 the query from starting. Stopping the driver does the same for every pending
 prompt. A prompt submitted after the driver stops fails without calling the SDK.
 
+With `onEvent`, the driver delivers every message the query yields, including
+the final `result` message. With `partialMessages` as well, it passes
+`includePartialMessages: true` and the SDK also yields `stream_event` messages.
+
+With `onPermissionRequest`, the driver passes the SDK a `canUseTool` function
+that asks the callback. An allow decision returns the tool input unchanged, and
+the `allow-always` option also returns the SDK's suggested permission updates. A
+request aborted before it is decided denies the tool with `interrupt: true`.
+Without the callback the driver passes no `canUseTool`, and the session's
+permission mode decides. The SDK does not consult `canUseTool` for a tool its
+permission mode or rules already settle.
+
 The final SDK result determines the command status. Cancellation calls
-`interrupt()` only for a query started by this connector instance.
+`interrupt()` only for a query started by this connector instance, after
+aborting that query's undecided permission requests.
 
 A start runs where its source lists: in the source's configured `cwd`, and a
 start naming any other directory fails; a source without one runs the start in
@@ -427,6 +653,28 @@ Mode and model settings are kept in process memory per session. They apply to
 connector-owned prompts. `bypassPermissions` is advertised only when
 `allowDangerFullAccess` is true.
 
+A prompt or headless start with `acceptInput` gives `query()` a sequence of user
+messages instead of a string, and passes the Claude Code flag
+`--replay-user-messages`. The sequence opens with the prompt, and `sendInput()`
+appends to it. Claude emits each message again, marked `isReplay`, when it takes
+the message up: input that arrives while a tool runs joins the turn in progress,
+and input that arrives too late for that runs as a further turn with its own
+`result`. The driver ends the sequence, and with it the query, at the first
+`result` that follows the replay of every message given. A replay whose UUID is
+not one the driver sent is of someone else's message and counts for nothing. A
+query that has replayed none of the driver's messages ends at its first
+`result`. The command's outcome is that last `result`. `cancel()` ends the
+sequence at once, so input Claude has not taken up is dropped. Claude Code
+2.1.206 replays each message under the UUID the driver gave it.
+
+`stop()` ends every running query. Each undecided permission request is denied
+with `interrupt: true`, input not yet taken up is dropped, and a query that ends
+without a `result` gives its command the status `unknown`.
+
+The SDK runs the Claude Code it bundles, not the one installed on the machine. A
+profile whose default model that bundled version cannot run fails every query
+until the session's `model` option names one it can.
+
 ### Codex App Server
 
 The Codex transport uses JSON-RPC 2.0 objects separated by newlines on child
@@ -458,12 +706,46 @@ Prompts call `thread/resume` and then `turn/start`. The driver waits for the
 matching `turn/completed` notification. Cancellation calls `turn/interrupt` only
 for a turn started by this connector instance. Rename calls `thread/name/set`.
 
+`sendInput()` calls `turn/steer` with the input and, as `expectedTurnId`, the
+turn this connector instance started for the thread. Codex adds the input to
+that turn. A steer Codex refuses, as it does once the turn has ended, returns a
+failure with code `steer-refused`. A steer Codex never answers, because the app
+server exited or stopped first, returns an unknown outcome with code
+`steer-outcome-unknown`: Codex may have taken the input.
+
+With `onEvent`, the driver delivers the notifications whose `params.threadId`
+names the prompt's thread, from before `thread/resume` until `turn/completed`. A
+notification that arrives before `turn/start` answers is held until the answer
+names the turn. A notification that names a different turn, as one does that
+another client of the same app server started, is not delivered; one that names
+no turn is. An `account/rateLimits/updated` notification names no thread and is
+delivered to every running command, in its place among that command's other
+notifications. Other notifications without a thread ID are not delivered.
+
+The driver resumes threads and does not create them, so a thread's own approval
+policy and sandbox decide which actions ask for approval. A thread that has
+never run a turn has nothing to resume, and a prompt for it rejects.
+
 The transport retains up to 500 notifications so a completion that arrives
 before its waiter is registered can still satisfy that waiter. Process exit
 rejects all pending requests and notification waits.
 
-Codex command-execution and file-change approval requests are declined because
-the connector has no interactive permission surface. When
+Codex command-execution and file-change approval requests for a thread whose
+running prompt has an `onPermissionRequest` callback go to that callback. The
+answer is the Codex decision the chosen option names, in the form the request's
+`availableDecisions` gave it. A file-change request names only its item, so the
+request's `input` takes the changes from the `item/started` notification for
+that item. Cancelling the prompt answers its undecided requests `cancel` and
+sends `turn/interrupt` only once those answers are written. Approval requests
+for any other thread are declined. Any other server request for such a thread
+reaches the callback with the request's method as `tool`, its `params` as
+`input`, and no options; the decision's `native` is sent as the request's
+result, and a decision without `native` refuses the request with a JSON-RPC
+error, as does any server request for a thread with no callback. The transport
+answers server requests without holding up the messages that follow them. An
+answer goes only to the app server process that asked: one decided after that
+process has gone is dropped, and a failure to write one to a running process
+ends the transport, which rejects all pending requests. When
 `allowDangerFullAccess` is true, connector-owned turns set approval policy to
 `never` and sandbox policy to `dangerFullAccess`.
 
@@ -481,13 +763,40 @@ the ACP SDK types.
 Session reads call `loadSession`. Session update notifications received during
 that call become native events. Their `sessionUpdate` kind, content, and ID
 provide the normalized message view. Loads for one native session are serialized
-because ACP notifications identify only the session, not the load request that
-produced them. This includes the fallback `loadSession` call that prepares a
-prompt when resume is unavailable. Loads for different sessions can overlap.
+because ACP notifications identify only the session, not the request that
+produced them. Loads for different sessions can overlap.
 
-Prompts call `resumeSession` when the agent advertises resume support. Otherwise
-they call `loadSession` before `prompt`. Cancellation is available only while a
-connector-owned prompt is active.
+Prompts open the session first. A prompt with `onEvent` calls `loadSession`, and
+the driver keeps the replayed updates, followed by a `user_message_chunk` update
+holding the prompt text, which is how a replay reports a prompt, and then by the
+prompt's own updates, until the prompt ends. A prompt without `onEvent` calls
+`resumeSession` when the agent advertises it and `loadSession` otherwise.
+Cancellation is available only while a connector-owned prompt is active.
+
+A load never overlaps a prompt whose updates the driver holds, because the
+replay and the prompt's own updates would be indistinguishable. A
+`readSession()` made while such a prompt runs calls no `loadSession`. It returns
+the updates the driver holds, those of the running prompt included. A prompt
+waits for a load of its session that is already in flight before it is sent. A
+read during a resumed prompt loads the session, and its replay can include the
+updates the prompt has produced so far.
+
+With `onEvent`, the driver delivers every session update notification that
+arrives for the session while `prompt` is pending. Updates replayed by the
+`loadSession` call that prepares a prompt are not delivered.
+
+`sendInput()` is unsupported unless the source sets `acpConcurrentPrompts`. With
+it, the driver reports `midTurnInput` and sends the input as a further
+`session/prompt` while the first is pending. The updates of both reach the
+running command's `onEvent`, and the command resolves when every prompt it sent
+has answered, with the last answer's stop reason. An agent that refuses the
+further prompt has left the turn in a state the driver cannot name, so the
+command's status is then `unknown` with code `prompt-outcome-unknown`. Input
+given after the driver has stopped, while the stopped prompt has yet to settle,
+returns that same outcome and is not recorded.
+
+`stop()` aborts every undecided permission request and ends the agent process. A
+prompt that was running has the status `unknown`.
 
 Session modes and configuration option descriptors are learned from successful
 `loadSession` and `resumeSession` responses. A later response replaces the
@@ -502,9 +811,12 @@ target session. Boolean options accept booleans. Select options accept only an
 advertised string value, including values nested in option groups. ACP has no
 portable rename operation.
 
-ACP permission requests return a cancelled outcome. The connector passes an
-empty MCP server list. Child stderr is copied to the connector's error output
-with an ACP prefix.
+A permission request for a session whose running prompt has an
+`onPermissionRequest` callback goes to that callback, and the answer selects the
+chosen option by its option ID. The answer is `cancelled` when no such prompt is
+running, when the prompt is cancelled before the decision, and when the decision
+selects no option the agent offered. The connector passes an empty MCP server
+list. Child stderr is copied to the connector's error output with an ACP prefix.
 
 ## Fabric protocol
 

@@ -5,14 +5,23 @@ import type {
   AgentSourceConfig,
   CommandExecutionOptions,
   CommandExecutionResult,
+  LiveMessage,
   NativeSessionSnapshot,
+  PermissionDecision,
+  PermissionRequest,
   PromptInput,
   SessionPage,
   SessionSummary,
   SourceDescriptor,
   StartInput,
+  UsageReport,
 } from "../types.ts";
 import { AsyncSerialQueue } from "../serial-queue.ts";
+import {
+  chosenPermissionOption,
+  commandEventSink,
+  permissionDecision,
+} from "./command-events.ts";
 import { normalizeSourceId } from "../session-contract.ts";
 
 interface ClaudeSessionInfo {
@@ -176,9 +185,166 @@ export interface ClaudeSdkAdapter {
   ): Promise<ClaudeSessionMessage[]>;
   renameSession(sessionId: string, title: string): Promise<void>;
   query(params: {
-    prompt: string;
+    prompt: string | AsyncIterable<unknown>;
     options?: Record<string, unknown>;
   }): ClaudeQuery;
+}
+
+/**
+ * The user messages of one query that accepts input while it runs. The SDK
+ * reads `messages`; the query ends once `close()` ends that sequence.
+ */
+class ClaudeInputQueue {
+  readonly #queued: unknown[] = [];
+  // The UUIDs of the messages Claude has not yet taken up, oldest first.
+  readonly #waiting: string[] = [];
+  #wake = Promise.withResolvers<void>();
+  #closed = false;
+  #replayed = false;
+
+  constructor(prompt: string) {
+    this.push(prompt);
+  }
+
+  /** Whether the query no longer accepts input. */
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  /**
+   * Whether Claude has taken up every message given to `push()`. A Claude
+   * that has replayed none of them does not say what it has taken up, and
+   * counts as having taken up everything, so that its first result ends the
+   * query.
+   */
+  get settled(): boolean {
+    return !this.#replayed || this.#waiting.length === 0;
+  }
+
+  /** The messages given to `push()`, until `close()`. */
+  async *messages(): AsyncGenerator<unknown, void> {
+    while (!this.#closed) {
+      if (this.#queued.length > 0) {
+        yield this.#queued.shift();
+        continue;
+      }
+      await this.#wake.promise;
+      this.#wake = Promise.withResolvers<void>();
+    }
+  }
+
+  push(text: string): void {
+    const uuid = crypto.randomUUID();
+    this.#waiting.push(uuid);
+    this.#queued.push({
+      type: "user",
+      message: { role: "user", content: [{ type: "text", text }] },
+      parent_tool_use_id: null,
+      uuid,
+    });
+    this.#wake.resolve();
+  }
+
+  /**
+   * Notes a message of the query. Claude replays each message it was given
+   * when it takes that message up, under the UUID it was given. A replay
+   * under any other UUID is of a message this queue did not send, and says
+   * nothing about the ones it did.
+   */
+  observe(message: unknown): void {
+    const value = message as
+      | { type?: unknown; uuid?: unknown; isReplay?: unknown }
+      | null;
+    if (value?.type !== "user" || value.isReplay !== true) return;
+    const index = this.#waiting.indexOf(String(value.uuid));
+    if (index < 0) return;
+    this.#replayed = true;
+    this.#waiting.splice(index, 1);
+  }
+
+  close(): void {
+    this.#closed = true;
+    this.#wake.resolve();
+  }
+}
+
+/** What the SDK tells `canUseTool` about a tool call besides its input. */
+interface ClaudeToolPermissionContext {
+  signal: AbortSignal;
+  suggestions?: unknown[];
+  title?: string;
+  toolUseID: string;
+  [key: string]: unknown;
+}
+
+/**
+ * A Claude tool permission check as a `PermissionRequest`. The SDK offers no
+ * list of choices, so the request offers allowing once, denying, and, when the
+ * SDK suggests permission rules that would stop it asking again, allowing with
+ * those rules.
+ */
+export function claudePermissionRequest(
+  nativeSessionId: string,
+  toolName: string,
+  input: Record<string, unknown>,
+  context: ClaudeToolPermissionContext,
+): PermissionRequest {
+  const { signal: _signal, ...details } = context;
+  return {
+    id: context.toolUseID,
+    nativeSessionId,
+    tool: toolName,
+    ...(context.title ? { title: context.title } : {}),
+    input,
+    options: [
+      { id: "allow", label: "Allow once", kind: "allow-once" },
+      ...(context.suggestions?.length
+        ? [{
+          id: "allow-always",
+          label: "Allow, and do not ask again",
+          kind: "allow-always" as const,
+        }]
+        : []),
+      { id: "deny", label: "Deny", kind: "deny-once" },
+    ],
+    native: { toolName, input, ...details },
+  };
+}
+
+/**
+ * The SDK `PermissionResult` for `decision` on `request`; without a decision,
+ * the one that denies the tool and ends the turn.
+ */
+export function claudePermissionResult(
+  request: PermissionRequest,
+  decision: PermissionDecision | undefined,
+): Record<string, unknown> {
+  if (!decision) {
+    return {
+      behavior: "deny",
+      message: "The command was cancelled.",
+      interrupt: true,
+    };
+  }
+  const option = chosenPermissionOption(request, decision);
+  if (decision.outcome === "allow" && option) {
+    return {
+      updatedInput: request.input,
+      ...(option.id === "allow-always"
+        ? {
+          updatedPermissions:
+            (request.native as { suggestions?: unknown }).suggestions,
+        }
+        : {}),
+      ...decision.native,
+      behavior: "allow",
+    };
+  }
+  return {
+    message: decision.message ?? "The request was denied.",
+    ...decision.native,
+    behavior: "deny",
+  };
 }
 
 const PAGE_SIZE = 100;
@@ -216,6 +382,95 @@ function textFrom(value: unknown): string | null {
   }
   if ("content" in record) return textFrom(record.content);
   return null;
+}
+
+/** The normalized view of a Claude session message, stored or live. */
+function normalizedClaudeMessage(
+  message: Pick<ClaudeSessionMessage, "type" | "uuid" | "message">,
+): LiveMessage {
+  return {
+    id: message.uuid,
+    role: message.type === "user" || message.type === "assistant" ||
+        message.type === "system"
+      ? message.type
+      : "unknown",
+    kind: message.type,
+    createdAt: null,
+    textPreview: textFrom(message.message),
+  };
+}
+
+/**
+ * The subscription limit a `rate_limit_event` message reports, and nothing
+ * for any other message. The SDK gives the share used as a fraction of the
+ * limit and the reset as seconds since the epoch.
+ */
+export function claudeUsage(value: unknown): UsageReport | undefined {
+  const message = asRaw(value);
+  if (message.type !== "rate_limit_event") return undefined;
+  const info = asRaw(message.rate_limit_info);
+  const status = info.status === "allowed"
+    ? "allowed"
+    : info.status === "allowed_warning"
+    ? "warning"
+    : info.status === "rejected"
+    ? "rejected"
+    : undefined;
+  return {
+    limits: [{
+      window: typeof info.rateLimitType === "string"
+        ? info.rateLimitType.replaceAll("_", "-")
+        : "unknown",
+      usedPercent: typeof info.utilization === "number"
+        ? info.utilization * 100
+        : null,
+      resetsAt: typeof info.resetsAt === "number"
+        ? new Date(info.resetsAt * 1000).toISOString()
+        : null,
+      ...(status ? { status } : {}),
+    }],
+    native: value,
+  };
+}
+
+/**
+ * The normalized view of one message of a running query: the view a stored
+ * session gives a `user`, `assistant`, or `system` message, a partial
+ * assistant message for a `stream_event`, and nothing for the SDK's other
+ * messages (results, status, rate limits), which no stored session holds.
+ */
+export function claudeLiveMessage(value: unknown): LiveMessage | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const message = value as Record<string, unknown>;
+  if (typeof message.uuid !== "string") return undefined;
+  switch (message.type) {
+    case "user":
+    case "assistant":
+    case "system":
+      return normalizedClaudeMessage({
+        type: message.type,
+        uuid: message.uuid,
+        message: message.message,
+      });
+    case "stream_event": {
+      const event = message.event && typeof message.event === "object"
+        ? message.event as Record<string, unknown>
+        : {};
+      const delta = event.delta && typeof event.delta === "object"
+        ? event.delta as Record<string, unknown>
+        : {};
+      return {
+        id: message.uuid,
+        role: "assistant",
+        kind: "stream_event",
+        createdAt: null,
+        textPreview: textFrom(delta.text ?? delta.thinking ?? null),
+        partial: true,
+      };
+    }
+    default:
+      return undefined;
+  }
 }
 
 function summaryFrom(
@@ -317,6 +572,12 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
   readonly #queryBaseEnvironment: Record<string, string>;
   readonly #activeQueries = new Map<string, ClaudeQuery>();
   readonly #pendingPrompts = new Map<string, PendingClaudePrompt>();
+  /** Aborts the undecided permission requests of each session's query. */
+  readonly #permissionAborts = new Map<string, AbortController>();
+  /** The input queue of each session's query that accepts input. */
+  readonly #inputs = new Map<string, ClaudeInputQueue>();
+  /** The last report of each limit window a query delivered, by window. */
+  readonly #usage = new Map<string, UsageReport>();
   readonly #sessionCwds = new Map<string, string | null>();
   readonly #sessionModes = new Map<string, string>();
   readonly #sessionModels = new Map<string, string>();
@@ -355,6 +616,8 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
         rename: true,
         setMode: true,
         setConfigOption: true,
+        midTurnInput: true,
+        usage: true,
         modes: [
           "default",
           "acceptEdits",
@@ -386,6 +649,8 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
       pending.cancellation ??= "stopped";
     }
     this.#pendingPrompts.clear();
+    for (const abort of this.#permissionAborts.values()) abort.abort();
+    for (const inputs of this.#inputs.values()) inputs.close();
     for (const query of this.#activeQueries.values()) query.close();
     this.#activeQueries.clear();
     return Promise.resolve();
@@ -437,14 +702,7 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
       summary: this.#summaryOf(info, connectorQueryActive),
       events: messages.map((message) => asRaw(message)),
       normalizedMessages: messages.map((message, rawIndex) => ({
-        id: message.uuid,
-        role: message.type === "user" || message.type === "assistant" ||
-            message.type === "system"
-          ? message.type
-          : "unknown",
-        kind: message.type,
-        createdAt: null,
-        textPreview: textFrom(message.message),
+        ...normalizedClaudeMessage(message),
         rawIndex,
       })),
       complete: true,
@@ -852,9 +1110,19 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
     let query: ReturnType<ClaudeSdkAdapter["query"]> | undefined;
     let lastMessage: unknown;
     let activated = false;
+    const deliver = commandEventSink(nativeSessionId, options.onEvent);
+    const decide = options.onPermissionRequest;
+    const permissionAbort = new AbortController();
+    if (decide) this.#permissionAborts.set(nativeSessionId, permissionAbort);
+    // A query given a sequence of messages stays open for more of them; one
+    // given a string ends with its first result.
+    const inputs = options.acceptInput
+      ? new ClaudeInputQueue(prompt)
+      : undefined;
+    if (inputs) this.#inputs.set(nativeSessionId, inputs);
     try {
       query = this.#sdk.query({
-        prompt,
+        prompt: inputs ? inputs.messages() : prompt,
         options: {
           ...sessionOptions,
           ...(this.#sessionModes.has(nativeSessionId)
@@ -865,6 +1133,36 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
             : {}),
           ...(this.#sessionModes.get(nativeSessionId) === "bypassPermissions"
             ? { allowDangerouslySkipPermissions: true }
+            : {}),
+          ...(options.onEvent && options.partialMessages
+            ? { includePartialMessages: true }
+            : {}),
+          // Claude then replays each user message as it takes the message
+          // up, which is how the driver knows pushed input has been used.
+          ...(inputs ? { extraArgs: { "replay-user-messages": null } } : {}),
+          ...(decide
+            ? {
+              canUseTool: async (
+                toolName: string,
+                input: Record<string, unknown>,
+                context: ClaudeToolPermissionContext,
+              ) => {
+                const request = claudePermissionRequest(
+                  nativeSessionId,
+                  toolName,
+                  input,
+                  context,
+                );
+                return claudePermissionResult(
+                  request,
+                  await permissionDecision(
+                    decide,
+                    request,
+                    AbortSignal.any([permissionAbort.signal, context.signal]),
+                  ),
+                );
+              },
+            }
             : {}),
           env: {
             ...this.#queryBaseEnvironment,
@@ -884,7 +1182,16 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
         await options.onSessionActive?.();
       }
       for await (const message of query) {
-        lastMessage = message;
+        const turnEnded = (message as { type?: unknown } | null)?.type ===
+          "result";
+        // A query that accepts input reports its outcome in its last result.
+        if (!inputs || turnEnded) lastMessage = message;
+        const usage = claudeUsage(message);
+        if (usage) this.#usage.set(usage.limits[0].window, usage);
+        deliver(message, { message: claudeLiveMessage(message), usage });
+        inputs?.observe(message);
+        // The turn that took up the last message given is the last turn.
+        if (turnEnded && inputs?.settled) inputs.close();
         if (!activated) {
           activated = true;
           await options.onSessionActive?.();
@@ -901,6 +1208,14 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
         },
       };
     } finally {
+      if (this.#permissionAborts.get(nativeSessionId) === permissionAbort) {
+        this.#permissionAborts.delete(nativeSessionId);
+      }
+      permissionAbort.abort();
+      inputs?.close();
+      if (this.#inputs.get(nativeSessionId) === inputs) {
+        this.#inputs.delete(nativeSessionId);
+      }
       if (query !== undefined) {
         if (this.#activeQueries.get(nativeSessionId) === query) {
           this.#activeQueries.delete(nativeSessionId);
@@ -964,8 +1279,36 @@ export class ClaudeAgentSdkDriver implements AgentDriver {
         "Claude cancel is available only for a connector-owned query",
       );
     }
+    this.#permissionAborts.get(nativeSessionId)?.abort();
+    // Input Claude has not taken up is dropped with the query, which ends at
+    // the interrupted turn's result.
+    this.#inputs.get(nativeSessionId)?.close();
     await query.interrupt();
     return { status: "succeeded" };
+  }
+
+  readUsage(): Promise<UsageReport | null> {
+    const reports = [...this.#usage.values()];
+    return Promise.resolve(
+      reports.length === 0 ? null : {
+        limits: reports.flatMap((report) => report.limits),
+        native: reports.map((report) => report.native),
+      },
+    );
+  }
+
+  sendInput(
+    nativeSessionId: string,
+    input: PromptInput,
+  ): Promise<CommandExecutionResult> {
+    const inputs = this.#inputs.get(nativeSessionId);
+    if (!inputs || inputs.closed) {
+      return Promise.resolve(unsupported(
+        "Claude takes input only for a running prompt started with acceptInput",
+      ));
+    }
+    inputs.push(input.text);
+    return Promise.resolve({ status: "succeeded" });
   }
 
   async setMode(

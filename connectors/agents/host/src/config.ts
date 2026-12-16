@@ -41,6 +41,7 @@ const SOURCE_FIELDS = new Set([
   "codexHome",
   "codexTransport",
   "codexSocket",
+  "acpConcurrentPrompts",
   "cwd",
   "env",
   "allowDangerFullAccess",
@@ -162,6 +163,13 @@ function parseSource(value: unknown, index: number): AgentSourceConfig {
     throw new Error(`${label}.allowDangerFullAccess must be a boolean`);
   }
 
+  if (
+    source.acpConcurrentPrompts !== undefined &&
+    typeof source.acpConcurrentPrompts !== "boolean"
+  ) {
+    throw new Error(`${label}.acpConcurrentPrompts must be a boolean`);
+  }
+
   const configDir = optionalString(source, "configDir", label);
   const codexBin = optionalString(source, "codexBin", label);
   const codexHome = optionalString(source, "codexHome", label);
@@ -179,6 +187,9 @@ function parseSource(value: unknown, index: number): AgentSourceConfig {
     ...(codexHome ? { codexHome } : {}),
     ...(codexTransport ? { codexTransport } : {}),
     ...(codexSocket ? { codexSocket } : {}),
+    ...(source.acpConcurrentPrompts !== undefined
+      ? { acpConcurrentPrompts: source.acpConcurrentPrompts }
+      : {}),
     ...(cwd ? { cwd } : {}),
     ...(env ? { env } : {}),
     ...(source.allowDangerFullAccess !== undefined

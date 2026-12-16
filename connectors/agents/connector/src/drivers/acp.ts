@@ -9,6 +9,8 @@ import {
   type PromptRequest,
   type PromptResponse,
   PROTOCOL_VERSION,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
   type ResumeSessionRequest,
   type ResumeSessionResponse,
   type SessionNotification,
@@ -22,8 +24,11 @@ import type {
   AgentSourceConfig,
   CommandExecutionOptions,
   CommandExecutionResult,
+  LiveMessage,
   NativeSessionSnapshot,
   NormalizedMessage,
+  PermissionOption,
+  PermissionRequest,
   PromptInput,
   SessionPage,
   SessionSummary,
@@ -31,9 +36,26 @@ import type {
 } from "../types.ts";
 import { normalizeSourceId } from "../session-contract.ts";
 import { terminateChildProcess } from "../child-process.ts";
+import {
+  chosenPermissionOption,
+  type CommandEventSink,
+  commandEventSink,
+  type CommandPermissions,
+  permissionDecision,
+} from "./command-events.ts";
+
+/** Answers one `session/request_permission` request of the agent. */
+export type AcpPermissionHandler = (
+  request: RequestPermissionRequest,
+) => Promise<RequestPermissionResponse>;
 
 export interface AcpTransport {
   setSessionUpdateSink(sink: (notification: SessionNotification) => void): void;
+  /**
+   * Sets who answers the agent's permission requests. A transport without
+   * this method, or with no handler set, answers each one `cancelled`.
+   */
+  setPermissionHandler?(handler: AcpPermissionHandler): void;
   initialize(signal?: AbortSignal): Promise<InitializeResponse>;
   listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse>;
   loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse>;
@@ -96,19 +118,63 @@ function roleForUpdate(
   return "unknown";
 }
 
-function normalizeUpdates(updates: unknown[]): NormalizedMessage[] {
-  return updates.map((value, index) => {
-    const update = record(value);
-    return {
-      id: String(update.id ?? `update-${index}`),
-      role: roleForUpdate(update),
-      kind: String(update.sessionUpdate ?? "unknown"),
-      createdAt: null,
-      textPreview: textFrom(update.content ?? update),
-      rawIndex: index,
-    };
-  });
+/**
+ * The normalized view of the session update at position `index`, stored or
+ * live. A stored session's position is the update's place in the replay. A
+ * live one's is its place in the session as the driver holds it, or among the
+ * updates of the running prompt when the driver holds no more than those.
+ */
+export function normalizedAcpUpdate(
+  value: unknown,
+  index: number,
+): LiveMessage {
+  const update = record(value);
+  return {
+    id: String(update.id ?? `update-${index}`),
+    role: roleForUpdate(update),
+    kind: String(update.sessionUpdate ?? "unknown"),
+    createdAt: null,
+    textPreview: textFrom(update.content ?? update),
+  };
 }
+
+function normalizeUpdates(updates: unknown[]): NormalizedMessage[] {
+  return updates.map((value, index) => ({
+    ...normalizedAcpUpdate(value, index),
+    rawIndex: index,
+  }));
+}
+
+const ACP_OPTION_KINDS: Record<string, PermissionOption["kind"]> = {
+  allow_once: "allow-once",
+  allow_always: "allow-always",
+  reject_once: "deny-once",
+  reject_always: "deny-always",
+};
+
+/** An ACP permission request as a `PermissionRequest`. */
+export function acpPermissionRequest(
+  native: RequestPermissionRequest,
+): PermissionRequest {
+  const toolCall = native.toolCall;
+  return {
+    id: toolCall.toolCallId,
+    nativeSessionId: native.sessionId,
+    tool: toolCall.kind ?? "other",
+    ...(toolCall.title ? { title: toolCall.title } : {}),
+    input: toolCall.rawInput ?? null,
+    options: native.options.map((option) => ({
+      id: option.optionId,
+      label: option.name,
+      kind: ACP_OPTION_KINDS[option.kind] ?? "other",
+    })),
+    native,
+  };
+}
+
+const ACP_CANCELLED: RequestPermissionResponse = {
+  outcome: { outcome: "cancelled" },
+};
 
 function unsupported(message: string): CommandExecutionResult {
   return {
@@ -122,9 +188,15 @@ class ProcessAcpTransport implements AcpTransport {
   #child?: Deno.ChildProcess;
   #connection?: ClientSideConnection;
   #sink: (notification: SessionNotification) => void = () => {};
+  #permissionHandler: AcpPermissionHandler = () =>
+    Promise.resolve(ACP_CANCELLED);
 
   constructor(config: AgentSourceConfig) {
     this.#config = config;
+  }
+
+  setPermissionHandler(handler: AcpPermissionHandler): void {
+    this.#permissionHandler = handler;
   }
 
   setSessionUpdateSink(
@@ -163,8 +235,7 @@ class ProcessAcpTransport implements AcpTransport {
     ).catch(() => {});
     this.#connection = new ClientSideConnection(
       () => ({
-        requestPermission: () =>
-          Promise.resolve({ outcome: { outcome: "cancelled" as const } }),
+        requestPermission: (params) => this.#permissionHandler(params),
         sessionUpdate: (params) => this.#sink(params),
       }),
       ndJsonStream(child.stdin, child.stdout),
@@ -235,6 +306,26 @@ export class AcpDriver implements AgentDriver {
   readonly #activePrompts = new Set<string>();
   readonly #pendingPrompts = new Set<string>();
   readonly #inventorySessionIds = new Set<string>();
+  /** The event sink of each session's running prompt that asked for events,
+   * with the number of updates it has delivered. */
+  readonly #eventSinks = new Map<
+    string,
+    { deliver: CommandEventSink; updates: number }
+  >();
+  /** Each session's running prompt that decides its permission requests. */
+  readonly #permissions = new Map<string, CommandPermissions>();
+  /**
+   * The updates of each session the driver loaded to run a prompt, kept until
+   * that prompt ends. No agent can replay a session while its prompt runs
+   * without the replay and the prompt's own updates becoming
+   * indistinguishable, so a read during the prompt answers from this copy.
+   */
+  readonly #records = new Map<string, unknown[]>();
+  /**
+   * The `session/prompt` requests of each running prompt: its own, then one
+   * for each input sent to it since.
+   */
+  readonly #turns = new Map<string, Promise<PromptResponse>[]>();
   readonly #sessionModes = new Map<string, Set<string>>();
   readonly #sessionConfigOptions = new Map<
     string,
@@ -262,9 +353,22 @@ export class AcpDriver implements AgentDriver {
       },
     };
     transport.setSessionUpdateSink((notification) => {
-      const updates = this.#updates.get(notification.sessionId);
-      if (updates) updates.push(notification.update);
+      const replay = this.#updates.get(notification.sessionId);
+      if (replay) {
+        // No prompt runs while a load is in flight, so this is the stored
+        // session.
+        replay.push(notification.update);
+        return;
+      }
+      this.#records.get(notification.sessionId)?.push(notification.update);
+      const sink = this.#eventSinks.get(notification.sessionId);
+      sink?.deliver(notification, {
+        message: normalizedAcpUpdate(notification.update, sink.updates++),
+      });
     });
+    transport.setPermissionHandler?.((request) =>
+      this.#answerPermissionRequest(request)
+    );
   }
 
   async start(signal?: AbortSignal): Promise<void> {
@@ -293,6 +397,9 @@ export class AcpDriver implements AgentDriver {
           `ACP source ${this.#config.id} must advertise session/list and session/load to sync persisted sessions`,
         );
       }
+      if (this.#config.acpConcurrentPrompts) {
+        this.source.capabilities.midTurnInput = true;
+      }
     } catch (error) {
       await this.#transport.stop();
       throw error;
@@ -304,6 +411,10 @@ export class AcpDriver implements AgentDriver {
   }
 
   stop(): Promise<void> {
+    // No answer reaches a stopped agent, so nobody need decide its requests.
+    for (const permissions of this.#permissions.values()) {
+      permissions.controller.abort();
+    }
     return this.#transport.stop();
   }
 
@@ -339,6 +450,19 @@ export class AcpDriver implements AgentDriver {
   }
 
   readSession(nativeSessionId: string): Promise<NativeSessionSnapshot> {
+    const summary = this.#summaries.get(nativeSessionId);
+    const events = this.#records.get(nativeSessionId);
+    // A load while a prompt runs would replay the session among the prompt's
+    // own updates, so a read then answers from what the driver holds.
+    if (summary && events && this.#activePrompts.has(nativeSessionId)) {
+      return Promise.resolve({
+        summary,
+        events: [...events],
+        normalizedMessages: normalizeUpdates(events),
+        complete: true,
+        revision: summary.updatedAt ?? undefined,
+      });
+    }
     return this.#withSessionLoad(
       nativeSessionId,
       () => this.#readSession(nativeSessionId),
@@ -419,67 +543,112 @@ export class AcpDriver implements AgentDriver {
     if (!summary?.cwd) {
       return unsupported(`ACP session was not listed: ${nativeSessionId}`);
     }
+    const resumes =
+      this.#initialized?.agentCapabilities?.sessionCapabilities?.resume != null;
     this.#pendingPrompts.add(nativeSessionId);
     try {
       const cwd = summary.cwd;
-      if (
-        this.#initialized?.agentCapabilities?.sessionCapabilities?.resume !=
-          null
-      ) {
+      if (options.onEvent || !resumes) {
+        // Loading opens the session and replays it, and a read during the
+        // prompt answers from that replay. A prompt that reports its events
+        // needs this even of an agent that resumes: a load during the prompt
+        // would replay the session among the updates the caller is owed.
+        const snapshot = await this.#withSessionLoad(
+          nativeSessionId,
+          () => this.#readSession(nativeSessionId),
+        );
+        this.#records.set(nativeSessionId, snapshot.events);
+      } else {
         const response = await this.#transport.resumeSession({
           sessionId: nativeSessionId,
           cwd,
           mcpServers: [],
         });
         this.#rememberSessionControls(nativeSessionId, response);
-      } else {
-        await this.#withSessionLoad(
-          nativeSessionId,
-          async () => {
-            const response = await this.#transport.loadSession({
-              sessionId: nativeSessionId,
-              cwd,
-              mcpServers: [],
-            });
-            this.#rememberSessionControls(nativeSessionId, response);
-          },
-        );
       }
       this.#pendingPrompts.delete(nativeSessionId);
-      this.#activePrompts.add(nativeSessionId);
-      try {
-        const pending = this.#transport.prompt({
-          sessionId: nativeSessionId,
-          prompt: [{ type: "text", text: input.text }],
-        });
-        options.onCancellationReady?.();
-        await options.onSessionActive?.();
-        const result = await pending;
-        return result.stopReason === "cancelled"
-          ? {
-            status: "failed",
-            result: { stopReason: result.stopReason },
-            error: {
-              code: "cancelled",
-              message: "ACP prompt was cancelled",
-              retryable: false,
-            },
-          }
-          : { status: "succeeded", result: { stopReason: result.stopReason } };
-      } catch (error) {
-        return {
-          status: "unknown",
-          error: {
-            code: "prompt-outcome-unknown",
-            message: String(error),
-            retryable: false,
-          },
-        };
-      } finally {
-        this.#activePrompts.delete(nativeSessionId);
-      }
+      return await this.#runPrompt(nativeSessionId, input.text, options);
     } finally {
       this.#pendingPrompts.delete(nativeSessionId);
+      this.#records.delete(nativeSessionId);
+    }
+  }
+
+  /**
+   * Runs `text` as a turn of a session that has been loaded or resumed and has
+   * no connector-owned prompt.
+   */
+  async #runPrompt(
+    nativeSessionId: string,
+    text: string,
+    options: CommandExecutionOptions,
+  ): Promise<CommandExecutionResult> {
+    this.#activePrompts.add(nativeSessionId);
+    // A load that began before this prompt ends before the prompt is sent.
+    await this.#loadQueues.get(nativeSessionId);
+    const kept = this.#records.get(nativeSessionId);
+    // Where the prompt's first update falls among the updates kept of the
+    // session.
+    let updates = 0;
+    if (kept) {
+      // A replay reports a prompt as a user message chunk, so a kept record
+      // holds the prompt in that shape.
+      updates = kept.push({
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text },
+      });
+    }
+    if (options.onEvent) {
+      this.#eventSinks.set(nativeSessionId, {
+        deliver: commandEventSink(nativeSessionId, options.onEvent),
+        updates,
+      });
+    }
+    const permissions = options.onPermissionRequest
+      ? {
+        decide: options.onPermissionRequest,
+        controller: new AbortController(),
+      }
+      : undefined;
+    if (permissions) this.#permissions.set(nativeSessionId, permissions);
+    try {
+      const turn = [this.#transport.prompt({
+        sessionId: nativeSessionId,
+        prompt: [{ type: "text", text }],
+      })];
+      this.#turns.set(nativeSessionId, turn);
+      options.onCancellationReady?.();
+      await options.onSessionActive?.();
+      // An agent that takes input for a running prompt answers the earlier
+      // request once it has the later one, so the turn ends with the last.
+      let result = await turn[0];
+      for (let next = 1; next < turn.length; next++) result = await turn[next];
+      return result.stopReason === "cancelled"
+        ? {
+          status: "failed",
+          result: { stopReason: result.stopReason },
+          error: {
+            code: "cancelled",
+            message: "ACP prompt was cancelled",
+            retryable: false,
+          },
+        }
+        : { status: "succeeded", result: { stopReason: result.stopReason } };
+    } catch (error) {
+      return {
+        status: "unknown",
+        error: {
+          code: "prompt-outcome-unknown",
+          message: String(error),
+          retryable: false,
+        },
+      };
+    } finally {
+      this.#activePrompts.delete(nativeSessionId);
+      this.#turns.delete(nativeSessionId);
+      this.#eventSinks.delete(nativeSessionId);
+      this.#permissions.delete(nativeSessionId);
+      permissions?.controller.abort();
     }
   }
 
@@ -495,8 +664,60 @@ export class AcpDriver implements AgentDriver {
         "ACP cancel is available only for a connector-owned prompt",
       );
     }
+    // ACP requires pending permission requests to be answered `cancelled`
+    // once the prompt is cancelled.
+    this.#permissions.get(nativeSessionId)?.controller.abort();
     await this.#transport.cancel({ sessionId: nativeSessionId });
     return { status: "succeeded" };
+  }
+
+  sendInput(
+    nativeSessionId: string,
+    input: PromptInput,
+  ): Promise<CommandExecutionResult> {
+    if (!this.#config.acpConcurrentPrompts) {
+      return Promise.resolve(
+        unsupported(
+          "ACP defines no way to add input to a running prompt, and the source does not set acpConcurrentPrompts",
+        ),
+      );
+    }
+    const turn = this.#turns.get(nativeSessionId);
+    if (!turn) {
+      return Promise.resolve(
+        unsupported(
+          "ACP takes input only for a connector-owned prompt that is running",
+        ),
+      );
+    }
+    let sent: Promise<PromptResponse>;
+    try {
+      sent = this.#transport.prompt({
+        sessionId: nativeSessionId,
+        prompt: [{ type: "text", text: input.text }],
+      });
+    } catch (error) {
+      // A transport that has stopped throws instead of sending.
+      return Promise.resolve({
+        status: "unknown",
+        error: {
+          code: "prompt-outcome-unknown",
+          message: String(error),
+          retryable: false,
+        },
+      });
+    }
+    this.#records.get(nativeSessionId)?.push({
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: input.text },
+    });
+    const sink = this.#eventSinks.get(nativeSessionId);
+    if (sink) sink.updates++;
+    // The command reports a refusal once it reaches this prompt, which may be
+    // long after the agent refused.
+    sent.catch(() => undefined);
+    turn.push(sent);
+    return Promise.resolve({ status: "succeeded" });
   }
 
   renameSession(
@@ -562,6 +783,31 @@ export class AcpDriver implements AgentDriver {
       configOptions: response.configOptions,
     }, true);
     return { status: "succeeded", result: { key, value } };
+  }
+
+  /**
+   * Answers an agent's permission request with the decision of the prompt
+   * running on the request's session, or `cancelled` when that prompt does
+   * not decide its permission requests, is cancelled, or selects no option
+   * the agent offered.
+   */
+  async #answerPermissionRequest(
+    native: RequestPermissionRequest,
+  ): Promise<RequestPermissionResponse> {
+    const permissions = this.#permissions.get(native.sessionId);
+    if (!permissions) return ACP_CANCELLED;
+    const request = acpPermissionRequest(native);
+    const decision = await permissionDecision(
+      permissions.decide,
+      request,
+      permissions.controller.signal,
+    );
+    const option = decision && chosenPermissionOption(request, decision);
+    if (!option) return ACP_CANCELLED;
+    return {
+      ...decision.native,
+      outcome: { outcome: "selected", optionId: option.id },
+    };
   }
 
   #rememberSessionControls(
