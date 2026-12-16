@@ -114,11 +114,11 @@ export declare namespace JSX {
       act: "create" | "grant" | "revoke" | "leave" | "delete";
       verb: string;
       space?: string;
-      subject?: Principal;
+      subject?: Principal | "everyone";
       role?: string;
       root?: string;
       bindings?: readonly { id: number; value: string | number | boolean }[];
-      subjects?: readonly { role: string; subject: Principal }[];
+      subjects?: readonly { role: string; subject: Principal | "everyone" }[];
     };
     "cf-principal": { value: Principal };
     "cf-principal-input": {

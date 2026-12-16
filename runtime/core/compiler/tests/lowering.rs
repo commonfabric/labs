@@ -4634,6 +4634,35 @@ fn t_lang_24_slots_once_and_per_row() {
     }
 }
 
+#[test]
+fn space_actions_accept_everyone_without_making_it_a_principal() {
+    let control = |element| COUNTER.replace("<span>{doubled}</span>", element);
+    accepted(&request(&control(
+        r#"<cf-space-act act="grant" subject="everyone" role="reader" verb="reset"/>"#,
+    )));
+    accepted(&request(
+        r#"
+        import {pattern, type PatternState, type Principal, UI} from "@commonfabric/pattern-language";
+        export default pattern((s:PatternState<{invitee?:Principal}>) => ({
+          [UI]:<div>{s.invitee !== undefined && <cf-space-act act="create" verb="created"
+            subjects={[{role:"reader", subject:"everyone"}, {role:"writer", subject:s.invitee}]}/>}</div>
+        }));"#,
+    ));
+    for element in [
+        r#"<cf-principal value="everyone"/>"#,
+        r#"<cf-space-act act="grant" subject="somebody" role="reader" verb="reset"/>"#,
+        r#"<cf-space-act act="create" subjects={[{role:"writer",subject:"anyone"}]} verb="reset"/>"#,
+    ] {
+        assert!(
+            matches!(
+                parity(&request(&control(element))),
+                CompileResponse::Rejected(_)
+            ),
+            "{element}"
+        );
+    }
+}
+
 // T-LANG-26
 #[test]
 fn viewer_role_is_private_to_view_evaluation() {

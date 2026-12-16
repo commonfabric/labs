@@ -908,7 +908,7 @@ impl Lower<'_, '_> {
                         .collect(),
                 }
             }
-            Ty::Union(items) if t.printable() => {
+            Ty::Union(items) if t.printable() || *t == Ty::space_subject() => {
                 // Literal alternatives of the same primitive share a payload type.
                 let mut types = Vec::new();
                 for item in items.iter() {

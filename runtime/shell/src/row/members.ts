@@ -25,7 +25,7 @@ import {
 import { action, element } from "./controls.ts";
 import type { PersonalDirectory } from "./directory.ts";
 import { invitationClaims } from "./join-link.ts";
-import { singleton } from "./membership.ts";
+import { membershipSubject, singleton } from "./membership.ts";
 
 const roles = ["sender", "reader", "writer", "owner"];
 
@@ -197,24 +197,25 @@ export async function reviewMembership(
   instance: string,
   name: string,
   next?: string,
+  expectedRole?: string,
 ) {
   const details = [name];
-  let owner = false;
+  let current: string | undefined;
   for await (const row of reviewRows(driver, description, instance, 3)) {
     const subject = row.fields.get(1)?.value, role = row.fields.get(2)?.value;
     if (subject?.kind !== "bytes" || role?.kind !== "enum") {
       throw new Error("Invalid member");
     }
-    if (
-      (subject.value.length ? didFromDigest(subject.value) : "Everyone") !==
-        name
-    ) continue;
-    owner = roles[role.value] === "owner";
-    details.push("Current role: " + roles[role.value]);
+    if (membershipSubject(subject.value) !== name) continue;
+    current = roles[role.value];
+    details.push("Current role: " + current);
     break;
   }
+  if (expectedRole !== undefined && current !== expectedRole) {
+    throw new Error("Membership changed. Review the action again.");
+  }
   details.push(next ? "New role: " + next : "Remove membership");
-  if (owner) {
+  if (current === "owner") {
     const view = description.exports.find((e) =>
       e.kind !== "verb" && e.name === "follows"
     );
@@ -293,10 +294,9 @@ export async function membersPanel(
     if (subject?.kind !== "bytes" || role?.kind !== "enum") {
       throw new Error("Invalid member");
     }
-    const name = subject.value.length
-      ? didFromDigest(subject.value)
-      : "Everyone";
-    const line = element("p", name + " · " + roles[role.value] + " ");
+    const name = membershipSubject(subject.value);
+    const label = name === "everyone" ? "Everyone" : name;
+    const line = element("p", label + " · " + roles[role.value] + " ");
     action(line, "Revoke", async () => {
       await review(
         spaceVerbs.revoke,
