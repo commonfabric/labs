@@ -638,9 +638,10 @@ export class RunnersFeed {
 
   /**
    * Helper for the methods that decide whether to read the jobs under way,
-   * which returns whether the relay vouches for the last read that
-   * succeeded: whether the connection it was read under is still open, and
-   * the read is younger than the relay vouches for.
+   * which returns whether the relay vouches for the last read that succeeded:
+   * whether the connection it was read under is still open, has carried a
+   * delivery, and has not fallen silent, and the read is younger than the
+   * relay vouches for.
    */
   get #current(): boolean {
     return this.#webhooks.vouchesFor(this.#readUnder, this.#readAt);

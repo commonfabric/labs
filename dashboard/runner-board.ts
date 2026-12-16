@@ -914,7 +914,7 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
       const taken: ((typeof machines)[number] | "requested" | null)[] = new Array(count).fill(null);
       for (const place of memory.requested.get(boxKey) ?? []) if (place < count) taken[place] = "requested";
       const pass = pool.fleet?.at ?? memory.passes.get(boxKey) ?? null;
-      
+
       if (pass !== null) passes.set(boxKey, pass);
       // The empty places kept for missing machines, each with the machine's
       // key and the pass in which it went missing.
@@ -937,9 +937,9 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
         taken.push(null);
         return taken.length - 1;
       };
-            // Only a VM the controller names as idle or booting can be one it had
+      // Only a VM the controller names as idle or booting can be one it had
       // requested; any other machine was there when its pass began.
-      const named = new Set([...box.idle, ...box.booting]);
+      const named = new Set(box.requested === null ? [] : [...box.idle, ...box.booting]);
       const unplaced = machines.filter((machine) => {
         const place = memory.places.get(`${boxKey}\n${machine.key}`);
         if (place === undefined || place >= count || taken[place] !== null) return true;
@@ -947,13 +947,16 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
         return false;
       });
       for (const machine of unplaced) {
-                const requested = named.has(machine.key) ? firstFree("requested") : -1;
+        const requested = named.has(machine.key) ? firstFree("requested") : -1;
         taken[requested >= 0 ? requested : firstFree(null)] = machine;
       }
       const wanted = box.requested;
       let requested = taken.filter((held) => held === "requested").length;
       for (; wanted !== null && requested > wanted; requested--) taken[taken.lastIndexOf("requested")] = null;
-            for (; wanted !== null && requested < wanted; requested++) taken[firstFree(null)] = "requested";
+      // A VM requested is given only an empty place, never a new one.
+      for (; wanted !== null && requested < wanted && taken.includes(null); requested++) {
+        taken[firstFree(null)] = "requested";
+      }
       taken.forEach((held, place) => {
         if (held !== null && held !== "requested") places.set(`${boxKey}\n${held.key}`, place);
       });
