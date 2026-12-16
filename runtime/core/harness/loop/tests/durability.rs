@@ -178,6 +178,42 @@ async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_res
 }
 
 #[tokio::test]
+async fn agent_18_a_cancel_sent_again_before_the_run_is_resumed_is_stored_once() {
+    // The process ended once the request was durable, so its caller has no
+    // answer and asks the next process again.
+    let mut world = World::new(profile(), vec![]);
+    world.restart(Some(3));
+    world.script.push([Reply::Hang]);
+    let session = world.open("one").await;
+    let start = TurnStart {
+        parts: vec![part(PromptRole::Context, "go")],
+        ..TurnStart::default()
+    };
+    world.harness.start(&session, start).await.unwrap();
+    let (killed, answered) = tokio::join!(world.harness.drive(&session), async {
+        world.requested().await;
+        world.harness.cancel(&session).await
+    });
+    assert!(killed.is_err() && answered.is_err());
+
+    world.restart(None);
+    world.harness.restore(&session, None).await.unwrap();
+    world.harness.cancel(&session).await.unwrap();
+    let report = world.harness.drive(&session).await.unwrap();
+
+    assert_eq!(report.outcome, RunOutcome::Cancelled);
+    assert_eq!(
+        kinds(&world.events(&session)),
+        [
+            EventKind::SessionOpened,
+            EventKind::TurnStarted,
+            EventKind::CancelRequested,
+            EventKind::RunCancelled,
+        ]
+    );
+}
+
+#[tokio::test]
 async fn agent_18_a_change_of_a_canceled_run_is_recorded_where_it_took_effect_and_never_invoked() {
     // The change was in flight when the process was killed after the
     // request to cancel. By the resume its provider holds its outcome, or

@@ -1021,7 +1021,20 @@ impl Harness {
             .map(|labels| labels.conversation)
             .unwrap_or_default();
         let flight = match (stored.in_flight, stored.turn, stored.run) {
-            (true, Some(turn), Some(run)) => Some(Flight::new(turn, run, Canceled::new())),
+            (true, Some(turn), Some(run)) => {
+                // A run whose cancel was stored is canceled from the start
+                // here, so a caller that asks again before the run is
+                // resumed stores no second request (AGENT-18).
+                let canceled = Canceled::new();
+                let requested = store
+                    .events(&stored.id, stored.run_from, u64::MAX >> 1)?
+                    .iter()
+                    .any(|event| matches!(event.body, EventBody::CancelRequested(_)));
+                if requested {
+                    canceled.cancel();
+                }
+                Some(Flight::new(turn, run, canceled))
+            }
             _ => None,
         };
         let child_profiles = snapshot
