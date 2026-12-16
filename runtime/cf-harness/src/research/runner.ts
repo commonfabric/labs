@@ -7,10 +7,13 @@
 import { encodeHex } from "@std/encoding/hex";
 import type {
   PatternIndexPattern,
-  PatternIndexProgram,
   PatternIndexSearchRequest,
   PatternIndexSearchResponse,
 } from "@commonfabric/pattern-index/client";
+import {
+  completeProgram,
+  type PatternIndexCompleteProgram,
+} from "@commonfabric/pattern-index/data-files";
 import { sha256 } from "@commonfabric/content-hash";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
@@ -275,7 +278,7 @@ interface ResearchState {
   sourceReads: HarnessResearchSourceRead[];
   confirmedPatterns: Map<string, HarnessResearchPatternRecord>;
   searchedPatterns: Map<string, HarnessResearchPatternRecord>;
-  programs: Map<string, PatternIndexProgram>;
+  programs: Map<string, PatternIndexCompleteProgram>;
   describedHandles: Map<string, HarnessResearchHandleRecord>;
   sourceLabel: IFCLabel;
   missingLabels: Map<string, HarnessResearchMissingLabel>;
@@ -912,7 +915,9 @@ const inspectPattern = async (
     "pattern-index-source",
     `pattern ${patternId} source returned by inspect_pattern`,
   );
-  const program = pattern.program;
+  // A data file kept on another machine cannot be read, nor its identity
+  // checked: refused, naming the file.
+  const program = completeProgram(pattern.program);
   let identityVerified: true | undefined;
   let identityNote: string | undefined;
   let computedIdentity: string | undefined;

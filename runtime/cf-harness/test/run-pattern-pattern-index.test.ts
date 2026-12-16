@@ -781,7 +781,7 @@ describe("run-pattern over the pattern index", () => {
       const output = result.output as RunPatternToolErrorOutput;
       expect(output.status).toBe("error");
       expect(output.message).toBe(
-        'pattern index lookup failed for "pat-malformed": pattern index getPattern answer is malformed: program.files[0].contents is not a string',
+        'pattern index lookup failed for "pat-malformed": pattern index getPattern answer is malformed: program.files[0] carries neither or both of contents and sha256',
       );
       expect(JSON.stringify(result.output)).not.toContain(SOURCE_MARKER);
     });

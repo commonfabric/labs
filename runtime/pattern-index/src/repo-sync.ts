@@ -279,7 +279,8 @@ const publishEntry = async (
         ? { movedFrom: movedFrom.path }
         : {}),
     },
-  });
+    // A repository's patterns are public by design, data files included.
+  }, { dataFiles: "send" });
   // An index that predates repository sync drops `source` and publishes an
   // unlinked version; that is a failure, not a success.
   if (response.ignored?.includes("source")) {

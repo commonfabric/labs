@@ -45,6 +45,7 @@ import {
   publishRequestFor,
 } from "@commonfabric/pattern-index/publish";
 import type { PatternIndexStore } from "@commonfabric/pattern-index/store";
+import { withheldDataFiles } from "@commonfabric/pattern-index/data-files";
 
 /** What the person asked for. */
 export interface PublishOptions {
@@ -476,10 +477,19 @@ export async function publishPatternFromDisk(
   if (!response.created) priorPatternId = undefined;
   const versionId = response.versionId;
   const channel = options.channel;
+  // The version was kept with its data files withheld, like every version;
+  // sharing it is the one moment their contents go to the index, after the
+  // local check above, and only into the shared record.
+  const withheld = withheldDataFiles(published.program);
+  const dataFiles = withheld.length === 0 ? {} : { dataFiles: withheld };
   const listing: ListingReport = channel !== undefined &&
       versionId !== undefined
     ? await requestShare(async () => {
-      const answer = await deps.client.shareVersion({ versionId, channel });
+      const answer = await deps.client.shareVersion({
+        versionId,
+        channel,
+        ...dataFiles,
+      });
       return {
         status: "requested",
         ...(answer.listing === undefined ? {} : { listing: answer.listing }),
@@ -498,6 +508,7 @@ export async function publishPatternFromDisk(
       status: "requested",
       listing: (await deps.client.requestListing({
         patternId: response.patternId,
+        ...dataFiles,
       })).listing,
     }));
   const handle = stored?.author?.pseudonym ?? stored?.handle;

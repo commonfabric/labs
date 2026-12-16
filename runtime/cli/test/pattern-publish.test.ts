@@ -142,6 +142,7 @@ describe("pattern-publish", () => {
       baseUrl: "https://index.test",
       signer,
       fetchFn: index.fetchFn,
+      dataFileStore: store,
     }),
     generate,
     modelLabel: "https://toolshed.test",
@@ -297,6 +298,21 @@ describe("pattern-publish", () => {
       const publishes = index.calls.filter((c) => c.fn === "publishPattern");
       expect(publishes.map((c) => [c.body.patternId, c.body.keepPrivate]))
         .toEqual([["id-original", true], ["id-generalized", true]]);
+      // Both versions hold the data file as its hash; only the share sends
+      // its contents, and only the rewrite's.
+      const notesOf = (body: Record<string, unknown>) =>
+        (body.program as { files: Record<string, unknown>[] }).files.find(
+          (file) => file.name === "/notes.json",
+        );
+      for (const publish of publishes) {
+        expect(Object.keys(notesOf(publish.body)!)).toEqual(["name", "sha256"]);
+      }
+      const share = index.calls.find((c) =>
+        c.fn === "shareVersion" || c.fn === "requestListing"
+      );
+      expect(share?.body.dataFiles).toEqual([
+        { name: "/notes.json", contents: "{}" },
+      ]);
     });
 
     it("credits a remix on the version that starts the lineage, and not on a lineage already started", async () => {

@@ -1,5 +1,5 @@
 import { expect } from "@std/expect";
-import { join } from "@std/path";
+import { join, relative } from "@std/path";
 import {
   type PatternIndexClient,
   PatternIndexError,
@@ -7,6 +7,7 @@ import {
   type PatternIndexProgram,
   type PatternIndexVersionSummary,
 } from "@commonfabric/pattern-index/client";
+import { dataFileSha256 } from "@commonfabric/pattern-index/data-files";
 import { decodeDataFile } from "@commonfabric/text/data-file";
 import {
   afterEach,
@@ -488,6 +489,70 @@ describe("pattern-history", () => {
       expect(rollbacks).toEqual([
         { lineageId: "lin-1", toVersionId: "ver-1", keepPrivate: true },
       ]);
+    });
+
+    it("refuses, writing nothing anywhere, a version whose data file was kept on another machine", async () => {
+      const notes = join(dir, "notes.json");
+      await Deno.writeTextFile(notes, '{"mine":1}');
+      const withheld = {
+        main: "/count.tsx",
+        dataFiles: ["/notes.json"],
+      };
+      const { deps, rollbacks } = await indexWith(entry, {
+        "ver-1": {
+          ...withheld,
+          files: [
+            { name: "/count.tsx", contents: V1 },
+            { name: "/notes.json", sha256: dataFileSha256('{"theirs":1}') },
+          ],
+        },
+        "ver-2": {
+          ...withheld,
+          files: [
+            { name: "/count.tsx", contents: V2 },
+            { name: "/notes.json", sha256: dataFileSha256('{"mine":1}') },
+          ],
+        },
+      });
+
+      await expect(rollbackEntry(entry, "1", {}, deps)).rejects.toThrow(
+        "v1's notes.json was kept only on the machine that deployed it, not this one; nothing was restored.",
+      );
+      expect(rollbacks).toEqual([]);
+      expect(await Deno.readTextFile(entry)).toBe(V2);
+      expect(await Deno.readTextFile(notes)).toBe('{"mine":1}');
+
+      // Said first, even over an edit no version keeps.
+      await Deno.writeTextFile(notes, '{"edited":1}');
+      await expect(rollbackEntry(entry, "1", {}, deps)).rejects.toThrow(
+        "v1's notes.json was kept only on the machine that deployed it",
+      );
+    });
+
+    it("takes a withheld data file matching its hash on disk as restored, and restores the rest", async () => {
+      await Deno.writeTextFile(join(dir, "notes.json"), '{"same":1}');
+      const notes = {
+        name: "/notes.json",
+        sha256: dataFileSha256('{"same":1}'),
+      };
+      const { deps, rollbacks } = await indexWith(entry, {
+        "ver-1": {
+          main: "/count.tsx",
+          files: [{ name: "/count.tsx", contents: V1 }, notes],
+          dataFiles: ["/notes.json"],
+        },
+        "ver-2": {
+          main: "/count.tsx",
+          files: [{ name: "/count.tsx", contents: V2 }, notes],
+          dataFiles: ["/notes.json"],
+        },
+      });
+
+      const report = await rollbackEntry(entry, "1", {}, deps);
+
+      expect(await Deno.readTextFile(entry)).toBe(V1);
+      expect(report.written).toEqual([relative(Deno.cwd(), entry)]);
+      expect(rollbacks.length).toBe(1);
     });
 
     it("refuses, writing nothing anywhere, over edits no version keeps", async () => {

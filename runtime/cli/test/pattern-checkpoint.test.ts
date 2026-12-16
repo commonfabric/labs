@@ -76,6 +76,7 @@ describe("cf pattern checkpoint", () => {
       created: true,
       response: { ...RECORDED, autoShare: "when_used" },
       dataFileCount: 0,
+      keptHere: 0,
       personalDataFiles: [],
     });
 
@@ -163,6 +164,7 @@ describe("cf pattern checkpoint", () => {
         created: false,
         response: RECORDED,
         dataFileCount: 0,
+        keptHere: 0,
         personalDataFiles: [],
       },
       { json: true },
