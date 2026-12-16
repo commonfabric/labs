@@ -337,10 +337,20 @@
     "package": "H.7"
   },
   {
+    "id": "AGENT-44",
+    "part": "Research as a child profile with its own tools, records and limits.",
+    "check": "T-TOOL-17 delegates documentation search to a configured research profile and checks its limits and separate records (harness-binary, tests/knowledge.rs).",
+    "package": "H.10"
+  },
+  {
+    "id": "TOOL-33",
+    "check": "T-TOOL-17 checks quoted documentation, index search, source and feedback through handles, and counts the gateway requests (harness-binary, tests/knowledge.rs).",
+    "package": "H.10"
+  },
+  {
     "id": "TOOL-34",
-    "part": "Saving Fabric source and keeping the engine out of the harness.",
-    "check": "T-TOOL-6 checks Fabric save diagnostics in tests/fabric/peer.rs and the dependency graph in tests/source.rs of harness-binary.",
-    "package": "H.7"
+    "check": "T-TOOL-17 verifies signed requests and signature refusal against the kit index (harness-binary, tests/knowledge.rs). T-TOOL-6 checks Fabric save diagnostics in tests/fabric/peer.rs and the dependency graph in tests/source.rs of harness-binary.",
+    "package": "H.10"
   },
   {
     "id": "AGENT-30",

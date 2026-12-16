@@ -217,6 +217,75 @@ HARNESS_KIT_DUMP=dump target/debug/harness-kit run \
   --binary target/debug/cf-harness finish-ends-the-turn-with-its-message
 ```
 
+## Knowledge
+
+To give a research child read access to a manual and a pattern index, name the
+child's profile in the parent's `child_profiles`, allow `delegate` in the
+parent's `loop_tools`, and put these entries in the child's `providers`. Set the
+child's own request and tool limits. The searches make no model calls.
+
+```json
+[
+  {
+    "name": "manual",
+    "source": {
+      "built_in": {
+        "provider": "knowledge",
+        "settings": { "roots": ["/srv/bakery/docs"] }
+      }
+    },
+    "trust": "mediator",
+    "default_label": { "confidentiality": [], "integrity": [] },
+    "required": true,
+    "tools": ["search_docs"]
+  },
+  {
+    "name": "catalog",
+    "source": {
+      "built_in": {
+        "provider": "knowledge",
+        "settings": {
+          "endpoint": "https://index.example.org/index",
+          "identity": "/srv/bakery/keys/agent"
+        }
+      }
+    },
+    "trust": "labeled-by-origin",
+    "default_label": { "confidentiality": [], "integrity": [] },
+    "destination": { "kind": "tool-endpoint" },
+    "required": true,
+    "tools": ["search_patterns", "read_pattern_source"]
+  }
+]
+```
+
+Each entry may stand alone. Set its default confidentiality to cover all the
+content it can return and leave its default integrity empty.
+
+Documentation roots and the index identity must be absolute paths without
+symbolic links or parent traversal. A documentation root cannot be at or below
+the harness home or work root. Search skips those directories inside a broader
+root. A child's roots must also be disjoint from every host path hidden by a
+parent sandbox.
+
+Search returns up to ten quoted passages from UTF-8 `.md`, `.mdx` and `.txt`
+files of at most 1 MiB each. The first component of each result path numbers the
+root from one.
+
+The index uses the agent's 32-byte seed file (raw or hex) outside the corpus.
+Configure the destination's label in the harness home. Use HTTPS with a DNS
+hostname or IPv4 address. An `open-internet` index requires every resolved
+address to be public. A `tool-endpoint` index also allows HTTP on `127.0.0.1`
+and `[::1]`. The index client refuses redirects.
+
+Source and feedback take a pattern handle from a search. To allow
+`record_pattern_feedback`, an external effect, add it to the index entry's tools
+and name the mediator that bounds the change.
+
+The [kit index](../kit/src/pattern_index.rs) verifies the signature over the
+endpoint and request bytes. The index call takes at most 15 seconds and accepts
+at most 256 KiB, with a 64 KiB model view.
+
 ## Sandbox
 
 A sandbox entry in `providers` names its runtime, even if the entry is optional.

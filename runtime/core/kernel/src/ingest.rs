@@ -43,7 +43,12 @@ fn identifier(value: &str) -> bool {
     !value.is_empty() && !value.contains(|c: char| c.is_control() || c.is_whitespace())
 }
 
-fn web_url(value: &str) -> bool {
+/// Checks the URL syntax accepted for both ends of a fetch receipt.
+pub fn valid_fetch_url(value: &str) -> bool {
+    web_url(value, true)
+}
+
+fn web_url(value: &str, allow_loopback_v6: bool) -> bool {
     let Ok(uri) = value.parse::<http::Uri>() else {
         return false;
     };
@@ -55,7 +60,11 @@ fn web_url(value: &str) -> bool {
         && !value.contains(['#', '\\'])
         && !authority.as_str().contains('@')
         && (authority.as_str() == host || matches!(authority.port_u16(), Some(1..)))
-        && (host.parse::<std::net::Ipv4Addr>().is_ok()
+        && ((allow_loopback_v6
+            && uri.scheme_str() == Some("http")
+            && host == "[::1]"
+            && (authority.as_str() == host || authority.as_str().starts_with("[::1]:")))
+            || host.parse::<std::net::Ipv4Addr>().is_ok()
             || (host.ends_with(|c: char| c.is_ascii_alphabetic())
                 && host.len() <= 253
                 && host.split('.').all(|part| {
@@ -100,7 +109,9 @@ pub fn external_ingest_label(origin: &IngestOrigin, stamp: &IngestStamp) -> Opti
                 value_digest,
             }
         }
-        IngestOrigin::UrlFetch { url, final_url } if web_url(url) && web_url(final_url) => {
+        IngestOrigin::UrlFetch { url, final_url }
+            if valid_fetch_url(url) && valid_fetch_url(final_url) =>
+        {
             ExternalIngest::UrlFetch {
                 url: url.clone(),
                 final_url: final_url.clone(),
@@ -109,7 +120,7 @@ pub fn external_ingest_label(origin: &IngestOrigin, stamp: &IngestStamp) -> Opti
             }
         }
         IngestOrigin::Pinned(source)
-            if web_url(&source.url)
+            if web_url(&source.url, false)
                 && matches!(source.commit_sha.len(), 40 | 64)
                 && source.commit_sha.bytes().all(|b| b.is_ascii_hexdigit())
                 && source.commit_sha.bytes().any(|b| b != b'0') =>
@@ -125,7 +136,7 @@ pub fn external_ingest_label(origin: &IngestOrigin, stamp: &IngestStamp) -> Opti
             skill,
             endpoint,
             audience,
-        } if identifier(skill) && web_url(endpoint) && identifier(audience) => {
+        } if identifier(skill) && web_url(endpoint, false) && identifier(audience) => {
             confidentiality.push(vec![Atom::User(audience.clone())]);
             ExternalIngest::Tool {
                 skill: skill.clone(),
@@ -312,6 +323,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_loopback_fetch_preserves_the_ipv6_endpoint_in_its_receipt() {
+        let url = "http://[::1]:8080/index";
+        let origin = IngestOrigin::UrlFetch {
+            url: url.into(),
+            final_url: url.into(),
+        };
+        let mut observed = stamp(&origin);
+        observed.authenticated_origin = None;
+        let label = external_ingest_label(&origin, &observed).unwrap();
+        assert!(matches!(&label.integrity[..],
+            [IntegrityAtom::ExternalIngest(ExternalIngest::UrlFetch {url: initial, final_url, ..})]
+            if initial == url && final_url == url));
     }
 
     #[test]

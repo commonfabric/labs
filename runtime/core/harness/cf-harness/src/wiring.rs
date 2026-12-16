@@ -10,6 +10,7 @@ use std::{
 
 use harness_external_tools::ExternalTools;
 use harness_fabric::Fabric;
+use harness_knowledge::Knowledge;
 use harness_loop::{BoxFuture, Clock, Destinations, Fault, Profiles, Provider, Providers};
 use harness_records::{
     Boundary, Class, Destination, Digest, Label, Profile, ProfileName, ProviderEntry,
@@ -20,7 +21,7 @@ use crate::configuration::DestinationLabels;
 
 /// The providers built into the binary, by the name a profile's entry
 /// states, which the capability description lists (RUN-2).
-pub(crate) const BUILT_IN_PROVIDERS: &[&str] = &["fabric", "sandbox", "web", "skills"];
+pub(crate) const BUILT_IN_PROVIDERS: &[&str] = &["fabric", "knowledge", "sandbox", "web", "skills"];
 
 /// Install pinned skills before any sandbox opens their mount sources.
 /// Apply the same order to named and inline profiles before snapshotting.
@@ -73,7 +74,8 @@ impl Providers for ConfiguredProviders {
         parent: &SnapshotProfile,
         child: &SnapshotProfile,
     ) -> Result<(), Fault> {
-        harness_sandbox::Sandbox::validate_child(parent, child)
+        let hidden = harness_sandbox::Sandbox::validate_child(parent, child)?;
+        Knowledge::validate_child(child, &hidden)
     }
 
     fn provider(&self, entry: &ProviderEntry) -> Result<Arc<dyn Provider>, Fault> {
@@ -84,6 +86,9 @@ impl Providers for ConfiguredProviders {
             }
             ProviderSource::BuiltIn { provider, settings } if provider == "fabric" => {
                 Ok(Arc::new(Fabric::new(settings)?))
+            }
+            ProviderSource::BuiltIn { provider, .. } if provider == "knowledge" => {
+                Ok(Arc::new(Knowledge::new(entry, &self.home, &self.work)?))
             }
             ProviderSource::BuiltIn { provider, .. } if provider == "web" => {
                 Ok(Arc::new(harness_web::Web::new(entry)?))

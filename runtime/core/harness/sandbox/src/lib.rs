@@ -109,13 +109,17 @@ pub struct Sandbox {
 impl Sandbox {
     /// Checks that every child view masks the portion of its host tree
     /// hidden by the parent, even when the guest targets differ (TOOL-24).
-    pub fn validate_child(parent: &SnapshotProfile, child: &SnapshotProfile) -> Result<(), Fault> {
+    /// Returns the hidden host paths for checks on other providers.
+    pub fn validate_child(
+        parent: &SnapshotProfile,
+        child: &SnapshotProfile,
+    ) -> Result<Vec<PathBuf>, Fault> {
         let mut hidden = Vec::new();
         for settings in sandboxes(parent) {
             hidden.extend(mounts::masks(&parent.mounts, &settings?.hidden)?);
         }
         if hidden.is_empty() || child.mounts.is_empty() {
-            return Ok(());
+            return Ok(hidden);
         }
         let exposed = config("A child mount exposes a path hidden by its parent.");
         let mut required = Vec::new();
@@ -131,7 +135,7 @@ impl Sandbox {
             }
         }
         if required.is_empty() {
-            return Ok(());
+            return Ok(hidden);
         }
         let mut views = sandboxes(child).peekable();
         if views.peek().is_none() {
@@ -146,7 +150,7 @@ impl Sandbox {
                 return Err(exposed);
             }
         }
-        Ok(())
+        Ok(hidden)
     }
 
     /// Only the operator's environment selects executables and policy. The

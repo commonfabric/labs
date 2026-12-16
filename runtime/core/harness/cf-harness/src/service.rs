@@ -311,16 +311,14 @@ impl Service {
         let Injected(()) = injected;
         let surfaces = Arc::new(surfaces);
 
-        let store = Store::open(&home.work_root(configuration), store_options)
+        let work_root = home.work_root(configuration);
+        let store = Store::open(&work_root, store_options)
             .map_err(|error| format!("The store cannot be opened: {error}."))?;
         let hub = Arc::new(Hub::default());
         let harness = Harness::new(Setup {
             store: store.clone(),
             providers: Arc::new(ConfiguredProviders {
-                work: home
-                    .work_root(configuration)
-                    .canonicalize()
-                    .map_err(|e| e.to_string())?,
+                work: work_root.canonicalize().map_err(|e| e.to_string())?,
                 home: home.path().canonicalize().map_err(|e| e.to_string())?,
                 scripts: home.skill_scripts()?,
             }),
