@@ -382,6 +382,49 @@ describe("AcpDriver", () => {
           await f.stop();
         }
       });
+
+      it("names the created session, without closing it, in the unknown outcome of a start whose first prompt the agent does not answer", async () => {
+        const calls: string[] = [];
+        const transport = {
+          setSessionUpdateSink: () => {},
+          initialize: () =>
+            Promise.resolve({
+              protocolVersion: 1,
+              agentCapabilities: { sessionCapabilities: { close: {} } },
+            }),
+          newSession: () => Promise.resolve({ sessionId: "minted" }),
+          closeSession: () => {
+            calls.push("close");
+            return Promise.resolve({});
+          },
+          prompt: () => Promise.reject(new Error("connection lost")),
+          stop: () => Promise.resolve(),
+        } as unknown as AcpTransport;
+        const driver = new AcpDriver(
+          {
+            id: "acp:fake",
+            driver: "acp",
+            enabled: true,
+            command: ["fake"],
+            cwd: "/work/labs",
+          },
+          transport,
+        );
+        await driver.start();
+        const result = await driver.startSession("chosen-id", {
+          text: "hello",
+        });
+        expect([result.status, result.affectedSession]).toEqual([
+          "unknown",
+          "minted",
+        ]);
+        expect(calls).toEqual([]);
+        expect(
+          (await driver.listSessions()).sessions.map((summary) =>
+            summary.nativeSessionId
+          ),
+        ).toEqual(["minted"]);
+      });
     });
 
     describe("cancel()", () => {

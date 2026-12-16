@@ -491,8 +491,9 @@ version, and `DriverCapabilities`.
 The capability booleans describe inventory, reads, prompts, cancellation,
 renaming, modes, and configuration options. `startSession` is present and `true`
 for a driver that can start a session, and absent otherwise. A driver without
-`inventory` lists only sessions it started, and one without `read` reads only
-those. `midTurnInput` is present and `true` for a driver whose `sendInput()` can
+`inventory` lists only sessions it started, and one without `read` returns
+events only for those: of any other session it lists, it returns the summary
+alone. `midTurnInput` is present and `true` for a driver whose `sendInput()` can
 reach a running prompt, and `usage` for one whose `readUsage()` reports
 subscription limits. Every driver delivers live events and asks for permission
 decisions, so neither has a flag. `modes` lists accepted mode IDs.
@@ -777,13 +778,16 @@ a mode the new session does not offer, or one the agent refuses to set, is found
 after `session/new`: the start is then unsupported or failed with
 `affectedSession: null`, the driver keeps nothing of the session, and it calls
 `session/close` when the agent advertises it. An agent without `session/close`
-keeps the empty session. A start with neither directory, or on a surface other
-than `headless`, is unsupported and creates nothing. An agent that refuses
-`session/new`, as one does that needs credentials it does not have, fails the
-start with code `session-new-failed` and the agent's message and error code. The
-driver does not call `authenticate`. ACP has no operation that sets a title, so
-a start's title is kept on the summary the driver holds and is lost when the
-agent lists the session itself.
+keeps the empty session. Once the first prompt is sent the session stays: a
+start whose prompt fails, or ends with an unknown outcome, still names the
+session in `affectedSession`, and the driver keeps and lists it, because the
+agent may hold what the prompt did. A start with neither directory, or on a
+surface other than `headless`, is unsupported and creates nothing. An agent that
+refuses `session/new`, as one does that needs credentials it does not have,
+fails the start with code `session-new-failed` and the agent's message and error
+code. The driver does not call `authenticate`. ACP has no operation that sets a
+title, so a start's title is kept on the summary the driver holds and is lost
+when the agent lists the session itself.
 
 A session the driver created stays open in the agent process, so later prompts
 for it call neither `resumeSession` nor `loadSession`. An agent need not list a

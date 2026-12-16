@@ -122,12 +122,18 @@ export function providerSessionRetrieval(
         "metadata. The messages supply the native events.";
     case "acp":
       return prefix +
-        "Call session/list until the matching session ID is found. Keep its " +
-        "cwd and additionalDirectories. Call session/load with that sessionId, " +
-        "cwd, additionalDirectories, and an empty mcpServers array. Capture the " +
-        "session/update notifications emitted while the load is active. An " +
-        "agent that advertises no session/load cannot return them: the " +
-        "connector kept the updates of the sessions it started.";
+        "For an agent that advertises session/list and session/load, call " +
+        "session/list until the matching session ID is found. Keep its cwd " +
+        "and additionalDirectories. Call session/load with that sessionId, " +
+        "cwd, additionalDirectories, and an empty mcpServers array. Capture " +
+        "the session/update notifications emitted while the load is active. " +
+        "An agent that advertises no session/load cannot return them. For a " +
+        "session the connector started in such an agent, the events are the " +
+        "updates the connector kept, which no provider operation returns " +
+        "again. For any other session of such an agent, the snapshot holds " +
+        "the listed summary and no events. An agent that advertises no " +
+        "session/list has no lookup: every session of its source is one the " +
+        "connector started.";
     default:
       return prefix +
         "Invoke that driver's listSessions and readSession APIs with this " +

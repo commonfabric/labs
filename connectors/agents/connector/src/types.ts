@@ -326,8 +326,9 @@ export interface CommandExecutionResult {
   error?: { code: string; message: string; retryable: boolean };
   /**
    * The session the worker refreshes once the command is done: absent means
-   * the command's own; `null` means none yet, as after a desktop start,
-   * whose session the person has yet to create.
+   * the command's own; `null` means none. A desktop start has none yet, since
+   * the person has yet to create its session, and a start that failed before
+   * its first prompt left none behind.
    */
   affectedSession?: string | null;
 }

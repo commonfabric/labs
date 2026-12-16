@@ -244,11 +244,16 @@ the connector snapshot:
   thread ID and `includeTurns: true`;
 - `claude-agent-sdk` uses `getSessionInfo()` and `getSessionMessages()` with
   `includeSystemMessages: true`; and
-- `acp` uses `session/list` to recover the session working directory and then
+- `acp`, for an agent that advertises `session/list` and `session/load`, uses
+  `session/list` to recover the session working directory and then
   `session/load`, while collecting the resulting `session/update` notifications.
-  For an agent that advertises no `session/load`, and for a read made while a
-  prompt whose updates the connector holds was running, the events are instead
-  those held updates, which no provider operation returns again.
+  An agent that advertises no `session/load` cannot return them. For a session
+  the connector started in such an agent, the events are the updates the
+  connector kept, which no provider operation returns again; for any other
+  session of such an agent, the snapshot holds the listed summary and no events.
+  An agent that advertises no `session/list` has no lookup: every session of its
+  source is one the connector started. A read made while a prompt whose updates
+  the connector holds was running also returns those held updates.
 
 Provider metadata and native events can therefore be compared directly with the
 Fabric manifest and chunks. Normalized messages are connector-derived values.
