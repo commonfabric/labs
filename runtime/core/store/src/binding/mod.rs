@@ -749,16 +749,16 @@ impl Store {
     pub fn install_plan_with_visibility(
         &mut self,
         plan: &ExecutablePlan,
-        visibility: impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+        mut visibility: impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
     ) -> Result<()> {
-        self.install(&[SourcePlan::plain(plan)], None, visibility)
+        self.install(&[SourcePlan::plain(plan)], None, Some(&mut visibility))
     }
 
     fn install(
         &mut self,
         plans: &[SourcePlan<'_>],
         source: Option<(&SourceBundleRecord, Option<&SourceFiles>)>,
-        mut visibility: impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+        visibility: Option<&mut Visibility<'_>>,
     ) -> Result<()> {
         let source = source
             .map(|(record, files)| record.validate(plans, files))
@@ -769,7 +769,7 @@ impl Store {
                     return Err(Error::Format("Cannot save a followed lineage"));
                 }
             }
-            writer.install(&[], plans, source.as_ref(), None, false, &mut visibility)
+            writer.install(&[], plans, source.as_ref(), None, false, visibility)
         })
     }
 
@@ -1126,6 +1126,8 @@ pub struct Writer<'a> {
     pub(crate) enqueued_internal: RefCell<BTreeSet<u64>>,
 }
 
+type Visibility<'a> = dyn FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId> + 'a;
+
 impl Writer<'_> {
     /// Adds storage for a verified linked plan on first instantiation. A linked
     /// declaration cannot migrate an existing relation or become the lineage root.
@@ -1172,7 +1174,7 @@ impl Writer<'_> {
             None,
             migration,
             false,
-            &mut source::existing_visibility,
+            None,
         )
     }
 
@@ -1184,7 +1186,7 @@ impl Writer<'_> {
         source: Option<&source::CheckedBundle<'_>>,
         migration: Option<&ReleaseMigration>,
         retirement: bool,
-        visibility: &mut impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+        mut visibility: Option<&mut Visibility<'_>>,
     ) -> Result<()> {
         self.write_op(|db| {
             let mut catalog = self.catalog.clone();
@@ -1201,7 +1203,42 @@ impl Writer<'_> {
                 }
             }
             for item in plans {
-                let hash = catalog.install(db, item.plan, retirement, visibility)?;
+                // The class dictionary and the new index are published by the
+                // same transaction, including on source-event replay.
+                let invalid = |_| Error::Format("Invalid index visibility label");
+                let labels = OnceCell::new();
+                let mut tx = None;
+                let hash = catalog.install(db, item.plan, retirement, &mut |key, index, row| {
+                    if let Some(custom) = visibility.as_mut() {
+                        return custom(key, index, row);
+                    }
+                    let def = &item.plan.relations[&key.relation];
+                    let public = commonfabric_core_kernel::FactoredLabel::default();
+                    if row
+                        .index_label(def, index, |id| (id == 0).then_some(&public))
+                        .is_some()
+                    {
+                        return Ok(0);
+                    }
+                    let base =
+                        labels.get_or_init(|| crate::labels::LabelStore::load_db(&db.read_only()));
+                    let base = base
+                        .as_ref()
+                        .map_err(|_| Error::Format("Cannot load label dictionary"))?;
+                    let shape = row
+                        .index_label(def, index, |id| base.class_shape(id))
+                        .ok_or(Error::Format("Unknown index label class"))?;
+                    if let Some(id) = base.find_class(&shape) {
+                        return Ok(id);
+                    }
+                    if tx.is_none() {
+                        tx = Some(base.batch_writer(self).map_err(invalid)?);
+                    }
+                    tx.as_mut()
+                        .unwrap()
+                        .intern_class_shape(&shape)
+                        .map_err(invalid)
+                })?;
                 // Recovery checks the live declarations even when historical
                 // versions remain addressable by their executable hash.
                 db.execute(
@@ -1256,6 +1293,7 @@ impl Writer<'_> {
 
 /// A connection that can hold a stable read snapshot for one request.
 pub struct Reader {
+    pinned: Option<u64>,
     db: Database,
     catalog: Option<(i64, Catalog)>,
     gate: Arc<ReadGate>,
@@ -1272,14 +1310,54 @@ impl Reader {
                 Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
             },
             catalog: None,
+            pinned: None,
             gate,
         })
     }
 
+    /// Shares a single read transaction and expiry time across a request's
+    /// projections. The callback can borrow the reader for each lookup.
+    pub fn with_snapshot<T>(reader: &RefCell<Self>, time: u64, f: impl FnOnce() -> T) -> Result<T> {
+        if reader.borrow().pinned.is_some() {
+            return Ok(f());
+        }
+        let gate = reader.borrow().gate.clone();
+        let _request = gate.enter()?;
+        reader.borrow().db.batch("BEGIN DEFERRED")?;
+        reader.borrow_mut().pinned = Some(time);
+        struct Pin<'a>(&'a RefCell<Reader>);
+        impl Drop for Pin<'_> {
+            fn drop(&mut self) {
+                let mut reader = self.0.borrow_mut();
+                reader.pinned = None;
+                if !reader.db.db.is_autocommit() {
+                    let _ = reader.db.batch("ROLLBACK");
+                }
+            }
+        }
+        let _pin = Pin(reader);
+        let result = f();
+        reader.borrow().db.batch("ROLLBACK")?;
+        Ok(result)
+    }
+
+    /// The time used for expiry throughout the current request.
+    pub fn snapshot_time(&self) -> Option<u64> {
+        self.pinned
+    }
+
     /// Runs one request inside a read transaction.
     pub fn read<T>(&mut self, f: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
-        let _request = self.gate.enter()?;
-        let tx = Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred)?;
+        let _request = self
+            .pinned
+            .is_none()
+            .then(|| self.gate.enter())
+            .transpose()?;
+        let tx = self
+            .pinned
+            .is_none()
+            .then(|| Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred))
+            .transpose()?;
         let versions = self
             .db
             .query("PRAGMA schema_version", [], |row| row.get(0))?;
@@ -1299,7 +1377,9 @@ impl Reader {
             db: &self.db,
             catalog,
         });
-        tx.rollback()?;
+        if let Some(tx) = tx {
+            tx.rollback()?;
+        }
         result
     }
 
@@ -1326,6 +1406,17 @@ pub struct Snapshot<'a> {
 }
 
 impl Snapshot<'_> {
+    /// The physical indexes whose classes an event must supply.
+    pub fn indexes(&self, key: RelationKey) -> Result<Vec<Index>> {
+        Ok(self
+            .catalog
+            .schema(key)?
+            .indexes
+            .keys()
+            .map(|name| index_id(name))
+            .collect())
+    }
+
     pub(crate) fn db(&self) -> &Database {
         self.db
     }

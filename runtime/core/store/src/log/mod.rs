@@ -17,7 +17,7 @@ use crate::{
     schema::{
         Index, RelationKey, Value,
         key::Kind,
-        outcome::{Disposition, Outcome, Reason, ReasonClass},
+        outcome::{Detail, Disposition, Limit, Outcome, Reason, ReasonClass},
     },
 };
 
@@ -72,7 +72,10 @@ impl RefusalReason {
         match self {
             Self::Denied(reason) => Disposition::Refused { reason },
             Self::CommitPages => Disposition::Refused {
-                reason: Reason::new(ReasonClass::Budget),
+                reason: Reason::detailed(Detail::Limit {
+                    limit: Limit::CommitPages,
+                    value: crate::binding::COMMIT_PAGES as u64,
+                }),
             },
             Self::Fault => Disposition::Fault,
             Self::Undisclosed => Disposition::Undisclosed,
@@ -113,12 +116,15 @@ impl EventOutcome {
         }
     }
 
-    pub(crate) fn refuse(&mut self, reason: RefusalReason) {
+    /// Replaces a provisional decision after a failed commit check.
+    pub fn refuse(&mut self, reason: RefusalReason) {
         if let Self::Invocation { receipt, applied } = self {
             *applied = false;
             if !matches!(receipt.disposition, Disposition::Undisclosed) {
+                if reason != RefusalReason::CommitPages {
+                    receipt.observation = None;
+                }
                 receipt.disposition = reason.disposition();
-                receipt.observation = None;
             }
         } else {
             *self = Self::Refused(reason);

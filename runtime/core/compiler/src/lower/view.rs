@@ -1759,6 +1759,7 @@ impl<'a> Lower<'a, '_> {
             }
             let mut fields = Map::new();
             let mut template = None;
+            let mut collection_type = None;
             let (value, dynamic) = if name == "[UI]" {
                 let root = self.template_root(&mut f, &mut projection, Some(e))?;
                 let tid = TemplateId(self.lock.templates.active[&path]);
@@ -1777,18 +1778,44 @@ impl<'a> Lower<'a, '_> {
                     Some(v) => v.value.clone(),
                     None => self.expr(&mut f, caller.unwrap_or(e))?,
                 };
-                let field = FieldId(id);
-                fields.insert(
-                    ExportFieldId(id),
-                    ExportField {
-                        name: export(&name),
-                        field,
-                        ty: field_type(value.ty),
-                    },
-                );
-                let trace = value.trace.clone();
-                projection.values.push((field, value));
-                (trace, false)
+                if let Some(row_type) = pipeline.as_ref().and_then(|pipe| pipe.collection_type) {
+                    let (relation, row) = self.resolve_row(&mut f, value)?;
+                    collection_type = Some(row_type);
+                    let names = self.lock.fields[&relation.0].active.clone();
+                    for (name, number) in names {
+                        let field = FieldId(number);
+                        let ty = self.plan.relations[&relation].fields[&field].ty.clone();
+                        let read = self.read_type(&ty);
+                        let column = f.push(
+                            read,
+                            Operation::RowGet { row: row.id, field },
+                            row.trace.clone(),
+                        );
+                        fields.insert(
+                            ExportFieldId(number),
+                            ExportField {
+                                name: export(&name),
+                                field,
+                                ty,
+                            },
+                        );
+                        projection.values.push((field, column));
+                    }
+                    (row.trace, false)
+                } else {
+                    let field = FieldId(id);
+                    fields.insert(
+                        ExportFieldId(id),
+                        ExportField {
+                            name: export(&name),
+                            field,
+                            ty: field_type(value.ty),
+                        },
+                    );
+                    let trace = value.trace.clone();
+                    projection.values.push((field, value));
+                    (trace, false)
+                }
             };
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
@@ -1836,8 +1863,10 @@ impl<'a> Lower<'a, '_> {
                     value: v.id,
                 });
             }
-            let row_type = self.ty(TypeDef::Row {
-                fields: fields.clone(),
+            let row_type = collection_type.unwrap_or_else(|| {
+                self.ty(TypeDef::Row {
+                    fields: fields.clone(),
+                })
             });
             self.resolve_captures(file, view, row_type, projection.deferred)?;
             let row = f.push(

@@ -341,6 +341,7 @@ pub(super) struct Effects {
     flags: Vec<(LineageId, SiteId, Id, Labeled)>,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Child {
     label: u32,
     plan: ExecutablePlan,
@@ -349,6 +350,25 @@ pub(super) struct Child {
 }
 
 impl Effects {
+    /// Append hints belong only to the selective loader. Every committed
+    /// change, including edits outside the row overlay, must agree.
+    pub(super) fn same_changes(&self, other: &Self) -> bool {
+        let destination = |effects: &Self| {
+            effects
+                .destination
+                .as_ref()
+                .map(|(id, plan)| (*id, plan.hash))
+        };
+        self.removed_owners == other.removed_owners
+            && self.file_labels == other.file_labels
+            && self.session_columns == other.session_columns
+            && self.child == other.child
+            && self.edits == other.edits
+            && self.patterns == other.patterns
+            && self.flags == other.flags
+            && destination(self) == destination(other)
+    }
+
     pub(super) fn commit(
         &self,
         writer: &Writer<'_>,

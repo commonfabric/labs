@@ -660,11 +660,8 @@ fn t_store_17_migrates_layouts_and_promotes_columns_atomically() {
     );
 }
 
-/// A plan that adds an index to a relation that already holds rows gives
-/// each row the class STORE-73 states. Without the host's label store that
-/// class is known only for a row whose every label is the default one, which
-/// is in the default class in every index. Any other row needs the host's
-/// classes, and the install is refused until it supplies them.
+/// Default keys need no dictionary entries. An unknown key class refuses
+/// the installation before publication.
 #[test]
 fn t_store_17_a_new_index_puts_rows_with_default_labels_in_the_default_class() {
     let dir = tempfile::tempdir().unwrap();
@@ -785,6 +782,41 @@ fn an_append_position_follows_the_rows_of_its_owner_and_partition() {
     assert_eq!(next(13, 0), Some(0), "an owner with no rows");
     assert_eq!(next(11, 0), None, "a row has no position");
     assert_eq!(next(12, 0), None, "a row can expire");
+}
+
+fn append_fallback(position: Option<u64>, expiry: Option<i64>) {
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&plan()).unwrap();
+    let mut row = row(1, 0);
+    row.occurrence = position.map(|n| n.to_be_bytes().to_vec());
+    row.expiry = expiry.map(commonfabric_core_store::TimestampSecs);
+    store
+        .write(|write| {
+            write.upsert(RELATION, &row)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .read(|s| s.append_position(RELATION, &row.owner, row.partition))
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn an_expiring_row_requires_a_full_append_load() {
+    append_fallback(Some(3), Some(63));
+}
+
+#[test]
+fn an_unpositioned_row_requires_a_full_append_load() {
+    append_fallback(None, None);
+}
+
+#[test]
+fn the_last_position_requires_a_full_append_load() {
+    append_fallback(Some(u64::MAX), None);
 }
 
 #[test]
@@ -1840,4 +1872,37 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
             .read(|s| s.scan_relation(RELATION))
             .is_err()
     );
+}
+
+#[test]
+fn paired_projections_keep_one_snapshot_and_expiry_time_across_a_commit() {
+    use commonfabric_core_store::binding::Reader;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("paired")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let reader = std::cell::RefCell::new(store.reader().unwrap());
+    let count = || {
+        reader
+            .borrow_mut()
+            .read(|s| s.scan_relation(RELATION))
+            .unwrap()
+            .len()
+    };
+    Reader::with_snapshot(&reader, 42, || {
+        assert_eq!(count(), 0);
+        store
+            .write(|w| {
+                w.upsert(RELATION, &row(1, 0))?;
+                Ok(())
+            })
+            .unwrap();
+        Reader::with_snapshot(&reader, 43, || {
+            assert_eq!(reader.borrow().snapshot_time(), Some(42));
+            assert_eq!(count(), 0);
+        })
+        .unwrap();
+    })
+    .unwrap();
+    assert_eq!(reader.borrow().snapshot_time(), None);
+    assert_eq!(count(), 1);
 }

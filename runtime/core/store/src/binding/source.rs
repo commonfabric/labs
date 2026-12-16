@@ -163,11 +163,7 @@ impl Store {
         if let Some(record) = source {
             item.entry = &record.entry;
         }
-        self.install(
-            &[item],
-            source.map(|record| (record, None)),
-            existing_visibility,
-        )
+        self.install(&[item], source.map(|record| (record, None)), None)
     }
 
     /// Installs the root and sub-plans of one authorized save atomically.
@@ -178,7 +174,7 @@ impl Store {
         record: &SourceBundleRecord,
         files: Option<&SourceFiles>,
     ) -> Result<()> {
-        self.install(plans, Some((record, files)), existing_visibility)
+        self.install(plans, Some((record, files)), None)
     }
 
     /// Attaches one principal's canonical statement to an installed LIFE-62 hop.
@@ -297,43 +293,6 @@ impl Store {
     /// before looking up the hash (LABEL-96).
     pub fn source_bundle(&self, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
         read(&self.db, hash)
-    }
-}
-
-/// The class of a row in an index that a plan adds after the row was
-/// written. STORE-73 makes it the join of the row's existence label, the
-/// labels of the fields in the index's key, and a reference's link label,
-/// which only the host's label store can form. A row whose every one of
-/// those labels is the default one is in the default class in every index,
-/// so that class is given here. For any other row the host supplies the
-/// classes (`Store::install_plan_with_visibility`), and an install without
-/// them is refused.
-pub(super) fn existing_visibility(
-    _: crate::schema::RelationKey,
-    _: crate::schema::Index,
-    row: &super::Row,
-) -> Result<crate::LabelClassId> {
-    let labels = &row.labels;
-    let default = [
-        labels.existence,
-        labels.derived,
-        labels.declared,
-        labels.link,
-    ]
-    .into_iter()
-    .chain(row.field_labels.values().copied())
-    .chain(
-        row.reference_labels
-            .values()
-            .map(|reference| reference.link),
-    )
-    .all(|class| class == 0);
-    if default {
-        Ok(0)
-    } else {
-        Err(Error::Format(
-            "A new index on existing rows needs visibility classes",
-        ))
     }
 }
 

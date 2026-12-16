@@ -27,7 +27,7 @@ use commonfabric_core_store::{
     events::{Admission, EventTarget, pending_internal},
     labels::{ConsumedClaim, LabelStore},
     log::{EventOutcome, LoggedArgument, PlaneRecord, RefusalReason},
-    schema::{Index, RelationKey},
+    schema::RelationKey,
     sequencer::{
         BatchLimits, BatchOptions, BatchReport, EventOverlay, QueuedEvent, Sequencer,
         SequencerState,
@@ -38,6 +38,7 @@ use std::collections::BTreeMap;
 use super::compose::Effects;
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 
+#[derive(Clone, Copy)]
 pub(super) enum Input<'a> {
     Demand(&'a Peer, &'a super::demand::Activation),
     Verb(
@@ -460,11 +461,7 @@ impl Live {
                         // How much a handler wrote depends on what it read
                         // (LABEL-34). A caller who may not learn whether the
                         // event committed does not learn why it did not.
-                        let undisclosed = matches!(
-                            &overlay.0.commit_decision,
-                            EventOutcome::Invocation { receipt, .. }
-                                if matches!(receipt.disposition, Disposition::Undisclosed)
-                        );
+                        let mut decision = overlay.0.commit_decision.clone();
                         let report = match commit(
                             &mut store,
                             &mut self.application.sequencing,
@@ -477,22 +474,8 @@ impl Live {
                             // The store rolled the whole commit back. The
                             // event settles as a refusal that names the bound.
                             Err(binding::Error::WalBudgetExceeded) => {
-                                let disposition = if undisclosed {
-                                    Disposition::Undisclosed
-                                } else {
-                                    Disposition::Refused {
-                                        reason: call::Reason::detailed(call::Detail::Limit {
-                                            limit: call::Limit::CommitPages,
-                                            value: binding::COMMIT_PAGES as u64,
-                                        }),
-                                    }
-                                };
-                                let refused = EventOverlay::new(invocation(
-                                    self.generation,
-                                    message,
-                                    disposition,
-                                    false,
-                                ));
+                                decision.refuse(RefusalReason::CommitPages);
+                                let refused = EventOverlay::new(decision);
                                 commit(
                                     &mut store,
                                     &mut self.application.sequencing,
@@ -722,6 +705,59 @@ impl Execution<'_> {
         event: &QueuedEvent,
         registry: &Registry,
     ) -> Result<Prepared, ReasonClass> {
+        let time = event.admitted_at_ms.max(0) as u64 / 1000;
+        binding::Reader::with_snapshot(self.reader, time, || {
+            let prepare =
+                |full| self.prepare(input, installed, instance, handler, event, registry, full);
+            if !super::read::check_loads() {
+                return prepare(false);
+            }
+            let edits = installed.ui.as_ref().map(|ui| &ui.edits);
+            let initial = edits.map(|e| e.borrow().clone());
+            let selected = prepare(false);
+            let proposed = edits.zip(initial).map(|(e, start)| e.replace(start));
+            let whole = prepare(true);
+            if let Some((edits, proposed)) = edits.zip(proposed) {
+                assert_eq!(*edits.borrow(), proposed, "CF_CHECK_LOADS: session edits");
+                edits.replace(proposed);
+            }
+            match (&selected, &whole) {
+                (Ok((changes, requests, effects)), Ok((all, other, extras))) => {
+                    assert_eq!(
+                        changes, all,
+                        "CF_CHECK_LOADS: handler {handler:?} changes and receipt"
+                    );
+                    assert_eq!(
+                        requests, other,
+                        "CF_CHECK_LOADS: handler {handler:?} requests"
+                    );
+                    assert!(
+                        effects.same_changes(extras),
+                        "CF_CHECK_LOADS: handler {handler:?} effects"
+                    );
+                }
+                _ => assert_eq!(
+                    selected.as_ref().err(),
+                    whole.as_ref().err(),
+                    "CF_CHECK_LOADS: handler {handler:?} refusal"
+                ),
+            }
+            selected
+        })
+        .map_err(|_| ReasonClass::Unavailable)?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &self,
+        input: Input<'_>,
+        installed: &InstancePlan,
+        instance: [u8; 32],
+        handler: HandlerId,
+        event: &QueuedEvent,
+        registry: &Registry,
+        full: bool,
+    ) -> Result<Prepared, ReasonClass> {
         let plan = &installed.plan;
         let assets;
         let verified = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
@@ -773,18 +809,31 @@ impl Execution<'_> {
             && installed.branch.is_none()
             && plan.interface.listing_reads.is_empty()
             && !plan.relations.values().any(|r| r.allow_skip);
-        let mut projection = match (self.live, peer) {
-            (Some(live), Some(peer)) if installed.branch.is_none() && self.request.is_none() => {
+        let mut projection = match super::reads::direct(
+            self.live,
+            peer,
+            installed.branch.is_some(),
+            self.request.is_some(),
+        ) {
+            Some((live, peer)) => {
                 // Reviewing the action evaluates the mounted template, which
                 // reads relations the handler's effects do not name.
-                let named = if reviewed {
-                    None
+                let named = if !full && let Input::Verb(_, message, ..) = input {
+                    // Admission checks the existence of every reference, even
+                    // when the handler never reads any of the row's fields.
+                    let argument = commonfabric_core_abi::Core::pending_arguments(
+                        &message.arguments,
+                        &commonfabric_core_kernel::LabelDictionary::new().public(),
+                    )
+                    .ok_or(ReasonClass::Invalid)?;
+                    client::event_relations(plan, definition.argument_row_type, &argument)
+                        .and_then(|targets| super::reads::handler(plan, handler, targets))
                 } else {
-                    super::reads::handler(plan, handler)
+                    None
                 };
                 live.projection_of(peer, instance, installed, share, named)
             }
-            _ => self.project_for(actor, peer, instance, installed, false),
+            None => self.project_for(actor, peer, instance, installed, false),
         }
         .ok_or(ReasonClass::NotFound)?;
         let mut template = None;
@@ -1064,6 +1113,11 @@ impl Execution<'_> {
                 return Ok(prepared);
             }
         };
+        // Dense renumbering needs the omitted prefix. Retry before preparing
+        // any effects, with fresh allocation counters and the same ingress.
+        if !full && !world.append_fits(&run.changes) {
+            return self.prepare(input, installed, instance, handler, event, registry, true);
+        }
         if let Some(request) = &self.request
             && run
                 .changes
@@ -1403,8 +1457,9 @@ impl Execution<'_> {
             let next = changed
                 .iter()
                 .filter(|key| key.relation == relation)
-                .filter_map(|key| world.row_order.get(key)?.0.checked_add(1))
-                .max();
+                .filter_map(|key| world.row_order.get(key).map(|position| position.0))
+                .max()
+                .and_then(|last| last.checked_add(1));
             if let Some(next) = next {
                 let key = RelationKey {
                     lineage: plan.header.lineage,
@@ -1422,7 +1477,11 @@ impl Execution<'_> {
             relation,
         };
         let mut branch_rows = if let Some((view, _)) = &installed.branch {
-            let clearance = crate::describe::clearance(actor, &classes);
+            let clearance = crate::describe::clearance_at(
+                actor,
+                &classes,
+                event.admitted_at_ms.max(0) as u64 / 1000,
+            );
             let keys = changed
                 .iter()
                 .filter(|k| installed.ui.is_none() || !super::context::contextual(plan, k.relation))
@@ -1437,6 +1496,7 @@ impl Execution<'_> {
         } else {
             None
         };
+        let mut indexes = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
                 return Err(ReasonClass::Policy);
@@ -1627,6 +1687,36 @@ impl Execution<'_> {
                         client::encode_field(plan, def.fields[&field].ty.ty, v)?,
                     );
                 }
+            }
+            let keys = match indexes.entry(relation) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(
+                    self.reader
+                        .borrow_mut()
+                        .read(|s| s.indexes(relation))
+                        .map_err(|_| ReasonClass::Invalid)?,
+                ),
+            };
+            let mut staged = file_labels.borrow_mut();
+            let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
+            for &index in keys.iter() {
+                let shape = stored
+                    .index_label(def, index, |id| {
+                        classes
+                            .class_shape(id)
+                            .or_else(|| staged.get(id.checked_sub(first)? as usize))
+                    })
+                    .ok_or(ReasonClass::Policy)?;
+                let id = if let Some(id) = classes.find_class(&shape) {
+                    id
+                } else {
+                    let i = staged.iter().position(|v| v == &shape).unwrap_or_else(|| {
+                        staged.push(shape);
+                        staged.len() - 1
+                    });
+                    classes.next_class(i).map_err(|_| ReasonClass::Policy)?
+                };
+                stored.visibility.insert(index, id);
             }
             overlay.upserts.push((relation, stored));
         }
@@ -1983,23 +2073,11 @@ fn commit(
     registry: &Registry,
     plan: Option<&ExecutablePlan>,
     queued: QueuedEvent,
-    (mut overlay, requests, effects): Prepared,
+    (overlay, requests, effects): Prepared,
     caller: Option<(&Peer, &EventMessage, u64)>,
 ) -> binding::Result<BatchReport> {
     let limits = BatchLimits::default();
     let time = queued.admitted_at_ms;
-    for (relation, stored) in &mut overlay.upserts {
-        for index in store.indexes(*relation)? {
-            let label = match index {
-                Index::Inverse(f) => *stored
-                    .field_labels
-                    .get(&f)
-                    .unwrap_or(&stored.labels.existence),
-                _ => stored.labels.existence,
-            };
-            stored.visibility.insert(index, label);
-        }
-    }
     if !effects.file_labels.is_empty() {
         let invalid = |_| binding::Error::Format("Cannot record file label");
         let mut classes = LabelStore::open(store).map_err(invalid)?;

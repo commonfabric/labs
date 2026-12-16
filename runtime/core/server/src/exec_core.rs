@@ -12,7 +12,7 @@ use diagnostics::{Failure, report};
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
-mod fixture;
+pub(crate) mod fixture;
 pub(crate) mod roots;
 mod seed;
 pub(crate) use seed::user_singletons;
@@ -160,6 +160,22 @@ fn subject(principal: PrincipalId) -> String {
 
 fn partition(principal: PrincipalId) -> u32 {
     u32::from_le_bytes(principal.0[..4].try_into().unwrap()).max(1)
+}
+
+/// Resolves index joins against the writer's installed dictionary.
+pub(crate) fn index_classes(
+    row: &mut Row,
+    def: &RelationDef,
+    labels: &LabelStore,
+) -> HostResult<()> {
+    for index in row.visibility.keys().copied().collect::<Vec<_>>() {
+        let shape = row
+            .index_label(def, index, |id| labels.class_shape(id))
+            .ok_or("Unknown index label")?;
+        let class = labels.find_class(&shape).ok_or("Uninstalled index class")?;
+        row.visibility.insert(index, class);
+    }
+    Ok(())
 }
 
 fn class(labels: &LabelStore, label: Label) -> HostResult<u32> {

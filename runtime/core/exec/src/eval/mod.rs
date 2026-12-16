@@ -35,7 +35,10 @@ pub use query::{OutputRow, QueryOutput};
 // Even a zero-fuel run must deliver the machine's labeled exhaustion fault.
 fn require_available(input: &Datum, labels: &mut LabelDictionary) -> Result<(), Refusal> {
     let mut remaining = types::MAX_INPUT_NODES as u64;
-    if crate::availability::nested(input, labels, &mut remaining, 0)?.is_some() {
+    if crate::availability::nested(input, labels, &mut remaining, 0)
+        .map_err(crate::availability::TraversalError::refusal)?
+        .is_some()
+    {
         return Err(Refusal::Refused);
     }
     Ok(())

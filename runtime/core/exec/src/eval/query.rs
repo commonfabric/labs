@@ -121,6 +121,10 @@ pub(super) fn evaluate(
         unavailable: Vec::new(),
     };
     let result = read.query(query, arguments);
+    // Comparisons and operation-library calls charge the shared meter directly.
+    if matches!(result, Err(Refusal::Limit)) && read.fuel.exhausted() {
+        read.out_of_fuel();
+    }
     read.counts.fuel_used += budget - read.fuel.remaining();
     if let Some(outcome) = &mut read.counts.unavailable {
         read.observation = cfc::join(read.labels, &read.observation, &outcome.label)?;
@@ -182,6 +186,12 @@ impl Read<'_, '_> {
     /// Records which bound refused the evaluation. The first one stands.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn bound(&mut self, limit: Limit, value: u64) -> Refusal {
+        // A nested callback receives only the unspent portion of this read.
+        let value = if limit == Limit::Fuel {
+            self.budget
+        } else {
+            value
+        };
         self.counts.limit.get_or_insert((limit, value));
         Refusal::Limit
     }
@@ -237,8 +247,9 @@ impl Read<'_, '_> {
     }
 
     fn query(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
-        if self.queries.len() >= 16 || self.queries.contains(&id) {
-            return Err(Refusal::Limit);
+        const MAX_QUERIES: usize = 16;
+        if self.queries.len() >= MAX_QUERIES || self.queries.contains(&id) {
+            return Err(self.bound(Limit::CallDepth, MAX_QUERIES as u64));
         }
         self.queries.push(id);
         let parent = std::mem::take(&mut self.unavailable);
@@ -416,15 +427,16 @@ impl Read<'_, '_> {
                 }
                 rows = kept;
             }
-            // Intermediate row references are bounded by graph bytes and fuel.
-            // The result and all materialized value arrays retain their own cap.
+            // A view returns rows, including when its caller will page them.
+            // Only values assembled for another operation have an array bound.
+            // Intermediate references can instead travel as a scan.
             let references = matches!(
                 self.evaluator.plan.types[node.row_type.0 as usize],
                 TypeDef::Reference {
                     kind: RefKind::RowRef { .. }
                 }
             );
-            if !usage.windowed && rows.len() > MAX_ELEMENTS && (i == end || !references) {
+            if i != end && !usage.windowed && rows.len() > MAX_ELEMENTS && !references {
                 return Err(self.bound(Limit::Elements, MAX_ELEMENTS as u64));
             }
             self.charge(rows.len())?;
@@ -923,7 +935,7 @@ impl Read<'_, '_> {
                     return Err(Refusal::InvalidInput);
                 };
                 if rows.len() >= super::types::MAX_INPUT_NODES {
-                    return Err(Refusal::Limit);
+                    return Err(self.bound(Limit::Rows, super::types::MAX_INPUT_NODES as u64));
                 }
                 let keys = try_map(rows, |row| {
                     super::types::check_bound(
@@ -1111,7 +1123,18 @@ impl Read<'_, '_> {
                 self.labels,
             )?;
             let mut remaining = self.fuel.remaining();
-            let reason = crate::availability::nested(&value, self.labels, &mut remaining, 0)?;
+            let reason = crate::availability::nested(&value, self.labels, &mut remaining, 0)
+                .map_err(|error| {
+                    use crate::availability::TraversalError;
+                    match error {
+                        TraversalError::Depth => self.bound(
+                            Limit::ValueDepth,
+                            commonfabric_core_oplib::collections::MAX_DEPTH as u64,
+                        ),
+                        TraversalError::Fuel => self.out_of_fuel(),
+                        TraversalError::Policy => Refusal::Refused,
+                    }
+                })?;
             self.charge((self.fuel.remaining() - remaining).saturating_sub(1) as usize)?;
             if let Some(reason) = reason {
                 self.counts.unavailable = crate::availability::Unavailable::first(

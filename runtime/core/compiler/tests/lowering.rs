@@ -4456,10 +4456,47 @@ fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
             "{name}: {operators:?}"
         );
         let output = query.nodes[query.output.node.0 as usize].row_type;
-        assert!(!matches!(
-            plan.types[output.0 as usize],
-            TypeDef::Array { .. }
-        ));
+        let Operator::Scan { relation } = operators[0] else {
+            unreachable!()
+        };
+        let source = &plan.relations[relation];
+        assert_eq!(output, source.row_type);
+        let export = &plan.interface.outputs[view];
+        assert_eq!(export.row_type, source.row_type);
+        assert_eq!(export.fields.len(), 2);
+        for (id, column) in &export.fields {
+            assert_eq!(id.0, column.field.0);
+            assert_eq!(column.ty, source.fields[&column.field].ty);
+            assert_eq!(
+                column.name.current,
+                if column.field == at { "at" } else { "key" }.into()
+            );
+        }
+    }
+
+    let optional = source(
+        "filtered:s.items.filter((item)=>item.at>0), ranked:s.items.toSorted((a,b)=>a.at-b.at)",
+    )
+    .replace("key:string", "key?:string");
+    let (_, projected) = accepted(&request(&optional));
+    for name in ["filtered", "ranked"] {
+        let view = projected
+            .interface
+            .outputs
+            .values()
+            .find(|output| output.name.current == name.into())
+            .unwrap();
+        let source = projected
+            .relations
+            .values()
+            .find(|def| def.row_type == view.row_type)
+            .unwrap();
+        assert_eq!(view.fields.len(), 2);
+        for (id, column) in &view.fields {
+            assert_eq!(id.0, column.field.0);
+            assert_eq!(column.ty, source.fields[&column.field].ty);
+            assert_eq!(column.ty.optional, column.name.current == "key".into());
+        }
     }
 
     // A sort by anything but the difference of one number field declares

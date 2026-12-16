@@ -241,6 +241,7 @@ impl Read {
         tables: &mut Dictionaries,
         delta: bool,
     ) -> Option<Vec<u8>> {
+        self.limit = None;
         // The first release shares the subscription's authenticated turn.
         // Every subsequent release reopens the branch under live authority.
         let mut installed = match self.initial.take() {
@@ -304,24 +305,10 @@ impl Read {
         }
         let skip = installed.plan.queries[&installed.plan.views[&self.slot].query].row_set_mode
             == commonfabric_core_ir::plan::RowSetMode::Skip;
-        let mut limit = self.limit;
-        let computed = live
-            .projection_of(
-                peer,
-                self.instance,
-                &installed,
-                skip,
-                super::reads::view(&installed.plan, self.slot),
-            )
-            .and_then(|projection| {
-                self.compute(
-                    live, peer, demand, sub, &installed, &verified, projection, delta, &mut limit,
-                )
-            });
-        if check_loads() {
-            let mut whole_limit = self.limit;
-            let whole = live
-                .projection(peer, self.instance, &installed, skip)
+        let compute = |named| {
+            let mut failure = None;
+            let computed = live
+                .projection_of(peer, self.instance, &installed, skip, named)
                 .and_then(|projection| {
                     self.compute(
                         live,
@@ -332,29 +319,56 @@ impl Read {
                         &verified,
                         projection,
                         delta,
-                        &mut whole_limit,
+                        &mut failure,
                     )
                 });
-            let named = computed.as_ref().map(Computed::sent);
-            let whole = whole.as_ref().map(Computed::sent);
-            // A refused read states its bound only where the session may
-            // be shown every row the evaluation was given. The relations the
-            // view reads can pass that test where the whole instance does
-            // not, because the rows withheld from the session are all in
-            // relations the view does not read. The bound is then stated
-            // from the first load and not from the second.
-            let stated_only_here =
-                named.is_none() && whole.is_none() && limit.is_some() && whole_limit.is_none();
-            assert!(
-                stated_only_here || (&named, &limit) == (&whole, &whole_limit),
-                "CF_CHECK_LOADS: view {} of instance {} differs between the relations it \
-                 reads and every relation.\nread relations: {named:?} bound {limit:?}\nevery \
-                 relation: {whole:?} bound {whole_limit:?}",
-                self.slot.0,
-                crate::auth::hex(&self.instance),
-            );
-        }
-        self.limit = limit;
+            (computed, failure)
+        };
+        let compare = || {
+            let (computed, failure) = compute(super::reads::view(&installed.plan, self.slot));
+            if check_loads() {
+                let (whole, other) = compute(None);
+                assert_eq!(
+                    computed.as_ref().map(Computed::sent),
+                    whole.as_ref().map(Computed::sent),
+                    "CF_CHECK_LOADS: view {:?} frame",
+                    self.slot
+                );
+                assert_eq!(
+                    failure.map(|(error, _)| error),
+                    other.map(|(error, _)| error),
+                    "CF_CHECK_LOADS: view {:?} refusal",
+                    self.slot
+                );
+                // Only the full projection can contain unrelated withheld rows.
+                if let (Some((error, visible)), Some((_, all_visible))) = (failure, other) {
+                    assert!(
+                        visible == all_visible
+                            || (error.bound.is_some() && visible && !all_visible),
+                        "CF_CHECK_LOADS: view {:?} disclosure",
+                        self.slot
+                    );
+                }
+            }
+            (computed, failure)
+        };
+        let (computed, failure) = if check_loads() {
+            commonfabric_core_store::binding::Reader::with_snapshot(
+                &live.reader,
+                crate::lifecycle::now() / 1000,
+                compare,
+            )
+            .ok()?
+        } else {
+            compare()
+        };
+        self.limit = failure.and_then(|(error, visible)| {
+            if visible && error.cause == commonfabric_core_exec::Refusal::Limit {
+                error.bound
+            } else {
+                None
+            }
+        });
         let Computed {
             mut bytes,
             next,
@@ -391,8 +405,8 @@ impl Read {
     }
 
     /// Evaluates the view over one projection and checks what the recipient
-    /// may be sent. `limit` receives the bound a refused evaluation reached,
-    /// where this session may be told it.
+    /// may be sent. The underlying cause and permission to disclose
+    /// its detail are independent.
     #[allow(clippy::too_many_arguments)]
     fn compute(
         &self,
@@ -404,7 +418,7 @@ impl Read {
         verified: &commonfabric_core_verify::VerifiedPlan<'_>,
         projection: Projection,
         delta: bool,
-        limit: &mut Option<(call::Limit, u64)>,
+        failure: &mut Option<(super::ui::ReadFailure, bool)>,
     ) -> Option<Computed> {
         let Projection {
             mut policy,
@@ -451,7 +465,7 @@ impl Read {
             window: window.clone(),
         };
         let template = installed.plan.views[&view].template.is_some();
-        *limit = None;
+
         let image = match super::ui::view_image(
             &installed.plan,
             &subscription,
@@ -464,17 +478,15 @@ impl Read {
             Err(reached) => {
                 // The session learns the bound only where it may be shown
                 // every row the evaluation was given.
-                if reached.is_some()
+                let visible = reached.bound.is_some()
                     && world.rows.iter().all(|(_, row)| {
                         row.fields
                             .values()
                             .map(|field| &field.label)
                             .chain([&row.existence])
                             .all(|label| labels.can_access_id(&display, label) == Ok(true))
-                    })
-                {
-                    *limit = reached;
-                }
+                    });
+                *failure = Some((reached, visible));
                 return None;
             }
         };
@@ -602,7 +614,7 @@ impl Computed {
 
 /// Whether `CF_CHECK_LOADS` asks each read to be computed a second time
 /// from every relation and compared.
-fn check_loads() -> bool {
+pub(super) fn check_loads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CF_CHECK_LOADS").is_some())
 }

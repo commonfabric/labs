@@ -13,7 +13,12 @@ import {
   type RowMessage,
 } from "../src/mod.ts";
 
-import { limits } from "../src/protocol/outcome.ts";
+import { FrameWriter } from "../src/protocol/binary.ts";
+import {
+  limits,
+  readResponse,
+  writeResponse,
+} from "../src/protocol/outcome.ts";
 import * as abi from "../../core/abi/browser-codec.ts";
 
 describe("protocol", () => {
@@ -150,6 +155,8 @@ describe("protocol", () => {
       "value-bytes",
       "rows",
       "hops",
+      "call-depth",
+      "value-depth",
     ]);
     for (const limit of limits) {
       const message = {
@@ -162,6 +169,43 @@ describe("protocol", () => {
         bound: { limit, value: 1n << 40n },
       };
       expect(decodeServerMessage(encodeMessage(message))).toEqual(message);
+    }
+  });
+
+  it("validates observations even when it skips a future bound", async () => {
+    const path = new URL("../../core/server/tests/limits.hex", import.meta.url);
+    const vectors = (await Deno.readTextFile(path)).trim().split("\n");
+    expect(vectors.length).toBe(13);
+    for (const [index, vector] of vectors.entries()) {
+      const w = new FrameWriter("payload");
+      w.blob(Uint8Array.fromHex(vector));
+      const bytes = w.finish();
+      const decode = () => readResponse(new FrameReader(bytes, "payload"));
+      if (index >= 11) {
+        expect(decode).toThrow();
+        continue;
+      }
+      const reply = decode();
+      const bare = {
+        kind: "refused",
+        generation: 1n,
+        reason: { class: "budget" },
+      };
+      if (index >= 9) {
+        expect(reply).toEqual(bare);
+        continue;
+      }
+      expect(reply).toEqual({
+        ...bare,
+        reason: {
+          class: "budget",
+          detail: { limit: limits[index], value: 1n << 40n },
+        },
+        detailLabel: { id: 1, label: "0000000000000000" },
+      });
+      const encoded = new FrameWriter("payload");
+      writeResponse(encoded, reply);
+      expect(encoded.finish()).toEqual(bytes);
     }
   });
 

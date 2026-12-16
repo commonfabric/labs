@@ -79,8 +79,11 @@ pub struct PolicyDetail {
 
 /// The bounds a `budget` reason can name (CALL-14). The codes are stable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "server", serde(rename_all = "kebab-case"))]
+#[cfg_attr(
+    any(feature = "server", feature = "client"),
+    derive(Serialize, Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 #[repr(u8)]
 pub enum Limit {
     /// Bytes of one event's arguments and evidence.
@@ -97,10 +100,12 @@ pub enum Limit {
     Rows = 5,
     /// Hops of an event that a rule or another space produced (SERVER-27).
     Hops = 6,
+    CallDepth = 7,
+    ValueDepth = 8,
 }
 
 impl Limit {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::EventBytes,
         Self::Fuel,
         Self::CommitPages,
@@ -108,6 +113,8 @@ impl Limit {
         Self::ValueBytes,
         Self::Rows,
         Self::Hops,
+        Self::CallDepth,
+        Self::ValueDepth,
     ];
 
     /// The static identifier used by text presentation surfaces.
@@ -120,6 +127,8 @@ impl Limit {
             Self::ValueBytes => "value-bytes",
             Self::Rows => "rows",
             Self::Hops => "hops",
+            Self::CallDepth => "call-depth",
+            Self::ValueDepth => "value-depth",
         }
     }
 }

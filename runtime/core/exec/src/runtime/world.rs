@@ -641,6 +641,14 @@ impl World {
         keys
     }
 
+    /// Whether every omitted prefix can stay omitted for this entire batch.
+    pub fn append_fits(&self, changes: &[Staged]) -> bool {
+        self.append_positions.iter().all(|(&relation,&start)| {
+            let count = changes.iter().filter(|entry| matches!(&entry.change, Change::Create(key,_) if key.relation == relation)).count();
+            start.checked_add(count.saturating_sub(1) as u64).is_some()
+        })
+    }
+
     /// Returns the first free position after the stored order if every row
     /// has a position and all the new occurrences fit. An unpositioned row
     /// sorts after every explicit position, so it needs a dense assignment.

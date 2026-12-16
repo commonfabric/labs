@@ -1898,6 +1898,8 @@ export const List = pattern((s:PatternState<State>)=>({
   spread:spread(s),
   count:s.items.length,
   ranked:s.items.toSorted((a,b)=>a.rank-b.rank),
+  selected:s.items.filter((item)=>item.rank>0),
+  compound:{titles:s.items.map((item)=>item.title)},
 }));
 "#;
 
@@ -1976,9 +1978,89 @@ fn t_call_8_t_read_4_a_reached_bound_is_stated_and_the_space_stays_usable() {
         assert_eq!(call(&s, &fill, titles(500, 8))["status"], "committed");
     }
     assert_eq!(count(), 4_500.0);
-    let read = s.run(1, &["read", &format!("{app}/ranked")], 28);
+    for export in ["ranked", "selected"] {
+        let address = format!("{app}/{export}");
+        let first = s.ok(&["read", &address, "--count", "4100"]);
+        let rows = first["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 4100);
+        let last = parse_lenient(rows[4099].as_str().unwrap(), None).unwrap();
+        let Some(commonfabric_core_client::Entity::Row(id)) = last.entity() else {
+            panic!()
+        };
+        let page = s.ok(&[
+            "read",
+            &address,
+            "--count",
+            "500",
+            "--after",
+            &hex::encode(id),
+        ]);
+        let rest = page["rows"].as_array().unwrap();
+        assert_eq!(rest.len(), 400);
+        let ids = rows
+            .iter()
+            .chain(rest)
+            .map(|v| v.as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids.len(), 4500);
+    }
+    let read = s.run(1, &["read", &format!("{app}/compound")], 28);
     assert_eq!(read["detail"], bound("elements", 4_096));
     assert_eq!(count(), 4_500.0);
+
+    // Keep the subscription open across a write that sorts ahead of the
+    // entire first page, including the rows past the array bound.
+    use commonfabric_core_client::{Client, Credentials, Journal, Read};
+    let credentials = std::sync::Arc::new(Credentials {
+        signer: SigningKey::from_seed(&[1; 32]),
+        chain: vec![],
+        scope: None,
+        deployment: Some(s.deployment.parse().unwrap()),
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let client = Client::connect(
+            &s.origin,
+            credentials,
+            Journal(s.dir.path().join("follow")),
+            None,
+        )
+        .await
+        .unwrap();
+        let ranked = parse_lenient(&format!("{app}/ranked"), None).unwrap();
+        let mut first = true;
+        let subscription = client.follow(
+            &ranked,
+            Read {
+                count: Some(4100),
+                ..Default::default()
+            },
+            |image| {
+                if first {
+                    first = false;
+                    assert_eq!(image["status"], "first");
+                    assert_eq!(image["rows"].as_array().unwrap().len(), 4100);
+                    s.ok(&["call", &fill, &titles(1, 3).to_string()]);
+                    Ok(())
+                } else {
+                    assert_eq!(image["status"], "delta");
+                    assert!(image["edits"].as_array().unwrap().iter().any(|edit| {
+                        edit["op"] == "update"
+                            && edit["fields"]
+                                .as_object()
+                                .unwrap()
+                                .values()
+                                .any(|v| v == "ttt")
+                    }));
+                    Err("received update".into())
+                }
+            },
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(120), subscription)
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "received update");
+    });
+    assert_eq!(count(), 4501.0);
 }
 
 const APART: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
@@ -2136,7 +2218,32 @@ fn newest_window(s: &Server) -> Vec<(u64, u64, u64)> {
         reply
     };
     let expect = |ordinals: &[usize]| {
-        newest();
+        let bare = newest();
+        let rows = bare["rows"].as_array().unwrap();
+        for (address, n) in rows.iter().zip(ordinals) {
+            let edit = bare["edits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["op"] == "update" && e["address"] == *address)
+                .unwrap();
+            let fields = edit["fields"].as_object().unwrap();
+            assert_eq!(fields.len(), 2);
+            assert!(
+                fields.values().any(|v| *v == json!(format!("k{n}"))),
+                "{fields:?}"
+            );
+            let latest = *ordinals.iter().max().unwrap();
+            let at = if *n == 3 || *n == 7 {
+                1_000_001 + latest
+            } else {
+                *n
+            };
+            assert!(
+                fields.values().any(|v| v.as_f64() == Some(at as f64)),
+                "{fields:?}"
+            );
+        }
         let keys = ordinals
             .iter()
             .map(|n| json!(format!("k{n}")))
@@ -2316,6 +2423,168 @@ export const List = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+#[test]
+fn append_overflow_renumbers_the_stored_prefix_and_invalidates_a_full_tail() {
+    use commonfabric_core_store::binding::Store;
+    for high in [u64::MAX - 1, u64::MAX - 2] {
+        let mut s = Server::checking_loads();
+        let (space, app, _) = install_newest(&s, APPENDED);
+        let db = s.database(&space);
+        let address = |s: &Server| {
+            app.replace(
+                app.split('/').nth(2).unwrap(),
+                s.origin.strip_prefix("ws://").unwrap(),
+            )
+        };
+        let fill = |s: &Server, keys: &[&str]| {
+            let reply = call(s, &format!("{}/fill", address(s)), json!({"0":keys}));
+            assert_eq!(reply["status"], "committed", "{reply}");
+        };
+        let stop = |mut server: Server| {
+            server._process.0.kill().unwrap();
+            server._process.0.wait().unwrap();
+            server.dir
+        };
+        let start = |dir| Server::try_launch_with(dir, 9, "in-process", Some(true)).unwrap();
+        fill(&s, &["a", "b"]);
+        let dir = stop(s);
+        let mut store = Store::open(&db).unwrap();
+        let (key, mut prefix) = store
+            .read(|snapshot| {
+                for key in snapshot.relations() {
+                    let rows = snapshot.scan_relation(key)?;
+                    if rows.len() == 2 && rows.iter().all(|row| row.occurrence.is_some()) {
+                        return Ok((key, rows));
+                    }
+                }
+                panic!("missing collection")
+            })
+            .unwrap();
+        prefix.sort_by_key(|row| row.occurrence.clone());
+        store
+            .write(|writer| {
+                for (row, position) in prefix.iter_mut().zip([high, 1]) {
+                    row.occurrence = Some(position.to_be_bytes().to_vec());
+                    writer.upsert(key, row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store.park().unwrap();
+        s = start(dir);
+        fill(&s, &["c", "d"]);
+        fill(&s, &["e"]);
+        let dir = stop(s);
+        let store = Store::open(&db).unwrap();
+        let rows = store.read(|snapshot| snapshot.scan_relation(key)).unwrap();
+        let position = |row: &commonfabric_core_store::binding::Row| {
+            u64::from_be_bytes(row.occurrence.as_deref().unwrap().try_into().unwrap())
+        };
+        let mut positions = rows.iter().map(position).collect::<Vec<_>>();
+        positions.sort();
+        assert_eq!(positions, [0, 1, 2, 3, 4]);
+        for (row, expected) in prefix.iter().zip([1, 0]) {
+            assert_eq!(
+                position(rows.iter().find(|r| r.id == row.id).unwrap()),
+                expected
+            );
+        }
+        drop(store);
+        s = start(dir);
+        let read = s.ok(&["read", &format!("{}/keys", address(&s))]);
+        assert_eq!(column(&read), ["b", "a", "c", "d", "e"]);
+    }
+}
+
+#[test]
+fn reference_only_verbs_admit_nested_rows_and_reject_absent_targets() {
+    let s = Server::checking_loads();
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    let code = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Item {title:string}
+interface State {items:Default<Item[],[]>;note:Default<string,''>}
+const add=handler<void,State>((_,s)=>{s.items.push({title:'one'});});
+const remove=handler<void,State>((_,s)=>{const row=s.items.find((item)=>item.title==='one');if(row!==undefined)s.items.remove(row);});
+const echo=handler<{item:Item},State>(({item})=>{return item;});
+const mark=handler<{box:{item:Item}},Pick<State,'note'>>(({box},s)=>{s.note='kept';return box.item;});
+const accept=handler<{box:{items:Item[]}},Pick<State,'note'>>(({box},s)=>{s.note='array';});
+export const List=pattern((s:PatternState<State>)=>({add:add(s),remove:remove(s),echo:echo(s),mark:mark(s),accept:accept(s),note:s.note}));"#;
+    fs::write(s.dir.path().join("list.ts"), code).unwrap();
+    let saved = s.ok(&["save", &space, "list.ts", "--lock", "test.lock"]);
+    let lock: Value =
+        serde_json::from_slice(&fs::read(s.dir.path().join("test.lock")).unwrap()).unwrap();
+    let relation = lock["relations"]["active"]["entry#List.items"]
+        .as_u64()
+        .unwrap();
+    let app = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let add = call(&s, &format!("{app}/add"), json!({}));
+    let address = add["minted"][0].as_str().unwrap();
+    use commonfabric_core_client::{Client, Credentials, Failure, Journal, random};
+    let credentials = std::sync::Arc::new(Credentials {
+        signer: SigningKey::from_seed(&[1; 32]),
+        chain: vec![],
+        scope: None,
+        deployment: Some(s.deployment.parse().unwrap()),
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut client = Client::connect(
+            &s.origin,
+            credentials,
+            Journal(s.dir.path().join("journal")),
+            None,
+        )
+        .await
+        .unwrap();
+        client
+            .resolve(&parse_lenient(address, None).unwrap())
+            .await
+            .unwrap();
+        for present in [true, false] {
+            if !present {
+                let reply = client
+                    .call(
+                        &parse_lenient(&format!("{app}/remove"), None).unwrap(),
+                        json!({}),
+                        random().unwrap(),
+                        &mut |_| Ok(false),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reply["status"], "committed");
+            }
+            for verb in ["echo", "accept", "mark"] {
+                let row = json!({"relation":relation,"address":address});
+                let args = match verb {
+                    "echo" => json!({"0":row}),
+                    "mark" => json!({"0":{"0":row}}),
+                    _ => json!({"0":{"0":[row]}}),
+                };
+                let result = client
+                    .call(
+                        &parse_lenient(&format!("{app}/{verb}"), None).unwrap(),
+                        args,
+                        random().unwrap(),
+                        &mut |_| Ok(false),
+                    )
+                    .await
+                    .unwrap_or_else(|err| err.downcast::<Failure>().unwrap().0);
+                if present {
+                    assert_eq!(result["status"], "committed", "{result}");
+                    if verb != "accept" {
+                        assert_eq!(result["result"], address);
+                    }
+                } else {
+                    assert_eq!(result["class"], "not-found", "{result}");
+                }
+            }
+        }
+    });
+    assert_eq!(scalar(&s.ok(&["read", &format!("{app}/note")])), "kept");
+}
+
 /// An event that only appends to a collection reads the same rows whatever
 /// the collection holds, and its rows follow those stored before them, also
 /// after a row was removed and after the space was opened again.
@@ -2398,6 +2667,12 @@ fn a_checked_read_loads_every_relation_and_answers_the_same() {
     // collection too.
     assert!(rows >= 1_000, "{rows}");
     assert_eq!(read("count").as_f64().unwrap() as usize, 1_000);
+    let rows = rows_read(&s, "event", || {
+        let reply = call(&s, &format!("{app}/rename"), json!({"0":"checked"}));
+        assert_eq!(reply["status"], "committed");
+    });
+    assert!(rows >= 1000, "the full handler projection read {rows} rows");
+    assert_eq!(read("note"), "checked");
 }
 
 /// STORE-13 and STORE-49: admission costs no sync of its own, and the writer

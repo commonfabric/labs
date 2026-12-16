@@ -551,7 +551,7 @@ impl Machine<'_, '_, '_> {
                 ..
             } = &mut *local;
             if !key.fits_child() {
-                return Err(Failure::limit());
+                return Err(Failure::value_depth());
             }
             if let Some(cache) = cache {
                 if index.is_none() {
@@ -598,7 +598,7 @@ impl Machine<'_, '_, '_> {
             return Err(if len > MAX_ELEMENTS {
                 Failure::elements()
             } else {
-                Failure::limit()
+                Failure::value_depth()
             });
         }
         let shared = Rc::strong_count(&datum.value) > 1;
@@ -662,7 +662,7 @@ impl Machine<'_, '_, '_> {
                     let mut index = Box::<CollectionIndex>::default();
                     for child in data.children() {
                         if !child.fits_child() {
-                            return Err(Failure::limit());
+                            return Err(Failure::value_depth());
                         }
                         index.add(child);
                     }

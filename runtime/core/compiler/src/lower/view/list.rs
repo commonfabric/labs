@@ -22,6 +22,7 @@ pub(super) struct PipelineOutput {
     pub edge: QueryEdge,
     pub value: Value,
     pub mapped: bool,
+    pub collection_type: Option<TypeId>,
 }
 
 impl Pipeline {
@@ -508,45 +509,25 @@ impl<'a> Lower<'a, '_> {
         Ok(Some(found))
     }
 
-    /// Recognizes `rows.toSorted(compare).slice(a, b)` over a stored
-    /// collection, with constant bounds that are not negative.
-    fn ordered_window(&mut self, f: &Frame, e: &'a Expression<'a>) -> Result<bool> {
-        let Expression::CallExpression(slice) = e.get_inner_expression() else {
-            return Ok(false);
-        };
-        if !matches!(self.graph.operation(&f.file, slice)?, Ty::Method(_, n) if n == "slice")
-            || slice.arguments.is_empty()
-            || slice.arguments.len() > 2
-            || !slice.arguments.iter().all(|a| {
-                matches!(
-                    a.as_expression().map(|e| e.get_inner_expression()),
-                    Some(Expression::NumericLiteral(_))
-                )
-            })
-        {
-            return Ok(false);
+    /// Recognizes stages that preserve the rows of a stored collection.
+    fn collection_rows(&mut self, f: &Frame, mut e: &'a Expression<'a>) -> Result<bool> {
+        let mut staged = false;
+        while let Expression::CallExpression(call) = e.get_inner_expression() {
+            if !matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,n) if matches!(n.as_str(),"filter"|"toSorted"|"slice"|"toReversed"))
+            {
+                return Ok(false);
+            }
+            let Some(member) = call.callee.as_member_expression() else {
+                return Ok(false);
+            };
+            staged = true;
+            e = member.object();
         }
-        let Some(Expression::CallExpression(sort)) = slice
-            .callee
-            .as_member_expression()
-            .map(|m| m.object().get_inner_expression())
-        else {
-            return Ok(false);
-        };
-        if !matches!(self.graph.operation(&f.file, sort)?, Ty::Method(_, n) if n == "toSorted")
-            || sort.arguments.len() != 1
-        {
-            return Ok(false);
-        }
-        let Some(rows) = sort.callee.as_member_expression().map(|m| m.object()) else {
-            return Ok(false);
-        };
-        Ok(
-            matches!(self.binding(f, rows), Some(Binding::Field(name)) if self
+        Ok(staged
+            && matches!(self.binding(f, e), Some(Binding::Field(name)) if self
                 .state
                 .get(&name)
-                .is_some_and(|s| s.field.is_none() && self.plan.inputs[&s.input].wish.is_none())),
-        )
+                .is_some_and(|s| s.field.is_none() && self.plan.inputs[&s.input].wish.is_none())))
     }
 
     /// Declares the index a window over a sort by one number field reads
@@ -615,6 +596,7 @@ impl<'a> Lower<'a, '_> {
             _ => (e, None, false),
         };
         let mut mapped = map.is_some();
+        let mut collection_type = None;
         let mut edge = if let Some(edge) = self.vector_window(&mut pipe, window)? {
             edge
         } else if map.is_none_or(|c| {
@@ -626,11 +608,17 @@ impl<'a> Lower<'a, '_> {
             // A bare union exports one value per row just like an identity map.
             mapped = !count;
             self.list_source(&mut pipe, window, 0)?
-        } else if map.is_none() && !count && self.ordered_window(f, window)? {
-            // A window of a stored collection in an order of its own is a
-            // view of the collection's rows (PLAN-102).
+        } else if map.is_none() && !count && self.collection_rows(f, window)? {
+            // A bare sort or filter exports the stored columns (PLAN-102).
+            // A map that returns a reference still exports that one value.
             mapped = true;
             let edge = self.list_source(&mut pipe, window, 0)?;
+            if let TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            } = self.plan.types[edge.row_type.0 as usize]
+            {
+                collection_type = Some(row_type);
+            }
             self.declare_window_index(&pipe);
             edge
         } else {
@@ -680,6 +668,7 @@ impl<'a> Lower<'a, '_> {
             edge,
             value,
             mapped,
+            collection_type,
         }))
     }
 

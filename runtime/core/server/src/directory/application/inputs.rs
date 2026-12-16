@@ -361,7 +361,6 @@ impl Inputs {
                     exec_core::empty(*id.as_bytes(), *instance.id.as_bytes(), 0, &indexes);
                 row.occurrence = Some((i as u64).to_be_bytes().to_vec());
                 row.labels.existence = label;
-                row.visibility.values_mut().for_each(|v| *v = label);
                 row.fields = fields.clone();
                 for (&id, column) in &rel.fields {
                     if let Some(p) = column.floor.or(rel.policies.declared_floor) {
@@ -369,6 +368,18 @@ impl Inputs {
                     } else if self.floor.is_some() {
                         row.field_labels.insert(id.0, stamp(0));
                     }
+                }
+                for &index in &indexes {
+                    let shape = row
+                        .index_label(rel, index, |id| classes.class_shape(id))
+                        .ok_or_else(invalid)?;
+                    let id = match classes.find_class(&shape) {
+                        Some(id) => id,
+                        None => classes
+                            .write(store, |tx| tx.intern_class_shape(&shape))
+                            .map_err(|_| ReasonClass::Policy)?,
+                    };
+                    row.visibility.insert(index, id);
                 }
                 rows.push((key, row));
             }
@@ -689,6 +700,9 @@ pub(in crate::directory) fn rebind(
             }
             row.fields.insert(field, value.value.clone());
             row.field_labels.insert(field, value.label);
+            let labels = LabelStore::open(live.core.store()).map_err(|_| invalid())?;
+            exec_core::index_classes(&mut row, &plan.relations[&relation], &labels)
+                .map_err(|_| invalid())?;
             result.push((key, row));
         }
     }

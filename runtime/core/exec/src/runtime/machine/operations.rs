@@ -16,7 +16,7 @@ impl Machine<'_, '_, '_> {
         let mut stack = vec![(value, 0)];
         while let Some((value, depth)) = stack.pop() {
             if depth > commonfabric_core_oplib::collections::MAX_DEPTH {
-                return Err(Failure::limit());
+                return Err(Failure::value_depth());
             }
             let size = match value {
                 Literal::String { value } => value.index_key().len(),

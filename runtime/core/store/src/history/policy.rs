@@ -443,7 +443,6 @@ impl Policy {
                 (&all, old)
             }
         };
-        let mut visibility = declared;
         for &id in selected {
             let label = match row.field_labels.get(&id) {
                 Some(&class) => self.class(class)?,
@@ -465,7 +464,6 @@ impl Policy {
                 continue;
             }
             let value = combine(&data, &FactoredLabel::new(rule, vec![])?, integrity)?;
-            visibility = combine(&visibility, &value, &[])?;
             let class = self.intern(value.clone())?;
             if class != 0 || row.field_labels.contains_key(&id) {
                 row.field_labels.insert(id, class);
@@ -481,13 +479,27 @@ impl Policy {
                 }
             }
         }
-        for class in row.visibility.values_mut() {
-            let prior = self.class(*class)?;
-            *class = self.intern(combine(
-                &prior,
-                &visibility,
-                fresh.as_deref().unwrap_or(prior.integrity()),
-            )?)?;
+        let first = self.labels.next_class(0)?;
+        let public = FactoredLabel::default();
+        for index in row.visibility.keys().copied().collect::<Vec<_>>() {
+            let shape = row
+                .index_label(
+                    self.relations
+                        .get(&relation)
+                        .ok_or(Error::WriteDenied(location))?,
+                    index,
+                    |id| {
+                        if id == 0 {
+                            Some(&public)
+                        } else {
+                            self.labels
+                                .class_shape(id)
+                                .or_else(|| self.staged.get(id.checked_sub(first)? as usize))
+                        }
+                    },
+                )
+                .ok_or(labels::Error::Write("Unknown index label class"))?;
+            row.visibility.insert(index, self.intern(shape)?);
         }
         Ok(())
     }

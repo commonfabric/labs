@@ -137,7 +137,7 @@ pub struct RuleFiring {
 }
 
 /// An event's uncommitted writes and effects. All are discarded on refusal.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventOverlay {
     text: Vec<text::Operation>,
     pub upserts: Vec<(RelationKey, Row)>,

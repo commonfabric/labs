@@ -301,7 +301,7 @@ impl LabelStore {
         Ok(labels)
     }
 
-    fn load_db(db: &binding::ReadOnlyDb<'_>) -> Result<Self> {
+    pub(crate) fn load_db(db: &binding::ReadOnlyDb<'_>) -> Result<Self> {
         let mut labels = Self {
             identity: Some(db.identity()?),
             ..Self::default()

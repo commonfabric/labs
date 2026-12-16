@@ -236,17 +236,22 @@ async fn a_hundred_concurrent_wakes_restore_every_history_and_receipt_then_park(
     fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut sockets = clients(&server, 100).await;
-    let snapshots = join_all(sockets.iter_mut().zip(10..110u8).map(|(s, n)| async move {
-        let g = genesis(n, 1, n.into());
-        let target = (g.genesis.space_id, create(s, &g).await);
-        let m = signed(s, target, n, SpaceVerb::Grant(person(2), Role::Reader), 1).await;
-        assert!(matches!(
-            invoke(s, m.clone()).await.outcomes[0].kind,
-            Outcome::Committed { .. }
-        ));
-        (target, history(s, target, 4).await, receipt(s, &m).await, m)
-    }))
-    .await;
+    // Bound setup like the connection handshake so a slow creation cannot
+    // time out behind 99 others. All 100 wakes below still overlap.
+    let snapshots: Vec<_> =
+        stream::iter(sockets.iter_mut().zip(10..110u8).map(|(s, n)| async move {
+            let g = genesis(n, 1, n.into());
+            let target = (g.genesis.space_id, create(s, &g).await);
+            let m = signed(s, target, n, SpaceVerb::Grant(person(2), Role::Reader), 1).await;
+            assert!(matches!(
+                invoke(s, m.clone()).await.outcomes[0].kind,
+                Outcome::Committed { .. }
+            ));
+            (target, history(s, target, 4).await, receipt(s, &m).await, m)
+        }))
+        .buffered(WORKERS)
+        .collect()
+        .await;
     let targets: Vec<_> = snapshots.iter().map(|s| s.0).collect();
     assert_eq!(handles(&root).0, 100);
     drop(sockets);

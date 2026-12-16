@@ -673,6 +673,12 @@ impl Browser {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReadFailure {
+    pub cause: commonfabric_core_exec::Refusal,
+    pub bound: Option<(crate::protocol::call::Limit, u64)>,
+}
+
 /// Check every window selected by the template, even when a row client
 /// requests only the outer view. Delivery filters the result to that slot.
 ///
@@ -686,7 +692,7 @@ pub(super) fn view_image(
     display: &commonfabric_core_kernel::Clearance,
     labels: &mut LabelDictionary,
     directory: bool,
-) -> Result<views::Image, Option<(crate::protocol::call::Limit, u64)>> {
+) -> Result<views::Image, ReadFailure> {
     let params = request
         .params
         .iter()
@@ -737,8 +743,10 @@ pub(super) fn view_image(
     });
     match walked {
         Ok(_) => Ok(image),
-        Err(commonfabric_core_exec::Refusal::Limit) => Err(counters.limit),
-        Err(_) => Err(None),
+        Err(cause) => Err(ReadFailure {
+            cause,
+            bound: counters.limit,
+        }),
     }
 }
 

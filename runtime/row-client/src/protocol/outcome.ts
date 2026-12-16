@@ -77,6 +77,8 @@ export const limits = [
   "value-bytes",
   "rows",
   "hops",
+  "call-depth",
+  "value-depth",
 ] as const;
 
 /** A bound that was reached and its value. */
@@ -379,11 +381,13 @@ export function writeValue(w: FrameWriter, v: ResultValue, depth = 0): void {
 }
 
 /** Skips a future class's entire detail before returning a generic refusal. */
-function readReason(r: FrameReader): Reason {
+function readReason(r: FrameReader): { reason: Reason; present: boolean } {
   const code = classes[r.u8()];
   const bytes = r.blob();
-  if (code === undefined) return { class: "unavailable" };
-  if (!bytes.length) return { class: code };
+  if (code === undefined) {
+    return { reason: { class: "unavailable" }, present: !!bytes.length };
+  }
+  if (!bytes.length) return { reason: { class: code }, present: false };
   const d = new FrameReader(bytes, "payload");
   let reason: Reason;
   switch (code) {
@@ -427,7 +431,7 @@ function readReason(r: FrameReader): Reason {
       throw new TypeError("Unexpected refusal detail");
   }
   d.end();
-  return reason;
+  return { reason, present: true };
 }
 
 /** Bounds every detail separately so readers can skip unknown classes. */
@@ -474,9 +478,11 @@ export function readResponse(frame: FrameReader): Response {
   const r = new FrameReader(frame.blob(), "payload");
   const tag = r.u8();
   let reply: Response;
+  let pendingDetail = false;
   if (tag === 3) reply = { kind: "busy", retryAfterMs: r.u32() };
-  else if (tag === 6) reply = { kind: "rejected", reason: readReason(r) };
-  else {
+  else if (tag === 6) {
+    reply = { kind: "rejected", reason: readReason(r).reason };
+  } else {
     const generation = r.u64();
     const meta = r.bool() ? { generation, requestId: r.u32() } : { generation };
     switch (tag) {
@@ -494,9 +500,12 @@ export function readResponse(frame: FrameReader): Response {
         reply = { ...meta, kind: "committed", positions, result, minted };
         break;
       }
-      case 1:
-        reply = { ...meta, kind: "refused", reason: readReason(r) };
+      case 1: {
+        const { reason, present } = readReason(r);
+        pendingDetail = present;
+        reply = { ...meta, kind: "refused", reason };
         break;
+      }
       case 2:
         reply = { ...meta, kind: "fault" };
         break;
@@ -518,9 +527,11 @@ export function readResponse(frame: FrameReader): Response {
       reply = { ...reply, resultLabel: readObservation(bytes) };
     } else if (
       tag === 2 && reply.kind === "refused" &&
-      reply.reason.detail !== undefined && !reply.detailLabel
+      pendingDetail
     ) {
-      reply = { ...reply, detailLabel: readObservation(bytes) };
+      pendingDetail = false;
+      const detailLabel = readObservation(bytes);
+      if (reply.reason.detail !== undefined) reply = { ...reply, detailLabel };
     } else if (tag === 1 || tag === 2) {
       throw new TypeError("Unexpected observation label");
     }

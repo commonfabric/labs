@@ -253,7 +253,7 @@ impl Sequencer<'_> {
                     Some(&checked),
                     None,
                     true,
-                    &mut source::existing_visibility,
+                    None,
                 )
             })),
             ..Default::default()

@@ -96,6 +96,14 @@ impl Failure {
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn value_depth() -> Self {
+        Self(Box::new(FailureKind::Bound(
+            Limit::ValueDepth,
+            MAX_DEPTH as u64,
+        )))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn value_bytes() -> Self {
         Self(Box::new(FailureKind::Bound(
             Limit::ValueBytes,
@@ -407,6 +415,10 @@ pub(crate) fn execute(
                 FailureKind::Run(RunFault::FuelExhausted) => {
                     (RunFault::FuelExhausted, Some((Limit::Fuel, budget)))
                 }
+                FailureKind::Run(RunFault::CallDepth) => (
+                    RunFault::CallDepth,
+                    Some((Limit::CallDepth, MAX_CALLS as u64)),
+                ),
                 FailureKind::Run(fault) => (fault, None),
                 FailureKind::Bound(limit, value) => (RunFault::ResourceLimit, Some((limit, value))),
             };
@@ -593,7 +605,7 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocated = self
             .allocated
             .checked_add(bytes)
-            .ok_or_else(Failure::limit)?;
+            .ok_or_else(Failure::value_bytes)?;
         if self.allocated > MAX_VALUE_BYTES {
             return Err(Failure::value_bytes());
         }
@@ -619,8 +631,11 @@ impl<'p> Machine<'p, '_, '_> {
                 0
             };
             self.charge(1 + bytes - paid)?;
-            if depth > MAX_DEPTH || stack.len() > MAX_ELEMENTS * MAX_DEPTH {
-                return Err(Failure::limit());
+            if depth > MAX_DEPTH {
+                return Err(Failure::value_depth());
+            }
+            if stack.len() > MAX_ELEMENTS * MAX_DEPTH {
+                return Err(Failure::elements());
             }
             for child in value.children() {
                 stack.push((child, depth + 1));
@@ -630,9 +645,13 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn allocate_value(&mut self, value: &Value) -> Step<()> {
-        if value.exceeds_depth() || matches!(value, Value::Text(text) if !text.fits_value_limit()) {
+        if value.exceeds_depth() {
             self.branch_on()?;
-            return Err(Failure::limit());
+            return Err(Failure::value_depth());
+        }
+        if matches!(value, Value::Text(text) if !text.fits_value_limit()) {
+            self.branch_on()?;
+            return Err(Failure::value_bytes());
         }
         self.allocate(value.allocation_bytes())
     }
@@ -687,7 +706,7 @@ impl<'p> Machine<'p, '_, '_> {
         self.branch_on()?;
         self.charge(1)?;
         if depth >= MAX_DEPTH {
-            return Err(Failure::limit());
+            return Err(Failure::value_depth());
         }
         self.charge(value.children().count() as u64)?;
         let mut data = (*value.value).clone();
@@ -876,7 +895,10 @@ impl<'p> Machine<'p, '_, '_> {
                     path.push(arm);
                     let child = Frame::new(function, body, top.locals.clone(), path, args)?;
                     if stack.len() + calls >= MAX_FRAMES {
-                        return Err(Failure::limit());
+                        return Err(Failure(Box::new(FailureKind::Bound(
+                            Limit::CallDepth,
+                            MAX_FRAMES as u64,
+                        ))));
                     }
                     self.charge(1)?;
                     stack.push(child);
@@ -1030,10 +1052,18 @@ impl<'p> Machine<'p, '_, '_> {
             self.branch_on()?;
         }
         let output = result.map_err(|e| match e {
-            crate::Refusal::Limit => RunFault::FuelExhausted,
-            _ => RunFault::ReadRefused,
+            crate::Refusal::Limit => match counters.limit {
+                Some((Limit::Fuel, _)) => RunFault::FuelExhausted.into(),
+                Some((limit, value)) => Failure(Box::new(FailureKind::Bound(limit, value))),
+                None => Failure::limit(),
+            },
+            _ => RunFault::ReadRefused.into(),
         })?;
         self.use_read_label(&output.existence)?;
+        if matches!(cardinality, Cardinality::Many) && output.rows.len() > MAX_ELEMENTS {
+            self.branch_on()?;
+            return Err(Failure::elements());
+        }
         if self.handler_inputs.is_some() {
             let rows = self.witness_inputs(output.rows.iter().map(|row| row.record.clone()))?;
             if let Some(inputs) = &mut self.handler_inputs {

@@ -322,7 +322,8 @@ impl Live {
         skip: bool,
         named: Option<reads::Named>,
     ) -> Option<Projection> {
-        if named.is_none() || !installed.plan.interface.requires.is_empty() {
+        let named = reads::local(&installed.plan, named);
+        if named.is_none() {
             return self.projection(peer, instance, installed, skip);
         }
         self.execution().project_with(
@@ -385,7 +386,7 @@ impl Execution<'_> {
         let mut store = store.ok()?;
         let mut rows = vec![];
         // One time decides which rows have expired, at the load and after it.
-        let time = now() / 1000;
+        let time = reader.snapshot_time().unwrap_or_else(|| now() / 1000);
         // Headless verbs address the same storage as the mounted template.
         // Looking up its bindings here does not give the verb UI evidence.
         let root = if installed.ui.is_none()
@@ -489,7 +490,7 @@ impl Execution<'_> {
             if installed.ui.is_some() {
                 keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
-            let clearance = crate::describe::clearance(actor, &store);
+            let clearance = crate::describe::clearance_at(actor, &store, time);
             for (key, id) in keys {
                 if let Some(row) = branch.get(core.store(), actor, &clearance, key, &id).ok()? {
                     collect(key, row.clone());
@@ -507,19 +508,17 @@ impl Execution<'_> {
                 },
             )
         } else {
-            // A session with a read grant is checked against every loaded
-            // row once more after the load, and a mounted interface or a
-            // configured root reads rows no summary names, so each loads
-            // every relation.
             let loaded = named
                 .filter(|_| {
-                    ui.is_none()
-                        && peer.is_some_and(|p| {
-                            !p.verified.has_read_grant() && reads::admits_every_class(&store, p)
-                        })
+                    reads::bounded(
+                        installed.ui.is_some(),
+                        configured,
+                        peer.map(|p| p.verified.has_read_grant()),
+                        || peer.is_some_and(|p| reads::admits_every_class(&store, p)),
+                    )
                 })
                 .and_then(|named| reads::loaded(plan, installed.lock.as_deref(), named));
-            let clearance = crate::describe::clearance(actor, &store);
+            let clearance = crate::describe::clearance_at(actor, &store, time);
             let bindings = reader
                 .read(|snapshot| {
                     let id = Id::from_bytes(instance);
@@ -606,9 +605,8 @@ impl Execution<'_> {
                         }
                         // A collection bound from another instance is
                         // loaded for every request.
-                        if collection.is_none()
-                            && let Some(loaded) = &loaded
-                            && !loaded.scanned.contains(&relation)
+                        if let Some(loaded) = &loaded
+                            && !loaded.scan(relation, collection.is_some())
                         {
                             // A window reads the rows at the start of its
                             // index, where those answer as the relation does.
@@ -717,7 +715,7 @@ impl Execution<'_> {
             position: store.position(),
             ..Default::default()
         };
-        let clearance = crate::describe::clearance(actor, &store);
+        let clearance = crate::describe::clearance_at(actor, &store, time);
         // Skip queries operate on the visible set before windowing. Keep
         // exact queries and invocation inputs intact for their release check.
         if skip {
@@ -729,8 +727,9 @@ impl Execution<'_> {
                     .ok()?;
                 if !plan.relations[&row.relation].allow_skip
                     || clearance.allows(class)
-                    || delegated
-                        .is_some_and(|p| crate::describe::clearance(p, &store).allows(class))
+                    || delegated.is_some_and(|p| {
+                        crate::describe::clearance_at(p, &store, time).allows(class)
+                    })
                 {
                     visible.push(row);
                 }
@@ -1032,7 +1031,7 @@ impl Execution<'_> {
             }
         }
         if let Some(person) = delegated.or(fallback.person) {
-            let permitted = crate::describe::clearance(person, &store);
+            let permitted = crate::describe::clearance_at(person, &store, time);
             for value in classes.values() {
                 let shape = labels.resolve(value).ok()?;
                 if !clearance.allows(shape)

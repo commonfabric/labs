@@ -65,6 +65,61 @@ pub struct Row {
     pub visibility: BTreeMap<Index, LabelClassId>,
 }
 
+impl Row {
+    /// STORE-73 includes only existence and the fields that decide this key.
+    /// The caller resolves class IDs in the dictionary of the current write.
+    pub fn index_label<'a>(
+        &self,
+        relation: &commonfabric_core_ir::plan::RelationDef,
+        index: Index,
+        resolve: impl Fn(u32) -> Option<&'a commonfabric_core_kernel::FactoredLabel>,
+    ) -> Option<commonfabric_core_kernel::FactoredLabel> {
+        use commonfabric_core_ir::plan::{IndexDef, OrderColumn, RelationSource, SearchIndexId};
+        let mut label = resolve(self.labels.existence)?.clone();
+        let mut include = |id: u32| {
+            let field = self
+                .field_labels
+                .get(&id)
+                .copied()
+                .unwrap_or(self.labels.derived);
+            label = label.join(resolve(field)?);
+            if matches!(self.fields.get(&id), Some(Value::Ref(_)))
+                || self.reference_labels.contains_key(&id)
+            {
+                let link = self
+                    .reference_labels
+                    .get(&id)
+                    .map_or(self.labels.link, |r| r.link);
+                label = label.join(resolve(link)?);
+            }
+            Some(())
+        };
+        match index {
+            Index::Owner => (),
+            Index::Inverse(id) => include(id)?,
+            Index::Declared(id) => match relation.indexes.get(&SearchIndexId(id))? {
+                IndexDef::Owner => (),
+                IndexDef::Inverse { reference } => include(reference.0)?,
+                IndexDef::Ordered { keys } => {
+                    for key in keys {
+                        match key.column {
+                            OrderColumn::Field { field } => include(field.0)?,
+                            OrderColumn::InputOrder => {
+                                if let RelationSource::Occurrences { order, .. } = relation.source {
+                                    include(order.0)?;
+                                }
+                            }
+                            OrderColumn::RowIdentity => (),
+                        }
+                    }
+                }
+                _ => return None,
+            },
+        }
+        Some(label)
+    }
+}
+
 /// A bounded seek over a single visibility class approved by the kernel.
 pub struct Window<'a> {
     pub index: Index,

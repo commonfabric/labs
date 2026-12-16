@@ -11,6 +11,9 @@
 //! for the sort, names the relation and reads only the rows at the start of
 //! the index (STORE-38).
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeSet;
 
 use commonfabric_core_compiler::PlanLock;
@@ -38,18 +41,47 @@ pub(in crate::directory) struct Named {
     appends: BTreeSet<RelationId>,
 }
 
+/// Both views and verbs can reach additional rows through imported interfaces.
+pub(super) fn local(plan: &ExecutablePlan, named: Option<Named>) -> Option<Named> {
+    named.filter(|_| plan.interface.requires.is_empty())
+}
+
+/// Only a live peer's direct verb has a complete local effect summary.
+pub(super) fn direct<L, P>(
+    live: Option<L>,
+    peer: Option<P>,
+    branch: bool,
+    queued: bool,
+) -> Option<(L, P)> {
+    live.zip(peer).filter(|_| !branch && !queued)
+}
+
+/// A read grant checks loaded rows individually. A mounted or configured
+/// root can read rows outside the input summary.
+pub(super) fn bounded(
+    mounted: bool,
+    configured: bool,
+    granted: Option<bool>,
+    admits: impl FnOnce() -> bool,
+) -> bool {
+    !mounted && !configured && granted == Some(false) && admits()
+}
+
+fn local_fields(plan: &ExecutablePlan, relation: RelationId) -> bool {
+    plan.interface
+        .field_scopes
+        .keys()
+        .all(|field| field.relation != relation)
+}
+
 /// The relations a read of `view` names. A view with a template mounts
 /// further views, so a read of one is not bounded.
 pub(super) fn view(plan: &ExecutablePlan, view: ViewId) -> Option<Named> {
     let view = plan.views.get(&view)?;
     // A field kept for each session is joined to a row after the load, by
     // the row's identifier, so such a relation is loaded whole.
-    let window = sorted_window(plan, view.query).filter(|window| {
-        plan.interface
-            .field_scopes
-            .keys()
-            .all(|field| field.relation != window.relation)
-    });
+    let window =
+        sorted_window(plan, view.query).filter(|window| local_fields(plan, window.relation));
     view.template.is_none().then(|| Named {
         relations: collections(plan, view.inputs.iter().cloned()),
         window,
@@ -60,7 +92,14 @@ pub(super) fn view(plan: &ExecutablePlan, view: ViewId) -> Option<Named> {
 /// The relations an event of `handler` names: those of its effect summary,
 /// and those of the rows its argument and state inputs can reference. A
 /// handler that sends an event or creates an instance is not bounded.
-pub(super) fn handler(plan: &ExecutablePlan, handler: HandlerId) -> Option<Named> {
+pub(super) fn handler(
+    plan: &ExecutablePlan,
+    handler: HandlerId,
+    arguments: PlanSet<RelationId>,
+) -> Option<Named> {
+    if plan.interface.reviewed_writers.contains(&handler) {
+        return None;
+    }
     let handler = plan.handlers.get(&handler)?;
     let effects = &handler.effects;
     if !effects.sends.is_empty() || !effects.creates_instances.is_empty() {
@@ -100,7 +139,8 @@ pub(super) fn handler(plan: &ExecutablePlan, handler: HandlerId) -> Option<Named
             parameters.push(ty);
         }
     }
-    include_type_targets(plan, parameters, &mut relations);
+    relations.extend(arguments);
+    include_type_targets(plan, parameters, &mut relations)?;
     Some(Named {
         appends: effects.creates.difference(&relations).copied().collect(),
         relations,
@@ -128,6 +168,12 @@ pub(super) struct Loaded {
     pub scanned: BTreeSet<RelationId>,
     pub window: Option<SortedWindow>,
     pub appends: BTreeSet<RelationId>,
+}
+
+impl Loaded {
+    pub(super) fn scan(&self, relation: RelationId, borrowed: bool) -> bool {
+        borrowed || self.scanned.contains(&relation)
+    }
 }
 
 /// The relations to scan for a request that names `named`: those, the input
@@ -300,18 +346,22 @@ pub(super) fn admits_every_class(store: &LabelStore, peer: &Peer) -> bool {
     (0..)
         .map_while(|id| store.class_shape(id).map(|_| id))
         .all(|id| {
-            let Some(shape) = store
+            let shape = store
                 .label(id)
-                .and_then(|label| store.dictionary().resolve(label).ok())
-            else {
-                return false;
-            };
-            let label = Label {
-                confidentiality: shape.confidentiality().to_vec(),
-                integrity: shape.integrity().to_vec(),
-            };
-            shape.exchange_units().is_empty()
-                && (id != 0 || label == Label::default())
-                && peer.verified.admits_label(&label)
+                .and_then(|label| store.dictionary().resolve(label).ok());
+            admits_class(id, shape, |label| peer.verified.admits_label(label))
         })
+}
+
+fn admits_class(
+    id: u32,
+    shape: Option<&commonfabric_core_kernel::FactoredLabel>,
+    admits: impl FnOnce(&Label) -> bool,
+) -> bool {
+    let Some(shape) = shape else { return false };
+    let label = Label {
+        confidentiality: shape.confidentiality().to_vec(),
+        integrity: shape.integrity().to_vec(),
+    };
+    shape.exchange_units().is_empty() && (id != 0 || label == Label::default()) && admits(&label)
 }
