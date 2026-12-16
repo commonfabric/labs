@@ -438,8 +438,13 @@ through DOM constructors. Raw HTML remains text. The display wrappers
 `cf-text` and `cf-heading` provide default styling and slots, and `cf-separator`
 draws a styled divider. `cf-chip` sends `cf-click` and `cf-remove` and
 `cf-list-item` sends `cf-click` without data a compiled handler reads, and a
-list item sends its `expanded` state with `cf-expand`. The renderer's vocabulary
-is independent of the elements accepted by the native compiler.
+list item sends its `expanded` state with `cf-expand`. A compiled `cf-keybind`
+matches shortcuts that bubble to its parent. It ignores text entry even when
+`ignoreEditable` is false, events inside dialogs, and shortcuts while a modal
+dialog is open. `cf-collapsible` sends `open` with `cf-toggle`, and a resizable
+panel group lays out the panels and handles that joined it before it connected.
+The renderer's vocabulary is independent of the elements accepted by the native
+compiler.
 
 A trusted sink checks the policy on a `TrustedValue` before writing its string
 to a text or checked attribute destination. Only the core ABI or boundary

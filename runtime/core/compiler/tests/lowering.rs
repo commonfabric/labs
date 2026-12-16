@@ -3665,6 +3665,94 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
 }
 
 #[test]
+fn layout_controls_take_exact_values_and_bind_their_own_events() {
+    use commonfabric_core_ir::plan::TemplateNode;
+    let source = r#"import {handler,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+interface State {count:number; open:boolean; key:string}
+const add=handler<{},State>((_,s)=>{s.count=s.count+1;});
+const press=handler<{code:string;ctrl:boolean},State>((e,s)=>{s.key=e.code;});
+const named=handler<{name?:string},State>((_,s)=>{s.count=s.count+1;});
+const toggle=handler<{open:boolean},State>((e,s)=>{s.open=e.open;});
+const fill=handler<{value:string},State>((e,s)=>{s.key=e.value;});
+const reset=handler<void,State>((_,s)=>{s.count=0;});
+export default pattern((s:PatternState<State>)=>({[UI]:<div>
+<cf-keybind name="next" code="BracketRight" ctrl alt meta={false} shift={false} ignoreEditable preventDefault stopPropagation={false} allowRepeat={false} oncf-keybind={press(s)}/>
+<cf-keybind code="KeyR" ctrl oncf-keybind={add(s)}/>
+<cf-collapsible open={s.open} disabled={false} oncf-toggle={toggle(s)} style="flex: 0 0 auto"><span slot="trigger">More</span><p>{s.count}</p></cf-collapsible>
+<cf-resizable-panel-group direction="horizontal" stackBelow={768} className="body">
+<cf-resizable-panel defaultSize={28} minSize={20} maxSize={45} collapsible hideWhenStacked>A</cf-resizable-panel>
+<cf-resizable-handle withHandle/>
+<cf-resizable-panel defaultSize={72} minSize={40}>B</cf-resizable-panel>
+</cf-resizable-panel-group>
+</div>}));"#;
+    let (_, plan) = accepted(&request(source));
+    let mut tags = vec![];
+    fn visit(node: &TemplateNode, tags: &mut Vec<(String, usize)>) {
+        match node {
+            TemplateNode::Component {
+                component,
+                events,
+                children,
+                ..
+            } => {
+                let tag = String::from_utf8(component.index_key().to_vec()).unwrap();
+                tags.push((tag, events.len()));
+                children.iter().for_each(|child| visit(child, tags));
+            }
+            TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } => {
+                children.iter().for_each(|child| visit(child, tags))
+            }
+            _ => {}
+        }
+    }
+    for template in plan.templates.values() {
+        visit(&template.root, &mut tags);
+    }
+    tags.sort();
+    let expected = [
+        ("cf-collapsible", 1),
+        ("cf-keybind", 1),
+        ("cf-keybind", 1),
+        ("cf-resizable-handle", 0),
+        ("cf-resizable-panel", 0),
+        ("cf-resizable-panel", 0),
+        ("cf-resizable-panel-group", 0),
+    ]
+    .map(|(tag, events)| (tag.to_string(), events));
+    assert_eq!(tags, expected);
+    for (accepted, replacement) in [
+        (r#"direction="horizontal""#, r#"direction="diagonal""#),
+        ("stackBelow={768}", r#"stackBelow="768""#),
+        ("defaultSize={28}", r#"defaultSize="28""#),
+        ("withHandle", "withHandle={1}"),
+        ("open={s.open}", "open={s.count}"),
+        (r#"code="KeyR""#, "code={s.count}"),
+        (r#"code="KeyR""#, r#"key="r""#),
+        // A size reported by a group carries an array, which an event does not.
+        (r#"className="body""#, "oncf-resize={add(s)}"),
+        // A handler reads only data its control's event sends.
+        ("oncf-toggle={toggle(s)}", "oncf-toggle={fill(s)}"),
+        ("oncf-keybind={press(s)}", "oncf-keybind={toggle(s)}"),
+        ("oncf-keybind={add(s)}", "oncf-keybind={fill(s)}"),
+        // The name is the pattern's own, so the event does not echo it.
+        ("oncf-keybind={add(s)}", "oncf-keybind={named(s)}"),
+    ] {
+        assert!(source.contains(accepted), "{accepted}");
+        refused(
+            &request(&source.replace(accepted, replacement)),
+            "Type error",
+        );
+    }
+    // A handler that takes `void` reads none of the event's data.
+    accepted(&request(
+        &source.replace("oncf-keybind={add(s)}", "oncf-keybind={reset(s)}"),
+    ));
+    accepted(&request(
+        &source.replace("oncf-toggle={toggle(s)}", "oncf-toggle={reset(s)}"),
+    ));
+}
+
+#[test]
 fn connector_replies_reject_references_and_null() {
     for call in [
         "fetchJson<Data>({url:s.path})",

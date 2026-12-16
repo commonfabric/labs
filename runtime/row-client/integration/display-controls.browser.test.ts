@@ -1,7 +1,7 @@
 /**
- * Serves a natively compiled view of the five display controls CFS uses and
- * checks, in Chrome, that each one upgrades, shows the values the plan binds
- * and delivers its own events to the bound handlers.
+ * Serves a natively compiled view of the controls CFS uses and checks, in
+ * Chrome, that each one upgrades, shows the values the plan binds and
+ * delivers its own events to the bound handlers.
  */
 
 import { expect } from "@std/expect";
@@ -20,6 +20,11 @@ const tags = [
   "cf-separator",
   "cf-chip",
   "cf-list-item",
+  "cf-keybind",
+  "cf-collapsible",
+  "cf-resizable-panel-group",
+  "cf-resizable-panel",
+  "cf-resizable-handle",
 ];
 
 describe("display controls in a native view", { ignore: unitOnly }, () => {
@@ -107,6 +112,26 @@ describe("display controls in a native view", { ignore: unitOnly }, () => {
             () => page.locator('cf-list-item[label="Details"] button').click(),
           );
           await page.getByText("Open: yes").waitFor();
+
+          await commitGesture(
+            live,
+            () => page.keyboard.press("Control+KeyK"),
+          );
+          await page.getByText("Keys: 1").waitFor();
+
+          await commitGesture(
+            live,
+            () => page.locator('cf-collapsible [slot="trigger"]').click(),
+          );
+          await page.getByText("Folds: 1").waitFor();
+
+          const widths = await page.locator("cf-resizable-panel").evaluateAll(
+            (panels) =>
+              panels.map((panel) => panel.getBoundingClientRect().width),
+          );
+          expect(widths[0]).toBeGreaterThan(90);
+          expect(widths[0]).toBeLessThan(110);
+          expect(widths[1]).toBeGreaterThan(270);
           expect(errors).toEqual([]);
         }),
     );

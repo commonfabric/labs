@@ -12,9 +12,14 @@ import { CFBadge } from "./components/cf-badge/cf-badge.ts";
 import { CFCard } from "./components/cf-card/cf-card.ts";
 import { RowCFCheckbox } from "./components/cf-checkbox/row.ts";
 import { CFChip } from "./components/cf-chip/cf-chip.ts";
+import { CFCollapsible } from "./components/cf-collapsible/cf-collapsible.ts";
 import { CFHeading } from "./components/cf-heading/cf-heading.ts";
+import { RowCFKeybind as CFKeybind } from "./components/cf-keybind/cf-keybind.ts";
 import { CFListItem } from "./components/cf-list-item/cf-list-item.ts";
 import { RowCFMarkdown } from "./components/cf-markdown/row.ts";
+import { CFResizableHandle } from "./components/cf-resizable-handle/cf-resizable-handle.ts";
+import { CFResizablePanel } from "./components/cf-resizable-panel/cf-resizable-panel.ts";
+import { CFResizablePanelGroup } from "./components/cf-resizable-panel-group/cf-resizable-panel-group.ts";
 import { CFScreen } from "./components/cf-screen/cf-screen.ts";
 import { CFSeparator } from "./components/cf-separator/cf-separator.ts";
 import { CFText } from "./components/cf-text/cf-text.ts";
@@ -38,6 +43,11 @@ test("registering row controls twice preserves their constructors", () => {
       "cf-separator": CFSeparator,
       "cf-chip": CFChip,
       "cf-list-item": CFListItem,
+      "cf-keybind": CFKeybind,
+      "cf-collapsible": CFCollapsible,
+      "cf-resizable-panel-group": CFResizablePanelGroup,
+      "cf-resizable-panel": CFResizablePanel,
+      "cf-resizable-handle": CFResizableHandle,
     })
   ) {
     assertStrictEquals(customElements.get(name), type);
@@ -174,5 +184,123 @@ test("the row Markdown component renders once and restricts links and images", a
     assertEquals(shadow.querySelectorAll("h1,a").length, 0);
   } finally {
     host.remove();
+  }
+});
+
+test("a keybind sends its match as data and ignores other keys", async () => {
+  using keybind = await mounted(CFKeybind, "cf-keybind", {
+    name: "next",
+    code: "BracketRight",
+    ctrl: true,
+    preventDefault: true,
+  });
+  const matches = details(keybind, "cf-keybind");
+  const press = (init: KeyboardEventInit) => {
+    const event = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    document.body.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  assertEquals(press({ code: "BracketRight", key: "]" }), false);
+  assertEquals(
+    press({ code: "BracketRight", key: "]", ctrlKey: true }),
+    true,
+  );
+  assertEquals(matches, [{
+    name: "next",
+    code: "BracketRight",
+    key: "]",
+    alt: false,
+    ctrl: true,
+    meta: false,
+    shift: false,
+    repeat: false,
+  }]);
+});
+
+test("a row shortcut leaves other surfaces, editors and dialogs alone", async () => {
+  using keybind = await mounted(CFKeybind, "cf-keybind", {
+    code: "KeyK",
+    ignoreEditable: false,
+    preventDefault: true,
+    stopPropagation: true,
+  });
+  const matches = details(keybind, "cf-keybind");
+  const section = document.body.appendChild(document.createElement("section"));
+  try {
+    const button = document.createElement("button");
+    const editor = document.createElement("input");
+    const dialog = document.createElement("dialog");
+    section.append(keybind, button, editor, dialog);
+    const press = (target: Element) =>
+      target.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          code: "KeyK",
+          key: "k",
+        }),
+      );
+    assertEquals(press(document.body), true);
+    assertEquals(press(editor), true);
+    dialog.showModal();
+    assertEquals(press(dialog), true);
+    assertEquals(press(button), true);
+    dialog.close();
+    assertEquals(matches, []);
+    assertEquals(press(button), false);
+    assertEquals(matches.length, 1);
+    keybind.remove();
+    assertEquals(press(button), true);
+  } finally {
+    section.remove();
+  }
+});
+
+test("a collapsible opens from its trigger and sends its open state", async () => {
+  using collapsible = await mounted(CFCollapsible, "cf-collapsible", {});
+  const trigger = document.createElement("span");
+  trigger.slot = "trigger";
+  trigger.textContent = "More";
+  collapsible.append(trigger);
+  await collapsible.updateComplete;
+  const toggles = details(collapsible, "cf-toggle");
+  trigger.click();
+  await collapsible.updateComplete;
+  assertEquals(toggles, [{ open: true }]);
+  assertEquals(trigger.getAttribute("aria-expanded"), "true");
+  collapsible.disabled = true;
+  await collapsible.updateComplete;
+  trigger.click();
+  assertEquals(toggles.length, 1);
+});
+
+test("a panel group lays its panels out by their default sizes", async () => {
+  registerRowComponents();
+  const group = document.createElement("cf-resizable-panel-group");
+  group.style.width = "400px";
+  group.style.height = "100px";
+  // The panels and the handle are in the group before it connects, as when
+  // the renderer inserts a template.
+  const panels = [25, 75].map((size) => {
+    const panel = document.createElement("cf-resizable-panel");
+    Object.assign(panel, { defaultSize: size });
+    return panel;
+  });
+  group.append(panels[0], document.createElement("cf-resizable-handle"));
+  group.append(panels[1]);
+  document.body.append(group);
+  try {
+    if (!(group instanceof CFResizablePanelGroup)) throw new Error("group");
+    await group.updateComplete;
+    const widths = panels.map((panel) =>
+      Math.round(panel.getBoundingClientRect().width / 10)
+    );
+    assertEquals(widths, [10, 30]);
+  } finally {
+    group.remove();
   }
 });

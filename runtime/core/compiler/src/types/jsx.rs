@@ -629,6 +629,16 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
         ]),
         ("cf-checkbox", "oncf-change") => T::record([("checked", T::Bool)]),
         ("cf-list-item", "oncf-expand") => T::record([("expanded", T::Bool)]),
+        ("cf-collapsible", "oncf-toggle") => T::record([("open", T::Bool)]),
+        ("cf-keybind", "oncf-keybind") => T::record([
+            ("code", T::String),
+            ("key", T::String),
+            ("alt", T::Bool),
+            ("ctrl", T::Bool),
+            ("meta", T::Bool),
+            ("shift", T::Bool),
+            ("repeat", T::Bool),
+        ]),
         ("cf-markdown", "oncf-checkbox-change") => {
             T::record([("checked", T::Bool), ("index", T::Number)])
         }

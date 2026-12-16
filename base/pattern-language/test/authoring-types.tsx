@@ -809,6 +809,56 @@ export const displayControls = (state: Picked) => {
   );
 };
 
+const pressKey = handler<{ code: string; ctrl: boolean }, Picked>((
+  event,
+  state,
+) => {
+  state.picked = event.code;
+});
+const toggleOpen = handler<{ open: boolean }, Picked>((event, state) => {
+  state.picked = String(event.open);
+});
+
+const clearKey = handler<undefined, Picked>((_, state) => {
+  state.picked = "";
+});
+
+/** Keyboard and layout controls take plain values and their own events. */
+export const layoutControls = (state: Picked) => (
+  <div>
+    <cf-keybind
+      name="next"
+      code="BracketRight"
+      ctrl
+      alt
+      preventDefault
+      oncf-keybind={pressKey(state)}
+    />
+    <cf-keybind code="Escape" oncf-keybind={clearKey(state)} />
+    <cf-collapsible open oncf-toggle={toggleOpen(state)}>
+      <cf-text slot="trigger">More</cf-text>
+      Details
+    </cf-collapsible>
+    <cf-resizable-panel-group direction="horizontal" stackBelow={768}>
+      <cf-resizable-panel defaultSize={28} minSize={20} maxSize={45}>
+        A
+      </cf-resizable-panel>
+      <cf-resizable-handle withHandle />
+      <cf-resizable-panel defaultSize={72} minSize={40} hideWhenStacked>
+        B
+      </cf-resizable-panel>
+    </cf-resizable-panel-group>
+    {/* @ts-expect-error A shortcut matches by code. JSX reserves key. */}
+    <cf-keybind key="k" />
+    {/* @ts-expect-error A keybind's event carries no open state. */}
+    <cf-keybind code="KeyR" oncf-keybind={toggleOpen(state)} />
+    {/* @ts-expect-error A collapsible's toggle carries no key code. */}
+    <cf-collapsible oncf-toggle={pressKey(state)} />
+    {/* @ts-expect-error A panel's size is a number. */}
+    <cf-resizable-panel defaultSize="28" />
+  </div>
+);
+
 type SharedNote = {
   body: Default<Text, "">;
   cursor?: Anchor;

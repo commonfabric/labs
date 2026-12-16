@@ -116,14 +116,16 @@ describe("events", () => {
     }
   });
 
-  // A chip in a list item's action slot, or a list item in another's detail
-  // slot, sends the same event names as its container.
+  // A chip in a list item's action slot, a list item in another's detail
+  // slot, or a collapsible in another, sends the same event names as its
+  // container.
   for (
     const [tag, type, nested] of [
       ["cf-list-item", "cf-click", "cf-chip"],
       ["cf-list-item", "cf-expand", "cf-list-item"],
       ["cf-chip", "cf-click", "cf-chip"],
       ["cf-chip", "cf-remove", "cf-chip"],
+      ["cf-collapsible", "cf-toggle", "cf-collapsible"],
     ]
   ) {
     it(`takes ${type} on ${tag} only from the ${tag} itself`, () => {

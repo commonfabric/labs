@@ -54,7 +54,9 @@ type ShapeProps = NativeProps<{
  * A control's event handler: one that reads data the control sends, or one
  * that reads none of it.
  */
-type ControlEvent<Data> = ((event: Data) => void) | (() => void);
+type ControlEvent<Data> =
+  | ((event: Data) => void)
+  | ((event: undefined) => void);
 
 /** Coordinates accept either unitless values or lengths with explicit units. */
 type Dimensions<Key extends string> = Partial<Record<Key, string | number>>;
@@ -72,9 +74,14 @@ export declare namespace JSX {
       | "cf-iframe"
       | "cf-chip"
       | "cf-code-editor"
+      | "cf-collapsible"
       | "cf-file"
       | "cf-heading"
+      | "cf-keybind"
       | "cf-list-item"
+      | "cf-resizable-handle"
+      | "cf-resizable-panel"
+      | "cf-resizable-panel-group"
       | "cf-separator"
       | "cf-submit-input"
       | "cf-text"
@@ -193,6 +200,78 @@ export declare namespace JSX {
         "oncf-click"?: ControlEvent<Record<string, never>>;
         "oncf-expand"?: ControlEvent<{ expanded: boolean }>;
       };
+    "cf-keybind":
+      & Omit<
+        NativeIntrinsic["cf-keybind"],
+        | "key"
+        | "name"
+        | "code"
+        | "ctrl"
+        | "meta"
+        | "alt"
+        | "shift"
+        | "ignoreEditable"
+        | "preventDefault"
+        | "stopPropagation"
+        | "allowRepeat"
+        | "oncf-keybind"
+      >
+      & {
+        name?: string;
+        code?: string;
+        ctrl?: boolean;
+        meta?: boolean;
+        alt?: boolean;
+        shift?: boolean;
+        ignoreEditable?: boolean;
+        preventDefault?: boolean;
+        stopPropagation?: boolean;
+        allowRepeat?: boolean;
+        "oncf-keybind"?: ControlEvent<{
+          code: string;
+          key: string;
+          alt: boolean;
+          ctrl: boolean;
+          meta: boolean;
+          shift: boolean;
+          repeat: boolean;
+        }>;
+      };
+    "cf-collapsible":
+      & Omit<
+        NativeIntrinsic["cf-collapsible"],
+        "open" | "disabled" | "oncf-toggle"
+      >
+      & {
+        open?: boolean;
+        disabled?: boolean;
+        "oncf-toggle"?: ControlEvent<{ open: boolean }>;
+      };
+    "cf-resizable-panel-group":
+      & Omit<
+        NativeIntrinsic["cf-resizable-panel-group"],
+        "direction" | "stackBelow" | "oncf-resize"
+      >
+      & { direction?: "horizontal" | "vertical"; stackBelow?: number };
+    "cf-resizable-panel":
+      & Omit<
+        NativeIntrinsic["cf-resizable-panel"],
+        | "minSize"
+        | "defaultSize"
+        | "maxSize"
+        | "collapsible"
+        | "hideWhenStacked"
+      >
+      & {
+        minSize?: number;
+        defaultSize?: number;
+        maxSize?: number;
+        collapsible?: boolean;
+        hideWhenStacked?: boolean;
+      };
+    "cf-resizable-handle":
+      & Omit<NativeIntrinsic["cf-resizable-handle"], "withHandle">
+      & { withHandle?: boolean };
     "cf-code-editor":
       & Omit<
         NativeIntrinsic["cf-code-editor"],

@@ -2518,12 +2518,13 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
     ";
     const COMPONENTS: &str = "
         cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
-        cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-copy-button
+        cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-collapsible cf-copy-button
         cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
-        cf-hstack cf-image-input cf-input cf-link-preview cf-list-item cf-markdown
-        cf-message-input cf-pattern-install cf-principal cf-principal-input cf-space-act
-        cf-profile-badge cf-render cf-screen cf-select cf-separator cf-submit-input cf-tab
-        cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-vstack
+        cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
+        cf-markdown cf-message-input cf-pattern-install cf-principal cf-principal-input
+        cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
+        cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
+        cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-vstack
     ";
     let names = if native { HTML } else { COMPONENTS };
     names

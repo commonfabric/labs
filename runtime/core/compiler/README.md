@@ -105,6 +105,14 @@ item's `cf-expand` sends `expanded`. A handler that takes `void` binds to any of
 them, and one that needs the label binds it from the view, as in
 `oncf-click={() => pick({ label: item.label })}`.
 
+`cf-keybind`, `cf-collapsible`, `cf-resizable-panel-group`, `cf-resizable-panel`
+and `cf-resizable-handle` follow the same rules. A keybind matches by `code`:
+its `key` attribute is not declared, because JSX keeps `key` for list identity.
+It sends the key that matched as `code`, `key`, `alt`, `ctrl`, `meta`, `shift`
+and `repeat`, but not its own `name`, and a collapsible sends `open`. A panel
+group's `cf-resize` carries an array of sizes, which an event cannot, so no
+handler binds it.
+
 The component table accepts `cf-empty-state`, `cf-link-preview`,
 `cf-message-input` and `cf-image-input`. Their property bindings require public
 values. A preview URL must also pass the HTTP or HTTPS destination check.

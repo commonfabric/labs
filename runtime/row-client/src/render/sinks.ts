@@ -132,6 +132,7 @@ const componentProperties = new Map<string, readonly string[]>([
   ["cf-cfc-render-boundary", "maxConfidentiality value".split(" ")],
   ["cf-checkbox", "checked disabled indeterminate".split(" ")],
   ["cf-chip", "color interactive label removable size".split(" ")],
+  ["cf-collapsible", "disabled open".split(" ")],
   [
     "cf-code-editor",
     "disabled highlights profiles language lineNumbers placeholder readonly value wordWrap"
@@ -166,6 +167,11 @@ const componentProperties = new Map<string, readonly string[]>([
     "accept autocomplete autofocus disabled error inputmode length list max maxlength min minlength multiple name pattern placeholder readonly required showValidation size spellcheck step timingDelay timingStrategy type validationPattern value"
       .split(" "),
   ],
+  [
+    "cf-keybind",
+    "allowRepeat alt code ctrl ignoreEditable meta name preventDefault shift stopPropagation"
+      .split(" "),
+  ],
   ["cf-link-preview", "url".split(" ")],
   [
     "cf-list-item",
@@ -187,6 +193,12 @@ const componentProperties = new Map<string, readonly string[]>([
     "fallbackName noNavigate profile showName size variant".split(" "),
   ],
   ["cf-render", "cell variant".split(" ")],
+  ["cf-resizable-handle", ["withHandle"]],
+  [
+    "cf-resizable-panel",
+    "collapsible defaultSize hideWhenStacked maxSize minSize".split(" "),
+  ],
+  ["cf-resizable-panel-group", "direction stackBelow".split(" ")],
   ["cf-screen", "scrollable".split(" ")],
   ["cf-separator", "decorative orientation".split(" ")],
   [
