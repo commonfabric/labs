@@ -320,7 +320,8 @@ archive.
   ([SPACE-25](21-spaces-and-membership.md#the-space-instance)): the tool
   shows the operator the member lists it carries, and on the operator's
   confirmation at its prompt it signs one evidence for each `grant`, each
-  with its own nonce. A space whose source holds no member list, or whose
+  bound to its own client event identifier and the session anchor. A space
+  whose source holds no member list, or whose
   carried members hold no owner, is not carried. A home space is not
   carried, because only its person can sign its genesis: each person creates
   theirs after this engine opens. The tool writes the addresses of the

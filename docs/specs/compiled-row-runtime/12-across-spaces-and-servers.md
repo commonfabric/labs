@@ -87,6 +87,65 @@ a stated durable position ([Store and commit](06-store-and-commit.md)).
   (DATA-14). `principalOf` over the reference reads the label of the row
   it names, across the boundary as XSPACE-42 carries it (LANG-123).
 
+### Multi-hop derivations and parked catch-up
+
+Derived reads compose across spaces in chains and diamonds ($C \to \{B_1,
+B_2\} \to A$) through wishes, stored instance and row references, and
+cross-space queries (D51).
+
+- **XSPACE-57.** Each exported output, wished export, and referenced
+  interface row in a space's published head
+  ([SERVER-60](11-server-host.md#the-directory)) carries a monotonic
+  `export_rev` that advances only when its value, availability reason, or
+  canonical label record changes. A commit in space $C$ that leaves an
+  export's `export_rev` and role snapshot unchanged schedules zero
+  downstream evaluations in consumers of that export.
+- **XSPACE-58.** An open space $B$ holds a demand lease on an upstream
+  space $C$ while $B$ has a local subscriber, an armed rule reading $C$,
+  or a downstream open space $A$ holding a demand lease on $B$
+  ([VIEW-40](07-queries-views-and-rules.md#demand)). When $A$'s last
+  consumer leaves and $A$ parks, transitive demand leases release in
+  reverse topological order so idle intermediate spaces park as well. While
+  hot, a wave originating at $C$ propagates in topological rank order
+  (SERVER-61), evaluating each dirty space at most once per wave so a
+  diamond consumer $A$ never emits an intermediate glitch frame seeing
+  $B_1$ updated without $B_2$.
+- **XSPACE-59.** Multi-hop derived reads across spaces are bounded by
+  `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
+  dependency edge that creates a cycle or exceeds `16` hops marks that
+  foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
+  once, without recursion or waiting.
+- **XSPACE-60.** Parked spaces with only `DerivedExport` edges stay parked
+  when an upstream space commits (SERVER-62). When a parked consumer $A$
+  wakes at the head of a cold chain $C \to B \to A$, the host opens any
+  parked upstream spaces in parallel under read-only leases (XSPACE-8,
+  STORE-90) and catches up in topological order against each space's
+  `upstream_watermarks` (STORE-87):
+  - Where `source_gen` and `export_rev` (or `source_pos`) equal the
+    stored watermark, zero rows are read and the consumer's durable
+    `interface_relation` rows (VIEW-77, VIEW-86) are current.
+  - Where `source_gen` matches and `watermark.source_pos` is at or above
+    the source's `history_floor` (STORE-64), catch-up seeks only
+    `change_index` entries in `watermark.source_pos ..= source.durable_pos`
+    for the bound key ranges (VIEW-58), updates affected derived rows, and
+    advances the watermark.
+  - Where `source_gen` differs (SERVER-46) or `watermark.source_pos` lies
+    below `history_floor` (STORE-67), cached label translations for that
+    source are dropped (XSPACE-44) and the export is refreshed from the
+    source's current indexes.
+- **XSPACE-61.** Retargeting a dynamic wish or updating a row's cross-space
+  reference decrements the incremental handle reference count (VIEW-92) on
+  the old target, releasing its demand lease at zero, and mounts the new
+  target's published export with its link-carried label and supplier
+  integrity (DATA-12, LABEL-46). Revoking membership, a grant, or a
+  delegation in $C$ advances $C$'s grant position and propagates an
+  authority invalidation along every hot derived hop ($C \to B \to A$):
+  each hop invalidates memoized point-membership checks for $C$
+  ([LABEL-110](08-labels-and-policy.md#the-acting-principal-and-evidence)),
+  recomputes affected derived outputs to `Unavailable` with reason
+  `Refused` (XSPACE-51, XSPACE-56), and removes withheld rows from open
+  subscriptions on the next frame tick (CLIENT-21).
+
 ### Writes across spaces
 
 - **XSPACE-9.** A write into another space is an event in that space's
@@ -356,6 +415,8 @@ Label identifiers are local to a space
 | Join targets and changes after a cursor leave a server unchecked | XSPACE-6 | T-XSPACE-10 | C-152 |
 | A shipped query is a hand-built descriptor run by a separate evaluator, and no view is maintained from a mirror | XSPACE-7, XSPACE-27 | T-XSPACE-10 | C-153 |
 | A cascade across spaces is bounded only by a count its caller supplies | [SERVER-27](11-server-host.md#the-sequencers-queue) | T-XSPACE-6 | C-139, A-150 |
+| A multi-hop diamond across spaces emits an intermediate glitch frame, deadlocks or loops on a reference cycle, or loses a dynamic retarget or upstream revocation at hop 2 | XSPACE-57 to XSPACE-59, XSPACE-61 | T-XSPACE-16 | |
+| Catching up a woken multi-hop chain scans unchanged upstream relations, uses stale label translations after a restore, or wakes sibling parked spaces that no viewer opened | XSPACE-60, SERVER-62 | T-XSPACE-17 | |
 
 ## Tests
 
@@ -436,6 +497,30 @@ Label identifiers are local to a space
   reads the revoked room's title is not run, and a handler that stores
   its reference in a second list runs. Two viewers with different roles
   in one room each read it as themselves through the one stored row.
+- **T-XSPACE-16. Multi-hop diamonds, bounds, retargeting, and revocation.**
+  Spaces $C$, $B_1$, $B_2$, and $A$ form a diamond where $B_1$ and $B_2$
+  derive exports from $C$ and $A$ joins both. A commit in $C$ that changes
+  its export evaluates $A$ once and delivers one glitch-free frame to $A$'s
+  subscriber; a commit in $C$ to an unrelated relation advances no
+  `export_rev` and runs neither $B_1$, $B_2$, nor $A$. Updating a reference
+  to form a cycle $A \to C$ or a 17-hop chain marks that input
+  `Unavailable` with reason `Error` without hanging, and retargeting it to
+  valid space $D$ restores a value with $D$'s labels. Tightening a row's
+  label or revoking the viewer's role in $C$ propagates through $B_1$ and
+  $B_2$ to $A$, removing withheld rows from $A$'s open subscription in one
+  wave.
+- **T-XSPACE-17. Parked multi-hop catch-up.** Spaces $C \to B \to A$ are
+  populated with 10,000 rows in $C$ and parked, alongside 500 other parked
+  spaces derived from $C$. While $B$, $A$, and the 500 siblings stay
+  parked, $C$ commits 10,000 unrelated writes and 50 writes matching $B$'s
+  bound key range: zero of the 502 parked spaces open. When a viewer opens
+  $A$, $C$ and $B$ open in parallel under read-only leases (`syncs` equals
+  0 on $C$), $B$ catches up by reading `change_index` entries proportional
+  to 50, $A$ returns the updated result, and a second park and wake with no
+  new writes in $C$ reads zero rows from $C$. After $C$'s history floor
+  trims past $B$'s watermark, or $C$ is restored with a higher generation,
+  waking $A$ drops $B$'s cached label translations for $C$ and refreshes
+  from $C$'s current index to the exact recomputed result.
 
 ## Interfaces to other modules
 

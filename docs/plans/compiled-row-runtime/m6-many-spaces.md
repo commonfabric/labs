@@ -144,8 +144,9 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
   is built (LABEL-98). The host's sources name no export (T-SERVER-11).
   Until the compiler lowers `Wish`, the tests state wishes in
   hand-written plans.
-- **Tests.** T-DATA-24 and T-LABEL-33, written first, and the second
-  case of T-SERVER-11.
+- **Tests.** T-DATA-24 and T-LABEL-33, written first, the second case of
+  T-SERVER-11, and T-XSPACE-16, T-XSPACE-17, T-SERVER-18, and T-LABEL-43's
+  cross-space membership cases.
 
 ### M6.6 The figures, and Gate A's record
 

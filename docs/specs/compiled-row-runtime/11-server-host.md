@@ -278,6 +278,15 @@ CREATE TABLE spaces (
   open_mark  INTEGER NOT NULL    -- 1 while the space is open in this process
 );
 CREATE INDEX spaces_due ON spaces (next_due) WHERE next_due IS NOT NULL;
+
+CREATE TABLE dep_edges (
+  consumer_space BLOB NOT NULL,
+  source_space   BLOB NOT NULL,
+  edge_kind      INTEGER NOT NULL, -- 1 = RuleTrigger, 2 = DerivedExport
+  export_key     BLOB NOT NULL,
+  PRIMARY KEY (consumer_space, source_space, edge_kind, export_key)
+) WITHOUT ROWID;
+CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space);
 ```
 
 - **SERVER-29.** The core decides how a space is opened. The host calls
@@ -304,6 +313,45 @@ CREATE INDEX spaces_due ON spaces (next_due) WHERE next_due IS NOT NULL;
   parallel across the space workers.
 - **SERVER-35.** After a park the process holds no memory for the space,
   measured from outside the store.
+- **SERVER-60.** Each open space runs one incremental core instance (D50)
+  that serves browser sessions and row clients alike (D23). A write from a
+  row client updates the open space's memory image in place and never
+  retires or resets browser subscriptions. When a batch's sync returns
+  (SERVER-11), the host atomically publishes an immutable
+  `Arc<PublishedSpaceHead>` holding the space's generation, durable
+  positions, persistent memory-image root, role snapshot, and exported
+  artifacts with their `export_rev` counters into a lock-free process
+  table, so cross-space readers never wait for the source space's writer
+  turn.
+- **SERVER-61.** The host maintains the active cross-space demand graph
+  over open spaces ([XSPACE-58](12-across-spaces-and-servers.md)) and keeps
+  each open space's topological rank (`0` with no open upstream, or one
+  above the maximum rank of its open upstreams). When a space publishes a
+  head whose `export_rev` or role snapshot changed, the wave coordinator
+  schedules dirty open consumers in rank order: spaces at equal rank run
+  in parallel across the space workers (SERVER-1), and a space downstream
+  of multiple paths in a diamond runs once after its dirty predecessors in
+  the wave have published.
+- **SERVER-62.** `dep_edges` records each cross-space dependency by kind:
+  `RuleTrigger` for a space with a rule watching the source, and
+  `DerivedExport` for a derived view, wish, or stored foreign handle with
+  no rule trigger. When `source_space` commits, the host wakes parked
+  spaces that match `(source_space, RuleTrigger)` and wakes zero parked
+  spaces that hold only `DerivedExport` edges.
+- **SERVER-63.** Operator observability (SERVER-40, SERVER-41) records
+  cross-space graph and cold-chain metrics with no row field values:
+  per-export hot and parked consumer counts, `export_rev` change rate,
+  cold-chain wake depth (`1..=16`), `change_index` catch-up spans,
+  `history_floor` misses, and time spent catching up shared intermediate
+  hubs during a cold open. Configuration provides `background_catchup`
+  (`CF_BACKGROUND_CATCHUP`, default `measure-only`, or `budgeted` with
+  thresholds set from those metrics). Under `budgeted`, when an upstream
+  commit advances an export on a shared hub that exceeds the configured
+  wake-heat and lag threshold and space workers have idle capacity, the
+  host queues `1 ms`-budgeted background catch-up turns (SERVER-4) that
+  yield to every live user or rule turn, refresh the hub's
+  `interface_relation` and `upstream_watermarks` before `history_floor`
+  trims past them, and park the hub back to zero memory (SERVER-35).
 
 ### Faults
 
@@ -444,6 +492,9 @@ relies on are taken outside the code they measure:
 | A restored snapshot replays an effect that already left | SERVER-47 to SERVER-49 | T-SERVER-14 | A-048, D-025 |
 | A restored snapshot holds a grant that was revoked after the backup, or a claim that was consumed after it, and a new session is decided against that state | SERVER-47 to SERVER-49 | T-SERVER-14 | D-001 |
 | Startup pulls optional code onto the path of the first screen | SERVER-8, and the size budgets of module 09 | T-SERVER-15 | A-064 |
+| An open space runs two evaluators—an incremental one and a stateless SQLite rebuilder—or retires the warm engine when a row client commits | SERVER-60, D50 | T-SERVER-18 | |
+| A commit in a popular space wakes thousands of parked spaces that hold only derived views, or a diamond wave evaluates its join space twice | SERVER-61, SERVER-62 | T-SERVER-18 | |
+| Background pre-warming of parked intermediate spaces starves live turns, retains heap after finishing, or logs row values in telemetry | SERVER-4, SERVER-35, SERVER-41, SERVER-63 | T-SERVER-18 | |
 
 ## Tests
 
@@ -539,6 +590,20 @@ relies on are taken outside the code they measure:
   over its bound is answered `busy` while another principal's compile
   runs. No session receives the diagnostics of a bundle another session
   sent.
+- **T-SERVER-18. Unified space engine, wave scheduling, and cold-chain
+  telemetry.** A browser session and a row client subscribe to and write
+  the same open space: both share one memory image, no subscription is
+  reset, and cross-space reads of the space's published head proceed while
+  a slow batch is running without waiting for the space's writer turn. One
+  upstream space $C$ has a hot diamond ($C \to \{B_1, B_2\} \to A$), two
+  parked `RuleTrigger` consumers, and 2,000 parked `DerivedExport`
+  consumers: a commit in $C$ wakes the two `RuleTrigger` spaces, opens
+  zero of the 2,000 `DerivedExport` files, and runs $A$ once after $B_1$
+  and $B_2$ run in parallel. Opening a cold 3-hop chain records wake
+  depth, delta spans, and hub catch-up time in operator metrics with zero
+  row values; switching `background_catchup` to `budgeted` refreshes a
+  shared parked hub during idle capacity without exceeding `T-SERVER-2`
+  fairness bounds and returns the hub's memory to zero on re-park.
 
 ## Interfaces to other modules
 

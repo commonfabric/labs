@@ -330,6 +330,29 @@ Checks run in four places:
   asymmetric signature verified through `@commonfabric/identity`. A keyed
   hash is called a keyed hash, and the holders of its key are named as
   trusted.
+- **LABEL-110.** A confidentiality clause or policy check that names a
+  space evaluates membership by a point lookup of `(principal, space)`
+  against that space's published role snapshot
+  ([SPACE-15](21-spaces-and-membership.md#members-and-roles), §4.9.3,
+  §18.4.5), memoized under LABEL-5 and LABEL-63 with `(space, policy_pos,
+  grant_pos)`. A space's member list is never expanded into a disjunction
+  of per-principal atoms inside an interned or stored label, so dictionary
+  entries stay bounded at any member count and a membership change
+  invalidates clearance decisions in proportion to active viewer classes
+  without rewriting row labels.
+- **LABEL-111.** Every durable client event in `batch_log` carries an
+  asymmetric ML-DSA-65 signature verified against the session's
+  authenticated key ([CLIENT-112](09-client-and-rendering.md)), or belongs
+  to a micro-frame chain sealed by one (CLIENT-115). An unsealed
+  micro-frame carries a 16-byte session keyed hash (CONN-26), which is a
+  transport authenticator between client and server (LABEL-79) and never
+  evidence of a gesture (LABEL-25). While unsealed, a micro-frame is
+  refused for any `TrustedActionWrite` (LABEL-103), any gesture release of
+  a pattern reference (LABEL-94), any change to the monotone plane
+  (LABEL-51), any `outbox` effect, and any cross-space write or published
+  head (XSPACE-12), and its writes pass the kernel's confidentiality and
+  integrity checks before entering the speculative live root (STORE-88) or
+  any provisional delta (VIEW-93).
 
 ### Labels inside a function
 
@@ -776,6 +799,8 @@ requirements are changed to say so when this engine implements D13.
 | A refusal says only that a write was refused, so its author cannot find the read that caused it, or it names the cause to a caller who may not read it | LABEL-88, LABEL-33 | T-LABEL-28 | B-172 |
 | An integrity floor is checked once for a write site, and a row whose values came from an unverified source passes with the rest | LABEL-22 | T-LABEL-9 | D-019 |
 | A bookmark, a draft, or a per-row flag on a confidential row is refused, or is kept readable after its owner loses access to the row | DATA-67 | T-DATA-21 | D-018 |
+| A space's member list is expanded into per-principal atoms in row labels, so label size grows with members and a membership change re-interns labels across the relation | LABEL-110 | T-LABEL-43 | |
+| An unsealed micro-frame's keyed hash is accepted for a reviewed write, a grant, an outbox request, or a cross-space export before an ML-DSA-65 batch signature seals it | LABEL-79, LABEL-111 | T-LABEL-43 | |
 
 ## Tests
 
@@ -1022,6 +1047,16 @@ requirements are changed to say so when this engine implements D13.
 - **T-LABEL-37. Ingest origins.** Check channel, URL, pinned fetch and tool
   receipts against the admitted bytes and audience. Refuse malformed
   origins and unauthenticated claims. A URL receipt cannot satisfy a pin.
+- **T-LABEL-43. Point space membership and speculative micro-frame bounds.**
+  A space with 10,000 members stores rows labeled with the space. The
+  serialized size of the stored label class is equal at 2 members and at
+  10,000 members, and revoking one reader invalidates that reader's access
+  in a local view and across a two-hop cross-space derived view without
+  adding or rewriting any row label identifier. An unsealed micro-frame
+  sent to a `TrustedActionWrite` handler, a pattern-reference release under
+  LABEL-94, a `~space` membership verb, a handler that enqueues an outbox
+  entry, or a handler whose flow fails a confidentiality or integrity check
+  is refused before entering the live root.
 
 ## Interfaces to other modules
 
@@ -1144,6 +1179,7 @@ correspondence procedure, which is where its text and its proof belong.
 | What a guest frame's label starts from, and who is looking | A frame's label is empty when the frame is made and grows with each thing delivered. The handle of the viewer's own principal adds nothing to it. The frame's label is the label of each argument a guest sends and of each presence value it publishes (LABEL-107). |
 | Following a link | A link's URL leaves by a release that the label kernel decides under a release ceiling, by the integrity of where the URL came from. No surface of the host reviews it, `mailto` and `tel` follow the same rule, and nothing is opened with no gesture (LABEL-109). |
 | The acting principal of a firing that a person's write caused | A rule that issues an event once runs as its writer: the firing has the acting principal of the event whose commit caused it, is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). |
+| Point space membership in labels, and zero-round-trip signed interactions with speculative burst overlays | Space membership in labels is checked by point lookup against published space roles (LABEL-110, §4.9.3, §18.4.5). Discrete events and reviewed gestures sign the session anchor with no pre-flight server nonce, recomputing current-value disclosure digests at commit (CLIENT-65, CLIENT-72), and burst micro-frames reflect only non-reviewed, side-effect-free checked overlays that revert if unsealed by their deadline (LABEL-111, CLIENT-113 to CLIENT-116). |
 
 ### Parked
 
@@ -1193,7 +1229,7 @@ proposed.
 | A role that admits a write without a read | [SPACE-10](21-spaces-and-membership.md#members-and-roles) and [SHARE-14 to SHARE-16](23-sharing-and-invitations.md#sending-without-reading) add `sender` below the three capabilities of §4.9.3, and bound the label of what a sender writes. Behind `sender_role`. |
 | A principal's role where `everyone` has an entry | SPACE-11 takes the greater of the principal's own entry and the `everyone` entry. §4.9.3 says the entry applies to every principal and not how the two combine. |
 | Several owners, the last owner, and no owner by configuration | SPACE-12 to SPACE-14 make owners equal, refuse a change that leaves none, and give no role to a service principal or to the key that names a space. §4.9.3 gives the owner capability to service principals without defining them. |
-| Evidence for a verb with no template | [SPACE-25](21-spaces-and-membership.md#the-space-instance) defines evidence for the reviewed verbs of the space instance as a signature over the verb, its arguments, and a nonce, and counts the command line's prompt on a terminal as a surface. §6 defines a reviewed surface as a rendered tree with a disclosure set, and has no surface for an act that no pattern draws. Whether a terminal's prompt gives the assurance a policy asks for is not stated. The record states the kind of surface, so a policy can refuse `terminal`. |
+| Evidence for a verb with no template | [SPACE-25](21-spaces-and-membership.md#the-space-instance) defines evidence for the reviewed verbs of the space instance as a zero-round-trip signature over the session anchor, the space, the verb, its arguments, the client event identifier, the chain sequence, the time, and the surface, and counts the command line's prompt on a terminal as a surface. §6 defines a reviewed surface as a rendered tree with a disclosure set, and has no surface for an act that no pattern draws. Whether a terminal's prompt gives the assurance a policy asks for is not stated. The record states the kind of surface, so a policy can refuse `terminal`. |
 | Adding a member as a release | [SPACE-18](21-spaces-and-membership.md#the-space-instance) admits a `grant` only with a gesture that showed what the member will read, and treats a grant to `everyone` the same way. §3.6.5 says a new member reads existing data, and §5.3.1 says a wider audience is a new release judgment. |
 | Removing a member | SPACE-15 applies a removal at the next check and rewrites no label. Not stated in the specification. |
 | The surface a trusted-action write names | LANG-121 and LABEL-103 name the handler and no surface: the surface is any endorsed template of the handler's own plan that binds the handler, and the action is that binding. §8.15.9 has a contract that names the trusted surface and the action. |

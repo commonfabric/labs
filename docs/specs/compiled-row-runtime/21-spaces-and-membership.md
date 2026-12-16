@@ -239,28 +239,32 @@ struct MembershipChange {
   ([SHARE-9](23-sharing-and-invitations.md#redemption)) is the one other
   way an entry is added.
 - **SPACE-25.** The space instance has no template, so evidence for one of
-  its reviewed verbs is not the evidence of
-  [CLIENT-65](09-client-and-rendering.md#trusted-actions). The client sends
-  `review` with the space and the verb, and the server returns `nonce` with
-  a nonce and the time it lapses, and records with the nonce the space, the
-  verb, and the session's principal. The evidence is a signature by the
-  session's signing key over the space, the verb's permanent identifier, the
+  its reviewed verbs is not the template evidence of
+  [CLIENT-65](09-client-and-rendering.md#trusted-actions).
+  The evidence is a zero-round-trip signature (`"cf-space-gesture-v2\0"`)
+  by the session's signing key, referencing the session's key slot
+  ([CONN-26](17-connection-and-compatibility.md#opening-a-session)), over
+  the session anchor, the space, the verb's permanent identifier, the
   digest of the event's arguments in the encoding of the `abi` crate, the
-  nonce, the time of the gesture, and the kind of surface that showed the
-  arguments: `shell` or `terminal`. The server verifies each covered field
-  against the nonce's record and the event that carries the evidence, builds
-  none of it (LABEL-25), and consumes the nonce in the transaction that
-  commits ([CLIENT-69](09-client-and-rendering.md#trusted-actions)). A
-  client produces this evidence only on a surface of its own that showed the
-  person every argument, and what the verb's requirement adds, and on which
-  the person then acted: the shell's surface outside every pattern's
+  client event identifier, the chain sequence and previous chain head, the
+  time of the gesture, and the kind of surface that showed the arguments:
+  `shell` or `terminal`. No pre-flight `review` or `nonce` message is sent.
+  The server verifies each covered field against the session's
+  authenticated key, its `session_anchor`, and the event that carries the
+  evidence, builds none of it (LABEL-25), and consumes the gesture digest
+  in the transaction that commits
+  ([CLIENT-69](09-client-and-rendering.md#trusted-actions)).
+  A client produces this evidence only on a surface of its own that showed
+  the person every argument, and what the verb's requirement adds, and on
+  which the person then acted: the shell's surface outside every pattern's
   elements (CLIENT-73), or the command line's prompt on a terminal. The
-  command line produces none when its input is not a terminal. A nonce is
-  sent only to a session whose principal's role admits the verb, and a nonce
-  that has lapsed is removed. A session with an `acts-for` link is sent no
-  nonce ([IDENT-15](22-identity-and-delegation.md#acting-for-a-principal)).
-  The record of SPACE-20 holds the kind of surface, and this holds for every
-  reviewed verb the space instance has, in this module and in others.
+  command line produces none when its input is not a terminal. Evidence
+  presented by a principal whose role does not admit the verb, or on a
+  session with an `acts-for` link
+  ([IDENT-15](22-identity-and-delegation.md#acting-for-a-principal)), is
+  refused. The record of SPACE-20 holds the kind of surface, and this holds
+  for every reviewed verb the space instance has, in this module and in
+  others.
 - **SPACE-19.** `leave` is admitted from any principal that has an entry
   of its own, with no evidence. It removes that entry and leaves the
   `everyone` entry as it is, so a principal that leaves a space that
@@ -271,10 +275,10 @@ struct MembershipChange {
   evidence. The record is part of the monotone plane. A redelivered event
   records nothing a second time
   ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)). The
-  relation, this record, a consumed nonce, an invitation, and a redemption
-  are rows of the space's file, written in that transaction. No part of a
-  space's state is kept in a file beside it, apart from the restore journal
-  that the directory keeps ([SERVER-48](11-server-host.md)).
+  relation, this record, a consumed gesture digest, an invitation, and a
+  redemption are rows of the space's file, written in that transaction. No
+  part of a space's state is kept in a file beside it, apart from the
+  restore journal that the directory keeps ([SERVER-48](11-server-host.md)).
 - **SPACE-21.** A stored plan writes nothing of the member relation and
   reads four things of it. A policy names the space, and a declared
   policy tests the acting principal's own role. A verb declares the
@@ -407,12 +411,13 @@ struct MembershipChange {
 - **T-SPACE-12. Evidence for a verb with no template.** For `grant`,
   `revoke`, `delete`, `invite`, and `recover`, an event whose evidence
   was signed over other arguments, over another verb, over another
-  space, with a nonce issued to another principal, with a lapsed nonce,
-  or by a key that is not the session's signing key is refused, and each
-  is refused again after a restart. A `grant` confirmed at the command
-  line's prompt commits, and its record states `terminal`. The command
-  line run with its input closed sends no event. A session with an
-  `acts-for` link is sent no nonce.
+  space, under another session's anchor, outside the retry window,
+  replayed under a second client event identifier, or signed by a key that
+  is not the session's signing key is refused, and each is refused again
+  after a restart. A `grant` confirmed at the command line's prompt
+  commits in one message with zero pre-flight round trips, and its record
+  states `terminal`. The command line run with its input closed sends no
+  event. Evidence sent on a session with an `acts-for` link is refused.
 - **T-SPACE-13. The member list.** A reader subscribes to `members` and
   is sent every entry with its subject and its role, the `everyone` entry
   and an entry with the `sender` role included. A principal whose role is

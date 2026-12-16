@@ -190,6 +190,9 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | F35 | Transactions of 100 and of 1,000 of F34's rows, one after another, each with one sync, and each sent as one request on a local socket by a client process that waits for the response before it sends the next. It is reported as rows and bytes of text a second over the whole store, over its first tenth, and over its last tenth. |
   | F36 | Opening the file of F30 in a process that has not read it, and reading F30's window |
   | F37 | The resident memory of a process that holds F30's window, F31's window, and F32's window open and reads each again after each of 1,000 writes of F34, with a page cache of 64 MiB, less the resident memory of the same process on an empty file. And the size of the file as a multiple of the bytes of text it holds. Each is one figure at each size, read from outside the process, and not a series of samples. |
+  | F38 | Verifying one ML-DSA-65 signature over a 256-byte message against an already-decoded public key in memory, and hashing five 32-byte disclosed bindings with SHA-256 |
+  | F39 | Checking one 16-byte keyed hash over a 128-byte frame and updating one row in a persistent 256-row column chunk in memory, with no SQLite call and no sync |
+  | F40 | Swapping an atomic `Arc` snapshot head and running a two-rank diamond wave ($C \to \{B_1, B_2\} \to A$) across space worker threads, where each rank reads the upstream snapshot array in memory and updates one derived slot |
 
 - **The floor of each target.** Every row of the target tables has a floor
   or a sum of floors (TGT-18). The results script prints the sum beside
@@ -203,8 +206,18 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | Shared edit, local feedback | F5 in the WebAssembly build + F15 |
   | Shared edit, durable confirmation | F16 + F5 + F6 |
   | Shared edit, convergence | F16 + F5 + F6 + F15c. F15c is F15 taken in three browsers at once: one fan-out, timed to the last browser's completion, for each sample. The three browsers draw at the same time, so their work is not summed. The summed work is reported beside it. |
+  | Reviewed action, durable confirmation | F16 + F38 + F5 + F6 |
+  | Reviewed action, second viewer | F16 + F38 + F5 + F6 + F15 |
+  | High-frequency burst edit, pending reflection | F16 + F39 + F15 |
+  | High-frequency burst edit, pending reflection on loopback | F39 + F28 |
+  | Unsealed burst edit, revert on a second viewer | Half of F16 + F39 + F15 |
   | One event | F5 |
   | One event through the durable commit | F5 + F6 |
+  | One signed event or reviewed gesture | F38 + F5 |
+  | One signed event or reviewed gesture through the durable commit | F38 + F5 + F6 |
+  | One high-frequency micro-frame | F39 |
+  | A batch seal of 32 micro-frames | F38 + F26 + F6 |
+  | Revert of an unsealed micro-frame chain | F39 |
   | A burst of 100 concurrent events | 100 × F5 + F7 |
   | A two-hop join or walk over 2,000 rows | F3 within one set of arrays |
   | The CFC check of 800 reads and 200 writes | F4 |
@@ -214,8 +227,14 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | A parked view brought up to date with 50 changes | F12 |
   | A cold view read once over 1,000 rows | F2 over 1,000 rows |
   | Waking a space parked on disk | F9 for one file + F1 in SQLite |
+  | Read a mounted wish or foreign instance export whose published revision has not changed | F11 |
   | A join across two spaces | F3 across two sets of arrays |
+  | Hot one-hop derived propagation | F5 |
+  | Hot three-hop diamond propagation ($C \to \{B_1, B_2\} \to A$) | F40 |
+  | Hot fan-out from one producer commit to 100 open consumer spaces | F13 |
+  | Cross-space membership revocation across two derived hops | F4 + F40 |
   | A rule fired across spaces, through both commits | 2 × F5 + F8 |
+  | Cold three-hop chain wake and incremental catch-up | F9 for 3 files in parallel + F12 |
   | A summary from 100 spaces in parallel | F13 |
   | The same with all 100 spaces parked | F9 for 100 files |
   | A read from a mirror under a current lease | F1 in memory |
@@ -251,6 +270,7 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | A bulk write of rows with their text | F35 |
   | The memory the server holds for the large store, and the size of its files | F37 |
   | What one event of a bulk write carries, one text value, and a bound that a request reaches | None. Each is a bound on a size or a count, TGT-18 gives such a target no floor, and T-TGT-14 asserts each. |
+  | Wire overhead of a micro-frame, wire bytes of a key-indexed ML-DSA-65 signature, memory per additional viewer class, and zero wakes of parked derived-export spaces | None. Each is a bound on a size or a count, TGT-18 gives such a target no floor, and T-TGT-15 asserts each. |
 
 - **Search floors at many classes.** F18 is also taken with its readable
   rows in 1,000 classes of 100 rows each, and F19, F20, and F23 with their

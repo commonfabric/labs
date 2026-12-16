@@ -24,6 +24,11 @@ percentile.
 | Shared edit, local feedback | The author's gesture, to the author's own screen | One frame | 50 ms |
 | Shared edit, durable confirmation | The author's gesture, to the author holding the durable outcome | 100 ms | 200 ms |
 | Shared edit, convergence | The author's gesture, to all three viewers showing the result | 150 ms | 300 ms |
+| Reviewed action, durable confirmation | The author's gesture on a `TrustedActionWrite` control, with wishes, links, file references, and member instances active, to the author holding the durable outcome | 75 ms | 140 ms |
+| Reviewed action, second viewer | The author's gesture on that reviewed control, to a second viewer seeing the committed result | 85 ms | 160 ms |
+| High-frequency burst edit, pending reflection | An edit during a typing or slider burst, to a second viewer's screen showing the pending change | 65 ms | 110 ms |
+| High-frequency burst edit, pending reflection on loopback | The same, with no injected network delay | 12 ms | 25 ms |
+| Unsealed burst edit, revert on a second viewer | Expiry of the seal deadline on the server, to a second viewer's screen returning to confirmed state | 35 ms | 65 ms |
 
 What a first screen is: a Home shows the correct profile and selectable rooms,
 and a room shows the latest messages in order, with author badges and a
@@ -63,6 +68,11 @@ Within one space:
 | --- | --- | --- |
 | One event: its handler, its CFC check, and one incremental derivation step | 0.2 ms | 0.8 ms |
 | The same, through the durable commit | 1.5 ms | 4.0 ms |
+| One signed event or reviewed gesture: ML-DSA-65 verification, disclosure-set recomputation, handler, CFC check, and one incremental derivation step | 0.25 ms | 0.8 ms |
+| The same signed event or reviewed gesture, through the durable commit | 1.5 ms | 4.0 ms |
+| One high-frequency micro-frame: keyed-hash check, handler, CFC check, speculative `live_root` update, and provisional delta queued | 0.15 ms | 0.5 ms |
+| A batch seal of 32 micro-frames: one ML-DSA-65 verification, coalesced row write, and one durable commit | 1.8 ms | 4.5 ms |
+| Revert of an unsealed micro-frame chain at its seal deadline, with revert deltas queued | 0.10 ms | 0.40 ms |
 | A burst of 100 concurrent events aimed at one pattern, until all are durably settled, with no commit rolled back for a conflict | 25 ms | 60 ms |
 | A two-hop join or walk over 2,000 rows, with no state kept for it | 0.4 ms | 1.0 ms |
 | The CFC check of a commit with 800 reads and 200 writes | 0.1 ms | 0.3 ms |
@@ -82,8 +92,14 @@ Across spaces on one server:
 
 | Operation | Median | p95 |
 | --- | --- | --- |
+| Read a mounted wish or foreign instance export whose published revision has not changed | 0.02 ms | 0.08 ms |
 | A join across two spaces, or following a statement into another space | 0.3 ms | 1.0 ms |
+| Hot one-hop derived propagation from a durable commit in one space to a consumer space's published head and subscriber delta queued | 0.35 ms | 1.0 ms |
+| Hot three-hop diamond propagation ($C \to \{B_1, B_2\} \to A$) at 10,000 rows per space, evaluating $A$ once while 10,000 parked consumers stay asleep | 0.80 ms | 2.2 ms |
+| Hot fan-out from one producer commit to 100 open consumer spaces in parallel, while 10,000 parked consumers stay asleep | 3.0 ms | 8.0 ms |
+| Cross-space membership revocation in a 10,000-member space, propagated across two derived hops to subscriber removal deltas queued | 0.50 ms | 1.5 ms |
 | A rule in one space fired by a commit in another, through both durable commits | 3.0 ms | 8.0 ms |
+| Cold three-hop chain wake and incremental catch-up ($C \to B \to A$ parked on solid-state storage, 50 relevant changes among 10,000 commits in $C$) | 22 ms | 50 ms |
 | Read a summary and its labels from 100 spaces in parallel | 5 ms | 15 ms |
 | The same when all 100 spaces start parked on local solid-state storage | 40 ms | 100 ms |
 
@@ -220,7 +236,11 @@ holds each bound that is a time.
 | The memory the server holds for the space while one session subscribes to the list of conversations and to one conversation | 200 MB |
 | The size of the space's files, as a multiple of the bytes of text the space holds | 3. A design may take up to 5 where the record states the time the larger size buys. |
 | One text value | At least 1 MiB |
-| A bound of the server that a request reaches | The request is refused with the bound's name and its value, and the space answers the next request ([Invocation and outcomes](20-invocation-and-outcomes.md#what-an-outcome-holds)) |
+| Wire overhead of one high-frequency micro-frame (header, target, sequence, and 16-byte authenticator, apart from the delta payload) | At most 48 bytes |
+| Wire bytes of one key-indexed ML-DSA-65 interaction signature (slot, framing, and 3,309-byte signature, with no repeated public key) | At most 3,328 bytes |
+| Server memory per additional active viewer class on an open 10,000-row space, beyond its own user-partition rows | At most 64 KiB |
+| Parked spaces woken by an upstream commit when none of them holds a rule-trigger edge on the source | 0 wakes, 0 pages read, and 0 bytes written |
+| A bound of the server that a request reaches | The request is refused with the bound's name and its value, and the space returns the next request's result ([Invocation and outcomes](20-invocation-and-outcomes.md#what-an-outcome-holds)) |
 
 Conditions:
 
@@ -574,6 +594,9 @@ same way a latency is.
 | Any request | A bounded number of entries into the core, never one per row |
 | A read across servers | The number of sequential round trips stated in the plan's interface |
 | A relation with no consumer and no rule | Nothing per write beyond the row |
+| A reviewed action or discrete signed event | One message from client to server, zero pre-flight round trips, one ML-DSA-65 verification, and disclosure recomputation reading only the action's declared `discloses` bindings |
+| A burst of up to 32 micro-frames sealed by one batch signature | Zero syncs during the unsealed micro-frames, one ML-DSA-65 verification, one database transaction, and one sync at the seal |
+| A hot multi-hop wave across a DAG of open spaces | At most one evaluation turn per dirty open space in the wave, and zero opens of parked spaces that hold only derived-export edges |
 | The first response of a cold open | Bytes on the wire within the budget that [Client and rendering](09-client-and-rendering.md) states |
 
 - **TGT-21.** Each count is the same at 100, 1,000, and 10,000 rows of
@@ -674,6 +697,8 @@ separately.
 | A per-row call across the boundary of the core dominates a read | The count for "any request", TGT-35 | T-TGT-3 | C-046, A-012, A-020 |
 | The decision to go on depends on how much indexed storage explains, and no measurement isolates it | TGT-41 | T-TGT-13 | D-012 |
 | A figure from a laptop whose sync reaches stable media is reported as not durable | Reference hardware | T-TGT-13 | D-027 |
+| A pattern with wishes, links, blobs, membership, or reviewed actions falls off the incremental engine onto a full-relation scan, or adds a pre-flight nonce round trip | D50, D52, counts for reviewed actions and waves | T-TGT-15 | |
+| An upstream commit wakes thousands of parked spaces that hold no rule trigger, or evaluates a diamond consumer twice in one wave | D51, counts for a hot multi-hop wave | T-TGT-15 | |
 
 ## Tests
 
@@ -732,7 +757,18 @@ separately.
   reads back one text value of 1 MiB, and fails when any of them is
   refused. It sends a request past a bound, and fails when the refusal
   lacks the bound's name or its value, or when the next request is not
-  answered.
+  returned.
+- **T-TGT-15. Signed interactions, speculative bursts, and multi-hop waves.**
+  A reviewed action on a pattern that uses a wish, an outside link, a file
+  reference, a member instance, and `TrustedActionWrite` is run at 100,
+  1,000, and 10,000 rows: the transport counts one client message and zero
+  pre-flight round trips, and rows read at commit do not grow with the
+  relation. A burst of 32 micro-frames followed by one seal performs zero
+  syncs before the seal and one ML-DSA-65 verification and one sync at the
+  seal, and its wire overhead per micro-frame and per indexed signature
+  holds the bounds table. In a hot diamond ($C \to \{B_1, B_2\} \to A$)
+  with 1,000 parked derived-export consumers also bound to $C$, a commit in
+  $C$ evaluates $A$ once and opens zero parked files.
 
 ## Open questions
 

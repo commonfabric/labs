@@ -43,7 +43,7 @@ success the sender may not observe, and retrieval.
   | Created time | The client | Used for the refusal of STORE-17 and for nothing else |
 | Plan | The client | The hash of the plan the client formed the event against. Used to decide `plan-changed` (CALL-8) and for nothing else |
   | Dependencies, session-scope values | A predicting client | As CLIENT-44 and CLIENT-53 define |
-  | Evidence | The shell | Gesture evidence for a trusted action (CLIENT-65) |
+  | Key slot, chain sequence, previous chain head, and signature | The client or the shell | The session's key-indexed ML-DSA-65 interaction signature (CLIENT-112), or signed gesture evidence where the action is trusted (CLIENT-65, SPACE-25) |
   | Request identifier | The client | Carried to the outcome and the deltas for tracing (SERVER-10). It identifies nothing durable. |
 
 - **CALL-3.** Nothing in an invocation sets the context a handler sees
@@ -126,10 +126,14 @@ A client holds an event in one of these states:
 | Unknowable | The event is uncertain and the retry window has passed | Reports that it cannot tell whether the action took effect, and reads the state the action would have changed |
 
 - **CALL-10.** A client that may need to find an outcome after its process
-  ends keeps the client event identifier, the target, and the bytes of the
-  message until the event is settled or rejected. A client that sends an
-  action again under a new identifier has asked for the action twice
-  (STORE-16), and no rule of the server protects it from that.
+  ends keeps the client event identifier, the target, the created time,
+  and the arguments (or the signed message bytes on the same session; on a
+  new session, ordinary events re-sign under the new `session_anchor` with
+  the same identifier and created time, while uncertain reviewed gestures
+  query `outcome` first, CLIENT-112) until the event is settled or
+  rejected. A client that sends an action again under a new identifier has
+  asked for the action twice (STORE-16), and no rule of the server
+  protects it from that.
 
 ### What an outcome holds
 
@@ -207,6 +211,7 @@ enum Shown<T> { Value(T), Withheld }
   | `hops` | The hop count of an event produced by a rule or by another space exceeds the hop bound (SERVER-27) |
   | `call-depth` | A run's calls would nest deeper than a run's calls may ([CORE-73](04-core-execution.md#fuel)) |
   | `value-depth` | A value's records and arrays would nest deeper than a value's may (CORE-72) |
+  | `unsealed-chain` | A session's unsealed `micro` chain would exceed `max_unsealed_frames` or `max_unsealed_bytes` ([CLIENT-115](09-client-and-rendering.md)) before a seal arrives |
 - **CALL-30.** Each bound of CALL-29 is a constant of the deployment, and
   `welcome` states the two a client sizes an event by, the largest event
   and the largest value
@@ -380,10 +385,12 @@ dialog, so a response handled twice sends the same event.
 **A reviewed action.** The agent's tool call is stored as a proposal
 (EFFECT-45). A person confirms it on a trusted surface.
 
-1. The shell asks for a nonce, draws the surface, and signs the evidence
-   (CLIENT-65).
-2. The shell sends `event` with the evidence. The commit consumes the
-   nonce (CLIENT-69) and records the outcome in one transaction.
+1. The shell draws the surface from confirmed rows and signs the
+   zero-round-trip gesture evidence over the session anchor and the
+   disclosed values (CLIENT-65).
+2. The shell sends `event` with the evidence. The commit verifies the
+   signature, recomputes the disclosure digest, consumes the gesture digest
+   (CLIENT-69), and records the outcome in one transaction.
 3. If the response is lost, the shell sends the same message again. The
    server returns the recorded outcome and consumes nothing a second
    time. A new gesture is needed only for a new action.
@@ -488,9 +495,9 @@ identifier and the step, and it keeps no journal.
   starter disconnects and ends when `stop` is called from another session
   of the same principal.
 - **T-CALL-11. A reviewed action sent twice.** Evidence for one gesture is
-  sent, the response is dropped, and the same message is sent again. One
-  nonce is consumed, the handler ran once, and both sendings end with the
-  same outcome.
+  sent, the response is dropped, and the same message is sent again. The
+  gesture digest is consumed once, the handler ran once, and both sendings
+  end with the same outcome.
 - **T-CALL-12. References in arguments.** An address in a reference
   position of an event type is resolved and the handler receives the
   reference. The same text in a string position is a string, and no row

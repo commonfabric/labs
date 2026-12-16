@@ -144,8 +144,8 @@ same time.
 - **Rules.** Every message gains its kind, its length, and a list of
   tagged fields before any other package adds a message. No code path
   that decides compatibility reads a build identifier.
-- **Tests.** T-CONN-2 to T-CONN-7, T-CONN-11, T-CONN-12, T-CONN-14. T-CONN-13
-  with C.19.
+- **Tests.** T-CONN-2 to T-CONN-7, T-CONN-11, T-CONN-12, T-CONN-14,
+  T-CONN-16. T-CONN-13 with C.19.
 
 ### C.3 Builds and assets
 

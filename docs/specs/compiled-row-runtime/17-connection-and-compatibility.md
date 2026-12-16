@@ -158,7 +158,10 @@ after `open`, and the server reads them only after it has sent `welcome`.
   [CALL-30](20-invocation-and-outcomes.md#what-an-outcome-holds), the
   largest window, the rates of
   [SERVER-24](11-server-host.md#the-sequencers-queue), and the bounds on
-  presence of [SERVER-59](11-server-host.md#presence)), a keyed token for
+  presence of [SERVER-59](11-server-host.md#presence) and on unsealed
+  micro-frame chains of [CLIENT-115 and CLIENT-116](09-client-and-rendering.md)),
+  the session's key slot and transport key material for zero-round-trip
+  signed interactions (CONN-26), a keyed token for
   requests outside the socket (CONN-13), and a signature by the
   deployment's key over the client's nonce and the session's principal.
   A client that holds the deployment's identity verifies the signature
@@ -195,6 +198,21 @@ after `open`, and the server reads them only after it has sent `welcome`.
   the session does ([CLIENT-64](09-client-and-rendering.md)). The server
   serves nothing that depends on a space or a principal to a request
   without one.
+- **CONN-26.** From the handshake's server identity, challenge nonce,
+  client nonce, and authenticated ML-DSA-65 signing key (CONN-8, CONN-9),
+  client and server derive the 32-byte `session_anchor`
+  (`SHA256("cf-session-v2\0" || server_did || challenge_nonce ||
+  client_nonce || signing_key_bytes)`) that every discrete event signature,
+  gesture signature, and batch-seal signature binds to this session
+  ([CLIENT-65, CLIENT-112, CLIENT-115](09-client-and-rendering.md)).
+  `welcome` assigns the session a 16-bit `session_slot` indexing its
+  authenticated public key on the connection so event frames omit the
+  1,952-byte public key, supplies a 32-byte per-session transport key for
+  16-byte `micro` frame keyed hashes (CLIENT-113, LABEL-79), and states
+  `max_unsealed_frames`, `max_unsealed_bytes`, and `seal_deadline_ms`
+  (CLIENT-115, CLIENT-116). A renewal (CONN-14) keeps `session_anchor` and
+  `session_slot`, and a new session on a reconnect derives a fresh
+  `session_anchor`.
 
 ```rust
 // Shown for illustration only.
@@ -213,10 +231,12 @@ struct Open {
 
 struct Welcome {
     principal: PrincipalId,
+    session_slot: u16,
     expires: u64,
     renewal_nonce: [u8; 16],
     retry_window_ms: u64,
     limits: Limits,
+    micro_mac_key: [u8; 32],
     token: Vec<u8>,
     server_signature: Signature,
 }
@@ -344,6 +364,7 @@ struct Welcome {
 | A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
+| An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
 
 ## Tests
 
@@ -443,6 +464,14 @@ struct Welcome {
   the shared wire protocol on their own. Neither depends directly or
   transitively on the server, executor, compiler or SQLite. The command
   line links source preparation separately.
+- **T-CONN-16. Session anchor, key slots, and micro-frame transport keys.**
+  Two sessions opened on one connection (CONN-24), and a third opened after
+  a reconnect, derive distinct `session_anchor` values, `session_slot`
+  assignments, and `micro_mac_key` secrets. An event or batch seal signed
+  under the first session's anchor is refused on the second and on the
+  reconnected session, a `renew` keeps the first session's `session_anchor`
+  and `session_slot` valid, and a `micro` frame authenticated with another
+  session's `micro_mac_key` is refused.
 
 ## Interfaces to other modules
 

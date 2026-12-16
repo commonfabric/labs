@@ -344,6 +344,7 @@ declares one only where the author asks.
   | The policy position and the grant position, when access decides which rows appear | LABEL-5, LABEL-52 |
   | The time bucket, when the view reads the date or the time | A view can change with no write |
   | The next expiry among the rows read | A row stops being readable at its expiry (LABEL-4) |
+  | The published revision of each wished export or mounted foreign handle the view reads | [Across spaces and servers](12-across-spaces-and-servers.md) |
   | The position of each mirror of another space the view reads | [Across spaces and servers](12-across-spaces-and-servers.md) |
 
 - **VIEW-32.** The plan verifier checks that the declared set covers every
@@ -509,6 +510,42 @@ read or return a short page.
 - **VIEW-54.** The ceiling of a display is checked when a delta is released
   to it (LABEL-8). It is not part of a viewer class, so the number of
   classes does not grow with the number of connected displays.
+- **VIEW-91.** One incremental execution engine serves every plan and every
+  client kind in an open space (D50). Verified plan code is shared per
+  lineage, while instance bindings (`~root`, child instances, and dynamic
+  instances alike) load on first demand from `instances` and `bindings` and
+  stay maintained in memory. Space-partition rows and their keyed indexes
+  live once in the space's memory image (STORE-41); each active viewer
+  class layers only its user-partition bindings, `Home` wish bindings, and
+  window cursors over that shared base, accounted against the space's
+  memory budget (STORE-84) rather than capped by a fixed slot count. Views
+  that read wishes, foreign handles, links, titles, file references, space
+  membership, or reviewed actions stay maintained in this one engine and
+  never park their caches when an upstream wish revision is unchanged
+  (VIEW-34) or fall back to scanning a relation.
+- **VIEW-92.** Foreign instance and row handles stored in loaded rows are
+  tracked by an incremental reference-count table updated as rows enter,
+  change, or leave, and never by scanning a relation to discover handles.
+  Release checks for inside links, outside links, and titles
+  ([CLIENT-109 to CLIENT-111](09-client-and-rendering.md#links-and-the-title),
+  [LABEL-109](08-labels-and-policy.md#observations)) run incrementally over
+  only the rows entering or changing in a window delta, while engine
+  clients continue to receive the cleared base rows of the window for local
+  prediction.
+- **VIEW-93.** When a space's speculative live root differs from its
+  durable root (STORE-88), maintained subscriptions compute deltas from the
+  live root and release them on the frame tick of LABEL-54 marked
+  `provisional`, after passing the same per-viewer-class clearance and
+  display-ceiling checks as confirmed deltas (VIEW-49, VIEW-54). No
+  session slot or connection identifier of the writer is sent in a
+  `provisional` delta, and a write withheld from a viewer emits zero bytes
+  to that viewer (LABEL-35). When the chain seals (STORE-89), a `sealed`
+  mark promotes those changes into confirmed state without resending
+  unchanged row bytes; when the chain expires or its session ends without
+  sealing, a `reverted` delta returns each affected subscription to the
+  durable root's output. Rules (VIEW-63) and durable derived relations
+  (VIEW-20) evaluate against the durable root only and never fire on
+  provisional overlays.
 
 ### Incremental forms
 
@@ -761,6 +798,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A one-shot read is said to write nothing durable, and a `skip` read owes a durable audit record | VIEW-10 | T-VIEW-22 | D-008 |
 | A window led by confidentiality alone walks rows whose existence is withheld, a mixed-class ranking reads every group, a partial keeps one integrity that a removal cannot restore, and a lookup inside a filter forces a scan | VIEW-14, VIEW-30, the key of a grouped derived relation, VIEW-5 | T-STORE-24, T-VIEW-23 | D-022 |
 | A latest-state rule that counts gives different totals when the same writes arrive in one batch or in two | VIEW-64 | T-VIEW-23 | D-010 |
+| A view that reads a wish, a link, a file reference, membership, or a dynamic instance disables its demand cache or falls back to a full-relation scan, or evicts active viewer classes at a small fixed slot cap | VIEW-31, VIEW-91, VIEW-92 | T-VIEW-28 | |
+| Discovering foreign references scans every row of a loaded relation on each turn, or link projection withholds confirmed base rows from predicting clients | VIEW-92 | T-VIEW-28 | |
+| An unsealed speculative micro-frame triggers a durable rule or writes a durable derived relation before its batch signature arrives | VIEW-93, STORE-88 | T-VIEW-28 | |
 
 ## Tests
 
@@ -934,6 +974,19 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   that gives a group a new first row, the next read holds it. The window
   by a key is exported with no `map`, and a row client reads it by a
   window as rows of the collection's type (PLAN-102).
+- **T-VIEW-28. Unified incremental views and provisional deltas.** A space
+  holds 10,000 rows of a plan that binds a `Home` wish, renders an inside
+  link and an outside link, holds a `BlobRef`, reads `myRole`, and declares
+  a `TrustedActionWrite` handler, with 16 distinct viewer classes and one
+  row client subscribed at once. A one-row write while the wished export's
+  revision is unchanged reads rows proportional to the 50-row window and
+  scans no relation, every engine client receives confirmed window rows for
+  prediction, and a write from the row client updates the same maintained
+  views without dropping any browser subscription. While a session streams
+  unsealed micro-frames, subscribed views receive `provisional` deltas on
+  the frame tick, an armed rule over the edited relation fires zero times
+  until the seal arrives, and an unsealed chain whose deadline passes emits
+  a `reverted` delta that restores the durable output.
 
 ## Interfaces to other modules
 
