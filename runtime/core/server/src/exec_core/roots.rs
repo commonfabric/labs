@@ -428,6 +428,12 @@ impl Roots {
         let Some(auth) = self.sessions.get(&actor.id) else {
             return;
         };
+        if plan.reads_space_members()
+            && auth.cap().can_read()
+            && auth.live(crate::lifecycle::now()).is_ok()
+        {
+            policy.space_members = self.roles.participants(actor.principal).unwrap_or_default();
+        }
         if let Some(person) = self.reader(actor).or_else(|| {
             self.homes
                 .fallback(self.homes.get(actor.principal.0).as_deref(), auth, plan)

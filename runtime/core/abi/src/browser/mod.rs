@@ -737,6 +737,18 @@ fn literal_tag(read: &mut Reader<'_>, depth: usize, tag: u8) -> Result<Literal> 
         8 => Literal::Array {
             elements: list(read, |read| literal(read, depth + 1))?,
         },
+        9 => {
+            let fields = list(read, |read| {
+                Ok(LiteralField {
+                    field: read.u32()?,
+                    value: literal(read, depth + 1)?,
+                })
+            })?;
+            if fields.windows(2).any(|pair| pair[0].field >= pair[1].field) {
+                return Err(Error::Encoding);
+            }
+            Literal::Record { fields }
+        }
         _ => return Err(Error::Encoding),
     })
 }

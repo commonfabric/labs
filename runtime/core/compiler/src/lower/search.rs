@@ -281,20 +281,27 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn presence_type(&mut self, field: &FieldUse) -> TypeId {
+        self.room_entry_type(field, false)
+    }
+
+    pub(super) fn room_entry_type(&mut self, field: &FieldUse, numbered: bool) -> TypeId {
         let value = self.plan.relations[&field.relation].fields[&field.field]
             .ty
             .ty;
         let own = self.ty(TypeDef::Bool);
         let principal = self.ty(TypeDef::Principal);
-        self.record_type(
-            vec!["own".into(), "principal".into(), "value".into()],
-            [
-                (0, field_type(own)),
-                (1, field_type(principal)),
-                (2, field_type(value)),
-            ]
-            .into(),
-        )
+        let mut names = vec!["own".into(), "principal".into(), "value".into()];
+        let mut fields: Map<_, _> = [
+            (0, field_type(own)),
+            (1, field_type(principal)),
+            (2, field_type(value)),
+        ]
+        .into();
+        if numbered {
+            names.push("number".into());
+            fields.insert(3, field_type(self.ty(TypeDef::Number)));
+        }
+        self.record_type(names, fields)
     }
 
     pub(super) fn space_member_type(&mut self) -> TypeId {

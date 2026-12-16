@@ -708,15 +708,15 @@ impl<'a> Lower<'a, '_> {
         LabelExpr::Join { terms }
     }
 
-    pub(super) fn sink(
-        &mut self,
+    pub(super) fn write_flow(
+        &self,
         f: &Frame,
         span: Span,
         name: &str,
         value: Trace,
         policies: &RelationPolicies,
         def: Option<&FieldDef>,
-    ) -> &mut Sink {
+    ) -> Sink {
         let site = f.site();
         let ceiling = [
             policies.declared_floor,
@@ -728,6 +728,29 @@ impl<'a> Lower<'a, '_> {
         .into_iter()
         .flatten()
         .collect();
+        Sink {
+            write: true,
+            destination: Trace::new(),
+            site,
+            at: self.graph.error(&f.file, span, "D18", "unknown policy"),
+            name: format!("write to {name}"),
+            value,
+            branch: f.branch.clone(),
+            ceiling,
+            dynamic: policies.authorized_writers.is_some(),
+        }
+    }
+
+    pub(super) fn sink(
+        &mut self,
+        f: &Frame,
+        span: Span,
+        name: &str,
+        value: Trace,
+        policies: &RelationPolicies,
+        def: Option<&FieldDef>,
+    ) -> &mut Sink {
+        let site = f.site();
         self.plan.labels.insert(
             LabelTarget::SinkValue { site: site.clone() },
             self.read_label(&value),
@@ -740,17 +763,8 @@ impl<'a> Lower<'a, '_> {
             LabelTarget::SinkDestination { site: site.clone() },
             LabelExpr::Dynamic,
         );
-        self.sinks.push(Sink {
-            write: true,
-            destination: Trace::new(),
-            site: site.clone(),
-            at: self.graph.error(&f.file, span, "D18", "unknown policy"),
-            name: format!("write to {name}"),
-            value,
-            branch: f.branch.clone(),
-            ceiling,
-            dynamic: policies.authorized_writers.is_some(),
-        });
+        self.sinks
+            .push(self.write_flow(f, span, name, value, policies, def));
         self.sinks.last_mut().unwrap()
     }
 

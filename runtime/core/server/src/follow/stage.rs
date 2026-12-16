@@ -170,7 +170,12 @@ impl Material {
             let modules = manifest
                 .modules
                 .into_iter()
-                .map(|(path, h)| Some((path, String::from_utf8(source.read(h)?).ok()?)))
+                .map(|(path, h)| {
+                    Some((
+                        path.clone(),
+                        commonfabric_core_ir::bundle::source_text(&path, &source.read(h)?).ok()?,
+                    ))
+                })
                 .collect::<Option<_>>()?;
             let bundle = SourceBundle {
                 entry: manifest.entry,

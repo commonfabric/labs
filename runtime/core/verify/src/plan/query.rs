@@ -916,7 +916,11 @@ impl QueryCheck<'_, '_> {
                 };
                 require(
                     def.storage == StorageClass::Presence
-                        && fields.len() == 3
+                        && (fields.len() == 3
+                            || (fields.len() == 4
+                                && fields
+                                    .get(&3)
+                                    .is_some_and(|t| matches!(s.ty(t.ty), Ok(TypeDef::Number)))))
                         && fields
                             .get(&0)
                             .is_some_and(|t| matches!(s.ty(t.ty), Ok(TypeDef::Bool)))

@@ -91,6 +91,7 @@ pub(super) fn arguments(
                     && let Some(input) = fields.get(&field)
                     && let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize]
                     && fields.len() == 1
+                    && !matches!(*datum.value, Value::Record(_))
                 {
                     Datum::new(
                         Value::Record(PlanTable::from([(*fields.keys().next().unwrap(), datum)])),

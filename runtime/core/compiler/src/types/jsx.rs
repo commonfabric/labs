@@ -194,6 +194,17 @@ impl<'a> Checker<'a, '_> {
         let target = narrowed.or(target);
         let mut props = Fields::new();
         let mut special = Map::new();
+        if tag.eq_ignore_ascii_case("cf-iframe") {
+            return Err(c.error(open.span, "declare a guest<Contract> instead of cf-iframe"));
+        }
+        if let Some(T::Guest(files, contract)) = &target {
+            c.guest_attributes(x, contract)?;
+            c.facts.guests.insert(
+                (c.file.clone(), open.span.start),
+                (files.clone(), contract.clone()),
+            );
+            return Ok(T::View);
+        }
         if let Some(t) = target {
             if matches!(t, T::Instance(_)) {
                 if !open.attributes.is_empty() || !x.children.is_empty() {
@@ -610,4 +621,117 @@ fn attribute_type(text: &str) -> Option<Ty> {
         }
         _ => None,
     }
+}
+
+impl<'a> Checker<'a, '_> {
+    fn guest_attributes(&mut self, x: &'a JSXElement<'a>, contract: &Ty) -> Result<()> {
+        let open = &x.opening_element;
+        if !x.children.is_empty() {
+            return Err(self.error(open.span, "a guest has no children"));
+        }
+        let mut props = Map::new();
+        for (section, value) in contract.fields().unwrap() {
+            if matches!(section.as_str(), "self" | "participants") {
+                props.insert(section.clone(), (section.as_str(), &value.ty));
+                continue;
+            }
+            for (name, field) in value.ty.fields().unwrap() {
+                let key = if section == "verbs" {
+                    verb_attribute(name)
+                } else {
+                    name.clone()
+                };
+                if matches!(key.as_str(), "self" | "participants")
+                    || props.insert(key, (section.as_str(), &field.ty)).is_some()
+                {
+                    return Err(self.error(open.span, "duplicate guest attribute"));
+                }
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for item in &open.attributes {
+            let JSXAttributeItem::Attribute(a) = item else {
+                return Err(self.error(open.span, "name each guest attribute"));
+            };
+            let JSXAttributeName::Identifier(id) = &a.name else {
+                return Err(self.error(a.span, "expected a guest attribute"));
+            };
+            let key = id.name.as_str();
+            if !seen.insert(key) {
+                return Err(self.error(a.span, "duplicate guest attribute"));
+            }
+            let (section, want) = match props.remove(key) {
+                Some(pair) => pair,
+                None if matches!(key, "title" | "aria-label" | "aria-describedby") => {
+                    ("attribute", &T::String)
+                }
+                None => return Err(self.error(a.span, "unknown or duplicate guest attribute")),
+            };
+            let actual = match &a.value {
+                None if matches!(section, "self" | "participants") => continue,
+                Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                    let expr = c
+                        .expression
+                        .as_expression()
+                        .ok_or_else(|| self.error(a.span, "expected a guest binding"))?;
+                    self.expr(expr, None)?
+                }
+                Some(JSXAttributeValue::StringLiteral(l)) => {
+                    T::Literal(crate::frontend::jsx_attribute(l))
+                }
+                _ => return Err(self.error(a.span, "expected a guest binding")),
+            };
+            match section {
+                "verbs" => {
+                    let event = match &actual {
+                        T::Verb(t) | T::Writable(t) => t.as_ref(),
+                        T::Function(args, _, _)
+                            if args.is_empty() && matches!(want, T::Void | T::Undefined) =>
+                        {
+                            continue;
+                        }
+                        _ => &actual,
+                    };
+                    self.require(event, want, a.span)?;
+                    self.require(want, event, a.span)?;
+                }
+                "presence" => {
+                    self.require(&actual.present(), want, a.span)?;
+                    self.require(want, &actual.present(), a.span)?;
+                }
+                "self" | "participants" => {
+                    let profile = if section == "participants" {
+                        actual
+                            .item()
+                            .ok_or_else(|| self.error(a.span, "expected profiles"))?
+                    } else {
+                        actual
+                    };
+                    self.require(
+                        &profile,
+                        &T::record([("principal", T::Principal), ("displayName", T::String)]),
+                        a.span,
+                    )?;
+                    self.require(&profile, want, a.span)?;
+                }
+                _ => self.require(&actual, want, a.span)?,
+            }
+        }
+        if let Some(key) = props.keys().next() {
+            return Err(self.error(open.span, &format!("missing guest attribute {key}")));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn verb_attribute(name: &str) -> String {
+    let mut chars = name.chars();
+    format!(
+        "on{}{}",
+        chars
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_default(),
+        chars.as_str()
+    )
 }

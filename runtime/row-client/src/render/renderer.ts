@@ -1,5 +1,10 @@
 import { parseDid } from "@commonfabric/identity/peer";
 
+import {
+  bindGuest,
+  type GuestSession,
+  type SubmitGuest,
+} from "../guest/compiled.ts";
 import type {
   Change,
   InstanceId,
@@ -172,6 +177,8 @@ export interface RendererOptions {
     owningRow?: string;
     disclosed: Record<string, string>;
   }) => ((event: RenderEvent) => void) | undefined;
+  readonly guests?: GuestSession;
+  readonly onGuest?: SubmitGuest;
   readonly onEvent?: (event: RenderEvent) => void;
   readonly onUnavailable?: (
     change: Extract<Change, { kind: "SlotError" }>,
@@ -507,18 +514,24 @@ export class Renderer {
         }
       }
     }
+    const fileLocation = (hole: number) => {
+      let owner = this.#instance(instance);
+      while (owner && !owner.item) owner = owner.owner;
+      const row = owner ? String(owner.item!.key) : "0".repeat(64);
+      return { view, row, column: definition.holes.get(hole)!.field };
+    };
     for (const [hole, targets] of blueprint.holes) {
       holes.set(
         hole,
         targets.map(({ path, name, sink, component }) => {
           const node = atPath(fragment, path);
           const { write, dispose } = sink.kind === "BlobSource"
-            ? fileWriter(node, name, this.#options.files, () => {
-              let owner = this.#instance(instance);
-              while (owner && !owner.item) owner = owner.owner;
-              const row = owner ? String(owner.item!.key) : "0".repeat(64);
-              return { view, row, column: definition.holes.get(hole)!.field };
-            })
+            ? fileWriter(
+              node,
+              name,
+              this.#options.files,
+              () => fileLocation(hole),
+            )
             : proposed(node, name) ?? makeWriter(
               node,
               name,
@@ -537,6 +550,38 @@ export class Renderer {
         }),
       );
     }
+    for (const { path, node, index } of blueprint.guests) {
+      const element = atPath(fragment, path);
+      const { guests, onGuest } = this.#options;
+      // The first paint has no authenticated transport. Keep the frame
+      // inert until the live renderer takes ownership.
+      if (!guests || !onGuest || !(element instanceof HTMLElement)) {
+        for (const { hole } of node.bindings) {
+          if (hole !== undefined) holes.set(hole, []);
+        }
+        continue;
+      }
+      const guest = bindGuest(
+        guests,
+        element,
+        node,
+        templateKey.planHash,
+        instance,
+        index,
+        onGuest,
+        this.#options.files,
+        fileLocation,
+      );
+      cleanups.push(guest.close);
+      for (const { hole } of node.bindings) {
+        if (hole === undefined) continue;
+        holes.set(hole, [...holes.get(hole) ?? [], {
+          node: element,
+          editingValue: false,
+          write: (value) => guest.write(hole, value),
+        }]);
+      }
+    }
     const regions = blueprint.regions.map((
       { path, arms, fallback },
     ): Region => ({
@@ -554,11 +599,12 @@ export class Renderer {
       anchor: atPath(fragment, path),
     }));
     for (
-      const [bindingIndex, { path, eventType, handles, payload, review }]
+      const [bindingIndex, { path, eventType, handles, payload, review, guest }]
         of blueprint
           .events
           .entries()
     ) {
+      if (guest) continue;
       const element = atPath(fragment, path) as DomElement;
       if (
         element.localName === "cf-file" && eventType === "cf-files" &&

@@ -372,7 +372,9 @@ fn read(db: &Database, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
         let mut modules = BTreeMap::new();
         for (name, hash) in manifest.modules {
             let source = blob(db, &hash)?;
-            str::from_utf8(&source).map_err(|_| BundleError::InvalidText)?;
+            if name == manifest.entry || name.ends_with(".ts") || name.ends_with(".tsx") {
+                str::from_utf8(&source).map_err(|_| BundleError::InvalidText)?;
+            }
             modules.insert(name, source);
         }
         Some(SourceFiles {

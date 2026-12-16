@@ -393,6 +393,23 @@ export const authoringMatrix: readonly AuthoringCase[] = [
 export const plainAuthoringMatrix: readonly AuthoringCase[] = [
   ...authoringMatrix,
   {
+    exports: "guest",
+    test: admitted(
+      `
+      import type { guest } from "@commonfabric/pattern-language";
+      interface Contract { inputs: { count: number }; verbs: { add: { by: number } }; self: {} }
+      type Board = ReturnType<typeof guest<Contract>>;
+      export function probe() {
+        const props: Parameters<Board>[0] = {
+          count: 3, onAdd: (event: { by: number }) => event.by, self: true, title: "Board",
+        };
+        return props.count;
+      }
+      `,
+      3,
+    ),
+  },
+  {
     exports:
       "AllowListingSkip RequiresMemberIntegrity RequiresOwner UserRole listWithSkip requireIntegrity",
     test: admitted(

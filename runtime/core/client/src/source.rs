@@ -135,6 +135,9 @@ impl Client {
             reply["changes"] = json!(report.changes);
             reply["plan_hash"] = json!(report.plan_hash.map(hex::encode));
         }
+        if check && !options.guests.is_empty() {
+            reply["guests"] = json!(options.guests);
+        }
         let (status, diagnostics) = match result {
             SaveResult::Accepted {
                 plan_hash,

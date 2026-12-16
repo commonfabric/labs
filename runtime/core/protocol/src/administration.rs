@@ -14,6 +14,7 @@ use crate::{
 
 pub const BRANCH: u8 = 6;
 const LOCK_EDITS: u8 = 14;
+const GUESTS: u8 = 15;
 
 /// A missing destination retires the name and reserves its ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,6 +41,7 @@ pub struct Options {
     pub revision: Option<u64>,
     pub bundle_id: Option<[u8; 32]>,
     pub report: Option<Report>,
+    pub guests: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -111,6 +113,14 @@ impl Options {
             }
             fields.push((LOCK_EDITS, v.finish()));
         }
+        if !self.guests.is_empty() {
+            let mut v = Writer::payload();
+            count(&mut v, self.guests.len()).ok()?;
+            for guest in &self.guests {
+                write_string(&mut v, guest).ok()?;
+            }
+            fields.push((GUESTS, v.finish()));
+        }
         w.len(fields.len()).ok()?;
         for (tag, bytes) in fields {
             if !valid(kind, tag)
@@ -163,6 +173,14 @@ impl Options {
                 }
                 10 => out.revision = Some(u64::from_le_bytes(b.try_into().ok()?)),
                 11 => out.bundle_id = Some(b.try_into().ok()?),
+                GUESTS => {
+                    let mut v = Reader::payload(b);
+                    out.guests = list(&mut v, string).ok()?;
+                    if out.guests.is_empty() {
+                        return None;
+                    }
+                    v.finish().ok()?;
+                }
                 LOCK_EDITS => {
                     let mut v = Reader::payload(b);
                     out.edits = list(&mut v, |r| {
@@ -211,7 +229,7 @@ impl Options {
 fn valid(kind: u8, tag: u8) -> bool {
     matches!(
         (kind, tag),
-        (DESCRIBE | RESOLVE, BRANCH) | (8, 6..=9 | LOCK_EDITS) | (10, 8..=12) | (11, 10)
+        (DESCRIBE | RESOLVE, BRANCH) | (8, 6..=9 | LOCK_EDITS) | (10, 8..=12 | GUESTS) | (11, 10)
     )
 }
 

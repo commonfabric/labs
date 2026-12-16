@@ -1,11 +1,20 @@
 //! Interfaces, bindings, templates, and portable label references.
 
+mod guest;
 use super::{effects::*, query::QueryCheck, reasons::*, *};
 
 #[derive(Clone, Copy)]
 enum LabelParameters<'a> {
     Positional(usize),
     Query(&'a [Parameter]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventSource {
+    Element,
+    File,
+    Principal,
+    Guest,
 }
 
 impl Schema<'_> {
@@ -984,9 +993,10 @@ impl Schema<'_> {
                 if tag.index_key() == b"cf-principal-input" {
                     require(children.is_empty(), InvalidTemplate)?;
                 }
-                if tag.index_key() == b"cf-iframe" {
-                    require(attributes.is_empty(), InvalidTemplate)?;
-                }
+                require(
+                    !tag.index_key().eq_ignore_ascii_case(b"cf-iframe"),
+                    InvalidTemplate,
+                )?;
                 if tag.index_key() == b"cf-file" {
                     // Progress and object locations belong exclusively to the browser host.
                     for (name, attribute) in attributes {
@@ -1013,7 +1023,14 @@ impl Schema<'_> {
                             InvalidEventBinding,
                         )?;
                     }
-                    self.event_binding(template, event, row, bound, file_event, principal_input)?;
+                    let source = if file_event {
+                        EventSource::File
+                    } else if principal_input {
+                        EventSource::Principal
+                    } else {
+                        EventSource::Element
+                    };
+                    self.event_binding(template, event, row, bound, source)?;
                     if file_event {
                         require(
                             tag.index_key() == b"cf-file"
@@ -1207,6 +1224,9 @@ impl Schema<'_> {
                     InvalidTemplate,
                 )?;
             }
+            TemplateNode::Guest { frame, events } => {
+                self.guest(template, row, frame, events, bound)?
+            }
             TemplateNode::Region {
                 selector,
                 arms,
@@ -1327,8 +1347,7 @@ impl Schema<'_> {
         event: &EventBinding,
         row: TypeId,
         bound: &mut PlanKeys<HandlerId>,
-        file_event: bool,
-        principal_input: bool,
+        source: EventSource,
     ) -> Check {
         let argument = self.row(event.argument_row_type)?;
         let handler = match &event.target {
@@ -1416,14 +1435,23 @@ impl Schema<'_> {
         };
         for (&field, binding) in &event.arguments {
             let expected = self.row_field(event.argument_row_type, field)?;
-            if file_event {
+            if source == EventSource::File {
                 require(
                     !expected.optional
                         && expected.requires_integrity.is_none()
                         && self.file_list(expected.ty)?,
                     InvalidEventBinding,
                 )?;
-            } else if principal_input {
+            } else if source == EventSource::Guest
+                && matches!(self.ty(expected.ty)?, TypeDef::Principal | TypeDef::Bytes)
+            {
+                require(
+                    matches!(binding,EventArgument::Payload{name} if !name.index_key().is_empty())
+                        && !expected.optional
+                        && expected.requires_integrity.is_none(),
+                    InvalidEventBinding,
+                )?;
+            } else if source == EventSource::Principal {
                 require(
                     matches!(binding, EventArgument::Payload { name } if name.index_key() == b"value")
                         && !expected.optional
@@ -2138,7 +2166,7 @@ fn allowed_tag(tag: &Text, native: bool) -> bool {
         cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
         cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-copy-button
         cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
-        cf-hstack cf-iframe cf-image-input cf-input cf-link-preview cf-list-item cf-markdown
+        cf-hstack cf-image-input cf-input cf-link-preview cf-list-item cf-markdown
         cf-message-input cf-pattern-install cf-principal cf-principal-input cf-space-act
         cf-profile-badge cf-render cf-screen cf-select cf-separator cf-submit-input cf-tab
         cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-vstack

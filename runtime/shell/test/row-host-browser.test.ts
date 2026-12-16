@@ -11,6 +11,10 @@ import { expect } from "@std/expect";
 import { existsSync } from "@std/fs/exists";
 
 import {
+  createPlanLock,
+  serializePlanLock,
+} from "@commonfabric/pattern-compiler/plan";
+import {
   type Bytes,
   type Control,
   decodeControl,
@@ -26,7 +30,10 @@ import {
   webkit,
   type WebSocketRoute,
 } from "../../row-client/integration/browser.ts";
-import { createSpace } from "../../row-client/integration/directory.ts";
+import {
+  createSpace,
+  instantiate,
+} from "../../row-client/integration/directory.ts";
 import { newestBuild } from "../../row-client/src/boot/reload.ts";
 import { RowDriver } from "../../row-client/src/driver/mod.ts";
 import {
@@ -142,7 +149,10 @@ function hostServer() {
       const { pathname } = new URL(request.url);
       if (pathname === "/") {
         return new Response(page, {
-          headers: { "content-type": "text/html; charset=utf-8" },
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "content-security-policy": "frame-src 'none'",
+          },
         });
       }
       const bytes = files.get(pathname);
@@ -548,5 +558,182 @@ describe("row-host-browser", () => {
       ignore: !playwrightInstalled("webkit"),
     },
     () => webkit(drive),
+  );
+});
+
+/** Installs the pattern and the exact script that speaks the v1 port protocol. */
+async function compiledGuest(page: Page) {
+  const owner = new SigningKey();
+  const listed = hostServer();
+  try {
+    await withDirectory(
+      owner,
+      owner.did,
+      async (deployment) => {
+        const { url, identity } = deployment;
+        const lineage = crypto.getRandomValues(new Uint8Array(32)).toHex();
+        const { space } = await createSpace(url, identity, owner, lineage);
+        const driver = await RowDriver.connectDirectory(
+          url,
+          owner,
+          identity,
+          space,
+        );
+        const encode = (text: string) => new TextEncoder().encode(text);
+        const modules = new Map([
+          [
+            "main.tsx",
+            encode(`
+import { guest, handler, pattern, UI, type Default, type Presence } from "@commonfabric/pattern-language";
+interface State { count: Default<number,0>; cursor:Presence<number> }
+interface Contract { inputs: {count:number}; verbs:{increment:{by:number}}; presence:{cursor:number}; self:{}; participants:{} }
+const Board=guest<Contract>({document:"./index.html",script:"./guest.js", assets:"./assets"});
+const increment=handler<{by:number},State>((e,s)=>{s.count=s.count+e.by;});
+export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement={increment(s)} cursor={s.cursor} self participants title="Board"/>}));
+`),
+          ],
+          ["index.html", encode("<button>Waiting</button>")],
+          ["assets/icon.png", new Uint8Array(70 * 1024).fill(255)],
+          [
+            "guest.js",
+            encode(`
+addEventListener("message",function listen(event) {
+ if (event.source!==parent || event.data.kind!=="guest-port") return;
+ removeEventListener("message",listen);
+ const [port]=event.ports;
+ const button=document.querySelector("button");
+ port.onmessage=({data})=>{
+   if(data.kind==="init"){
+     button.dataset.viewer=data.self.id;
+     button.dataset.member=String(data.participants.some(p=>p.id===data.self.id));
+     port.postMessage({kind:"present",name:"cursor",value:7});
+   }
+   if(data.presence?.cursor?.some(e=>e.own && e.number===0 && e.value===7)){
+     button.dataset.cursor="seen";
+     port.postMessage({kind:"present",name:"cursor"});
+   } else if(data.presence?.cursor?.length===0 && button.dataset.cursor==="seen"){
+     button.dataset.cursor="cleared";
+   }
+   if(data.inputs)button.textContent=String(data.inputs.count);
+   if(data.kind==="outcome")button.dataset.outcome=data.outcome.kind;
+ };
+ button.onclick=()=>port.postMessage({kind:"call",name:"increment",args:{by:2},call:1});
+ port.postMessage({kind:"hello",version:1});
+});
+`),
+          ],
+        ]);
+        try {
+          const lock = encode(serializePlanLock(createPlanLock(lineage)));
+          const preview = await driver.save(
+            { entry: "main.tsx", modules, lock },
+            "update",
+            undefined,
+            { check: true, condition: { kind: "first" } },
+          );
+          expect(preview.guests).toHaveLength(1);
+          expect(preview.guests![0]).toContain("input count");
+          expect(preview.guests![0]).toContain("verb increment");
+          expect(preview.guests![0]).toContain("grants []");
+          const { result } = await driver.save(
+            { entry: "main.tsx", modules, lock },
+            "update",
+            undefined,
+            {
+              condition: { kind: "first" },
+              clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+            },
+          );
+          if (
+            result.kind !== "accepted" || result.outcome.kind !== "committed"
+          ) throw new Error(Deno.inspect(result));
+          await instantiate(driver, lineage);
+        } finally {
+          await driver.close();
+        }
+        const build = await newestBuild(new URL(url), identity);
+        const served = new Map<string, Bytes>();
+        for (const file of build.manifest.files) {
+          served.set(
+            file.path,
+            new Uint8Array(
+              await (await build.file(file.name).blob()).arrayBuffer(),
+            ),
+          );
+        }
+        listed.publish(build, deployment, served);
+        const address = "cf://" + new URL(url).host + "/" +
+          didFromDigest(Uint8Array.fromHex(space)) + "/~root";
+        await page.goto(listed.origin + "/");
+        await page.locator("body[data-ready=true]").waitFor({
+          state: "attached",
+        });
+        const did = await page.evaluate(() => host.request());
+        await page.evaluate(([s, p]) => host.accept(s, p), [
+          delegation(owner, did, 600000n),
+          owner.did,
+        ]);
+        const mount = () =>
+          page.evaluate((a) => host.mount("first", a), address);
+        await mount();
+        const frame = page.locator("#first cf-iframe iframe");
+        const button = frame.contentFrame().locator("button");
+        await button.filter({ hasText: /^0$/ }).waitFor();
+        expect(await frame.getAttribute("sandbox")).toBe("allow-scripts");
+        const id = await button.getAttribute("data-viewer");
+        expect(id).toMatch(/^[a-f0-9-]{36}$/);
+        expect(id).not.toBe(owner.did);
+        expect(await button.getAttribute("data-member")).toBe("true");
+        await frame.contentFrame().locator("button[data-cursor=cleared]")
+          .waitFor();
+        await button.click();
+        await frame.contentFrame().locator("button[data-outcome=committed]")
+          .filter({ hasText: /^2$/ }).waitFor();
+        await page.evaluate(
+          (statement) => host.renew(statement),
+          delegation(owner, did, 1_200_000n),
+        );
+        await frame.contentFrame().locator(
+          `button[data-viewer]:not([data-viewer="${id}"])`,
+        ).filter({ hasText: /^2$/ }).waitFor();
+        const renewed = await button.getAttribute("data-viewer");
+        await page.evaluate(() => host.close("first"));
+        await frame.waitFor({ state: "detached" });
+        await mount();
+        await button.filter({ hasText: /^2$/ }).waitFor();
+        expect(await button.getAttribute("data-viewer")).not.toBe(renewed);
+        expect(await page.evaluate(() => host.errors)).toEqual([]);
+        await page.evaluate(() => host.close("first"));
+      },
+      installBuild("../shell/src/row/start.ts"),
+      false,
+      {
+        host_origins: [listed.origin],
+        features: { offers: ["base", "presence"], requires: ["base"] },
+        presence: {
+          max_presence_bytes: 1024,
+          max_presence_rate_per_sec: 30,
+          max_room_entries: 100,
+          max_principal_room_entries: 2,
+          presence_flush_interval_ms: 16,
+        },
+        creation: {
+          creators: { [owner.did]: 2 },
+          invitation_lifetime_ms: 120000,
+          invitation_by_secret: true,
+        },
+      },
+      "cf",
+    );
+  } finally {
+    await listed.shutdown();
+  }
+}
+
+describe("compiled guest", () => {
+  it(
+    "renders a sandboxed guest across origins and commits its verb before a fresh mount",
+    { ignore: noChrome },
+    () => chrome(compiledGuest),
   );
 });

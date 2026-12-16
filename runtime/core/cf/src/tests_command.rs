@@ -77,7 +77,7 @@ fn compile(path: &Path, root: Option<(&Path, &Path)>) -> Result<TestPlan, Vec<se
         .filter(|name| !name.is_empty())
         .ok_or_else(|| fail("Test must be inside the bundle root"))?
         .replace(std::path::MAIN_SEPARATOR, "/");
-    let modules = collect_test_modules(&entry, |name| {
+    let mut modules = collect_test_modules(&entry, |name| {
         let file = match base.join(name).canonicalize() {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -101,6 +101,8 @@ fn compile(path: &Path, root: Option<(&Path, &Path)>) -> Result<TestPlan, Vec<se
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     })
     .map_err(|error| diagnostics(root, vec![error]))?;
+    commonfabric_core_compiler::collect_guest_files(base, &entry, &mut modules, |_| true)
+        .map_err(|error| diagnostics(root, vec![error]))?;
     compile_test_bundle(&CompileRequest {
         entry,
         modules,

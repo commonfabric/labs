@@ -479,6 +479,11 @@ pub(crate) fn event_binding<'a>(
             *index -= events.len();
             children
         }
+        TemplateNode::Guest { events, .. } => {
+            let result = events.iter().nth(*index);
+            *index = index.saturating_sub(events.len());
+            return result;
+        }
         TemplateNode::Fragment { children } => children,
         _ => return None,
     };

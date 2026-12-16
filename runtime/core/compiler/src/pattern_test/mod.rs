@@ -134,7 +134,7 @@ pub fn compile_test_file(path: impl AsRef<Path>) -> std::result::Result<TestPlan
         }
         error
     };
-    let modules = frontend::collect_test_modules(&entry, |name| {
+    let mut modules = frontend::collect_test_modules(&entry, |name| {
         let path = root.join(name);
         if !allowed(&path) {
             return Err(std::io::Error::other("outside test bundle"));
@@ -149,6 +149,7 @@ pub fn compile_test_file(path: impl AsRef<Path>) -> std::result::Result<TestPlan
         std::fs::read_to_string(path).map(Some)
     })
     .map_err(relative)?;
+    frontend::collect_guest_files(root, &entry, &mut modules, allowed).map_err(relative)?;
     // Keep the source identity and deterministic lineage of standalone tests.
     let standalone = !prefix.as_os_str().is_empty()
         && modules
@@ -319,10 +320,21 @@ impl Module<'_> {
             if is_test(&path) {
                 return Err(fail().into());
             }
-            let modules = crate::collect_modules(&path, |p| Ok(request.modules.get(p).cloned()))?;
+            let mut modules =
+                crate::collect_modules(&path, |p| Ok(request.modules.get(p).cloned()))?;
             if modules.keys().any(|name| is_test(name)) {
                 return Err(fail().into());
             }
+            let guests = frontend::guest_declarations(&path, &modules)?;
+            modules.extend(
+                request
+                    .modules
+                    .iter()
+                    .filter(|(name, _)| {
+                        !limits::valid_path(name) && guests.iter().any(|guest| guest.includes(name))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
             let req = CompileRequest {
                 entry: path.clone(),
                 modules,
@@ -406,8 +418,9 @@ impl Module<'_> {
                     modules: req
                         .modules
                         .into_iter()
-                        .map(|(k, v)| (k, v.into_bytes()))
-                        .collect(),
+                        .map(commonfabric_core_ir::bundle::file_bytes)
+                        .collect::<std::result::Result<_, _>>()
+                        .map_err(|_| fail())?,
                     lock: lock.to_json().map_err(|_| fail())?.into_bytes(),
                     names: tables,
                     sites,
