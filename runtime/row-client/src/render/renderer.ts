@@ -31,6 +31,24 @@ type Report = (
 ) => void;
 type Fault = "unknown-target" | "invalid-change";
 
+/**
+ * The data each of these controls' events carries to a handler. A control's
+ * own properties came from the pattern, so its events carry only what the
+ * person did (CLIENT-30).
+ */
+const EVENT_DATA = new Map<string, Map<string, readonly string[]>>([
+  ["cf-chip", new Map([["cf-click", []], ["cf-remove", []]])],
+  ["cf-collapsible", new Map([["cf-toggle", ["open"]]])],
+  [
+    "cf-keybind",
+    new Map([[
+      "cf-keybind",
+      ["code", "key", "alt", "ctrl", "meta", "shift", "repeat"],
+    ]]),
+  ],
+  ["cf-list-item", new Map([["cf-click", []], ["cf-expand", ["expanded"]]])],
+]);
+
 const EDITING_EVENTS = new Set([
   "beforeinput",
   "cf-change",
@@ -1128,7 +1146,12 @@ function runCleanups(cleanups: readonly (() => void)[]): void {
   }
 }
 
-/** Reads own detail data without invoking accessors on the payload. */
+/**
+ * Reads what a person entered: a component's own event data, or the value of
+ * a native form control. An element's other properties and the event's own
+ * fields are the page's, not the person's, so a handler never receives them
+ * (CLIENT-30).
+ */
 function payloadValue(
   components: ComponentBindingRegistry | undefined,
   element: DomElement,
@@ -1138,13 +1161,28 @@ function payloadValue(
 ) {
   // A compiled `detail` argument carries the scalar from `detail.value`.
   const field = name === "detail" ? "value" : name;
+  const declared = EVENT_DATA.get(element.localName)?.get(event.type);
+  if (declared && !declared.includes(field)) return;
   const supplied = components?.readPayload?.(element, event, field);
   if (supplied !== undefined) return scalarEventValue(supplied);
   if (detail !== null && typeof detail === "object") {
     const property = Object.getOwnPropertyDescriptor(detail, field);
     if (property || name === "detail") return scalarEventValue(property?.value);
   }
-  return handleValue(element, event, name);
+  return enteredValue(element, event, field);
+}
+
+/**
+ * Reads the value a person entered into a native form control, and the type
+ * of the event that reports it, which names the event and nothing on the page.
+ */
+function enteredValue(element: DomElement, event: Event, name: string) {
+  const tag = element.localName;
+  const control = tag === "input" || tag === "textarea" || tag === "select";
+  if (control && name === "type") return event.type;
+  if (
+    (control && name === "value") || (tag === "input" && name === "checked")
+  ) return scalarEventValue(Reflect.get(element, name));
 }
 
 /** Reads a declared value from the event or its bound element. */

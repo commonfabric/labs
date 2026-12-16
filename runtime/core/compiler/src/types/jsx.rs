@@ -72,17 +72,22 @@ impl<'a> Checker<'a, '_> {
     }
     // An event choice selects a binding, so its leaves need not take
     // the same payload. Each leaf is checked in its own narrowed scope.
-    fn event_choices(&mut self, expr: &'a Expression<'a>, attribute: &str) -> Result<usize> {
+    fn event_choices(
+        &mut self,
+        expr: &'a Expression<'a>,
+        tag: &str,
+        attribute: &str,
+    ) -> Result<usize> {
         self.step(|c| {
             let expr = expr.get_inner_expression();
             if let Expression::ConditionalExpression(branch) = expr {
                 c.expr(&branch.test, None)?;
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
-                let yes = c.event_choices(&branch.consequent, attribute)?;
+                let yes = c.event_choices(&branch.consequent, tag, attribute)?;
                 let facts = std::mem::replace(&mut c.flow.facts, saved);
                 c.narrow(&branch.test, false)?;
-                let no = c.event_choices(&branch.alternate, attribute)?;
+                let no = c.event_choices(&branch.alternate, tag, attribute)?;
                 c.flow.facts.retain(|k, v| facts.get(k) == Some(v));
                 return Ok(yes + no);
             }
@@ -123,6 +128,20 @@ impl<'a> Checker<'a, '_> {
                 };
                 c.require(&expected, &event, expr.span())?;
                 c.require(&event, &expected, expr.span())?;
+            }
+            // A bound handler reads only fields its element's event sends,
+            // and one that takes `void` reads none. The lowering refuses an
+            // event arrow with parameters, so only a verb can read the event.
+            if let (Some(sent), T::Verb(event)) = (sent_data(tag, attribute), ty.present())
+                && !matches!(event.present(), T::Void | T::Undefined)
+            {
+                let sent_fields = sent.fields().cloned().unwrap_or_default();
+                if let Some(read) = event.fields()
+                    && let Some(name) = read.keys().find(|name| !sent_fields.contains_key(*name))
+                {
+                    return Err(c.error(expr.span(), &format!("the event sends no {name}")));
+                }
+                c.require(&sent, &event, expr.span())?;
             }
             if !matches!(
                 ty.present(),
@@ -420,7 +439,7 @@ impl<'a> Checker<'a, '_> {
                                     supplied.insert(k.into());
                                     continue;
                                 }
-                                let leaves = c.event_choices(expr, k)?;
+                                let leaves = c.event_choices(expr, tag, k)?;
                                 choices = choices.saturating_mul(leaves);
                                 if !supplied.insert(k.into()) {
                                     return Err(c.error(a.span, "duplicate event"));
@@ -552,6 +571,27 @@ impl<'a> Checker<'a, '_> {
         }
         c.children(&x.children)?;
         Ok(T::View)
+    }
+}
+
+/// The data an element's event sends, when the compiler checks the handler
+/// bound to it. A native element's event sends what a person entered into a
+/// form control and nothing of the page, such as rendered text, an attribute
+/// or the time of the event (CLIENT-30).
+fn sent_data(tag: &str, attribute: &str) -> Option<Ty> {
+    let native = !tag.contains('-');
+    match (tag, attribute) {
+        // The event's own type names the event, not anything on the page.
+        ("input", "onInput" | "onChange") => Some(T::record([
+            ("value", T::String),
+            ("checked", T::Bool),
+            ("type", T::String),
+        ])),
+        ("textarea" | "select", "onInput" | "onChange") => {
+            Some(T::record([("value", T::String), ("type", T::String)]))
+        }
+        (_, "onClick" | "onSubmit" | "onInput" | "onChange") if native => Some(T::record([])),
+        _ => None,
     }
 }
 

@@ -323,9 +323,14 @@ the list's key lookup.
 
 `onEvent` receives the instance reference, binding index, event type, and
 declared handle values. When the binding declares scalar payload fields,
-`onEvent` also receives `payload`. By default the renderer reads those fields
-from the event's own detail data and falls back to scalar event or element
-fields when the detail field is absent.
+`onEvent` also receives `payload`. The renderer fills those fields only with
+what a person entered (CLIENT-30): a component's own event detail, limited for
+`cf-chip`, `cf-list-item`, `cf-collapsible` and `cf-keybind` to the fields their
+events declare, and the `value` of a native `input`, `textarea` or `select`, the
+`checked` state of an `input`, and the `type` of such a control's event. It
+never reads another property of the element, such as its rendered text, or a
+field of the event object, such as its time. A field it cannot fill is left out,
+and the core refuses the gesture.
 
 For file controls, pass `fileSession(base, token, space, instance)` as the
 renderer's `files` option. The base URL and hex token come from the
