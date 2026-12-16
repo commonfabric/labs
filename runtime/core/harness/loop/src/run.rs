@@ -132,6 +132,9 @@ pub(crate) struct RunState {
     /// Whether the model was told that two requests remain.
     pub(crate) warned: bool,
     pub(crate) awaiting: Vec<Awaited>,
+    /// When the run began to wait on each call that was pending, from which
+    /// the call's deadline is counted, also after a resume (TOOL-12).
+    pub(crate) awaited_since: Vec<(CallId, Timestamp)>,
     /// Whether a request to cancel the run is stored (AGENT-18).
     pub(crate) cancel_requested: bool,
     /// The attempt whose destinations the run last recorded a decision
@@ -324,6 +327,15 @@ impl RunState {
                     RunStatus::Awaiting { awaited } => awaited.clone(),
                     _ => Vec::new(),
                 };
+                for awaited in &self.awaiting {
+                    if !self
+                        .awaited_since
+                        .iter()
+                        .any(|(call, _)| *call == awaited.call)
+                    {
+                        self.awaited_since.push((awaited.call.clone(), event.time));
+                    }
+                }
             }
             _ => {}
         }
@@ -717,6 +729,15 @@ impl Run {
     async fn steps(&mut self) -> Step<RunOutcome> {
         loop {
             if self.flight.canceled.is_canceled() {
+                // What a process that ended had started takes the signal as
+                // it does in the process that accepted the request to
+                // cancel: a child is canceled, and a call's provider is
+                // told (AGENT-18, AGENT-43).
+                if self.resumed
+                    && let Err(stop @ Stop::Store(_)) = self.calls().await
+                {
+                    return Err(stop);
+                }
                 return Err(Stop::Cancel);
             }
             if self.state.open_calls() {

@@ -2734,6 +2734,65 @@ async fn tool_12_a_pending_call_fails_with_the_class_timeout_at_the_profiles_dea
 }
 
 #[tokio::test]
+async fn tool_12_a_pending_calls_deadline_is_counted_from_before_a_restart() {
+    let mut profile = profile();
+    profile.pending_ms = Some(5_000);
+    let mut world = World::new(
+        profile,
+        vec![KitTool {
+            descriptor: descriptor("ask", ToolEffect::Read),
+            label: Some(Label::default()),
+            behavior: Behavior::Pending(Arc::new(|_| unreachable!("the call is never settled"))),
+        }],
+    );
+    // The session's opening, the turn's start, the response with its
+    // attempt, and the wait.
+    world.restart(Some(5));
+    world.script.push([calls(&[("ask", json!({}))])]);
+    let session = world.open("one").await;
+    let start = TurnStart {
+        parts: vec![part(PromptRole::Context, "ask")],
+        ..TurnStart::default()
+    };
+    world.harness.start(&session, start).await.unwrap();
+    let (killed, ()) = tokio::join!(world.harness.drive(&session), async {
+        world.awaiting(&session).await;
+        world.clock.advance(5_000);
+    });
+    assert!(killed.is_err());
+    world.restart(None);
+    let waits = |world: &World| {
+        world
+            .events(&session)
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.body,
+                    EventBody::StatusChanged(changed)
+                        if matches!(changed.status, RunStatus::Awaiting { .. })
+                )
+            })
+            .count()
+    };
+    assert_eq!(waits(&world), 1);
+
+    // The deadline has passed, and no time passes after the restart.
+    world.script.push([says("done")]);
+    world.harness.restore(&session, None).await.unwrap();
+    let resumed = tokio::time::timeout(LIMIT, world.harness.drive(&session)).await;
+
+    resumed.unwrap().unwrap();
+    assert_eq!(
+        world.outcomes(&session)[0].record.outcome.disposition,
+        Disposition::Failed {
+            class: Class::timeout(),
+            correctable: false
+        }
+    );
+    assert_eq!(waits(&world), 1);
+}
+
+#[tokio::test]
 async fn run_3_a_turn_started_while_a_run_is_in_flight_is_refused() {
     let world = World::new(profile(), vec![]);
     world.script.push([says("done")]);

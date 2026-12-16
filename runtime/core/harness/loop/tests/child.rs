@@ -967,6 +967,64 @@ async fn t_agent_15_canceling_a_run_cancels_its_child() {
 }
 
 #[tokio::test]
+async fn agent_18_a_run_resumed_after_its_cancel_cancels_the_child_it_had_started() {
+    let mut world = world(parent(), helper(&["peek"]), kit_tools());
+    // The parent's opening, start, attempt, message, decisions, and child,
+    // the child's opening and start, and the request to cancel: the count
+    // is read from a first run, and the second ends at it.
+    let mut halt = None;
+    loop {
+        world.restart(halt);
+        world.script.push([delegate("wait"), Reply::Hang]);
+        let session = world.open(if halt.is_none() { "one" } else { "two" }).await;
+        let start = TurnStart {
+            parts: vec![part(PromptRole::Context, "go")],
+            ..TurnStart::default()
+        };
+        world.harness.start(&session, start).await.unwrap();
+        let asked = child_requests(&world).len();
+        let (ended, _) = tokio::join!(world.harness.drive(&session), async {
+            until(
+                || child_requests(&world).len(),
+                |requests| *requests > asked,
+            )
+            .await;
+            world.harness.cancel(&session).await
+        });
+        let child = child_of(&world, &session).unwrap();
+        if halt.is_none() {
+            assert_eq!(ended.unwrap().outcome, RunOutcome::Cancelled);
+            let events = world.events(&session);
+            let asked = events
+                .iter()
+                .position(|event| event.body.kind() == EventKind::CancelRequested)
+                .unwrap();
+            halt = Some((asked + 1 + 2) as u64);
+            continue;
+        }
+        assert!(ended.is_err());
+        world.restart(None);
+        assert_eq!(
+            world.events(&session).last().unwrap().body.kind(),
+            EventKind::CancelRequested
+        );
+
+        world.harness.restore(&session, None).await.unwrap();
+        let report = world.harness.drive(&session).await.unwrap();
+
+        assert_eq!(report.outcome, RunOutcome::Cancelled);
+        assert_eq!(report.children.len(), 1);
+        assert_eq!(report.children[0].state, Some(TerminalState::Cancelled));
+        assert_eq!(
+            world.events(&child).last().unwrap().body.kind(),
+            EventKind::RunCancelled
+        );
+        assert!(world.store.sessions_in_flight().unwrap().is_empty());
+        break;
+    }
+}
+
+#[tokio::test]
 async fn agent_55_a_child_makes_no_call_of_a_class_wider_than_its_delegate_call_passed_as() {
     // The child's one tool is a read when the child is started, and its
     // provider describes it again as a change during the child's run.

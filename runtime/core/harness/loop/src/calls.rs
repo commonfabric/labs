@@ -3,7 +3,7 @@
 //! AGENT-27 to AGENT-38, AGENT-47, AGENT-51, AGENT-53).
 
 use harness_records::{
-    Attachment, Awaited, CallContext, CallInFlight, Check, Class, Content, Cut, Decision,
+    Attachment, Awaited, CallContext, CallId, CallInFlight, Check, Class, Content, Cut, Decision,
     DecisionBasis, DescribedTool, Disposition, EffectClass, Ending, EnforcementMode, EventBody,
     FinishInput, HELD_KIND, HandleSource, HeldValue, Label, LabelRole, LimitName, LoopClass,
     LoopTool, ModelView, Notice, NoticeBody, Referent, ReportProgressInput, ResponseId,
@@ -263,11 +263,26 @@ impl Run {
             if self.state.finish.is_some() {
                 break;
             }
+            let canceled = self.flight.canceled.is_canceled();
+            if canceled && !resuming {
+                return Err(Stop::Cancel);
+            }
             if self.state.calls + group.len() as u64 >= limit {
                 self.settle(&head, group).await?;
                 return Err(Stop::Fail(failure::limit(LimitName::ToolCalls)));
             }
             let prepared = self.prepare(&head, ordinal, call, resuming).await?;
+            // A canceled run takes up what had started and starts nothing.
+            if canceled {
+                match prepared.action {
+                    Action::Loop(_) => return Err(Stop::Cancel),
+                    Action::Delegate(plan) if plan.draft.is_some() => {
+                        self.abandon_child(*plan).await;
+                        return Err(Stop::Cancel);
+                    }
+                    _ => {}
+                }
+            }
             let read = prepared.effect == Some(EffectClass::Read);
             let beside = match &prepared.action {
                 Action::Done(_) => true,
@@ -748,6 +763,32 @@ impl Run {
                 _ => None,
             })
             .collect();
+        let lasts = self.live.profile().pending_ms;
+        let until = |run: &Self, call: &CallId| -> Option<Timestamp> {
+            let since = run
+                .state
+                .awaited_since
+                .iter()
+                .find(|(awaited, _)| awaited == call)
+                .map_or_else(|| run.now(), |(_, since)| *since);
+            lasts.map(|lasts| Timestamp(since.0.saturating_add(lasts)))
+        };
+        // A run resumed after a call's deadline does not wait on it again.
+        let now = self.now();
+        let (late, pending): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|(_, awaited)| until(self, &awaited.call).is_some_and(|until| until <= now));
+        for (index, _) in late {
+            if let Action::Invoke { place, .. } = &group[index].action {
+                let provider = &self.live.providers[*place].provider;
+                provider.cancel(&group[index].call.call).await;
+            }
+            performed[index] = Ok(Performed::Shown(Shown::failed(
+                Class::timeout(),
+                false,
+                TIMED_OUT,
+            )));
+        }
         if pending.is_empty() {
             // A run resumed while it was awaiting may be given the outcome
             // at once, and no longer waits (AGENT-47).
@@ -763,14 +804,10 @@ impl Run {
                 }
             }
         }
-        let until = self
-            .live
-            .profile()
-            .pending_ms
-            .map(|lasts| Timestamp(self.now().0.saturating_add(lasts)));
         let futures = pending
             .iter()
-            .map(|(index, _)| -> BoxFuture<'_, Step<Performed>> {
+            .map(|(index, awaited)| -> BoxFuture<'_, Step<Performed>> {
+                let until = until(self, &awaited.call);
                 Box::pin(self.settled(head, &group[*index], until))
             })
             .collect();

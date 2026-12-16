@@ -43,7 +43,7 @@ pub(crate) struct ChildPlan {
     pub(crate) class: EffectClass,
     /// The child's session, assembled and not yet stored. `None` where the
     /// store holds the session already, from before a resume.
-    draft: Option<Draft>,
+    pub(crate) draft: Option<Draft>,
     /// The profile a child the store holds is restored with, where the
     /// child was opened from one of the profiles its parent's session was
     /// opened with (RUN-13).
