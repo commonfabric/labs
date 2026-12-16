@@ -166,15 +166,6 @@
     "rest": "That one sync serves every session that waits for it, which is a figure (T-HTEST-4). The sweep checks the rest in every scenario."
   },
   {
-    "id": "AGENT-47",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-12",
-      "T-RUN-5"
-    ],
-    "rest": "A resume that refuses a configuration that differs from the snapshot, and a log that is incomplete or does not parse. No action of a scenario edits a stored snapshot or log. `tests/store.rs` of `harness-binary` does both (T-RUN-5). The time a descriptor states for repeating, and an endpoint that holds no outcome of the call, are in two scenarios."
-  },
-  {
     "id": "AGENT-48",
     "package": "H.6",
     "tests": [
@@ -425,14 +416,6 @@
     ]
   },
   {
-    "id": "AH-REF-2",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-8"
-    ],
-    "rest": "What is left is checked, and no scenario can state it, since one drives one session over one connection: a token of a child and of another session, in the tests of `harness-loop`."
-  },
-  {
     "id": "AH-TOOL-2",
     "package": "H.9",
     "tests": [
@@ -492,22 +475,6 @@
     "rest": "The messages of a page over a WebSocket. `tests/protocol.rs` of `harness-binary` checks the lines of the socket and of standard input and output."
   },
   {
-    "id": "RUN-7",
-    "package": "H.5",
-    "tests": [
-      "T-RUN-2"
-    ],
-    "rest": "What is left is checked, and no scenario can state it, since one drives one session over one connection: `connect`, `describe`, `session.list`, and `events.stop`, in `tests/protocol.rs` of `harness-binary`."
-  },
-  {
-    "id": "RUN-8",
-    "package": "H.5",
-    "tests": [
-      "T-RUN-3"
-    ],
-    "rest": "What is left is checked, and no scenario can state it, since one drives one session over one connection: a caller that reconnects, two follows, and notices, in `tests/protocol.rs` of `harness-binary` (T-RUN-3)."
-  },
-  {
     "id": "RUN-9",
     "package": "H.7",
     "tests": [
@@ -538,16 +505,6 @@
       "T-RUN-15"
     ],
     "rest": "A profile's skills. `tests/protocol.rs` of `harness-binary` opens profiles by name and refuses one a connection may not send."
-  },
-  {
-    "id": "RUN-14",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-3",
-      "T-RUN-14",
-      "T-AGENT-10"
-    ],
-    "rest": "What is left is checked, and no scenario can state it, since one drives one session over one connection: a profile outside its schema, in `tests/protocol.rs` of `harness-binary` (T-RUN-14). The kit holds a profile as its type and can write no such one."
   },
   {
     "id": "RUN-15",
@@ -587,22 +544,6 @@
       "T-RUN-13"
     ],
     "rest": "Failures at the boundaries `sandbox` and `mediator`. `tests/commands.rs` of `harness-binary` checks the status `run` exits with (T-RUN-13)."
-  },
-  {
-    "id": "RUN-25",
-    "package": "H.5",
-    "tests": [
-      "T-RUN-5"
-    ],
-    "rest": "What is left is checked, and no scenario can state it, since one drives one session over one connection: `run` with a session's identifier, a configuration that resumes nothing, a log that cannot be read, and a session that is refused a restore, in `tests/commands.rs`, `tests/protocol.rs`, and `tests/store.rs` of `harness-binary` (T-RUN-5)."
-  },
-  {
-    "id": "RUN-26",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-19"
-    ],
-    "rest": "What is left is checked, and no scenario can state it, since one drives one session over one connection: the entries of the socket, with their commands, credential owners, and default labels, in `tests/protocol.rs` of `harness-binary`."
   },
   {
     "id": "RUN-27",
