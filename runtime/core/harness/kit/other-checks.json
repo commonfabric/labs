@@ -341,5 +341,82 @@
     "part": "Saving Fabric source and keeping the engine out of the harness.",
     "check": "T-TOOL-6 checks Fabric save diagnostics in tests/fabric/peer.rs and the dependency graph in tests/source.rs of harness-binary.",
     "package": "H.7"
+  },
+  {
+    "id": "AGENT-30",
+    "check": "T-AGENT-7 and T-TOOL-12 check that reading a skill grants no direct command, that checking script approval is a read and that execution requires evidence. See harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "A skill whose text asks for a change."
+  },
+  {
+    "id": "AH-CFC-12",
+    "check": "T-AGENT-10 and T-TOOL-12 start a child, check its catalog against its own profile and compare the parent's tools. See harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "The skills of a child's profile."
+  },
+  {
+    "id": "AH-CONT-3",
+    "check": "T-TOOL-12 checks the separate host tool, its operator approval and the acquired script's read-only sandbox mount. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "AH-TOOL-2",
+    "check": "T-TOOL-2 and T-TOOL-12 compare the offered tools before and after reading a skill that requests another tool. See harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "A skill that asks for a tool its profile does not allow (T-TOOL-12)."
+  },
+  {
+    "id": "AH-TOOL-7",
+    "check": "T-RUN-15 and T-TOOL-12 check the host tools of both parent and child separately from the sandbox tools. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "RUN-13",
+    "check": "T-RUN-15 describes a named child's skills and T-AGENT-10 checks the catalog the child actually receives. See harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "A profile's skills. `tests/protocol.rs` of `harness-binary` opens profiles by name and refuses one a connection may not send."
+  },
+  {
+    "id": "TOOL-4",
+    "check": "T-TOOL-2 and T-TOOL-12 check fixed tools and the two effect classes of run_skill_script. See harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "A skill that asks for a tool its profile does not allow (T-TOOL-12), and a tool that states its class for each call."
+  },
+  {
+    "id": "TOOL-8",
+    "check": "T-TOOL-3 checks the assigned label in harness-loop/tests/turn.rs. T-TOOL-8 checks the observed origin in harness-web/src/tests.rs and the required trust kind in harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "A provider that is labeled by origin (T-TOOL-3, with the web provider)."
+  },
+  {
+    "id": "TOOL-11",
+    "check": "T-TOOL-12 and T-RUN-15 check the separate host process, its cleared environment and the host tools listed by profile. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "TOOL-27",
+    "check": "T-TOOL-8 and the fetch bounds of T-HTEST-5 use a scripted resolver, connector and HTTP server in harness-web/src/tests.rs. See harness-binary/tests/providers.rs.",
+    "package": "H.9",
+    "part": "Address classification, connection pinning, redirect validation and response bounds."
+  },
+  {
+    "id": "TOOL-28",
+    "check": "T-TOOL-8 checks the observed URLs, digest, confidentiality and kernel receipt in harness-web/src/tests.rs and rejects other trust kinds. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "TOOL-30",
+    "check": "T-TOOL-12 checks quoted skill reads, tool stability, path containment, changed files and withholding. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "TOOL-31",
+    "check": "T-TOOL-12 checks the shell command and read-only bind in the launcher bundle, runs the script with runsc when installed and checks the separate host grant. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
+  },
+  {
+    "id": "TOOL-32",
+    "check": "T-TOOL-12 installs a commit from a fixture registry under its content digest in the home and refuses changed content. See harness-binary/tests/providers.rs.",
+    "package": "H.9"
   }
 ]

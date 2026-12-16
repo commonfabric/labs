@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -11,15 +12,27 @@ use harness_external_tools::ExternalTools;
 use harness_fabric::Fabric;
 use harness_loop::{BoxFuture, Clock, Destinations, Fault, Profiles, Provider, Providers};
 use harness_records::{
-    Boundary, Class, Destination, Label, Profile, ProfileName, ProviderEntry, ProviderSource,
-    SnapshotProfile, Timestamp,
+    Boundary, Class, Destination, Digest, Label, Profile, ProfileName, ProviderEntry,
+    ProviderSource, SnapshotProfile, Timestamp,
 };
 
 use crate::configuration::DestinationLabels;
 
 /// The providers built into the binary, by the name a profile's entry
 /// states, which the capability description lists (RUN-2).
-pub(crate) const BUILT_IN_PROVIDERS: &[&str] = &["fabric", "sandbox"];
+pub(crate) const BUILT_IN_PROVIDERS: &[&str] = &["fabric", "sandbox", "web", "skills"];
+
+/// Install pinned skills before any sandbox opens their mount sources.
+/// Apply the same order to named and inline profiles before snapshotting.
+pub(crate) fn order_providers(profile: &mut Profile) {
+    if profile.providers.iter().any(|entry| {
+        matches!(&entry.source,
+        ProviderSource::BuiltIn { provider, .. } if provider == "sandbox")
+    }) {
+        profile.providers.sort_by_key(|entry| !matches!(&entry.source,
+            ProviderSource::BuiltIn { provider, settings } if provider == "skills" && settings.contains_key("pins")));
+    }
+}
 
 /// The named profiles of the configuration (AGENT-44).
 pub(crate) struct NamedProfiles(pub(crate) BTreeMap<ProfileName, Profile>);
@@ -40,13 +53,17 @@ impl Destinations for LabeledDestinations {
 }
 
 /// Makes the provider of a profile's entry.
-pub(crate) struct ConfiguredProviders(pub(crate) std::path::PathBuf);
+pub(crate) struct ConfiguredProviders {
+    pub(crate) work: PathBuf,
+    pub(crate) home: PathBuf,
+    pub(crate) scripts: BTreeMap<String, Digest>,
+}
 
 impl Providers for ConfiguredProviders {
     fn validate(&self, entry: &ProviderEntry) -> Result<(), Fault> {
-        if matches!(&entry.source, ProviderSource::BuiltIn { provider, .. } if provider == "sandbox")
+        if matches!(&entry.source, ProviderSource::BuiltIn { provider, .. } if BUILT_IN_PROVIDERS.contains(&provider.as_str()))
         {
-            harness_sandbox::Sandbox::new(entry, &self.0)?;
+            self.provider(entry)?;
         }
         Ok(())
     }
@@ -63,11 +80,17 @@ impl Providers for ConfiguredProviders {
         match &entry.source {
             ProviderSource::ToolEndpoint(_) => Ok(Arc::new(ExternalTools::new(entry)?)),
             ProviderSource::BuiltIn { provider, .. } if provider == "sandbox" => {
-                Ok(Arc::new(harness_sandbox::Sandbox::new(entry, &self.0)?))
+                Ok(Arc::new(harness_sandbox::Sandbox::new(entry, &self.work)?))
             }
             ProviderSource::BuiltIn { provider, settings } if provider == "fabric" => {
                 Ok(Arc::new(Fabric::new(settings)?))
             }
+            ProviderSource::BuiltIn { provider, .. } if provider == "web" => {
+                Ok(Arc::new(harness_web::Web::new(entry)?))
+            }
+            ProviderSource::BuiltIn { provider, .. } if provider == "skills" => Ok(Arc::new(
+                harness_skills::Skills::new(entry, &self.home, &self.work, self.scripts.clone())?,
+            )),
             ProviderSource::BuiltIn { provider, .. } => {
                 let shown: String = provider.chars().take(80).collect();
                 Err(Fault {

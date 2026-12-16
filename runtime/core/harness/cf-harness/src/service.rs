@@ -42,7 +42,9 @@ use crate::{
     inline::{Sent, SentProfiles},
     private,
     surfaces::HeldCaptures,
-    wiring::{ConfiguredProviders, LabeledDestinations, NamedProfiles, SystemClock},
+    wiring::{
+        ConfiguredProviders, LabeledDestinations, NamedProfiles, SystemClock, order_providers,
+    },
 };
 
 /// How long a session with no run in flight stays in memory, where neither
@@ -291,7 +293,11 @@ impl Service {
         configuration: &Configuration,
         injected: &Injected,
     ) -> Result<Arc<Self>, String> {
-        let profiles = Arc::new(NamedProfiles(home.profiles()?));
+        let mut named = home.profiles()?;
+        for profile in named.values_mut() {
+            order_providers(profile);
+        }
+        let profiles = Arc::new(NamedProfiles(named));
         let gateways = Arc::new(gateways(home, configuration)?);
         #[cfg_attr(not(feature = "faults"), expect(unused_mut))]
         let mut surfaces = HeldCaptures::default();
@@ -310,7 +316,14 @@ impl Service {
         let hub = Arc::new(Hub::default());
         let harness = Harness::new(Setup {
             store: store.clone(),
-            providers: Arc::new(ConfiguredProviders(home.work_root(configuration))),
+            providers: Arc::new(ConfiguredProviders {
+                work: home
+                    .work_root(configuration)
+                    .canonicalize()
+                    .map_err(|e| e.to_string())?,
+                home: home.path().canonicalize().map_err(|e| e.to_string())?,
+                scripts: home.skill_scripts()?,
+            }),
             gateways: gateways.clone(),
             profiles: profiles.clone(),
             surfaces: surfaces.clone(),
@@ -762,7 +775,7 @@ impl Service {
         &self,
         grant: &Grant,
         session: SessionId,
-        params: SessionOpenParams,
+        mut params: SessionOpenParams,
     ) -> Refused<OpenRequest> {
         let sends =
             matches!(params.profile, ProfileChoice::Inline(_)) || !params.child_profiles.is_empty();
@@ -773,6 +786,12 @@ impl Service {
                 field: Some("profile".into()),
                 boundary: Some(Boundary::Configuration),
             });
+        }
+        if let ProfileChoice::Inline(profile) = &mut params.profile {
+            order_providers(profile);
+        }
+        for profile in params.child_profiles.values_mut() {
+            order_providers(profile);
         }
         let profile = match &params.profile {
             ProfileChoice::Inline(profile) => profile,
