@@ -21,7 +21,7 @@ use std::{
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
@@ -306,6 +306,36 @@ pub fn processes_of(group: u32) -> std::io::Result<usize> {
         // runs nothing.
         .filter(|(of, state)| of.parse() == Ok(group) && !state.trim().starts_with('Z'))
         .count())
+}
+
+/// How many processes a harness that has ended left in its group `group`. It
+/// ends them, since the kit started the harness and nothing else will.
+pub fn left_running(group: u32) -> std::io::Result<usize> {
+    let left = processes_of(group)?;
+    if left > 0 {
+        Command::new("kill")
+            .args(["-9", "--", &format!("-{group}")])
+            .status()?;
+    }
+    Ok(left)
+}
+
+/// Waits until `child` has ended. One that has not within `limit` is a
+/// failure, which says so.
+pub fn exit(child: &mut Child, limit: Duration) -> Result<ExitStatus, DriverError> {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().map_err(failed)? {
+            return Ok(status);
+        }
+        if started.elapsed() > limit {
+            return Err(failed(format!(
+                "the process {} has not ended {limit:?} after it was to",
+                child.id()
+            )));
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 #[derive(Default)]
@@ -610,6 +640,7 @@ impl Driver for Binary {
             identifiers: BTreeSet::new(),
             exports: 0,
             turns: 0,
+            held: Vec::new(),
         };
         let child_profiles = setup
             .profiles
@@ -652,6 +683,7 @@ impl Driver for Binary {
                     _ => Err(DriverError::Refused {
                         class: refused.class.to_string(),
                         message: refused.message,
+                        field: refused.field,
                     }),
                 }
             }
@@ -674,11 +706,22 @@ struct BinarySession {
     exports: usize,
     /// How many turns the harness has accepted.
     turns: usize,
+    /// The events the processes that ended sent. A process that is started
+    /// again is followed from the position after them (RUN-8).
+    held: Vec<Value>,
 }
 
 /// The events among `received`, in the order they were sent.
 fn events_of(received: &[Value]) -> impl Iterator<Item = &Value> {
     received.iter().filter_map(|message| message.get("event"))
+}
+
+/// The first place at which `events` hold an event of another position.
+fn out_of_order(events: &[Value]) -> Option<usize> {
+    events
+        .iter()
+        .enumerate()
+        .position(|(place, event)| event["position"] != place)
 }
 
 /// Adds each identifier `value` holds: the members in which the records of
@@ -704,11 +747,12 @@ fn collect(value: &Value, found: &mut BTreeSet<String>) {
 }
 
 impl BinarySession {
-    /// Follows the session's events from the first one.
+    /// Follows the session's events from the position after the last one the
+    /// driver holds.
     fn follow(&mut self) -> Result<(), DriverError> {
         let follow = Call::EventsFollow(EventsFollowParams {
             session: self.session.clone(),
-            from: 0,
+            from: self.held.len() as u64,
             ceiling: None,
         });
         self.process.connection.accepted::<Value>(&follow)?;
@@ -723,17 +767,31 @@ impl BinarySession {
         let stored: SessionResult = self.process.connection.accepted(&get)?;
         let count = stored.session.next_position as usize;
         let connection = &self.process.connection;
-        connection
+        let events = connection
             .until(RESPONSE_LIMIT, |received| {
-                let events: Vec<Value> = events_of(received).cloned().collect();
-                (events.len() >= count).then_some(events)
+                let events: Vec<Value> = self
+                    .held
+                    .iter()
+                    .chain(events_of(received))
+                    .cloned()
+                    .collect();
+                let astray = out_of_order(&events).is_some();
+                (astray || events.len() >= count).then_some(events)
             })
             .ok_or_else(|| {
                 failed(format!(
                     "the follow did not send the session's {count} events; the harness wrote: {}",
                     connection.shared.errors()
                 ))
-            })
+            })?;
+        // A follow sends each event once, in order (RUN-8).
+        match out_of_order(&events) {
+            Some(place) => Err(failed(format!(
+                "the follow sent the event at position {} where the one at {place} follows",
+                events[place]["position"]
+            ))),
+            None => Ok(events),
+        }
     }
 
     fn parts(&mut self, parts: &[Part]) -> Result<Vec<PromptPart>, DriverError> {
@@ -834,15 +892,18 @@ impl Session for BinarySession {
 
     fn await_run_end(&mut self, limit: Duration) -> Result<bool, DriverError> {
         let turns = self.turns;
+        let held = &self.held;
         Ok(self
             .process
             .connection
             .until(limit, |received| {
-                let started: Vec<&Value> = events_of(received)
+                let started: Vec<&Value> = held
+                    .iter()
+                    .chain(events_of(received))
                     .filter(|event| event["kind"] == "turn-started")
                     .collect();
                 let run = &started.last()?["body"]["run"];
-                let ended = events_of(received).any(|event| {
+                let ended = held.iter().chain(events_of(received)).any(|event| {
                     matches!(
                         event["kind"].as_str(),
                         Some("run-completed" | "run-failed" | "run-cancelled")
@@ -896,10 +957,10 @@ impl Session for BinarySession {
         }
         // A process whose output has ended is ending, and its status is
         // there a moment later.
-        let ended = if self.process.connection.shared.lock().ended {
-            Some(self.process.child.wait().map_err(failed)?)
-        } else {
-            self.process.child.try_wait().map_err(failed)?
+        let ending = self.process.connection.shared.lock().ended;
+        let ended = match self.process.child.try_wait().map_err(failed)? {
+            None if ending => Some(exit(&mut self.process.child, STOP_LIMIT)?),
+            ended => ended,
         };
         // The process ends itself as a kill does. Any other end is a
         // failure of the harness.
@@ -915,7 +976,9 @@ impl Session for BinarySession {
 
     fn start_again(&mut self) -> Result<(), DriverError> {
         self.process.ended();
-        for message in self.process.connection.received() {
+        let received = self.process.connection.received();
+        self.held.extend(events_of(&received).cloned());
+        for message in received {
             collect(&message, &mut self.identifiers);
         }
         self.may_halt = false;
@@ -973,18 +1036,16 @@ impl Session for BinarySession {
 
     fn stop(&mut self) -> String {
         self.process.connection.end();
-        let deadline = Instant::now() + STOP_LIMIT;
-        while Instant::now() < deadline {
-            if !matches!(self.process.child.try_wait(), Ok(None)) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
+        let ended = exit(&mut self.process.child, STOP_LIMIT);
         self.process.kill();
-        self.process.connection.shared.errors()
+        let mut errors = self.process.connection.shared.errors();
+        if let Err(problem) = ended {
+            errors.push_str(&problem.to_string());
+        }
+        errors
     }
 
     fn left_running(&mut self) -> Result<usize, DriverError> {
-        processes_of(self.process.child.id()).map_err(failed)
+        left_running(self.process.child.id()).map_err(failed)
     }
 }

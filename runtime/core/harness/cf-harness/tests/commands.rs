@@ -63,7 +63,10 @@ fn t_run_13_an_interrupt_cancels_the_run_and_the_command_exits_with_three() {
         .status()
         .unwrap();
     assert!(sent.success());
-    assert_eq!(child.wait().unwrap().code(), Some(3));
+    assert_eq!(
+        harness_kit::binary::exit(&mut child, LIMIT).unwrap().code(),
+        Some(3)
+    );
     assert!(world.gateway.wait_for_close(0, LIMIT));
 }
 

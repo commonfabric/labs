@@ -425,11 +425,16 @@ impl Handler for Shared {
             }
         };
 
-        while state.undecided {
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (held, waited) = self
+            .changed
+            .wait_timeout_while(state, DECISION_LIMIT, |state| state.undecided)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = held;
+        if waited.timed_out() {
+            return refuse(
+                state,
+                format!("request {number}: the kit did not say what the harness had stored"),
+            );
         }
         // The first request of a process that was started again is the last
         // one of the process before, where the response to that was lost
@@ -538,6 +543,10 @@ impl Handler for Shared {
 /// has closed the request's connection.
 const CLOSED_INTERVAL: Duration = Duration::from_millis(20);
 
+/// How long a request of a harness that was started again waits for the kit
+/// to say what its store held.
+const DECISION_LIMIT: Duration = Duration::from_secs(120);
+
 /// How long a reader of the gateway's record waits for a response that is
 /// being written. A write to a peer that is there ends at once, and a write
 /// to a peer that is gone fails at once.
@@ -614,6 +623,23 @@ impl Gateway {
             .changed
             .wait_timeout_while(state, limit, |state| {
                 state.recorded.len() - state.repeated.len() < count
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !waited.timed_out()
+    }
+
+    /// Waits until a request has reached the script's step `step`, which
+    /// counts from 0. Returns whether one did before `limit` passed.
+    pub fn wait_for_step(&self, step: usize, limit: Duration) -> bool {
+        let state = self.shared.lock();
+        let (_state, waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, limit, |state| {
+                !state
+                    .recorded
+                    .iter()
+                    .any(|request| request.step == Some(step))
             })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         !waited.timed_out()

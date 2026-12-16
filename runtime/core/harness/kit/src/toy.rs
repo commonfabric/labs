@@ -737,6 +737,7 @@ impl Driver for Toy {
             return Err(DriverError::Refused {
                 class: "configuration".into(),
                 message: "the profile names no model".into(),
+                field: None,
             });
         }
         let address = setup

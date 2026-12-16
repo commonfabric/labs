@@ -18,7 +18,7 @@ use crate::{
     driver::{Accepted, Driver, DriverError, Session, Setup},
     endpoint::Endpoint,
     expect::{EndpointObserved, Expectation, Export, Observed, check},
-    gateway::{Gateway, Recorded, Respond},
+    gateway::{Gateway, Respond},
     http::{Address, Bind},
     scenario::{Action, CallRef, Loaded, Paired, Part, Prompt, RequestCount, Scenario, StepRef},
     temp::TempDir,
@@ -396,20 +396,11 @@ fn prompt(
     Ok(accepted == Accepted::Accepted)
 }
 
+/// Waits until the request of the script's step `step`, counted from 0, has
+/// arrived. Returns whether it did.
 fn await_step(session: &mut Acting<'_>, step: usize) -> Result<bool, DriverError> {
-    // Each request advances the script by at most one step, so the request
-    // of step N is among the first requests once enough have arrived. The
-    // kit waits on arrivals, one at a time, until that request is there.
     let gateway = session.gateway;
-    let arrived = |recorded: &[Recorded]| recorded.iter().any(|request| request.step == Some(step));
-    let mut count = gateway.recorded_once().len();
-    while !arrived(&gateway.recorded()) {
-        count += 1;
-        if !session.until(|limit| gateway.wait_for_requests(count, limit))? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    session.until(|limit| gateway.wait_for_step(step, limit))
 }
 
 /// Waits until call `call` of `endpoint`, counted from 1, has arrived.
@@ -590,6 +581,7 @@ pub fn run_world_with(
         Gateway::start(script, driver.names()).map_err(|error| failed("the gateway", error))?;
 
     let mut profile = scenario.profile.clone();
+    let mut profiles = scenario.profiles.clone();
     let mut endpoints = Vec::new();
     for script in &scenario.fixtures.endpoints {
         let endpoint = Endpoint::start(script.clone(), Bind::Loopback)
@@ -597,24 +589,28 @@ pub fn run_world_with(
         let Address::Loopback(address) = endpoint.address() else {
             unreachable!("the endpoint was bound to a loopback address");
         };
-        let entry = profile
-            .providers
-            .iter_mut()
-            .find(|provider| provider.name.as_str() == script.name)
-            .and_then(|provider| match &mut provider.source {
-                ProviderSource::ToolEndpoint(endpoint) => Some(endpoint),
-                ProviderSource::BuiltIn { .. } => None,
-            })
-            .ok_or_else(|| {
-                DriverError::Failed(format!(
-                    "the profile has no tool endpoint provider named `{}`",
-                    script.name
-                ))
-            })?;
-        entry.connect = EndpointAddress::Loopback(address.to_string());
-        entry.secret = SecretValue {
-            value: script.secret.clone(),
-        };
+        // Each profile that has the endpoint reaches it, the session's and
+        // those of its children.
+        let mut named = false;
+        for provider in std::iter::once(&mut profile)
+            .chain(profiles.values_mut())
+            .flat_map(|profile| &mut profile.providers)
+            .filter(|provider| provider.name.as_str() == script.name)
+        {
+            if let ProviderSource::ToolEndpoint(entry) = &mut provider.source {
+                entry.connect = EndpointAddress::Loopback(address.to_string());
+                entry.secret = SecretValue {
+                    value: script.secret.clone(),
+                };
+                named = true;
+            }
+        }
+        if !named {
+            return Err(DriverError::Failed(format!(
+                "no profile has a tool endpoint provider named `{}`",
+                script.name
+            )));
+        }
         endpoints.push(endpoint);
     }
 
@@ -650,6 +646,11 @@ pub fn run_world_with(
                     }
                     EndpointObserved {
                         name: endpoint.name().to_owned(),
+                        canceled: endpoint
+                            .calls()
+                            .iter()
+                            .filter(|call| endpoint.canceled(call))
+                            .count(),
                         received,
                         effects,
                     }
@@ -657,6 +658,7 @@ pub fn run_world_with(
                 .collect(),
             export,
             cursors,
+            processes: None,
         }
     };
     // The span of the run's time starts before the harness is started and
@@ -690,7 +692,7 @@ pub fn run_world_with(
     let url = gateway.url();
     let started = driver.start(&Setup {
         profile: &profile,
-        profiles: &scenario.profiles,
+        profiles: &profiles,
         gateway: url.trim_end_matches('/'),
         format: scenario.gateway.format,
         workspace: workspace.path(),
@@ -707,7 +709,14 @@ pub fn run_world_with(
             let observed = observe(Vec::new(), None, BTreeMap::new(), &mut failures);
             return Ok(ran(observed, failures, errors, opened));
         }
-        (Err(DriverError::Refused { class, message }), refused) => {
+        (
+            Err(DriverError::Refused {
+                class,
+                message,
+                field,
+            }),
+            refused,
+        ) => {
             if !refused {
                 failures.push(format!(
                     "the harness refused the session: {class}: {message}"
@@ -716,6 +725,8 @@ pub fn run_world_with(
                 failures.push(format!(
                     "the harness refused the session with no class: {message}"
                 ));
+            } else {
+                failures.extend(scenario.open.mismatch(&class, field.as_deref()));
             }
             let observed = observe(Vec::new(), None, BTreeMap::new(), &mut failures);
             if refused && !observed.requests.is_empty() {
@@ -765,6 +776,12 @@ pub fn run_world_with(
     let (restarts, stored) = (session.restarts, session.stored);
     failures.append(&mut session.failures);
     let errors = session.session.stop();
+    let processes = scenario
+        .expect
+        .iter()
+        .any(Expectation::reads_processes)
+        .then(|| session.session.left_running())
+        .transpose()?;
     acted?;
     if let Some(error) = unread {
         return Err(error);
@@ -772,6 +789,7 @@ pub fn run_world_with(
 
     let left = gateway.steps_left();
     let mut observed = observe(events?, export.transpose()?, cursors, &mut failures);
+    observed.processes = processes;
     if left > 0 && failures.is_empty() {
         failures.push(format!(
             "{left} of the script's {} steps were not reached",

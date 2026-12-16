@@ -30,6 +30,7 @@
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Read, Write},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -569,6 +570,9 @@ fn spawn(
         .env("CF_HARNESS_SANDBOX_ROOTFS", state.join("rootfs"))
         .env("CF_HARNESS_RUNSC_CFC_POLICY", state.join("policy.json"))
         .env("CF_HARNESS_CHAT_ARTIFACT_ROOT", state.join("artifacts"))
+        // The harness and everything it starts are one group of processes,
+        // by which the kit finds what a run left.
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -703,6 +707,7 @@ impl TodaySession {
             Err(error) => Err(DriverError::Refused {
                 class: text_of(&error, "/code").unwrap_or_default().to_owned(),
                 message: text_of(&error, "/message").unwrap_or_default().to_owned(),
+                field: None,
             }),
         }
     }
@@ -1001,6 +1006,11 @@ impl Session for TodaySession {
         self.process.stdin = None;
         self.process.kill();
         self.errors()
+    }
+
+    fn left_running(&mut self) -> Result<usize, DriverError> {
+        crate::binary::left_running(self.process.child.id())
+            .map_err(|error| DriverError::Failed(error.to_string()))
     }
 }
 

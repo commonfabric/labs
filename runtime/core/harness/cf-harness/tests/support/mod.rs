@@ -235,7 +235,7 @@ impl Serving {
     /// Ends the input, and returns the status the process exits with.
     pub fn end(mut self) -> std::process::ExitStatus {
         self.client.connection.end();
-        self.child.wait().unwrap()
+        binary::exit(&mut self.child, LIMIT).unwrap()
     }
 
     pub fn kill(mut self) {
@@ -289,7 +289,7 @@ impl Listening {
             .status()
             .unwrap();
         assert!(sent.success());
-        self.child.wait().unwrap()
+        binary::exit(&mut self.child, LIMIT).unwrap()
     }
 }
 

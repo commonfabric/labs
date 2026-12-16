@@ -399,6 +399,9 @@ pub struct EndpointMatch {
     /// Whether every request carried the endpoint's secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_authorized: Option<bool>,
+    /// How many of the calls the harness canceled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canceled: Option<usize>,
     /// Texts that appear in no request the endpoint received.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lacks_text: Vec<String>,
@@ -417,6 +420,15 @@ pub struct ExportMatch {
     /// Texts that appear in some file of the export.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contains: Vec<String>,
+}
+
+/// Conditions on the processes that are there once the harness has been
+/// stopped (AGENT-18).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessesMatch {
+    /// How many that the harness started are still there.
+    pub left: usize,
 }
 
 /// What a caller that reads a session's events from a position receives
@@ -449,6 +461,8 @@ pub enum Expectation {
     Export(ExportMatch),
     /// What a read of the events from a position returns.
     Cursor(CursorMatch),
+    /// The processes the harness left running.
+    Processes(ProcessesMatch),
 }
 
 impl Expectation {
@@ -488,6 +502,11 @@ impl Expectation {
         matches!(self, Self::Export(_))
     }
 
+    /// Whether the expectation counts the processes the harness left.
+    pub fn reads_processes(&self) -> bool {
+        matches!(self, Self::Processes(_))
+    }
+
     /// The position the expectation reads the session's events from.
     pub fn reads_from(&self) -> Option<usize> {
         match self {
@@ -506,6 +525,8 @@ pub struct EndpointObserved {
     pub received: Vec<Received>,
     /// How many calls of each tool took effect.
     pub effects: BTreeMap<String, usize>,
+    /// How many calls the harness canceled.
+    pub canceled: usize,
 }
 
 /// The export of a session: each file's path under the export's directory,
@@ -530,6 +551,9 @@ pub struct Observed {
     /// each position an expectation names, by the number of events before
     /// the position.
     pub cursors: BTreeMap<usize, Vec<Value>>,
+    /// How many processes the harness left, where an expectation counts
+    /// them.
+    pub processes: Option<usize>,
 }
 
 fn holds_in_order<P, T>(patterns: &[P], items: &[T], matches: impl Fn(&P, &T) -> bool) -> usize {
@@ -819,6 +843,14 @@ fn check_endpoint(wanted: &EndpointMatch, observed: &Observed, failures: &mut Ve
             ));
         }
     }
+    if let Some(wanted) = wanted.canceled
+        && endpoint.canceled != wanted
+    {
+        failures.push(format!(
+            "the harness canceled {} calls of the endpoint `{name}`, not {wanted}",
+            endpoint.canceled
+        ));
+    }
     for text in &wanted.lacks_text {
         let held = endpoint.received.iter().any(|request| {
             contains_bytes(&request.body, text.as_bytes())
@@ -860,6 +892,14 @@ pub fn check(expectations: &[Expectation], observed: &Observed) -> Vec<String> {
                         Value::Array(all[*after..].to_vec())
                     )),
                     Some(_) => {}
+                }
+            }
+            Expectation::Processes(ProcessesMatch { left }) => {
+                if observed.processes != Some(*left) {
+                    failures.push(format!(
+                        "the harness left {:?} processes, not {left}",
+                        observed.processes
+                    ));
                 }
             }
             Expectation::Requests(Count { count }) => {
@@ -1009,6 +1049,7 @@ mod tests {
             endpoints: Vec::new(),
             export: None,
             cursors: BTreeMap::new(),
+            processes: None,
         }
     }
 

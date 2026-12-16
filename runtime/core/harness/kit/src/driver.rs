@@ -36,6 +36,8 @@ pub enum DriverError {
         class: String,
         /// The refusal's message.
         message: String,
+        /// The field at fault, where the harness names one (RUN-14).
+        field: Option<String>,
     },
 }
 
@@ -44,7 +46,7 @@ impl fmt::Display for DriverError {
         match self {
             Self::Unsupported(what) => write!(formatter, "not supported by this harness: {what}"),
             Self::Failed(what) => write!(formatter, "the harness failed: {what}"),
-            Self::Refused { class, message } => {
+            Self::Refused { class, message, .. } => {
                 write!(
                     formatter,
                     "the harness refused the session: {class}: {message}"

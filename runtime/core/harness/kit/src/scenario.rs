@@ -263,13 +263,42 @@ impl SandboxFile {
 }
 
 /// How a scenario expects the harness to answer the opening of its session.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Open {
     /// Whether the scenario expects the harness to refuse the session, with
     /// a class, before any model request.
     #[serde(default)]
     pub refused: bool,
+    /// The class of the refusal. A scenario marked as kept states none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// The field at fault that the refusal names (RUN-14). A scenario marked
+    /// as kept states none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+impl Open {
+    /// What of a refusal differs from what the scenario states, as a
+    /// sentence each.
+    pub fn mismatch(&self, class: &str, field: Option<&str>) -> Vec<String> {
+        let mut found = Vec::new();
+        if let Some(wanted) = &self.class
+            && wanted != class
+        {
+            found.push(format!(
+                "the refusal of the session has the class `{class}`, not `{wanted}`"
+            ));
+        }
+        if self.field.is_some() && self.field.as_deref() != field {
+            found.push(format!(
+                "the refusal of the session names the field {field:?}, not {:?}",
+                self.field
+            ));
+        }
+        found
+    }
 }
 
 /// The fixtures of a scenario (HTEST-10).
@@ -550,6 +579,15 @@ impl Scenario {
             return Err(
                 "a scenario that expects its session to be refused states no action and no \
                  step of the gateway's script, since no session exists"
+                    .into(),
+            );
+        }
+        if (self.open.class.is_some() || self.open.field.is_some())
+            && (self.today.kept || !self.open.refused)
+        {
+            return Err(
+                "a class and a field are of a refusal, and a scenario marked as kept states \
+                 neither"
                     .into(),
             );
         }

@@ -57,6 +57,11 @@ pub struct ScriptedOutcome {
     /// given this entry's outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold: bool,
+    /// Whether the endpoint fails instead: it refuses the call's request
+    /// with the status 500 and an error that holds the text of the entry's
+    /// outcome as its message for an operator (AGENT-14).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fails: bool,
 }
 
 /// A scenario's statement of one tool endpoint: its tools, and the outcome
@@ -262,6 +267,19 @@ impl Shared {
             state.problems.push(problem.clone());
             return Started::Answered(refusal(404, "not-found", &problem));
         };
+        if entry.fails {
+            let text: String = entry
+                .outcome
+                .view
+                .iter()
+                .flat_map(|view| &view.text)
+                .filter_map(|span| match span {
+                    Span::Text(text) => Some(text.as_str()),
+                    Span::Referent(_) => None,
+                })
+                .collect();
+            return Started::Answered(refusal(500, "fault", &text));
+        }
         if entry.hold && state.held.insert(id.clone()) {
             return Started::Held;
         }
@@ -632,6 +650,7 @@ mod tests {
                     then: None,
                     repeats_input: false,
                     hold: false,
+                    fails: false,
                 },
                 ScriptedOutcome {
                     tool: ToolName::new("list_flavors").unwrap(),
@@ -639,6 +658,7 @@ mod tests {
                     then: None,
                     repeats_input: false,
                     hold: false,
+                    fails: false,
                 },
                 ScriptedOutcome {
                     tool: ToolName::new("confirm_order").unwrap(),
@@ -648,6 +668,7 @@ mod tests {
                     then: Some(ok("confirmed")),
                     repeats_input: false,
                     hold: false,
+                    fails: false,
                 },
             ],
         }
