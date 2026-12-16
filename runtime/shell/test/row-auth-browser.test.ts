@@ -275,7 +275,19 @@ describe("row-auth-browser", () => {
     await withOwner(async (page, route, seed, did) => {
       route.searchParams.set("panel", "inspector");
       const url = route.href + "#k=" + encoded(seed);
-      await page.setContent(`<iframe src="${url}"></iframe>`);
+      const host = new URL("/embed-test", route.origin).href;
+      await page.route(host, (req) =>
+        req.fulfill({
+          contentType: "text/html; charset=utf-8",
+          body: "<!doctype html><body></body>",
+        }));
+      await page.goto(host);
+      await page.unroute(host);
+      await page.evaluate((url) => {
+        const frame = document.createElement("iframe");
+        frame.src = url;
+        document.body.append(frame);
+      }, url);
       const frame = page.frameLocator("iframe");
       await frame.getByLabel("Identity key file").waitFor();
       expect(await frame.locator("body").evaluate(() => location.href)).toBe(
