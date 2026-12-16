@@ -3783,6 +3783,30 @@ async fn tool_1_a_provider_that_describes_other_tools_when_it_is_opened_again_re
 }
 
 #[tokio::test]
+async fn tool_1_a_provider_that_does_not_open_again_refuses_the_restore_and_ends_no_run() {
+    let mut optional = profile();
+    optional.providers[0].required = false;
+    let mut world = World::new(optional, vec![look()]);
+    let session = world.open("one").await;
+    let start = TurnStart {
+        parts: vec![part(PromptRole::Context, "look")],
+        ..TurnStart::default()
+    };
+    world.harness.start(&session, start).await.unwrap();
+    world.restart(None);
+
+    *world.kit.broken.lock().unwrap() = true;
+    let refused = world.harness.restore(&session, None).await.unwrap_err();
+    assert_eq!(refused.field.as_deref(), Some("providers.0"));
+    assert!(refused.message.contains("did not open again"));
+    assert_eq!(world.store.sessions_in_flight().unwrap().len(), 1);
+
+    // It opens later, and the run goes on.
+    *world.kit.broken.lock().unwrap() = false;
+    world.harness.restore(&session, None).await.unwrap();
+}
+
+#[tokio::test]
 async fn agent_45_a_label_read_twice_is_in_the_conversations_label_once() {
     let mut profile = profile();
     profile.ceiling = secret("ada");

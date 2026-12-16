@@ -34,6 +34,11 @@ const NO_FLOW: &str =
     "The call's input would leave the deployment, and this conversation may not be sent there.";
 const INTERRUPTED: &str = "The call was interrupted, and whether it took effect is not known.";
 const TIMED_OUT: &str = "The call was pending and reached its deadline.";
+
+/// How long a canceled run waits for what became of a call an earlier
+/// process had started.
+const ASKED_AFTER_CANCEL_MS: u64 = 2_000;
+
 const TURN_ENDED: &str = "The turn has ended.";
 const OVERTAKEN: &str =
     "The turn did not end, because a message of the caller arrived first. The message follows.";
@@ -279,6 +284,9 @@ impl Run {
                     Action::Delegate(plan) if plan.draft.is_some() => {
                         self.abandon_child(*plan).await;
                         return Err(Stop::Cancel);
+                    }
+                    Action::Invoke { .. } => {
+                        return self.end_invoked(&head, prepared).await;
                     }
                     _ => {}
                 }
@@ -539,6 +547,54 @@ impl Run {
                 },
             },
         }
+    }
+
+    /// Ends a provider's call that an earlier process may have started, in a
+    /// run that was canceled. Nothing is invoked. A call that may have
+    /// changed something and that has an outcome by now is recorded with
+    /// it, so that the log says what took effect. Any other is canceled at
+    /// its provider (AGENT-18).
+    async fn end_invoked(&mut self, head: &Head, prepared: Prepared) -> Step<()> {
+        let (Action::Invoke { place, .. }, Some(tool)) = (&prepared.action, &prepared.tool) else {
+            return Err(Stop::Cancel);
+        };
+        let (provider, name) = (
+            self.live.providers[*place].provider.clone(),
+            tool.descriptor.name.clone(),
+        );
+        let id = prepared.call.call.clone();
+        // A call known to be pending has no outcome to ask for.
+        let waited = self.state.awaited_since.iter().any(|(call, _)| *call == id);
+        let mut returned = None;
+        if prepared.effect != Some(EffectClass::Read) && !waited {
+            let context = self.call_context(head, &prepared);
+            let progress = self.progress(&prepared);
+            let files = self.call_files(*place, &prepared);
+            let asked = provider.outcome(Call {
+                context: &context,
+                tool: &name,
+                input: &prepared.resolved,
+                references: &prepared.references,
+                canceled: &self.flight.canceled,
+                files: &files,
+                progress: &progress,
+            });
+            let bound = Timestamp(self.now().0.saturating_add(ASKED_AFTER_CANCEL_MS));
+            returned = tokio::select! {
+                biased;
+                asked = asked => asked.ok().flatten(),
+                () = self.h.setup().clock.at(bound) => None,
+            };
+        }
+        match returned {
+            Some(returned) if !matches!(returned.disposition, Disposition::Pending { .. }) => {
+                self.record_call(head, prepared, Performed::Returned(Box::new(returned)))
+                    .await?;
+                self.sync().await?;
+            }
+            _ => provider.cancel(&id).await,
+        }
+        Err(Stop::Cancel)
     }
 
     /// Invokes a call's provider. For a call that may have started in an
@@ -1182,19 +1238,18 @@ impl Run {
                 echoed.push((space, handles::REMOVED));
             }
         }
-        let substituted =
-            handles::substitute(view, &outcome.referents, &minted, &locators, &echoed).map_err(
-                |what| {
-                    Stop::Fail(harness_records::Failure {
-                        detail: Some(what),
-                        ..failure::failure(
-                            Class::fault(),
-                            harness_records::Boundary::Mediator,
-                            "A provider's outcome could not be mediated.",
-                        )
-                    })
-                },
-            )?;
+        let shown: Vec<&str> = minted.iter().map(|handle| handle.as_str()).collect();
+        let substituted = handles::substitute(view, &outcome.referents, &shown, &locators, &echoed)
+            .map_err(|what| {
+                Stop::Fail(harness_records::Failure {
+                    detail: Some(what),
+                    ..failure::failure(
+                        Class::fault(),
+                        harness_records::Boundary::Mediator,
+                        "A provider's outcome could not be mediated.",
+                    )
+                })
+            })?;
         let (mut text, mut fields) = (substituted.text, substituted.fields);
         #[cfg(feature = "faults")]
         if self.has(crate::config::Defect::HandleMintedFromText) {

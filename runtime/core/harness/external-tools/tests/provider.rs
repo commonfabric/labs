@@ -363,7 +363,11 @@ async fn agent_38_a_value_passed_by_handle_is_sent_with_its_label_and_no_address
     let held = HeldValue {
         label: label.clone(),
         content: Content::Inline(json!({
-            "view": { "text": [{ "text": "Two loaves, see " }, { "referent": 0 }] },
+            "view": {
+                "text": [{ "text": "Two loaves, see " }, { "referent": 0 }],
+                "fields": { "order": "of:order-9", "note": "as of:order-9 says" },
+                "field_referents": [{ "pointer": "/order", "referent": 0 }],
+            },
             "referents": [{ "identity": "of:order-9", "kind": "order",
                             "space": "did:key:z6MkOther", "shape": "an order" }],
         })),
@@ -377,6 +381,10 @@ async fn agent_38_a_value_passed_by_handle_is_sent_with_its_label_and_no_address
     assert_eq!(sent.pointer, "/order");
     assert_eq!(sent.label, label);
     assert_eq!(sent.text, "Two loaves, see [reference]");
+    assert_eq!(
+        sent.fields,
+        Some(json!({ "order": "[reference]", "note": "as [reference] says" }))
+    );
     assert!(!String::from_utf8_lossy(&received[0].body).contains("of:order-9"));
 }
 
@@ -395,6 +403,17 @@ async fn a_response_that_breaks_the_protocol_is_a_fault_that_holds_no_secret() {
     let repeated = format!(r#"{{"tools":[],"note":"{SECRET}"}}"#);
     let large = format!(r#"{{"tools":[],"note":"{}"}}"#, "x".repeat(5000));
     let elsewhere = answering(response("200 OK", r#"{"tools":[]}"#)).await;
+    // The same secret behind one escape of JSON, behind two, and in a name.
+    let escaped: String = SECRET
+        .chars()
+        .map(|character| format!("\\u{:04x}", character as u32))
+        .collect();
+    let once = format!(r#"{{"tools":[],"note":"{escaped}"}}"#);
+    let twice = format!(
+        r#"{{"tools":[],"note":"{}"}}"#,
+        escaped.replace('\\', "\\\\")
+    );
+    let name = format!(r#"{{"tools":[],"{escaped}":1}}"#);
     let redirect = format!(
         "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{}/tools\r\ncontent-length: 0\r\n\r\n",
         elsewhere["loopback"].as_str().unwrap()
@@ -406,6 +425,9 @@ async fn a_response_that_breaks_the_protocol_is_a_fault_that_holds_no_secret() {
             "does not decode",
         ),
         (response("200 OK", &repeated), "repeats the secret"),
+        (response("200 OK", &once), "repeats the secret"),
+        (response("200 OK", &twice), "repeats the secret"),
+        (response("200 OK", &name), "repeats the secret"),
         (response("200 OK", &large), "larger than its bound"),
         (redirect, "status 307"),
         (

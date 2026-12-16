@@ -224,8 +224,9 @@ pub(crate) struct Live {
     pub(crate) conversation: Mutex<Label>,
     pub(crate) flight: Mutex<Option<Arc<Flight>>>,
     /// The child profiles the session was opened with, with their secrets.
-    /// A restored session holds those of the snapshot's that hold no
-    /// secret.
+    /// A restored session holds those that were given with the restore and
+    /// whose digests are the snapshot's, and of the others those that hold
+    /// no secret.
     pub(crate) child_profiles: BTreeMap<ProfileName, Profile>,
 }
 
@@ -304,6 +305,14 @@ struct Assembled {
     /// For each entry of the profile: its provider's state, what it
     /// described, and the authority it states.
     states: Vec<(ProviderState, Vec<DescribedTool>, Option<String>)>,
+}
+
+impl Assembled {
+    async fn close(&self) {
+        for opened in &self.providers {
+            opened.provider.close().await;
+        }
+    }
 }
 
 impl Harness {
@@ -819,7 +828,23 @@ impl Harness {
             .await?;
         let model = &snapshot.model;
         let support = &assembled.support;
-        let expected = self.held_tools(&stored).map_err(failure::store)?;
+        // A provider that did not open again describes nothing, which says
+        // nothing of its tools. It may open later, so the run in flight is
+        // not ended.
+        if let Some(index) = not_reopened(snapshot, &assembled) {
+            assembled.close().await;
+            return Err(configuration_at(
+                format!("providers.{index}"),
+                "A provider the session was opened with did not open again.",
+            ));
+        }
+        let expected = match self.held_tools(&stored) {
+            Ok(expected) => expected,
+            Err(error) => {
+                assembled.close().await;
+                return Err(failure::store(error));
+            }
+        };
         let differs = if support.credential != snapshot.credential {
             Some("credential")
         } else if support.adapter != model.adapter || support.format != model.format {
@@ -830,14 +855,23 @@ impl Harness {
             None
         };
         if let Some(field) = differs {
-            for opened in &assembled.providers {
-                opened.provider.close().await;
-            }
+            assembled.close().await;
             return Err(self.refuse_restore(session, field).await);
         }
-        let live = self
-            .restored(stored, assembled, child_profiles)
-            .map_err(failure::store)?;
+        let providers: Vec<Arc<dyn Provider>> = assembled
+            .providers
+            .iter()
+            .map(|opened| opened.provider.clone())
+            .collect();
+        let live = match self.restored(stored, assembled, child_profiles) {
+            Ok(live) => live,
+            Err(error) => {
+                for provider in providers {
+                    provider.close().await;
+                }
+                return Err(failure::store(error));
+            }
+        };
         lock(&self.shared.sessions).insert(session.clone(), Arc::new(live));
         Ok(SessionStatus::Open)
     }
@@ -1560,6 +1594,18 @@ pub(crate) fn digests(profile: &Profile) -> SnapshotProfile {
     })
 }
 
+/// The place of the first provider that opened when the session was accepted
+/// and did not open for its restore.
+fn not_reopened(snapshot: &Snapshot, assembled: &Assembled) -> Option<usize> {
+    snapshot
+        .providers
+        .iter()
+        .zip(&assembled.states)
+        .position(|(then, (now, _, _))| {
+            then.state == ProviderState::Opened && *now != ProviderState::Opened
+        })
+}
+
 /// Whether the providers of a session that is restored describe the tools the
 /// session holds: each provider that opened when the session was accepted
 /// opens again, and describes each tool its entry allows as `held` states it.
@@ -1576,7 +1622,7 @@ fn same_tools(
         .zip(&snapshot.profile.providers)
         .zip(&assembled.states)
         .filter(|((provider, _), _)| provider.state == ProviderState::Opened)
-        .all(|((provider, entry), (state, described, _))| {
+        .all(|((provider, entry), (_, described, _))| {
             let allowed = |name: &harness_records::ToolName| entry.tools.contains(name);
             let mut now: Vec<&ToolDescriptor> = described
                 .iter()
@@ -1590,7 +1636,7 @@ fn same_tools(
                 .collect();
             now.sort_by(|a, b| a.name.cmp(&b.name));
             then.sort_by(|a, b| a.name.cmp(&b.name));
-            *state == ProviderState::Opened && now == then
+            now == then
         })
 }
 

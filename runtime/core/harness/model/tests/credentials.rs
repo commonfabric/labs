@@ -1118,7 +1118,9 @@ async fn an_api_key_of_the_credential_file_is_its_owners_alone() {
     let support = gateway.support();
     assert_eq!(support.credential.owner, "alice");
     assert_eq!(support.credential.source, "credential-file");
-    assert_eq!(support.credential.account, None);
+    // A mark of the owner, which is the same when the key is replaced, and
+    // is not another owner's (RUN-5).
+    assert!(support.credential.account.is_some());
     Ask::default().send(&*gateway).await.unwrap();
     assert_eq!(requests.lock().unwrap()[0], Some(format!("Bearer {key}")));
     assert!(gateways.gateway(&model(), Some("bob")).is_err());

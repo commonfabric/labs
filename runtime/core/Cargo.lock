@@ -772,6 +772,7 @@ version = "0.0.0"
 dependencies = [
  "harness-kit",
  "harness-loop",
+ "harness-model",
  "harness-records",
  "http-body-util",
  "hyper",

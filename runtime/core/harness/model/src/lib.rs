@@ -53,5 +53,6 @@ pub use gateway::{Environment, ProcessEnvironment};
 pub use gateways::{CredentialState, ModelGateways};
 pub use harness_records::WireFormat;
 pub use recording::{Exchange, Tap};
+pub use repeat::repeats;
 pub use secret::Secret;
 pub use sign_in::{Authorization, DeviceCode, DevicePoll, SignIn, SignInError, Tokens};

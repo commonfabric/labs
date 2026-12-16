@@ -162,8 +162,8 @@ fn t_agent_1_the_source_holds_no_tool_name() {
         "number",
         "integer",
     ];
-    // The fields of a profile, and of a request to open a session, that a
-    // refusal at open names (AGENT-39, RUN-14).
+    // The fields of a profile, of a request to open a session, and of a
+    // snapshot that a refusal names (AGENT-39, RUN-14, RUN-25).
     const PROFILE_FIELDS: &[&str] = &[
         "mounts",
         "enforcement",
@@ -174,6 +174,13 @@ fn t_agent_1_the_source_holds_no_tool_name() {
         "trust",
         "default_label",
         "owes",
+        "credential",
+        "model",
+        "tools",
+        "network",
+        "providers",
+        "child_profiles",
+        "loop_tools",
     ];
     // The members of a value the session holds for a withheld outcome, the
     // target the crate is empty on, and the feature of its defects.

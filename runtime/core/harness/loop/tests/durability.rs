@@ -173,6 +173,62 @@ async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_res
     }
 }
 
+#[tokio::test]
+async fn agent_18_a_change_of_a_canceled_run_is_recorded_where_it_took_effect_and_never_invoked() {
+    // The change was in flight when the process was killed after the
+    // request to cancel. By the resume its provider holds its outcome, or
+    // does not, in which case it may be sent again by its descriptor.
+    for took_effect in [true, false] {
+        let place = KitTool {
+            descriptor: harness_records::ToolDescriptor {
+                repeatable_for_ms: Some(60_000),
+                ..descriptor("place", ToolEffect::Change)
+            },
+            label: Some(Label::default()),
+            behavior: Behavior::Hang,
+        };
+        let mut world = World::new(profile(), vec![place]);
+        world.script.push([calls(&[("place", json!({}))])]);
+        // The opening, the start, the response with its attempt, and the
+        // request to cancel.
+        world.restart(Some(5));
+        let session = world.open("one").await;
+        let start = TurnStart {
+            parts: vec![command("place it")],
+            ..TurnStart::default()
+        };
+        world.harness.start(&session, start).await.unwrap();
+        let (killed, _) = tokio::join!(world.harness.drive(&session), async {
+            world.called(None).await;
+            world.harness.cancel(&session).await
+        });
+        assert!(killed.is_err());
+        let received = || world.kit.received.lock().unwrap().clone();
+        let before = received();
+        let told = world.kit.canceled.lock().unwrap().len();
+        if took_effect {
+            let call = before[0].1.clone();
+            let placed = outcome("placed", Some(Label::default()));
+            world.kit.outcomes.lock().unwrap().insert(call, placed);
+        }
+
+        let ended = resume(&mut world, &session).await;
+
+        assert_eq!(ended, RunOutcome::Cancelled);
+        assert_eq!(world.kit.received.lock().unwrap().len(), before.len());
+        let recorded = &world.outcomes(&session)[0].record.outcome.disposition;
+        if took_effect {
+            assert_eq!(*recorded, Disposition::Ok);
+        } else {
+            assert!(
+                matches!(recorded, Disposition::Failed { class, .. } if class.as_str() == "cancelled")
+            );
+        }
+        let told = world.kit.canceled.lock().unwrap().len() - told;
+        assert_eq!(told, usize::from(!took_effect));
+    }
+}
+
 /// The events of the turn that no kill interrupts.
 const WHOLE: [EventKind; 10] = [
     EventKind::SessionOpened,
@@ -757,14 +813,27 @@ async fn agent_47_a_resume_refuses_a_configuration_that_differs_from_the_snapsho
     let refused = world.harness.restore(&session, None).await.unwrap_err();
 
     assert_eq!(refused.class, Class::configuration());
+    assert_eq!(refused.field.as_deref(), Some("providers"));
     assert_eq!(world.kit.invoked_of("send").len(), 1);
     assert_eq!(world.harness.view(&session), None);
+    // The run ends, and says what differs and not how (RUN-25).
+    let events = world.events(&session);
+    let EventBody::RunFailed(ended) = &events.last().unwrap().body else {
+        panic!("the run did not fail");
+    };
+    let RunOutcome::Failed { failure } = &ended.report.outcome else {
+        panic!("the run did not fail");
+    };
+    assert_eq!(failure.class, Class::interrupted());
+    assert!(failure.message.contains("`providers`"));
+    assert!(!failure.message.contains("another"));
+    assert!(world.store.sessions_in_flight().unwrap().is_empty());
 
     // A change that bears no authority is not refused.
+    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
+    world.harness.drive(&session).await.unwrap_err();
     world.reconfigure(|config| {
         let profile = config.profiles.get_mut(&"main".into()).unwrap();
-        profile.providers[0].trust = TrustKind::Mediator;
-        profile.providers[0].mediator = None;
         profile.limits.tool_calls = 7;
     });
     assert_eq!(

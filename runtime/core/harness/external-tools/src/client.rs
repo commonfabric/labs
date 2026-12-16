@@ -8,6 +8,7 @@
 
 use std::{future::Future, net::SocketAddr, path::PathBuf, time::Duration};
 
+use harness_model::Secret;
 use harness_records::{
     ENDPOINT_SECRET_HEADER, ENDPOINT_SECRET_SCHEME, EndpointAddress, SecretValue,
 };
@@ -23,10 +24,6 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpStream, UnixStream},
 };
-
-/// A secret shorter than this is a placeholder, and a response is not
-/// searched for it, as RUN-21 says of a credential.
-const SECRET_MIN_BYTES: usize = 16;
 
 /// Where an endpoint listens.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,7 +111,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub(crate) struct Client {
     address: Address,
     authorization: HeaderValue,
-    secret: Vec<u8>,
+    secret: Secret,
     connect: Duration,
     body_bytes: usize,
 }
@@ -136,7 +133,7 @@ impl Client {
         Ok(Self {
             address,
             authorization,
-            secret: secret.value.clone().into_bytes(),
+            secret: Secret::new(&secret.value),
             connect,
             body_bytes,
         })
@@ -214,12 +211,7 @@ impl Client {
             Ok(Reply { status, body })
         };
         let reply = alongside(connection, exchange).await?;
-        let repeats = self.secret.len() >= SECRET_MIN_BYTES
-            && reply
-                .body
-                .windows(self.secret.len())
-                .any(|window| window == self.secret);
-        if repeats {
+        if harness_model::repeats(&self.secret, &reply.body) {
             return Err(ClientError::SecretRepeated);
         }
         Ok(reply)

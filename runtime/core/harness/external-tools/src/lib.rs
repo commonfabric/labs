@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use harness_loop::{BoxFuture, Call, Fault, Opening, Provider};
 use harness_records::{
     Boundary, CallId, CallRequest, Class, Content, DescribedTool, Disposition, EffectClass,
-    EndpointError, Health, ModelView, PassedValue, ProviderEntry, ProviderSource, RunsIn, Span,
+    EndpointError, Health, ModelView, PassedValue, ProviderEntry, ProviderSource, Referent, RunsIn,
     Timestamp, ToolList, ToolName, ToolOutcome,
 };
 use serde::de::DeserializeOwned;
@@ -108,21 +108,6 @@ fn until(deadline: Timestamp) -> Duration {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64);
     Duration::from_millis(deadline.0.saturating_sub(now))
-}
-
-/// A view as the text and the fields a value passed by handle has. A
-/// referent is written as a mark and not as its address, since the entry may
-/// not admit the referent's space (TOOL-43).
-fn passed(view: ModelView) -> (String, Option<Value>) {
-    let text = view
-        .text
-        .into_iter()
-        .map(|span| match span {
-            Span::Text(text) => text,
-            Span::Referent(_) => "[reference]".into(),
-        })
-        .collect();
-    (text, view.fields)
 }
 
 impl ExternalTools {
@@ -255,7 +240,20 @@ impl ExternalTools {
             let view: ModelView =
                 serde_json::from_value(content.get("view").cloned().unwrap_or_default())
                     .map_err(unreadable)?;
-            let (text, fields) = passed(view);
+            let referents: Vec<Referent> =
+                serde_json::from_value(content.get("referents").cloned().unwrap_or_default())
+                    .map_err(unreadable)?;
+            // The entry may not admit the space of what the value names, so
+            // the value is sent with no address (TOOL-43).
+            let (text, fields) =
+                harness_loop::without_addresses(&view, &referents).map_err(|what| {
+                    fault(
+                        Boundary::Store,
+                        Class::fault(),
+                        "A value the session holds could not be read.",
+                        Some(what),
+                    )
+                })?;
             values.push(PassedValue {
                 pointer: reference.pointer.clone(),
                 label: held.label.clone(),

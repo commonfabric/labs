@@ -8,6 +8,7 @@ publish = false
 # crate is too and needs nothing there.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 harness-loop = { path = "../loop" }
+harness-model = { path = "../model" }
 harness-records = { path = "../records" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
