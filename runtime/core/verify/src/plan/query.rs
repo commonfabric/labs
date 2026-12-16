@@ -99,6 +99,7 @@ fn corresponding(
         PerRowRef { from: edge, pattern, sub_plan },
         Members { from: edge, interface },
         Apply { sources: edges, function },
+        FirstRows { from: edge, key, compare, site },
         Distinct { from: edge, key, site },
         TextSearch { from: edge, index, text, mode, prefix },
         Nearest { from: edge, index, target },
@@ -700,7 +701,7 @@ impl QueryCheck<'_, '_> {
             }
             ElementIdentity::Distinct { key, site } => {
                 self.schema.pure(key)?;
-                require(self.query.nodes.iter().any(|node| matches!(node.operator, Operator::Distinct { key: k, site: s, .. } if k == key && s == site)), QueryIdentity)?;
+                require(self.query.nodes.iter().any(|node| matches!(node.operator, Operator::Distinct { key: k, site: s, .. } | Operator::FirstRows { key:k,site:s,.. } if k == key && s == site)), QueryIdentity)?;
             }
             ElementIdentity::SubKey { from, key, site } => {
                 node(from)?;
@@ -778,10 +779,17 @@ impl QueryCheck<'_, '_> {
                 key: *key,
                 site: *site,
             },
-            Operator::Distinct { from, key, site } if traced(from) => ElementIdentity::Distinct {
-                key: *key,
-                site: *site,
-            },
+            Operator::FirstRows {
+                from, key, site, ..
+            }
+            | Operator::Distinct { from, key, site }
+                if traced(from) =>
+            {
+                ElementIdentity::Distinct {
+                    key: *key,
+                    site: *site,
+                }
+            }
             _ => ElementIdentity::Untraced,
         })
     }
@@ -1008,6 +1016,20 @@ impl QueryCheck<'_, '_> {
                 for &target in s.relations_for(*row_type) {
                     require(self.query.inputs.iter().any(|input| matches!(input, ViewInput::ThroughField { field: use_, target: r } if *r == target && use_.field == *field)
                         || matches!(input, ViewInput::Relation { relation } | ViewInput::BindingRelation { relation, .. } if *relation == target)), UndeclaredQueryInput)?;
+                }
+            }
+            Operator::FirstRows {
+                from, key, compare, ..
+            } => {
+                let input = edge(from)?;
+                let group = self.function(*key, &[input])?;
+                require(s.equality_key(group)?, QueryOperatorType)?;
+                if let Some(compare) = compare {
+                    let result = self.function(*compare, &[input, input])?;
+                    require(matches!(s.ty(result)?, TypeDef::Number), QueryOperatorType)?;
+                    equal(input)?;
+                } else {
+                    equal(group)?;
                 }
             }
             Operator::Filter {
@@ -1415,7 +1437,8 @@ impl QueryCheck<'_, '_> {
         let source = |edge: &QueryEdge| sources[edge.node.0 as usize].ok_or(QueryIncremental);
         let s = self.schema;
         match operator {
-            Operator::Sort { .. }
+            Operator::FirstRows { .. }
+            | Operator::Sort { .. }
             | Operator::Project { .. }
             | Operator::Apply { .. }
             | Operator::ApplyWithArguments { .. }

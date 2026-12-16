@@ -276,6 +276,43 @@ impl Machine<'_, '_, '_> {
             | SetSize { .. }
             | SetValues { .. }
             | SetClear { .. } => return self.keyed(frame, instruction),
+            RowSeek {
+                relation,
+                index,
+                values,
+                first,
+            } => {
+                let IndexDef::Ordered { keys } = &self.plan.relations[relation].indexes[index]
+                else {
+                    return Err(RunFault::InvalidPlan.into());
+                };
+                let args = self.args(frame, values)?;
+                let Value::Array(rows) = self.scan_references(*relation)? else {
+                    return Err(RunFault::InvalidValue.into());
+                };
+                let mut found = vec![];
+                for row in rows {
+                    let mut matches = true;
+                    for (key, arg) in keys.iter().zip(&args) {
+                        let OrderColumn::Field { field } = key.column else {
+                            return Err(RunFault::InvalidPlan.into());
+                        };
+                        let value = self.read_field(Self::row_key(&row)?, field, &row)?;
+                        matches &= value.value.same_key(&arg.value)
+                            && !matches!(&*arg.value,Value::Number(n) if f64::from_bits(n.bits()).is_nan());
+                    }
+                    if matches {
+                        found.push(row);
+                    }
+                }
+                if *first {
+                    found
+                        .first()
+                        .map_or(Value::Undefined, |v| (*v.value).clone())
+                } else {
+                    Value::Array(found)
+                }
+            }
             RowScan { relation } => self.scan_references(*relation)?,
             RowProbe {
                 relation,

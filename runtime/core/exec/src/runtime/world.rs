@@ -90,19 +90,29 @@ mod tracked {
         }
     }
 
+    #[derive(Default)]
+    struct PositionChanges {
+        table: Rc<()>,
+        rows: std::collections::BTreeSet<RowKey>,
+    }
+
     /// Keeps derived indexes local to the exact table they describe. A new
     /// snapshot starts cold. Untracked bulk edits discard all derived state.
     pub struct SnapshotTable<V> {
-        data: RowTable<V>,
+        data: Rc<RowTable<V>>,
+        pub(crate) keyed: RefCell<crate::runtime::keyed::Indexes>,
         pub(crate) cache: RefCell<LookupCache>,
+        positions: RefCell<PlanTable<RelationId, PositionChanges>>,
         orders: RefCell<PlanTable<RelationId, Rc<()>>>,
     }
 
     impl<V> From<RowTable<V>> for SnapshotTable<V> {
         fn from(data: RowTable<V>) -> Self {
             Self {
-                data,
+                data: Rc::new(data),
+                keyed: Default::default(),
                 cache: Default::default(),
+                positions: Default::default(),
                 orders: Default::default(),
             }
         }
@@ -116,7 +126,10 @@ mod tracked {
 
     impl<V: Clone> Clone for SnapshotTable<V> {
         fn clone(&self) -> Self {
-            self.data.clone().into()
+            Self {
+                data: self.data.clone(),
+                ..Default::default()
+            }
         }
     }
 
@@ -139,11 +152,13 @@ mod tracked {
         }
     }
 
-    impl<V> DerefMut for SnapshotTable<V> {
+    impl<V: Clone> DerefMut for SnapshotTable<V> {
         fn deref_mut(&mut self) -> &mut Self::Target {
             self.cache.take();
+            self.positions.take();
             self.orders.take();
-            &mut self.data
+            self.keyed.take();
+            Rc::make_mut(&mut self.data)
         }
     }
 
@@ -155,7 +170,7 @@ mod tracked {
         }
     }
 
-    impl<V> Extend<(RowKey, V)> for SnapshotTable<V> {
+    impl<V: Clone> Extend<(RowKey, V)> for SnapshotTable<V> {
         fn extend<I: IntoIterator<Item = (RowKey, V)>>(&mut self, rows: I) {
             for (key, value) in rows {
                 self.insert(key, value);
@@ -163,7 +178,7 @@ mod tracked {
         }
     }
 
-    impl<V> SnapshotTable<V> {
+    impl<V: Clone> SnapshotTable<V> {
         /// Identifies the ordering for a relation even across table replacement.
         pub(crate) fn order_version(&self, relation: RelationId) -> Rc<()> {
             self.orders
@@ -173,25 +188,40 @@ mod tracked {
                 .clone()
         }
 
+        /// One set of pending moves feeds all equality indexes on a relation.
+        /// The table token changes on replacement or an untracked bulk edit.
+        pub(crate) fn take_positions(
+            &self,
+            relation: RelationId,
+        ) -> (Rc<()>, std::collections::BTreeSet<RowKey>) {
+            let mut changes = self.positions.borrow_mut();
+            let change = changes.entry(relation).or_default();
+            (change.table.clone(), std::mem::take(&mut change.rows))
+        }
+
         fn changed(&mut self, key: &RowKey) {
+            if let Some(change) = self.positions.get_mut().get_mut(&key.relation) {
+                change.rows.insert(key.clone());
+            }
             self.orders.get_mut().remove(&key.relation);
+            self.keyed.get_mut().changed(key);
             self.cache.get_mut().changed(key);
         }
 
         pub fn insert(&mut self, key: RowKey, value: V) -> Option<V> {
             self.changed(&key);
-            self.data.insert(key, value)
+            Rc::make_mut(&mut self.data).insert(key, value)
         }
 
         pub fn remove(&mut self, key: &RowKey) -> Option<V> {
-            let old = self.data.remove(key)?;
+            let old = Rc::make_mut(&mut self.data).remove(key)?;
             self.changed(key);
             Some(old)
         }
 
         pub fn get_mut(&mut self, key: &RowKey) -> Option<&mut V> {
             self.changed(key);
-            self.data.get_mut(key)
+            Rc::make_mut(&mut self.data).get_mut(key)
         }
     }
 }
@@ -651,7 +681,7 @@ impl World {
     pub fn append_fits(&self, changes: &[Staged]) -> bool {
         self.append_positions.iter().all(|(&relation,&start)| {
             let count = changes.iter().filter(|entry| matches!(&entry.change, Change::Create(key,_) if key.relation == relation)).count();
-            start.checked_add(count.saturating_sub(1) as u64).is_some()
+            count==0 || (start!=u64::MAX && start.checked_add(count.saturating_sub(1) as u64).is_some())
         })
     }
 

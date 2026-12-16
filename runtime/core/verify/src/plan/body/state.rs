@@ -151,6 +151,65 @@ impl InstructionCheck<'_, '_, '_> {
                 }
                 0
             }
+            Operation::RowSeek {
+                relation,
+                index,
+                values,
+                first,
+            } => {
+                self.handler_only()?;
+                let rel = s.relation(*relation)?;
+                require(
+                    matches!(rel.source, RelationSource::Stored),
+                    InvalidRelationShape,
+                )?;
+                require(effects.reads.relations.contains(relation), UndeclaredRead)?;
+                let Some(IndexDef::Ordered { keys }) = rel.indexes.get(index) else {
+                    return Err(QueryOrder);
+                };
+                require(
+                    !values.is_empty()
+                        && keys.len() == values.len() + 2
+                        && keys[values.len()].column == OrderColumn::InputOrder
+                        && keys.iter().all(|k| k.direction == Direction::Ascending),
+                    QueryOrder,
+                )?;
+                for (key, value) in keys.iter().zip(values) {
+                    let OrderColumn::Field { field } = key.column else {
+                        return Err(QueryOrder);
+                    };
+                    let column = rel.fields.get(&field).ok_or(InvalidRelationShape)?;
+                    require(
+                        !column.ty.optional
+                            && column.ty.requires_integrity.is_none()
+                            && column.nested_path.is_none(),
+                        OperandType,
+                    )?;
+                    self.typed(*value, column.ty.ty)?;
+                    require(
+                        effects.reads.fields.contains(&FieldUse {
+                            relation: *relation,
+                            field,
+                        }),
+                        UndeclaredRead,
+                    )?;
+                }
+                let element = match self.outcome()? {
+                    TypeDef::Optional { value } if *first => value,
+                    TypeDef::Array { element } if !first => element,
+                    _ => return Err(ResultType),
+                };
+                require(
+                    s.ty(*element)?
+                        == &TypeDef::Reference {
+                            kind: RefKind::RowRef {
+                                row_type: rel.row_type,
+                            },
+                        },
+                    ResultType,
+                )?;
+                LOCAL
+            }
             Operation::RowScan { relation } | Operation::RowResolve { relation, .. } => {
                 let rel = s.relation(*relation)?;
                 require(

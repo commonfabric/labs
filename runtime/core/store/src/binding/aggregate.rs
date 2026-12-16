@@ -101,6 +101,9 @@ impl Definition {
     }
 
     fn apply(&self, db: &Database, part: &Part, add: bool) -> Result<()> {
+        if let Some(changes) = db.changed_groups.borrow_mut().as_mut() {
+            changes.insert((self.target, part.class, part.group.clone()));
+        }
         // A separate class total keeps the ranking independent of the number
         // of integrity records. The labeled result always uses the partials.
         for (table, integrity) in [
@@ -153,11 +156,13 @@ impl Definition {
     }
 
     fn rebuild(&self, db: &Database, catalog: &Catalog) -> Result<()> {
+        db.changed_groups.replace(None);
         let table = name(self.target);
         db.batch(&format!("DELETE FROM {table}; DELETE FROM {table}_totals;"))?;
         let snapshot = Snapshot {
             db,
             catalog,
+            combined: None,
             observe: None,
         };
         for row in snapshot.scan_relation(self.source)? {
@@ -495,6 +500,143 @@ pub fn integer_group(mut group: &[u8]) -> Result<i64> {
         return Err(Error::Format("Trailing group key"));
     }
     decode(bytes)
+}
+
+use std::{
+    cmp::Reverse,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+pub(super) type Changes = Option<BTreeSet<(RelationKey, u32, Vec<u8>)>>;
+type Orders = BTreeMap<(RelationKey, Vec<u32>), CombinedOrder>;
+
+/// Shared by readers of one open store. An odd epoch means a commit can
+/// race the snapshot. Such a reader builds a private order if it needs one.
+#[derive(Default)]
+pub(super) struct Combined {
+    next_reader: AtomicU64,
+    epoch: AtomicU64,
+    orders: Mutex<Orders>,
+}
+
+#[derive(Default)]
+struct CombinedOrder {
+    readers: BTreeSet<u64>,
+    scores: BTreeMap<Vec<u8>, i128>,
+    order: BTreeSet<(Reverse<i128>, Vec<u8>)>,
+    dirty: BTreeSet<Vec<u8>>,
+}
+
+impl Combined {
+    pub(super) fn reader(&self) -> u64 {
+        self.next_reader.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The last reader of a class set releases its ranking and dirty keys.
+    pub(super) fn release(&self, reader: u64) {
+        self.orders
+            .lock()
+            .expect("aggregate orders")
+            .retain(|_, order| {
+                order.readers.remove(&reader);
+                !order.readers.is_empty()
+            });
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+    pub(super) fn begin(&self, db: &Database) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        if !self.orders.lock().expect("aggregate orders").is_empty() {
+            db.changed_groups.replace(Some(BTreeSet::new()));
+        }
+    }
+    pub(super) fn finish(&self, db: &Database) {
+        let mut held = self.orders.lock().expect("aggregate orders");
+        if let Some(changes) = db.changed_groups.take() {
+            for (target, class, group) in changes {
+                for ((relation, classes), order) in held.iter_mut() {
+                    if *relation == target && classes.binary_search(&class).is_ok() {
+                        order.dirty.insert(group.clone());
+                    }
+                }
+            }
+        } else {
+            held.clear();
+        }
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Snapshot<'_> {
+    /// Shares the combined ranking across callers of the same readable
+    /// classes. Only keys are cached. Integrity always comes from live parts.
+    pub fn combined_groups(
+        &self,
+        target: RelationKey,
+        classes: &[u32],
+        limit: usize,
+        build: bool,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        let mut private = Orders::new();
+        let mut shared = self.combined.and_then(|(cache, epoch, _)| {
+            let held = cache.orders.lock().expect("aggregate orders");
+            (epoch % 2 == 0 && epoch == cache.epoch()).then_some(held)
+        });
+        let orders = shared.as_deref_mut().unwrap_or(&mut private);
+        let key = (target, classes.to_vec());
+        if !orders.contains_key(&key) {
+            if !build {
+                return Ok(None);
+            }
+            let mut order = CombinedOrder::default();
+            let sql = format!("SELECT grp,v_1 FROM {}_totals WHERE conf=?", name(target));
+            for &class in classes {
+                self.db.scan(&sql, [class], |row| {
+                    let group: Vec<u8> = row.get(0)?;
+                    *order.scores.entry(group).or_default() += i128::from(decode(row.get(1)?)?);
+                    Ok(true)
+                })?;
+            }
+            order
+                .order
+                .extend(order.scores.iter().map(|(k, v)| (Reverse(*v), k.clone())));
+            self.db.record_build();
+            orders.insert(key.clone(), order);
+        }
+        let order = orders.get_mut(&key).expect("built order");
+        if let Some((_, _, reader)) = self.combined {
+            order.readers.insert(reader);
+        }
+        while let Some(group) = order.dirty.first().cloned() {
+            let mut score = None;
+            for &class in classes {
+                for part in self.partials(target, &group, class)? {
+                    *score.get_or_insert(0i128) += i128::from(part.value);
+                }
+            }
+            if let Some(old) = order.scores.remove(&group) {
+                order.order.remove(&(Reverse(old), group.clone()));
+            }
+            if let Some(value) = score {
+                order.scores.insert(group.clone(), value);
+                order.order.insert((Reverse(value), group.clone()));
+            }
+            order.dirty.remove(&group);
+        }
+        Ok(Some(
+            order
+                .order
+                .iter()
+                .take(limit)
+                .map(|(_, key)| key.clone())
+                .collect(),
+        ))
+    }
 }
 
 #[cfg(all(test, unix))]

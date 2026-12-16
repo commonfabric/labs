@@ -107,6 +107,10 @@ impl QueryDef {
                         functions.push(*function);
                         functions.extend(sub_key.iter().map(|sub| sub.key));
                     }
+                    Operator::FirstRows { key, compare, .. } => {
+                        functions.push(*key);
+                        functions.extend(compare);
+                    }
                     Operator::Group {
                         key, aggregates, ..
                     } => {
@@ -226,6 +230,8 @@ tagged! {
                              rows: TypeId, function: FunctionId, site: SiteId },
         21 => Project { [from: QueryEdge] sources: Vec<QueryEdge>, arguments: Vec<QueryArgument>, function: FunctionId, filter: bool, first: bool },
         22 => Sort { [from: QueryEdge] compare: FunctionId },
+        // A distinct key in source order, or the first row of each key.
+        24 => FirstRows { [from: QueryEdge] key: FunctionId, compare: Option<FunctionId>, site: SiteId },
         23 => Present { field: FieldUse },
         20 => RecomputedSearch { [from: QueryEdge] target: QueryArgument,
                                  function: FunctionId, direction: Direction },

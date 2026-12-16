@@ -252,6 +252,7 @@ impl<'a> Lower<'a, '_> {
                 | Operator::Project { function, .. }
                 | Operator::Map { function, .. }
                 | Operator::RecomputedSearch { function, .. } => function,
+                Operator::FirstRows { key, .. } => key,
                 Operator::Sort { compare, .. } => compare,
                 _ => continue,
             };
@@ -897,6 +898,237 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Fuses a distinct projection and a first-row aggregate only when
+    /// both callbacks name the same stored field and the same collection.
+    fn grouped_source(
+        &mut self,
+        pipe: &mut Pipeline,
+        f: &Frame,
+        e: &'a Expression<'a>,
+        path: &str,
+    ) -> Result<Option<QueryEdge>> {
+        let file = f.file.as_str();
+        let method = |e: &'a Expression<'a>, name: &str| {
+            let Expression::CallExpression(c) = self.list_initializer(file, e) else {
+                return None;
+            };
+            if !matches!(self.graph.operation(file,c).ok()?,Ty::Method(_,m) if m==name) {
+                return None;
+            }
+            Some((c.callee.as_member_expression()?.object(), c.as_ref()))
+        };
+        let slice = method(e, "slice");
+        let outer = method(slice.map_or(e, |p| p.0), "toSorted");
+        let groups = outer.map_or_else(|| slice.map_or(e, |p| p.0), |p| p.0);
+        let map = method(groups, "map");
+        let Expression::ArrayExpression(array) =
+            self.list_initializer(file, map.map_or(groups, |p| p.0))
+        else {
+            return Ok(None);
+        };
+        let [ArrayExpressionElement::SpreadElement(spread)] = array.elements.as_slice() else {
+            return Ok(None);
+        };
+        let Expression::NewExpression(set) = spread.argument.get_inner_expression() else {
+            return Ok(None);
+        };
+        if !matches!(set.callee.get_inner_expression(),Expression::Identifier(id) if id.name=="Set")
+            || set.arguments.len() != 1
+        {
+            return Ok(None);
+        }
+        let Some((source, projection)) = set.arguments[0]
+            .as_expression()
+            .and_then(|a| method(a, "map"))
+        else {
+            return Ok(None);
+        };
+        let source = self.list_initializer(file, source);
+        let Some(Binding::Field(name)) = self.binding(f, source) else {
+            return Ok(None);
+        };
+        let Some(slot) = self.state.get(&name) else {
+            return Ok(None);
+        };
+        if slot.field.is_some() || self.plan.inputs[&slot.input].wish.is_some() {
+            return Ok(None);
+        }
+        let relation = slot.relation;
+        let callback = |call: &'a CallExpression<'a>| {
+            let body = self.graph.callback(file, call).ok()?;
+            let [param] = body.params.items.as_slice() else {
+                return None;
+            };
+            if body.body.statements.len() != 1 {
+                return None;
+            }
+            Some((
+                param.pattern.get_binding_identifier()?.symbol_id.get()?,
+                body.returned()?.get_inner_expression(),
+            ))
+        };
+        let symbol = |e: &Expression| {
+            let Expression::Identifier(id) = e.get_inner_expression() else {
+                return None;
+            };
+            self.graph.sources[file].refs.get(&id.span.start).copied()
+        };
+        let Some((item, Expression::StaticMemberExpression(field))) = callback(projection) else {
+            return Ok(None);
+        };
+        if symbol(&field.object) != Some(item) {
+            return Ok(None);
+        }
+        let Some(&number) = self.lock.fields[&relation.0]
+            .active
+            .get(field.property.name.as_str())
+        else {
+            return Ok(None);
+        };
+        let column = FieldId(number);
+        let definition = &self.plan.relations[&relation].fields[&column];
+        if definition.ty.optional
+            || !matches!(
+                self.plan.types[definition.ty.ty.0 as usize],
+                TypeDef::String
+                    | TypeDef::Number
+                    | TypeDef::Int
+                    | TypeDef::Bool
+                    | TypeDef::Enum { .. }
+            )
+        {
+            return Ok(None);
+        }
+        let inner = if let Some((_, call)) = map {
+            let Some((group, Expression::ComputedMemberExpression(first))) = callback(call) else {
+                return Ok(None);
+            };
+            if !matches!(first.expression.get_inner_expression(),Expression::NumericLiteral(n) if n.value==0.)
+            {
+                return Ok(None);
+            }
+            let Some((filtered, sort)) = method(&first.object, "toSorted") else {
+                return Ok(None);
+            };
+            let Some((rows, filter)) = method(filtered, "filter") else {
+                return Ok(None);
+            };
+            if !matches!(self.binding(f,self.list_initializer(file,rows)),Some(Binding::Field(other)) if other==name)
+            {
+                return Ok(None);
+            }
+            let Some((row, Expression::BinaryExpression(eq))) = callback(filter) else {
+                return Ok(None);
+            };
+            let matches = |a: &Expression, b: &Expression| {
+                symbol(b) == Some(group)
+                    && matches!(a.get_inner_expression(),Expression::StaticMemberExpression(m) if symbol(&m.object)==Some(row)&&m.property.name==field.property.name)
+            };
+            if eq.operator.as_str() != "==="
+                || !(matches(&eq.left, &eq.right) || matches(&eq.right, &eq.left))
+            {
+                return Ok(None);
+            }
+            Some(sort)
+        } else {
+            None
+        };
+        let from = self.list_source(pipe, source, 0)?;
+        let projected = self.project(pipe, from.clone(), projection, None)?;
+        let Some(QueryNode {
+            operator: Operator::Map { function: key, .. },
+            ..
+        }) = pipe.nodes.pop()
+        else {
+            return Err(f.fail("expected a stored group field"));
+        };
+        let site = self
+            .lock
+            .site_id(&format!("{path}/apply"))
+            .map_err(|_| f.fail("missing group site"))?;
+        let mut comparator = |this: &mut Self, c: &'a CallExpression<'a>, ty| {
+            let [arg] = c.arguments.as_slice() else {
+                return Err(f.fail("expected comparator"));
+            };
+            let (compare, trace) = this.comparator(
+                file,
+                arg.as_expression()
+                    .ok_or_else(|| f.fail("expected comparator"))?,
+                ty,
+                None,
+            )?;
+            pipe.trace.extend(trace);
+            Ok(compare)
+        };
+        let compare = inner
+            .map(|sort| comparator(self, sort, from.row_type))
+            .transpose()?;
+        let ty = if compare.is_some() {
+            from.row_type
+        } else {
+            projected.row_type
+        };
+        let order = outer
+            .map(|(_, sort)| comparator(self, sort, ty))
+            .transpose()?;
+        let asc = |column| OrderKey {
+            column,
+            direction: Direction::Ascending,
+        };
+        let mut keys = vec![asc(OrderColumn::Field { field: column })];
+        if let Some(compare) = compare {
+            let Some((r, field, direction)) =
+                commonfabric_core_verify::row_field_sort(&self.plan, compare)
+            else {
+                return Err(f.fail("order groups by a stored number"));
+            };
+            if r != relation {
+                return Err(f.fail("expected the grouped relation"));
+            }
+            let sorted = commonfabric_core_verify::sorted_window_key(field, direction);
+            self.ordered_index(relation, sorted.clone());
+            keys.extend(sorted);
+        } else {
+            keys.extend([asc(OrderColumn::InputOrder), asc(OrderColumn::RowIdentity)]);
+        }
+        self.ordered_index(relation, keys);
+        let mut edge = pipe.add(
+            ty,
+            Operator::FirstRows {
+                from,
+                key,
+                compare,
+                site,
+            },
+        );
+        if let Some(compare) = order {
+            edge = pipe.add(
+                ty,
+                Operator::Sort {
+                    from: edge,
+                    compare,
+                },
+            );
+        }
+        if let Some((_, slice)) = slice {
+            let mut args = slice
+                .arguments
+                .iter()
+                .map(|a| {
+                    self.slice_argument(
+                        pipe,
+                        a.as_expression()
+                            .ok_or_else(|| f.fail("expected a bound"))?,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter();
+            let spec = self.window(args.next(), args.next());
+            edge = pipe.add(ty, Operator::Window { from: edge, spec });
+        }
+        Ok(Some(edge))
+    }
+
     pub(super) fn pipeline_output(
         &mut self,
         f: &mut Frame,
@@ -921,6 +1153,12 @@ impl<'a> Lower<'a, '_> {
             }
             _ => (e, None, false),
         };
+        let grouped = self.grouped_source(&mut pipe, f, e, path)?;
+        let (grouped, map) = if grouped.is_none() && map.is_some() {
+            (self.grouped_source(&mut pipe, f, window, path)?, map)
+        } else {
+            (grouped, None)
+        };
         let mut mapped = map.is_some();
         let mut tail = None;
         let mut collection_type = None;
@@ -939,39 +1177,48 @@ impl<'a> Lower<'a, '_> {
         let local = collection
             .as_ref()
             .is_some_and(|source| source.owned || source.equality);
-        let mut edge =
-            if !local && let Some((edge, spec)) = self.output_window(&mut pipe, f, e, path)? {
-                mapped = true;
-                tail = Some(spec);
-                edge
-            } else if let Some(edge) = self.vector_window(&mut pipe, window)? {
-                edge
-            } else if map.is_none_or(|c| {
-                self.graph
-                    .callback(&f.file, c)
-                    .is_ok_and(|body| body.params.items.len() == 1)
-            }) && self.keyed_source(f, window, 0)? == Some(true)
+        let mut edge = if let Some(edge) = grouped {
+            mapped = true;
+            if map.is_none()
+                && let TypeDef::Reference {
+                    kind: RefKind::RowRef { row_type },
+                } = self.plan.types[edge.row_type.0 as usize]
             {
-                // A bare union exports one value per row just like an identity map.
-                mapped = !count;
-                self.list_source(&mut pipe, window, 0)?
-            } else if collection.is_some() {
-                // A bare sort or filter exports the stored columns (PLAN-102).
-                // A map that returns a reference still exports that one value.
-                mapped = true;
-                let edge = self.list_source(&mut pipe, window, 0)?;
-                if map.is_none()
-                    && let TypeDef::Reference {
-                        kind: RefKind::RowRef { row_type },
-                    } = self.plan.types[edge.row_type.0 as usize]
-                {
-                    collection_type = Some(row_type);
-                }
+                collection_type = Some(row_type);
+            }
+            edge
+        } else if !local && let Some((edge, spec)) = self.output_window(&mut pipe, f, e, path)? {
+            mapped = true;
+            tail = Some(spec);
+            edge
+        } else if let Some(edge) = self.vector_window(&mut pipe, window)? {
+            edge
+        } else if map.is_none_or(|c| {
+            self.graph
+                .callback(&f.file, c)
+                .is_ok_and(|body| body.params.items.len() == 1)
+        }) && self.keyed_source(f, window, 0)? == Some(true)
+        {
+            // A bare union exports one value per row just like an identity map.
+            mapped = !count;
+            self.list_source(&mut pipe, window, 0)?
+        } else if collection.is_some() {
+            // A bare sort or filter exports the stored columns (PLAN-102).
+            // A map that returns a reference still exports that one value.
+            mapped = true;
+            let edge = self.list_source(&mut pipe, window, 0)?;
+            if map.is_none()
+                && let TypeDef::Reference {
+                    kind: RefKind::RowRef { row_type },
+                } = self.plan.types[edge.row_type.0 as usize]
+            {
+                collection_type = Some(row_type);
+            }
 
-                edge
-            } else {
-                return Ok(None);
-            };
+            edge
+        } else {
+            return Ok(None);
+        };
         let hit = edge.row_type;
         if let Some(map) = map {
             edge = self.project(&mut pipe, edge, map, None)?;

@@ -243,6 +243,52 @@ impl<'p> Machine<'p, '_, '_> {
                     }
                 ),
             ),
+            Operator::FirstRows {
+                from,
+                key,
+                compare,
+                site,
+            } => {
+                let Some(compare) = compare else {
+                    return self.distinct(rows(from)?, *key, (*site, node.row_type), calls);
+                };
+                let mut groups = BTreeMap::<Id, usize>::new();
+                let mut output = Vec::<QueryRow>::new();
+                for row in rows(from)? {
+                    let group = self.query_function(*key, vec![row.record.clone()], calls)?;
+                    let id = self.query_key_id(*site, &group, keys::DeriveKey::Distinct)?;
+                    if let Some(&i) = groups.get(&id) {
+                        let result = self.query_function(
+                            *compare,
+                            vec![row.record.clone(), output[i].record.clone()],
+                            calls,
+                        )?;
+                        self.use_read_label(&result.label)?;
+                        if numeric::as_number(&result.value)? < 0. {
+                            output[i].record = row.record.clone();
+                        }
+                    } else {
+                        let i = output.len();
+                        let rank = self.query_function(
+                            *compare,
+                            vec![row.record.clone(), row.record.clone()],
+                            calls,
+                        )?;
+                        self.use_read_label(&rank.label)?;
+                        groups.insert(id, i);
+                        let order = self.query_order(QueryOrder::Ordinal(i as u64))?;
+                        self.push_query_row(
+                            &mut output,
+                            QueryRow {
+                                id,
+                                record: row.record.clone(),
+                                order,
+                            },
+                        )?;
+                    }
+                }
+                Ok(output)
+            }
             Operator::Sort { from, compare } => {
                 let input = rows(from)?;
                 self.reserve_query_values(input.len(), 256)?;
@@ -1507,7 +1553,8 @@ impl OrderPosition<'_> {
 fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
     match operator {
         Operator::Project { from, sources, .. } => std::iter::once(from).chain(sources).collect(),
-        Operator::Sort { from, .. }
+        Operator::FirstRows { from, .. }
+        | Operator::Sort { from, .. }
         | Operator::Lookup { from, .. }
         | Operator::Filter { from, .. }
         | Operator::Map { from, .. }

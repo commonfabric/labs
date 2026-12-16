@@ -192,7 +192,7 @@ impl Read<'_, '_> {
         Ok(output)
     }
 
-    fn canonical_distinct(&mut self, value: Datum) -> Result<Datum, Refusal> {
+    pub(super) fn canonical_distinct(&mut self, value: Datum) -> Result<Datum, Refusal> {
         self.charge(1)?;
         let label = cfc::join(self.labels, &self.observation, &value.label)?;
         let value = match &*value.value {

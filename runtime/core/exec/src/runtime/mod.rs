@@ -2,6 +2,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod invocation;
+mod keyed;
+pub use keyed::{KeyRange, Seek, SeekResult};
 mod machine;
 mod membership;
 pub use membership::{MemberSnapshot, SpaceMember};
@@ -48,6 +50,7 @@ pub const HANDLER_FUEL_PER_BYTE: u64 = 2;
 pub struct Observations {
     pub rows: PlanKeys<RowKey>,
     pub fields: PlanTable<(RowKey, FieldId), Datum>,
+    pub ranges: Vec<KeyRange>,
     pub scans: PlanKeys<RelationId>,
     pub allocations: PlanTable<Id, (SiteId, u64)>,
 }
@@ -59,6 +62,10 @@ struct Overlay {
         collaborative::Address,
         collaborative::TextWrite,
     )>,
+    fetched_order: RowTable<u64>,
+    fetched: RowTable<Row>,
+    local_indexes: keyed::Indexes,
+    seeks: keyed::Updates,
     staged: Vec<Staged>,
     rows: RowTable<Option<Row>>,
     reads: Observations,
@@ -70,6 +77,7 @@ impl Observations {
     pub(crate) fn extend_reads(&mut self, other: Self) -> PlanTable<Id, (SiteId, u64)> {
         self.rows.extend(other.rows);
         self.fields.extend(other.fields);
+        self.ranges.extend(other.ranges);
         self.scans.extend(other.scans);
         other.allocations
     }

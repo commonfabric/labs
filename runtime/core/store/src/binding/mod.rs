@@ -9,6 +9,7 @@ mod probe;
 mod read_gate;
 mod release;
 pub use release::ReleaseMigration;
+pub mod groups;
 mod retention;
 mod rows;
 pub(crate) mod sender;
@@ -960,6 +961,7 @@ impl Store {
         self.db.request_work(|| {
             let tx = Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred)?;
             let result = query(&Snapshot {
+                combined: None,
                 observe: None,
                 db: &self.db,
                 catalog: &self.catalog,
@@ -1033,8 +1035,11 @@ impl Store {
             self.reset_wal()?;
         }
         probe::take_wal_frames();
+        let combined = &self.readers.combined;
+        combined.begin(&self.db);
         let result =
             bounded_transaction(&self.db, self.page_size, frames, |db| f(db, &self.catalog));
+        combined.finish(&self.db);
         if probe::take_wal_frames() >= checkpoint {
             self.checkpointer
                 .as_mut()
@@ -1300,10 +1305,17 @@ impl Writer<'_> {
 
 /// A connection that can hold a stable read snapshot for one request.
 pub struct Reader {
-    pinned: Option<u64>,
+    reader_id: u64,
+    pinned: Option<(u64, u64)>,
     db: Database,
     catalog: Option<(i64, Catalog)>,
     gate: Arc<ReadGate>,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.gate.combined.release(self.reader_id);
+    }
 }
 
 impl Reader {
@@ -1317,6 +1329,7 @@ impl Reader {
                 Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
             },
             catalog: None,
+            reader_id: gate.combined.reader(),
             pinned: None,
             gate,
         })
@@ -1331,7 +1344,7 @@ impl Reader {
         let gate = reader.borrow().gate.clone();
         let _request = gate.enter()?;
         reader.borrow().db.batch("BEGIN DEFERRED")?;
-        reader.borrow_mut().pinned = Some(time);
+        reader.borrow_mut().pinned = Some((time, gate.combined.epoch()));
         struct Pin<'a>(&'a RefCell<Reader>);
         impl Drop for Pin<'_> {
             fn drop(&mut self) {
@@ -1350,7 +1363,7 @@ impl Reader {
 
     /// The time used for expiry throughout the current request.
     pub fn snapshot_time(&self) -> Option<u64> {
-        self.pinned
+        self.pinned.map(|(time, _)| time)
     }
 
     /// Runs one request inside a read transaction.
@@ -1365,6 +1378,10 @@ impl Reader {
             .is_none()
             .then(|| Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred))
             .transpose()?;
+        let epoch = self
+            .pinned
+            .map_or_else(|| self.gate.combined.epoch(), |(_, e)| e);
+        let combined = Some((&self.gate.combined, epoch, self.reader_id));
         let versions = self
             .db
             .query("PRAGMA schema_version", [], |row| row.get(0))?;
@@ -1380,6 +1397,7 @@ impl Reader {
         }
         let (_, catalog) = self.catalog.as_ref().expect("loaded snapshot catalog");
         let result = f(&Snapshot {
+            combined,
             observe: None,
             db: &self.db,
             catalog,
@@ -1407,12 +1425,25 @@ impl Reader {
 
 /// The catalog and rows visible inside one read transaction.
 pub struct Snapshot<'a> {
+    combined: Option<(&'a aggregate::Combined, u64, u64)>,
     observe: Option<&'a (dyn Fn(ScanBatch<'_>) + Sync)>,
     db: &'a Database,
     catalog: &'a Catalog,
 }
 
 impl Snapshot<'_> {
+    /// A local write without a sequencer entry can also invalidate a view.
+    /// Never reuse an order across a racing commit at the same log position.
+    pub fn stable_epoch(&self) -> Option<u64> {
+        let (cache, epoch, _) = self.combined?;
+        (epoch % 2 == 0 && cache.epoch() == epoch).then_some(epoch)
+    }
+
+    /// Accounts for one demand-built ordering, independently of decoded rows.
+    pub fn record_combined_build(&self) {
+        self.db.record_build();
+    }
+
     /// The physical indexes whose classes an event must supply.
     pub fn indexes(&self, key: RelationKey) -> Result<Vec<Index>> {
         Ok(self

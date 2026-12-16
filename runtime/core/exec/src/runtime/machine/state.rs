@@ -42,7 +42,12 @@ impl Machine<'_, '_, '_> {
         }
         match self.overlay.rows.get(key) {
             Some(row) => row.as_ref(),
-            None if self.environment.in_scope(key) => self.environment.world.rows.get(key),
+            None if self.environment.in_scope(key) => self
+                .environment
+                .world
+                .rows
+                .get(key)
+                .or_else(|| self.overlay.fetched.get(key)),
             None => None,
         }
     }
@@ -1028,8 +1033,17 @@ impl Machine<'_, '_, '_> {
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
                 && let Some(previous) = previous_field_label(self.snapshot, key, *field)
+                    .cloned()
+                    .or_else(|| {
+                        self.overlay
+                            .fetched
+                            .get(key)?
+                            .fields
+                            .get(field)
+                            .map(|v| v.label.clone())
+                    })
             {
-                self.operand(previous)?;
+                self.operand(&previous)?;
             }
         }
         self.branch_on()?;

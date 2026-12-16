@@ -89,3 +89,397 @@ fn floor_returns_what_was_written() {
     store.update("msg-0000008", "changed").unwrap();
     store.checkpoint().unwrap();
 }
+
+#[test]
+fn t_lang_27_keyed_changes_and_t_lang_8_atomic_clear() {
+    keyed_changes(&[1_000, 10_000]);
+}
+
+#[test]
+#[ignore = "million-row scale run"]
+fn t_core_18_one_thousand_seeks_at_five_sizes() {
+    keyed_changes(&[1_000, 10_000, 100_000, 215_000, 1_000_000]);
+}
+
+fn compile_pattern(source: &str) -> commonfabric_core_ir::plan::ExecutablePlan {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_ir::plan::decode_executable;
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.ts".into(),
+        modules: [("main.ts".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    decode_executable(&compiled.plan_bytes).unwrap()
+}
+
+fn keyed_changes(sizes: &[u64]) {
+    use commonfabric_core_exec::{
+        Datum, Row, RowKey, Value, World,
+        cfc::Session,
+        eval::Evaluator,
+        runtime::{Change, Destination, WritePolicy},
+    };
+    use commonfabric_core_ir::{
+        identity::{Id, SpaceIdentity},
+        plan::*,
+    };
+    use commonfabric_core_kernel::{Clearance, LabelDictionary, make_principal};
+    use commonfabric_core_verify::verify_plan;
+    let source = r#"
+import {handler,pattern,type PatternState,type PerSpace,type Default} from '@commonfabric/pattern-language';
+interface Item { key:number }
+interface State { rows:PerSpace<Default<Item[],[]>> }
+const update=handler<{batch:number[]},State>(({batch},s)=>{
+    for(const key of batch){
+        const row=s.rows.find(r=>r.key===key);
+        if(row===undefined) s.rows.push({key});
+        else row.key=key;
+    }
+});
+const clear=handler<void,State>((_,s)=>{ for(const row of s.rows.slice()) s.rows.remove(row); });
+export default pattern((s:PatternState<State>)=>({update:update(s),clear:clear(s)}));
+"#;
+    let plan = compile_pattern(source);
+    let verified = verify_plan(&plan).unwrap();
+    let (&update, update_def) = plan
+        .handlers
+        .iter()
+        .find(|(_, d)| !d.effects.creates.is_empty())
+        .unwrap();
+    let (&clear, _) = plan
+        .handlers
+        .iter()
+        .find(|(_, d)| !d.effects.removes.is_empty())
+        .unwrap();
+    let relation = *update_def.effects.creates.iter().next().unwrap();
+    let field = *plan.relations[&relation].fields.keys().next().unwrap();
+    let TypeDef::Row { fields } = &plan.types[update_def.argument_row_type.0 as usize] else {
+        panic!()
+    };
+    let batch = fields.keys().next().unwrap().0;
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let session = Session::authenticated(
+        "Ada".into(),
+        public.clone(),
+        Clearance::new(&make_principal(0, &[]), &[], Default::default()),
+        vec![],
+        vec![],
+        0,
+    );
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let write = WritePolicy {
+        ceiling: public.clone(),
+        integrity: None,
+    };
+    let mut world = World {
+        existence: [(relation, public.clone())].into(),
+        field_labels: [((relation, field), public.clone())].into(),
+        destinations: [
+            (Destination::Field(relation, field), write.clone()),
+            (Destination::Membership(relation), write),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let value = |n: f64| Datum::new(Value::Number(Number::new(n)), public.clone());
+    let event = Datum::new(
+        Value::Record(
+            [(
+                batch,
+                Datum::new(
+                    Value::Array((0..1000).map(|n| value(n as f64 - 500.)).collect()),
+                    public.clone(),
+                ),
+            )]
+            .into(),
+        ),
+        public.clone(),
+    );
+    let mut fuel = None;
+    for &size in sizes {
+        for n in world.rows.len() as u64..size {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&n.to_be_bytes());
+            world.rows.insert(
+                RowKey {
+                    relation,
+                    id: Id::from_bytes(id),
+                },
+                Row {
+                    existence: public.clone(),
+                    fields: [(field, value(n as f64))].into(),
+                },
+            );
+        }
+        let inputs = Default::default();
+        let policies = Default::default();
+        let evaluator = Evaluator::new(&verified, &world, &session, &identity, &inputs, &policies);
+        let run = evaluator
+            .trace_handler(update, vec![event.clone()], 0, &mut labels, 1_000_000)
+            .unwrap();
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert_eq!(run.observations.ranges.len(), 1000);
+        assert!(run.observations.scans.is_empty());
+        assert_eq!(
+            run.changes
+                .iter()
+                .filter(|e| matches!(e.change, Change::Create(..)))
+                .count(),
+            500
+        );
+        assert_eq!(
+            run.changes
+                .iter()
+                .filter(|e| matches!(e.change, Change::Set(..)))
+                .count(),
+            500
+        );
+        assert_eq!(*fuel.get_or_insert(run.fuel_used), run.fuel_used);
+        let clear = evaluator
+            .trace_handler(
+                clear,
+                vec![Datum::new(
+                    Value::Record(Default::default()),
+                    public.clone(),
+                )],
+                1,
+                &mut labels,
+                1_000_000,
+            )
+            .unwrap();
+        assert_eq!(
+            clear.changes.len() as u64,
+            if clear.result.is_ok() { size } else { 0 }
+        );
+    }
+}
+
+#[test]
+fn t_view_26_first_row_windows_match_recomputation() {
+    use commonfabric_core_exec::{
+        Datum, Row, RowKey, Value, World,
+        cfc::Session,
+        eval::{Evaluator, indexed::sorted_window},
+    };
+    use commonfabric_core_ir::{
+        identity::{Id, SpaceIdentity},
+        plan::*,
+    };
+    use commonfabric_core_kernel::{Clearance, LabelDictionary, make_principal};
+    use commonfabric_core_store::{
+        binding::{Row as Stored, Store},
+        schema::{Index, RelationKey, Value as Column},
+    };
+    let plan = compile_pattern(
+        r#"
+import {pattern,type PatternState,type PerSpace,type Default} from '@commonfabric/pattern-language';
+interface Message { conversation:number; sentAt:number }
+interface State { messages:PerSpace<Default<Message[],[]>> }
+const newest = (a:Message,b:Message)=>b.sentAt-a.sentAt;
+export default pattern((state:PatternState<State>)=>{
+    const {messages}=state;
+    const conversations=[...new Set(messages.map(m=>m.conversation))];
+    return {threads:conversations.map(c=>messages.filter(m=>m.conversation===c).toSorted(newest)[0])
+        .toSorted(newest).slice(0,50).map(m=>({conversation:m.conversation,sentAt:m.sentAt}))};
+});
+"#,
+    );
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let (query, window) = plan
+        .queries
+        .keys()
+        .find_map(|&q| Some((q, sorted_window(&plan, q)?)))
+        .unwrap();
+    let relation = window.relation;
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation,
+    };
+    let Index::Declared(index) = window.first.as_ref().unwrap().grouped else {
+        panic!()
+    };
+    let IndexDef::Ordered { keys } = &plan.relations[&relation].indexes[&SearchIndexId(index)]
+    else {
+        panic!()
+    };
+    let column = |n: usize| match keys[n].column {
+        OrderColumn::Field { field } => field,
+        _ => panic!(),
+    };
+    let (group, rank) = (column(0), column(1));
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&plan).unwrap();
+    let indexes = store.indexes(key).unwrap();
+    let mut reader = store.reader().unwrap();
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let viewer = Session::authenticated(
+        "Ada".into(),
+        public.clone(),
+        Clearance::new(&make_principal(0, &[]), &[], Default::default()),
+        vec![],
+        vec![],
+        0,
+    );
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let empty = || World {
+        existence: [(relation, public.clone())].into(),
+        field_labels: [
+            ((relation, group), public.clone()),
+            ((relation, rank), public.clone()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let mut all = empty();
+    let evaluate = |w: &World, labels: &mut LabelDictionary| {
+        Evaluator::new(
+            &verified,
+            w,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .query(query, &[], labels, 100_000_000, &mut Default::default())
+        .unwrap()
+    };
+    // Compare the full readable input with the selected rows after each
+    // commit. The final commit adds one readable and two withheld rows,
+    // including the entire group 52, to the otherwise public relation.
+    for batch in [
+        Vec::new(),
+        (1..=51).map(|n| (n, n, n)).collect(),
+        vec![(52, 1, 51)],
+        (53..=10_052).map(|n| (n, 1, n)).collect(),
+        vec![(10_053, 2, 20_000)],
+        vec![
+            (10_054, 3, 21_000),
+            (10_055, 3, 22_000),
+            (10_056, 52, 23_000),
+        ],
+    ] {
+        let mut mixed = false;
+        store
+            .write(|writer| {
+                for (n, g, r) in batch {
+                    let n = n as u64;
+                    let mut id = [0; 32];
+                    id[..8].copy_from_slice(&n.to_be_bytes());
+                    let row = RowKey {
+                        relation,
+                        id: Id::from_bytes(id),
+                    };
+                    let class = match n {
+                        10_054 => 1,
+                        10_055 | 10_056 => 2,
+                        _ => 0,
+                    };
+                    mixed |= class != 0;
+                    if class != 2 {
+                        all.row_order.insert(row.clone(), (n, public.clone()));
+                        let value = |v| Datum::new(Value::Number(Number::new(v)), public.clone());
+                        all.rows.insert(
+                            row,
+                            Row {
+                                existence: public.clone(),
+                                fields: [(group, value(g as f64)), (rank, value(r as f64))].into(),
+                            },
+                        );
+                    }
+                    writer.upsert(
+                        key,
+                        &Stored {
+                            id,
+                            owner: [1; 32],
+                            issuer: None,
+                            partition: 0,
+                            expiry: None,
+                            version: 1,
+                            labels: Default::default(),
+                            occurrence: Some(n.to_be_bytes().to_vec()),
+                            fields: [
+                                (group.0, Column::number(g as f64)),
+                                (rank.0, Column::number(r as f64)),
+                            ]
+                            .into(),
+                            field_labels: [(group.0, class)].into(),
+                            reference_labels: Default::default(),
+                            visibility: indexes
+                                .iter()
+                                .map(|&i| {
+                                    (
+                                        i,
+                                        if i == Index::Declared(index) {
+                                            class
+                                        } else {
+                                            0
+                                        },
+                                    )
+                                })
+                                .collect(),
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut selected = empty();
+        let page = reader
+            .read(|s| {
+                if !mixed {
+                    return window.seek(s, key, &[1; 32], 0, &[], |_| true);
+                }
+                let first = window.first.as_ref().unwrap();
+                first.readable(
+                    s,
+                    commonfabric_core_store::binding::groups::Groups {
+                        relation: key,
+                        owner: &[1; 32],
+                        time: 0,
+                        ordered: window.index,
+                        grouped: first.grouped,
+                    },
+                    &[0],
+                    &[0, 1],
+                    50,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        for (i, stored) in page.into_iter().enumerate() {
+            let k = RowKey {
+                relation,
+                id: Id::from_bytes(stored.id),
+            };
+            selected
+                .row_order
+                .insert(k.clone(), (i as u64, public.clone()));
+            selected.rows.insert(k.clone(), all.rows[&k].clone());
+        }
+        let expected = evaluate(&all, &mut labels);
+        let actual = evaluate(&selected, &mut labels);
+        assert_eq!(actual.existence, expected.existence);
+        let records = |output: commonfabric_core_exec::eval::QueryOutput| {
+            output
+                .rows
+                .into_iter()
+                .map(|row| (row.id, row.record))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(records(actual), records(expected));
+    }
+}

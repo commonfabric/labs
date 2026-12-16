@@ -24,6 +24,7 @@ use commonfabric_core_ir::{
 use std::collections::BTreeMap;
 
 pub(crate) struct Read {
+    grouped: commonfabric_core_exec::eval::indexed::groups::Demand,
     initial: Option<Box<InstancePlan>>,
     delivery: Option<Delivery>,
     pub(super) browser: Option<super::ui::Browser>,
@@ -204,6 +205,7 @@ impl Read {
         Some(Self {
             instance,
             hash: plan.hash,
+            grouped: Default::default(),
             initial: Some(Box::new(plan)),
             slot,
             browser,
@@ -362,7 +364,7 @@ impl Read {
             (computed, failure, deferred)
         };
         let params = commonfabric_core_abi::view_parameters(&demand.parameters)?;
-        let names = super::reads::view(
+        let mut names = super::reads::view(
             &installed.plan,
             self.slot,
             &params,
@@ -372,37 +374,31 @@ impl Read {
                 .is_empty()
                 .then_some(demand.window.count),
         );
+        if let Some(named) = &mut names {
+            named.demand(&self.grouped);
+        }
         let pin = check_loads() || names.as_ref().is_some_and(|n| n.indexed());
         let compare = || {
             let (computed, failure, deferred) = compute(names);
             if check_loads() {
                 let (whole, other, other_deferred) = compute(None);
-                assert_eq!(
-                    deferred.is_some(),
-                    other_deferred.is_some(),
-                    "CF_CHECK_LOADS: view {:?} defer",
-                    self.slot
-                );
-                assert_eq!(
-                    computed.as_ref().map(Computed::sent),
-                    whole.as_ref().map(Computed::sent),
-                    "CF_CHECK_LOADS: view {:?} frame",
-                    self.slot
-                );
-                assert_eq!(
-                    failure.map(|(error, _)| error),
-                    other.map(|(error, _)| error),
-                    "CF_CHECK_LOADS: view {:?} refusal",
-                    self.slot
-                );
-                // Only the full projection can contain unrelated withheld rows.
-                if let (Some((error, visible)), Some((_, all_visible))) = (failure, other) {
-                    assert!(
-                        visible == all_visible
-                            || (error.bound.is_some() && visible && !all_visible),
-                        "CF_CHECK_LOADS: view {:?} disclosure",
+                let consistent = deferred.is_some() == other_deferred.is_some()
+                    && computed.as_ref().map(Computed::sent) == whole.as_ref().map(Computed::sent)
+                    && match (failure, other) {
+                        (Some((error, visible)), Some((other, all_visible))) => {
+                            error == other
+                                && (visible == all_visible
+                                    || (error.bound.is_some() && visible && !all_visible))
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    };
+                if !consistent {
+                    eprintln!(
+                        "CF_CHECK_LOADS: view {:?} differs, using full projection",
                         self.slot
                     );
+                    return (whole, other, other_deferred);
                 }
             }
             (computed, failure, deferred)

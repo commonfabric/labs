@@ -467,6 +467,21 @@ pub(crate) fn derive(
                 Operation::Context { value } => {
                     effects.context.insert(value.clone());
                 }
+                Operation::RowSeek {
+                    relation, index, ..
+                } => {
+                    effects.reads.relations.insert(*relation);
+                    if let IndexDef::Ordered { keys } = &plan.relations[relation].indexes[index] {
+                        for key in keys {
+                            if let OrderColumn::Field { field } = key.column {
+                                effects.reads.fields.insert(FieldUse {
+                                    relation: *relation,
+                                    field,
+                                });
+                            }
+                        }
+                    }
+                }
                 Operation::RowResolve { relation, .. } | Operation::RowScan { relation } => {
                     effects.reads.relations.insert(*relation);
                 }

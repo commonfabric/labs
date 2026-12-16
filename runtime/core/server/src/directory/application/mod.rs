@@ -209,6 +209,7 @@ impl Worker {
 }
 
 struct Projection {
+    seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
     origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     borrowed: std::collections::BTreeSet<RelationId>,
@@ -458,6 +459,7 @@ impl Execution<'_> {
         let mut borrowed = std::collections::BTreeSet::new();
         let mut contextual = context::Rows::new();
         let mut append_positions = BTreeMap::new();
+        let mut seeks = BTreeMap::new();
         let mut pending_window = None;
 
         let (mut bindings, positions) = if let Some((view, image)) = &installed.branch {
@@ -548,9 +550,14 @@ impl Execution<'_> {
                 ) {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
-                    let target = load.window.as_ref()?.relation;
+                    let target = load.window.as_ref().map(|w| w.relation);
+                    if target.is_none() && load.seeks.is_empty() {
+                        return None;
+                    }
                     load.scanned
-                        .extend(plan.relations.keys().copied().filter(|r| *r != target));
+                        .extend(plan.relations.keys().copied().filter(|r| {
+                            Some(*r) != target && !load.seeks.iter().any(|(id, _)| id == r)
+                        }));
                 }
                 Some(load)
             });
@@ -643,6 +650,25 @@ impl Execution<'_> {
                         if let Some(loaded) = &loaded
                             && !loaded.scan(relation, collection.is_some())
                         {
+                            if loaded.seeks.iter().any(|(r, _)| *r == relation) {
+                                for &(r, index) in &loaded.seeks {
+                                    if r == relation {
+                                        let classes = snapshot.projection_classes(
+                                            key,
+                                            commonfabric_core_store::schema::Index::Declared(
+                                                index.0,
+                                            ),
+                                            time as i64,
+                                            &instance,
+                                        )?;
+                                        seeks.insert((r, index), classes);
+                                    }
+                                }
+                                let position =
+                                    snapshot.seek_append_position(key, &instance, time as i64)?;
+                                append_positions.insert(relation, position);
+                                continue;
+                            }
                             // A window reads the rows at the start of its
                             // index, where those answer as the relation does.
                             let window = loaded.window.as_ref().filter(|w| w.relation == relation);
@@ -896,6 +922,45 @@ impl Execution<'_> {
             target.row.fields.insert(address.field.0, v.value.clone());
             target.row.field_labels.insert(address.field.0, v.label);
         }
+        if !seeks.is_empty() {
+            let peer = peer?;
+            let viewer = reads::Viewer {
+                store: &store,
+                clearance: &clearance,
+                has_read_grant: peer.verified.has_read_grant(),
+                grant: delegated.map(|p| crate::describe::clearance_at(p, &store, time)),
+                admits: &|l| peer.verified.admits_label(l),
+                delegated: &|l| peer.verified.admits_read_label(l),
+            };
+            for &(relation, _) in seeks.keys() {
+                let key = RelationKey {
+                    lineage: plan.header.lineage,
+                    relation,
+                };
+                if !reader
+                    .read(|s| viewer.projection_admitted(s, key, &instance))
+                    .ok()?
+                {
+                    if !viewer.has_read_grant || viewer.grant.is_some() {
+                        return None;
+                    }
+                    // The grant belongs to another space. Apply local bounds
+                    // here and leave Home's authority check to its provider.
+                    let local = reads::Viewer {
+                        has_read_grant: false,
+                        grant: None,
+                        ..viewer
+                    };
+                    if !reader
+                        .read(|s| local.projection_admitted(s, key, &instance))
+                        .ok()?
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        let mut grouped_labels = vec![];
         let mut withheld_membership = None;
         if let Some((key, window)) = pending_window {
             let relation = window.relation;
@@ -930,6 +995,16 @@ impl Execution<'_> {
                             &prefix,
                         )?
                     {
+                        if let Some(first) = &window.first {
+                            for id in snapshot.projection_classes(
+                                key,
+                                first.grouped,
+                                time as i64,
+                                &instance,
+                            )? {
+                                grouped_labels.push((relation, id));
+                            }
+                        }
                         return Ok(Some(found));
                     }
                     // Strict scans observe every live row's existence.
@@ -1003,6 +1078,15 @@ impl Execution<'_> {
             vec![]
         };
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        for (relation, id) in grouped_labels {
+            let value = labels
+                .intern(ui::portable(reads::resolved_class(&store, id)?)?)
+                .ok()?;
+            let joined = labels
+                .join_ids(world.existence.get(&relation)?, &value)
+                .ok()?;
+            world.existence.insert(relation, joined);
+        }
         if let Some((relation, class)) = withheld_membership {
             let label = labels
                 .join_ids(world.existence.get(&relation)?, &classes[&class])
@@ -1155,6 +1239,7 @@ impl Execution<'_> {
             policy.access.display.push(fact);
         }
         Some(Projection {
+            seeks,
             configured,
             origins,
             borrowed,

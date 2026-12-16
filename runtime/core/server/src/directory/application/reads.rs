@@ -34,6 +34,7 @@ use crate::{
 /// The relations a request names, and the one among them that it reads only
 /// as a window of an index.
 pub(in crate::directory) struct Named {
+    seeks: BTreeSet<(RelationId, SearchIndexId)>,
     relations: BTreeSet<RelationId>,
     window: Option<SortedWindow>,
     /// The relations an event appends to. It creates rows in them and has no
@@ -42,6 +43,15 @@ pub(in crate::directory) struct Named {
 }
 
 impl Named {
+    pub(super) fn demand(
+        &mut self,
+        demand: &commonfabric_core_exec::eval::indexed::groups::Demand,
+    ) {
+        if let Some(first) = self.window.as_mut().and_then(|w| w.first.as_mut()) {
+            first.demand = demand.clone();
+        }
+    }
+
     pub(super) fn indexed(&self) -> bool {
         self.window.is_some()
     }
@@ -102,6 +112,7 @@ pub(super) fn view(
             window
         });
     view.template.is_none().then(|| Named {
+        seeks: Default::default(),
         relations: collections(plan, view.inputs.iter().cloned()),
         window,
         appends: BTreeSet::new(),
@@ -139,12 +150,6 @@ pub(super) fn handler(
             .chain(&effects.writes)
             .map(|field| field.relation),
     );
-    for query in &effects.reads.queries {
-        relations.extend(collections(
-            plan,
-            plan.queries.get(query)?.inputs.iter().cloned(),
-        ));
-    }
     let mut parameters = vec![handler.argument_row_type];
     for input in handler.state.values() {
         // A collection the handler is given is not read by being given. A
@@ -158,9 +163,24 @@ pub(super) fn handler(
             parameters.push(ty);
         }
     }
-    relations.extend(arguments);
-    include_type_targets(plan, parameters, &mut relations)?;
+    let mut mandatory = arguments.iter().copied().collect::<BTreeSet<_>>();
+    include_type_targets(plan, parameters, &mut mandatory)?;
+    for query in &effects.reads.queries {
+        mandatory.extend(collections(
+            plan,
+            plan.queries.get(query)?.inputs.iter().cloned(),
+        ));
+    }
+    let mut seeks = commonfabric_core_exec::eval::indexed::handler_seeks(plan, handler)?;
+    seeks.retain(|(r, _)| {
+        !mandatory.contains(r)
+            && local_fields(plan, *r)
+            && plan.relations[r].scope == Scope::PerSpace
+            && commonfabric_core_exec::eval::indexed::plain_columns(plan, &plan.relations[r])
+    });
+    relations.extend(mandatory);
     Some(Named {
+        seeks,
         appends: effects.creates.difference(&relations).copied().collect(),
         relations,
         window: None,
@@ -184,6 +204,7 @@ pub(super) fn singletons<'a>(
 /// What a projection loads for a request: the relations it scans, and the
 /// relation it reads the start of an index of.
 pub(super) struct Loaded {
+    pub seeks: BTreeSet<(RelationId, SearchIndexId)>,
     pub scanned: BTreeSet<RelationId>,
     pub window: Option<SortedWindow>,
     pub appends: BTreeSet<RelationId>,
@@ -203,6 +224,7 @@ impl Loaded {
 /// them.
 pub(super) fn loaded(plan: &ExecutablePlan, lock: Option<&[u8]>, named: Named) -> Option<Loaded> {
     let Named {
+        mut seeks,
         mut relations,
         window,
         appends,
@@ -210,8 +232,13 @@ pub(super) fn loaded(plan: &ExecutablePlan, lock: Option<&[u8]>, named: Named) -
     if let Some(window) = &window {
         relations.remove(&window.relation);
     }
+    for (r, _) in &seeks {
+        relations.remove(r);
+    }
     let scanned = scanned(plan, lock, relations)?;
+    seeks.retain(|(r, _)| !scanned.contains(r));
     Some(Loaded {
+        seeks,
         window: window.filter(|window| !scanned.contains(&window.relation)),
         appends: appends.difference(&scanned).copied().collect(),
         scanned,

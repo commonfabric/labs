@@ -335,7 +335,10 @@ impl Read<'_, '_> {
         for index in (0..=end).rev() {
             if demand[index].uses != 0 {
                 let op = &query.nodes[index].operator;
-                let windowed = demand[index].windowed || matches!(op, Operator::Window { .. });
+                // A final one-to-one map feeds a paged output directly.
+                let windowed = demand[index].windowed
+                    || matches!(op, Operator::Window { .. })
+                    || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
                 visit_inputs(op, |edge| {
                     let source = &mut demand[edge.node.0 as usize];
                     source.uses += 1;
@@ -526,6 +529,64 @@ impl Read<'_, '_> {
             | Operator::Filter { from, .. }
             | Operator::Map { from, .. } => {
                 self.transform(&node.operator, rows(from), graph, params)
+            }
+            Operator::FirstRows {
+                from,
+                key,
+                compare,
+                site,
+            } => {
+                let mut groups = crate::Positions::default();
+                let mut output = Vec::<OutputRow>::new();
+                for row in rows(from) {
+                    self.charge(1)?;
+                    let group = self.unary(*key, &row.record)?;
+                    let id = self.derive(*site, &group, DerivedKey::Distinct)?;
+                    let i = crate::position(&mut groups, id, output.len());
+                    if i == output.len() {
+                        // A singleton still contributes the label of the rank.
+                        if let Some(compare) = compare {
+                            let result = self
+                                .function(*compare, vec![row.record.clone(), row.record.clone()])?;
+                            self.observe(&result.label)?;
+                        }
+                        let record = if compare.is_some() {
+                            row.record.clone()
+                        } else {
+                            group
+                        };
+                        self.push_row(
+                            &mut output,
+                            OutputRow {
+                                id,
+                                record,
+                                order: if compare.is_some() {
+                                    ordinal(i)
+                                } else {
+                                    row.order.clone()
+                                },
+                            },
+                        )?;
+                    } else if let Some(compare) = compare {
+                        let result = self.function(
+                            *compare,
+                            vec![row.record.clone(), output[i].record.clone()],
+                        )?;
+                        self.observe(&result.label)?;
+                        if crate::runtime::numeric::as_number(&result.value)
+                            .map_err(|_| Refusal::InvalidInput)?
+                            < 0.
+                        {
+                            output[i].record = row.record.clone();
+                        }
+                    }
+                }
+                if compare.is_none() {
+                    for row in &mut output {
+                        row.record = self.canonical_distinct(row.record.clone())?;
+                    }
+                }
+                Ok(output)
             }
             Operator::Sort { from, compare } => {
                 let input = rows(from);
@@ -2168,7 +2229,8 @@ fn visit_inputs<'a>(operator: &'a Operator, mut visit: impl FnMut(&'a QueryEdge)
             visit(from);
             sources.iter().for_each(visit);
         }
-        Operator::Sort { from, .. }
+        Operator::FirstRows { from, .. }
+        | Operator::Sort { from, .. }
         | Operator::Lookup { from, .. }
         | Operator::Filter { from, .. }
         | Operator::Map { from, .. }

@@ -198,6 +198,7 @@ fn an_argument_target_overrides_an_append() {
 
 fn window() -> SortedWindow {
     SortedWindow {
+        first: None,
         relation: REL,
         index: Index::Declared(1),
         rows: Some(1),
@@ -210,6 +211,7 @@ fn window() -> SortedWindow {
 fn a_second_use_of_a_window_relation_requires_all_rows() {
     let plan = fixture();
     let names = Named {
+        seeks: Default::default(),
         relations: [REL].into(),
         window: Some(window()),
         appends: Default::default(),
@@ -419,6 +421,8 @@ fn install_ordered(mut store: Store) -> (Store, RelationKey, LabelStore) {
     let def = plan.relations.get_mut(&REL).unwrap();
     def.fields.insert(COUNT, def.fields[&KEY].clone());
     let mut keys = commonfabric_core_verify::sorted_window_key(COUNT, Direction::Descending);
+    def.indexes
+        .insert(SearchIndexId(2), IndexDef::Ordered { keys: keys.clone() });
     keys.insert(
         0,
         OrderKey {
@@ -700,5 +704,154 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
             .map(|r| r.id[7])
             .collect::<Vec<_>>(),
         expected
+    );
+}
+
+#[test]
+fn t_view_26_first_rows_complete_ties_and_replace_winners() {
+    let (mut store, key, _labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    let query = SortedWindow {
+        index: Index::Declared(2),
+        first: Some(commonfabric_core_exec::eval::indexed::groups::FirstRows {
+            grouped: Index::Declared(1),
+            demand: Default::default(),
+        }),
+        ..window()
+    };
+    let read = |store: &Store| {
+        store
+            .reader()
+            .unwrap()
+            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id[7])
+            .collect::<Vec<_>>()
+    };
+    assert!(read(&store).is_empty());
+    let put = |store: &mut Store, id, group, rank, class| {
+        let mut row = ordered_row(&indexes, id, rank);
+        row.fields.insert(KEY.0, Value::number(group));
+        for c in row.visibility.values_mut() {
+            *c = class;
+        }
+        row.labels.existence = class;
+        store.write(|w| w.upsert(key, &row)).unwrap();
+    };
+    put(&mut store, 1, 1., 1., 0);
+    put(&mut store, 2, 2., 5., 1);
+    put(&mut store, 3, 1., 5., 0);
+    assert_eq!(read(&store), [3]);
+    put(&mut store, 4, 2., 8., 0);
+    assert_eq!(read(&store), [4]);
+}
+
+#[test]
+fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
+    let (mut store, key, _labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    store
+        .write(|w| {
+            for n in 1..=10_050 {
+                let mut row = ordered_row(&indexes, n, n as f64);
+                row.fields.insert(KEY.0, Value::number(n.min(51) as f64));
+                w.upsert(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let query = SortedWindow {
+        rows: Some(50),
+        index: Index::Declared(2),
+        first: Some(commonfabric_core_exec::eval::indexed::groups::FirstRows {
+            grouped: Index::Declared(1),
+            demand: Default::default(),
+        }),
+        ..window()
+    };
+    let mut connection = store.reader().unwrap();
+    connection.take_work();
+    for turn in 0..2 {
+        let rows = connection
+            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 50);
+        assert_eq!(&rows[0].id[..8], &10050u64.to_be_bytes());
+        assert_eq!(rows[1].id[7], 50);
+        assert_eq!(rows[49].id[7], 2);
+        let work = connection.take_work();
+        assert_eq!(work.rows_decoded, 50);
+        assert_eq!(work.combined_builds, u64::from(turn == 0));
+        if turn == 1 {
+            assert!(work.rows_read < 100, "{work:?}");
+        }
+    }
+    let mut replacement = ordered_row(&indexes, 1, 20_000.);
+    replacement.fields.insert(KEY.0, Value::number(1.));
+    store.write(|w| w.upsert(key, &replacement)).unwrap();
+    let rows = connection
+        .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows[0].id, replacement.id);
+    assert_eq!(&rows[1].id[..8], &10050u64.to_be_bytes());
+}
+
+#[test]
+fn t_view_26_first_rows_of_two_readable_classes_out_of_three() {
+    use commonfabric_core_store::binding::groups::Groups;
+    let (mut store, key, _labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    let grouped = Index::Declared(1);
+    let ordered = Index::Declared(2);
+    store
+        .write(|w| {
+            for (id, g, class) in [(1, 1., 0), (2, 1., 1), (3, 2., 0), (4, 1., 2), (5, 3., 2)] {
+                let mut row = ordered_row(&indexes, id, id as f64);
+                row.fields.insert(KEY.0, Value::number(g));
+                row.visibility.insert(grouped, class);
+                row.field_labels.insert(KEY.0, class);
+                w.upsert(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let first = commonfabric_core_exec::eval::indexed::groups::FirstRows {
+        grouped,
+        demand: Default::default(),
+    };
+    let rows = store
+        .read(|s| {
+            first.readable(
+                s,
+                Groups {
+                    relation: key,
+                    owner: &[1; 32],
+                    time: 42,
+                    ordered,
+                    grouped,
+                },
+                &[0],
+                &[0, 1],
+                50,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.iter().map(|r| r.id[7]).collect::<Vec<_>>(), [3, 2]);
+    let strict = SortedWindow {
+        index: ordered,
+        first: Some(first),
+        rows: Some(50),
+        ..window()
+    };
+    assert!(
+        store
+            .read(|s| strict.seek(s, key, &[1; 32], 42, &[], |class| class != 2))
+            .unwrap()
+            .is_none()
     );
 }

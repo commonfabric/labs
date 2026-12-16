@@ -2341,10 +2341,20 @@ impl<'a> Lower<'a, '_> {
                     LabelExpr::Dynamic,
                 );
             }
-            let origin = nodes
+            let identity = nodes
                 .iter()
-                .rposition(|node| matches!(node.operator, Operator::Union { .. }))
-                .unwrap_or(0);
+                .enumerate()
+                .rev()
+                .find_map(|(i, node)| match node.operator {
+                    Operator::FirstRows { key, site, .. } => {
+                        Some(ElementIdentity::Distinct { key, site })
+                    }
+                    Operator::Union { .. } => Some(ElementIdentity::Input {
+                        from: NodeId(i as u32),
+                    }),
+                    _ => None,
+                })
+                .unwrap_or(ElementIdentity::Input { from: NodeId(0) });
             self.plan.queries.insert(
                 query,
                 QueryDef {
@@ -2354,9 +2364,7 @@ impl<'a> Lower<'a, '_> {
                     viewer_dependent: inputs.contains(&ViewInput::Viewer),
                     inputs: inputs.clone(),
                     identity: if mapped && !untraced {
-                        ElementIdentity::Input {
-                            from: NodeId(origin as u32),
-                        }
+                        identity
                     } else {
                         ElementIdentity::Untraced
                     },
@@ -2603,6 +2611,7 @@ fn prune<T>(slots: &mut Vec<T>, ids: &Map<ValueId, ValueId>) {
 fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<()> {
     use Operation::*;
     match op {
+        RowSeek { values, .. } => values.iter_mut().for_each(visit),
         Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
         If { condition, yes, no } => {
             visit(condition);
