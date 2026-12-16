@@ -316,6 +316,7 @@ impl Connection {
     /// would act under that too (RUN-12, RUN-26).
     fn drives(&self, session: &SessionId) -> Result<(), ProtocolError> {
         self.visible(session)?;
+        self.not_worker(session)?;
         match self.service.parent(session) {
             None => Ok(()),
             Some(_) => Err(caller(
@@ -323,6 +324,16 @@ impl Connection {
                 "The session is a child, and its parent's run alone acts on it.",
             )),
         }
+    }
+
+    fn not_worker(&self, session: &SessionId) -> Result<(), ProtocolError> {
+        if self.service.worker_session(session)? {
+            return Err(caller(
+                Class::authority(),
+                "Only serve --requests can resume this request.",
+            ));
+        }
+        Ok(())
     }
 
     fn visible(&self, session: &SessionId) -> Result<(), ProtocolError> {
@@ -348,6 +359,9 @@ impl Connection {
         }
         let mut sessions = Vec::new();
         for key in &params.keys {
+            if crate::worker::reserved(key) {
+                continue;
+            }
             if let Some(session) = self.service.session_of_key(key)? {
                 self.lock().insert(session.clone());
                 sessions.push(KeyedSession {
@@ -375,7 +389,18 @@ impl Connection {
                 out.respond(id, described).await;
             }
             Call::SessionOpen(params) => {
-                let opened = self.service.open_session(grant, params).await;
+                let opened = if params
+                    .idempotency_key
+                    .as_ref()
+                    .is_some_and(crate::worker::reserved)
+                {
+                    Err(caller(
+                        Class::authority(),
+                        "This key is reserved for requests.",
+                    ))
+                } else {
+                    self.service.open_session(grant, params).await
+                };
                 let opened = opened.and_then(|session| {
                     self.lock().insert(session.clone());
                     state(&session)
@@ -388,9 +413,15 @@ impl Connection {
                     .await;
             }
             Call::SessionGet(params) => {
-                let found = self
-                    .visible(&params.session)
-                    .and_then(|()| state(&params.session));
+                // `run --session` follows a run in flight on the assumption
+                // that it has been resumed. A request may still be waiting
+                // for the worker to verify the claim.
+                let found = if grant.sees_all {
+                    self.not_worker(&params.session)
+                } else {
+                    self.visible(&params.session)
+                }
+                .and_then(|()| state(&params.session));
                 out.respond(id, found).await;
             }
             Call::SessionClose(params) => {

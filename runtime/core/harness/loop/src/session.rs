@@ -601,10 +601,9 @@ impl Harness {
         })
     }
 
-    /// Gives the run in flight of a session this process holds the signal
-    /// of the run that started it, so that canceling the parent cancels the
-    /// child (AGENT-43).
-    pub(crate) fn adopt(&self, session: &SessionId, canceled: Canceled) {
+    /// Before resuming a run, attach its parent's cancellation signal
+    /// (AGENT-43) or the worker's live lease (RUN-27).
+    pub fn adopt(&self, session: &SessionId, canceled: Canceled) {
         if let Ok(live) = self.live(session) {
             let mut flight = lock(&live.flight);
             if let Some(held) = flight.as_ref() {
@@ -881,7 +880,7 @@ impl Harness {
     /// the session had in flight fails with the class `interrupted`
     /// (RUN-25). Neither says what either side holds there.
     pub async fn refuse_restore(&self, session: &SessionId, field: &'static str) -> Failure {
-        if let Err(failure) = self.end_unrestored(session, field).await {
+        if let Err(failure) = self.end_unrestored(session, Some(field)).await {
             return failure;
         }
         configuration_at(
@@ -890,12 +889,18 @@ impl Harness {
         )
     }
 
+    /// Ends a stored request after another worker took over. No gateway
+    /// or provider is opened, even for an outstanding call (RUN-27).
+    pub async fn supersede_stored(&self, session: &SessionId) -> Result<(), Failure> {
+        self.end_unrestored(session, None).await
+    }
+
     /// Ends the run in flight of a session that is not restored. The run
     /// reads its log alone: no provider is opened, and no request is sent.
     async fn end_unrestored(
         &self,
         session: &SessionId,
-        field: &'static str,
+        field: Option<&'static str>,
     ) -> Result<(), Failure> {
         let store = &self.setup().store;
         let Some(stored) = store.session(session).map_err(failure::store)? else {
@@ -926,8 +931,11 @@ impl Harness {
             .map_err(failure::store)?;
         let flight = lock(&live.flight).clone();
         if let Some(flight) = flight {
+            if field.is_none() {
+                flight.canceled.supersede();
+            }
             Run::load(self.clone(), Arc::new(live), flight, None)?
-                .interrupt(Some(field))
+                .interrupt(field)
                 .await?;
         }
         Ok(())
@@ -1259,7 +1267,9 @@ impl Harness {
         self.start_with(session, turn, Canceled::new()).await
     }
 
-    pub(crate) async fn start_with(
+    /// Starts a turn whose cancellation signal is also held by its parent
+    /// or the worker that maintains its lease.
+    pub async fn start_with(
         &self,
         session: &SessionId,
         turn: TurnStart,

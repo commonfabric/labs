@@ -173,6 +173,8 @@ pub enum InterruptedRuns {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Configuration {
+    /// Delegated request queues followed by `serve --requests`.
+    pub requests: Vec<crate::worker::Queue>,
     /// The model gateways, by the name a profile's `model.gateway` states.
     pub gateways: BTreeMap<String, GatewayEntry>,
     /// The surfaces that can give a command authority, by name, each with

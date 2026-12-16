@@ -5,7 +5,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -20,6 +20,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 struct Signal {
     set: AtomicBool,
     changed: Notify,
+    superseded: AtomicBool,
+    lease: Option<(Arc<dyn Clock>, AtomicU64)>,
 }
 
 /// The signal that a run is canceled (AGENT-18, TOOL-5). A clone is the same
@@ -34,6 +36,42 @@ impl Canceled {
         Self::default()
     }
 
+    /// Shares the request deadline with every call and child. Checking the
+    /// clock at dispatch also covers a process suspended across expiry.
+    pub fn leased(clock: Arc<dyn Clock>, until: Timestamp) -> Self {
+        Self(Arc::new(Signal {
+            lease: Some((clock, AtomicU64::new(until.0))),
+            ..Default::default()
+        }))
+    }
+
+    /// Advances a live lease only after the engine commits a renewal.
+    pub fn renew(&self, until: Timestamp) -> bool {
+        if let Some((clock, deadline)) = &self.0.lease
+            && clock.now().0 < deadline.load(Ordering::Acquire)
+            && !self.0.set.load(Ordering::Acquire)
+        {
+            deadline.store(until.0, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    /// Stops a request whose worker no longer owns the claim.
+    pub fn supersede(&self) {
+        self.0.superseded.store(true, Ordering::Release);
+        self.cancel();
+    }
+
+    pub(crate) fn superseded(&self) -> bool {
+        self.0.superseded.load(Ordering::Acquire)
+            || self
+                .0
+                .lease
+                .as_ref()
+                .is_some_and(|(clock, deadline)| clock.now().0 >= deadline.load(Ordering::Acquire))
+    }
+
     /// Sets the signal.
     pub fn cancel(&self) {
         self.0.set.store(true, Ordering::Release);
@@ -42,7 +80,7 @@ impl Canceled {
 
     /// Whether the signal is set.
     pub fn is_canceled(&self) -> bool {
-        self.0.set.load(Ordering::Acquire)
+        self.0.set.load(Ordering::Acquire) || self.superseded()
     }
 
     /// Completes when the signal is set.

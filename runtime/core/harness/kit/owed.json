@@ -270,15 +270,6 @@
     "rest": "The command `audit`. `tests/commands.rs` of `harness-binary` checks the others (T-RUN-1)."
   },
   {
-    "id": "RUN-3",
-    "package": "H.13",
-    "tests": [
-      "T-RUN-1",
-      "T-RUN-2"
-    ],
-    "rest": "A job that a pattern asked for and that goes on with no connection (T-RUN-12)."
-  },
-  {
     "id": "RUN-10",
     "package": "H.8",
     "tests": [
@@ -292,15 +283,6 @@
       "T-RUN-15"
     ],
     "rest": "A profile's skills. `tests/protocol.rs` of `harness-binary` opens profiles by name and refuses one a connection may not send."
-  },
-  {
-    "id": "RUN-15",
-    "package": "H.13",
-    "tests": [
-      "T-AGENT-10",
-      "T-RUN-12"
-    ],
-    "rest": "All of it, with the notices of a person's home space that a worker follows: no worker exists yet (T-RUN-12)."
   },
   {
     "id": "RUN-18",
@@ -331,21 +313,6 @@
       "T-RUN-13"
     ],
     "rest": "Failures at the sandbox boundary."
-  },
-  {
-    "id": "RUN-27",
-    "package": "H.13",
-    "tests": [
-      "T-RUN-12"
-    ]
-  },
-  {
-    "id": "RUN-28",
-    "package": "H.13",
-    "tests": [
-      "T-RUN-12"
-    ],
-    "rest": "All of it: no worker exists yet, so nothing writes a run's progress to a request's row."
   },
   {
     "id": "TOOL-4",

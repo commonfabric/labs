@@ -20,7 +20,7 @@ use std::{
 
 use base64::Engine as _;
 use commonfabric_core_kernel as kernel;
-use harness_loop::{Harness, OpenRequest, Options, RunView, Setup, TurnStart, workspace};
+use harness_loop::{Canceled, Harness, OpenRequest, Options, RunView, Setup, TurnStart, workspace};
 use harness_model::{CredentialFile, ModelGateways, ProcessEnvironment};
 use harness_records::{
     Attribution, AttributionField, AttributionSource, AttributionValue, Boundary, Class, Digest,
@@ -599,7 +599,12 @@ impl Service {
         // what they connect to, so no session waits for another.
         let mut resumed = JoinSet::new();
         for listed in &in_flight {
-            if listed.parent.is_none() && only.is_none_or(|only| *only == listed.id) {
+            if listed.parent.is_none()
+                && only.is_none_or(|only| *only == listed.id)
+                && !self
+                    .worker_session(&listed.id)
+                    .map_err(|error| error.message)?
+            {
                 let (service, session) = (self.clone(), listed.id.clone());
                 resumed.spawn(async move {
                     if let Err(refused) = service.resume_one(&session).await {
@@ -691,6 +696,36 @@ impl Service {
     pub(crate) fn parent(&self, session: &SessionId) -> Option<SessionId> {
         let stored = self.store.session(session).ok().flatten()?;
         stored.snapshot.parent.map(|parent| parent.session)
+    }
+
+    /// Only the worker may drive a request session, after checking the
+    /// engine's current claim. This also applies to standalone `run`.
+    pub(crate) fn worker_session(&self, session: &SessionId) -> Refused<bool> {
+        Ok(self
+            .stored(session)?
+            .snapshot
+            .idempotency_key
+            .as_ref()
+            .is_some_and(crate::worker::reserved))
+    }
+
+    /// Ends a request that was in flight at shutdown without opening any
+    /// provider. Completed jobs can appear in every subscription baseline.
+    pub(crate) async fn supersede_stored(&self, session: &SessionId) -> Refused<()> {
+        let slot = self.slot(session);
+        let _lifecycle = slot.lifecycle.lock().await;
+        if self.stored(session)?.in_flight && !*slot.running.borrow() {
+            self.harness
+                .supersede_stored(session)
+                .await
+                .map_err(refusal)?;
+            eprintln!("cf-harness: the stored run of {session} was superseded.");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn profile(&self, name: &ProfileName) -> Option<&Profile> {
+        self.profiles.0.get(name)
     }
 
     /// The session that was opened with `key`.
@@ -1048,6 +1083,15 @@ impl Service {
         grant: &Grant,
         params: TurnStartParams,
     ) -> Refused<TurnResult> {
+        self.start_with(grant, params, None).await
+    }
+
+    pub(crate) async fn start_with(
+        self: &Arc<Self>,
+        grant: &Grant,
+        params: TurnStartParams,
+        lease: Option<Canceled>,
+    ) -> Refused<TurnResult> {
         let TurnStartParams {
             session,
             parts,
@@ -1063,18 +1107,24 @@ impl Service {
         if !self.stored(&session)?.in_flight {
             Self::run_ended(&slot).await;
         }
+        if let Some(signal) = &lease
+            && !*slot.running.borrow()
+        {
+            self.harness.adopt(&session, signal.clone());
+        }
         self.go_on(&session, &slot).await?;
         self.store_images(&session, &parts).await?;
         let _held = self.surfaces.hold(&grant.commands, &session, &parts);
         let started = self
             .harness
-            .start(
+            .start_with(
                 &session,
                 TurnStart {
                     parts,
                     idempotency_key,
                     default_label: grant.default_label.clone(),
                 },
+                lease.unwrap_or_default(),
             )
             .await
             .map_err(refusal)?;

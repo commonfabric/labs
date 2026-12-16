@@ -15,6 +15,7 @@ package of the repository already.
 | The Unix socket, its lock, and the secrets beside it (RUN-12) | `src/socket.rs`        |
 | The static console and control WebSocket (RUN-22)             | `src/console.rs`       |
 | `run`, a client of the protocol                               | `src/run.rs`           |
+| The request worker (RUN-15, RUN-27, RUN-28)                   | `src/worker.rs`        |
 | Who may give a command (RUN-26)                               | `src/surfaces.rs`      |
 | The capability description (RUN-2)                            | `src/describe.rs`      |
 | The export (RUN-18)                                           | `src/export.rs`        |
@@ -76,6 +77,36 @@ A configuration:
 ```
 
 `gateways` is as the README of `harness-model` shows it.
+
+## Requests from patterns
+
+`cf-harness serve --requests` runs the worker alongside the control protocol on
+the socket or with `--stdio`. Give `configuration.json` a `requests` array with
+one entry for each person and request pattern the worker serves. Each entry has
+these fields.
+
+| Field         | Meaning                                                                                                                                                                                                                                         |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory. |
+| `profile`     | The named profile for this queue. Its ceiling declares the read bound of the acts-for session. Any Fabric provider in the profile or its children uses the same deployment, key and delegation.                                                 |
+| `surface`     | The entry of `surfaces` that may give the requester's command. Only prompt text carrying that person's authorship can be a direct command. Other text is context.                                                                               |
+| `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                       |
+| `progress_ms` | The minimum interval between progress writes in milliseconds. The default is 1000.                                                                                                                                                              |
+
+The worker follows the instance's `requests` view using the chain's issuer as
+the requester. The engine checks the read bound against the response label on
+each write. The worker reserves session keys starting with `cf-request:`. On
+restart it reads the row before resuming an interrupted turn or replaying a
+result. A lost claim ends the run as `superseded`. A new claimant sees a warning
+about earlier effects and starts from the prompt.
+
+The worker sends the value of `submit_result` to `recordResult`, or the final
+message for a completed turn without a submitted value. The stock pattern
+exposes `claim`, `renew` and `recordResult`. The worker also accepts the
+fixture's optional progress extension, a trailing boolean field at slot 9 and a
+`reportProgress` verb taking `requestId` and `message`. For a request with that
+flag set it sends the latest `report_progress` message in each interval. A
+refused progress write leaves the run in flight.
 
 ## Who may give a command
 

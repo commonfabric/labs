@@ -35,3 +35,4 @@ pub mod socket;
 pub mod surfaces;
 mod unread;
 mod wiring;
+mod worker;
