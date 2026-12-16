@@ -192,7 +192,11 @@ export interface PermissionRequest {
   /** The answers the provider offers, in its order. */
   options: PermissionOption[];
 
-  /** The provider's request, unmodified. */
+  /**
+   * The provider's request as the driver received it: Claude's `canUseTool`
+   * arguments without the abort signal, a Codex server request's
+   * `{ method, params }`, or ACP's `session/request_permission` parameters.
+   */
   native: unknown;
 }
 

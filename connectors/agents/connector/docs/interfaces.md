@@ -204,8 +204,12 @@ interface PermissionDecision {
 ```
 
 `tool`, `title`, and `input` say what will run. `options` are the provider's
-choices in its order, and `native` is the provider's request unmodified. `id` is
-the provider's own identity for the request and is stable for its life.
+choices in its order. `native` carries the provider's request as the driver
+received it: for Claude the `canUseTool` arguments as
+`{ toolName, input, ...options }` without the abort signal, for Codex the server
+request's `{ method, params }` without its JSON-RPC ID, and for ACP the
+`session/request_permission` parameters. `id` is the provider's own identity for
+the request and is stable for its life.
 
 | Driver | `id`                        | `tool`                           | `input`                                           | `options`                                                                          |
 | ------ | --------------------------- | -------------------------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------- |
