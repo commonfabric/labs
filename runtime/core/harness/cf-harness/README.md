@@ -7,26 +7,28 @@ providers
 The package has another name than the binary, since `runtime/cf-harness` is a
 package of the repository already.
 
-| Part                                                          | File                   |
-| ------------------------------------------------------------- | ---------------------- |
-| The commands (RUN-1)                                          | `src/commands.rs`      |
-| The sessions of one store, and every method on them           | `src/service.rs`       |
-| One connection of the control protocol, its bounds            | `src/connection.rs`    |
-| The Unix socket, its lock, and the secrets beside it (RUN-12) | `src/socket.rs`        |
-| The static console and control WebSocket (RUN-22)             | `src/console.rs`       |
-| `run`, a client of the protocol                               | `src/run.rs`           |
-| Who may give a command (RUN-26)                               | `src/surfaces.rs`      |
-| The capability description (RUN-2)                            | `src/describe.rs`      |
-| The export (RUN-18)                                           | `src/export.rs`        |
-| The configuration                                             | `src/configuration.rs` |
-| The harness's home (RUN-21)                                   | `src/home.rs`          |
-| What is said of a document that cannot be read                | `src/unread.rs`        |
-| Files that only the harness's user may reach                  | `src/private.rs`       |
-| The profiles that callers sent (RUN-13)                       | `src/inline.rs`        |
-| The model sign-in and API keys                                | `src/sign_in.rs`       |
-| Notices on their way to follows (RUN-8)                       | `src/hub.rs`           |
-| Profiles, destinations, providers, and the clock              | `src/wiring.rs`        |
-| Defects and faults, with the feature `faults` alone           | `src/faults.rs`        |
+| Part                                                          | File                       |
+| ------------------------------------------------------------- | -------------------------- |
+| The commands (RUN-1)                                          | `src/commands.rs`          |
+| The sessions of one store, and every method on them           | `src/service.rs`           |
+| One connection of the control protocol, its bounds            | `src/connection.rs`        |
+| The Unix socket, its lock, and the secrets beside it (RUN-12) | `src/socket.rs`            |
+| The static console and control WebSocket (RUN-22)             | `src/console.rs`           |
+| `run`, a client of the protocol                               | `src/run.rs`               |
+| Who may give a command (RUN-26)                               | `src/surfaces.rs`          |
+| The capability description (RUN-2)                            | `src/describe.rs`          |
+| The export (RUN-18)                                           | `src/export.rs`            |
+| The offline audit (RUN-19)                                    | `../audit/src/lib.rs`      |
+| Closed sessions (RUN-20)                                      | `src/service/retention.rs` |
+| The configuration                                             | `src/configuration.rs`     |
+| The harness's home (RUN-21)                                   | `src/home.rs`              |
+| What is said of a document that cannot be read                | `src/unread.rs`            |
+| Files that only the harness's user may reach                  | `src/private.rs`           |
+| The profiles that callers sent (RUN-13)                       | `src/inline.rs`            |
+| The model sign-in and API keys                                | `src/sign_in.rs`           |
+| Notices on their way to follows (RUN-8)                       | `src/hub.rs`               |
+| Profiles, destinations, providers, and the clock              | `src/wiring.rs`            |
+| Defects and faults, with the feature `faults` alone           | `src/faults.rs`            |
 
 `cf-harness help` prints the commands.
 
@@ -183,6 +185,53 @@ it, and closes it.
 | 1      | The run failed, or the harness could not go on                                                         |
 | 2      | The arguments could not be used, or the harness refused the session or the turn, so no run was started |
 | 3      | The run was canceled, or the command was interrupted before its run started                            |
+
+## Export, audit, and retention
+
+An operator can check a session and its children without reopening the store.
+
+```sh
+cf-harness export --session "$session" --to "$directory"
+cf-harness audit "$directory" --signer "$expected_did"
+```
+
+Keep the export private. It contains the raw outcomes, handle table and decision
+evidence, including values withheld from the model. The exporter writes
+`seal.json` last. It signs the session identifier and a chain of the paths and
+SHA-256 digests of every other file, including the child directories. The
+signing key is derived separately for each session from its private salt.
+Without `--signer`, the audit verifies the signature with the public key in the
+export. To authenticate the source, obtain the expected DID independently, for
+example from a trusted earlier export of the same session.
+
+The audit replays the event log and checks the transcript, reports, decisions,
+usage, labels and handles against it. A failure names the clause on standard
+error and exits unsuccessfully. On success the JSON result reports the scope and
+signer. Check `reduced_assurance` for a weaker posture and `missing_parent` for
+a child exported alone. Export its parent to verify delegated authority. A
+session export cannot establish deployment-wide or corpus claims, the contents
+of a separate cell store, or the bytes a gateway actually received. The
+paired-world tests compare requests recorded at the gateway.
+
+Closed sessions stay in the store unless `configuration.json` sets `retention`.
+This example keeps them for a day and archives them before removal.
+
+```json
+{
+  "retention": {
+    "age_ms": 86400000,
+    "export_root": "/var/harness/archives"
+  }
+}
+```
+
+The age starts at the root session's close event. An age of zero removes the
+session and its children at close. Omit `export_root` to remove them without an
+archive. Where configured, the directory must already exist outside the store.
+The harness verifies the archive against the session's signer before removing
+the records. A failed archive leaves the records in place. Both `serve` and a
+local `run` catch up at startup. The store keeps the removal event and the
+identifiers of spent captures.
 
 ## Tests
 

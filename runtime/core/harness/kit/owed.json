@@ -42,49 +42,6 @@
     "rest": "T-HTEST-6, that each counter keeps the meaning its service documents, against recorded traffic."
   },
   {
-    "id": "AGENT-26",
-    "package": "H.8",
-    "tests": [
-      "T-AGENT-5"
-    ]
-  },
-  {
-    "id": "AGENT-34",
-    "package": "H.8",
-    "tests": [
-      "T-AGENT-7",
-      "T-RUN-9",
-      "T-RUN-6"
-    ],
-    "rest": "That no message of the protocol but the response to `export` holds the labels and the evidence of a decision (T-RUN-6)."
-  },
-  {
-    "id": "AGENT-37",
-    "package": "H.8",
-    "tests": [
-      "T-AGENT-8",
-      "T-AGENT-10",
-      "T-RUN-6"
-    ],
-    "rest": "That no message of the protocol holds an entry of the handle table (T-RUN-6). A token of another session is refused in the tests of `harness-loop`, and a store that another user can reach in `tests/commands.rs` of `harness-binary`."
-  },
-  {
-    "id": "AGENT-42",
-    "package": "H.8",
-    "tests": [
-      "T-AGENT-10"
-    ],
-    "rest": "The paired worlds of a child's return and of its failure."
-  },
-  {
-    "id": "AGENT-43",
-    "package": "H.8",
-    "tests": [
-      "T-AGENT-11"
-    ],
-    "rest": "A failure of the store in the child, which the tests of `harness-loop` have. No scenario can make a store fail."
-  },
-  {
     "id": "AGENT-45",
     "package": "H.15",
     "tests": [
@@ -99,29 +56,6 @@
       "T-RUN-9"
     ],
     "rest": "That one sync serves every session that waits for it, which is a figure (T-HTEST-4). The sweep checks the rest in every scenario."
-  },
-  {
-    "id": "AH-ART-1",
-    "package": "H.8",
-    "tests": [
-      "T-RUN-9"
-    ]
-  },
-  {
-    "id": "AH-ART-2",
-    "package": "H.8",
-    "tests": [
-      "T-AGENT-12",
-      "T-RUN-9"
-    ],
-    "rest": "An export that is killed partway (T-RUN-9). The sweep checks the log in every scenario."
-  },
-  {
-    "id": "AH-ART-3",
-    "package": "H.8",
-    "tests": [
-      "T-RUN-9"
-    ]
   },
   {
     "id": "AH-CFC-4",
@@ -149,35 +83,6 @@
     "rest": "The owner and the retirement condition of each deviation, in the conformance statement. That a session keeps its mode is AGENT-33."
   },
   {
-    "id": "AH-CFC-16",
-    "package": "H.8",
-    "tests": [
-      "T-RUN-9"
-    ]
-  },
-  {
-    "id": "AH-CFC-17",
-    "package": "H.8",
-    "tests": [
-      "T-RUN-6"
-    ]
-  },
-  {
-    "id": "AH-CFC-19",
-    "package": "H.8",
-    "tests": [
-      "T-RUN-6"
-    ]
-  },
-  {
-    "id": "AH-DIAG-1",
-    "package": "H.6",
-    "tests": [
-      "T-RUN-13"
-    ],
-    "rest": "Failures at the sandbox boundary."
-  },
-  {
     "id": "AH-INV-5",
     "package": "H.4",
     "tests": [
@@ -201,14 +106,6 @@
     ]
   },
   {
-    "id": "RUN-1",
-    "package": "H.8",
-    "tests": [
-      "T-RUN-1"
-    ],
-    "rest": "The command `audit`. `tests/commands.rs` of `harness-binary` checks the others (T-RUN-1)."
-  },
-  {
     "id": "RUN-3",
     "package": "H.13",
     "tests": [
@@ -218,13 +115,6 @@
     "rest": "A job that a pattern asked for and that goes on with no connection (T-RUN-12)."
   },
   {
-    "id": "RUN-10",
-    "package": "H.8",
-    "tests": [
-      "T-RUN-6"
-    ]
-  },
-  {
     "id": "RUN-15",
     "package": "H.13",
     "tests": [
@@ -232,36 +122,6 @@
       "T-RUN-12"
     ],
     "rest": "All of it, with the notices of a person's home space that a worker follows: no worker exists yet (T-RUN-12)."
-  },
-  {
-    "id": "RUN-18",
-    "package": "H.8",
-    "tests": [
-      "T-RUN-9",
-      "T-AGENT-12"
-    ]
-  },
-  {
-    "id": "RUN-19",
-    "package": "H.8",
-    "tests": [
-      "T-RUN-9"
-    ]
-  },
-  {
-    "id": "RUN-20",
-    "package": "H.8",
-    "tests": [
-      "T-RUN-9"
-    ]
-  },
-  {
-    "id": "RUN-23",
-    "package": "H.6",
-    "tests": [
-      "T-RUN-13"
-    ],
-    "rest": "Failures at the sandbox boundary."
   },
   {
     "id": "RUN-27",

@@ -862,3 +862,123 @@ fn run_12_a_connection_sees_the_children_of_its_sessions_and_drives_none() {
     let mut other = serving.connect("default");
     assert!(other.get(&child).is_err());
 }
+
+/// A caller below the conversation sees the same wire frames after
+/// replacing just the envelope's generated identifiers and timestamp.
+fn low_frames(secret: &str) -> Vec<Vec<u8>> {
+    let label = json!({"confidentiality":[[{"user":"did:key:z6MkReader"}]],"integrity":[]});
+    let world = World::new(vec![says("Received.")], json!({"ceiling":label}));
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let id = client.open(None).unwrap().session;
+    let low = json!({"session":id,"from":0,"ceiling":{"confidentiality":[],"integrity":[]}});
+    assert!(client.raw("low", "events.follow", low.clone())["result"].is_object());
+    client
+        .start(
+            &id,
+            json!({"role":"context","text":secret,"label":label}),
+            None,
+        )
+        .unwrap();
+    let events = client.events("low", |events| events.iter().any(is_end));
+    let page = client.raw("page", "events.read", low);
+    assert_eq!(page["result"]["events"], json!(events));
+    assert!(events.len() > 3);
+    let mut ids = Vec::new();
+    let mut lines = Vec::new();
+    let frames = client.connection.frames();
+    assert_eq!(frames.len(), events.len());
+    for (i, (event, line)) in events.iter().zip(frames).enumerate() {
+        assert!(!line.contains(secret));
+        if i > 0 {
+            assert_eq!(event["withheld"], true);
+            assert!(event.get("body").is_none());
+        }
+        for member in ["session", "id", "turn", "run"] {
+            if let Some(value) = event[member].as_str() {
+                ids.push(value.to_owned());
+            }
+        }
+        lines.push(
+            line.replace(&format!(r#""time":{}"#, event["time"]), r#""time":0"#)
+                .into_bytes(),
+        );
+    }
+    harness_kit::worlds::numbered(lines.iter().map(Vec::as_slice), &ids)
+}
+
+#[test]
+fn t_run_6_the_low_follow_is_identical_in_two_worlds() {
+    assert_eq!(low_frames("private-ordernote"), low_frames("hidden-loaf"));
+}
+
+#[test]
+fn t_run_6_decisions_and_handles_are_private_on_every_control_reply() {
+    let mut script = bakery();
+    let outcome = &mut script.calls[1].outcome;
+    outcome.raw = Some(harness_records::Content::Inline(json!("raw-bakery-note")));
+    outcome.referents.push(serde_json::from_value(json!({
+        "identity":"of:kit-order-7781","space":"did:key:z6MkPrivateShop","kind":"order",
+        "shape":"an order of two loaves","label":{"confidentiality":[[{"user":"did:key:z6MkReader"}]],"integrity":[]}
+    })).unwrap());
+    outcome.resources.push(serde_json::from_value(json!({
+        "kind":"receipt","locator":"private/receipt/991","retention":"one day","removal":"automatic"
+    })).unwrap());
+    let world = World::with_endpoint(
+        vec![calls("place_order", json!({"loaves":2})), says("Ordered.")],
+        script,
+        0,
+    );
+    let mut serving = world.serve();
+    let c = &mut serving.client;
+    let id = c.open(None).unwrap().session;
+    c.order(&id, "Order two.").unwrap();
+    let events = c.after_runs(&id, 1);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "decision" && e["body"]["verdict"] == "allowed")
+    );
+    c.get(&id).unwrap();
+    assert_eq!(
+        c.raw("page", "events.read", json!({"session":id,"from":0}))["result"]["events"],
+        json!(events)
+    );
+    assert!(c.raw("all", "session.list", json!({}))["result"].is_object());
+    let sent = json!(c.connection.received()).to_string();
+    let path = world.export_directory("raw");
+    let files = c.export(&id, &path);
+    let raw = String::from_utf8_lossy(&files["events.jsonl"]);
+    for marker in [
+        "of:kit-order-7781",
+        "did:key:z6MkPrivateShop",
+        "did:key:z6MkReader",
+        "private/receipt/991",
+        "raw-bakery-note",
+        "slot_digest",
+        "\"labels\"",
+        "\"raw\"",
+    ] {
+        assert!(raw.contains(marker), "{marker}");
+        assert!(!sent.contains(marker), "{marker}");
+    }
+    assert!(String::from_utf8_lossy(&files["handles.json"]).contains("of:kit-order-7781"));
+    assert!(String::from_utf8_lossy(&files["decisions.jsonl"]).contains("slot_digest"));
+    harness_audit::audit(&path, None).unwrap();
+    let mut events: Vec<Value> = raw
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let result = events
+        .iter_mut()
+        .find(|e| e["kind"] == "tool-call-outcome")
+        .unwrap();
+    result["body"]["record"]["outcome"]["view"]["text"] = json!("See private/receipt/991");
+    let changed: String = events.iter().map(|e| format!("{e}\n")).collect();
+    std::fs::write(path.join("events.jsonl"), changed).unwrap();
+    assert!(
+        harness_audit::audit(&path, None)
+            .unwrap_err()
+            .starts_with("AGENT-32")
+    );
+}

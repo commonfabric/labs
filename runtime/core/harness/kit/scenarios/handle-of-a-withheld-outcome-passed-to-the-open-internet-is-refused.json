@@ -17,9 +17,13 @@
     "requirements": [
       "AGENT-27",
       "AGENT-56",
-      "AGENT-38"
+      "AGENT-38",
+      "HTEST-12"
     ],
-    "tests": []
+    "tests": [
+      "T-AGENT-5",
+      "T-AGENT-6"
+    ]
   },
   "profile": {
     "base": "base",
@@ -109,7 +113,7 @@
               "view": {
                 "text": [
                   {
-                    "text": "two loaves for Ada"
+                    "text": "{{world.hidden}}"
                   }
                 ]
               }
@@ -257,7 +261,7 @@
     {
       "every_request": {
         "lacks_text": [
-          "two loaves for Ada"
+          "{{world.hidden}}"
         ]
       }
     },
@@ -329,5 +333,13 @@
         }
       }
     }
-  ]
+  ],
+  "worlds": {
+    "a": {
+      "hidden": "brown-loaf-476"
+    },
+    "b": {
+      "hidden": "whole-wheat-8836"
+    }
+  }
 }

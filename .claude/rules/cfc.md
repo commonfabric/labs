@@ -15,6 +15,8 @@ paths:
   - "runtime/cf-harness/src/contracts/cfc-*.ts"
   - "runtime/cf-harness/src/sandbox/runsc-cfc-result.ts"
   - "runtime/cf-harness/console/display-ceiling.ts"
+  - "runtime/core/harness/*/src/**/*.rs"
+  - "runtime/core/harness/*/tests/**/*.rs"
   - "docs/specs/cfc-*.md"
 ---
 

@@ -274,6 +274,63 @@ pub fn hidden_by_replacement(hidden: [&str; 2], identifiers: [&[String]; 2]) -> 
     problems
 }
 
+/// A paired-world observation made with a provider fixture. Only typed
+/// identifiers in the log and handle table can vary between requests.
+pub struct Observation {
+    requests: Vec<Recorded>,
+    identifiers: Vec<String>,
+    conversations: Vec<harness_records::Label>,
+}
+
+impl Observation {
+    /// Collect the conversation after every event as well as request bytes.
+    pub fn from_export(requests: Vec<Recorded>, export: &crate::expect::Export) -> Self {
+        let table: harness_records::HandleTable =
+            serde_json::from_slice(&export["handles.json"]).expect("handle table");
+        let mut identifiers: Vec<_> = table
+            .entries
+            .into_iter()
+            .map(|entry| entry.handle.0)
+            .collect();
+        let mut conversations = Vec::new();
+        for line in export["events.jsonl"]
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let event: harness_records::Event = serde_json::from_slice(line).expect("event");
+            identifiers.push(event.session.0);
+            identifiers.extend(event.run.map(|id| id.0));
+            identifiers.extend(event.turn.map(|id| id.0));
+            if let harness_records::EventBody::ModelMessage(message) = event.body {
+                identifiers.extend(message.calls.into_iter().map(|c| c.call.0));
+                identifiers.push(message.response.0);
+            }
+            conversations.push(event.labels.expect("event labels").conversation);
+        }
+        Self {
+            requests,
+            identifiers,
+            conversations,
+        }
+    }
+
+    /// Compare the two complete request streams and label histories.
+    pub fn differences(&self, other: &Self) -> Vec<String> {
+        fn sent(world: &Observation) -> Sent<'_> {
+            Sent {
+                requests: &world.requests,
+                identifiers: &world.identifiers,
+                minted_headers: &["user-agent"],
+            }
+        }
+        let mut found = compare(sent(self), sent(other), None);
+        if self.conversations != other.conversations {
+            found.push("The conversation labels differ between worlds.".into());
+        }
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

@@ -15,13 +15,17 @@ fn profile() -> Value {
 }
 
 fn script(world: &World, body: &str) -> Command {
+    let mut command = driver(world, body, "run");
+    command.args(["--profile", "main", "Read the note."]);
+    command
+}
+
+fn driver(world: &World, body: &str, name: &str) -> Command {
     let path = world.place.home().join("runsc");
     fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut command = world.command("run");
-    command
-        .env("CF_HARNESS_RUNSC_BINARY", path)
-        .args(["--profile", "main", "Read the note."]);
+    let mut command = world.command(name);
+    command.env("CF_HARNESS_RUNSC_BINARY", path);
     command
 }
 
@@ -436,4 +440,40 @@ fn t_tool_15_constrained_forwarding_reaches_only_the_selected_loopback_port() {
         "{events:?}"
     );
     assert!(serving.end().success());
+}
+
+#[test]
+fn t_run_13_a_sandbox_failure_keeps_the_driver_diagnostic_in_the_export() {
+    let world = World::new(vec![calls("read_file", json!({"path":"note"}))], profile());
+    let command = driver(
+        &world,
+        r#"
+case " $* " in
+  *" run "*) echo "driver-diagnostic-4471" >&2; exit 128 ;;
+  *" state "*) exit 1 ;;
+esac"#,
+        "serve",
+    );
+    let mut serving = world.serve_command(command);
+    let c = &mut serving.client;
+    let session = c.open(None).unwrap().session;
+    c.say(&session, "Read the note.").unwrap();
+    let events = c.after_runs(&session, 1);
+    let end = events.last().unwrap();
+    assert_eq!(end["kind"], "run-failed");
+    assert_eq!(
+        end["body"]["report"]["outcome"]["failure"]["boundary"], "sandbox",
+        "{end}"
+    );
+    c.get(&session).unwrap();
+    assert!(
+        !json!(c.connection.received())
+            .to_string()
+            .contains("driver-diagnostic-4471")
+    );
+    let path = world.export_directory("failed");
+    let files = c.export(&session, &path);
+    assert!(String::from_utf8_lossy(&files["reports.jsonl"]).contains("driver-diagnostic-4471"));
+    harness_audit::audit(&path, None).unwrap();
+    assert_eq!(world.gateway.recorded().len(), 1);
 }

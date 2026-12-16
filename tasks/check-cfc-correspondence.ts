@@ -75,6 +75,8 @@ const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
 /** The kernel directory, repository-relative, with its trailing slash. */
 export const KERNEL_DIR = "runtime/runner/src/cfc/kernel/";
 
+const RUST_HARNESS = /^runtime\/core\/harness\/[^/]+\/(?:src|tests)\/.*\.rs$/;
+
 const RUST_DECISIONS = /^runtime\/core\/kernel\/src\/decisions\/.*\.rs$/;
 
 /**
@@ -110,6 +112,7 @@ const MEMORY_CFC_SOURCE: readonly RegExp[] = [
  * paths follow the CFC rule in `.claude/rules/cfc.md`.
  */
 export const GOVERNED_SOURCE: readonly RegExp[] = [
+  RUST_HARNESS,
   /^(?:base\/pattern-compiler|runtime\/row-client)\/src\/.*\.tsx?$/,
   /^runtime\/core\/(?:(?:kernel|server|compiler|verify)\/src|store\/src\/labels)\/.*\.rs$/,
   /^runtime\/core\/(?:reference|exec|abi)\/.*\.rs$/,
@@ -132,6 +135,7 @@ export const GOVERNED_SOURCE: readonly RegExp[] = [
  * shares with the runtime.
  */
 export const CITATION_SOURCE: readonly RegExp[] = [
+  RUST_HARNESS,
   RUST_DECISIONS,
   /^runtime\/runner\/src\/cfc\/.*\.tsx?$/,
   /^runtime\/runner\/src\/cfc\.ts$/,

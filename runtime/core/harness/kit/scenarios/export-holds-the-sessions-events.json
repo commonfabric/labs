@@ -9,9 +9,14 @@
     "does": "Writes a run's artifacts as it goes, in its own layout, and has no export request."
   },
   "checks": {
-    "clauses": [],
+    "clauses": [
+      "AH-ART-1"
+    ],
     "requirements": [
-      "RUN-18"
+      "RUN-18",
+      "RUN-1",
+      "RUN-19",
+      "HTEST-13"
     ],
     "tests": [
       "T-RUN-9"
@@ -50,7 +55,12 @@
         "files": [
           "snapshot.json",
           "events.jsonl",
-          "reports.jsonl"
+          "reports.jsonl",
+          "seal.json",
+          "decisions.jsonl",
+          "transcript.jsonl",
+          "handles.json",
+          "usage.json"
         ],
         "contains": [
           "run-completed",

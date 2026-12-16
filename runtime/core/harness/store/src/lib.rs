@@ -27,6 +27,7 @@
 compile_error!("The feature `faults` is for tests, and no release has it.");
 
 mod files;
+mod removal;
 mod writer;
 
 use std::{
@@ -433,6 +434,11 @@ fn key(no: i64, position: u64) -> i64 {
 }
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS removal (
+    id TEXT PRIMARY KEY,
+    body BLOB NOT NULL,
+    pending INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS session (
     no INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -527,6 +533,7 @@ impl Store {
         connection.pragma_update(None, "wal_autocheckpoint", 0)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.execute_batch(SCHEMA)?;
+        removal::finish(&connection, root)?;
 
         let reader = Connection::open_with_flags(
             &path,

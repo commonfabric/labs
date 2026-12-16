@@ -27,6 +27,7 @@ fn t_agent_1_no_crate_and_no_schema_of_the_harness_names_a_product() {
     let mut found = Vec::new();
     for directory in [
         "records/src",
+        "audit/src",
         "records/schemas",
         "store/src",
         "loop/src",
@@ -74,6 +75,13 @@ fn t_tool_6_no_engine_implementation_in_the_harness_dependency_graph() {
             .map(|s| s.split(['"', ' ']).next().unwrap());
         graph.entry(name).or_default().extend(dependencies);
     }
+    // RUN-19 keeps the reader independent of the harness that wrote the records.
+    let linked: Vec<_> = graph["harness-audit"]
+        .iter()
+        .copied()
+        .filter(|name| name.starts_with("harness-"))
+        .collect();
+    assert_eq!(linked, ["harness-records"]);
     let mut pending: Vec<_> = graph
         .keys()
         .copied()

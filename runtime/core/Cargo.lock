@@ -806,6 +806,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-audit"
+version = "0.0.0"
+dependencies = [
+ "commonfabric-core-identity",
+ "commonfabric-core-kernel",
+ "harness-records",
+ "hex",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harness-binary"
 version = "0.0.0"
 dependencies = [
@@ -817,6 +830,7 @@ dependencies = [
  "commonfabric-core-protocol",
  "futures-util",
  "getrandom 0.4.4",
+ "harness-audit",
  "harness-external-tools",
  "harness-fabric",
  "harness-kit",
@@ -837,6 +851,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2",
  "tokio",
  "tokio-tungstenite",
  "tungstenite",

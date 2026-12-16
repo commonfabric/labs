@@ -198,6 +198,10 @@
       "revision": 1
     },
     {
+      "name": "ExportSeal",
+      "revision": 1
+    },
+    {
       "name": "Profile",
       "revision": 2
     },

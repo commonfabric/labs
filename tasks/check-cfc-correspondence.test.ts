@@ -986,6 +986,28 @@ export { le as atomLe };
   });
 
   describe("GOVERNED_SOURCE", () => {
+    it("governs both harnesses and checks Rust harness citations", () => {
+      for (
+        const path of [
+          "loop/src/labels.rs",
+          "sandbox/src/cfc.rs",
+          "fabric/src/events.rs",
+          "audit/src/replay.rs",
+          "cf-harness/tests/fabric/peer.rs",
+        ]
+      ) {
+        for (const patterns of [GOVERNED_SOURCE, CITATION_SOURCE]) {
+          expect(patterns.some((p) => p.test(`runtime/core/harness/${path}`)))
+            .toBe(true);
+        }
+      }
+      expect(
+        GOVERNED_SOURCE.some((p) =>
+          p.test("runtime/cf-harness/src/sandbox/runsc-cfc-result.ts")
+        ),
+      ).toBe(true);
+    });
+
     it("names only patterns that each govern a file the repository tracks", async () => {
       // A pattern that matches no file governs no file, so the check passes
       // without examining the files it was written for. This happens when a

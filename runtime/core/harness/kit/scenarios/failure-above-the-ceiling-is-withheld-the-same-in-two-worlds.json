@@ -12,13 +12,15 @@
     "clauses": [
       "AH-CFC-6",
       "AH-CFC-7",
-      "AH-TOOL-10"
+      "AH-TOOL-10",
+      "AH-CFC-16"
     ],
     "requirements": [
       "AGENT-27",
       "AGENT-31",
       "AGENT-28",
-      "TOOL-8"
+      "TOOL-8",
+      "AGENT-26"
     ],
     "tests": [
       "T-AGENT-5"
@@ -278,6 +280,25 @@
     {
       "run": {
         "state": "completed"
+      }
+    },
+    {
+      "export": {
+        "records": [
+          {
+            "file": "decisions.jsonl",
+            "where": [
+              {
+                "pointer": "/body/verdict",
+                "equals": "withheld"
+              },
+              {
+                "pointer": "/body/raw/labels/1/label/confidentiality",
+                "equals": []
+              }
+            ]
+          }
+        ]
       }
     }
   ]

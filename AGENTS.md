@@ -155,7 +155,9 @@ their tests (`runtime/memory/test/v2-cfc-*.test.ts` and
 `runtime/html/src/worker/display-fit-atoms.ts`, the harness's CFC enforcement in
 `runtime/cf-harness/src/` (`cfc-*.ts`, `contracts/cfc-*.ts`,
 `sandbox/runsc-cfc-result.ts`), the harness console's display ceiling in
-`runtime/cf-harness/console/display-ceiling.ts`, and every
+`runtime/cf-harness/console/display-ceiling.ts`, the Rust harness sources and
+tests under `runtime/core/harness/` (including `loop/src/labels.rs`,
+`sandbox/src/cfc.rs`, the Fabric provider and the export audit), and every
 `docs/specs/cfc-*.md`; the harness audit's clause derivation is
 `docs/specs/agent-harness/04-cfc-spec-correspondence.md`.
 
