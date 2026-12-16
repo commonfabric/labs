@@ -863,8 +863,13 @@ for (const restart of [false, true]) {
               for (const did of [a, b, c]) {
                 expect(await review.innerText()).toContain(did);
               }
-              await review.getByRole("button", { name: "Confirm", exact: true })
-                .click();
+              // Resume space action reloads the page after finishing the run;
+              // wait for that reload before navigating to the new room.
+              await Promise.all([
+                page.waitForEvent("load", { timeout: 15000 }),
+                review.getByRole("button", { name: "Confirm", exact: true })
+                  .click(),
+              ]);
             }
             const result = page.locator("strong").filter({ hasText: "cf://" });
             await result.waitFor({ timeout: 10000 });
