@@ -11,6 +11,8 @@ mod release;
 pub use release::ReleaseMigration;
 mod retention;
 mod rows;
+pub(crate) mod sender;
+pub use sender::SenderLimits;
 mod source;
 mod source_event;
 
@@ -1081,6 +1083,7 @@ fn current_metadata(db: &Database) -> Result<bool> {
     let ready = db.query(
         "SELECT v FROM meta WHERE k='format'
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
+         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
@@ -1494,6 +1497,7 @@ fn migrate(
         });
         files::change(db, None, Some(&row))?;
         rows::upsert(db, catalog, table, &staged, schema, &row)?;
+        sender::refresh(db, key, schema, &row)?;
         for hash in hashes {
             release_blob(db, &hash)?;
         }

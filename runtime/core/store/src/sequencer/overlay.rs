@@ -196,6 +196,7 @@ fn partition_position(base: &SpacePositions, partition: u32) -> u64 {
 /// Holds coalesced writes and the first event principal to touch each partition.
 #[derive(Default)]
 pub(super) struct BatchRows {
+    pub(super) sender_origins: crate::binding::sender::Origins,
     pub(super) changes: BTreeMap<RowKey, RowChange>,
     /// Mutated rows that were absent at both ends of the batch diff.
     pub(super) transient_deletes: BTreeSet<RowKey>,
@@ -234,6 +235,7 @@ impl BatchRows {
             let key = (relation, id);
             let (change, prior) = change_entry(&mut self.changes, snapshot, key)?;
             change.after = None;
+            self.sender_origins.insert(key, None);
             if let Some(partition) = prior {
                 self.touched.entry(partition).or_insert(principal);
             }

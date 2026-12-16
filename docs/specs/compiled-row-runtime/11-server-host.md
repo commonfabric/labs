@@ -149,6 +149,18 @@ no second way to write.
   pattern instance per second, at a rate a person can reach
   ([LABEL-59](08-labels-and-policy.md#timing)). Events over the bound are
   held in arrival order, up to a stated count, and then answered `busy`.
+  The deployment sets `sender_rate` separately for senders (default 10
+  events per principal per second in a space). Its creation policy also
+  sets four independent limits on live sender rows
+  ([SHARE-25](23-sharing-and-invitations.md)). `sender_rows` defaults to
+  1,024 per space and `sender_rows_per_principal` to 64.
+  `sender_bytes` defaults to 2 MiB (2,097,152) per space and
+  `sender_bytes_per_principal` to 256 KiB (262,144). Each is an optional
+  nonnegative integer. Zero leaves no capacity for new sender rows.
+  The byte count includes the fixed-width row header and labels, any
+  issuer, expiry and occurrence key, and each field ID and encoded value
+  before large values are replaced by hashes. Each live row counts its
+  full values even when several rows share one stored copy.
 - **SERVER-57.** A client that writes in bulk, such as a connector that
   mirrors a store, sends ordinary events that each carry many rows, up to
   the largest event `welcome` states (CALL-30). The bound of SERVER-24

@@ -13,7 +13,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_store::{
-    binding::{Row, RowLabels, Store},
+    binding::{Row, RowLabels, SenderLimits, Store},
     events::{AdmissionConfig, EventAdmission, PrincipalId},
     history::{
         Branch, Error, Input, Location, SkipReason, UndoReport, merge_branch, recover, undo,
@@ -307,6 +307,137 @@ fn undo_row_lifetimes() {
     for (id, n) in [(1, 1), (2, 20), (4, 40)] {
         assert_eq!(get(&s, id).unwrap().fields, row(id, n).fields);
     }
+}
+
+fn sender(mut overlay: EventOverlay, limits: SenderLimits) -> EventOverlay {
+    overlay.sender_limits = Some(limits);
+    overlay
+}
+
+#[test]
+fn t_share_10_recovery_and_undo_restore_the_original_sender_charge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test");
+    let mut s = setup(&path);
+    let limits = SenderLimits {
+        rows_per_principal: 1,
+        ..Default::default()
+    };
+    let send = |id| sender(writes(vec![row(id, 1)], &[]), limits);
+    let budget = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    assert!(submit(&mut s, 1, send(1)).applied());
+    assert!(submit(&mut s, 2, writes(vec![], &[1])).applied());
+    undo(&mut s, 2, input(3)).unwrap();
+    assert_eq!(submit(&mut s, 4, send(2)), budget);
+    assert!(submit(&mut s, 5, writes(vec![], &[1])).applied());
+    assert!(submit(&mut s, 6, send(2)).applied());
+    s.park().unwrap();
+    let mut s = Store::open(&path).unwrap();
+    recover(&mut s, 1, input(7)).unwrap();
+    assert!(get(&s, 1).is_some());
+    assert!(get(&s, 2).is_none());
+    assert_eq!(submit(&mut s, 8, send(3)), budget);
+    // Reusing a deleted key for a member row starts a new lifetime.
+    assert!(submit(&mut s, 9, writes(vec![], &[1])).applied());
+    assert!(submit(&mut s, 10, writes(vec![row(1, 7)], &[])).applied());
+    assert!(submit(&mut s, 11, send(3)).applied());
+    recover(&mut s, 1, input(12)).unwrap();
+    assert_eq!(submit(&mut s, 13, send(4)), budget);
+}
+
+#[test]
+fn t_share_10_updates_charge_the_live_size_and_refusal_discards_the_entire_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    let limits = SenderLimits {
+        bytes_per_principal: 1500,
+        ..Default::default()
+    };
+    let sized = |id, len| {
+        let mut r = row(id, 1);
+        r.fields.insert(3, Value::Bytes(vec![0; len]));
+        r
+    };
+    let send = |rows| sender(writes(rows, &[]), limits);
+    let budget = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    assert!(submit(&mut s, 1, send(vec![sized(1, 600)])).applied());
+    assert!(submit(&mut s, 2, send(vec![sized(1, 1200)])).applied());
+    assert_eq!(submit(&mut s, 3, send(vec![sized(1, 1500)])), budget);
+    assert_eq!(
+        submit(&mut s, 4, send(vec![sized(1, 800), sized(2, 800)])),
+        budget
+    );
+    assert_eq!(get(&s, 1).unwrap().fields, sized(1, 1200).fields);
+    assert!(get(&s, 2).is_none());
+    assert!(submit(&mut s, 5, writes(vec![sized(1, 600)], &[])).applied());
+    assert!(submit(&mut s, 6, send(vec![sized(2, 600)])).applied());
+    assert_eq!(submit(&mut s, 7, send(vec![row(3, 1)])), budget);
+    assert!(submit(&mut s, 8, writes(vec![sized(1, 2000)], &[])).applied());
+    // Another principal still has its own byte allowance.
+    let mut other = event(9);
+    other.principal = [9; 32];
+    assert!(submit_input(&mut s, other, send(vec![row(3, 1)])).applied());
+    assert!(submit(&mut s, 10, writes(vec![], &[1, 2, 3])).applied());
+    let zero = SenderLimits {
+        bytes: 0,
+        ..Default::default()
+    };
+    assert_eq!(
+        submit(&mut s, 11, sender(writes(vec![row(3, 1)], &[]), zero)),
+        budget
+    );
+    assert!(submit(&mut s, 12, writes(vec![row(3, 1)], &[])).applied());
+    // Editing a member-created row leaves it outside the sender budget.
+    assert!(submit(&mut s, 13, sender(writes(vec![sized(3, 2000)], &[]), zero)).applied());
+}
+
+#[test]
+fn t_share_10_accepted_prefix_counts_once_and_replay_keeps_sender_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = setup(&dir.path().join("source"));
+    let limits = SenderLimits {
+        rows: 1,
+        ..Default::default()
+    };
+    let put = |n| sender(writes(vec![row(n, 1)], &[]), limits);
+    let batch = Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            (1..=4).map(event).collect(),
+            &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+                Ok(match event.ingress {
+                    3 => writes(vec![], &[1]),
+                    n => put(n as u8),
+                })
+            },
+            BatchOptions::default(),
+        )
+        .unwrap();
+    let budget = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
+    assert_eq!(batch.outcomes[1].1, budget);
+    assert_eq!(batch.accepted, 3);
+    assert_eq!(batch.changed, [(R, [4; 32])]);
+    let mut replay = setup(&dir.path().join("replay"));
+    store
+        .read(|source| {
+            Sequencer::open(&mut replay, BatchLimits::default())?.replay_batch(
+                source,
+                0,
+                1,
+                &mut |_, event, _| {
+                    Ok(match event.ingress {
+                        3 => writes(vec![], &[1]),
+                        n => sender(
+                            writes(vec![row(n as u8, 1)], &[]),
+                            SenderLimits { rows: 0, ..limits },
+                        ),
+                    })
+                },
+                BatchOptions::default(),
+            )
+        })
+        .unwrap();
+    assert_eq!(submit(&mut replay, 5, put(5)), budget);
 }
 
 #[test]

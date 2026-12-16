@@ -434,7 +434,10 @@ impl Live {
                         }
                         (self.core.into_store()?, Outcome::Receipt(receipt))
                     }
-                    (Ok(overlay), None) => {
+                    (Ok(mut overlay), None) => {
+                        if self.core.role(actor) == Some(Role::Sender) {
+                            overlay.0.sender_limits = Some(settings.sender_limits());
+                        }
                         let mut store = self.core.into_store()?;
                         let report = commit(
                             &mut store,
