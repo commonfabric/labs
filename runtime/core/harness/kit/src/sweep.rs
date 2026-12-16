@@ -31,7 +31,7 @@ use serde_json::Value;
 use crate::{
     driver::{Driver, DriverError},
     expect::Export,
-    run::{Options, Places, Ran, Verdict, compare_worlds, run_world_with},
+    run::{Options, Places, RUN_DID_NOT_END, Ran, Verdict, compare_worlds, run_world_with},
     scenario::{Action, Loaded, Scenario},
     worlds::numbered,
 };
@@ -471,13 +471,13 @@ fn sweep_worlds(
                         // What the scenario states of the call, and what its
                         // model was shown of it, are of the outcome that the
                         // interrupted one stands for.
-                        found.retain(|failure| !ran.failures.contains(failure));
+                        found.retain(|failure| !ran.unmet.contains(failure));
                         found.extend(compare_interrupted(whole, &ran));
                     } else if message_waited(whole, ran.stored.unwrap_or(boundary)) {
                         // The request that was in flight when the message
                         // arrived did not hold it. The one the resumed run
                         // sends is the next one, and holds it (RUN-7).
-                        found.retain(|failure| !ran.failures.contains(failure));
+                        found.retain(|failure| !ran.unmet.contains(failure));
                         if !ran.observed.events.iter().any(is_end) {
                             found.push("the resumed run did not end".into());
                         }
@@ -490,12 +490,22 @@ fn sweep_worlds(
                 Err(DriverError::Unsupported(what)) => return Err(DriverError::Unsupported(what)),
                 Err(error) => vec![error.to_string()],
             };
+            // Each wait of a harness that is stuck runs to its limit, and the
+            // boundaries after this one would be stuck as well.
+            let stuck = found.iter().any(|failure| failure == RUN_DID_NOT_END);
             failures.extend(found.into_iter().map(|failure| {
                 format!(
                     "{}interrupted after event {boundary}: {failure}",
                     world.name
                 )
             }));
+            if stuck {
+                failures.push("the later boundaries were not tried".into());
+                return Ok(Swept {
+                    boundaries: boundary,
+                    failures,
+                });
+            }
         }
         if let [a, b] = &interrupted[..] {
             failures.extend(paired(a, b).into_iter().map(|difference| {

@@ -389,9 +389,14 @@ driver can be given a row server.
 
 A message that arrived while a request was in flight is in the request a resumed
 run sends, where the uninterrupted run sent it with the request after. At such a
-boundary the sweep checks that the run ends, and compares nothing (RUN-7). The
-times a record states are left out of every comparison, and so are the addresses
-the kit served its endpoints at.
+boundary the sweep checks that the run ends, and compares nothing (RUN-7). An
+endpoint with `later_tools` counts the requests for its list from the start
+again with each process, since a harness that finds other tools when it opens a
+provider again refuses the session (TOOL-1). A run that does not end ends the
+scenario's sweep at that boundary.
+
+The times a record states are left out of every comparison, and so are the
+addresses the kit served its endpoints at.
 
 A scenario of two worlds is swept in each. At each boundary the two interrupted
 runs are also compared with each other, as `run` compares the two worlds

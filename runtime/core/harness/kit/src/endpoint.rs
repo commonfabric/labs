@@ -78,7 +78,10 @@ pub struct EndpointScript {
     /// its description where the scenario states one (AGENT-28).
     pub tools: Vec<DescribedTool>,
     /// The descriptors `GET /tools` returns from its second request on,
-    /// where they differ (TOOL-42).
+    /// where they differ (TOOL-42). In the interruption sweep the count
+    /// starts again with each process of the harness: one that opens its
+    /// providers again and finds other tools refuses the session (TOOL-1),
+    /// and nothing would be left to compare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub later_tools: Option<Vec<DescribedTool>>,
     /// What `GET /health` returns. Absent means reachable.
@@ -572,6 +575,12 @@ impl Endpoint {
         self.shared.changed.notify_all();
     }
 
+    /// Counts the requests for the list of tools from the start again, for
+    /// a harness that the sweep started again.
+    pub fn reopened(&self) {
+        self.shared.lock().tool_lists = 0;
+    }
+
     /// Waits until `count` calls have arrived. Returns whether they did
     /// before `limit` passed.
     pub fn wait_for_calls(&self, count: usize, limit: Duration) -> bool {
@@ -719,6 +728,17 @@ mod tests {
 
     fn read<T: serde::de::DeserializeOwned>(response: &Response) -> T {
         serde_json::from_slice(&response.bytes()).unwrap()
+    }
+
+    #[test]
+    fn htest_15_a_harness_that_is_started_again_is_returned_the_first_list() {
+        let endpoint = start();
+        let list = || ask(&endpoint, "GET", "/tools", b"").body;
+        let first = list();
+        assert_ne!(list(), first);
+        endpoint.reopened();
+        assert_eq!(list(), first);
+        assert_ne!(list(), first);
     }
 
     #[test]

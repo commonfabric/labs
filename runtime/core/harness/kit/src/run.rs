@@ -30,6 +30,9 @@ use crate::{
 /// long, since each wait ends on the event it waits for.
 pub const WAIT_LIMIT: Duration = Duration::from_secs(120);
 
+/// The failure of a run that did not end within [`WAIT_LIMIT`].
+pub const RUN_DID_NOT_END: &str = "a run did not end";
+
 /// How often a wait for a call to a tool endpoint looks for the end of the
 /// run that was to send it.
 const RUN_END_INTERVAL: Duration = Duration::from_millis(100);
@@ -52,6 +55,10 @@ pub struct Ran {
     pub observed: Observed,
     /// Each thing that did not hold.
     pub failures: Vec<String>,
+    /// Those of [`Self::failures`] that are an expectation of the scenario
+    /// the run did not meet. The rest hold of every run, whatever its
+    /// scenario expects.
+    pub unmet: Vec<String>,
     /// Each identifier the harness minted for the run, in every process of
     /// the session.
     pub identifiers: Vec<String>,
@@ -222,6 +229,9 @@ impl Acting<'_> {
         }
         self.gateway.interrupted();
         self.abandon_calls();
+        for endpoint in self.endpoints {
+            endpoint.reopened();
+        }
         let called: Vec<CallId> = self.endpoints.iter().flat_map(Endpoint::calls).collect();
         let ended = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -442,7 +452,7 @@ fn act(
         match action {
             Action::Turn(parts) => {
                 if prompt(session, parts, false, failures)? && !session.await_run_end(WAIT_LIMIT)? {
-                    failures.push("a run did not end".into());
+                    failures.push(RUN_DID_NOT_END.into());
                     return Ok(());
                 }
             }
@@ -465,7 +475,7 @@ fn act(
             }
             Action::AwaitRunEnd(_) => {
                 if !session.await_run_end(WAIT_LIMIT)? {
-                    failures.push("a run did not end".into());
+                    failures.push(RUN_DID_NOT_END.into());
                     return Ok(());
                 }
             }
@@ -681,6 +691,7 @@ pub fn run_world_with(
         Ran {
             observed,
             failures,
+            unmet: Vec::new(),
             identifiers: Vec::new(),
             addresses: addresses.clone(),
             minted_headers: driver.minted_headers(),
@@ -799,7 +810,8 @@ pub fn run_world_with(
             scenario.gateway.steps.len()
         ));
     }
-    failures.extend(check(&scenario.expect, &observed));
+    let unmet = check(&scenario.expect, &observed);
+    failures.extend(unmet.iter().cloned());
     if let Some(directory) = std::env::var_os("HARNESS_KIT_DUMP") {
         dump(scenario, world, &observed, std::path::Path::new(&directory));
     }
@@ -812,6 +824,7 @@ pub fn run_world_with(
         observed.export = None;
     }
     Ok(Ran {
+        unmet,
         identifiers,
         errors,
         restarts,
