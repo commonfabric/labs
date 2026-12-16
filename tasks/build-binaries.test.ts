@@ -675,7 +675,7 @@ test("runBuildBinaries preserves the legacy CLI-only entry point", async () => {
       "--allow-net",
       "--allow-write",
       "--allow-run",
-      "--v8-flags=--max-old-space-size=16384,--perf-basic-prof-only-functions,--interpreted-frames-native-stack,--no-logfile-per-isolate,--logfile=+",
+      "--v8-flags=--max-old-space-size=16384",
     ]);
   } finally {
     await Deno.remove(root, { recursive: true });
@@ -706,7 +706,7 @@ async function toolshedV8Flags(): Promise<string[]> {
 
 // Runs a script that starts a worker, so that the process holds two
 // isolates, with the given V8 flags, from an empty working directory. It
-// points V8's perf map at a directory of its own, so the run leaves nothing
+// points any V8 perf map at a directory of its own, so the run leaves nothing
 // in `/tmp`.
 async function runInEmptyDirectory(v8Flags: readonly string[]): Promise<{
   stdout: string;
@@ -761,22 +761,23 @@ async function runInEmptyDirectory(v8Flags: readonly string[]): Promise<{
   }
 }
 
-test("toolshed V8 flags write nothing into the working directory", async () => {
+test("toolshed V8 flags write no files", async () => {
   const run = await runInEmptyDirectory(await toolshedV8Flags());
 
   assertEquals(run.stdout, "worker answered\n");
   assertEquals(run.workingDirectory, []);
-  assertEquals(run.perfMaps.length, 1);
-  assert(/^perf-\d+\.map$/.test(run.perfMaps[0]), run.perfMaps[0]);
+  assertEquals(run.perfMaps, []);
 });
 
-test("toolshed V8 flags without the log file flags write V8 logs into the working directory", async () => {
-  const flags = (await toolshedV8Flags()).filter((flag) =>
-    flag !== "--no-logfile-per-isolate" && !flag.startsWith("--logfile=")
-  );
-  const run = await runInEmptyDirectory(flags);
+test("toolshed V8 flags with a perf map flag write a perf map and V8 logs", async () => {
+  const run = await runInEmptyDirectory([
+    ...await toolshedV8Flags(),
+    "--perf-basic-prof-only-functions",
+  ]);
 
   assertEquals(run.stdout, "worker answered\n");
+  assertEquals(run.perfMaps.length, 1);
+  assert(/^perf-\d+\.map$/.test(run.perfMaps[0]), run.perfMaps[0]);
   assertNotEquals(run.workingDirectory, []);
   for (const name of run.workingDirectory) {
     assert(/^isolate-0x[0-9a-f]+-\d+-v8\.log$/.test(name), name);
