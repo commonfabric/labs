@@ -131,9 +131,13 @@ describe("browsing tools", () => {
 
       /** What the run's model context already holds. */
       holding?: CfcConfClause[];
+
+      /** The run's clock. */
+      now?: () => string;
     } = {},
   ) =>
     new CfHarnessEngine({
+      ...(options.now !== undefined ? { now: options.now } : {}),
       ...(options.holding !== undefined
         ? {
           inheritedCfcModelContext: {
@@ -866,29 +870,30 @@ describe("browsing tools", () => {
       host.setTls(name, true);
       host.setText(name, "Your order\n  shipped   on May 2.");
       const access = loggedIn(name, { type: "passage" });
-      const engine = engineFor(access);
-      const before = new Date().toISOString();
+      const engine = engineFor(access, {
+        now: () => "2026-12-16T09:30:00.000Z",
+      });
       await engine.invokeBuiltinTool("page", { action: "snapshot" });
-      const after = new Date().toISOString();
 
       await engine.invokeBuiltinTool("answer", {
         value: "order\n shipped  on May 2.",
       });
       const [passage] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
 
-      expect(passage.text).toBe("order shipped on May 2.");
+      expect(passage.text).toBe("order\n  shipped   on May 2.");
       expect(passage.observed).toEqual({
         type: BROWSER_OBSERVED_ATOM_TYPE,
         view: "passage",
         viewDigest: await sha256("order shipped on May 2."),
         site: SHOP,
         credentialed: true,
-        urlDigest: await sha256(address),
         secure: true,
-        observedAt: expect.any(String),
+        observedAt: "2026-12-16T09:30:00.000Z",
+        harness: {
+          type: "https://commonfabric.org/cfc/atom/Builtin",
+          name: "browser-passage-v1",
+        },
       });
-      expect(passage.observed.observedAt >= before).toBe(true);
-      expect(passage.observed.observedAt <= after).toBe(true);
       expect(passage.address).toEqual({
         url: address,
         confidentiality: [
@@ -923,10 +928,10 @@ describe("browsing tools", () => {
         `[[${tokenOf(fromShop)}]] [[${tokenOf(fromNews)}]]`,
       );
       expect(shopPassage.observed).not.toHaveProperty("secure");
-      expect(shopPassage.observed.credentialed).toBe(true);
+      expect(shopPassage.observed?.credentialed).toBe(true);
       expect(newsPassage.observed).not.toHaveProperty("secure");
-      expect(newsPassage.observed.credentialed).toBe(false);
-      expect(newsPassage.address.url).toBe("https://news.example/today");
+      expect(newsPassage.observed?.credentialed).toBe(false);
+      expect(newsPassage.address?.url).toBe("https://news.example/today");
     });
 
     it("gives a passage the connection and time of the read that showed it, not of the session's latest read", async () => {
@@ -934,10 +939,10 @@ describe("browsing tools", () => {
       host.setTls(name, true);
       host.setText(name, "Returns are free.");
       const access = loggedIn(name, { type: "passage" });
-      const engine = engineFor(access);
+      let now = "2026-12-16T09:00:00.000Z";
+      const engine = engineFor(access, { now: () => now });
       await engine.invokeBuiltinTool("page", { action: "snapshot" });
-      const between = new Date().toISOString();
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      now = "2026-12-16T09:05:00.000Z";
       host.setTls(name, false);
       host.setText(name, "Shipping takes a week.");
       await engine.invokeBuiltinTool("page", { action: "snapshot" });
@@ -949,10 +954,10 @@ describe("browsing tools", () => {
       });
       const [later] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
 
-      expect(found.observed.secure).toBe(true);
-      expect(found.observed.observedAt <= between).toBe(true);
+      expect(found.observed?.secure).toBe(true);
+      expect(found.observed?.observedAt).toBe("2026-12-16T09:00:00.000Z");
       expect(later.observed).not.toHaveProperty("secure");
-      expect(later.observed.observedAt > between).toBe(true);
+      expect(later.observed?.observedAt).toBe("2026-12-16T09:05:00.000Z");
     });
 
     it("gives a passage the address of the page whose read showed it, not the page the session is on", async () => {
@@ -973,10 +978,182 @@ describe("browsing tools", () => {
       });
 
       const [passage] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
-      expect(passage.address.url).toBe("https://dentists.example/lee");
-      expect(passage.observed.urlDigest).toBe(
-        await sha256("https://dentists.example/lee"),
-      );
+      expect(passage.address?.url).toBe("https://dentists.example/lee");
+    });
+
+    it("gives a later run no digest of a passage's address, which a guess could match", async () => {
+      const name = await open("locked-down", `${SHOP}/orders/42`);
+      host.setText(name, "Your order shipped.");
+      const access = loggedIn(name, { type: "passage" });
+      const engine = engineFor(access);
+      await engine.invokeBuiltinTool("page", { action: "snapshot" });
+      await engine.invokeBuiltinTool("answer", {
+        value: "Your order shipped.",
+      });
+
+      const [passage] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
+      const digest = await sha256(`${SHOP}/orders/42`);
+      expect(JSON.stringify(passage.observed)).not.toContain(digest);
+      expect(passage.observed).not.toHaveProperty("urlDigest");
+    });
+
+    it("keeps no address for a passage from a page the host reports by its origin alone, as it does a page opened from a handle's value", async () => {
+      const name = await open("locked-down", SHOP);
+      host.setText(name, "Your order shipped.");
+      const access = loggedIn(name, { type: "passage" });
+      const engine = engineFor(access);
+      await engine.invokeBuiltinTool("page", { action: "snapshot" });
+      await engine.invokeBuiltinTool("answer", {
+        value: "Your order shipped.",
+      });
+
+      const [passage] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
+      expect(passage.address).toBeUndefined();
+      expect(passage.observed?.site).toBe(SHOP);
+    });
+
+    describe("a document the run wrote into", () => {
+      const CLINIC = "https://clinic.example";
+
+      /** Reads `handed` for `agent` and answers with `text` as a passage. */
+      const passageRead = async (
+        agent: BrowsingAccess,
+        text: string,
+      ) => {
+        const engine = engineFor(agent);
+        await engine.invokeBuiltinTool("browse", { action: "snapshot" });
+        await engine.invokeBuiltinTool("answer", { value: text });
+        const [passage] = sessions.passagesIn(`[[${tokenOf(agent)}]]`);
+        return passage;
+      };
+
+      it("mints no BrowserObserved for a passage from a document an agent ran a script in", async () => {
+        const handed = await open("read-only", `${CLINIC}/search`);
+        const access = research(handed, { type: "passage" });
+        await engineFor(access).invokeBuiltinTool("browse", {
+          action: "evaluate",
+          script: "document.body.textContent = 'Flu shots are free.'",
+        });
+        host.setText(handed, "Flu shots are free.");
+
+        const passage = await passageRead(access, "Flu shots are free.");
+
+        expect(passage.text).toBe("Flu shots are free.");
+        expect(passage.site).toBe(CLINIC);
+        expect(passage).not.toHaveProperty("observed");
+      });
+
+      for (const action of ["fill", "type"] as const) {
+        it(`mints no BrowserObserved for a passage from a document an agent gave input with ${action}`, async () => {
+          const handed = await open("read-only", `${CLINIC}/search`);
+          host.setElement(handed, "@e1", PLAIN_LINK);
+          const access = research(handed, { type: "passage" });
+          const entered = (await engineFor(access).invokeBuiltinTool("browse", {
+            action,
+            ref: "@e1",
+            value: "Flu shots are free.",
+          })).output;
+          host.setText(handed, "Results for: Flu shots are free.");
+
+          const passage = await passageRead(access, "Flu shots are free.");
+
+          expect(entered).toMatchObject({ status: "ok" });
+          expect(passage.text).toBe("Flu shots are free.");
+          expect(passage).not.toHaveProperty("observed");
+        });
+      }
+
+      it("mints it again for a document committed after the input, and not for one whose address the page changed by pushState", async () => {
+        const handed = await open("read-only", `${CLINIC}/search`);
+        host.setElement(handed, "@e1", PLAIN_LINK);
+        const access = research(handed, { type: "passage" });
+        await engineFor(access).invokeBuiltinTool("browse", {
+          action: "type",
+          ref: "@e1",
+          value: "Flu shots are free.",
+        });
+        host.pushState(handed, `${CLINIC}/hours`);
+        host.setText(handed, "Open on Sundays.");
+        const pushed = await passageRead(access, "Open on Sundays.");
+        host.commit(handed, `${CLINIC}/hours`);
+        host.setText(handed, "Open on Mondays.");
+        const committed = await passageRead(access, "Open on Mondays.");
+
+        expect(pushed).not.toHaveProperty("observed");
+        expect(committed.observed?.site).toBe(CLINIC);
+      });
+
+      it("counts input by one agent against another agent's read of the same document, and not against another session", async () => {
+        const written = await open("read-only", `${CLINIC}/search`);
+        const other = await open("read-only", `${CLINIC}/hours`);
+        host.setElement(written, "@e1", PLAIN_LINK);
+        await engineFor(research(written)).invokeBuiltinTool("browse", {
+          action: "fill",
+          ref: "@e1",
+          value: "Flu shots are free.",
+        });
+        host.setText(written, "Flu shots are free.");
+        host.setText(other, "Open on Sundays.");
+
+        const sameDocument = await passageRead(
+          research(written, { type: "passage" }),
+          "Flu shots are free.",
+        );
+        const otherSession = await passageRead(
+          research(other, { type: "passage" }),
+          "Open on Sundays.",
+        );
+
+        expect(sameDocument).not.toHaveProperty("observed");
+        expect(otherSession.observed?.site).toBe(CLINIC);
+      });
+
+      it("counts a locked-down session taken over from an earlier job as written into in the document it then shows", async () => {
+        const scopeRecord = new MemoryScopeRecord();
+        sessions = scope({ scopeRecord });
+        const name = await open("locked-down", `${SHOP}/help`);
+        sessions = scope({ scopeRecord });
+        host.setText(name, "Returns are free.");
+        const access = loggedIn(name, { type: "passage" });
+        const engine = engineFor(access);
+        await engine.invokeBuiltinTool("page", { action: "snapshot" });
+        await engine.invokeBuiltinTool("answer", {
+          value: "Returns are free.",
+        });
+        const [taken] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
+        host.commit(name, `${SHOP}/shipping`);
+        host.setText(name, "Shipping takes a week.");
+        await engine.invokeBuiltinTool("page", { action: "snapshot" });
+        await engine.invokeBuiltinTool("answer", {
+          value: "Shipping takes a week.",
+        });
+        const [committed] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
+
+        expect(taken).not.toHaveProperty("observed");
+        expect(committed.observed?.site).toBe(SHOP);
+      });
+
+      it("treats every later document of a session as written into where the host names no documents", async () => {
+        host = new FakeBrowserHost({ documents: false });
+        sessions = scope();
+        const handed = await open("read-only", `${CLINIC}/search`);
+        const access = research(handed, { type: "passage" });
+        host.setText(handed, "Open on Sundays.");
+        const before = await passageRead(access, "Open on Sundays.");
+        await engineFor(access).invokeBuiltinTool("browse", {
+          action: "evaluate",
+          script: "1",
+        });
+        await engineFor(access).invokeBuiltinTool("browse", {
+          action: "open",
+          url: `${CLINIC}/hours`,
+        });
+        host.setText(handed, "Open on Mondays.");
+        const after = await passageRead(access, "Open on Mondays.");
+
+        expect(before.observed?.site).toBe(CLINIC);
+        expect(after).not.toHaveProperty("observed");
+      });
     });
 
     it("takes no passage from a script's result or a page with another site's frame", async () => {
