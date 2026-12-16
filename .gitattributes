@@ -8,6 +8,16 @@
 # `deno task check-docs-history-index` enforces them.
 docs/history/INDEX.md merge=union
 
+# Test-identity aliases are append-only, one JSON object per line. A file per
+# test file keeps most renames apart; two that land in one alias file — the same
+# test file, or test files sharing a last path segment — still append to it, and
+# the union driver keeps both instead of raising a conflict. Keeping both is
+# usually right. A merge that raises no conflict can still leave a state the
+# rules reject, so `deno task check-test-aliases` judges the result either way
+# and its message names what broke; docs/development/test-records.md says how to
+# resolve it.
+tasks/test-identity-aliases/*.jsonl merge=union
+
 # Keep generated measurement data available without expanding it in code review.
 docs/history/**/*.results.json linguist-generated=true
 
