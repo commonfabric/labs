@@ -179,11 +179,13 @@ A press sends the events the component sends for it, each as its own gesture: a
 chip's `cf-click` and `click`, its remove button's `cf-remove`, a list item's
 `cf-expand` with the new `expanded` state when it is expandable and then its
 `cf-click` and `click`, and a trigger's own events and then the collapsible's
-`cf-toggle` with the new `open` state. Where the view binds no `expanded` or
-`open`, the state is the component's own and flips with each press of the same
-actor. For a control in a list, that state follows the row when earlier rows
-leave. A disabled list item sends nothing, a disabled collapsible does not
-toggle, and the first refused event ends the press.
+`cf-toggle` with the new `open` state. A literal `expanded` or `open` sets the
+initial state, which defaults to false. Unless the view binds that property to a
+changing value, the component flips its own state with each press by the same
+actor. In a list, that state follows the row when earlier rows leave. Slots work
+the same inside fragments and conditional branches. A disabled list item sends
+nothing, even as a trigger. A disabled collapsible skips its toggle but still
+lets its trigger respond. The first refused event ends the press.
 
 Import `controlTest` from the test module to type a test with reviewed buttons.
 It declares a native `test` with two additional step forms.

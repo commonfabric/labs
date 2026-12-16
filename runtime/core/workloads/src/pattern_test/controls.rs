@@ -31,12 +31,21 @@ pub(super) struct Toggle {
 
 /// One event a person's press on a control sends, with the data the control
 /// gives it, as the browser host would deliver it.
+#[derive(Clone)]
 struct PressEvent<'a> {
     binding: &'a EventBinding,
     data: Map<String, Json>,
     /// A state field the view does not bind, which the component flips and
     /// keeps itself.
-    kept: Option<Toggle>,
+    kept: Option<(Toggle, bool)>,
+}
+
+/// Slots belong to the nearest rendered element. A fragment or the active
+/// arm of a region passes the parent's slots through to its children.
+struct Slots<'a> {
+    own: String,
+    collapsible: bool,
+    toggle: Option<PressEvent<'a>>,
 }
 
 struct RenderedControl<'a> {
@@ -225,7 +234,7 @@ impl<'a> Tree<'a> {
             controls: vec![],
             path: vec![],
         };
-        tree.visit(row, t, &plan.templates[&t].root)?;
+        tree.visit(row, t, &plan.templates[&t].root, None)?;
         Ok(tree)
     }
 
@@ -234,10 +243,17 @@ impl<'a> Tree<'a> {
         row: &'a OutputRow,
         t: TemplateId,
         node: &'a TemplateNode,
+        mut parent: Option<&mut Slots<'a>>,
     ) -> Result<String> {
+        let mut default_text = |text: String| {
+            if let Some(slots) = &mut parent {
+                slots.own.push_str(&text);
+            }
+            Ok(text)
+        };
         let (tag, attributes, events, children) = match node {
-            TemplateNode::Text { value } => return Ok(text(value)),
-            TemplateNode::Hole { hole } => return Ok(display(self.hole(row, t, *hole)?)),
+            TemplateNode::Text { value } => return default_text(text(value)),
+            TemplateNode::Hole { hole } => return default_text(display(self.hole(row, t, *hole)?)),
             TemplateNode::Region {
                 selector,
                 arms,
@@ -254,9 +270,9 @@ impl<'a> Tree<'a> {
                 let Some(&child) = arms.get(&arm).or(default.as_ref()) else {
                     return Ok(String::new());
                 };
-                return self.visit(row, child, &self.plan.templates[&child].root);
+                return self.visit(row, child, &self.plan.templates[&child].root, parent);
             }
-            TemplateNode::Fragment { children } => return self.children(row, t, children),
+            TemplateNode::Fragment { children } => return self.children(row, t, children, parent),
             TemplateNode::Element {
                 tag,
                 attributes,
@@ -284,6 +300,7 @@ impl<'a> Tree<'a> {
                         item_row,
                         *item,
                         &self.plan.templates[item].root,
+                        parent.as_deref_mut(),
                     )?);
                 }
                 return Ok(content);
@@ -329,17 +346,31 @@ impl<'a> Tree<'a> {
                 })
                 .collect()
         };
-        let toggle_key = |field| Toggle {
-            row: row.id,
-            template: t,
-            path: self.path.clone(),
-            field,
+        // A literal initializes the component once. Only a hole keeps
+        // writing the state from the view on later renders.
+        let kept = |field: &'static str| -> Result<Option<(Toggle, bool)>> {
+            if matches!(
+                attributes.get(&Text::from(field)),
+                Some(Attribute::Hole { .. })
+            ) {
+                return Ok(None);
+            }
+            Ok(Some((
+                Toggle {
+                    row: row.id,
+                    template: t,
+                    path: self.path.clone(),
+                    field,
+                },
+                flag(field)?,
+            )))
         };
+        let disabled_item = tag_name == "cf-list-item" && flag("disabled")?;
         let presses = match tag_name.as_str() {
             "cf-chip" if flag("interactive")? => {
                 Some(press(&[("cf-click", None), ("click", None)]))
             }
-            "cf-list-item" if flag("disabled")? => Some(vec![]),
+            "cf-list-item" if disabled_item => Some(vec![]),
             "cf-list-item" => {
                 let expand = flag("expandable")?
                     .then(|| -> Result<_> { Ok(("expanded", json!(!flag("expanded")?))) })
@@ -350,11 +381,9 @@ impl<'a> Tree<'a> {
                 }
                 order.extend([("cf-click", None), ("click", None)]);
                 let mut presses = press(&order);
-                if attr("expanded")?.is_none() {
-                    for p in &mut presses {
-                        if p.data.contains_key("expanded") {
-                            p.kept = Some(toggle_key("expanded"));
-                        }
+                for p in &mut presses {
+                    if p.data.contains_key("expanded") {
+                        p.kept = kept("expanded")?;
                     }
                 }
                 Some(presses)
@@ -388,13 +417,14 @@ impl<'a> Tree<'a> {
                     Ok(PressEvent {
                         binding,
                         data: [("open".to_string(), json!(!flag("open")?))].into(),
-                        kept: attr("open")?.is_none().then(|| toggle_key("open")),
+                        kept: kept("open")?,
                     })
                 })
                 .transpose()?
         } else {
             None
         };
+        let slot = attr("slot")?;
         let index = self.controls.len();
         self.controls.push(RenderedControl {
             tag: tag_name.clone(),
@@ -408,57 +438,37 @@ impl<'a> Tree<'a> {
             content: String::new(),
             presses,
         });
-        // Only a chip's or list item's default slot replaces its label; its
-        // other slots render beside the label or outside the button.
-        let mut own = String::new();
-        let content = if matches!(
+        let mut slots = Slots {
+            own: String::new(),
+            collapsible: tag_name == "cf-collapsible",
+            toggle,
+        };
+        let slotted = matches!(
             tag_name.as_str(),
             "cf-collapsible" | "cf-chip" | "cf-list-item"
-        ) {
-            let mut content = String::new();
-            for (slot_index, child) in children.iter().enumerate() {
-                let before = self.controls.len();
-                let text = self.visit_child(row, t, slot_index, child)?;
-                content.push_str(&text);
-                let slot = self.slot(row, t, child)?;
-                if slot.is_none() {
-                    own.push_str(&text);
-                }
-                if tag_name == "cf-collapsible"
-                    && slot.as_deref() == Some("trigger")
-                    && let Some(trigger) = self.controls.get_mut(before)
-                {
+        );
+        let content = self.children(row, t, children, slotted.then_some(&mut slots))?;
+        let own = slots.own;
+        if let Some(parent) = parent {
+            match slot.as_deref() {
+                None | Some("") => parent.own.push_str(&content),
+                Some("trigger") if parent.collapsible && !disabled_item => {
+                    let trigger = &mut self.controls[index];
                     if trigger.role.is_empty() {
                         trigger.role = "button".into();
                     }
-                    // A control used as the trigger sends its own events
-                    // first, then the click reaches the collapsible.
-                    let mut presses = trigger.presses.take().unwrap_or_else(|| {
-                        trigger
-                            .events
-                            .get(&Text::from("click"))
-                            .map(|binding| PressEvent {
-                                binding,
-                                data: Map::new(),
-                                kept: None,
-                            })
-                            .into_iter()
-                            .collect()
-                    });
-                    if let Some(toggle) = &toggle {
-                        presses.push(PressEvent {
-                            binding: toggle.binding,
-                            data: toggle.data.clone(),
-                            kept: toggle.kept.clone(),
-                        });
-                    }
+                    // The trigger sends its own events before its click
+                    // reaches the collapsible.
+                    let mut presses = trigger
+                        .presses
+                        .take()
+                        .unwrap_or_else(|| press(&[("click", None)]));
+                    presses.extend(parent.toggle.clone());
                     trigger.presses = Some(presses);
                 }
+                _ => {}
             }
-            content
-        } else {
-            self.children(row, t, children)?
-        };
+        }
         let named = match tag_name.as_str() {
             "cf-chip" | "cf-list-item" if own.trim().is_empty() => shown.unwrap_or_default(),
             "cf-chip" | "cf-list-item" => own,
@@ -474,7 +484,7 @@ impl<'a> Tree<'a> {
         node.content.clone_from(&content);
         if removable {
             // The chip's remove button is named after the chip.
-            let name = format!("Remove {}", node.name);
+            let name = format!("Remove {}", node.name).trim_end().to_string();
             self.controls.push(RenderedControl {
                 tag: String::new(),
                 children: &[],
@@ -491,50 +501,19 @@ impl<'a> Tree<'a> {
         Ok(content)
     }
 
-    /// The constant or bound `slot` attribute of an element or component.
-    fn slot(
-        &self,
-        row: &'a OutputRow,
-        t: TemplateId,
-        node: &TemplateNode,
-    ) -> Result<Option<String>> {
-        let (TemplateNode::Element { attributes, .. }
-        | TemplateNode::Component {
-            properties: attributes,
-            ..
-        }) = node
-        else {
-            return Ok(None);
-        };
-        Ok(match attributes.get(&Text::from("slot")) {
-            Some(Attribute::Constant { value }) => Some(display(&self.constant(*value)?)),
-            Some(Attribute::Hole { hole }) => Some(display(self.hole(row, t, *hole)?)),
-            None => None,
-        })
-    }
-
-    fn visit_child(
-        &mut self,
-        row: &'a OutputRow,
-        t: TemplateId,
-        slot: usize,
-        node: &'a TemplateNode,
-    ) -> Result<String> {
-        self.path.push(slot);
-        let result = self.visit(row, t, node);
-        self.path.pop();
-        result
-    }
-
     fn children(
         &mut self,
         row: &'a OutputRow,
         t: TemplateId,
         children: &'a [TemplateNode],
+        mut slots: Option<&mut Slots<'a>>,
     ) -> Result<String> {
         let mut result = String::new();
         for (slot_index, child) in children.iter().enumerate() {
-            result.push_str(&self.visit_child(row, t, slot_index, child)?);
+            self.path.push(slot_index);
+            let content = self.visit(row, t, child, slots.as_deref_mut())?;
+            self.path.pop();
+            result.push_str(&content);
         }
         Ok(result)
     }
@@ -697,32 +676,34 @@ impl Runner<'_> {
                 };
                 let mut args = PlanTable::new();
                 for (&id, argument) in &press.binding.arguments {
-                    let datum =
-                        match argument {
-                            EventArgument::Column { field } => {
-                                row.field(*field).map_err(debug)?.clone()
-                            }
-                            EventArgument::Constant { value } => tree.constant(*value)?,
-                            EventArgument::Payload { name } => {
-                                let name = text(name);
-                                let kept =
-                                    press.kept.as_ref().filter(|kept| kept.field == name).map(
-                                        |kept| {
-                                            let key = (actor, index, kept.clone());
-                                            let next =
-                                                !self.toggled.get(&key).copied().unwrap_or(false);
-                                            self.toggled.insert(key, next);
-                                            json!(next)
-                                        },
-                                    );
-                                let v = kept
-                                    .as_ref()
-                                    .or_else(|| press.data.get(&name))
-                                    .ok_or_else(|| format!("missing field {name}"))?;
-                                value::datum(&plan, fields[&id].ty, v, &tree.public)?
-                            }
-                            _ => return Err("unresolved event argument".into()),
-                        };
+                    let datum = match argument {
+                        EventArgument::Column { field } => {
+                            row.field(*field).map_err(debug)?.clone()
+                        }
+                        EventArgument::Constant { value } => tree.constant(*value)?,
+                        EventArgument::Payload { name } => {
+                            let name = text(name);
+                            let next;
+                            let v = if let Some((toggle, initial)) = &press.kept
+                                && toggle.field == name
+                            {
+                                let state = self
+                                    .toggled
+                                    .entry((actor, index, toggle.clone()))
+                                    .or_insert(*initial);
+                                *state = !*state;
+                                next = json!(*state);
+                                &next
+                            } else {
+                                press
+                                    .data
+                                    .get(&name)
+                                    .ok_or_else(|| format!("missing field {name}"))?
+                            };
+                            value::datum(&plan, fields[&id].ty, v, &tree.public)?
+                        }
+                        _ => return Err("unresolved event argument".into()),
+                    };
                     args.insert(id.0, datum);
                 }
                 gestures.push((

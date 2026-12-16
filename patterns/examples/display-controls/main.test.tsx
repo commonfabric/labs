@@ -90,3 +90,58 @@ export const moving =
       ada.sees(controls.extra, true),
     ];
   });
+
+/** Literal attributes set the initial state when the component mounts. */
+export const initial = test("toggles from literal open and expanded", (t) => {
+  const ada = t.owner("Ada");
+  const controls = DisplayControls({ notes: true, extra: true });
+  return [
+    ada.presses(button("Initially open")),
+    ada.sees(controls.notes, false),
+    ada.sees(controls.extra, false),
+    ada.presses(button("Initially open")),
+    ada.sees(controls.notes, true),
+    ada.sees(controls.extra, true),
+  ];
+});
+
+/** Conditional children belong to the same slots as unconditional ones. */
+export const slots =
+  test("resolves detail and trigger slots in active branches", (t) => {
+    const ada = t.owner("Ada");
+    const controls = DisplayControls({});
+    return [
+      ada.lacks(button("Show details")),
+      ada.presses(button("Settings")),
+      ada.presses(button("Conditional")),
+      ada.sees(controls.picks, 2),
+      ada.presses(button("Show details")),
+      ada.sees(controls.extra, true),
+      ada.presses(button("Settings")),
+      ada.lacks(button("Show details")),
+    ];
+  });
+
+/** A disabled list item swallows the press before it reaches the collapsible. */
+export const disabledTrigger =
+  test("skips a disabled list item trigger", (t) => {
+    const ada = t.owner("Ada");
+    const controls = DisplayControls({});
+    return [
+      ada.presses(button("Unavailable")),
+      ada.sees(controls.extra, false),
+    ];
+  });
+
+/** Empty names leave no trailing whitespace or named slot. */
+export const empty =
+  test("names an empty chip removal and an empty slot", (t) => {
+    const ada = t.owner("Ada");
+    const controls = DisplayControls({});
+    return [
+      ada.presses(button("Remove")),
+      ada.sees(controls.removals, 1),
+      ada.presses(button("Default slot")),
+      ada.sees(controls.picks, 1),
+    ];
+  });

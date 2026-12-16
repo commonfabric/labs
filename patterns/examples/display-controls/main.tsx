@@ -94,6 +94,35 @@ export const DisplayControls = pattern((s: PatternState<Input>) => ({
         oncf-remove={remove(s)}
       />
       <cf-chip label="Bob" />
+      <cf-chip removable oncf-remove={remove(s)} />
+      <cf-collapsible open oncf-toggle={more(s)}>
+        <cf-list-item
+          slot="trigger"
+          label="Initially open"
+          expandable
+          expanded
+          oncf-expand={note(s)}
+        />
+      </cf-collapsible>
+      <cf-collapsible oncf-toggle={more(s)}>
+        <cf-list-item slot="trigger" label="Unavailable" disabled />
+      </cf-collapsible>
+      <cf-list-item label="Conditional" oncf-click={pick(s)}>
+        {s.expanded ? <span slot="detail">Detail</span> : <></>}
+      </cf-list-item>
+      <cf-collapsible oncf-toggle={more(s)}>
+        {s.expanded
+          ? (
+            <>
+              <span>Summary</span>
+              <cf-text slot="trigger">Show details</cf-text>
+            </>
+          )
+          : <></>}
+      </cf-collapsible>
+      <cf-list-item label="Fallback" oncf-click={pick(s)}>
+        <span slot="">Default slot</span>
+      </cf-list-item>
       <cf-list-item
         label="Settings"
         expandable
