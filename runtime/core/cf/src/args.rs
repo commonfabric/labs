@@ -280,7 +280,7 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         store_dir: Option<PathBuf>,
     },
-    /// Generate a private seed and print its DID
+    /// Generate a private seed, or restore one from a recovery phrase, and print its DID
     Keygen {
         path: PathBuf,
         /// Write the seed that the recovery phrase on standard input encodes
