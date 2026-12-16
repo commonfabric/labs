@@ -79,6 +79,14 @@ A figure whose request is refused prints the refusal in place of a time, and its
 status is `refused`. A figure whose answer has the wrong number of rows has the
 status `wrong`.
 
+For each search, `work.search` records hits, rows read, rows decoded and pages
+read. The driver marks a search wrong if it decodes more than the hits and the
+two input rows. With `--floor`, the driver measures the rare token and three
+common words at every requested size. The median must stay within twice the
+corresponding SQLite median and, through 100,000 messages, within 8 ms. The
+driver reports the corresponding 95th percentile targets at twice the floor and
+20 ms.
+
 ## Floors at the design size
 
 [`floors.rs`](floors.rs) writes the same generated store by hand in SQLite, in

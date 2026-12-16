@@ -2589,6 +2589,62 @@ fn install_newest(s: &Server, source: &str) -> (String, String, Value) {
     (space, app, saved)
 }
 
+/// A literal search, an authored offset, and a second instance exercise
+/// the same subscription path as parameterized mail search.
+fn search_window(s: &Server, size: usize) -> u64 {
+    let source = NEWEST
+        .replace("import {pattern,", "import {searchText,pattern,")
+        .replace(
+            "  count:s.items.length,",
+            r#"  total:searchText(s.items,"word",{fields:(row)=>[row.key]}).length,
+  hits:searchText(s.items,"word",{fields:(row)=>[row.key]}).slice(3,8),
+  past:searchText(s.items,"word",{fields:(row)=>[row.key]}).slice(1000,1010),"#,
+        );
+    let (space, app, saved) = install_newest(s, &source);
+    let other = s.ok(&["instantiate", &space, saved["lineage"].as_str().unwrap()])["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for start in (0..size).step_by(250) {
+        let rows = (start..size.min(start + 250))
+            .map(|n| json!({"0":n,"1":format!("word k{n}")}))
+            .collect::<Vec<_>>();
+        let reply = call(s, &format!("{app}/fill"), json!({"0":rows}));
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
+    for address in [format!("{other}/hits"), format!("{app}/past")] {
+        let reply = s.ok(&["read", &address]);
+        assert_eq!(reply["rows"].as_array().map(Vec::len), Some(0), "{reply}");
+    }
+    let count = s.ok(&["read", &format!("{app}/total")]);
+    assert_eq!(scalar(&count).as_f64(), Some(1000.0), "{count}");
+    let cursor = parse_lenient(count["rows"][0].as_str().unwrap(), None).unwrap();
+    let Some(commonfabric_core_client::Entity::Row(id)) = cursor.entity() else {
+        panic!("Missing count row identity")
+    };
+    let rest = s.ok(&["read", &format!("{app}/total"), "--after", &hex::encode(id)]);
+    assert_eq!(rest["rows"], json!([]), "{rest}");
+    let log = work(s, "subscribe", || {
+        let reply = s.ok(&["read", &format!("{app}/hits")]);
+        assert_eq!(reply["rows"].as_array().map(Vec::len), Some(5), "{reply}");
+    });
+    assert!(!log.is_empty());
+    log.iter()
+        .map(|record| record["rows_decoded"].as_u64().unwrap())
+        .sum()
+}
+
+#[test]
+fn text_search_decodes_only_its_window() {
+    let decoded = search_window(&Server::counting_loads(), 1250);
+    assert_eq!(decoded, 5);
+}
+
+#[test]
+fn text_search_matches_the_full_projection_beyond_the_array_limit() {
+    search_window(&Server::checking_loads(), 4250);
+}
+
 /// The comparison `b.at - a.at` finds the two zeros equal, so a stable sort
 /// keeps them in the collection's order. The index ties them too, and the
 /// window answers as the whole relation does.

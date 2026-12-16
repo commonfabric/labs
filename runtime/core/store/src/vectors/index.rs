@@ -10,7 +10,7 @@ use super::{Entry, Index};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS search_rows (
-    n INTEGER PRIMARY KEY, relation INTEGER NOT NULL, id BLOB NOT NULL,
+    n INTEGER PRIMARY KEY AUTOINCREMENT, relation INTEGER NOT NULL, id BLOB NOT NULL,
     UNIQUE (relation, id)
 );
 CREATE TABLE IF NOT EXISTS search_parts (

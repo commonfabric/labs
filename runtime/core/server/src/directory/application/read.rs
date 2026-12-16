@@ -491,7 +491,8 @@ impl Read {
         let Projection {
             mut policy,
             session,
-            world,
+            mut world,
+            search,
             mut labels,
             positions,
             mut dependencies,
@@ -501,14 +502,6 @@ impl Read {
         let (caller, display) = policy.session(&session, 0, &labels).ok()?;
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
-        let eval = Evaluator::new(
-            verified,
-            &world,
-            &caller,
-            &live.application.identity,
-            &query_bindings,
-            &authority,
-        );
         let params = commonfabric_core_abi::view_parameters(&demand.parameters)?;
         let view = self.slot;
         let ViewWindow { cursor, count } = &demand.window;
@@ -523,6 +516,127 @@ impl Read {
             },
             count: Some(*count),
         };
+        let mut page = window.clone();
+        let mut prepared = None;
+        // A whole-relation check can exceed the VM array bound. Use the
+        // independent scan scorer there, with the persisted entry numbers.
+        let query = installed.plan.views[&view].query;
+        let reference = check_loads()
+            && search.is_none()
+            && world.rows.len() > 1_000
+            && installed.branch.is_none()
+            && commonfabric_core_exec::eval::postings::Site::windowed(
+                &installed.plan,
+                &installed.plan.queries[&query],
+            )
+            .is_some();
+        let search = if reference {
+            live.reader
+                .borrow_mut()
+                .read(|s| {
+                    super::ExecSpaceCore::directory_site(s, &installed.plan, installed.hash, query)
+                })
+                .ok()?
+                .map(|site| super::TextRead {
+                    site,
+                    classes: Default::default(),
+                })
+        } else {
+            search
+        };
+        if let Some(search) = search {
+            use commonfabric_core_exec::eval::{
+                constant_datum,
+                postings::{Page, Postings},
+            };
+            let relation = search.site.relation;
+            let sites = [(query, search.site)].into();
+            let args = params
+                .iter()
+                .map(|v| constant_datum(v, &labels.public()))
+                .collect::<Vec<_>>();
+            let eval = Evaluator::new(
+                verified,
+                &world,
+                &caller,
+                &live.application.identity,
+                &query_bindings,
+                &authority,
+            );
+            let mut result = live
+                .reader
+                .borrow_mut()
+                .read(|snapshot| {
+                    let source = Postings {
+                        snapshot,
+                        sites: &sites,
+                        expired: &Default::default(),
+                        classes: &search.classes,
+                    };
+                    Ok(eval.prepare_search(
+                        &source,
+                        query,
+                        &args,
+                        Page {
+                            owner: &self.instance,
+                            after: page.after,
+                            count: *count as usize,
+                            reference,
+                        },
+                        &mut labels,
+                    ))
+                })
+                .ok()?
+                .map_err(|cause| {
+                    *failure = Some((super::ui::ReadFailure { cause, bound: None }, false));
+                })
+                .ok()?;
+            let mut resolved = search.classes;
+            let mut selected = Vec::new();
+            for row in result.rows.drain(..) {
+                for &id in row
+                    .field_labels
+                    .values()
+                    .chain([&row.labels.existence, &row.labels.derived])
+                {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = resolved.entry(id) {
+                        let label =
+                            super::ui::portable(super::reads::resolved_class(&classes, id)?)?;
+                        if !peer.verified.admits_label(&label) {
+                            return None;
+                        }
+                        slot.insert(labels.intern(label).ok()?);
+                    }
+                }
+                selected.push(client::ConfirmedRow {
+                    relation,
+                    row: row.into(),
+                });
+            }
+            client::update_rows(
+                &mut world,
+                &policy,
+                &installed.plan,
+                selected,
+                &resolved,
+                &labels.public(),
+                &Default::default(),
+            )
+            .ok()?;
+            if result.cursor_applied {
+                page.after = None;
+            }
+            prepared = Some(result);
+        }
+        let mut eval = Evaluator::new(
+            verified,
+            &world,
+            &caller,
+            &live.application.identity,
+            &query_bindings,
+            &authority,
+        );
+        eval.prepared_search = prepared.as_ref();
         let subscription = client::BrowserSubscription {
             id: sub,
             space: live.core.space_id().to_vec(),
@@ -530,7 +644,7 @@ impl Read {
             plan: installed.hash,
             view,
             params,
-            window: window.clone(),
+            window: page,
         };
         let template = installed.plan.views[&view].template.is_some();
 

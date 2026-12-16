@@ -508,3 +508,55 @@ record! {
         interval_seconds: u64,
     }
 }
+
+impl ExecutablePlan {
+    /// Tests the storage and field contracts of a direct text search.
+    pub fn can_index_text(&self, relation: RelationId, fields: &[FieldId]) -> bool {
+        let def = &self.relations[&relation];
+        def.scope == Scope::PerSpace
+            && !fields.is_empty()
+            && fields.iter().all(|key| {
+                let f = &def.fields[key];
+                f.ty.requires_integrity.is_none()
+                    && !f.ty.optional
+                    && matches!(self.types[f.ty.ty.0 as usize], TypeDef::String)
+            })
+    }
+
+    /// Recognizes a projection of direct stored columns in search field order.
+    pub fn text_columns(&self, key: FunctionId, relation: RelationId) -> Option<Vec<FieldId>> {
+        let body = &self.functions.get(key.0 as usize)?.body;
+        let (last, reads) = body.instructions.split_last()?;
+        let Operation::ArrayNew { elements } = &last.operation else {
+            return None;
+        };
+        if body.parameters.len() != 1
+            || reads.len() != elements.len() * 2
+            || body.exit
+                != (Exit::Return {
+                    value: Some(ValueId(body.instructions.len() as u32)),
+                })
+        {
+            return None;
+        }
+        reads
+            .chunks_exact(2)
+            .zip(elements)
+            .enumerate()
+            .map(|(i, (pair, slot))| {
+                let Operation::RowResolve {
+                    relation: r,
+                    row: ValueId(0),
+                } = pair[0].operation
+                else {
+                    return None;
+                };
+                let Operation::RowGet { row, field } = pair[1].operation else {
+                    return None;
+                };
+                (r == relation && row.0 as usize == 2 * i + 1 && slot.0 == row.0 + 1)
+                    .then_some(field)
+            })
+            .collect()
+    }
+}

@@ -35,6 +35,9 @@ pub fn inverse_frequencies_with_fuel(
         .collect()
 }
 
+/// BM25 saturation parameter, also used by the maximum score bound.
+pub const K1: f64 = 1.2;
+
 /// Score one row in query term order and then field order.
 pub fn bm25(
     frequencies: &[impl AsRef<[usize]>],
@@ -61,7 +64,7 @@ pub fn bm25(
         return Err(Fault::Range);
     }
     fuel.charge((frequencies.len() as u64).saturating_mul(fields as u64))?;
-    let (k1, b) = (1.2, 0.75);
+    let (k1, b) = (K1, 0.75);
     let mut score = 0.0;
     for (term, inverse_frequency) in frequencies.iter().zip(inverse) {
         let mut weighted = 0.0;
@@ -141,6 +144,21 @@ pub fn search_text(
     options: &Options,
     fuel: &mut Fuel,
 ) -> Result<Vec<Hit>, Fault> {
+    search_numbered(rows, query, options, &[], fuel)
+}
+
+/// Scores a materialized collection with its index entry numbers. An
+/// unnumbered array enters in input order. Ties always use input order.
+pub fn search_numbered(
+    rows: &[Vec<Text>],
+    query: &Text,
+    options: &Options,
+    numbers: &[u64],
+    fuel: &mut Fuel,
+) -> Result<Vec<Hit>, Fault> {
+    if !numbers.is_empty() && numbers.len() != rows.len() {
+        return Err(Fault::Range);
+    }
     let query = tokenize::tokenize(query, fuel)?;
     if query.is_empty() || rows.is_empty() {
         return Ok(Vec::new());
@@ -217,7 +235,13 @@ pub fn search_text(
         .collect::<Vec<_>>();
     let inverse = inverse_frequencies_with_fuel(rows.len(), &documents, fuel)?;
     let mut hits = Vec::new();
-    for (position, row) in analyzed.into_iter().enumerate() {
+    let mut order: Vec<_> = (0..rows.len()).rev().collect();
+    if !numbers.is_empty() {
+        order.sort_unstable_by_key(|&i| std::cmp::Reverse(numbers[i]));
+    }
+    let mut recent = 0;
+    for position in order {
+        let row = &mut analyzed[position];
         if row.spans.is_empty()
             || (!options.any
                 && row
@@ -226,6 +250,18 @@ pub fn search_text(
                     .any(|term| term.iter().all(|value| *value == 0)))
         {
             continue;
+        }
+        if !options.any
+            || !row
+                .counts
+                .iter()
+                .zip(&documents)
+                .any(|(counts, &df)| df <= SEARCH_SCORE_LIMIT && counts.iter().any(|&tf| tf > 0))
+        {
+            if recent == SEARCH_SCORE_LIMIT {
+                continue;
+            }
+            recent += 1;
         }
         let score = bm25(
             &row.counts,
@@ -238,7 +274,7 @@ pub fn search_text(
         hits.push(Hit {
             position,
             score,
-            spans: row.spans,
+            spans: std::mem::take(&mut row.spans),
         });
     }
     let comparisons = hits.len() as u64 * u64::from(hits.len().next_power_of_two().ilog2());
@@ -249,5 +285,6 @@ pub fn search_text(
             .total_cmp(&left.score)
             .then(left.position.cmp(&right.position))
     });
+    hits.truncate(SEARCH_RESULT_LIMIT);
     Ok(hits)
 }

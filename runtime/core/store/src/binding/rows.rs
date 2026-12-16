@@ -176,6 +176,20 @@ impl Snapshot<'_> {
             .transpose()
     }
 
+    /// Reads a bounded backfill batch in stable identifier order (SEARCH-46).
+    pub fn text_backfill(&self, relation: RelationKey, after: &[u8]) -> Result<Vec<Row>> {
+        let schema = self.catalog.schema(relation)?;
+        let table = schema.table(relation);
+        let sql = format!(
+            "SELECT {} FROM {table} WHERE id > ? ORDER BY id LIMIT 64",
+            schema.value_columns().join(", ")
+        );
+        select_rows(self.db, &sql, [after], schema)?
+            .into_iter()
+            .map(|raw| raw.decode(self.db, self.catalog, &table, schema))
+            .collect()
+    }
+
     /// Loads every row in an installed relation inside the snapshot.
     pub fn scan_relation(&self, relation: RelationKey) -> Result<Vec<Row>> {
         let mut rows = Vec::new();

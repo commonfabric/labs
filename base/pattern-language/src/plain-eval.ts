@@ -15,6 +15,9 @@ export type PlainEvalIntegrityGuard =
     read?: PlainFieldRead,
   ) => boolean)
   & {
+    /** Durable entry number of each row in the searched collection. */
+    searchNumber?: (row: unknown) => bigint;
+
     principals?: PlainPrincipalReader;
     members?: typeof members;
     role?: (ref?: object) => "sender" | "reader" | "writer" | "owner";
@@ -40,6 +43,14 @@ export function readPlainPrincipal(
 }
 
 let activeGuard: PlainEvalIntegrityGuard | undefined;
+
+/** Returns the text index entry order supplied by the current fixture. */
+export function plainSearchNumbers(
+  rows: readonly unknown[],
+): bigint[] | undefined {
+  const number = activeGuard?.searchNumber;
+  return number && rows.map((row) => number(row));
+}
 
 /** Resolves the current member relation supplied for this read. */
 export function readPlainMembers(ref?: object): ReturnType<typeof members> {
