@@ -5,7 +5,7 @@
 //! that harness. Otherwise it opens the store itself and speaks the same
 //! protocol over a pipe inside its own process, to the code `serve` runs.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use harness_records::{
     Call, ConnectParams, ConnectionSecret, EventFrame, EventsFollowParams, EventsFollowResult,
@@ -178,6 +178,10 @@ fn ended(frame: &EventFrame, run: &RunId) -> Option<SentReport> {
 /// stored while the session's state is read.
 const BEFORE: u64 = 64;
 
+/// How long the command waits for the harness to open a session it was
+/// interrupted during, and how long to close one.
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
+
 /// Waits for `work`, and gives it up when the terminal interrupts the
 /// command.
 async fn unless_interrupted<T>(
@@ -248,19 +252,57 @@ async fn one_turn(
     line: Option<&CommandLine>,
     interrupts: &mut Signal,
 ) -> Result<SentReport, Stopped> {
-    let state = unless_interrupted(interrupts, session(client, options)).await?;
+    let closes = options.session.is_none() && !options.keep_open;
+    let (opened, interrupted) = {
+        let opening = session(client, options);
+        tokio::pin!(opening);
+        tokio::select! {
+            opened = &mut opening => (Some(opened?), false),
+            _ = interrupts.recv() => {
+                // The harness may be opening the session, and only its
+                // response names it. A harness that has not responded by the
+                // bound, or a second interrupt, ends the wait.
+                let opened = tokio::select! {
+                    opened = tokio::time::timeout(CLOSE_WAIT, &mut opening) => opened.ok(),
+                    _ = interrupts.recv() => None,
+                };
+                (opened.and_then(Result::ok), true)
+            }
+        }
+    };
+    let state = match opened {
+        Some(state) if !interrupted => state,
+        opened => {
+            if let Some(state) = opened
+                && closes
+            {
+                close(client, state.session).await?;
+            }
+            return Err(Stopped::Interrupted);
+        }
+    };
     let turn = turn(client, &state, options.prompt.as_deref(), line, interrupts).await;
-    if options.session.is_none() && !options.keep_open {
-        let close = Call::SessionClose(SessionParams {
-            session: state.session,
-        });
-        let closed = client.request::<SessionResult>(&close).await;
+    if closes {
+        let closed = close(client, state.session).await;
         // What became of the turn is said first.
         if turn.is_ok() {
             closed?;
         }
     }
     turn
+}
+
+/// Closes the session the command opened. A harness that does not respond
+/// within the bound is not waited for.
+async fn close(client: &mut Client, session: SessionId) -> Result<(), Stopped> {
+    let close = Call::SessionClose(SessionParams { session });
+    let closed = client.request::<SessionResult>(&close);
+    match tokio::time::timeout(CLOSE_WAIT, closed).await {
+        Ok(closed) => closed.map(|_| ()),
+        Err(_) => Err(Stopped::Failed(
+            "The harness did not close the session in time.".into(),
+        )),
+    }
 }
 
 async fn session(client: &mut Client, options: &Options) -> Result<SessionState, Stopped> {

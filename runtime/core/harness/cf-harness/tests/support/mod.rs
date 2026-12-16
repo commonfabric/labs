@@ -92,14 +92,25 @@ impl World {
     }
 
     pub fn with_bakery(steps: Vec<Value>) -> Self {
-        Self::with(steps, json!({}), Some(bakery()))
+        Self::with_endpoint(steps, bakery(), 0)
     }
 
-    fn with(steps: Vec<Value>, change: Value, endpoint: Option<EndpointScript>) -> Self {
+    /// A world whose endpoint holds each response for `delay` milliseconds.
+    pub fn with_endpoint(steps: Vec<Value>, script: EndpointScript, delay: u64) -> Self {
+        let delay = std::time::Duration::from_millis(delay);
+        Self::with(steps, json!({}), Some((script, delay)))
+    }
+
+    fn with(
+        steps: Vec<Value>,
+        change: Value,
+        endpoint: Option<(EndpointScript, std::time::Duration)>,
+    ) -> Self {
         let script: Script =
             serde_json::from_value(json!({ "format": "responses", "steps": steps })).unwrap();
         let gateway = Gateway::start(script, NameTable::same()).unwrap();
-        let endpoint = endpoint.map(|script| Endpoint::start(script, Bind::Loopback).unwrap());
+        let endpoint = endpoint
+            .map(|(script, delay)| Endpoint::start_delayed(script, Bind::Loopback, delay).unwrap());
         let root = TempDir::new("b").unwrap();
         let workspace = root.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();

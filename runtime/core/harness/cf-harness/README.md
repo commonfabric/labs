@@ -158,7 +158,9 @@ names the session tries again.
 the result, and closes the session, however the turn came out. `--keep-open`
 leaves it open, and so does `--session SESSION`, which resumes that session's
 run or starts its next turn. An interrupt of the terminal cancels the run and
-waits for its end, and a second one ends the wait.
+waits for its end, and a second one ends the wait. One that arrives while the
+session is being opened waits for at most ten seconds for the harness to open
+it, and closes it.
 
 | Status | Means                                                                                                  |
 | ------ | ------------------------------------------------------------------------------------------------------ |

@@ -71,10 +71,15 @@ fn t_run_13_an_interrupt_cancels_the_run_and_the_command_exits_with_three() {
 }
 
 #[test]
-fn t_run_13_an_interrupt_while_a_provider_is_opened_cancels_the_run() {
-    // The interrupt arrives before the session has started its run. The
-    // configuration and the profiles are read by then.
-    let world = World::with_bakery(vec![held(says("Never sent."))]);
+fn t_run_13_an_interrupt_while_the_session_is_opened_leaves_none_open() {
+    // The interrupt arrives while the endpoint is asked for its health, so
+    // the session is not stored yet.
+    let mut script = bakery();
+    script.health = Some(harness_records::Health {
+        reachable: true,
+        detail: None,
+    });
+    let world = World::with_endpoint(vec![held(says("Never sent."))], script, 300);
     let mut child = world
         .command("run")
         .args(["--profile", "main", "Say hello."])
@@ -91,6 +96,16 @@ fn t_run_13_an_interrupt_while_a_provider_is_opened_cancels_the_run() {
         harness_kit::binary::exit(&mut child, LIMIT).unwrap().code(),
         Some(3)
     );
+    let store = rusqlite::Connection::open(world.store()).unwrap();
+    let statuses: Vec<String> = store
+        .prepare("SELECT status FROM session")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(statuses, ["closed"]);
+    assert!(world.gateway.recorded().is_empty());
 }
 
 #[test]
