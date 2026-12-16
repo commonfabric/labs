@@ -110,6 +110,18 @@ fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Labe
         write.u32(u32::MAX - 1)?;
         write.byte(role as u8)?;
     }
+    if !p.space_members.is_empty() {
+        write.u32(u32::MAX - 2)?;
+        count(write, p.space_members.len())?;
+        for entry in &p.space_members {
+            write.bytes(entry.id.as_bytes())?;
+            write.byte(entry.role as u8)?;
+            write.byte(u8::from(entry.subject.is_some()))?;
+            if let Some(subject) = entry.subject {
+                write.bytes(&subject)?;
+            }
+        }
+    }
     if let Some(mounts) = &p.mounts {
         write.u32(u32::MAX)?;
         count(write, mounts.len())?;

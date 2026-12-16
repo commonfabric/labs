@@ -34,7 +34,6 @@ describe("display controls in a native view", { ignore: unitOnly }, () => {
       builder,
       fixture,
       dir,
-      "--compiler=rust",
     ]);
     const config = join(dir, "server.json");
     const server = JSON.parse(await Deno.readTextFile(config));

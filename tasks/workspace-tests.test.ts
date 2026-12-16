@@ -699,13 +699,13 @@ test("the workspace's capable members are read from their manifests", async () =
     const member of [
       "./runtime/navigation",
       "./tasks",
-      "./runtime/cli",
+      "./runtime/row-client",
       "./runtime/runner",
       "./base/api",
       "./base/identity",
       "./runtime/memory",
       "./dashboard",
-      "./patterns",
+      "./base/pattern-compiler",
     ]
   ) {
     assertEquals(capable.has(member), true, `${member} should take flags`);

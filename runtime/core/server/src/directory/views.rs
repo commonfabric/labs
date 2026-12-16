@@ -1,5 +1,5 @@
 //! The reserved instance uses the ordinary structural description, row
-//! projection and edit order. No installed plan sees membership data.
+//! projection and edit order. The member list is readable at reader clearance.
 
 use commonfabric_core_abi::{
     describe::{Callable, Described, Export, ExportKind, Field, Type},
@@ -18,6 +18,7 @@ use commonfabric_core_ir::{
     identity::Id,
     plan::{ExecutablePlan, LineageId, PlanHash, ViewId, WorkCounts},
 };
+use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_store::schema::Value;
 
 use super::create::Live;
@@ -72,7 +73,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("createdAtMs", "int"),
             ("generation", "int"),
         ],
-        3 => &[("subject", "bytes"), ("role", "enum"), ("changedAt", "int")],
+        3 => &[("subject", "bytes"), ("role", "enum"), ("entryId", "bytes")],
         4 => &[
             ("at", "int"),
             ("by", "bytes"),
@@ -187,12 +188,29 @@ fn export(id: u32, name: &str, kind: ExportKind) -> Export {
     export
 }
 
-pub(super) fn describe(
-    request_id: u32,
-    role: Role,
-    peer: &super::Peer,
-    space: [u8; 32],
-) -> Described {
+/// SPACE-21: What is read from `members` is labeled with the space, as data
+/// written with no label is — public when `everyone` has `reader` or higher,
+/// and confidential to the space's readers otherwise.
+fn members_label(live: &Live) -> Label {
+    let mut readers = Vec::new();
+    for (subject, role) in live.core.queue_roles() {
+        if role.can_read() {
+            match subject {
+                Subject::Everyone => return Label::default(),
+                Subject::Principal(id) => {
+                    readers.push(Atom::User(crate::auth::did(&id.0)));
+                }
+            }
+        }
+    }
+    Label {
+        confidentiality: vec![readers],
+        integrity: vec![],
+    }
+}
+
+pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &Live) -> Described {
+    let space = live.core.space_id();
     let home = peer.session.principal.0 == space
         && !peer.session.acts_for
         && peer.verified.owner_metadata();
@@ -204,8 +222,8 @@ pub(super) fn describe(
         };
         if id == 14 && !home
             || !role.can_read() && !matches!(id, 1 | 13)
-            || (matches!(id, 3 | 4 | 6..=11)
-                && (!role.is_owner() || !peer.verified.owner_metadata()))
+            || (id == 3 && !peer.verified.admits_label(&members_label(live)))
+            || (matches!(id, 4 | 6..=11) && (!role.is_owner() || !peer.verified.owner_metadata()))
             || (id == 5 && (peer.session.acts_for || !peer.verified.owner_metadata()))
         {
             continue;
@@ -638,7 +656,7 @@ impl Live {
                         plan: plan(),
                     },
                     [name] => {
-                        let e = describe(1, role, peer, self.core.space_id())
+                        let e = describe(1, role, peer, self)
                             .exports
                             .into_iter()
                             .find(|e| e.name == *name)?;
@@ -836,7 +854,8 @@ impl Demand {
         };
         if !matches!(self.view, 5 | 16)
             && (!access?.can_read() && !matches!(self.view, 1 | 13)
-                || matches!(self.view, 3 | 4 | 6..=11 | 15 | 17)
+                || (self.view == 3 && !peer.verified.admits_label(&members_label(live)))
+                || matches!(self.view, 4 | 6..=11 | 15 | 17)
                     && (!access?.is_owner() || !peer.verified.owner_metadata()))
         {
             return None;
@@ -1016,16 +1035,14 @@ impl Demand {
             }
             3 => {
                 for member in live.core.members(actor).ok()? {
-                    let key = match member.subject {
-                        Subject::Principal(p) => content_hash(&p.0),
-                        Subject::Everyone => content_hash(b"everyone"),
-                    };
+                    let entry = live.core.store().members().entry(member.subject)?;
+                    let key = content_hash(&entry.id);
                     add(
                         key,
                         vec![
                             Some(subject(member.subject)),
                             Some(role(member.role)),
-                            Some(Value::Int(member.changed_at as i64)),
+                            bytes(entry.id),
                         ],
                     );
                 }

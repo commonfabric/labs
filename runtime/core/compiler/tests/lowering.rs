@@ -4550,3 +4550,32 @@ fn t_view_87_union_filters_do_not_recompute_an_unrelated_fold() {
         .collect::<Vec<_>>();
     assert_eq!(captures, [(true, 0), (true, 0), (false, 1)]);
 }
+
+#[test]
+fn t_space_13_members_are_read_only_in_views_and_handlers() {
+    let source = format!("import {{members}} from '@commonfabric/pattern-language';\n{COUNTER}")
+        .replace("s.count=0;", "s.count=members().length;")
+        .replace(
+            "<span>{doubled}</span>",
+            "<span>{members().length}</span>{members().map(m=><span>{m.role}</span>)}",
+        );
+    let (_, plan) = accepted(&request(&source));
+    assert!(plan.reads_space_members());
+    for bad in [
+        "members(1)",
+        "members().push({role:'reader'})",
+        "members()[0].role='owner'",
+        "members().pop()",
+    ] {
+        let r = request(&source.replace("s.count=members().length;", &format!("{bad};")));
+        assert!(matches!(parity(&r), CompileResponse::Rejected(_)), "{bad}");
+    }
+    accepted(&request(
+        r#"
+        import {pattern, members, isRefused, type PatternState, type Members} from "@commonfabric/pattern-language";
+        interface Room { title:string }
+        export default pattern((s:PatternState<{rooms:Members<Room>}>) => ({
+            counts:s.rooms.map(room => ({count:members(room).length,removed:isRefused(members(room))}))
+        }));"#,
+    ));
+}

@@ -469,6 +469,9 @@ impl QueryCheck<'_, '_> {
 
     fn function_dependencies(&self, id: FunctionId) -> Check {
         let (parameters, _) = self.schema.function_signature(id)?;
+        if self.schema.member_reads[id.0 as usize] {
+            self.input(ViewInput::Viewer)?;
+        }
         if self.schema.role_reads[id.0 as usize] {
             self.input(ViewInput::Viewer)?;
             self.schema.role_query.set(true);
@@ -715,6 +718,9 @@ impl QueryCheck<'_, '_> {
         let trace = |edge: &QueryEdge| prior[edge.node.0 as usize].clone();
         let traced = |edge: &QueryEdge| trace(edge) != ElementIdentity::Untraced;
         Ok(match operator {
+            op if self.schema.plan.member_scan(op).is_some() => {
+                ElementIdentity::Input { from: node }
+            }
             Operator::Scan { .. }
             | Operator::PointRead { .. }
             | Operator::CollectionPointRead { .. } => ElementIdentity::Input { from: node },

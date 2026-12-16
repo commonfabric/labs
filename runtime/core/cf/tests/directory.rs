@@ -760,6 +760,18 @@ fn signed_directory_lifecycle() {
             "--scope",
             r#"{"role":"reader"}"#,
         ],
+        0,
+    );
+    s.run(
+        2,
+        &[
+            "read",
+            &format!("{space}/~space/changes"),
+            "--delegation",
+            "link",
+            "--scope",
+            r#"{"role":"reader"}"#,
+        ],
         11,
     );
     let revoked = || {

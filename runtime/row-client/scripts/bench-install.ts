@@ -6,7 +6,7 @@ import { sha256 } from "@commonfabric/content-hash";
 import {
   decodeExecutablePlan,
   parsePlanLock,
-} from "@commonfabric/pattern-compiler";
+} from "@commonfabric/pattern-compiler/plan";
 
 import { openSession } from "../demo/session.ts";
 import { root, run } from "../integration/browser.ts";

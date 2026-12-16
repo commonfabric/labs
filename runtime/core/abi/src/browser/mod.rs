@@ -518,18 +518,37 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     let evidence::Policy(access) = decode_binary(read)?;
     let bindings = table(read, 8, |r| Ok((PolicyId(r.u32()?), r.u32()?)))?;
     let floors = table(read, 8, |r| Ok((PolicyId(r.u32()?), decode_binary(r)?)))?;
-    let viewer_role = if read.remaining().starts_with(&(u32::MAX - 1).to_le_bytes()) {
+    let read_role = |read: &mut Reader| {
         use commonfabric_core_store::schema::Role;
-        read.u32()?;
-        Some(match read.byte()? {
+        Ok(match read.byte()? {
             0 => Role::Sender,
             1 => Role::Reader,
             2 => Role::Writer,
             3 => Role::Owner,
             _ => return Err(Error::Encoding),
         })
+    };
+    let viewer_role = if read.remaining().starts_with(&(u32::MAX - 1).to_le_bytes()) {
+        read.u32()?;
+        Some(read_role(read)?)
     } else {
         None
+    };
+    let space_members = if read.remaining().starts_with(&(u32::MAX - 2).to_le_bytes()) {
+        read.u32()?;
+        list(read, |r| {
+            Ok(commonfabric_core_exec::runtime::SpaceMember {
+                id: id_from_bytes(&r.fixed()?),
+                role: read_role(r)?,
+                subject: match r.byte()? {
+                    0 => None,
+                    1 => Some(r.fixed()?),
+                    _ => return Err(Error::Encoding),
+                },
+            })
+        })?
+    } else {
+        vec![]
     };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
@@ -551,6 +570,7 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     let inputs = policy_inputs(read)?;
     Ok(BrowserPolicy {
         mounts,
+        space_members,
         viewer_role,
         inputs,
         position,

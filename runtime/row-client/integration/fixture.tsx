@@ -44,8 +44,9 @@ const increment = handler<void, Pick<State, "count">>((_, state) => {
 });
 
 const populate = handler<void, Pick<State, "items">>((_, state) => {
-  state.items.push({ title: "First", rank: 1 });
-  state.items.push({ title: "Second", rank: 2 });
+  for (const rank of [1, 2]) {
+    state.items.push({ title: rank === 1 ? "First" : "Second", rank });
+  }
 });
 
 const reorder = handler<void, Pick<State, "items">>((_, state) => {
@@ -89,7 +90,7 @@ export const Fixture = pattern((state: PatternState<State>) => {
           oncf-submit={store}
         />
         <cf-button onClick={reset(state)}>Reset</cf-button>
-        <output>{state.draft}</output>
+        <span className="draft">{state.draft}</span>
         <p>{state.note}</p>
         <cf-button onClick={seed}>Populate</cf-button>
         <cf-button onClick={reverse}>Reorder</cf-button>

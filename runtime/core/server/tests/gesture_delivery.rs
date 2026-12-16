@@ -1492,3 +1492,181 @@ async fn t_lang_26_owner_and_writer_receive_different_controls() {
     assert_eq!(app.view(1).one("span").text, "Writer");
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn t_space_13_keyed_member_list_and_handler_use_the_browser_snapshot() {
+    let source = COUNTER
+        .replace("handler, pattern", "handler, members, pattern")
+        .replace("s.count + 1", "members().length")
+        .replace(
+            "<span>{s.count}</span>",
+            "<span>{s.count}</span>{members().map(member=><p>{member.role}</p>)}",
+        );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    assert_eq!(
+        app.view(1)
+            .all("p")
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>(),
+        ["owner", "writer"]
+    );
+    app.fire(1, click("Bump")).await;
+    assert_eq!(app.view(0).one("span").text, "2");
+    app.shutdown().await;
+}
+
+#[test]
+fn t_space_13_ten_rooms_and_copy_to_an_outside_field() {
+    use commonfabric_core_exec::{
+        Datum,
+        client::{self, BrowserPolicy, BrowserSession},
+        eval::Evaluator,
+        runtime::RunFault,
+    };
+    use commonfabric_core_ir::{
+        identity::{Id, SpaceIdentity},
+        plan::*,
+    };
+    use commonfabric_core_store::{
+        binding::Store,
+        events::PrincipalId,
+        members::{Role, Subject},
+    };
+    let source = r#"import {handler,members,pattern,type Principal,type InstanceRef,type PatternState,type Default} from '@commonfabric/pattern-language';
+        interface Room {}
+        type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+        type State={room:InstanceRef<Room>; copies:Default<Entry[],[]>};
+        const copy=handler<void,State>((_,s)=>{
+            for(const member of members(s.room)) s.copies.push({subject:member.subject,role:member.role});
+        });
+        export const Rooms=pattern((s:PatternState<State>)=>({count:members(s.room).length,copy:copy(s)}));"#;
+    let plan = decode_executable(&compile(source).plan_bytes).unwrap();
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let actor = PrincipalId([43; 32]);
+    let principal = commonfabric_core_server::auth::did(&actor.0);
+    let policy = BrowserPolicy {
+        viewer_role: Some(Role::Writer),
+        ..Default::default()
+    };
+    let (session, _) = policy
+        .session(
+            &BrowserSession {
+                id: vec![],
+                principal: principal.clone(),
+            },
+            0,
+            &labels,
+        )
+        .unwrap();
+    let identity = SpaceIdentity::new(&[50; 32]);
+    let mut world =
+        client::materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
+    let public = labels.public();
+    let handler = *plan.handlers.keys().next().unwrap();
+    let mut rooms = vec![];
+    for n in 1..=10u8 {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .set_member(Subject::Principal(PrincipalId([n; 32])), Some(Role::Owner))
+            .unwrap();
+        for extra in 1..n {
+            store
+                .set_member(
+                    Subject::Principal(PrincipalId([100 + extra; 32])),
+                    Some(Role::Sender),
+                )
+                .unwrap();
+        }
+        if n < 10 {
+            store
+                .set_member(
+                    Subject::Principal(actor),
+                    Some(if n == 9 { Role::Sender } else { Role::Reader }),
+                )
+                .unwrap();
+        }
+        let id = Id::from_bytes([n; 32]);
+        store.prepare_instances().unwrap();
+        store
+            .write(|w| {
+                w.create_instance(
+                    commonfabric_core_store::instances::Instance {
+                        id,
+                        plan: PlanHash([5; 32]),
+                        lineage: LineageId([4; 32]),
+                        owner: None,
+                    },
+                    &Default::default(),
+                )
+            })
+            .unwrap();
+        let space =
+            commonfabric_core_store::two_commit::Space::open([n; 32], store, 32, |_| Ok(()))
+                .unwrap();
+        let projection = world.project_instance_members(&space, id, &principal, &mut labels);
+        assert_eq!(projection.is_ok(), n < 9, "room {n}: {projection:?}");
+        let room = Datum::new(Value::Reference(Reference::Handle(id)), public.clone());
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
+        rooms.push(commonfabric_core_exec::eval::OutputRow {
+            id,
+            record: room.clone(),
+            order: commonfabric_core_exec::runtime::QueryOrder::Ordinal(n as u64).into(),
+        });
+        let args = vec![
+            Datum::new(Value::Record(Default::default()), public.clone()),
+            room,
+        ];
+        let run = eval
+            .trace_handler(handler, args, 1, &mut labels, 100000)
+            .unwrap();
+        assert!(run.changes.is_empty());
+        let fault = run.result.unwrap_err().fault;
+        if n < 9 {
+            assert!(matches!(fault, RunFault::WriteRefused(_)), "{fault:?}");
+        } else {
+            assert_eq!(fault, RunFault::ReadRefused);
+        }
+    }
+    let source = r#"import {members,pattern,type Members,type PatternState} from '@commonfabric/pattern-language';
+        interface Room {}
+        export const Rooms=pattern((s:PatternState<{rooms:Members<Room>}>)=>({
+            counts:s.rooms.map(room=>({count:members(room).length}))
+        }));"#;
+    let bundle = compile(source);
+    let list = decode_executable(&bundle.plan_bytes).unwrap();
+    let verified = commonfabric_core_verify::verify_plan(&list).unwrap();
+    let input = *list.inputs.keys().next().unwrap();
+    let query = list.views.values().next().unwrap().query;
+    let bindings = [(input, rooms)].into();
+    let authority = Default::default();
+    let eval = Evaluator::new(
+        &verified, &world, &session, &identity, &bindings, &authority,
+    );
+    let result = eval
+        .query(query, &[], &mut labels, 100000, &mut Default::default())
+        .unwrap();
+    let counts = result.rows[0].fields().unwrap().values().next().unwrap();
+    let Value::Array(items) = &*counts.value else {
+        panic!("{counts:?}");
+    };
+    assert_eq!(items.len(), 10);
+    for (i, item) in items.iter().enumerate() {
+        let Value::Record(fields) = &*item.value else {
+            panic!("{item:?}");
+        };
+        let count = fields.values().next().unwrap();
+        assert_eq!(
+            *count.value,
+            if i < 8 {
+                Value::Number(Number::new((i + 2) as f64))
+            } else {
+                Value::Reason(UnavailableReason::Refused)
+            }
+        );
+    }
+}

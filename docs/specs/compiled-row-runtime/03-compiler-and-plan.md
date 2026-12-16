@@ -725,16 +725,8 @@ error: this write to a field anyone in the space may read reveals whether
   no engine. It reports on every body the checker accepts, so a handler is
   checked even when another body of its module is not yet in the language.
 - **PLAN-86.** The compiler's flow decision is the kernel's and no other
-  (PLAN-79). A pattern that runs on today's runtime is not written in this
-  language, and the compiler cannot type it (LANG-99). Such patterns are
-  reported on by the _transition checker_: a TypeScript program in
-  `base/pattern-compiler/` that types a pattern with the TypeScript
-  compiler, takes today's runtime's flow decision as a parameter, and
-  reports the diagnostics of PLAN-76 to PLAN-84, so that a pattern running
-  there gets diagnostics that match the refusals it would get there. The
-  transition checker emits no plan and gains no feature. A change to the
-  rules of this section is made in the compiler and not in it, and it is
-  removed with today's runtime at the cutover.
+  (PLAN-79). The native compiler checks patterns written in the
+  compiled-row language (LANG-99).
 
 ### The interface
 
@@ -903,12 +895,8 @@ is the first part of the compiler to exist.
 
 ### The census
 
-A census is a count of a checker's results over a set of patterns. There
-are two. The _language census_ runs the compiler over every pattern
-written in the language, and says which of them compile to a plan that
-runs. The _transition census_ runs the transition checker (PLAN-86) over
-every pattern that `deno task cfcheck` compiles, and says how large the
-rewrite of those patterns is.
+The language census runs the native compiler over every pattern written in
+the language and counts which ones compile to a plan that runs.
 
 - **PLAN-71.** A census has no classifier of its own. Its figures are
   counts of its checker's own results.
@@ -918,19 +906,11 @@ rewrite of those patterns is.
   bodies in a fixture.
 - **PLAN-73.** A census fails when it is given no files, and its report
   states which directories it read.
-- **PLAN-74.** Each census reports, per module, accepted or rejected, and
-  each rejected construct by class. The transition census also reports
-  keys built from strings; lists encoded in strings; handlers that take
-  identity, time, or clearance from an event; fields redirected after the
-  fact that their owner's types do not declare as references; handlers
-  that write a field they were passed; sub-patterns with state applied to
-  a derived collection; and standard-library members used and not
-  supported.
+- **PLAN-74.** The census reports acceptance or rejection per module and
+  groups rejected constructs by class.
 - **PLAN-75.** For each module it accepts, the language census runs the
   plan verifier and the plain-evaluation test, so "accepted" means the plan
-  runs and agrees with its source. The transition census produces no plan,
-  and its record says "accepted by the transition checker" and never
-  "accepted".
+  runs and agrees with its source.
 
 ## Failure modes this design rules out
 
@@ -1072,9 +1052,7 @@ rewrite of those patterns is.
   legal for some callers compiles, and for each of a set of callers the
   reference interpreter and the executor give the same decision. Each
   refusal among them records a site whose influences in the debug section
-  name the same lookup. The transition checker gives the same three
-  verdicts, and names the same lookup and write, on the three handlers
-  written against today's runtime.
+  name the same lookup.
 - **T-PLAN-20. Kinds of influence.** One fixture each for a confidential
   value written, a confidential value that selects the destination, and a
   confidential value that decides whether the site runs through an `if`, a

@@ -23,6 +23,24 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
 describe("plain-eval", () => {
+  it("checks each bigint addition in a reduction before adding the next term", () => {
+    const maximum = 9223372036854775807n;
+    const sum = (values: bigint[]) =>
+      evaluatePlainSource(
+        [values.map((amount) => ({ amount }))],
+        "(rows) => rows.reduce((sum, row) => sum + row.amount, 0n)",
+      );
+    expect(() => sum([maximum, 1n, -1n])).toThrow(
+      new RangeError("IntegerOverflow"),
+    );
+    expect(sum([maximum, -1n, 1n])).toBe(maximum);
+  });
+
+  it("uses the supplied binding in plain evaluation", () => {
+    expect(evaluatePlain([{ taster: { name: "Alex" } }], (s) => s.taster.name))
+      .toBe("Alex");
+  });
+
   it("T-LANG-26 uses the current fixture for the viewer and ten room references", () => {
     const rooms = Array.from({ length: 10 }, (_, id) => ({ id }));
     const roles = ["sender", "reader", "writer", "owner"] as const;

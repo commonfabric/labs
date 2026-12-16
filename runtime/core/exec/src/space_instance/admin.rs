@@ -692,6 +692,15 @@ impl SpaceInstance {
         Ok((saved, source))
     }
 
+    /// Enumerates handler destinations for a host-triggered change.
+    pub fn rule_instances(&self) -> impl Iterator<Item = InstanceView> + '_ {
+        self.admin
+            .instances
+            .values()
+            .copied()
+            .filter(|i| self.live_instance(i.instance_id))
+    }
+
     pub fn instances(&self, actor: PrincipalId) -> Result<Vec<InstanceView>> {
         self.owner(actor)?;
         Ok(self.admin.instances.values().copied().collect())

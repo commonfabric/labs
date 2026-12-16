@@ -565,6 +565,18 @@ impl Execution<'_> {
             position: store.position(),
             ..Default::default()
         };
+        if plan.reads_space_members()
+            && policy.viewer_role.is_some_and(|role| role.can_read())
+            && peer.is_none_or(|p| p.verified.cap().can_read())
+        {
+            let core = self.core?;
+            policy.space_members = core
+                .members(actor)
+                .ok()?
+                .into_iter()
+                .map(|member| core.store().members().entry(member.subject).map(Into::into))
+                .collect::<Option<_>>()?;
+        }
         let clearance = crate::describe::clearance(actor, &store);
         // Skip queries operate on the visible set before windowing. Keep
         // exact queries and invocation inputs intact for their release check.

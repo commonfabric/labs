@@ -20,7 +20,7 @@ show synthetic data in Chrome.
 | Presentation      | Host fonts, clipped previews and separate border properties         | Iowan Old Style, Palatino, Georgia and serif fallback, themed paper and ink, border shorthands, wrapping, shadows, pointer cursors, ellipsis, a calculated height and dynamic active states. |
 | Time and excerpts | Manual integer division and digit lookup                            | [UTC captions](time.ts) use `Math.floor`, `String` and `padStart` inside `time` elements. Excerpts bound the input before trimming and replacing the first newline.                          |
 | Root selection    | A smaller list view ID could win at startup.                        | Server bootstrap and browser manifest select `entry#Topics.[UI]` (137457645). Both viewers also opened the board in a 13-list probe with list 11 at 117736926.                               |
-| Compilation       | Native browser adapter required a workaround for E0464.             | Stock `--compiler=rust` builds all three authoring modules. The board produces one executable and no linked child plans.                                                                     |
+| Compilation       | Native browser adapter required a workaround for E0464.             | The native builder builds all three authoring modules. The board produces one executable and no linked child plans.                                                                          |
 | Chrome            | Two viewers on a plain-text board                                   | Two viewers exercise the rich board and a separate imported board.                                                                                                                           |
 | Snapshot          | No full import demonstrated on this entry                           | 4,222 filings, 13,161 comments, 3,861 links and 2,075 references committed through this plan's verbs.                                                                                        |
 
@@ -127,7 +127,7 @@ deno check --frozen "$P"/*.ts* "$P"/test/snapshot.ts
 (cd runtime/core && cargo build --locked --offline --bin commonfabric-compiler &&
   cargo build --locked --release -p commonfabric-core-server)
 runtime/core/target/debug/commonfabric-compiler --compile "$P/main.tsx" --out-dir "$T/cli"
-deno run -A runtime/row-client/scripts/build-browser.ts "$P/main.tsx" "$T" --compiler=rust
+deno run -A runtime/row-client/scripts/build-browser.ts "$P/main.tsx" "$T"
 cmp "$T/cli/root.plan" "$T/instance.plan"
 deno run -A runtime/row-client/demo/serve.ts "$T/server.json"
 ```
@@ -141,7 +141,7 @@ signed directory and stops the native server after seeding it.
 ```sh
 T=$(mktemp -d)
 snapshot="$HOME/cf-snapshots/topics-board-snapshot.json"
-deno run -A runtime/row-client/scripts/build-browser.ts "$P/main.tsx" "$T" --compiler=rust
+deno run -A runtime/row-client/scripts/build-browser.ts "$P/main.tsx" "$T"
 ROW_FIXTURE_RELEASE=1 deno run -A "$P/test/snapshot.ts" "$T" "$snapshot"
 ROW_FIXTURE_RELEASE=1 deno run -A runtime/row-client/demo/serve.ts "$T/server.json"
 ```

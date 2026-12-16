@@ -1529,12 +1529,9 @@ impl<'a> Lower<'a, '_> {
         }
         // A role read implicitly uses the viewer. Compaction removes unused parameters.
         if body.params.items.len() > 1
-            || self
-                .graph
-                .facts
-                .calls
-                .values()
-                .any(|(_, t, _)| matches!(t, Ty::Author(name) if name == "myRole"))
+            || self.graph.facts.calls.values().any(
+                |(_, t, _)| matches!(t, Ty::Author(name) if name == "myRole" || name == "members"),
+            )
         {
             for (name, definition, source, input) in [
                 (
@@ -1604,9 +1601,44 @@ impl<'a> Lower<'a, '_> {
         }
         self.response_inputs(&mut f, &mut parameters, &mut inputs)?;
         for st in &body.body.statements[..body.body.statements.len() - 1] {
+            if let Statement::ExpressionStatement(statement) = st
+                && let Expression::CallExpression(call) =
+                    statement.expression.get_inner_expression()
+                && matches!(self.graph.operation(file,call)?, Ty::Author(name) if name=="onInsert")
+            {
+                let [Argument::CallExpression(source), handler] = call.arguments.as_slice() else {
+                    return Err(f.fail("use onInsert(members(), handler(state))"));
+                };
+                if !source.arguments.is_empty()
+                    || !matches!(self.graph.operation(file,source)?,Ty::Author(name) if name=="members")
+                {
+                    return Err(
+                        f.fail("use the current space's members() as the insertion trigger")
+                    );
+                }
+                let handler = self
+                    .verb(
+                        &f,
+                        handler
+                            .as_expression()
+                            .ok_or_else(|| f.fail("expected a bound handler"))?,
+                    )?
+                    .ok_or_else(|| f.fail("expected a bound handler"))?;
+                self.member_rule(&f, handler)?;
+                continue;
+            }
             self.statement(&mut f, st)?
         }
-        if !self.lists.is_empty() || !self.sites.is_empty() || !collections.is_empty() {
+        if !self.lists.is_empty()
+            || !self.sites.is_empty()
+            || !collections.is_empty()
+            || self
+                .graph
+                .facts
+                .calls
+                .values()
+                .any(|(_, t, _)| matches!(t,Ty::Author(name) if name=="members"))
+        {
             self.projection = Some((f.clone(), parameters.clone()));
         }
         let base = f;

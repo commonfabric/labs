@@ -34,7 +34,6 @@ function workload(
   const extension = view ? "tsx" : "ts";
   return admitted(source, expected, {
     file: `/survey/${name}/main.${extension}`,
-    requiredSections: view ? ["handlers", "views", "templates"] : ["handlers"],
     probes: [{
       name,
       inputs: () => ({ args: inputs() }),
@@ -49,7 +48,7 @@ function workload(
   });
 }
 
-/** Smoke probes for lowering and plain-JS evaluation of the published survey. */
+/** Smoke probes for plain evaluation of the published survey. */
 export const surveyWorkloads = {
   "lunch-poll": workload(
     "lunch-poll",
