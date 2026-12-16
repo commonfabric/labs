@@ -106,6 +106,8 @@ pub(crate) struct RunState {
     pub(crate) failed_attempts: u32,
     /// The attempts to replace the context since it was last replaced.
     pub(crate) summary_attempts: u32,
+    /// The step whose attempt to replace the context failed last.
+    pub(crate) replacement_failed: Option<u64>,
     pub(crate) response: Option<Response>,
     /// How many tool calls have an outcome.
     pub(crate) calls: u64,
@@ -188,6 +190,9 @@ impl RunState {
                 let failed = matches!(attempt.result, AttemptResult::Failed { .. });
                 if of_summary(attempt.attempt.as_str()) {
                     self.summary_attempts += 1;
+                    if failed {
+                        self.replacement_failed = Some(self.step);
+                    }
                 } else if failed {
                     self.failed_attempts += 1;
                 }
@@ -931,6 +936,9 @@ impl Run {
         let per_token = self.h.setup().options.bytes_per_token;
         if let ContextReplacement::AtShare { share } = self.live.profile().context_replacement
             && self.context.tokens(per_token) as f64 >= share.get() * size as f64
+            // A run that is resumed in the step whose replacement failed
+            // goes on as it would have: a later step tries again.
+            && self.state.replacement_failed != Some(self.state.step)
         {
             self.replace().await?;
         }

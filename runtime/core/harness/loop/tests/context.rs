@@ -384,6 +384,50 @@ async fn agent_19_a_process_that_resumes_reads_the_context_from_the_last_replace
     assert_eq!(shown[0], shown[1]);
 }
 
+#[tokio::test]
+async fn agent_19_a_run_resumed_after_a_failed_replacement_tries_again_at_a_later_step() {
+    for halt in [None, Some(7)] {
+        let mut world = World::new(replacing(200, 0.25), tools());
+        if halt.is_some() {
+            world.restart(halt);
+        }
+        world.script.push([
+            calls(&[("look", json!({}))]),
+            fails(Class::gateway(), false),
+        ]);
+        let session = world.open("one").await;
+        world
+            .harness
+            .start(
+                &session,
+                harness_loop::TurnStart {
+                    parts: vec![part(PromptRole::Context, "look")],
+                    ..harness_loop::TurnStart::default()
+                },
+            )
+            .await
+            .unwrap();
+        if halt.is_some() {
+            // The process ends once the failed attempt is stored.
+            let _ = world.harness.drive(&session).await;
+            world.restart(None);
+            let events = world.events(&session);
+            assert_eq!(events.last().unwrap().body.kind(), EventKind::ModelAttempt);
+            world.harness.restore(&session, None).await.unwrap();
+        }
+        let before = world.script.seen().len();
+        world.script.push([says("done")]);
+        world.harness.drive(&session).await.unwrap();
+        assert!(replacements(&world, &session).is_empty());
+        let summaries = world.script.seen()[before..]
+            .iter()
+            .filter(|seen| matches!(seen.purpose, Purpose::Summary))
+            .count();
+        // The run that was not interrupted asked in this span, and failed.
+        assert_eq!(summaries, usize::from(halt.is_none()));
+    }
+}
+
 /// A world whose service counts 480 tokens for the context its first
 /// response ends, so that the 200 bytes of the read's result pass the
 /// threshold of 500 the service's count is measured against, where the
