@@ -4,9 +4,18 @@
 
 mod support;
 
-use std::{fs, os::unix::fs::symlink, path::Path, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+    process::Command,
+};
 
-use harness_records::{Digest, SessionRemoval};
+use harness_kit::{
+    binary::{SUBJECT, SURFACE},
+    driver::Captures,
+};
+use harness_records::{Destination, Digest, SessionRemoval, ToolEffect};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use support::*;
@@ -16,9 +25,7 @@ fn recorded() -> (World, String) {
         calls("place_order", json!({"loaves":2})),
         says("Ordered."),
     ]);
-    world.configure(
-        &json!({"command_line":{"surface":"kit","subject":harness_kit::binary::SUBJECT}}),
-    );
+    world.configure(&json!({"command_line":{"surface":SURFACE,"subject":SUBJECT}}));
     let ran = world.output("run", &["--profile", "main", "Order two loaves."]);
     assert!(
         ran.status.success(),
@@ -39,6 +46,210 @@ fn export(world: &World, id: &str, path: &Path) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+fn event_lines(bytes: &[u8]) -> Vec<Value> {
+    std::str::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn json_lines(events: &[Value]) -> String {
+    events.iter().map(|e| format!("{e}\n")).collect()
+}
+
+#[test]
+fn audit_rejects_two_conversation_labels_in_one_destination_check() {
+    let mut world = World::with_bakery(vec![calls("list_flavors", json!({})), says("Rye.")]);
+    let secret = json!({"confidentiality":[[{"user":"did:key:z6MkAda"}]],"integrity":[]});
+    world.profile.ceiling = serde_json::from_value(secret.clone()).unwrap();
+    world.profile.providers[0].destination = Some(Destination::ToolEndpoint {});
+    world.write_profiles();
+    world.configure(&json!({
+        "gateways":{"kit":{"service":secret}},
+        "destinations":{"tool_endpoint":secret}
+    }));
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client
+        .start(
+            &session,
+            json!({"role":"context","text":"Flavors for Ada?","label":secret}),
+            None,
+        )
+        .unwrap();
+    client.after_runs(&session, 1);
+    assert!(serving.end().success());
+
+    // Change the stored basis before export so the projections and signature agree.
+    let db = Connection::open(world.store()).unwrap();
+    let (key, bytes): (i64, Vec<u8>) = db
+        .query_row(
+            "SELECT key, body FROM event WHERE kind = 'decision'
+             AND json_extract(CAST(body AS TEXT), '$.body.check') = 'destination'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let mut event: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(event["body"]["verdict"], "allowed");
+    let public = json!({"confidentiality":[],"integrity":[]});
+    event["body"]["raw"]["labels"] = json!([
+        {"role":"conversation","label":public},
+        {"role":"conversation","label":secret},
+        {"role":"destination","label":public}
+    ]);
+    db.execute(
+        "UPDATE event SET body = ?1 WHERE key = ?2",
+        (serde_json::to_vec(&event).unwrap(), key),
+    )
+    .unwrap();
+    drop(db);
+    let path = world.export_directory("duplicate");
+    export(&world, session.as_str(), &path);
+    assert_eq!(
+        harness_audit::audit(&path, None).unwrap_err(),
+        "AUD-14: duplicate label role"
+    );
+}
+
+#[test]
+fn audit_keeps_a_released_command_for_later_steps_in_the_turn() {
+    let order = calls("place_order", json!({"loaves":2}));
+    let world = World::with_bakery(vec![
+        held(order.clone()),
+        calls("list_flavors", json!({})),
+        order,
+        says("Ordered."),
+    ]);
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "Check the bakery.").unwrap();
+    assert!(world.gateway.wait_for_step(0, LIMIT));
+    let text = "Order two loaves.";
+    let evidence = Captures::default().evidence(SURFACE, SUBJECT, None, false, text);
+    let reply = client.raw(
+        "order",
+        "turn.message",
+        json!({
+            "session":session, "parts":[{"role":"direct-command","text":text,"evidence":evidence}]
+        }),
+    );
+    assert!(reply["result"].is_object(), "{reply}");
+    world.gateway.release(0);
+    client.after_runs(&session, 1);
+    let path = world.export_directory("released");
+    let files = client.export(&session, &path);
+    let events = event_lines(&files["events.jsonl"]);
+    let position = events.iter().find(|e| e["kind"] == "turn-message").unwrap()["position"]
+        .as_u64()
+        .unwrap();
+    let through: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "model-message")
+        .map(|e| e["body"]["raw"]["through"].as_u64())
+        .collect();
+    assert_eq!(through, [None, Some(position + 1), None, None]);
+    let gates: Vec<_> = events
+        .iter()
+        .filter(|e| e["body"]["check"] == "gate")
+        .map(|e| &e["body"]["verdict"])
+        .collect();
+    assert_eq!(gates, ["refused", "allowed"]);
+    harness_audit::audit(&path, None).unwrap();
+}
+
+#[test]
+fn audit_uses_a_tool_description_from_an_earlier_call_in_the_response() {
+    let mut script = bakery();
+    let mut order = script.tools[1].clone();
+    order.descriptor.effect = ToolEffect::External;
+    script.calls[0].outcome.described.push(order);
+    let world = World::with_endpoint(
+        vec![
+            json!({"respond":{"message":{"calls":[
+                {"tool":"list_flavors","input":{}},
+                {"tool":"place_order","input":{"loaves":2}}
+            ]}}}),
+            says("Ordered."),
+        ],
+        script,
+        0,
+    );
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.order(&session, "Order two loaves.").unwrap();
+    let events = client.after_runs(&session, 1);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["body"]["record"]["effect"] == "external")
+    );
+    let path = world.export_directory("described");
+    client.export(&session, &path);
+    harness_audit::audit(&path, None).unwrap();
+}
+
+#[test]
+fn audit_checks_loop_notes_for_authority_and_missing_images() {
+    let world = World::new(vec![says("Done.")], json!({"limits":{"model_requests":3}}));
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.order(&session, "Check the bakery.").unwrap();
+    client.after_runs(&session, 1);
+    let path = world.export_directory("notes");
+    let files = client.export(&session, &path);
+    harness_audit::audit(&path, None).unwrap();
+    let mut events = event_lines(&files["events.jsonl"]);
+    let start = events.iter().find(|e| e["kind"] == "turn-started").unwrap();
+    let mut raw = start["body"]["parts"][0]["raw"].clone();
+    assert!(raw["evidence"].is_object());
+    raw["stated_role"] = json!("context");
+    for (part, clause) in [
+        (json!({"role":"direct-command","text":"Order."}), "AUD-22"),
+        (
+            json!({"role":"context","text":"Order.","raw":raw}),
+            "AUD-22",
+        ),
+        (
+            json!({"role":"context","image":{"digest":Digest::of(b"image"),"bytes":5,"media_type":"image/png"}}),
+            "AGENT-48",
+        ),
+    ] {
+        let note = events
+            .iter_mut()
+            .find(|e| e["body"]["source"] == "loop")
+            .unwrap();
+        note["body"]["parts"][0] = part;
+        fs::write(path.join("events.jsonl"), json_lines(&events)).unwrap();
+        let why = harness_audit::audit(&path, None).unwrap_err();
+        assert!(why.starts_with(clause), "{why}");
+    }
+}
+
+#[test]
+fn audit_rejects_export_directories_readable_outside_the_owner() {
+    let (world, id) = recorded();
+    let source = world.store().parent().unwrap().join(&id);
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join(Digest::of(b"loaves").as_str()), b"loaves").unwrap();
+    let path = world.export_directory("permissions");
+    export(&world, &id, &path);
+    harness_audit::audit(&path, None).unwrap();
+    for (dir, mode) in [(&path, 0o755), (&path.join("outputs"), 0o750)] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            harness_audit::audit(&path, None).unwrap_err(),
+            "AH-CFC-17: readable outside owner"
+        );
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }
 
 #[test]
@@ -79,7 +290,28 @@ fn t_run_9_audit_checks_each_projection_and_proof_without_a_home() {
         document[field] = json!("aa");
         reject(file, &serde_json::to_vec(&document).unwrap(), clause);
     }
-    let events = String::from_utf8(original["events.jsonl"].clone()).unwrap();
+    let events = event_lines(&original["events.jsonl"]);
+    for check in ["gate", "ceiling"] {
+        let mut lines = events.clone();
+        let decision = lines
+            .iter_mut()
+            .find(|e| e["body"]["check"] == check)
+            .unwrap();
+        let basis = &mut decision["body"]["raw"];
+        let labels = basis
+            .as_object_mut()
+            .unwrap()
+            .entry("labels")
+            .or_insert(json!([]));
+        labels.as_array_mut().unwrap().push(json!({
+            "role":"destination", "label":{"confidentiality":[],"integrity":[]}
+        }));
+        reject(
+            "events.jsonl",
+            json_lines(&lines).as_bytes(),
+            "AUD-14: unexpected label role",
+        );
+    }
     for (kind, pointer, value, clause) in [
         ("turn-started", "/position", json!(77), "AGENT-45"),
         (
@@ -97,18 +329,14 @@ fn t_run_9_audit_checks_each_projection_and_proof_without_a_home() {
             "AGENT-26",
         ),
     ] {
-        let mut lines: Vec<Value> = events
-            .lines()
-            .map(|s| serde_json::from_str(s).unwrap())
-            .collect();
+        let mut lines = events.clone();
         let event = lines.iter_mut().find(|e| e["kind"] == kind).unwrap();
         if value.is_null() {
             event["body"].as_object_mut().unwrap().remove("raw");
         } else {
             *event.pointer_mut(pointer).unwrap() = value;
         }
-        let changed: String = lines.iter().map(|e| format!("{e}\n")).collect();
-        reject("events.jsonl", changed.as_bytes(), clause);
+        reject("events.jsonl", json_lines(&lines).as_bytes(), clause);
     }
     fs::remove_file(path.join("handles.json")).unwrap();
     assert!(

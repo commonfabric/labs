@@ -11,6 +11,16 @@ fn within(value: &Label, bound: &Label) -> bool {
     kernel::within_ceiling(&value.0, &bound.0)
 }
 
+/// Returns the single label for a role validated by `Records::decision`.
+pub(super) fn compared(d: &Decision, role: LabelRole) -> Option<&Label> {
+    d.raw
+        .as_ref()?
+        .labels
+        .iter()
+        .find(|l| l.role == role)
+        .map(|l| &l.label)
+}
+
 fn enforcing(mode: EnforcementMode) -> bool {
     matches!(
         mode,
@@ -42,20 +52,26 @@ impl Records {
             return Ok(grant.clone());
         }
         let mut parts = Vec::new();
+        let mut released: Option<u64> = None;
         for event in &self.events {
             match &event.body {
                 EventBody::TurnStarted(turn) => {
+                    released = None;
                     parts.clear();
                     parts.push((None, &turn.parts));
                 }
                 EventBody::TurnMessage(message) if message.source == MessageSource::Caller => {
                     parts.push((Some(event.position), &message.parts))
                 }
-                EventBody::ModelMessage(m) if m.calls.iter().any(|c| &c.call == call) => {
-                    let through = m.raw.as_ref().and_then(|r| r.through);
+                EventBody::ModelMessage(m) => {
+                    // Only the first response to see queued parts records their release.
+                    released = released.max(m.raw.as_ref().and_then(|r| r.through));
+                    if !m.calls.iter().any(|c| &c.call == call) {
+                        continue;
+                    }
                     return Ok(parts
                         .iter()
-                        .filter(|(position, _)| position.is_none() || *position < through)
+                        .filter(|(position, _)| position.is_none() || *position < released)
                         .flat_map(|(_, v)| v.iter())
                         .filter_map(|part| part.raw.as_ref()?.evidence.clone())
                         .collect());
@@ -207,6 +223,23 @@ impl Records {
                     active.is_none() && i + 1 == self.events.len(),
                     "RUN-3: events after close",
                 )?,
+                EventBody::TurnMessage(TurnMessage {
+                    parts,
+                    source: MessageSource::Loop,
+                }) => {
+                    for part in parts {
+                        require(
+                            part.role == PromptRole::Context
+                                && part.raw.as_ref().is_none_or(|raw| {
+                                    raw.stated_role == PromptRole::Context && raw.evidence.is_none()
+                                }),
+                            "AUD-22: loop note carries command authority",
+                        )?;
+                        if let Some(image) = part.content.as_image() {
+                            self.file(&image.digest, image.bytes)?;
+                        }
+                    }
+                }
                 EventBody::TurnStarted(TurnStarted { parts, .. })
                 | EventBody::TurnMessage(TurnMessage {
                     parts,
@@ -299,9 +332,7 @@ impl Records {
                     if let Subject::ModelRequest(id) = &d.subject {
                         require(
                             d.check == Check::Destination
-                                && d.raw.iter().flat_map(|b| &b.labels).any(|l| {
-                                    l.role == LabelRole::Conversation && l.label == *current
-                                }),
+                                && compared(d, LabelRole::Conversation) == Some(current),
                             "AUD-14: model destination",
                         )?;
                         if d.verdict == Verdict::Refused {
@@ -335,7 +366,7 @@ impl Records {
                         .as_ref()
                         .and_then(|r| r.inputs.get(ordinal))
                         .ok_or("AGENT-53: missing input")?;
-                    self.outcome(out, labels, &decisions, conversation, input, &disclosed)?;
+                    self.outcome(out, event, &decisions, conversation, input, &disclosed)?;
                     if let Some(returned) = out.raw.as_ref().and_then(|r| r.outcome.as_ref()) {
                         resources.extend(returned.resources.iter().map(|r| (&record.call, r)));
                     }
@@ -461,40 +492,46 @@ impl Records {
             mode != EnforcementMode::Disabled,
             "AUD-2: decision under disabled",
         )?;
-        let label = |role| {
-            basis
-                .labels
-                .iter()
-                .find(|l| l.role == role)
-                .map(|l| &l.label)
+        let roles: &[LabelRole] = match d.check {
+            Check::Gate => &[],
+            Check::Destination => &[LabelRole::Conversation, LabelRole::Destination],
+            Check::Ceiling => &[LabelRole::Value, LabelRole::Ceiling],
         };
+        for (i, label) in basis.labels.iter().enumerate() {
+            require(roles.contains(&label.role), "AUD-14: unexpected label role")?;
+            require(
+                !basis.labels[..i]
+                    .iter()
+                    .any(|other| other.role == label.role),
+                "AUD-14: duplicate label role",
+            )?;
+        }
         let allowed = match d.check {
             Check::Gate => {
                 let Subject::Call(call) = &d.subject else {
                     return Err("AUD-3: gate without a call");
                 };
                 require(
-                    basis.labels.is_empty()
-                        && (self.snapshot.parent.is_some() && self.grant.is_none()
-                            || basis.evidence == self.authority(call)?),
+                    self.snapshot.parent.is_some() && self.grant.is_none()
+                        || basis.evidence == self.authority(call)?,
                     "AGENT-30: unbound authority",
                 )?;
                 !basis.evidence.is_empty()
             }
             Check::Destination => {
-                let sent =
-                    label(LabelRole::Conversation).ok_or("AGENT-56: missing outgoing label")?;
-                label(LabelRole::Destination).is_some_and(|dest| within(sent, dest))
+                let sent = compared(d, LabelRole::Conversation)
+                    .ok_or("AGENT-56: missing outgoing label")?;
+                compared(d, LabelRole::Destination).is_some_and(|dest| within(sent, dest))
             }
             Check::Ceiling => {
-                let ceiling = label(LabelRole::Ceiling).ok_or("AUD-21: missing ceiling")?;
+                let ceiling = compared(d, LabelRole::Ceiling).ok_or("AUD-21: missing ceiling")?;
                 if matches!(d.subject, Subject::Call(_) | Subject::PromptPart(_)) {
                     require(
                         ceiling == &self.snapshot.profile.ceiling,
                         "AGENT-26: substituted ceiling",
                     )?;
                 }
-                label(LabelRole::Value).is_some_and(|value| within(value, ceiling))
+                compared(d, LabelRole::Value).is_some_and(|value| within(value, ceiling))
             }
         };
         let expected = if allowed {

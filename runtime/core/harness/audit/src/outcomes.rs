@@ -1,6 +1,6 @@
 //! Reconcile decisions, raw outcomes and opaque handles with model views.
 
-use crate::{Records, Result, require};
+use crate::{Records, Result, replay::compared, require};
 use harness_records::*;
 use std::collections::BTreeSet;
 
@@ -8,13 +8,17 @@ impl Records {
     pub(super) fn outcome(
         &self,
         out: &ToolCallOutcome,
-        labels: &EventLabels,
+        event: &Event,
         decisions: &[&Decision],
         conversation: &Label,
         input: &Content,
         disclosed: &BTreeSet<&CallId>,
     ) -> Result<()> {
         let record = &out.record;
+        let event_label = event
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.event.as_ref());
         let raw = out.raw.as_ref().ok_or("AUD-9: missing raw outcome")?;
         let written = self.value(input)?;
         let sent = self.value(&raw.input)?;
@@ -27,12 +31,19 @@ impl Records {
                 .iter()
                 .find(|p| &p.name == provider)
                 .and_then(|p| p.tools.iter().find(|t| t.name.as_str() == record.tool));
-            let descriptor = self.events.iter()
-                .take_while(|event| !matches!(&event.body,EventBody::ModelMessage(m) if m.response == record.response))
-                .filter_map(|event| match &event.body {
-                    EventBody::ToolDescribed(t) if &t.provider == provider && t.descriptor.name.as_str() == record.tool => Some(&t.descriptor),
+            let descriptor = self.events[..event.position as usize]
+                .iter()
+                .rev()
+                .find_map(|event| match &event.body {
+                    EventBody::ToolDescribed(t)
+                        if &t.provider == provider && t.descriptor.name.as_str() == record.tool =>
+                    {
+                        Some(&t.descriptor)
+                    }
                     _ => None,
-                }).last().or(initial).ok_or("AGENT-29: unknown tool")?;
+                })
+                .or(initial)
+                .ok_or("AGENT-29: unknown tool")?;
             require(
                 record.effect.is_some_and(|effect| {
                     descriptor.effect == ToolEffect::ByInput || descriptor.effect.widest() == effect
@@ -75,12 +86,12 @@ impl Records {
         }
         if let Some(d) = find(Check::Destination) {
             require(
-                d.raw.iter().flat_map(|b| &b.labels).any(|l| {
-                    l.role == LabelRole::Conversation
-                        && commonfabric_core_kernel::within_ceiling(&conversation.0, &l.label.0)
-                        && passed.iter().filter_map(|e| e.held.as_ref()).all(|v| {
-                            commonfabric_core_kernel::within_ceiling(&v.label.0, &l.label.0)
-                        })
+                compared(d, LabelRole::Conversation).is_some_and(|sent| {
+                    commonfabric_core_kernel::within_ceiling(&conversation.0, &sent.0)
+                        && passed
+                            .iter()
+                            .filter_map(|e| e.held.as_ref())
+                            .all(|v| commonfabric_core_kernel::within_ceiling(&v.label.0, &sent.0))
                 }),
                 "AGENT-56: outgoing label",
             )?;
@@ -102,7 +113,7 @@ impl Records {
         }
         let Some(returned) = &raw.outcome else {
             return require(
-                raw.label.is_none() && labels.event.is_none(),
+                raw.label.is_none() && event_label.is_none(),
                 "AGENT-28: synthetic result label",
             );
         };
@@ -147,13 +158,8 @@ impl Records {
         }
         if checked && returned.view.is_some() {
             let d = find(Check::Ceiling).ok_or("AUD-3: missing observation check")?;
-            let compared = d
-                .raw
-                .iter()
-                .flat_map(|b| &b.labels)
-                .find(|l| l.role == LabelRole::Value);
             require(
-                compared.map(|l| &l.label) == raw.label.as_ref(),
+                compared(d, LabelRole::Value) == raw.label.as_ref(),
                 "AUD-21: wrong observation label",
             )?;
             if d.verdict == Verdict::Withheld {
@@ -182,7 +188,7 @@ impl Records {
                     )?;
                 }
                 return require(
-                    labels.event.is_none()
+                    event_label.is_none()
                         && matches!(&shown.disposition,Disposition::Withheld{class} if Some(class)==d.class.as_ref())
                         && shown.view == Some(ShownView::withheld(held.map(|e| &e.handle))),
                     "AGENT-27: withheld view",
@@ -192,7 +198,7 @@ impl Records {
         require(
             shown.disposition == returned.disposition
                 && shown.view.is_some() == returned.view.is_some()
-                && labels.event.as_ref() == returned.view.as_ref().and(raw.label.as_ref()),
+                && event_label == returned.view.as_ref().and(raw.label.as_ref()),
             "AGENT-31: outcome projection",
         )?;
         if let Some(view) = &shown.view {

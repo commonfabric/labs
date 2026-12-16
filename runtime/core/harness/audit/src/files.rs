@@ -22,8 +22,16 @@ pub(super) fn read(path: &Path) -> Result<Tree> {
     Ok(files)
 }
 
+fn owner_only(metadata: &std::fs::Metadata) -> Result<()> {
+    require(
+        metadata.mode() & 0o077 == 0,
+        "AH-CFC-17: readable outside owner",
+    )
+}
+
 fn walk(directory: File, prefix: &str, files: &mut Tree, depth: usize) -> Result<()> {
     require(depth < 128, PATH)?;
+    owner_only(&directory.metadata().map_err(|_| PATH)?)?;
     for entry in Dir::read_from(&directory).map_err(|_| PATH)? {
         let entry = entry.map_err(|_| PATH)?;
         let name = entry.file_name().to_str().map_err(|_| PATH)?;
@@ -60,10 +68,7 @@ fn walk(directory: File, prefix: &str, files: &mut Tree, depth: usize) -> Result
         } else {
             let metadata = file.metadata().map_err(|_| PATH)?;
             require(metadata.is_file() && metadata.nlink() == 1, PATH)?;
-            require(
-                metadata.mode() & 0o077 == 0,
-                "AH-CFC-17: readable outside owner",
-            )?;
+            owner_only(&metadata)?;
             let mut content = Vec::new();
             file.read_to_end(&mut content)
                 .map_err(|_| "AH-ART-1: unreadable file")?;
