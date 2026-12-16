@@ -60,7 +60,7 @@ fn seed(path: Option<&Path>) -> Result<Zeroizing<[u8; 32]>> {
 }
 
 pub fn signer(path: Option<&Path>) -> Result<SigningKey> {
-    Ok(SigningKey::from_seed(&seed(path)?))
+    Ok(SigningKey::from_seed(&*seed(path)?))
 }
 
 /// The selected key's DID and the 24 words that restore it. The words go to

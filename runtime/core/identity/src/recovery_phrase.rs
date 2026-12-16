@@ -36,7 +36,7 @@ pub fn recovery_phrase_from_seed(seed: &[u8; 32]) -> Zeroizing<String> {
     for word in 0..RECOVERY_PHRASE_WORDS {
         let mut index = 0usize;
         for bit in word * 11..word * 11 + 11 {
-            index = index << 1 | usize::from(bits[bit / 8] >> (7 - bit % 8) & 1);
+            index = (index << 1) | usize::from((bits[bit / 8] >> (7 - bit % 8)) & 1);
         }
         if word > 0 {
             phrase.push(' ');
@@ -61,7 +61,7 @@ pub fn seed_from_recovery_phrase(phrase: &str) -> Result<Zeroizing<[u8; 32]>, Re
             .position(|known| known == *text)
             .ok_or(RecoveryPhraseError::Invalid)?;
         for offset in 0..11 {
-            if index >> (10 - offset) & 1 == 1 {
+            if (index >> (10 - offset)) & 1 == 1 {
                 let bit = word * 11 + offset;
                 bits[bit / 8] |= 1 << (7 - bit % 8);
             }
