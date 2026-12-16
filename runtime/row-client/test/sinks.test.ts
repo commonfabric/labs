@@ -125,7 +125,7 @@ describe("sinks", () => {
       expect(submit.defaultPrevented).toBe(true);
     });
 
-    it("requires guest frames to use a Component node", () => {
+    it("requires guest frames to use a Guest node", () => {
       const { root, renderer } = fixture();
       renderer.registerTemplate(key(1), template(element("cf-iframe")));
       renderer.registerTemplate(
@@ -138,13 +138,21 @@ describe("sinks", () => {
           events: new Map(),
         }),
       );
-      expect(renderer.apply([mount(1, 1), mount(2, 2)])).toEqual([{
-        kind: "invalid-template",
-        changeIndex: 0,
-        templateKey: key(1),
-        message: "Template guest frames require a Component",
-      }]);
-      expect(root.elements("cf-iframe").length).toBe(1);
+      expect(renderer.apply([mount(1, 1), mount(2, 2)])).toEqual([
+        {
+          kind: "invalid-template",
+          changeIndex: 0,
+          templateKey: key(1),
+          message: "Template guest frames require a guest declaration",
+        },
+        {
+          kind: "invalid-template",
+          changeIndex: 1,
+          templateKey: key(2),
+          message: "Template guest frames require a guest declaration",
+        },
+      ]);
+      expect(root.elements("cf-iframe").length).toBe(0);
     });
   });
 
@@ -713,14 +721,27 @@ describe("sinks", () => {
           }, [{ kind: "ComponentProperty", property }]),
         );
         expect(renderer.apply([mount(1, 1), setHole(1, 0, "ignored")])).toEqual(
-          [
-            {
-              kind: "sink-violation",
-              changeIndex: 1,
-              templateKey: key(1),
-              hole: 0,
-            },
-          ],
+          tag === "cf-iframe"
+            ? [
+              {
+                kind: "invalid-template",
+                changeIndex: 0,
+                templateKey: key(1),
+                message: "Template guest frames require a guest declaration",
+              },
+              {
+                kind: "unknown-target",
+                changeIndex: 1,
+              },
+            ]
+            : [
+              {
+                kind: "sink-violation",
+                changeIndex: 1,
+                templateKey: key(1),
+                hole: 0,
+              },
+            ],
         );
       }
     }

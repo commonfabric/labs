@@ -52,6 +52,24 @@ impl Frame {
         let mut counters = EvalCounters::default();
         for (&field, required) in &reader.interface.requires[&interface].outputs {
             let slot = (handle, interface, Some(field));
+            let optional_inner = match reader.types[required.ty.ty.0 as usize] {
+                TypeDef::Optional { value } => Some(value),
+                _ => None,
+            };
+            let is_optional = required.ty.optional || optional_inner.is_some();
+            // A read does not grant a writable endpoint; an optional setter
+            // stays absent until the host supplies a grant.
+            if optional_inner.is_some_and(|inner| {
+                matches!(
+                    reader.types[inner.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Writable { .. }
+                    }
+                )
+            }) {
+                projected.push((slot, Some(Datum::new(Value::Undefined, label.clone()))));
+                continue;
+            }
             let output = provider
                 .plan
                 .interface
@@ -62,25 +80,47 @@ impl Frame {
                 let column = output
                     .fields
                     .values()
-                    .find(|f| f.name.accepts(&required.name))
-                    .ok_or("Missing export field")?;
-                if !reader.accepts_export(required.ty.ty, &provider.plan, column.ty.ty) {
-                    return Err("Mismatched export".into());
-                }
-                let name = String::from_utf16(&output.name.current.to_utf16())?;
-                if let Some((source, audience)) = source_labels.as_mut() {
-                    self.export(provider, identity, source, &name, &mut counters)
-                        .ok()
-                        .and_then(|p| {
-                            commonfabric_core_exec::across::transfer_observing(
-                                &p.datum, source, labels, audience,
-                            )
+                    .find(|f| f.name.accepts(&required.name));
+                let matched = column.filter(|c| {
+                    reader.accepts_export(required.ty.ty, &provider.plan, c.ty.ty)
+                        || optional_inner
+                            .is_some_and(|inner| reader.accepts_export(inner, &provider.plan, c.ty.ty))
+                });
+                if let Some(column) = matched {
+                    let wrap_some = optional_inner.is_some()
+                        && !matches!(
+                            provider.plan.types[column.ty.ty.0 as usize],
+                            TypeDef::Optional { .. }
+                        );
+                    let name = String::from_utf16(&output.name.current.to_utf16())?;
+                    let datum = if let Some((source, audience)) = source_labels.as_mut() {
+                        self.export(provider, identity, source, &name, &mut counters)
                             .ok()
-                        })
+                            .and_then(|p| {
+                                commonfabric_core_exec::across::transfer_observing(
+                                    &p.datum, source, labels, audience,
+                                )
+                                .ok()
+                            })
+                    } else {
+                        self.export(provider, identity, labels, &name, &mut counters)
+                            .ok()
+                            .map(|p| p.datum)
+                    };
+                    datum.map(|d| {
+                        if wrap_some && !matches!(*d.value, Value::Undefined | Value::Some(_)) {
+                            let l = d.label.clone();
+                            Datum::new(Value::Some(d), l)
+                        } else {
+                            d
+                        }
+                    })
+                } else if is_optional {
+                    Some(Datum::new(Value::Undefined, label.clone()))
+                } else if column.is_none() {
+                    return Err("Missing export field".into());
                 } else {
-                    self.export(provider, identity, labels, &name, &mut counters)
-                        .ok()
-                        .map(|p| p.datum)
+                    return Err("Mismatched export".into());
                 }
             } else {
                 Some(Datum::new(Value::Undefined, label.clone()))
