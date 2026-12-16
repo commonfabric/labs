@@ -1,6 +1,7 @@
 //! Binds each installed lineage to its durable owner before seeding state.
 
 use super::*;
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_store::instances::{Binding, Instance};
 use serde::Serialize;
 
@@ -49,8 +50,54 @@ pub(crate) fn configured(
     Ok(store.read(|s| s.instance(Id::from_bytes(state.owner)))?)
 }
 
+// A directory root keeps its owner and seed across releases. The column
+// bindings and relation IDs come from the lock of the installed generation.
+fn installation(
+    store: &Store,
+    bytes: &[u8],
+    plan: &ExecutablePlan,
+) -> HostResult<(Installation, Vec<u32>)> {
+    let mut state: Installation = crate::persistence::decode(bytes)?;
+    if let Some(root) = store.read(|s| s.root_instance())?
+        && root.lineage == plan.header.lineage
+        && root.id.as_bytes() == &state.owner
+        && store.active_plan(root.lineage)? == Some(root.plan)
+        && let Some(lock) =
+            commonfabric_core_exec::space_instance::following::release_lock(store, root.plan)?
+        && executable_hash(plan)? == root.plan
+        && let bindings = store.read(|s| s.bindings(root.id))?
+        && !bindings.is_empty()
+    {
+        let lock =
+            PlanLock::parse(std::str::from_utf8(&lock)?).map_err(|_| "Invalid release lock")?;
+        let mut policy = BrowserPolicy {
+            instance: state.owner,
+            ..Default::default()
+        };
+        crate::directory::application::bind_locked_inputs(
+            plan,
+            &lock,
+            &mut policy,
+            &bindings,
+            &mut Vec::new(),
+            &commonfabric_core_kernel::LabelDictionary::new().public(),
+        )
+        .ok_or("Invalid released root bindings")?;
+        state.bindings = policy
+            .inputs
+            .into_iter()
+            .filter(|(id, _)| !state.members.contains_key(&id.0))
+            .map(|(id, field)| [id.0, field.relation.0, field.field.0])
+            .collect();
+        state.relations = shape(plan);
+        return Ok((state, lock.relations.retired));
+    }
+    Ok((state, vec![]))
+}
+
 /// Recovers the root bindings from the same durable installation as the plan.
-pub(crate) fn bindings(store: &Store, lineage: LineageId) -> HostResult<Bootstrap> {
+pub(crate) fn bindings(store: &Store, plan: &ExecutablePlan) -> HostResult<Bootstrap> {
+    let lineage = plan.header.lineage;
     let mut seed = Bootstrap::default();
     let lineages: BTreeSet<_> = store
         .retained_plans()?
@@ -64,7 +111,11 @@ pub(crate) fn bindings(store: &Store, lineage: LineageId) -> HostResult<Bootstra
                 rows,
                 members,
                 ..
-            } = crate::persistence::decode(&bytes)?;
+            } = if installed == lineage {
+                installation(store, &bytes, plan)?.0
+            } else {
+                crate::persistence::decode(&bytes)?
+            };
             seed.inputs.extend(bindings);
             seed.members.extend(members);
             if installed == lineage {
@@ -107,12 +158,13 @@ impl BrowserBindings {
             let plan = asset.installed.verified().executable();
             let lineage = plan.header.lineage;
             let descriptor = store.installation(lineage)?;
-            let previous = descriptor
-                .as_ref()
-                .map(|bytes| crate::persistence::decode::<Installation>(bytes))
-                .transpose()?;
+            let (previous, retired) = descriptor
+                .as_deref()
+                .map(|bytes| installation(store, bytes, plan))
+                .transpose()?
+                .unzip();
             if previous.is_some() || existing.iter().any(|r| r.lineage == lineage) {
-                store.check_layout(plan)?;
+                store.check_layout_with_retired(plan, retired.as_deref().unwrap_or_default())?;
                 if previous.is_none() && has_rows(lineage)? {
                     let mut old = store
                         .retained_plans()?

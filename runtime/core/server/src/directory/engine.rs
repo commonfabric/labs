@@ -216,7 +216,10 @@ impl Live {
         let mut store = self.core.into_store()?;
         if self.engine.is_none() {
             let assets = PlanAssets::from_store(&store, root.plan)?;
-            let seed = install::bindings(&store, root.lineage)?;
+            let seed = install::bindings(
+                &store,
+                assets.entries[&root.plan].installed.verified().executable(),
+            )?;
             let founder = store.root_founder()?.unwrap_or(actor);
             let space = SpaceInstance::open(store, policy.sender_role)?;
             let mut principals: Vec<_> = space

@@ -11,8 +11,13 @@
 
 mod delegation;
 mod did;
+mod recovery_phrase;
 pub mod releases;
 pub use delegation::*;
+pub use recovery_phrase::{
+    RECOVERY_PHRASE_WORDS, RecoveryPhraseError, recovery_phrase_from_seed,
+    seed_from_recovery_phrase,
+};
 
 use fips204::{
     ml_dsa_65,

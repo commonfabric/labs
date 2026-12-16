@@ -704,16 +704,19 @@ impl Store {
 
     /// Checks the stored field shapes independently of plan-local type numbering.
     pub fn check_layout(&self, plan: &ExecutablePlan) -> Result<()> {
+        self.check_layout_with_retired(plan, &[])
+    }
+
+    /// A release can leave retired tables in storage until maintenance.
+    /// Every active relation still needs its exact layout.
+    pub fn check_layout_with_retired(&self, plan: &ExecutablePlan, retired: &[u32]) -> Result<()> {
         let lineage = plan.header.lineage;
         let schemas = Schema::derive(plan).map_err(Error::Format)?;
-        if self
-            .catalog
-            .schemas
-            .keys()
-            .filter(|key| key.lineage == lineage)
-            .count()
-            != schemas.len()
-        {
+        if self.catalog.schemas.keys().any(|key| {
+            key.lineage == lineage
+                && !schemas.contains_key(&key.relation)
+                && !retired.contains(&key.relation.0)
+        }) {
             return Err(Error::Format("Installed relation set differs"));
         }
         for (relation, mut schema) in schemas {

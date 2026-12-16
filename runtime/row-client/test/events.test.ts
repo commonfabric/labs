@@ -116,6 +116,43 @@ describe("events", () => {
     }
   });
 
+  // A chip in a list item's action slot, or a list item in another's detail
+  // slot, sends the same event names as its container.
+  for (
+    const [tag, type, nested] of [
+      ["cf-list-item", "cf-click", "cf-chip"],
+      ["cf-list-item", "cf-expand", "cf-list-item"],
+      ["cf-chip", "cf-click", "cf-chip"],
+      ["cf-chip", "cf-remove", "cf-chip"],
+    ]
+  ) {
+    it(`takes ${type} on ${tag} only from the ${tag} itself`, () => {
+      const events: RenderEvent[] = [];
+      const { root, renderer } = fixture({
+        components: componentBindings,
+        onEvent: (event) => events.push(event),
+      });
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Component",
+          component: tag,
+          properties: new Map(),
+          children: [],
+          events: new Map([[type, binding()]]),
+        }),
+      );
+      expect(renderer.apply([mount(1, 1)])).toEqual([]);
+      const [host] = root.elements(tag);
+      const child = host.dom.createElement(nested);
+      host.insertBefore(child, null);
+      child.dispatch(new CustomEvent(type, { bubbles: true }));
+      expect(events).toEqual([]);
+      host.dispatch(new CustomEvent(type, { bubbles: true }));
+      expect(events.map((event) => event.eventType)).toEqual([type]);
+    });
+  }
+
   for (const tag of ["cf-input", "cf-textarea"]) {
     describe(tag, () => {
       it("submits each live value once, including a cleared editor", () => {

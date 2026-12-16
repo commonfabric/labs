@@ -63,7 +63,7 @@ pub(super) fn install(
     };
     let old = prior(live, lineage)?.ok_or("Missing predecessor")?;
     let plan = material.plan.verified();
-    let before = old.verified();
+    let before = old.schema()?;
     let at = Occasion {
         space: live.core.space_id(),
         staged_revision: running.revision,

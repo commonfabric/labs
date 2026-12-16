@@ -5,3 +5,13 @@ Run `bin/cf dev` from the repository root to serve the application.
 [src/row/entry.ts](src/row/entry.ts) starts the row shell. The
 [browser test](test/row-shell-browser.test.ts) exercises device linking, an
 action and a reload against a local server.
+
+A host that serves the build from its own origin imports the build's main
+module, which starts the shell only on the shell's own page.
+`DeviceIdentity.request` makes the page's key and accepts the `represents`
+statement the host has signed for it, and `mountAddress` draws an address in an
+element of the host's document. The server lists the host's origin in
+`host_origins`. The device's seed is in that origin's storage, so the host
+serves nothing untrusted from it. The
+[host browser test](test/row-host-browser.test.ts) runs a host page on another
+origin than the server.

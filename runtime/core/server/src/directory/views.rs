@@ -483,7 +483,9 @@ impl Live {
         {
             plan
         } else {
-            decoded = self.application.executable(row.plan, bytes)?;
+            decoded = self
+                .application
+                .executable(self.core.store(), row.plan, bytes)?;
             &decoded
         };
         (plan.header.lineage == row.lineage).then(|| inspect(row.plan, plan))
@@ -521,7 +523,9 @@ impl Live {
             snapshot = Some((view, image));
         }
         let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
-        let plan = self.application.executable(hash, bytes)?;
+        let plan = self
+            .application
+            .executable(self.core.store(), hash, bytes)?;
         if plan.header.lineage != row.lineage {
             return None;
         }

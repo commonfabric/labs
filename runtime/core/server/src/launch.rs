@@ -63,6 +63,8 @@ struct Config {
     #[serde(default)]
     dev_origins: Vec<String>,
     #[serde(default)]
+    host_origins: Vec<String>,
+    #[serde(default)]
     compile: CompileConfig,
     #[serde(default)]
     features: Features,
@@ -116,6 +118,7 @@ impl Config {
         override_json!("REQUIRES", config.features.requires);
         config.features.validate()?;
         override_json!("DEV_ORIGINS", config.dev_origins);
+        override_json!("HOST_ORIGINS", config.host_origins);
         if env::var_os("CF_CREATION_FILE").is_some() {
             config.creation = None;
         }
@@ -233,7 +236,9 @@ pub async fn serve(
     if !config.dev_origins.is_empty() && !listen.ip().is_loopback() {
         return Err("Development origins require a loopback listener".into());
     }
-    let auth = auth.with_dev_origins(config.dev_origins)?;
+    let mut auth = auth
+        .with_dev_origins(config.dev_origins)?
+        .with_host_origins(config.host_origins)?;
     if let Some(mode) = options.compile_mode {
         config.compile.mode = mode;
     }
@@ -256,7 +261,20 @@ pub async fn serve(
     };
     let shutdown = shutdown_signal()?;
     let reload = reload_features(path, auth.sessions())?;
-    let directory = tokio::task::spawn_blocking(move || Directory::open(&spaces, policy)).await??;
+    let signer = auth.deployment.key.clone();
+    let directory = tokio::task::spawn_blocking(move || {
+        // Reserve the deployment's own space without consuming a creator grant.
+        let limit = policy
+            .creators
+            .entry(signer.did().to_string())
+            .or_insert(policy.default.unwrap_or_default());
+        *limit = limit.saturating_add(1);
+        let directory = Directory::open(&spaces, policy)?;
+        crate::directory::system::publish(&directory, &signer)?;
+        HostResult::Ok(directory)
+    })
+    .await??;
+    auth.deployment.system_patterns = true;
     #[cfg(feature = "embed-assets")]
     if embedded {
         http::publish_embedded(&public)?;

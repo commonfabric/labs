@@ -192,16 +192,31 @@ function declarations(ts: typeof TS) {
   collect(jsx);
   expect([...hostTags]).toEqual([]);
   const rowJsx = parse("base/pattern-language/src/jsx-runtime.ts");
+  // These controls are declared for compiled views alone, either as a type
+  // literal or as one that replaces the host attributes it intersects with.
+  const rowDeclared = [
+    "cf-principal",
+    "cf-principal-input",
+    "cf-space-act",
+    "cf-text",
+    "cf-heading",
+    "cf-separator",
+    "cf-chip",
+    "cf-list-item",
+  ];
   function rowControls(n: TS.Node) {
     if (
       ts.isPropertySignature(n) && ts.isStringLiteral(n.name) &&
-      ["cf-principal", "cf-principal-input", "cf-space-act"].includes(
-        n.name.text,
-      ) &&
-      n.type && ts.isTypeLiteralNode(n.type)
+      rowDeclared.includes(n.name.text) && n.type
     ) {
+      const literal = ts.isIntersectionTypeNode(n.type)
+        ? n.type.types.find(ts.isTypeLiteralNode)
+        : ts.isTypeLiteralNode(n.type)
+        ? n.type
+        : undefined;
+      if (!literal) throw new Error(n.name.text);
       const fields: Record<string, string> = {};
-      for (const field of n.type.members) {
+      for (const field of literal.members) {
         if (ts.isPropertySignature(field) && field.type) {
           fields[field.name.getText().replaceAll('"', "")] =
             (field.questionToken ? "?" : "") + compact(field.type);

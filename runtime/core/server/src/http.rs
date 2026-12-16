@@ -20,7 +20,8 @@ use axum::{
         ConnectInfo, Path, Request, State, WebSocketUpgrade as RawUpgrade,
         ws::{Message, WebSocket as RawSocket},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
     serve::Listener,
@@ -845,6 +846,7 @@ async fn description(State(state): State<Arc<HttpState>>, headers: HeaderMap) ->
     };
     let deployment = &state.auth.deployment;
     let snapshot = crate::lifecycle::Deployment {
+        system_patterns: deployment.system_patterns,
         key: deployment.key.clone(),
         sessions: deployment.sessions.clone(),
         config: crate::lifecycle::SessionConfig {
@@ -908,6 +910,75 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
         response
             .headers_mut()
             .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+    }
+    response
+}
+
+/// The methods of a route that a page on a listed host origin uses from its
+/// own origin: the description and the build, which carry no credential, and
+/// the requests that carry a session token in a header (CONN-13).
+fn cross_origin_methods(path: &str) -> Option<&'static str> {
+    let bootstrap = path
+        .strip_prefix("/spaces/")
+        .and_then(|rest| rest.strip_suffix("/api/bootstrap"))
+        .is_some_and(|space| !space.is_empty() && !space.contains('/'));
+    match path {
+        "/.well-known/cf-server" | "/build-manifest.json" => Some("GET"),
+        "/api/upload" | "/api/fetch" => Some("POST"),
+        _ if path.starts_with("/assets/") || bootstrap => Some("GET"),
+        _ => None,
+    }
+}
+
+/// Lets a page on a listed host origin read the routes in
+/// `cross_origin_methods`, and answers its preflight for the requests that
+/// carry a token. A response to any other origin has no access-control
+/// header, so a browser withholds it from that page. The session socket
+/// checks the origin itself, in `socket::authority`.
+async fn cross_origin(
+    State(state): State<Arc<HttpState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(methods) = cross_origin_methods(request.uri().path()) else {
+        return next.run(request).await;
+    };
+    let headers = request.headers();
+    let listed = (headers.get_all(header::ORIGIN).iter().count() == 1)
+        .then(|| headers.get(header::ORIGIN))
+        .flatten()
+        .filter(|origin| {
+            origin
+                .to_str()
+                .is_ok_and(|o| state.auth.host_origins.contains(o))
+        })
+        .cloned();
+    let mut response = match (&listed, request.method()) {
+        (Some(_), &Method::OPTIONS) => {
+            let mut preflight = StatusCode::NO_CONTENT.into_response();
+            let h = preflight.headers_mut();
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static(methods),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("authorization, content-type, x-cf-space"),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from_static("600"),
+            );
+            preflight
+        }
+        _ => next.run(request).await,
+    };
+    let h = response.headers_mut();
+    // Shared caches keep an asset for a year, so the copy for one origin
+    // must not answer another.
+    h.append(header::VARY, HeaderValue::from_static("Origin"));
+    if let Some(origin) = listed {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     }
     response
 }
@@ -1056,6 +1127,7 @@ pub async fn serve(
         .route("/build-manifest.json", get(build_asset))
         .route("/assets/{*path}", get(build_asset))
         .fallback(build_asset)
+        .layer(middleware::from_fn_with_state(state.clone(), cross_origin))
         .with_state(state.clone());
     eprintln!("Compiled-row server listening on {}", state.address);
     let mut shutdown = pin!(shutdown);
@@ -1244,7 +1316,7 @@ async fn compile_socket(
         )
             .into_response();
     };
-    let Some(authority) = socket::authority(&state, &headers) else {
+    let Some(authority) = socket::own_authority(&state, &headers) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let tracked = state.connections.token();

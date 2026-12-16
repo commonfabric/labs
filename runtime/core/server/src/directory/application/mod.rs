@@ -74,7 +74,12 @@ struct Executable {
 
 impl Worker {
     /// Each resident space retains only its most recent immutable code.
-    pub(super) fn executable(&self, hash: PlanHash, bytes: Vec<u8>) -> Option<Arc<ExecutablePlan>> {
+    pub(super) fn executable(
+        &self,
+        store: &Store,
+        hash: PlanHash,
+        bytes: Vec<u8>,
+    ) -> Option<Arc<ExecutablePlan>> {
         let mut cached = self.executable.borrow_mut();
         if let Some(entry) = cached.as_ref()
             && entry.hash == hash
@@ -85,6 +90,11 @@ impl Worker {
         let plan = decode_executable(&bytes).ok()?;
         if executable_hash(&plan).ok()? != hash {
             return None;
+        }
+        if plan.sub_plans.is_empty() {
+            commonfabric_core_verify::verify_plan(&plan).ok()?;
+        } else {
+            self.assets(store, hash).ok()?.entries.get(&hash)?;
         }
         let plan = Arc::new(plan);
         *cached = Some(Executable {
@@ -961,6 +971,17 @@ pub(crate) fn bind_inputs(
         return Some(());
     }
     let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
+    bind_locked_inputs(plan, &lock, policy, bindings, rows, public)
+}
+
+pub(crate) fn bind_locked_inputs(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    policy: &mut BrowserPolicy,
+    bindings: &BTreeMap<InputId, Binding>,
+    rows: &mut Vec<ConfirmedRow>,
+    public: &commonfabric_core_kernel::TimedLabel,
+) -> Option<()> {
     let mut resolved = 0;
     for (path, &number) in &lock.relations.active {
         let relation = RelationId(number);

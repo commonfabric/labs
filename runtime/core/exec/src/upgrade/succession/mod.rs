@@ -22,6 +22,10 @@ pub fn can_upgrade_plan(
     _lineage: LineageId,
     _candidate: &VerifiedPlan<'_>,
 ) -> bool {
+    owner_can_upgrade(members, actor)
+}
+
+fn owner_can_upgrade(members: &Members, actor: PrincipalId) -> bool {
     role(members, actor, false) == Some(Role::Owner)
 }
 
@@ -253,14 +257,9 @@ impl UpgradeSpace<'_> {
         compile: impl FnOnce(&SourceBundleRecord, &SourceFiles) -> Result<(ExecutablePlan, String)>,
     ) -> Result<UpgradeReport> {
         let current = self.plan().clone();
-        let current = verify_plan(&current).map_err(|_| Error::StalePlan)?;
-        if !can_upgrade_plan(
-            self.home.members(),
-            request.actor,
-            self.space_id,
-            current.header.lineage,
-            &current,
-        ) {
+        let current = commonfabric_core_verify::PlanSchema::stored(&current, self.hash())
+            .map_err(|_| Error::StalePlan)?;
+        if !owner_can_upgrade(self.home.members(), request.actor) {
             return Err(Error::Unauthorized);
         }
         let stored = self

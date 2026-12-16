@@ -964,7 +964,7 @@ impl Shared {
 
     fn prepare_live(&self, id: SpaceId, live: &Live, home: bool) -> HostResult<()> {
         if home {
-            self.homes.load(live.core.store(), id)?;
+            self.homes.load(&live.core, id)?;
         }
         self.ingress
             .lock()

@@ -2334,3 +2334,161 @@ fn read_ui_releases_only_the_requested_view_for_nested_templates() {
         assert!(read.get("plans").is_none());
     }
 }
+
+#[test]
+fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
+    use commonfabric_core_server::directory::system::{HOME_ROOT, PROPOSALS};
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    // Restart before installing. An unchanged bundle must still be release one.
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/home");
+    let entry = directory.join("main.tsx");
+    let setup = [
+        "home",
+        "create",
+        entry.to_str().unwrap(),
+        "--lock",
+        "home.lock",
+    ];
+    let first = s.ok(&setup);
+    assert_eq!(first["lineage"], HOME_ROOT.compiled.updated_lock.lineage);
+    let base = first["address"].as_str().unwrap();
+    let catalog = base.replace(&did(1), &did(9));
+    let publisher = hex::encode(SigningKey::from_seed(&[9; 32]).did().digest());
+    for pattern in [&*HOME_ROOT, &*PROPOSALS] {
+        let lineage = &pattern.compiled.updated_lock.lineage;
+        assert_eq!(s.ok(&["wake-followers", &catalog, lineage])["woken"], 1);
+    }
+    let again = s.ok(&["home", "create"]);
+    assert_eq!(again["instance"], first["instance"]);
+    assert_eq!(again["proposals"], first["proposals"]);
+    let follows = s.ok(&["follows", base]);
+    let rows: Vec<_> = follows["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["op"] == "update")
+        .map(|e| &e["fields"])
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for pattern in [&*HOME_ROOT, &*PROPOSALS] {
+        let row = rows
+            .iter()
+            .find(|r| r["4"] == pattern.compiled.updated_lock.lineage)
+            .unwrap();
+        assert_eq!(row["3"], true);
+        assert_eq!(row["5"], publisher);
+        assert_eq!(row["6"], publisher);
+        assert_eq!(row["8"], 0);
+        assert_eq!(row["9"], "0000000000000000");
+        assert_eq!(row["10"], true);
+        assert_eq!(row["11"], "0100000000000000");
+        assert_eq!(row["17"], "current");
+    }
+    let lineage = &HOME_ROOT.compiled.updated_lock.lineage;
+    assert_eq!(
+        s.run(1, &["save", base, setup[2], "--lock", "home.lock"], 26)["class"],
+        "guard"
+    );
+    for file in ["main.tsx", "model.ts", "cards.tsx"] {
+        let text = fs::read_to_string(directory.join(file)).unwrap();
+        fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
+    }
+    let next = s.run(9, &["save", &catalog, "main.tsx", "--lock", "home.lock"], 0);
+    assert_ne!(next["plan_hash"], hex::encode(HOME_ROOT.hash().0));
+    s.run(9, &["publish", &catalog, lineage, "--offer-source"], 0);
+    s.ok(&["wake-followers", &catalog, lineage]);
+    let root = s.ok(&["resolve", &format!("{base}/~root")]);
+    assert_eq!(root["address"], first["instance"]);
+    assert_eq!(root["target"]["plan_hash"], next["plan_hash"]);
+    assert_eq!(
+        s.ok(&["read", &format!("{base}/~root/spaces")])["status"],
+        "first"
+    );
+    s.ok(&["unfollow", base, lineage]);
+    s.ok(&setup);
+    let rows = s.ok(&["follows", base]);
+    assert!(
+        rows["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["fields"]["4"] == *lineage && e["fields"]["3"] == false)
+    );
+    assert!(
+        !rows["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["fields"]["4"] == *lineage && e["fields"]["3"] == true)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundled_home_without_a_publication_stays_owner_managed() {
+    use commonfabric_core_server::{
+        auth::Auth,
+        compile::{CompileConfig, CompileMode},
+        directory::CreationPolicy,
+        http::serve_directory,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let public = dir.path().join("public");
+    fs::create_dir(&public).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("ws://{}", listener.local_addr().unwrap());
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(serve_directory(
+        listener,
+        public,
+        Auth::new(SigningKey::from_seed(&[9; 32]), Default::default()).unwrap(),
+        dir.path().join("spaces"),
+        CreationPolicy {
+            creators: [(did(1), 1)].into(),
+            ..Default::default()
+        },
+        CompileConfig {
+            mode: CompileMode::InProcess,
+            ..Default::default()
+        },
+        async {
+            let _ = done.await;
+        },
+    ));
+    let call = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_cf"))
+            .current_dir(dir.path())
+            .env_remove("CF_KEY_FILE")
+            .env("CF_SEED", hex::encode([1; 32]))
+            .env("CF_SERVER", &origin)
+            .env("CF_DEPLOYMENT", did(9))
+            .env("CF_JOURNAL", dir.path().join("journal"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let home = call(&["home", "create"]);
+    assert_eq!(home["status"], "committed");
+    let base = home["address"].as_str().unwrap();
+    assert_eq!(call(&["follows", base])["edits"], json!([]));
+    assert_eq!(call(&["home", "setup"])["instance"], home["instance"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[test]
+fn custom_home_lock_opts_out_of_system_publications() {
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+    let s = Server::start();
+    let mut lock = HOME_ROOT.compiled.updated_lock.clone();
+    lock.lineage = hex::encode([42; 32]);
+    fs::write(s.dir.path().join("custom.lock"), lock.to_json().unwrap()).unwrap();
+    let home = s.ok(&["home", "create", "--lock", "custom.lock"]);
+    assert_eq!(home["lineage"], lock.lineage);
+    let base = home["address"].as_str().unwrap();
+    assert_eq!(s.ok(&["follows", base])["edits"], json!([]));
+}

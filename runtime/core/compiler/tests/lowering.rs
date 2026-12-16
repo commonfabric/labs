@@ -3464,6 +3464,140 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div>
 }
 
 #[test]
+fn display_components_take_exact_values_and_bind_their_own_events() {
+    use commonfabric_core_ir::plan::TemplateNode;
+    let source = r#"import {handler,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+interface State {count:number; picked:string; open:boolean}
+const add=handler<{},State>((_,s)=>{s.count=s.count+1;});
+const pick=handler<{label:string},State>((e,s)=>{s.picked=e.label;});
+const expand=handler<{expanded:boolean},State>((e,s)=>{s.open=e.expanded;});
+const clear=handler<void,State>((_,s)=>{s.picked="";});
+const fill=handler<{value:string},State>((e,s)=>{s.picked=e.value;});
+const peek=handler<{label?:string},State>((_,s)=>{s.count=s.count+1;});
+export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pick(s);return {[UI]:<div>
+<cf-heading level={2} noMargin className="title">Title</cf-heading>
+<cf-text variant="caption" tone={s.count > 2 ? "error" : "muted"} block truncate slot="header" role="status" aria-label="Count">{s.count}</cf-text>
+<cf-separator orientation="vertical" decorative/>
+<cf-chip label={s.picked} color="primary" size="sm" removable interactive oncf-remove={up} oncf-click={() => up({})}/>
+<cf-chip label="Clear" removable oncf-remove={clear(s)}/>
+<cf-list-item label="Count" oncf-click={up}/>
+<cf-list-item label="Settings" description={s.picked} expandable expanded={s.open} disabled={false} oncf-click={() => choose({label:"Settings"})} oncf-expand={expand(s)}><span slot="detail">Detail</span></cf-list-item>
+</div>}});"#;
+    const CHOOSE: &str = r#"oncf-click={() => choose({label:"Settings"})}"#;
+    let (_, plan) = accepted(&request(source));
+    type Found = (String, Vec<String>, Vec<String>);
+    fn components(node: &TemplateNode, found: &mut Vec<Found>) {
+        let text = |t: &[u8]| String::from_utf8(t.to_vec()).unwrap();
+        match node {
+            TemplateNode::Component {
+                component,
+                properties,
+                events,
+                children,
+            } => {
+                found.push((
+                    text(component.index_key()),
+                    properties.keys().map(|k| text(k.index_key())).collect(),
+                    events.keys().map(|k| text(k.index_key())).collect(),
+                ));
+                children.iter().for_each(|child| components(child, found));
+            }
+            TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } => {
+                children.iter().for_each(|child| components(child, found))
+            }
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    for template in plan.templates.values() {
+        components(&template.root, &mut found);
+    }
+    for (_, properties, events) in &mut found {
+        properties.sort();
+        events.sort();
+    }
+    found.sort();
+    let names = |list: &str| list.split_whitespace().map(String::from).collect();
+    let expected: Vec<Found> = [
+        (
+            "cf-chip",
+            "color interactive label removable size",
+            "cf-click cf-remove",
+        ),
+        ("cf-chip", "label removable", "cf-remove"),
+        ("cf-heading", "class level noMargin", ""),
+        (
+            "cf-list-item",
+            "description disabled expandable expanded label",
+            "cf-click cf-expand",
+        ),
+        ("cf-list-item", "label", "cf-click"),
+        ("cf-separator", "decorative orientation", ""),
+        (
+            "cf-text",
+            "aria-label block role slot tone truncate variant",
+            "",
+        ),
+    ]
+    .into_iter()
+    .map(|(tag, properties, events)| (tag.into(), names(properties), names(events)))
+    .collect();
+    assert_eq!(found, expected);
+    // A value outside its declared type, an attribute the component does not
+    // declare, and a value where an event binding belongs are each refused.
+    for (accepted, replacement) in [
+        (
+            r#"tone={s.count > 2 ? "error" : "muted"}"#,
+            r#"tone="loud""#,
+        ),
+        (
+            r#"tone={s.count > 2 ? "error" : "muted"}"#,
+            "tone={s.picked}",
+        ),
+        (r#"variant="caption""#, r#"variant="title""#),
+        ("block truncate", "block={s.count}"),
+        ("level={2}", r#"level="2""#),
+        ("noMargin", "noMargin={s.picked}"),
+        (r#"orientation="vertical""#, r#"orientation="diagonal""#),
+        (r#"size="sm""#, r#"size="s""#),
+        (r#"color="primary""#, r#"variant="primary""#),
+        (r#"color="primary""#, "color={s.picked}"),
+        ("label={s.picked}", "label={s.count}"),
+        (CHOOSE, "oncf-click={s.picked}"),
+        ("oncf-remove={up}", "oncf-remove={s.open}"),
+        // A handler reads only data its control's event sends.
+        (CHOOSE, "oncf-click={pick(s)}"),
+        (CHOOSE, "oncf-click={fill(s)}"),
+        (CHOOSE, "oncf-click={expand(s)}"),
+        ("oncf-remove={up}", "oncf-remove={peek(s)}"),
+        ("oncf-expand={expand(s)}", "oncf-expand={pick(s)}"),
+        ("oncf-remove={up}", "oncf-remove={pick(s)}"),
+        (
+            "<cf-separator orientation",
+            r#"<cf-separator data-store="a" orientation"#,
+        ),
+    ] {
+        assert!(source.contains(accepted), "{accepted}");
+        refused(
+            &request(&source.replace(accepted, replacement)),
+            "Type error",
+        );
+    }
+    // A handler that takes `void` reads none of the event's data, and an
+    // event arrow cannot take the event at all.
+    accepted(&request(
+        &source.replace("oncf-click={up}", "oncf-click={clear(s)}"),
+    ));
+    accepted(&request(
+        &source.replace("oncf-expand={expand(s)}", "oncf-expand={clear(s)}"),
+    ));
+    refused(
+        &request(&source.replace(CHOOSE, "oncf-click={(e: {label: string}) => pick(s)(e)}")),
+        "PLAN-61",
+    );
+}
+
+#[test]
 fn connector_replies_reject_references_and_null() {
     for call in [
         "fetchJson<Data>({url:s.path})",

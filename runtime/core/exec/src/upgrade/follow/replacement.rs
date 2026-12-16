@@ -38,7 +38,7 @@ impl Publication {
         follow: Follow,
         at: Occasion,
         apply: Apply<'_>,
-        old: &'a VerifiedPlan<'_>,
+        old: &'a PlanSchema<'_>,
         replacement: &Publication,
         next: &'a VerifiedPlan<'_>,
     ) -> Option<Replacement<'a>> {

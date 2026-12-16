@@ -137,7 +137,21 @@ async fn run(cli: Cli) -> Result<Value> {
         Init(init) => return host::init(init, false),
         Serve(serve) => return host::serve(serve).await,
         Dev(dev) => return host::dev(&cli, dev).await,
-        Keygen { path } => return Ok(json!({"status":"identity","did":keys::generate(path)?})),
+        Keygen {
+            path,
+            from_recovery_phrase: false,
+        } => return Ok(json!({"status":"identity","did":keys::generate(path)?})),
+        Keygen {
+            path,
+            from_recovery_phrase: true,
+        } => {
+            // A terminal would show the words as they are typed, and keep them.
+            if io::stdin().is_terminal() {
+                return Err(usage("Pipe the recovery phrase on standard input").into());
+            }
+            return Ok(json!({"status":"identity","did":keys::restore(path, io::stdin())?}));
+        }
+        RecoveryPhrase => return keys::recovery_phrase(cli.key.as_deref()),
         Identity => {
             return Ok(
                 json!({"status":"identity","did":keys::signer(cli.key.as_deref())?.did().as_str()}),
@@ -197,7 +211,12 @@ async fn run(cli: Cli) -> Result<Value> {
         Client::connect(endpoint, keys::credentials(&cli)?, journal, cli.branch).await?;
     let mut review = |terms: &Value| confirm(terms, cli.confirm_stdin);
     match &cli.command {
-        Test { .. } | Keygen { .. } | Identity | Journal { .. } | WakeFollowers { .. } => {
+        Test { .. }
+        | Keygen { .. }
+        | Identity
+        | RecoveryPhrase
+        | Journal { .. }
+        | WakeFollowers { .. } => {
             unreachable!()
         }
         Create { home, root } => {
@@ -210,7 +229,7 @@ async fn run(cli: Cli) -> Result<Value> {
                 .await
         }
         Home(args::Home::Setup { entry, lock }) => {
-            install::home(&mut client, entry, lock.as_deref()).await
+            install::home(&mut client, entry.as_deref(), lock.as_deref(), true).await
         }
         Save(s) | Check(s) => install::save(&mut client, &cli, s).await,
         Source { space, plan_hash } => client.source(&address(space)?, fixed(plan_hash)?).await,

@@ -591,6 +591,12 @@ fn sent_data(tag: &str, attribute: &str) -> Option<Ty> {
             Some(T::record([("value", T::String), ("type", T::String)]))
         }
         (_, "onClick" | "onSubmit" | "onInput" | "onChange") if native => Some(T::record([])),
+        // A control's own properties came from the pattern, so an event
+        // carries only what the person entered (CLIENT-30).
+        ("cf-chip", "oncf-click" | "oncf-remove") | ("cf-list-item", "oncf-click") => {
+            Some(T::record([]))
+        }
+        ("cf-list-item", "oncf-expand") => Some(T::record([("expanded", T::Bool)])),
         _ => None,
     }
 }

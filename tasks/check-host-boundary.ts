@@ -99,6 +99,10 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
       source = source.replaceAll('env::var_os("HOME")', "env::var_os()")
         .replaceAll('"Missing HOME"', '"Missing environment variable"');
     }
+    // An HTTP method shares its spelling with an application key.
+    if (path === "runtime/core/server/src/http.rs") {
+      source = source.replaceAll("Method::OPTIONS", "Method::PREFLIGHT");
+    }
     // The wire operation to create a personal space carries a boolean flag.
     if (path === "runtime/core/client/src/calls.rs") {
       source = source.replace('"home":home,', "home:home,");
