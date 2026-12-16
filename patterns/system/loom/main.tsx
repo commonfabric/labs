@@ -16,6 +16,7 @@ import {
   handler,
   type InstanceRef,
   isRefused,
+  isUnavailable,
   members,
   myRole,
   pattern,
@@ -88,10 +89,12 @@ function isOwner(principal: Principal): boolean {
 function shownName(row: Member): string {
   if (row.profile === undefined) return row.displayName;
   const record = row.profile.profile;
-  if (
-    record !== undefined &&
-    principalOf(record.principal, "represents-principal") === row.principal
-  ) return record.displayName;
+  // A profile the viewer cannot read, or one that names someone else, shows
+  // the name the member copied here.
+  if (isUnavailable(record) || record === undefined) return row.displayName;
+  if (principalOf(record.principal, "represents-principal") === row.principal) {
+    return record.displayName;
+  }
   return row.displayName;
 }
 
@@ -280,7 +283,8 @@ export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
       mine: p.addedBy === me,
       open: !isRefused(myRole(p.piece)),
     })),
-    rows: state.panels,
+    rows: shown,
+    hiddenRows: state.hidden.map((h) => h.panel),
     people: state.people.map((p) => ({
       principal: p.principal,
       displayName: p.displayName,

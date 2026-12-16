@@ -9,7 +9,6 @@ import {
   pattern,
   type PatternState,
   UI,
-  type Verb,
 } from "@commonfabric/pattern-language";
 
 interface NoteInput {
@@ -17,29 +16,31 @@ interface NoteInput {
   text: Default<string, "">;
 }
 
-/** What a Loom reads of a note it shows. */
-export interface NoteView {
+/** What a Loom reads of a panel's piece. */
+interface Shown {
   title: string;
-  text: string;
-  edit: Verb<{ text: string }>;
 }
 
-const edit = handler<{ text: string }, Pick<NoteInput, "text">>(
-  ({ text }, state) => {
-    state.text = text;
+/** A writer of the Loom's space edits the text in place. */
+const edit = handler<{ detail: { value: string } }, Pick<NoteInput, "text">>(
+  ({ detail }, state) => {
+    state.text = detail.value;
   },
 );
 
-export const Note = pattern<NoteInput, NoteView>((
+export const Note = pattern<NoteInput, Shown>((
   state: PatternState<NoteInput>,
 ) => ({
   title: state.title,
-  text: state.text,
-  edit: edit(state),
   [UI]: (
     <section>
       <h3>{state.title}</h3>
       <cf-markdown content={state.text} />
+      <cf-input
+        aria-label="Note text"
+        value={state.text}
+        oncf-input={edit(state)}
+      />
     </section>
   ),
 }));
