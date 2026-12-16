@@ -17,9 +17,15 @@ interface NotificationWaiter {
   reject: (reason: unknown) => void;
 }
 
+/**
+ * Answers one request the server sends. `answered` resolves once the answer
+ * has been written to the server, or dropped because the server that asked is
+ * gone; it never rejects.
+ */
 export type CodexServerRequestHandler = (
   method: string,
   params: unknown,
+  answered: Promise<void>,
 ) => unknown | Promise<unknown>;
 
 /** Receives each notification the server sends, in arrival order. */
@@ -309,6 +315,9 @@ export class CodexJsonlClient {
   async #answerServerRequest(message: Record<string, unknown>): Promise<void> {
     const id = message.id as number | string;
     const method = String(message.method);
+    // The answer belongs to the server that asked, which this writer reaches.
+    const writer = this.#writer;
+    const answered = Promise.withResolvers<void>();
     let answer: Record<string, unknown>;
     if (!this.#handleServerRequest) {
       answer = {
@@ -320,14 +329,39 @@ export class CodexJsonlClient {
     } else {
       try {
         answer = {
-          result: await this.#handleServerRequest(method, message.params),
+          result: await this.#handleServerRequest(
+            method,
+            message.params,
+            answered.promise,
+          ),
         };
       } catch (error) {
         answer = { error: { code: -32603, message: String(error) } };
       }
     }
-    // A server that has exited no longer waits for the answer.
-    await this.#send({ jsonrpc: "2.0", id, ...answer }).catch(() => {});
+    try {
+      // A server that has exited no longer waits for the answer, and a server
+      // started since never asked.
+      if (!writer || this.#writer !== writer) return;
+      let line: string;
+      try {
+        line = JSON.stringify({ jsonrpc: "2.0", id, ...answer });
+      } catch (error) {
+        line = JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32603, message: String(error) },
+        });
+      }
+      try {
+        await writer.write(new TextEncoder().encode(`${line}\n`));
+      } catch (error) {
+        // A running server that cannot be answered waits forever.
+        if (this.#writer === writer) await this.#terminate(error);
+      }
+    } finally {
+      answered.resolve();
+    }
   }
 
   async #drainStderr(stderr: ReadableStream<Uint8Array>): Promise<void> {
