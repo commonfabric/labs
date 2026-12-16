@@ -98,6 +98,27 @@ fn the_command_line_gives_the_shared_vectors_phrases() {
 }
 
 #[test]
+fn every_phrase_the_shell_accepts_restores_its_seed() {
+    let vectors: Value = serde_json::from_slice(VECTORS).unwrap();
+    let dir = TempDir::new().unwrap();
+    let encodings = vectors["encodings"].as_array().unwrap();
+    let accepted = vectors["accepted"].as_array().unwrap();
+    for (n, case) in encodings.iter().chain(accepted).enumerate() {
+        let target = path(&dir, &format!("restored-{n}.key"));
+        let output = cf(
+            &["keygen", &target, "--from-recovery-phrase"],
+            case["phrase"].as_str().unwrap().as_bytes(),
+        );
+        assert!(output.status.success(), "case {n}: {output:?}");
+        assert_eq!(
+            hex::encode(fs::read(&target).unwrap()),
+            case["seed"].as_str().unwrap(),
+            "case {n}"
+        );
+    }
+}
+
+#[test]
 fn a_refused_phrase_or_an_existing_file_writes_nothing() {
     let vectors: Value = serde_json::from_slice(VECTORS).unwrap();
     let dir = TempDir::new().unwrap();
