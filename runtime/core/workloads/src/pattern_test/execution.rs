@@ -849,17 +849,49 @@ impl Runner<'_> {
             .ok_or("missing export")?;
         let view_def = &plan.views[&view];
         let scanned = (view_def.row_type == row_type).then(|| {
-            plan.queries[&view_def.query]
-                .nodes
-                .iter()
-                .find_map(|n| match n.operator {
-                    commonfabric_core_ir::plan::Operator::Scan { relation }
-                        if plan.relations[&relation].row_type == row_type =>
-                    {
-                        Some(relation)
+            let query = &plan.queries[&view_def.query];
+            let commonfabric_core_ir::plan::ElementIdentity::Input { from: origin } =
+                query.identity
+            else {
+                return None;
+            };
+            let Some(commonfabric_core_ir::plan::Operator::Scan { relation }) =
+                query.nodes.get(origin.0 as usize).map(|n| &n.operator)
+            else {
+                return None;
+            };
+            if plan.relations[relation].row_type != row_type {
+                return None;
+            }
+            let mut node = query.output.node;
+            for _ in 0..=query.nodes.len() {
+                if node == origin {
+                    return Some(*relation);
+                }
+                let Some(entry) = query.nodes.get(node.0 as usize) else {
+                    break;
+                };
+                match &entry.operator {
+                    commonfabric_core_ir::plan::Operator::Filter { from, .. }
+                    | commonfabric_core_ir::plan::Operator::Sort { from, .. }
+                    | commonfabric_core_ir::plan::Operator::Window { from, .. }
+                    | commonfabric_core_ir::plan::Operator::TextSearch { from, .. }
+                    | commonfabric_core_ir::plan::Operator::Nearest { from, .. }
+                    | commonfabric_core_ir::plan::Operator::RecomputedSearch { from, .. }
+                    | commonfabric_core_ir::plan::Operator::Project {
+                        from, filter: true, ..
                     }
-                    _ => None,
-                })
+                    | commonfabric_core_ir::plan::Operator::Map {
+                        from,
+                        sub_key: None,
+                        ..
+                    } => {
+                        node = from.node;
+                    }
+                    _ => break,
+                }
+            }
+            None
         });
         let field = out
             .fields
