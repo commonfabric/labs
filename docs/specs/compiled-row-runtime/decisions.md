@@ -18,8 +18,7 @@ differ, they are right and this is to be corrected.
 
 ## Rulings relied on
 
-These were ruled before these modules were written. Nothing here reopens
-one.
+These decisions govern the modules listed here.
 
 | Ruling | Where it is stated | What these modules take from it |
 | --- | --- | --- |
@@ -50,6 +49,18 @@ one.
 | A pattern test is compiled from the pattern language and run with no browser, and tests in a browser are the framework's own | The owner. D34 | LIFE-78 to LIFE-82, and LIFE-40 asks for no browser |
 | A person's key may delegate the person's reads to a profile, and it holds in every deployment with no setting | The owner. D37 | IDENT-24. A scope finer than IDENT-6 states stays open |
 | Data written with no label is governed by its space: whoever may read the space reads it, and whoever may write the space writes it | The owner. D38 | LIFE-34 carries a source document of the class "no label", and the tool gives it no label |
+| The server host and compile worker are entry points of the Rust command line | The owner, 2026-12-13. D35 | `cf serve` starts the host. For an isolated compile it runs its own executable with `compile-worker` (SERVER-51), keeping the host and compiler on the same build. |
+| The agent harness is a binary in Rust on the engine's client library and label kernel, and it replaces `runtime/cf-harness` and `runtime/agent-runner` at the cutover | The owner. D48 | Modules 26 to 29 specify it, and [the harness lane](../../plans/compiled-row-runtime/harness-lane.md) builds it |
+| Deno is used at most to bundle browser files at build time | The owner, 2026-12-13. D43 | A deployment needs no Deno installation to run the server, any `cf` command or the files loaded in a browser (CORE-18, CONN-25). The harness and mount are separate programs. |
+| A principal whose role is `reader` or higher reads a space's member list, and the list is to move under a label of its own | The owner | SPACE-16 and SPACE-21 give `members` to readers, LANG-129 lets a pattern read it, and `changes` stays with owners |
+| Presence is a part of the pattern language: fast, with no history, each writer owning what it shows, and gone when the writer is | The owner | LANG-130 to LANG-132, CLIENT-94 to CLIENT-97, SERVER-58, SERVER-59 |
+| A guest frame's bridge is designed for this engine, and a guest is given profile records in which a principal is an opaque handle that the bridge maps: the viewer's where asked for, and the participants' where asked for, each apart | The owner | LANG-133 to LANG-135, CLIENT-98 to CLIENT-107 |
+| An entry of a room goes when its session does, by whatever the transport's keepalive is, and no time removes one. A room is per space | The owner | CLIENT-94, SERVER-58 |
+| Publishing presence is a write, and who may publish is decided as any write is | The owner | LABEL-106: a `writer` publishes by default, and a field's integrity requirements narrow that |
+| A guest frame is granted pointer lock, a gamepad, and media that plays with no gesture only where its declaration asks for each, and never fullscreen | The owner | LANG-133, PLAN-104, CLIENT-74 |
+| A presence entry is released to whoever may read its field, under a label the client derived and the server checked. A guest frame's label starts empty and is the label of what the frame sends | The owner | LABEL-106, LABEL-107 |
+| A derived position causes a change only by issuing an event once for a key, which runs as the principal whose write caused it. `agent` is issued this way, is run by the harness the requester delegated to in their home, and may change only what the prompt's authored parts command | The owner | LANG-136, LANG-137, VIEW-90, LABEL-108, EFFECT-61, EFFECT-62. D14 stands as written |
+| A request to an agent harness is announced by a notice in its requester's home space, which is what a harness follows. The request, its inputs, and its result stay in the space that asked | The owner | EFFECT-62, EFFECT-64, RUN-15 |
 | A row with no ruling is built as proposed, marked, and behind a setting where it relaxes a rule | Module 08, rule 7 of the plan | Every rule of modules 21 to 23 on principals and members is built this way |
 
 ## Proposed decisions
@@ -68,6 +79,8 @@ alternative is what was considered and not taken.
 | D28 | Sharing is built from a role, a grant, a delegation, an invitation, and the `sender` role, and products hold the rest | Offers, inboxes, and room allocation as services of the server | Each of those is state with an owner and a label, which is what a space is for. The engine then names no product | SHARE-1 to SHARE-19 |
 | D29 | A save's condition on the lineage's revision, separate from the claim about the plan's hash | One check, on the hash of the plan the space runs | Two editors who change only comments produce equal plans, so a hash does not see the second one overwrite the first | LIFE-63 to LIFE-66 |
 | D31 | The transition carries a principal as the identifier of its bound ML-DSA-65 key, gives a carried profile a new key, and makes carried spaces as an ordinary client | The engine holds bindings and accepts the bound form. Or a host operation writes carried spaces and their members | D30 rules out the first, and D19 the second. A principal with no binding, and a home space, are left behind | LIFE-76, LIFE-77 |
+| D35 | The mount stays a Deno program using the TypeScript row client | Port the mount to the Rust client | The mount can use the same client as the shell. No ruling covers the mount. | [Module 24](24-surfaces.md), [launch path](../../plans/compiled-row-runtime/launch-path.md#deno-when-the-harness-and-the-mount-run) |
+| D36 | One connection carries several sessions, each with its own proof and one principal | Open a separate connection for every principal | A person and their profiles can share a connection while each keeps its own authority, subscriptions and lifetime. | CONN-24, IDENT-12 |
 | D41 | A grant carries by the identifier it names or by a succession statement. A release statement is one, and a follow names the publisher for its owners' own statements only | Every statement by hash carries to any plan the space installs for the lineage. Or none carries, and each is issued again | The first lets a follow speak for a third principal who endorsed one plan. The second strands every endorsement at each release, which the owner ruled out | FOLLOW-36 to FOLLOW-38, LABEL-97 |
 | D44 | The newest row of each group is written with forms the language has, a `Set` of the field's values and a sorted `filter` inside a `map`, and the engine answers a window of it by walking the order's index | A grouping method on a collection. Or a collection of groups that a handler keeps current | A method is a name the language adds, for a result the existing forms already state. A collection a handler keeps is derived data written by a handler, which LANG-51 rules out, and it costs a write at every event where the walk costs none | LANG-127, LANG-128, VIEW-88, VIEW-89 |
 | D45 | A bulk write is ordinary events that each carry many rows, with a handler's fuel growing with the bytes its event carries | An import path beside the sequencer. Or one event sent in parts | A second path has its own checks, and replay would have to read two logs. An event in parts is state the server holds for a sender between messages. The cost is that one large event holds the space's writer for the time of its commit | CALL-30, CORE-111, STORE-83, SERVER-57 |
@@ -163,7 +176,7 @@ built as proposed and marked.
 | --- | --- | --- | --- |
 | Outcomes | The parts of an outcome under separate labels. What the sender of an undisclosed outcome learns. An outcome delivered after access changed | CALL-15, CALL-16, CALL-21 | None |
 | Metadata | Who may read an interface. Listings as row-set reads. A name readable by every reader. One result for everything not found | READ-6, READ-15, READ-16, ADDR-15, ADDR-17, SPACE-23 | None |
-| Members | A principal's role where `everyone` has an entry. Several owners, the last owner, no owner by configuration. Adding a member as a release. Removing a member. Who reads the member list. The members of a home space. Evidence for a verb with no template | SPACE-11 to SPACE-18, SPACE-25 | None |
+| Members | A principal's role where `everyone` has an entry. Several owners, the last owner, no owner by configuration. Adding a member as a release. Removing a member. The members of a home space. Evidence for a verb with no template | SPACE-11 to SPACE-18, SPACE-25 | None |
 | Sending without reading | A role that admits a write without a read, and the label of what it writes | SPACE-10, SHARE-14 to SHARE-16 | `sender_role` |
 | Delegation | The acting principal of a device's session. A profile that acts as itself. The acting principal, integrity, and access of an agent's session. A bound a session states for itself. When a revoked delegation stops | IDENT-9 to IDENT-21 | None |
 | Invitations | An invitation addressed to a principal. What a preview shows | SHARE-3, SHARE-9, SHARE-11 | None |

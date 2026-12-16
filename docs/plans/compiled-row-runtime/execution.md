@@ -123,6 +123,9 @@ of the specification is named neither by a work package nor here.
 
 | Test | Written in |
 | --- | --- |
+| T-READ-9 | C.6 for the description and M8.6 for the trusted gesture |
+| T-EFFECT-18 | M9.6 for proposals and M8.6 for signed decisions |
+| T-EFFECT-19 | M9.3 for the local connector and M9.6 for the worker verbs |
 | T-VERIFY-1 | M1.3 for the string comparison, with M1.9 for the two builds. M3.1 for the branch label and the batch. M4.1 for the capped window and the missing input. M10.1 for the mirror. |
 | T-VERIFY-2 | M1.5, and M7.7 for the checks it adds |
 | T-VERIFY-3 | M1.4 |
@@ -142,7 +145,15 @@ of the specification is named neither by a work package nor here.
 | T-LANG-26 | The language lane's L.11 for the compile errors, the contracts lane's C.8 for the `me` view, and M8.2 for the view in a browser |
 | T-SHARE-13 | The contracts lane's C.10 |
 | T-SHARE-14 | The contracts lane's C.17 for the run and the room's protocols, and M8.6 for the shell's surface |
+| T-SPACE-13 | The contracts lane's C.8 for the view and its refusals, the language lane's L.7 for plain evaluation, and M8.2 for the roster in a browser |
 | T-CLIENT-27 | M8.6 |
+| T-LANG-28 | The language lane's L.11 for the compile errors and L.7 for plain evaluation, M7.4 and M7.5 for the lowering, and M8.12 in a browser |
+| T-LABEL-41 | M8.12 |
+| T-LANG-30 | The language lane's L.11 for the compile errors and L.7 for plain evaluation, and M7.3 and M7.4 for the lowering |
+| T-VIEW-27 | M9.4, with the rule that runs as its writer |
+| T-EFFECT-21 | M9.4 for the issue, M9.6 for the request, and H.13 for the worker |
+| T-LANG-29 | The language lane's L.11 for the compile errors and L.8 for the flow check, M7.5 for the guest node, and M8.13 |
+| T-PLAN-26 | M7.10 for files in a bundle, and M7.7 for the verifier |
 | T-EFFECT-20 | M9.3, with the blob connector's upload, receipt, and fetch |
 | T-LABEL-40 | M9.3 |
 | T-CLIENT-26 | M8.3 for the controls, after M9.3 |

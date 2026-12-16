@@ -99,6 +99,10 @@ named features.
   that the two sides compare to decide compatibility. The fixed header of a
   frame and the name of the transport's subprotocol identify the encoding of
   CONN-2. They are the same for every feature and are not such a number.
+  The optional `lock-edits` feature allows a client to confirm declaration
+  renames and retirements on a source save or preview in lock update mode.
+  The client checks the offers in `welcome` before sending those decisions,
+  including on replay.
 - **CONN-6.** Every message is preceded by its kind and its length, and
   ends with a list of fields that each carry a tag and a length. A
   decoder skips a kind and a field it does not know. A sender does not
@@ -142,14 +146,19 @@ after `open`, and the server reads them only after it has sent `welcome`.
   from an engine client, the plan formats and execution profiles its core
   runs. It may carry a name and a build of the client, which the server
   records for diagnosis and which decide nothing.
+  The server advertises `acts-for-write-bound` in its description,
+  challenge and the optional offers field of `welcome` (tag 9). A
+  client can require it in `open` to ensure the server applies
+  [IDENT-26](22-identity-and-delegation.md#acting-for-a-principal).
 - **CONN-9.** `welcome` carries the session's principal, the session's
   expiry, a nonce for renewal, the retry window
   ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again)), the
   limits the server applies to the session (the largest message, the
   largest event and the largest value of
   [CALL-30](20-invocation-and-outcomes.md#what-an-outcome-holds), the
-  largest window, and the rates of
-  [SERVER-24](11-server-host.md#the-sequencers-queue)), a keyed token for
+  largest window, the rates of
+  [SERVER-24](11-server-host.md#the-sequencers-queue), and the bounds on
+  presence of [SERVER-59](11-server-host.md#presence)), a keyed token for
   requests outside the socket (CONN-13), and a signature by the
   deployment's key over the client's nonce and the session's principal.
   A client that holds the deployment's identity verifies the signature
@@ -294,6 +303,12 @@ struct Welcome {
   replaces it, so a tab that began on a build can load the rest of it. A
   host that embeds the shell can fetch a manifest, verify each file, and
   serve the build itself.
+- **CONN-25.** A navigation to any route of the shell, including a direct
+  link or a reload, returns the page of a build the signed server
+  description lists. The page loads its scripts, worker and WebAssembly
+  core from the digest-addressed locations in that build's manifest
+  (CONN-20). Publishing another build during the load cannot mix the two.
+  A request for a missing asset or service endpoint returns an error.
 - **CONN-21.** An engine client told `update-required`, or `closing` with
   `features`, loads the newest build the description lists. Before it
   replaces itself it writes its unsettled events to storage that the new
@@ -379,11 +394,13 @@ struct Welcome {
   execution profile of a space's plan is sent no plan of it and receives
   `closing` with `features`. A row client subscribes to the same view and
   receives rows.
-- **T-CONN-9. An upgrade under an open tab.** A tab loads part of a
-  build. The deployment is upgraded to a new build. The tab loads every
-  remaining file of its own build, each with the digest its manifest
-  states. A second host serves the build from the manifest with no file
-  from the deployment.
+- **T-CONN-9. An upgrade under an open tab.** Navigate directly to the
+  shell's root, instance, join and embedded routes. Check the returned
+  page against a listed build and each file request against its manifest
+  (CONN-25). A tab loads part of a build. The deployment is upgraded to
+  a new build. The tab loads every remaining file of its own build, each
+  with the digest its manifest states. A second host serves the build
+  from the manifest with no file from the deployment.
 - **T-CONN-10. Unsettled events across a reload.** A client with three
   unsettled events is told `update-required`. After it loads the new
   build, the three events are sent with their identifiers and settle
@@ -397,11 +414,17 @@ struct Welcome {
   check, `challenge`, `welcome`, and every `refused` are compared between
   two deployments that differ only in the spaces they hold: they are
   equal apart from nonces, times, and signatures.
-- **T-CONN-13. One form.** The server's binary is started with the
-  configuration its documentation gives. A principal the configuration does
-  not name opens a session, is refused `create` where the configuration
-  bounds it, redeems an invitation, and reads a space that grants `everyone`
-  a role. The binary does not start without its signing key. The list of
+- **T-CONN-13. One form.** Start `cf serve` with the documented
+  configuration. For each setting in
+  [SERVER-42](11-server-host.md#configuration-deployment-and-backup),
+  set its environment override to a different value and check that only
+  the selected setting changes. Check the served browser files, permitted
+  development origins, manifest reload, authority behind a proxy, offered
+  and required features, and creation limits. Repeat the feature check
+  after reload. A principal the configuration does not name opens a
+  session, is refused `create` where the configuration bounds it, redeems
+  an invitation, and reads a space that grants `everyone` a role. The
+  binary does not start without its signing key. The list of
   configuration keys holds none that names an owner, a member, a space, a
   plan, or a root instance, and no route of the operator's changes a member
   relation, a delegation, a revocation, or a row.
@@ -416,6 +439,10 @@ struct Welcome {
   configured bound is refused. In two worlds that differ only in whether the
   two sessions share a connection, every frame, row, and outcome sent to any
   other principal is equal bytes.
+- **T-CONN-15. Independent Rust client.** Resolve the native client and
+  the shared wire protocol on their own. Neither depends directly or
+  transitively on the server, executor, compiler or SQLite. The command
+  line links source preparation separately.
 
 ## Interfaces to other modules
 

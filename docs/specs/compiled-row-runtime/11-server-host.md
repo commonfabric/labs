@@ -8,8 +8,9 @@ counted. Review it with knowledge of the server and its deployment.
 
 ## Scope
 
-The server host is its own Rust process (D15), the `server` crate of
-`runtime/core/`. It carries bytes and decides scheduling. It holds no
+The server host runs in its own Rust process (D15). The `serve` entry
+point of `cf` starts the host in `runtime/core/server/` (D35).
+It carries bytes and decides scheduling. It holds no
 meaning: it parses no row, evaluates no function, and makes no label
 decision. The compiler it runs is a function of bytes (PLAN-90), and the
 host reads nothing of a compile's result beyond its envelope (SERVER-54).
@@ -169,6 +170,44 @@ no second way to write.
   messages are rows written in the commit that caused them. After a restart
   the server reads them back before it admits anything new for the space.
 
+### Presence
+
+- **SERVER-58.** The server host holds rooms
+  ([CLIENT-94](09-client-and-rendering.md#presence)) in memory, outside the
+  core, outside every space's queue, and outside the store (DATA-96). For each
+  room it holds the latest value of each entry and nothing earlier. It asks
+  the core which rooms a subscription reads, and whether the session may read
+  each, when the subscription is made, when its window moves, and when the
+  space's policy position or grant position advances (CLIENT-21). It asks the
+  core once, for each label and field, whether a published value's label flows
+  to the field's (LABEL-5), and in the same way whether a session's principal
+  may write the field. It decides nothing about a label or a requirement
+  itself. It removes a session's entries when the session unsubscribes, when
+  the session ends, and when its connection ends, which is when the transport
+  reports a close or its own keepalive fails. Presence adds no timer to that.
+  A room belongs to the space that holds its field and is held by that space's
+  server, and no server relays a room to another. A room with no session is
+  dropped. A process that restarts holds no room, and each client publishes
+  again when it reconnects
+  ([CONN-15](17-connection-and-compatibility.md#keeping-a-session)). A parked
+  space has no subscription (SERVER-30), and so no room.
+- **SERVER-59.** Presence is bounded so that it slows no stored write and no
+  `frame`. The deployment's configuration sets, and `welcome` states, the
+  largest presence value, the publications a session may send to one room each
+  second, the entries a room holds, and the entries the sessions of one
+  principal hold in one room. A publication over the rate is dropped, and the
+  next one within the rate carries the latest value. A publication that would
+  add an entry over a bound is not relayed, and the server tells that session
+  so in a `presence` message. For each receiving session and room the host
+  keeps the set of entries that changed since it last sent, and no queue of
+  changes. It sends that set no more often than the configured interval, after
+  every `frame` that is waiting for the connection, and only when the
+  connection can take it. A receiver that reads slowly is therefore sent fewer
+  `presence` messages, each with the latest values and every removal, and is
+  never disconnected for presence it did not read. What the host holds for a
+  receiver is bounded by the entries of its rooms. The relay runs on no space
+  worker and takes no lock that a commit takes.
+
 ### Compiling
 
 The server compiles the bundles that sessions send it. The compiler is not
@@ -184,8 +223,10 @@ what the server's own process relies on.
   in-process mode is for a server whose one operator writes every bundle
   it compiles, and for tests.
 - **SERVER-51.** Both modes run the same compiler on the same bytes and
-  return the same bytes (PLAN-3). The child process is the `compiler`
-  crate's program. It reads the bundle and the options from its standard
+  return the same bytes (PLAN-3). For an isolated compile, the server
+  starts the executable returned by `std::env::current_exe()` at its hidden
+  `compile-worker` entry point. This keeps both entry points on one build
+  of `cf`. The child reads the bundle and options from its standard
   input and writes the result to its standard output, each in the encoding
   the `abi` crate defines. It is started with an empty environment and
   with no open file or socket apart from those two, and on the platforms
@@ -319,8 +360,26 @@ relies on are taken outside the code they measure:
   budget, the idle time before parking, the batch caps, the queue bounds,
   the rates per principal, the tick period, the lease lengths, the compile
   mode, the number of compile workers, the bound of the compile queue, and
-  the limits and the deadline of a compile. An
-  experimental setting is registered in
+  the limits and the deadline of a compile. The launch settings include
+  the following. An environment value replaces the file value for that
+  setting. A field override applies after the override of its containing
+  object, including on a feature reload.
+
+  | Setting | Environment override | Meaning |
+  | --- | --- | --- |
+  | `listen`, `data_dir` | `CF_LISTEN`, `CF_DATA_DIR` | Listener (default `127.0.0.1:8090`) and private deployment directory |
+  | `signing_seed_file`, `server` | `CF_SIGNING_SEED_FILE`, `CF_SERVER_DID` | Path to the required signing seed and optional check on its DID |
+  | `static_dir` | `CF_STATIC_DIR` | Browser files, by default the deployment's `public` directory |
+  | `dev_origins`, `dev_reload` | `CF_DEV_ORIGINS`, `CF_DEV_RELOAD` | Additional origins for a loopback listener (default empty) and manifest reload (default off) |
+  | `authority` | `CF_AUTHORITY` | Public authority when a proxy terminates TLS, otherwise the authority clients reach directly |
+  | `features`, `features.offers`, `features.requires` | `CF_FEATURES`, `CF_OFFERS`, `CF_REQUIRES` | Feature policy and the two lists in the signed description |
+  | `creation`, `creation_file` | `CF_CREATION`, `CF_CREATION_FILE` | Inline creation policy or, if absent, its file (default `creation.json` under the data directory). It bounds creation without granting membership. |
+
+  Lists and objects use JSON. Session limits, lifetimes, rates and compile
+  settings use `CF_` followed by the uppercase setting path with dots
+  replaced by underscores, such as `CF_MAX_SESSIONS`,
+  `CF_COMPILE_MODE` and `CF_COMPILE_LIMITS_MAX_MODULES`.
+  An experimental setting is registered in
   [the registry of experimental options](../../development/EXPERIMENTAL_OPTIONS.md).
 - **SERVER-43.** On disk the server keeps the directory and one database
   file per space. A space is served by one server process at a time.
@@ -454,6 +513,20 @@ relies on are taken outside the code they measure:
 - **T-SERVER-15. Kill.** The process is killed at random moments under load.
   After each restart every acknowledged event is present, no event is half
   applied, and no ingress identifier is reused.
+- **T-SERVER-17. Presence under load.** Two hundred sessions in one room each
+  publish thirty times a second while another session commits events. The
+  commit latency and the time to a `frame` equal, within the error of the
+  measurement, those of a run with no presence. One receiver stops reading for
+  ten seconds: it is not disconnected, the memory the host holds for it does
+  not grow, and when it reads again it is sent one message with the latest
+  value of each entry and each removal. A session over the rate has its excess
+  dropped and its latest value relayed. An entry over a room's bound is not
+  relayed, and its session is told. Stopping a client's process without
+  closing its connection removes its entries for the others when the
+  transport's keepalive fails. No byte of a presence value is in the
+  space's file, in its batch log, or in a backup taken during the run. After
+  the server restarts, the clients reconnect and the room fills again with
+  no event.
 - **T-SERVER-16. Compiling.** One bundle compiled in the isolated mode and
   in the in-process mode gives the same bytes. A build of the compiler
   that opens a file, opens a socket, reads an environment variable,
@@ -491,10 +564,9 @@ relies on are taken outside the code they measure:
 
 ## Open questions
 
-- **The server as a new process.** D15 is proposed. It gives up the existing
-  server's transport, connectors, and test harness, which have to be rebuilt
-  or reached another way. Which existing endpoints the new process must
-  serve at its first release is not listed.
+- **Endpoints at first release.** D15 is ruled. The server runs in its own
+  process and reaches services outside spaces through connectors. Which
+  existing endpoints must that process serve at first release?
 - **Pipelining batches.** SERVER-3 lets one batch of a space sync at a time.
   Running the next batch on the sequenced state while the previous one syncs
   would raise throughput. Nothing may read that sequenced state before it

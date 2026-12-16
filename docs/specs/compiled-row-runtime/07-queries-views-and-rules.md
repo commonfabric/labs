@@ -547,8 +547,10 @@ the positions it was computed at, and writes do not touch it.
   its registered key ranges from its recorded positions. That index is
   ordered by relation, index, label class, key, and position, so the view
   finds the changes in its own ranges by seeks, and its work is proportional
-  to those changes and not to the commits made since. Changes in the same
-  relation outside its ranges are not read.
+  to those changes and not to the commits made since. For large keys
+  (STORE-76), a seek includes the shared prefix at each range boundary and
+  compares the full values from `blobs` within that prefix. Changes outside
+  the seek in the same relation are skipped.
 - **VIEW-59.** When the change index does not reach back to the view's
   position, the view becomes cold and is read from the index.
 
@@ -659,6 +661,23 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   grant positions. A rule whose principal lost access does not fire, and the
   refusal is recorded. Whether a rule is halted is the result of this check
   and is not a stored status that can disagree with it.
+- **VIEW-90.** A rule states the principal it runs as in one of two ways: a
+  principal, or _its writer_. A firing of a rule that runs as its writer has
+  the acting principal of the event whose commit caused it. Where that event
+  was itself a firing or a response, the firing has the principal that event
+  had. The record that fixes the principal (LABEL-99) is the causing event's
+  own record, beside which the firing is written (VIEW-65), so no party
+  chooses it afterwards. A firing of a user-scope issue
+  ([EFFECT-61](10-effects-and-agents.md)) has the principal of the user it
+  fires for: the one whose commit caused it, or the one whose session's read
+  caused it, in which case the firing is recorded with that session's
+  principal as an event of that session is. The check of VIEW-67 is made for
+  that principal when the firing runs: a writer whose access ended between the
+  write and the firing causes a refusal, which is recorded. Where the causing
+  event came from a session with an `acts-for` link, the firing is bound by
+  that chain as the event was (IDENT-14) and records the same delegate
+  (IDENT-16). A rule runs as its writer only where the plan marks it as the
+  rule of an issue (PLAN-105).
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
@@ -861,6 +880,23 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   drops the row under `skip`, and over a pending field is pending. A
   pending result writes nothing to the store. A reason whose label the
   viewer may not read arrives as refused with no message.
+- **T-VIEW-27. A rule that runs as its writer.** A pattern issues an event
+  once for each row of a list, and the verb writes a field of the user scope.
+  Two people each add a row, with no subscription open: each event has its
+  writer as its acting principal, and each person's partition holds one value.
+  Fifty rows added in one event send fifty events, and one batch of fifty
+  events does the same. A crash between a commit and its firing, and a replay
+  of the log, each leave one event for each row. A change of the event under
+  the same key sends nothing, a change of the key sends one, and a row removed
+  and brought back by an undo sends none. A person whose role is revoked after
+  their write and before the firing causes a refusal that is recorded and no
+  write. A row added through a session with an `acts-for` link gives an event
+  that records the delegate and is refused a verb the delegation does not
+  cover. A firing carries no evidence of a gesture, and a verb that requires
+  it refuses the event. A user-scope issue sends nothing for a person who has
+  neither written nor read. It sends one event for a person on their first
+  read, as that person, and none on their second read or on another person's
+  read or write. Each person's marker is in that person's partition.
 - **T-VIEW-25. Concatenation.** `older.concat(latest)` and
   `[...older, ...latest]`, where the two inputs are a window of the first
   replies of a thread and a window of its last 100, give under the engine

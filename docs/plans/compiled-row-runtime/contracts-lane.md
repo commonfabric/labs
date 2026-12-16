@@ -64,7 +64,7 @@ same time.
 | C.9 Identity and delegation | C.8 | Statements, chains, revocation |
 | C.10 Invitations and senders | C.9, M8 for evidence | Invitations, redemption, the `sender` role |
 | C.11 Administration | M7, C.8, and M11.3 for branches | Revisions, conditions, lineages, instances, branches |
-| C.12 The command line | C.5 to C.7, then each of C.8 to C.11 for its commands, and [M11.9](m11-lifecycle-and-rewrite.md) for the commands of FOLLOW-53 | A client library and the `cf-row` binary, both in Rust |
+| C.12 The command line | C.5 to C.7, then each of C.8 to C.11 for its commands, and [M11.9](m11-lifecycle-and-rewrite.md) for the commands of FOLLOW-53 | A client library and the `cf` binary, both in Rust |
 | C.13 The inspector and the mount | M2 for the inspector, C.6 and C.7 for the mount | `runtime/state-inspector/`, `runtime/fuse/` |
 | C.14 Across servers | M10, C.8, C.9 | The two-server cases |
 | C.15 The shell | M8, C.3, C.9, C.10 | Device keys, the join page, reload |
@@ -228,7 +228,7 @@ same time.
   [M8](m8-client.md) supplies for the shell: T-SPACE-7 is written here
   and passes then. The evidence of SPACE-25 needs no template and is
   built here.
-- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12.
+- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12, T-SPACE-13.
 
 ### C.9 Identity and delegation
 
@@ -280,7 +280,7 @@ same time.
 
 ### C.12 The command line
 
-- [ ] **Goal.** `cf-row` is a binary in Rust and a row client. It has the
+- [ ] **Goal.** `cf` is a binary in Rust and a row client. It has the
       commands of LIFE-53, LIFE-75, and FOLLOW-53, prints canonical
       addresses,
       journals an event before it sends it, and exits with a status per
@@ -291,12 +291,10 @@ same time.
 - **Read first.** Surfaces: "The command line". Invocation and outcomes:
   "Four callers".
 - **Files owned.** `runtime/core/client/` for the library and
-  `runtime/core/cf-row/` for the binary.
+  `runtime/core/cf/` for the binary.
 - **Rules.** The library uses the codec, the address reader, and the
   identity library of C.0 and C.4 and holds no second copy of any of
-  them. The binary shares no code with `runtime/cli/`, which serves
-  today's runtime until [M12.5](m12-cutover.md) removes it. From then
-  `cf-row` is installed as `cf`. The agent harness, the mount, and the
+  them. The agent harness, the mount, and the
   shell keep the TypeScript row client, and the vectors of C.1 and the
   kit of C.18 hold the two clients to one behavior. The package starts
   with resolve, describe, read, and call, and adds a command when the
@@ -345,16 +343,19 @@ same time.
 
 ### C.16 The agent harness
 
-- [ ] **Goal.** The harness is a row client with a principal of its own.
-      It acts for a person under a delegation, states its bound on reads
-      when it opens a session, builds its tools from `described`, and
-      derives each call's identifier.
+- [ ] **Goal.** The harness's ordinary run opens a row session when
+      `--fabric-space` names a row address. It verifies the required
+      deployment DID, signs with its own key, acts for the person under
+      a delegation and states its bound on reads. The model loop builds
+      its tools from `described` and derives each call's identifier.
 - **Read first.** Surfaces: "The agent harness". Effects and agents:
   "The agent harness", "Tools". Identity and delegation: "Acting for a
   principal".
 - **Files owned.** `runtime/cf-harness/`.
-- **Tests.** The harness cases of T-IDENT-4, T-IDENT-5, and T-CALL-4,
-  run through the harness.
+- **Tests.** The package's `deno task test` runs `src/row-adapter/`,
+  including the ordinary run on a signed deployment. Exercise the harness
+  cases of T-IDENT-4, T-IDENT-5 and T-CALL-4 through the harness. Check
+  that an absent or mismatched deployment fails before any model call.
 
 ### C.17 The home pattern and the shipped protocols
 
@@ -426,7 +427,7 @@ same time.
   patterns". Spaces and membership: SPACE-25.
 - **Files owned.** The test functions in the authoring package, their
   lowering to a test plan in the pattern compiler, and the runner, which
-  is a crate that `cf-row` links.
+  is a crate that `cf` links.
 - **Rules.** The runner adds nothing to the server: no message, route,
   or configuration key. It links the server's crates and no JavaScript
   engine. It uses `save` and `instantiate` of C.11 and no branch, so it

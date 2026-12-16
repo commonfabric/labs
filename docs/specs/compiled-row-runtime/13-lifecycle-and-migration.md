@@ -196,9 +196,9 @@ that space's queue.
   names the plan hash its events ran under, so a replay of the log runs each
   event under the plan it had.
 - **LIFE-14.** A client's pending event that arrives after the cutover is
-  matched to its verb by identifier. It runs under the new plan if the
-  verb's argument contract still accepts it, and is otherwise refused with
-  an outcome that tells the client to load the new plan.
+  matched to its handler by identifier. It runs under the new plan if the
+  handler is still exported or bound and its argument contract still accepts
+  the event. Otherwise the refusal tells the client to load the new plan.
 - **LIFE-15.** All instances of a pattern in a space run one version of its
   plan. An upgrade is one event and moves them together. No instance names
   a plan of its own, and none is upgraded or held back alone, so a space
@@ -441,8 +441,19 @@ and a case that shows it:
   and report each rejected construct; run the census; save a pattern's
   bundle to a space; fetch the bundle of a plan a space holds; rehearse the
   transition on copies and print its report; rehearse a plan upgrade and
-  report its changes; run a pattern's tests (LIFE-78 to LIFE-82). Each is
-  described in a live document.
+  report its changes; run a pattern's tests (LIFE-78 to LIFE-82). A live
+  document describes each command, including the following launch commands.
+
+  - `cf init` provisions the deployment seed, configuration and creation
+    policy once, before the server starts.
+  - `cf serve` starts that deployment. It refuses to start without its
+    signing key and creates no home (CONN-23, SERVER-56).
+  - `cf dev` starts a loopback deployment, sets up the developer's key
+    and home if needed, and prints the address and key path. The checkout
+    wrapper `bin/cf dev` builds stale inputs before launch (D43).
+  - `cf home setup ENTRY` acts as the person on a session. It compiles
+    the entry to identify the lineage, creates the home with that lineage
+    in its genesis, saves the bundle and instantiates the root.
 
 ### Pattern tests
 
@@ -466,6 +477,7 @@ and a case that shows it:
   | Expect | Reads an exported view or query and states a predicate over its rows |
   | Activate | Finds a control in the rendered view, sets the fields the step names, and activates it (LIFE-81) |
   | Wait | Moves the clock forward by a stated time |
+  | Leave | Ends the principal's session, which removes its entries from every room (LIFE-85) |
 
   The event of a send, the values of an activation, and each predicate
   are pure functions in the pattern language over what the step's
@@ -518,6 +530,24 @@ and a case that shows it:
   principals and every random value, and two runs with one seed write the
   same batch log. An option writes each test's store to a directory and
   prints the path, and the inspector opens the files there (LIFE-50).
+- **LIFE-85.** The runner holds rooms as the server host does
+  ([SERVER-58](11-server-host.md#presence)) and runs the client's part of
+  presence for each principal, each of which has one session. A handler that
+  writes only presence and session-scope fields runs for that session and is
+  published. An expectation over a view that reads `present` is evaluated as
+  that principal's client evaluates the view's last stage. The runner applies
+  the label check of LABEL-106 and no bound of time or rate. A test that needs
+  two sessions of one person is a test in a browser.
+- **LIFE-86.** A pattern test runs no guest's code, because the runner has no
+  browser (LIFE-80). A step acts as the guest instead. The runner evaluates
+  the guest node for the step's principal as a host does: it holds the frame's
+  label, which grows with each thing the test's expectations and sends are
+  given, it checks a send against the contract's event type, and it sends the
+  event with the frame's label and with no evidence of a gesture (CLIENT-75,
+  CLIENT-76). An expectation reads an input, a room's entries, `self`, or
+  `participants` as the guest would be given them. A guest's own code is
+  tested with the host for tests that the authoring package ships
+  (CLIENT-106).
 - **LIFE-83.** A test file is written with these functions of the
   authoring package and no others:
 
@@ -530,6 +560,8 @@ and a case that shows it:
   | `p.fills(control, value)`, `p.presses(control)` | An activation: the first sets a field as typing does, and the second activates a control |
   | `p.lacks(control)` | That the principal is shown no such control |
   | `wait(duration)` | A wait |
+  | `p.leaves()` | A leave. A later step of the principal opens a new session |
+  | `guest(name)` | A guest frame in the rendered view, by its accessible name. `p.sends(guest(name).verbs.add, event)` sends as the guest does, and `p.sees(guest(name).inputs.items, expected)` states what it is given (LIFE-86) |
   | `button(name)`, `field(name)`, `control(role, name)` | A control by its role and accessible name, in the rendered view of the instance the test applied, or of the instance given as a last argument |
 
   An expected row states the fields it compares, and its other fields are
@@ -620,10 +652,17 @@ an outcome, a retry key, and a place in the batch log
   | View | Rows |
   | --- | --- |
   | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62) |
-  | `instances` | Each instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, and the position it was made at |
+  | `instances` | Each visible instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, its creation position, whether it is the root, and the optional delegate (LIFE-84) |
   | `branches` | Each branch: its identifier, the position it was made from, and the principal that made it |
   | `history` | Each durable position within the retention of the batch log, with the time of its batch and nothing else |
 
+- **LIFE-84.** An instance retains the acting principal as its creator
+  (IDENT-13). Creation through an `acts-for` link also records the
+  delegate of IDENT-16. For a chain that only represents a principal,
+  creation records the signing principal. Direct creation has no
+  delegate. The creator can read the optional principal as field 7
+  of `~space/instances` after a restart. Other owners cannot learn
+  a profile's controlling key from this field (IDENT-12).
 - **LIFE-69.** The space instance exports these verbs:
 
   | Verb | Arguments | Admitted from | Effect |
@@ -673,8 +712,10 @@ an outcome, a retry key, and a place in the batch log
   that the operator's backup produced
   ([SERVER-46](11-server-host.md#configuration-deployment-and-backup)).
   The server serves no route that returns a space's file or its tables.
-- **LIFE-75.** Beside the commands of LIFE-53, the command line has one
-  command for each message and each verb of the space instance that a person
+- **LIFE-75.** Of the launch commands in LIFE-53, `init`, `serve` and `dev`
+  manage the host. `home setup` composes ordinary client operations with
+  the person's authority. The command line also has one command for
+  each message and each verb of the space instance that a person
   or an agent uses: resolve, describe, read, follow, call, find an outcome,
   create a space, list and change members, issue, withdraw, and redeem an
   invitation, issue, list, and revoke a delegation, bind and release a name,
@@ -685,8 +726,9 @@ an outcome, a retry key, and a place in the batch log
   program reads, and exits with a status that tells a committed outcome, a
   refusal by class, an undisclosed outcome, and an unsettled event apart.
   `save` and its `check` take the path of a pattern's entry file and build
-  the bundle from the files that entry imports, and `check` prints each
-  diagnostic of the compile.
+  the bundle from the files that entry imports and the files its guest
+  declarations name (PLAN-104), and `check` prints each diagnostic of the
+  compile and what each guest is given.
 
 ## Failure modes this design rules out
 
@@ -750,7 +792,7 @@ an outcome, a retry key, and a place in the batch log
   keeps its state, a new site reads defaults, a consumer bound to an
   unchanged export still reads, a consumer bound to an incompatibly changed
   export caused the upgrade to be refused, a pending event for a changed
-  verb is refused with the stated outcome, and a replay of the log runs old
+  handler is refused with the stated outcome, and a replay of the log runs old
   events under the old plan. With three instances of the pattern in the
   space, all three run the new plan after the one upgrade event, and no
   command upgrades one of them alone (LIFE-15).
@@ -915,6 +957,9 @@ an outcome, a retry key, and a place in the batch log
   no real time passes. A test file with a verb's name misspelled does not
   compile, and nothing runs. Two runs with one seed write the same batch
   log. With the option that keeps the store, the inspector opens it.
+- **T-LIFE-25. Who created an instance.** Create directly and through
+  an agent of the same owner. After restarting, read `~space/instances`.
+  Both rows name the owner and only the second names the agent.
 
 ## Interfaces to other modules
 

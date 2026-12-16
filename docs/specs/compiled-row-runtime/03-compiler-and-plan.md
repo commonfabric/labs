@@ -82,7 +82,9 @@ modules declare, and a list of diagnostics.
   that compiles files reads them into a bundle first.
 - **PLAN-91.** A _bundle_ is what one compile reads: the source modules,
   each named by a _specifier_ and held as the bytes of its text, the
-  specifier of the entry module, and the lock. A specifier is a path
+  files that guest declarations name (PLAN-104), each named by a
+  specifier and held as its bytes, the specifier of the entry module, and
+  the lock. A specifier is a path
   relative to the bundle's root, with `/` between its segments and no
   segment that is `.` or `..`. The bundle holds every module the entry
   module reaches through imports, apart from the authoring module, and no
@@ -90,11 +92,12 @@ modules declare, and a list of diagnostics.
   authoring module, and to nothing else.
 - **PLAN-92.** A bundle has one canonical encoding, specified with the `ir`
   crate: the specifier of each module with the SHA-256 hash of the module's
-  bytes, sorted by the bytes of the specifiers, then the entry's specifier,
-  then the hash of the lock's bytes. A bundle's identity is the SHA-256
-  hash of that encoding. No byte of a module is changed when it enters a
-  bundle, so two texts that differ in a line ending or in a comment are
-  two modules.
+  bytes, sorted by the bytes of the specifiers, then the files in the
+  same form, a list that is empty where the bundle has none, then the
+  entry's specifier, then the hash of the lock's bytes. A bundle's
+  identity is the SHA-256 hash of that encoding. No byte of a module or
+  of a file is changed when it enters a bundle, so two texts that differ
+  in a line ending or in a comment are two modules.
 - **PLAN-93.** A third-party crate does two jobs in the compiler: it turns
   a module's text into a syntax tree, and it resolves lexical scopes. The
   types, the check, the lowering, and every rule of the language are the
@@ -103,7 +106,8 @@ modules declare, and a list of diagnostics.
   version changes when the pin does.
 - **PLAN-94.** Every size in a bundle is checked against a stated limit
   before the compiler allocates for it or parses it: the bytes of a module,
-  the bytes of the bundle, the number of modules, and the depth of nesting
+  the bytes of a file, the bytes of the bundle, the number of modules and
+  of files, and the depth of nesting
   in a module, which a scan of the module's tokens finds before the parser
   runs. The compiler counts its own work against a stated budget. A bundle
   over a limit, and a compile over its budget, end in an error of the
@@ -196,7 +200,7 @@ struct Plan {
 | Constants | Regular expressions and large constant values, each once. A function names one by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation |
 | Functions | Bodies in the function representation | The reference interpreter, the executor |
 | Handlers | For each handler: its function, its event and result types, its state, field by field, as a field, a collection, or an input of the instance, or as open (PLAN-98), whether it is an exported verb, whether it is bound (PLAN-97), and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
-| Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, and its budget | The rule engine |
+| Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or its writer (VIEW-90), and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
 | Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
 | Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
@@ -525,12 +529,15 @@ The instructions, by group:
 | Pattern references | `pattern.ref(use)` gives a reference to a plan the plan names. `pattern.bind(ref, bindings)` gives one with more inputs bound, and faults on an input already bound. `instance.create_ref(site, ref, bindings)` makes an instance of the plan a reference names (PLAN-88). `label.meets(value, requirement)` tests the integrity a value carries (LANG-91). `reason.of(input)` gives a guarded input's reason (VIEW-81). |
 | Events and effects | `send(handler, event)`, `enqueue(effect, request)`, and `send.member(instance, verb, event)`, which sends an event to a verb of an interface for an instance held by reference, checked against the verb's event type (LANG-85), and `send.verb(ref, event)`, which sends one through a verb reference (DATA-79). `verb.bind(handler, bindings)` gives a verb reference to a handler of the plan, and `verb.member(instance, verb)` gives one to a verb of an interface for an instance held by reference (PLAN-98). |
 | Context | `ctx.principal`, `ctx.time`, `ctx.random`, `ctx.owner`, in a handler only |
-| Control | `block`, `if`, `switch`, `loop`, `br`, `br_if`, `return`, `fault(reason)`, `local.get`, `local.set`, `call(function, args)` |
+| Control | `block`, `if`, `switch`, `loop`, `br`, `br_if`, `return`, `fault(reason)`, `invalid_value`, `local.get`, `local.set`, `call(function, args)` |
 
 - **PLAN-39.** `fault(reason)` ends the run with the fault "failed
   assertion", which is one of the fixed faults that
   [Core execution](04-core-execution.md) lists. It is what `throw` lowers
   to. The reason is a string value and is an observation with a label.
+  A compiler check for an absent required value or a field missing from
+  the selected union variant ends the run with `invalid_value`. This exit
+  has no operand. Only an explicit `throw` supplies handler text.
 - **PLAN-40.** No construct ends a branch's contribution to the branch
   label. The representation has no field that says so, and the rule of the
   reference interpreter, that the branch label never shrinks (D12), is the
@@ -739,6 +746,54 @@ know about a plan without reading its body.
   verb with its event type, its result type, its declared effects, and the
   requirements a caller has to meet, and each minimum interface the plan
   provides.
+- **PLAN-103.** A row type records the scope of each field, and `presence` is
+  one of the four. For a presence field the plan states the type of its value,
+  its declared label, and its default. Each handler lists the presence fields
+  it writes, beside the session-scope fields it reads (CLIENT-53), and each
+  view marks the stage that reads a room's entries, which is its last
+  (CLIENT-55). The verifier rejects a plan in which a rule, a stage that the
+  server evaluates, an export, an index, or a handler that writes a stored
+  field reads a room's entries. It rejects a presence field whose
+  requirement names a handler or whose type LANG-130 excludes, and an
+  instruction that writes an entry other than the session's own.
+- **PLAN-104.** A guest declaration (LANG-133) adds its files to the bundle:
+  the document, the script, and every file under the assets directory, each
+  with its bytes unchanged. The compiler does not read a guest's code. It
+  checks that each file is in the bundle and within the limits of PLAN-94, and
+  that the document and the script are valid UTF-8. A tool that compiles files
+  reads the declared files into the bundle with the modules (PLAN-90), so a
+  check, a save, and a release carry a guest as its author built it, and no
+  step of the engine builds one. The template holds a _guest node_ for each
+  place a guest is placed. A guest node states each input with its type, each
+  verb with its event type and the bound handler or field reference its
+  attribute names (PLAN-97), each presence member with its field, whether
+  `self` and `participants` are given and with which fields, the grants the
+  declaration states, the version of the bridge
+  ([CLIENT-98](09-client-and-rendering.md#guest-frames)), and each file with
+  its specifier, its SHA-256 hash, its size, and its media type, which a fixed
+  table gives from the specifier's extension. A plan's hash therefore covers a
+  guest's code and its grants, and so do an endorsement of its template
+  (CLIENT-70) and a trust statement over the plan (PLAN-59). The verifier
+  rejects a guest node whose bindings do not have the types the node states,
+  whose verb binding is neither a bound handler nor a field reference, whose
+  list names a file twice, or whose grants hold a name LANG-133 does not list.
+  The check of a pattern prints, for each guest node, everything the guest is
+  given, may send, and is granted.
+- **PLAN-105.** An event issued once (LANG-136) is three parts of a plan that
+  the plan marks as one _issue_: the derived value that computes the event and
+  the key, the marker relation, and the rule
+  ([EFFECT-61](10-effects-and-agents.md)). The verifier checks an issue as a
+  whole. The issue states its scope. The rule's trigger is that derived value
+  with the marker excluded. It reads no session-scope or presence field, and
+  in the space scope no user-scope field. The rule fires for the latest state
+  and runs as its writer, which in the user scope is the user it fires for.
+  Its handler writes the marker and sends one event to the verb the issue
+  names, and does nothing else. The marker is owned by the instance or the row
+  the call belongs to. For an `agent` call the issue also names the result's
+  type and the response relation, and the handler's one request is to the
+  harness's sink (EFFECT-62). A plan in which any other rule runs as its
+  writer, or in which a derived value requests from a sink that is not
+  repeatable, is rejected.
 - **PLAN-102.** An exported output whose value is a collection of rows is
   a view of those rows whether or not its expression ends in a `map`. An
   export of `rows.toSorted(compare).slice(a, b)`, or of a filter of a
@@ -1066,6 +1121,15 @@ rewrite of those patterns is.
   time and causes no panic. A build of the compiler with a wildcard arm
   added to a `match` over syntax kinds fails its lint.
 
+- **T-PLAN-26. Files in a bundle.** A bundle with a guest's document, script,
+  and three assets has one identity, and changing one byte of one asset
+  changes the identity, the guest node's hash for that file, and the plan's
+  hash. A bundle with no guest has the identity it has with an empty list of
+  files. A file over the limit and a bundle over the number of files end in
+  "Limit exceeded" before the compiler reads a module. Compiling a stored
+  bundle again gives the same guest node, byte for byte. Generated plans whose
+  guest node binds a verb to an unbound handler, states a type its binding
+  lacks, or names a file twice are each rejected by the verifier.
 - **T-PLAN-25. Declared indexes.** For each row of PLAN-101's table, a
   source that has the shape compiles to a plan that declares the index
   the row states and no other, and the plan's interface names each with

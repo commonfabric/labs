@@ -183,8 +183,9 @@ declares one.
   (D14).
   The compiler rejects a derived value that requests from any other sink,
   and the plan verifier rejects a plan that does. An effect that changes the
-  outside world is enqueued by a handler: from a person's event, or from a
-  rule with a sponsor.
+  outside world is enqueued by a handler: from a person's event, from a
+  rule with a sponsor, or from an event that a derived position issues
+  once (EFFECT-61).
 - **EFFECT-22.** A request value is computed per label class, like any view.
   Two label classes that compute the same payload hold separate response
   rows. A request whose existence is confidential to one person is kept in
@@ -234,6 +235,114 @@ that someone looked, and when. Both are the row "a request issued by a
 derived value" in
 [Rulings needed](08-labels-and-policy.md#rulings-needed), which the owner
 has ruled.
+
+### Events issued once
+
+A derived position causes a change by issuing an event at most once for
+a key ([LANG-136](02-pattern-language.md)). It is the form for work that
+follows from the data and not from a gesture, and it keeps the boundary of
+D14: every change, and every request to a sink that is not repeatable,
+leaves from a handler's commit.
+
+- **EFFECT-61.** An event issued once compiles to three parts that a plan
+  already has. A derived value computes the event and its key. A _marker_
+  relation holds one row for each key under which an event was sent, with the
+  event's identifier and, once it has settled, its outcome. A rule
+  ([VIEW-63](07-queries-views-and-rules.md#rules)) has the trigger that the
+  event has a value and no marker exists for its key. An issue is in the space
+  scope or the user scope ([LANG-136](02-pattern-language.md)). The rule of a
+  space-scope issue fires for the latest state, on written rows and never on
+  demand, and runs as its writer (VIEW-90). The rule of a user-scope issue
+  fires for one user at a time, on that user's own act: a commit of theirs
+  after which the event has a value for them, or a subscription of theirs
+  becoming the first of theirs to read the call's value while it has one,
+  which is the demand transition of VIEW-63 taken for that user alone. It runs
+  as that user. Its handler writes the marker and sends the event, in one
+  commit, with an identifier minted from the marker (DATA-17), so the event is
+  admitted once however often the firing is delivered (VIEW-65). The key is
+  the instance, the call site, the owning row, the user in the user scope, and
+  the author's key. It holds no digest of the event and no label class: the
+  event is computed once, by the firing's handler, as the firing's acting
+  principal. A marker is owned by the instance or the row its call belongs to
+  (DATA-77). It is removed with its owner and returns with it on an undo or a
+  recovery, and nothing else removes one, so no retention makes a key send
+  twice. A marker whose key names a user is in that user's partition. A firing
+  is held to the budget and the hop limit of every rule (VIEW-69, VIEW-70),
+  and carries the label of what triggered it (VIEW-68), so the verb's handler
+  writes only where that label may flow.
+- **EFFECT-62.** An `agent` call ([LANG-137](02-pattern-language.md)) compiles
+  to an event issued once, sent to a handler the compiler emits, and to a
+  response relation as a generation has. That handler enqueues one request to
+  the harness's sink (EFFECT-48). The request holds the prompt's parts, each
+  with its label, the inputs as references, the names of the tools, the
+  profile's name, whether progress is asked for, the result's type, the
+  ceiling, and the requester, which is the firing's acting principal. The
+  connector writes it as a row of the `HarnessRequests` instance of the space
+  the call is in (EFFECT-55). The request, what the run reads through its
+  inputs, the progress, and the result are all rows of that space. The
+  requester's home space holds a notice that points at the request, and
+  nothing else of it (EFFECT-64). A harness takes a request only of a person
+  whose chain it holds ([RUN-15](28-harness-runs-and-records.md#the-worker)),
+  so a run is done by a harness to which the requester issued an `acts-for`
+  delegation, which the requester's home space records
+  ([IDENT-19](22-identity-and-delegation.md#acting-for-a-principal)). That
+  delegation is how a person names the harness that runs their agents, and
+  with it the tools those runs have. The harness follows the notices in the
+  home space of each person it serves (EFFECT-64). The run reads and calls as
+  the requester, within that delegation (IDENT-14). A run reads what its
+  requester may read, within the delegation and the ceiling of the harness's
+  profile ([AGENT-26](26-agent-harness.md)). Where the call states a ceiling
+  ([LANG-137](02-pattern-language.md)), that ceiling is the response
+  confidentiality of the request's row (EFFECT-55). The harness opens the
+  run's engine sessions with it as their bound on reads (IDENT-17), takes the
+  narrower of it and its profile's ceiling as the session's, and refuses a run
+  whose prompt holds a part above it. Everything the run writes to the request
+  then carries no more than the ceiling admits (IDENT-26), so a run under a
+  ceiling cannot read what would make its result unreadable where the ceiling
+  says it must be readable. With no ceiling stated, the result and the
+  progress carry the label of what the run read. An input reaches the run as a
+  handle ([AGENT-37](26-agent-harness.md)), and the run reads through it as
+  the requester does. A tool the request names that the harness does not offer
+  fails the run before its first model request. A part of the prompt is the
+  requester's direct command only where its value carries the requester's
+  authorship unchanged (LABEL-108); every other part is context, and a run
+  with no direct command changes nothing ([AGENT-8](26-agent-harness.md)). The
+  result the run supplies is checked against the result's type and becomes the
+  response row, and a run that fails or is canceled gives an error. While no
+  harness holds the requester's chain, the request waits and the call reads as
+  pending. What a person is shown about a request that waits, and where they
+  add a harness, is their home pattern's to decide: it has the notices in the
+  home to show it from (EFFECT-64), and the engine holds nothing more for it
+  ([SHARE-2](23-sharing-and-invitations.md)).
+- **EFFECT-63.** Where a request asks for progress, the run is offered
+  `report_progress` ([AGENT-16](26-agent-harness.md)), and the harness writes
+  each message it reports to the request's row by the verb `recordProgress`,
+  which only the current claimant may send (RUN-28). The row holds the latest
+  milestone and no earlier one: its message, a sequence number that counts the
+  reports of that run from one, and the time the server committed it. It is
+  kept when the run ends. A milestone is what a model wrote after reading, so
+  it carries the confidentiality that bounds every write of the run to the
+  request ([IDENT-26](22-identity-and-delegation.md#acting-for-a-principal)),
+  and a reader who may not read the result is shown no progress. It is text to
+  show: it has the sink's integrity, it is no command, and a pattern that
+  passes it into another run's prompt passes context.
+- **EFFECT-64.** Each request to the harness's sink is announced in its
+  requester's home space. In the commit that writes a request's row, the
+  connector writes an event for the `HarnessRequests` instance of the
+  requester's home space ([XSPACE-10](12-across-spaces-and-servers.md)), with
+  the requester as its acting principal. The event adds a _notice_: the
+  request's identifier and a reference to the request's row (DATA-16). A
+  notice holds no part of the prompt, no input, and no result. A person's home
+  space is found from their principal alone (DATA-90), so a harness that
+  serves a person follows one view, the notices in that person's home, and
+  learns of a request in any space with nothing that names the space to it. It
+  reaches the request through the notice's reference, as the requester, and
+  claims, renews, and records there
+  ([RUN-15](28-harness-runs-and-records.md#the-worker)). The connector removes
+  the notice, by a second event, when the request's row has a result or is
+  canceled. A notice is a row of the requester's home and is read by nobody
+  else. Where the requester has no home space, no notice is written and the
+  request waits.
 
 ### Streaming
 
@@ -337,6 +446,16 @@ declared input and result types.
   handler enqueues a request to a sink that is not repeatable. It leaves once
   through the outbox.
 
+- **EFFECT-54.** A person can delegate `propose` in their home space.
+  Each row in `proposals` records a unique proposal ID, target address,
+  verb, arguments, summary, the delegate's signing principal and a status.
+  It starts `pending`. Only the owner's direct session with a fresh
+  [trusted action](09-client-and-rendering.md#trusted-actions) can mark
+  it `approved`, `rejected` or `expired`. The decision stores its
+  settlement reference and reaches subscribers through the same view.
+  Approval records the decision. The target verb still checks its own
+  authority and evidence.
+
 ### The agent harness
 
 An agent that runs outside the engine, under
@@ -346,10 +465,29 @@ and the server treats its events as it treats any session's.
 
 - **EFFECT-48.** A pattern starts a harness task by a request to the
   harness's sink. That sink is not repeatable, so the request comes from a
-  handler.
+  handler: one an author wrote, or the one an `agent` call compiles to
+  (EFFECT-62).
 - **EFFECT-49.** What the agent writes arrives as events from its own
   session, with its own principal and integrity. The harness's enforcement of
   what the agent may observe stays as its specification states.
+
+- **EFFECT-55.** The harness connector runs in the server. It reserves the
+  outbox request and inserts it once by request ID in a local instance of
+  the engine's `HarnessRequests` pattern. The row bears the sink's integrity.
+  A prompt taken directly from a person's authenticated event keeps that
+  person's authorship. Generated text gains no such witness.
+  The row's `requester` is the outbox principal in both cases. Workers
+  follow `requests` in a session for the requester (RUN-15). A configured
+  signing key can `claim` a pending row or one whose lease has expired.
+  The handler records `sessionKey` as `claimant`, the claim time as
+  `claimedAt` and the deadline as `leaseUntil`. It appends the key and
+  time to `claimants` on each claim. Only that key can `renew` before
+  the deadline. Both verbs take a positive `leaseMs` that defaults to
+  30,000 milliseconds and must fit the connector's configured maximum
+  (300,000 by default). Only the current claimant can `recordResult`.
+  The response confidentiality bounds writes to the request (IDENT-26).
+  Completion supplies the durable response to the original effect.
+  The server opens no connection to the harness.
 
 ### Results that are large
 
@@ -445,8 +583,8 @@ to them.
 
 ## Tests
 
-A connector in these tests is a process on a socket that records what it
-receives. None is a function in the engine's process.
+External connectors in these tests run as processes on sockets and record
+what they receive. The harness connector runs inside the server (EFFECT-55).
 
 - **T-EFFECT-1. Ceilings.** A request above its sink's ceiling refuses its
   event. A request that was within the ceiling at commit, and is above it
@@ -515,6 +653,42 @@ receives. None is a function in the engine's process.
 - **T-EFFECT-16. Freshness and budget.** With a declared interval, a bucket
   change with a consumer issues one request, and without a consumer issues
   none. A call site over its budget issues nothing and reads as an error.
+- **T-EFFECT-21. An agent run from a derived value.** A pattern calls `agent`
+  for each task, and a harness for tests follows the requests. Ana adds a task
+  with no view open: one request row is written with Ana as its requester. A
+  harness that holds Ana's chain claims it, and one that holds only Ben's does
+  not. The run's result is the call's value for every reader who may read it.
+  The task's text, which Ana authored, is a direct command, and a changing
+  call the run makes on it commits with Ana as the acting principal and the
+  harness's key as the delegate. With the same words composed into one string
+  with other text, the run's changing call is refused and its result is still
+  written. Ben marks Ana's task ready: the run is Ben's, Ana's text is context
+  to it, and it changes nothing. Editing the text starts no second run, and
+  changing the key starts one. With no harness holding the requester's chain,
+  the call reads as pending, and a harness that is given the chain later
+  claims the request. The plan holds no request to the harness's sink in a
+  derived value. A run given a list through `inputs` reads its rows as the
+  requester, a row the requester may not read is refused to it, and the
+  request's label holds nothing of the list. A request that names a tool the
+  harness does not offer reads as an error, with no model request sent. A run
+  that reports three milestones leaves the third on the row with the sequence
+  number three, the call's value shows each in turn while it is pending and
+  the third after the result, and a reader who may not read the result is
+  shown none. A harness that has lost its claim cannot record progress. A call
+  with no declared ceiling, made by a person who also holds a private note,
+  gives a run that reads the note and a result only that person may read, and
+  a run that read nothing private gives a result every reader of the space may
+  read. The same call with a ceiling that names the space gives a run that is
+  refused the note and a result every reader of the space may read. A prompt
+  part above the ceiling fails the run with no model request. A request made
+  in a space that nothing named to the harness is claimed, through the notice
+  in the requester's home. That home holds the request's identifier and a
+  reference to its row, and no prompt, input, or result, and the notice is
+  gone once the result is recorded. A requester with no home space has a
+  request that waits. With `PerUser` around the result type, Ana and Ben each
+  get a run on their own harness when each first opens the view, each result
+  is in its owner's partition and is shown to its owner alone, and Cy, who
+  never opens it, has none.
 - **T-EFFECT-17. End to end.** For each connector the product ships, one
   request goes from a pattern's source through the compiler, the commit, the
   dispatcher, the connector's process, and back to a hole on a screen in a
@@ -534,6 +708,18 @@ receives. None is a function in the engine's process.
   is refused at commit. The server has no route that takes a hash. After
   the member's role is revoked, its fetch is refused in equal bytes with
   a fetch for a row that never existed.
+
+- **T-EFFECT-18. Home decisions.** An agent acting for the owner with
+  permission to propose subscribes and submits proposals. It cannot decide
+  them. An unsigned owner decision fails. Signed approval, rejection and
+  expiration by ID each reach the agent's open subscription.
+- **T-EFFECT-19. Harness delivery.** A handler enqueues a person's prompt.
+  Check the local row's sink and authorship integrity, with no outgoing
+  connection. Two worker clients race to claim it. Only the winner
+  can renew or complete it. After expiry the other worker claims the
+  request, renews and completes it. The displaced worker can do neither.
+  Reopen the store and check the response, attempt count and delivery to
+  the requesting handler.
 
 ## Interfaces to other modules
 
