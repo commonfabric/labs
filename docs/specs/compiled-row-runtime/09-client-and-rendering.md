@@ -747,6 +747,68 @@ browser tab and the shell. It does not cover a compromised operating system.
 A platform authenticator proves presence and nothing about what was
 displayed.
 
+### Links and the title
+
+A pattern's code changes nothing of its host. It supplies values in three
+declared places, and the host acts on them: the destination of an inside link,
+the destination of an outside link, and a title ([LANG-138 to
+LANG-140](02-pattern-language.md#views)).
+
+- **CLIENT-108.** The _host application_ is whatever mounted the address: the
+  shell, or an application that draws an address in an element of its own page
+  (IDENT-22). Only the host application changes a page's location, its
+  history, and its title, and only it opens a window. The shell does so for
+  its own page. A mount in another application's page changes none of them: it
+  hands that application each request to show an address, each request to open
+  an outside location, and each title, and the application decides. An inside
+  link opens nothing where the application takes no such request. No other
+  path reaches the page: a template holds no script, no closure of a pattern
+  runs on the main thread (CLIENT-30), and the sandbox of a guest frame admits
+  neither a new window nor a navigation of its parent (CLIENT-74).
+- **CLIENT-109.** For the `href` hole of an inside link the server sends the
+  canonical address of what the reference designates
+  ([ADDR-11](18-addresses.md#one-encoding)), written with identifiers and with
+  the authority of the deployment that holds the target's space. The plan
+  verifier refuses such a hole over a column that is not a reference to an
+  instance or to a row (CLIENT-27). Where the viewer may not read the
+  reference, or the existence of its target, the hole is refused, the client
+  is sent no address, and the link is drawn as its children (DATA-61,
+  ADDR-15). The host acts on the person's own activation of the element and on
+  nothing else: a pointer or keyboard event that the browser marks as trusted.
+  The shell then shows the address as [ADDR-21](18-addresses.md#resolution)
+  places it in a location, in a new tab where the person asked the browser for
+  one, and by a session with the deployment the address names where that is
+  another (ADDR-5). The client does the same with the result of a committed
+  event whose result type is `Opened` (LANG-139), once, when the confirmed
+  outcome arrives, for the session whose person sent the event by a trusted
+  activation of a mounted control, and only while the view that sent it is
+  still mounted. A predicted outcome opens nothing. Neither does an outcome
+  that is refused, withheld, or undisclosed, an event sent again after a
+  reconnection or a reload, or an event no gesture sent.
+- **CLIENT-110.** The `href` hole of an outside link has a sink class of its
+  own. The value is read as a URL (CLIENT-63), and it is refused unless its
+  scheme is `http`, `https`, `mailto`, or `tel`. An `http` or `https` location
+  also names a host and holds no user name and no password. The server sends
+  the value only where [LABEL-109](08-labels-and-policy.md#observations)
+  admits its release to the destination, and the host decides nothing about it
+  (CLIENT-2). A refused link is drawn as its children, and the client is sent
+  no URL for it. The client requests nothing from the location before the
+  person activates the link: no preview, no icon, and no load ahead of the
+  gesture. On the person's trusted activation the host application opens an
+  `http` or `https` location in a new browsing context that has no opener and
+  is sent no referrer, and never in the page or in a frame of the page. It
+  hands a `mailto` or `tel` location to the device's program for that scheme.
+  No surface of the host reviews a URL.
+- **CLIENT-111.** The title of the instance the address designates is sent
+  with the first screen and with each change, checked as a hole of the sink
+  class of text is (CLIENT-62). The host application shows it as plain text
+  where it names what is open, as the shell does in the page's title, and may
+  shorten it. A title that is `undefined`, empty, or refused leaves the host's
+  own name for the address. The title of an applied pattern reaches the host
+  only where the mounted pattern uses it in its own. The host writes a title
+  to no row and sends it to no server. A list of recent addresses that keeps
+  titles keeps them on the device.
+
 ### Guest frames
 
 A guest frame is a `cf-iframe` guest: unrestricted browser code in a
@@ -1249,6 +1311,27 @@ process, with the registered `cf-*` components.
   typed `Principal` and the handler is given that principal, and a string the
   frame was not given is refused. A handle sent as an argument typed `string`
   is stored as a string that no other frame resolves.
+- **T-CLIENT-31. Links and the title in a browser.** Open the pattern of
+  T-LANG-31 in the shell and in a mount inside another page. In the shell,
+  activating a room's link moves the location to the canonical address of the
+  room and the page's title becomes the room's title; changing the title field
+  changes the page's title with no reload. In the mount, the page's location,
+  history, and title do not change, and the application is handed the address
+  and each title. Sending the verb by a button opens the added room once,
+  after the confirmed outcome and not after the prediction; the same event
+  sent by a row client, and sent again after a reload, opens nothing. A link
+  whose reference the viewer may not read is drawn as its children, and the
+  bytes sent to that session hold no address for it. An outside link makes no
+  request before it is activated, and its activation opens a new tab that has
+  no opener and receives no referrer, while the page stays. A `tel` link and a
+  `mailto` link are handed to the device's program on activation. Strings with
+  the schemes `javascript`, `data`, `blob`, `file`, and `cf`, an `https`
+  string with a user name, and a string that is no URL each give a link that
+  opens nothing. A link whose URL no rule releases is drawn as its children,
+  the session's bytes hold no URL for it, and the host shows no surface. A
+  synthetic click dispatched by a script in the page opens nothing. A guest
+  frame that calls `window.open` or sets its parent's location opens and moves
+  nothing.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,
@@ -1298,12 +1381,13 @@ evidence signed with the session's signing key by the shell. The last is
 evidence at the assurance of the client shell and the session's key, and the
 server never mints it.
 
-Two items remain open in that table.
+Three items remain open in that table.
 
 | Item | Why it needs a ruling |
 | --- | --- |
 | Comparing hidden atoms across sessions | CLIENT-20 and CLIENT-89 allow comparisons across sessions of the same issuer on one deployment. |
 | Session-scope values carried in an event and recorded as its inputs | A value that is never stored on the server by its scope is stored in the batch log when a handler reads it. |
+| The exchange rules that release a link's URL | LABEL-109 releases a composed URL only by an exchange rule guarded by intent stated upstream, and the specification has yet to state those rules for a person's own browser. |
 
 ## Open questions
 
@@ -1338,6 +1422,9 @@ Two items remain open in that table.
   nothing states what a reader that draws no frame is given in its
   place: a screen reader, a search index, or a tool that lists a space's
   content.
+- **A link from a guest frame.** A guest can open nothing (CLIENT-108), and
+  the bridge has no message by which it asks its host to. A pattern that wants
+  one draws the link beside the frame.
 - **The reference client hardware** for CLIENT-61 is not named.
 - **Which component attributes take typed object values**, such as a style
   object, is settled with the component library's owners.

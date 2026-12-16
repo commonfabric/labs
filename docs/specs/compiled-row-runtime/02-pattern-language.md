@@ -589,7 +589,10 @@ ends.
   change, and get the cost notice of LANG-49.
 - **LANG-46.** A derived value writes nothing and enqueues nothing except a
   repeatable effect (D14). A derived value that reaches a write through a
-  helper is a compile error reported at the call.
+  helper is a compile error reported at the call. A derived position
+  causes a change in one way only: it issues an event once (LANG-136),
+  and the change is made by that event's handler, in that handler's
+  commit.
 - **LANG-47.** A derived value has no clock and no randomness. It may read
   the viewer from the context, and it may read the current date or a time
   bucket of a stated period from the context. The bucket is an input of the
@@ -729,6 +732,44 @@ ends.
 - **LANG-57.** View state, such as a draft or an expanded flag, is a field
   with a scope type, usually `PerSession`. There is no second kind of state
   for views.
+- **LANG-138.** A link is the element `a`, and the type of its `href` decides
+  what it opens. A reference to an instance or to a row, in the instance's
+  space or in another, makes an _inside link_: it asks the host to show what
+  the reference designates. A `string` makes an _outside link_: a location
+  with the scheme `http`, `https`, `mailto`, or `tel`. A string is never read as an address
+  ([ADDR-16](18-addresses.md#resolution)), so no text becomes an inside link
+  (DATA-8). An `href` that is `undefined` opens nothing, and the element is
+  drawn as its children. `href` on an `a` is the only attribute of the
+  language that names a place for the host to open. Each of these is a compile
+  error: a `target`, `rel`, `download`, or `ping` attribute on an `a`; an
+  `href` of any other type, a reference to a field, a verb, or a pattern
+  included; and an `action` on a form. The standard library has no function
+  that opens a location. The spellings are placeholders.
+
+  ```text
+  rooms.map((room) => <li><a href={room}>{room.title}</a></li>);
+
+  <a href={bookmark.url}>{bookmark.label}</a>
+  ```
+- **LANG-139.** A handler asks the host to show what it made or chose by
+  returning `open(reference)`, where the reference is to an instance or to a
+  row, as a handler that adds a room returns `open` of the row it added. The
+  verb's result type is then `Opened<T>`, and the result of a committed event
+  is the reference (CALL-11). Only the client whose person sent the event by a
+  gesture acts on it
+  ([CLIENT-109](09-client-and-rendering.md#links-and-the-title)). To every
+  other caller, a rule, another handler, a row client, or an agent, the result
+  is the reference and nothing more. `open` is written only as the operand of
+  a handler's `return`. Anywhere else it is a compile error, so a derived
+  value, a rule, and a handler that does not return it open nothing.
+- **LANG-140.** A pattern supplies a title as the `[TITLE]` property of the
+  record it returns, beside `[UI]`: a derived `string`, or `undefined` for
+  none. Like `[UI]`, it is a key of an object literal and of no written type.
+  It is an output of the pattern, and the plan's interface lists it with the
+  kind `title` ([READ-4](19-interface-and-reads.md#describing)), so a row
+  client reads it as it reads any output. The pattern that applies another
+  reads that pattern's title as `applied[TITLE]`. A title of any other type is
+  a compile error.
 
 ### Composition
 
@@ -1138,8 +1179,112 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   pattern's values.
 - **LANG-66.** Such a call in a derived position is limited to repeatable
   effects (D14). An effect that changes the outside world is enqueued by a
-  handler. [Effects and agents](10-effects-and-agents.md) owns the
-  mechanism, the labels, and the budget.
+  handler. [Effects and agents](10-effects-and-agents.md) owns the mechanism,
+  the labels, and the budget.
+- **LANG-136.** `once(verb, event)` in a derived position sends `event` to
+  `verb` at most once. `verb` is a verb reference (LANG-111), and `event` is
+  an expression over the pattern's values. This is how something that is true
+  of the data, and not a person's gesture, causes a change: the change is the
+  verb's handler's (D14), and the derived value still writes nothing
+  (LANG-46). The event is sent once for each instance and call site, for each
+  row where the call is inside a `map` over a collection, for each user where
+  the call is in the user scope, and for each value of `key` where a third
+  argument gives one, as `once(verb, event, key)`. A key is a scalar, a
+  reference, or a record of those. A call has a scope, as a field has
+  (LANG-12). It is in the space scope unless a scope type wraps its result
+  type argument, as `once<PerUser<Result>>(verb, event)`. A space-scope call
+  whose event reads a field of the user scope is a compile error that offers
+  `PerUser`. In the space scope the event is sent after the commit that first
+  makes `event` a value other than `undefined` for a key under which none was
+  sent. Nobody has to be reading: what sends it is the data and not demand. In
+  the user scope it is sent for a user by that user's own act: a commit of
+  theirs after which the event has a value for them, or their first read of
+  the call's value while it has one. No person's event is sent because another
+  person wrote or looked ([EFFECT-61](10-effects-and-agents.md)). An author
+  holds a send back by making the event `undefined`, and asks for another by
+  changing the key. A later change of `event` under the same key sends
+  nothing. The event runs as the principal whose act caused it, which is the
+  writer in the space scope and that user in the user scope
+  ([VIEW-90](07-queries-views-and-rules.md#rules)). The call's value reads as
+  an effect's does (LANG-65): pending, then the verb's result, or an error
+  that holds a refusal's reason, and a refused event is not sent again. An
+  event that reads a session-scope or a presence field is a compile error
+  (CLIENT-56). So is `once` in a handler, which sends a verb an event by
+  calling it (LANG-41). The spelling is a placeholder.
+- **LANG-137.** `agent<Result>(request)` asks an agent harness for a run and
+  reads as a generation reads (LANG-65): pending, then a value of `Result`, or
+  an error. It differs from `generateObject` in where the work is done. A
+  generation is one request to a model. A run is done by the harness of the
+  person it runs for, with the tools that harness offers, and it reads and
+  calls what that person's delegation to the harness covers
+  ([EFFECT-62](10-effects-and-agents.md)). `request` holds these fields, and
+  only `prompt` is required:
+
+  | Field | Holds |
+  | --- | --- |
+  | `prompt` | A string, or an array of strings that are its parts |
+  | `inputs` | A record of references the run may read, under the names the model sees them by: rows, collections, and instances. Each reaches the harness as a reference and never as a value |
+  | `tools` | The names of tools the run may use, from those the requester's harness offers |
+  | `profile` | The name of a profile the harness holds |
+  | `progress` | `true` where the run is to report milestones |
+  | `key` | As for `once` (LANG-136) |
+
+  What a run reads through `inputs` it reads as the requester, at the time it
+  reads, and the labels of those rows do not join the request's label. Data
+  written into the prompt does join it, so an author passes what the run
+  should look at through `inputs` and says what to do with it in the prompt. A
+  run belongs to one person, as that person's harness does, and by default it
+  reads whatever its requester may read. Its result carries the label of what
+  the run read, and a reader who may not read that is shown none of it. A call
+  narrows this with a _ceiling_: `MaxConfidentiality` on `Result`. A ceiling
+  that names the space the call is in keeps the run to what every reader of
+  that space may read, so its result can be shown to all of them. A ceiling
+  only narrows what the requester may read and never widens it. While it is
+  pending and afterwards, the call's value has `progress` where the request
+  asked for it: the latest milestone the run reported, with `message`, a
+  `sequence` number, and the time (EFFECT-63). Starting a run is not
+  repeatable, so a call in a derived position is issued as `once` issues an
+  event (LANG-136), and its scope decides how many runs there are.
+  `agent<Result>` is in the space scope: there is one run for each instance,
+  call site, row, and key, started by the write that first gives the request a
+  value, as that writer, and one result that each reader is shown where its
+  label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
+  run and a result of their own, done by their own harness, started by their
+  own write or their first read. The request is evaluated then, and a later
+  change of it under the same key starts no second run. What a run may change
+  follows the integrity of the prompt. A part that is a value a person
+  authored, passed on unchanged, is that person's command to the run. A part
+  the pattern composed is context, whatever it says, so an author who wants a
+  person's words to be a command keeps them a part of their own. The spelling
+  is a placeholder.
+
+  An invented example:
+
+  ```text
+  interface Task {
+    text: AuthoredByCurrentUser<string>;
+    ready: boolean;
+  }
+
+  tasks.map((task) => {
+    const run = agent<Summary>(
+      task.ready
+        ? {
+          prompt: [task.text, "Summarize what is still to bake."],
+          inputs: { loaves },
+          progress: true,
+        }
+        : undefined,
+    );
+    return (
+      <li>
+        {run.pending
+          ? run.progress?.message ?? "Working"
+          : run.result?.text}
+      </li>
+    );
+  });
+  ```
 
 ### Search
 
@@ -1437,7 +1582,7 @@ Each exclusion has a replacement in the language or outside it.
 | A key built from strings, numbers, or principals | The system mints identity | A reference; a lookup among rows the code may read |
 | A list encoded in a string | Arrays and records are in the language | An array |
 | A numeric identifier for a relation, a field, or a label class | The system assigns them | Nothing. The compiler derives them. |
-| A write from a derived value | A view has no effects on state | A handler; a rule |
+| A write from a derived value | A view has no effects on state | A handler; an event issued once (LANG-136) |
 | Two interfaces for the rows of one collection, one with the policy types and one without, or an inherited field declared again with a policy type | A relation's policy is declared once (LANG-104) | One interface that holds the policy types, and the written type of the handler's `const` where TypeScript asks for it (LANG-102) |
 | `satisfies` on a pattern's result, with a type that lists the view | The view is not an output | `pattern<Input, Output>(fn)`, which checks the result against `Output` (LANG-58) |
 | Verbs returned in a nested record, or only on one path | A pattern's exports are one record | Verbs returned as properties of the result on every path, each making its own check of who acts |
@@ -1677,6 +1822,34 @@ implementation plan sets out.
   field. With the contract's `self` removed and nothing else changed, the
   guest node states no `self`. The guest's source, compiled against the same
   contract, fails to type-check where it reads an input the contract lacks.
+- **T-LANG-30. Issued once.** A pattern lists tasks and, for each, calls
+  `once` with a verb that stamps the task, and `agent` with the task's text.
+  In plain evaluation, adding three tasks sends three events and starts three
+  runs, with no view read. Changing a task's text sends nothing and starts
+  nothing. Changing a task's key sends one more. A task whose event is
+  `undefined` sends nothing until a write makes it a value. The value of each
+  call reads pending and then the result, and a refused event reads as an
+  error and is not sent again. Each of these fails to compile: `once` in a
+  handler, an event that reads a session-scope field, an event that reads a
+  presence field, a verb argument that is not a verb reference, and a key that
+  holds a collection. The plan of the pattern holds, for each call, a derived
+  value, a marker relation, and a rule that runs as its writer, and holds no
+  request to a non-repeatable sink in a derived value. A space-scope call
+  whose event reads a field of the user scope fails to compile, and the same
+  call with `PerUser` around its result type compiles to an issue in the user
+  scope.
+- **T-LANG-31. Links, opening, and the title.** A pattern lists rooms, each as
+  an `a` whose `href` is the room's row, shows a bookmark as an `a` whose
+  `href` is the bookmark's string, exports a verb that returns `open` of a
+  room it adds, and gives `[TITLE]` from a field. Its plan holds one hole of
+  the inside-link class over a reference, one hole of the outside-link class
+  over a string, a verb whose result type is `Opened`, and an output of the
+  kind `title`. In plain evaluation the verb's result is the room, and the
+  title reads as the field and changes with it. Each of these fails to
+  compile: a `target` and a `rel` on an `a`, an `href` that is a number, an
+  `href` that is a verb reference, an `action` on a form, `open` in a derived
+  value, `open` of a string, `open` that is not the operand of a `return`, a
+  `[TITLE]` that is a number, and `[TITLE]` in a written type.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored
