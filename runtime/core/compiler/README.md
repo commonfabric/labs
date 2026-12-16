@@ -91,6 +91,12 @@ their events reads only the data the control sends: none for a chip's `cf-click`
 and `cf-remove`, so such a handler may take `void`; `label` for a list item's
 `cf-click`; `expanded` for its `cf-expand`.
 
+`cf-keybind`, `cf-collapsible`, `cf-resizable-panel-group`, `cf-resizable-panel`
+and `cf-resizable-handle` follow the same rules. A keybind matches by `code` and
+sends `name`, `code`, `key`, `alt`, `ctrl`, `meta`, `shift` and `repeat`; a
+collapsible sends `open`. A panel group's `cf-resize` carries an array of sizes,
+which an event cannot, so no handler binds it.
+
 The component table accepts `cf-empty-state`, `cf-link-preview`,
 `cf-message-input` and `cf-image-input`. Their property bindings require public
 values. A preview URL must also pass the HTTP or HTTPS destination check.
