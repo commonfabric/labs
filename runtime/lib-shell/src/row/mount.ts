@@ -274,9 +274,9 @@ export async function mountPattern(
             callbacks.onOpenAddress?.(address, newTab);
           }
         },
-        onOpenExternalUrl(url, review) {
+        onOpenExternalUrl(url) {
           if (!closed && root.isConnected) {
-            callbacks.onOpenExternalUrl?.(url, review);
+            callbacks.onOpenExternalUrl?.(url);
           }
         },
         onTitleChange(title) {

@@ -15,6 +15,20 @@ export function insideAddress(value: string): boolean {
   }
 }
 
+/** Checks the absolute destination before giving the anchor a link role. */
+function outsideUrl(value: string): boolean {
+  if (/[\s\\\p{Cc}]/u.test(value)) return false;
+  const url = URL.parse(value);
+  if (!url) return false;
+  if (url.protocol === "mailto:" || url.protocol === "tel:") {
+    return /^(?:mailto|tel):[^/]/i.test(value);
+  }
+  // The URL parser drops empty user information from the authority.
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
+  return !!authority && !authority.includes("@") &&
+    !!url.host && !url.username && !url.password;
+}
+
 /** Binds an inert anchor, retaining its live children across refusals. */
 export function bindLink(
   anchor: DomElement,
@@ -52,8 +66,6 @@ export function bindLink(
   anchor.style.setProperty("text-decoration", "underline");
   const events = ["click", "auxclick", "keydown"];
   const listener: EventListener = (event) => {
-    // RULING-PENDING(LABEL-109) Only a browser activation releases a URL
-    // or a cross-deployment address to its destination.
     if (!event.isTrusted || !activate || !live() || event.defaultPrevented) {
       return;
     }
@@ -75,19 +87,8 @@ export function bindLink(
           if (insideAddress(value)) {
             activate = (newTab) => options.onOpenAddress?.(value, newTab);
           }
-        } else if (/^[01]https?:\/\/[^/?#]+/i.test(value)) {
-          const url = value.slice(1);
-          const parsed = URL.parse(url);
-          if (
-            parsed && ["http:", "https:"].includes(parsed.protocol) &&
-            parsed.host && !parsed.username && !parsed.password &&
-            !url.slice(url.indexOf("://") + 3).split(/[/?#]/, 1)[0].includes(
-              "@",
-            ) &&
-            !url.includes("\\")
-          ) {
-            activate = () => options.onOpenExternalUrl?.(url, value[0] === "1");
-          }
+        } else if (outsideUrl(value)) {
+          activate = () => options.onOpenExternalUrl?.(value);
         }
       }
       show(!!activate);

@@ -207,8 +207,8 @@ export interface RendererOptions {
   /** Receives a checked address and the person's new-tab preference. */
   readonly onOpenAddress?: (address: string, newTab: boolean) => void;
 
-  /** Receives the full web URL and the server's review requirement. */
-  readonly onOpenExternalUrl?: (url: string, needsReview: boolean) => void;
+  /** Receives a released outside URL on trusted activation. */
+  readonly onOpenExternalUrl?: (url: string) => void;
 
   /** Receives the mounted root's title, including resets. */
   readonly onTitleChange?: (title: string | undefined) => void;

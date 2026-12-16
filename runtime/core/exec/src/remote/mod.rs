@@ -99,7 +99,7 @@ impl RemoteRow {
 fn resolve(labels: &LabelDictionary, handle: &TimedLabel) -> Outcome<Evidence> {
     use commonfabric_core_kernel::{IntegrityAtom, Label};
     let label = labels.resolve(handle).map_err(|_| Failure::Refusal)?;
-    // A receiving host must review even a direct local copy.
+    // Only the originating deployment can attest a direct control copy.
     let local = |atom: &IntegrityAtom| {
         matches!(atom,
         IntegrityAtom::ExternalIngest(commonfabric_core_kernel::ExternalIngest::Channel { channel, .. })

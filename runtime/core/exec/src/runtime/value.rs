@@ -33,26 +33,6 @@ pub fn file_evidence(
     }))
 }
 
-pub(crate) const DIRECT_EVENT: &str = "cf:direct-event";
-
-/// RULING-PENDING(LABEL-109) Marks an unchanged control value for local link
-/// release. The empty digest keeps this marker outside every integrity floor.
-pub fn direct_event(sender: String) -> IntegrityAtom {
-    IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
-        channel: DIRECT_EVENT.into(),
-        audience: sender,
-        received_at: String::new(),
-        value_digest: String::new(),
-    })
-}
-
-pub(crate) fn is_direct_event(atom: &IntegrityAtom) -> bool {
-    matches!(atom, IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
-        channel, audience, received_at, value_digest,
-    }) if channel == DIRECT_EVENT && audience.starts_with("did:")
-        && received_at.is_empty() && value_digest.is_empty())
-}
-
 /// A row's stable identity and its owning relation.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RowKey {
@@ -493,7 +473,7 @@ fn direct_input_is_neither_authorship_nor_ingest_evidence() {
     use commonfabric_core_kernel::{
         IntegrityMatchEnv, IntegrityPattern, integrity_satisfies_floor, join_integrity,
     };
-    let marker = [direct_event("did:alice".into())];
+    let marker = [super::direct_event("did:alice".into())];
     assert!(join_integrity(&marker, &marker).is_empty());
     for floor in [
         IntegrityPattern::AuthoredBy {

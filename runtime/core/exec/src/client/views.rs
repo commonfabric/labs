@@ -354,7 +354,6 @@ fn constant_column(plan: &ExecutablePlan, view: ViewId, field: FieldId) -> bool 
 }
 
 /// Replaces link columns with the checked display values before diffing.
-/// The first ASCII digit on outside URLs carries the server's review bit.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn release_links(
     plan: &ExecutablePlan,
@@ -380,20 +379,18 @@ pub fn release_links(
                 let Some(field) = row.fields.get_mut(&hole.field.0) else {
                     continue;
                 };
-                // RULING-PENDING(LABEL-109) Only direct constants and unchanged
-                // person-supplied text may bypass review. A policy may attest
-                // authorship independently of the origin of the bytes.
                 let value = match (&hole.sink, &field.value) {
                     (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
-                    (SinkClass::OutsideLink, Some(Stored::Text(bytes))) => {
-                        let direct = field.labels.last().is_some_and(|label| {
-                            label.integrity.iter().any(crate::runtime::is_direct_event)
-                        });
-                        let needs_review = !constant && !direct;
+                    (SinkClass::OutsideLink, Some(Stored::Text(bytes)))
+                        if commonfabric_core_kernel::links::can_release(
+                            &field.labels,
+                            constant,
+                        ) =>
+                    {
                         std::str::from_utf8(bytes)
                             .ok()
                             .filter(|url| valid(url))
-                            .map(|url| format!("{}{url}", u8::from(needs_review)))
+                            .map(str::to_owned)
                     }
                     _ => None,
                 };
@@ -499,7 +496,7 @@ fn pack_output(
             let mut fields = PlanTable::new();
             for (&id, datum) in row.fields()? {
                 let ty = types.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
-                // RULING-PENDING(LABEL-109) Withhold only the destination. The
+                // Withhold only the destination. The
                 // link's children have independent display checks.
                 if (display_only.contains(&FieldId(id)) && *datum.value == Value::Undefined)
                     || !crate::cfc::readable(datum, evaluator.session.clearance(), labels)

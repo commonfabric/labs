@@ -65,7 +65,7 @@ interface HostPage {
   errors: string[];
   titles: string[];
   addresses: string[];
-  urls: [string, boolean][];
+  urls: string[];
 }
 
 declare global {
@@ -113,7 +113,7 @@ globalThis.host = {
       { deployment, device, assets,
         onTitleChange: title=>host.titles.push(title),
         onOpenAddress: address=>host.addresses.push(address),
-        onOpenExternalUrl:(url,review)=>host.urls.push([url,review]),
+        onOpenExternalUrl:url=>host.urls.push(url),
         onError: (e) => host.errors.push(String(e)) },
     );
     mounts.set(id, mount);
@@ -802,14 +802,17 @@ export default pattern((s:PatternState<State>)=>({
  <a href={s.bookmark}><span>Private bookmark</span></a>
  <a href={s.rooms.at(0)}><span>First room</span></a><a href={undefined}>Missing</a>
  <a href="https://example.test/constant">Constant</a>
+ <a href="mailto:team@example.org">Email</a>
+ <a href="tel:+15550123">Call</a>
  <input aria-label="Bookmark URL" onInput={save(s)}/>
  <a href={s.typed}>Typed</a>
  <button onClick={()=>capture(s)({value:"https://example.test/captured/"+s.title})}>Capture</button>
- <a href={s.captured}>Captured</a>
- <a href={s.url}>Composed</a>
- <a href="javascript:alert(1)">Script</a><a href="data:text/plain,hi">Data</a>
- <a href="blob:bad">Blob</a><a href="file:///bad">File</a><a href="cf://bad">Address</a>
- <a href="https://user@invalid.test">User</a><a href="bad">Invalid</a>
+ <a href={s.captured}><span>Captured</span></a>
+ <span>Saved {s.captured.length}</span>
+ <a href={s.url}><span>Composed</span></a>
+ <a href="javascript:alert(1)"><span>Script</span></a><a href="data:text/plain,hi"><span>Data</span></a>
+ <a href="blob:bad"><span>Blob</span></a><a href="file:///bad"><span>File</span></a><a href="cf://bad"><span>Address</span></a>
+ <a href="https://user@invalid.test"><span>User</span></a><a href="bad"><span>Invalid</span></a>
  </div>
 }));
 `;
@@ -827,17 +830,40 @@ async function exerciseLinks(
   );
   const constant = page.getByRole("link", { name: "Constant" });
   await constant.waitFor();
-  expect(await page.locator("#first a").count()).toBe(1);
-  await page.getByText("First room", { exact: true }).click();
+  const email = page.getByRole("link", { name: "Email" });
+  const call = page.getByRole("link", { name: "Call" });
+  expect(await page.locator("#first a").count()).toBe(3);
+  expect(await page.locator("#first a[href]").count()).toBe(0);
+  for (
+    const name of [
+      "First room",
+      "Script",
+      "Data",
+      "Blob",
+      "File",
+      "Address",
+      "User",
+      "Invalid",
+    ]
+  ) {
+    await page.getByText(name, { exact: true }).click();
+  }
   expect(await page.evaluate(() => host.addresses)).toEqual([]);
   expect(await page.evaluate(() => host.titles)).toEqual(["Rooms"]);
-  await constant.evaluate((a) => (a as HTMLElement).click());
+  for (const link of [constant, email, call]) {
+    await link.evaluate((a) => (a as HTMLElement).click());
+  }
   expect(await page.evaluate(() => host.urls)).toEqual([]);
   await constant.click();
-  expect(await page.evaluate(() => host.urls)).toEqual([[
+  await email.click();
+  await call.press("Enter");
+  const released = [
     "https://example.test/constant",
-    false,
-  ]]);
+    "mailto:team@example.org",
+    "tel:+15550123",
+  ];
+  expect(await page.evaluate(() => host.urls)).toEqual(released);
+  expect(page.context().pages()).toHaveLength(1);
   await page.getByText("Add room").click();
   await page.waitForFunction(() => host.addresses.length === 1);
   const destination = await page.evaluate(() => host.addresses[0]);
@@ -852,11 +878,9 @@ async function exerciseLinks(
   await room.click();
   await page.getByText("Rename").click();
   await page.waitForFunction(() => host.titles.at(-1) === "Updated");
-  await page.getByRole("link", { name: "Composed" }).click();
-  expect(await page.evaluate(() => host.urls.at(-1))).toEqual([
-    "https://example.test/?title=Updated",
-    true,
-  ]);
+  await page.getByText("Composed", { exact: true }).click();
+  expect(await page.getByRole("link", { name: "Composed" }).count()).toBe(0);
+  expect(await page.evaluate(() => host.urls)).toEqual(released);
   expect(await page.evaluate(() => host.addresses)).toEqual([
     destination,
     destination,
@@ -866,10 +890,19 @@ async function exerciseLinks(
   ).toEqual(initial);
   await page.evaluate(() => host.close("first"));
   const requests: string[] = [];
+  const referrers: string[] = [];
   await page.context().route("https://example.test/**", async (route) => {
     requests.push(route.request().url());
-    expect(route.request().headers().referer).toBeUndefined();
+    referrers.push(route.request().headers().referer ?? "");
     await route.fulfill({ contentType: "text/html", body: "Opened" });
+  });
+  const deliveries: string[] = [];
+  page.on("websocket", (socket) => {
+    socket.on("framereceived", ({ payload }) => {
+      if (typeof payload !== "string") {
+        deliveries.push(new TextDecoder().decode(payload));
+      }
+    });
   });
   const route = rowLocation(new URL(url), { address, embed: false });
   await page.goto(
@@ -897,21 +930,26 @@ async function exerciseLinks(
   await opensTab(() => page.getByRole("link", { name: "Typed" }).click());
   expect(await dialog.count()).toBe(0);
   expect(requests).toEqual(["https://example.test/constant", typed]);
+  expect(referrers).toEqual(["", ""]);
   await page.getByRole("button", { name: "Capture", exact: true }).click();
-  await page.getByRole("link", { name: "Captured" }).click();
-  await dialog.getByText("https://example.test/captured/Updated", {
-    exact: true,
-  })
-    .waitFor();
-  await dialog.getByText("Cancel", { exact: true }).click();
-  await page.getByRole("link", { name: "Composed" }).click();
-  await dialog.getByText("https://example.test/?title=Updated", { exact: true })
-    .waitFor();
-  expect(requests).toHaveLength(2);
-  const confirm = dialog.getByText("Open link", { exact: true });
-  await confirm.evaluate((button) => (button as HTMLElement).click());
-  expect(requests).toHaveLength(2);
-  await opensTab(() => confirm.click());
+  const captured = "https://example.test/captured/Updated";
+  await page.getByText(`Saved ${captured.length}`, { exact: true }).waitFor();
+  for (const name of ["Captured", "Composed"]) {
+    expect(await page.getByRole("link", { name }).count()).toBe(0);
+    await page.getByText(name, { exact: true }).click();
+    expect(await dialog.count()).toBe(0);
+  }
+  expect(requests).toEqual(["https://example.test/constant", typed]);
+  expect(page.context().pages()).toHaveLength(1);
+  expect(deliveries.some((frame) => frame.includes(typed))).toBe(true);
+  for (
+    const withheld of [
+      captured,
+      "https://example.test/?title=Updated",
+    ]
+  ) {
+    expect(deliveries.some((frame) => frame.includes(withheld))).toBe(false);
+  }
   const root = await client.resolve(address);
   if (root.kind !== "found") throw new Error("Missing root");
   const api = await client.describe(root.entity);
@@ -961,4 +999,8 @@ describe("links and title", () => {
   it("T-CLIENT-31 hands requests to an embedder and navigates from the shell", {
     ignore: noChrome,
   }, () => chrome((page) => compiledGuest(page, true)));
+
+  it("T-CLIENT-31 follows released links in WebKit", {
+    ignore: !playwrightInstalled("webkit"),
+  }, () => webkit((page) => compiledGuest(page, true)));
 });

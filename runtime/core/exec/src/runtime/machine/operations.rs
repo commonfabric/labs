@@ -51,7 +51,7 @@ impl Machine<'_, '_, '_> {
     // additionally observes authenticated membership and the field policy.
     fn project(&mut self, frame: &Frame<'_>, id: ValueId, field: FieldId) -> Step<Option<Slot>> {
         let source = self.arg(frame, id)?;
-        // RULING-PENDING(LABEL-109) Only a display-only leaf can be absent.
+        // Only a display-only leaf can be absent.
         // Resolve row existence normally, even when its field is unreadable.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(reads) = &self.display_reads

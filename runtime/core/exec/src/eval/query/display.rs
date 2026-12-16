@@ -37,7 +37,7 @@ pub(super) struct Mask {
 }
 
 impl Read<'_, '_> {
-    // RULING-PENDING(LABEL-109) Omit a scan or replace a parameter only if
+    // Omit a scan or replace a parameter only if
     // all its uses end at display destinations in one fixed record. Neither
     // the number nor the order of records may depend on an omitted input.
     pub(super) fn mask_display(

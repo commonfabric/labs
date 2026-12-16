@@ -17,6 +17,7 @@ pub mod index;
 #[cfg(not(target_arch = "wasm32"))]
 mod ingest;
 mod integrity;
+pub mod links;
 #[cfg(any(target_arch = "wasm32", test))]
 mod order;
 #[cfg(not(target_arch = "wasm32"))]

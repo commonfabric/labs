@@ -1147,7 +1147,7 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    // RULING-PENDING(LABEL-109) Follow only a direct event projection in the
+    // Follow only a direct event projection in the
     // entry block, optionally through the literal supplied to RowCreate.
     // The event leaf, its authenticated supplier and the SSA producer must
     // all agree. Equal text and policy attestations cannot establish a copy.

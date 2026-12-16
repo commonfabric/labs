@@ -26,7 +26,7 @@ import {
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
-import { readLocation, rowLocation } from "./location.ts";
+import { openExternalUrl, readLocation, rowLocation } from "./location.ts";
 import { committed, previewInvitation } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
 import { directoryFor, displayPanels, localSpace } from "./panels.ts";
@@ -348,37 +348,8 @@ async function browserRuntime(
                     globalThis.open(url, "_blank", "noopener,noreferrer");
                   } else location.assign(url);
                 },
-                onOpenExternalUrl(url, needsReview) {
-                  const open = () =>
-                    globalThis.open(url, "_blank", "noopener,noreferrer");
-                  if (!needsReview) {
-                    open();
-                    return;
-                  }
-                  // RULING-PENDING(LABEL-109) Show the complete destination
-                  // on a modal surface owned by the shell.
-                  const dialog = element("dialog");
-                  const destination = element("pre", url);
-                  destination.style.whiteSpace = "pre-wrap";
-                  destination.style.overflowWrap = "anywhere";
-                  dialog.append(
-                    element("h2", "Open this external link?"),
-                    destination,
-                  );
-                  action(dialog, "Cancel", () => {
-                    dialog.close();
-                    return Promise.resolve();
-                  });
-                  action(dialog, "Open link", () => {
-                    if (root.isConnected && !stopped && !ending) open();
-                    dialog.close();
-                    return Promise.resolve();
-                  });
-                  dialog.addEventListener("close", () => dialog.remove(), {
-                    once: true,
-                  });
-                  document.body.append(dialog);
-                  dialog.showModal();
+                onOpenExternalUrl(url) {
+                  openExternalUrl(url, globalThis);
                 },
               },
             );
