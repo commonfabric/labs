@@ -912,6 +912,11 @@ fn encode_value(
             write.u32(field.0)?;
             return write.byte(u8::from(*writable));
         }
+        Reference(commonfabric_core_exec::Reference::ExternalInstance(target)) if typed => {
+            write.byte(29)?;
+            write.bytes(&target.0)?;
+            return write.bytes(target.1.as_bytes());
+        }
         Reference(commonfabric_core_exec::Reference::Handle(id)) => {
             write.byte(22)?;
             return write.bytes(id.as_bytes());
@@ -1099,6 +1104,9 @@ impl Inputs<'_> {
             22 => Value::Reference(commonfabric_core_exec::Reference::Handle(id_from_bytes(
                 &read.fixed()?,
             ))),
+            29 if self.1 => Value::Reference(commonfabric_core_exec::Reference::ExternalInstance(
+                Box::new((read.fixed()?, id_from_bytes(&read.fixed()?))),
+            )),
             23 => Value::Principal(read_text(read)?),
             24 => Value::Opaque(Bytes(blob(read)?.to_vec())),
             25 => Value::Set(list(read, child)?),

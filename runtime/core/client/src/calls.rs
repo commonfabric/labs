@@ -57,7 +57,7 @@ impl Client {
             id,
             &address,
             "create",
-            json!({"home":home,"root":root.map(hex::encode)}),
+            (json!({"home":home,"root":root.map(hex::encode)}), vec![]),
             request,
             false,
         )
@@ -108,7 +108,7 @@ impl Client {
             instance: Some(instance.to_vec()),
         }
         .encode()?;
-        self.submit_labeled(id, &address, "set-root", json!({}), request, true)
+        self.submit_labeled(id, &address, "set-root", (json!({}), vec![]), request, true)
             .await
             .map(|reply| reply.json)
     }
@@ -171,7 +171,7 @@ impl Client {
         if required_surface.is_some() && reviewed.is_none() {
             return Err(usage("Expected a reviewed space verb").into());
         }
-        let event = if reserved {
+        let (event, instances) = if reserved {
             let arguments = values::reserved(&t.export, &args)?;
             let evidence = if let Some(verb) = reviewed {
                 let surface = required_surface.unwrap_or(Surface::Terminal);
@@ -179,32 +179,44 @@ impl Client {
             } else {
                 None
             };
-            EventMessage {
-                space: space(address)?.to_vec(),
-                instance: t.instance.to_vec(),
-                handler: t.export.id,
-                client_event_id: id.to_vec(),
-                plan: Some(t.description.plan_hash.0),
-                created_at_ms: now() as f64,
-                arguments,
-                evidence,
-                session_values: vec![],
-                owning_row: None,
-                dependencies: vec![],
-            }
+            (
+                EventMessage {
+                    space: space(address)?.to_vec(),
+                    instance: t.instance.to_vec(),
+                    handler: t.export.id,
+                    client_event_id: id.to_vec(),
+                    plan: Some(t.description.plan_hash.0),
+                    created_at_ms: now() as f64,
+                    arguments,
+                    evidence,
+                    session_values: vec![],
+                    owning_row: None,
+                    dependencies: vec![],
+                },
+                vec![],
+            )
         } else {
             values::event(
+                self,
                 address,
                 t.instance,
                 t.description.plan_hash,
                 &t.export,
                 id,
                 &args,
-            )?
+            )
+            .await?
         };
         let bytes = ClientMessage::Event(event).encode_scoped(self.branch)?;
-        self.submit_labeled(id, &t.address, &t.export.name, args, bytes, reserved)
-            .await
+        self.submit_labeled(
+            id,
+            &t.address,
+            &t.export.name,
+            (args, instances),
+            bytes,
+            reserved,
+        )
+        .await
     }
 
     /// A recipient may have no membership until this event commits.
@@ -252,7 +264,10 @@ impl Client {
             id,
             address,
             "redeem",
-            json!({"id":hex::encode(invitation),"secret":secret.map(hex::encode)}),
+            (
+                json!({"id":hex::encode(invitation),"secret":secret.map(hex::encode)}),
+                vec![],
+            ),
             ClientMessage::Event(event).encode_scoped(self.branch)?,
             true,
         )

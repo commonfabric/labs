@@ -195,7 +195,7 @@ fn export(id: u32, name: &str, kind: ExportKind) -> Export {
 /// SPACE-21: What is read from `members` is labeled with the space, as data
 /// written with no label is — public when `everyone` has `reader` or higher,
 /// and confidential to the space's readers otherwise.
-fn members_label(live: &Live) -> Label {
+pub(super) fn members_label(live: &Live) -> Label {
     let mut readers = Vec::new();
     for (subject, role) in live.core.queue_roles() {
         if role.can_read() {

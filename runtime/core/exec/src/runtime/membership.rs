@@ -151,7 +151,7 @@ impl World {
 impl MemberSnapshot {
     /// Outside the source space the destination has no implicit SPACE-10
     /// check. Carry the source readers as one confidentiality clause.
-    pub(crate) fn project(
+    pub fn project(
         store: &commonfabric_core_store::binding::Store,
         reader: &str,
         labels: &mut commonfabric_core_kernel::LabelDictionary,

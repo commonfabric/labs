@@ -312,7 +312,8 @@ of u32 field and value pairs, and 10 u32 relation and row identity.
 | 19        | Trusted u32 policy and text                                                |
 | 20        | u32 relation and allocation cause                                          |
 | 21        | Row target, u32 field and writable flag                                    |
-| 22        | 32-byte verb handle                                                        |
+| 22        | 32-byte verb or same-space instance handle                                 |
+| 29        | Event argument with a 32-byte target space and a 32-byte instance ID       |
 
 A row target is a confirmed reference (10) or a provisional reference (20). An
 allocation cause carries an event identifier blob, a 32-byte site and a u64

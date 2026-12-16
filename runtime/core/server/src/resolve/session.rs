@@ -81,6 +81,9 @@ impl SessionIds {
             Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
                 self.contains(space, *row.id.as_bytes())
             }
+            Value::Reference(Reference::ExternalInstance(target)) => {
+                target.0 != space && self.contains(target.0, *target.1.as_bytes())
+            }
             Value::Reference(Reference::Handle(id)) => self.contains(space, *id.as_bytes()),
             Value::Record(fields) => fields.values().all(check),
             Value::Array(items) | Value::Set(items) => items.iter().all(check),

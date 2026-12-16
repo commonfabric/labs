@@ -40,7 +40,8 @@ export type StructuralType =
     readonly fields: readonly InterfaceField[];
   }
   | { readonly kind: "array" | "optional"; readonly element: StructuralType }
-  | { readonly kind: "reference"; readonly rowType: number };
+  | { readonly kind: "reference"; readonly rowType: number }
+  | { readonly kind: "instance"; readonly interfaceId: number };
 
 const kinds = ["view", "query", "verb", "output"] as const;
 const calls = ["meets", "doesNotMeet", "atCommit"] as const;
@@ -129,6 +130,8 @@ function readType(r: FrameReader, depth = 0): StructuralType {
       return { kind: "array", element: readType(r, depth + 1) };
     case 4:
       return { kind: "reference", rowType: r.u32() };
+    case 6:
+      return { kind: "instance", interfaceId: r.u32() };
     case 5:
       return { kind: "optional", element: readType(r, depth + 1) };
     default:
@@ -164,6 +167,9 @@ function writeType(w: FrameWriter, t: StructuralType, depth = 0): void {
     case "optional":
       w.u8(t.kind === "array" ? 3 : 5);
       return writeType(w, t.element, depth + 1);
+    case "instance":
+      w.u8(6);
+      return w.u32(t.interfaceId);
     case "reference":
       w.u8(4);
       return w.u32(t.rowType);

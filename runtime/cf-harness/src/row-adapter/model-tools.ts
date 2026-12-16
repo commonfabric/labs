@@ -31,6 +31,9 @@ function inputSchema(type: StructuralType): JSONSchema {
             })
         ),
       };
+    case "instance":
+      // The row adapter issues row handles only.
+      return false;
     case "reference":
       return {
         type: "string",

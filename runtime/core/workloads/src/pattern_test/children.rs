@@ -20,17 +20,13 @@ pub(super) struct Created {
 
 pub(super) struct Children {
     imports: Vec<InstalledPlan>,
-    lock: Option<Lock>,
+    lock: Lock,
     committed: Map<Id, Created>,
 }
 
 impl Children {
     pub(super) fn new(source: &Pattern, imports: Vec<InstalledPlan>) -> Result<Self> {
-        let lock = if imports.is_empty() {
-            None
-        } else {
-            Some(Lock::parse(std::str::from_utf8(&source.lock).map_err(debug)?).map_err(debug)?)
-        };
+        let lock = Lock::parse(std::str::from_utf8(&source.lock).map_err(debug)?).map_err(debug)?;
         Ok(Self {
             imports,
             lock,
@@ -48,7 +44,7 @@ impl Children {
 }
 
 impl Instance<'_> {
-    fn declaration(&self, index: usize) -> Result<Declaration<'_>> {
+    pub(super) fn declaration(&self, index: usize) -> Result<Declaration<'_>> {
         Ok(Declaration {
             plan: self
                 .children
@@ -56,11 +52,7 @@ impl Instance<'_> {
                 .get(index)
                 .unwrap_or(&self.plan)
                 .verified(),
-            lock: self
-                .children
-                .lock
-                .as_ref()
-                .ok_or("missing linked plan lock")?,
+            lock: &self.children.lock,
             name: &self.source.plans[index].root,
         })
     }

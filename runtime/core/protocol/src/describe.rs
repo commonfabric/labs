@@ -70,6 +70,8 @@ pub enum Type {
     Union(Vec<Field>),
     Array(Box<Type>),
     Reference(u32),
+    /// A local handle or a space-qualified instance satisfying this contract.
+    Instance(u32),
     Optional(Box<Type>),
 }
 
@@ -193,6 +195,7 @@ impl Type {
             2 => Self::Union(fields(r, depth + 1)?),
             3 => Self::Array(Box::new(Self::read(r, depth + 1)?)),
             4 => Self::Reference(r.u32()?),
+            6 => Self::Instance(r.u32()?),
             5 => Self::Optional(Box::new(Self::read(r, depth + 1)?)),
             _ => return Err(Error::Encoding),
         })
@@ -217,6 +220,10 @@ impl Type {
             Self::Array(t) | Self::Optional(t) => {
                 w.byte(if matches!(self, Self::Array(_)) { 3 } else { 5 })?;
                 t.write(w, depth + 1)
+            }
+            Self::Instance(n) => {
+                w.byte(6)?;
+                w.u32(*n)
             }
             Self::Reference(n) => {
                 w.byte(4)?;
@@ -692,6 +699,17 @@ fn project(
 mod tests {
     use super::*;
     use serde_json::Value;
+    #[test]
+    fn instance_contract_round_trip() {
+        let ty = Type::Array(Box::new(Type::Optional(Box::new(Type::Instance(83)))));
+        let mut writer = Writer::payload();
+        ty.write(&mut writer, 0).unwrap();
+        let bytes = writer.finish();
+        let mut reader = Reader::payload(&bytes);
+        assert_eq!(Type::read(&mut reader, 0).unwrap(), ty);
+        reader.finish().unwrap();
+    }
+
     #[test]
     fn shared_interfaces() {
         let file: Value =

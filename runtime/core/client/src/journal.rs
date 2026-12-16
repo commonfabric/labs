@@ -61,6 +61,8 @@ struct Entry {
     verb: String,
     reserved: bool,
     args: Json,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    instances: Vec<String>,
     branch: Option<u64>,
     request: String,
 }
@@ -159,7 +161,7 @@ impl Client {
         id: Id,
         address: &Address,
         verb: &str,
-        args: Json,
+        (args, instances): (Json, Vec<String>),
         bytes: Vec<u8>,
         reserved: bool,
     ) -> Result<LabeledOutcome> {
@@ -172,6 +174,7 @@ impl Client {
             verb: verb.into(),
             reserved,
             args,
+            instances,
             branch: self.branch,
             request: hex::encode(&bytes),
         };
@@ -204,7 +207,33 @@ impl Client {
             return Err(usage("Retry window elapsed").into());
         }
         let bytes = hex::decode(&entry.request)?;
+        self.resolve_instances(&entry).await?;
         self.transmit(&entry, bytes).await
+    }
+
+    // Session naming rights expire on disconnect. Resolve the exact IDs from
+    // admission, including the original target of any root alias.
+    async fn resolve_instances(&mut self, entry: &Entry) -> Result<()> {
+        if !entry.instances.is_empty() {
+            let target = parse_lenient(&entry.target, None)?;
+            let base = at(
+                &target,
+                target.entity().ok_or("Missing entity")?.clone(),
+                vec![],
+            )?;
+            // A sender cannot resolve the target, and a committed receipt
+            // survives a revoked provider. Admission decides redelivery.
+            for address in std::iter::once(Ok(base))
+                .chain(entry.instances.iter().map(|s| parse_lenient(s, None)))
+            {
+                if let Err(error) = self.lookup(&address?).await
+                    && !crate::read::not_found(&*error)
+                {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Queries a call from any session of its original principal.
@@ -383,6 +412,7 @@ impl Client {
                 {
                     return Err(e);
                 }
+                next.resolve_instances(entry).await?;
                 let reply = next.exchange(bytes).await?;
                 *self = next;
                 reply

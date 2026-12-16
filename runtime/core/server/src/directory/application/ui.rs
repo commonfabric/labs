@@ -437,7 +437,13 @@ impl Browser {
         let mut image = view_image(plan, &request, &eval, &display, labels, project).ok()?;
         windows.origins = projection.origins;
         if project {
-            windows.collect(live, peer, &eval, &request, &display, &image, labels, 0, 0)?;
+            let collected =
+                windows.collect(live, peer, &eval, &request, &display, &image, labels, 0, 0);
+            dependencies.append(&mut windows.dependencies);
+            if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
+                return None;
+            }
+            collected?;
         }
         let check = if project {
             views::check_window
@@ -666,7 +672,6 @@ impl Browser {
                 .insert((peer.id, 0, key, hash), Arc::downgrade(&state));
             self.providers.insert(key, state);
         }
-        dependencies.extend(windows.dependencies);
         self.rows = current;
         self.window = Some(window);
         Some(bytes)

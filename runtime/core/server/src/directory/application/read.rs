@@ -32,6 +32,8 @@ pub(crate) struct Read {
     pub(super) slot: ViewId,
     recipient: Recipient,
     pub positions: Positions,
+    pub(in crate::directory) unchanged: bool,
+    pub(in crate::directory) deferred: bool,
     pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
     /// The bound the last refused release reached, where this session may
     /// be told it.
@@ -211,6 +213,8 @@ impl Read {
                 id: peer.id.to_vec(),
             }),
             positions: Positions::default(),
+            unchanged: false,
+            deferred: false,
             dependencies: Default::default(),
             limit: None,
         })
@@ -232,6 +236,20 @@ impl Read {
             .filter(|p| p.hash == self.hash)
     }
 
+    // Keep the previous delivery until the directory holds all source turns.
+    fn defer(
+        &mut self,
+        live: &Live,
+        delta: bool,
+        dependencies: &std::collections::BTreeSet<[u8; 32]>,
+    ) -> bool {
+        self.deferred = delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow());
+        if self.deferred {
+            self.dependencies.extend(dependencies);
+        }
+        self.deferred
+    }
+
     pub fn release(
         &mut self,
         live: &Live,
@@ -242,19 +260,20 @@ impl Read {
         delta: bool,
     ) -> Option<Vec<u8>> {
         self.limit = None;
+        self.deferred = false;
         // The first release shares the subscription's authenticated turn.
         // Every subsequent release reopens the branch under live authority.
         let mut installed = match self.initial.take() {
             Some(plan) => *plan,
             None => self.current(live, peer, demand.branch)?,
         };
-        if let Some(browser) = &mut self.browser {
+        if self.browser.is_some() {
             installed.ui = Some(super::Ui::load(
                 live.core.store(),
                 &installed.plan,
                 self.instance,
             )?);
-            browser.attach(
+            self.browser.as_mut()?.attach(
                 live,
                 peer,
                 demand.branch.unwrap_or(0),
@@ -262,9 +281,12 @@ impl Read {
                 self.hash,
             );
             let projection = live.projection(peer, self.instance, &installed, true)?;
-            self.positions = projection.positions;
-            self.dependencies.clone_from(&projection.dependencies);
-            let bytes = browser.release(
+            if self.defer(live, delta, &projection.dependencies) {
+                return None;
+            }
+            let positions = projection.positions;
+            let mut dependencies = projection.dependencies.clone();
+            let bytes = self.browser.as_mut()?.release(
                 live,
                 peer,
                 demand,
@@ -273,10 +295,16 @@ impl Read {
                 &mut self.recipient,
                 &installed,
                 projection,
-                &mut self.dependencies,
+                &mut dependencies,
                 delta,
-            )?;
-            return Some(bytes);
+            );
+            if bytes.is_none() {
+                self.defer(live, delta, &dependencies);
+                return None;
+            }
+            self.positions = positions;
+            self.dependencies = dependencies;
+            return bytes;
         }
         if self.delivery.is_none() {
             self.sponsor(live, &installed, crate::lifecycle::now() as i64)?;
@@ -307,9 +335,18 @@ impl Read {
             == commonfabric_core_ir::plan::RowSetMode::Skip;
         let compute = |named| {
             let mut failure = None;
+            let mut deferred = None;
             let computed = live
                 .projection_of(peer, self.instance, &installed, skip, named)
                 .and_then(|projection| {
+                    if delta
+                        && !projection
+                            .dependencies
+                            .is_disjoint(&live.application.busy_sources.borrow())
+                    {
+                        deferred = Some(projection.dependencies);
+                        return None;
+                    }
                     self.compute(
                         live,
                         peer,
@@ -322,12 +359,19 @@ impl Read {
                         &mut failure,
                     )
                 });
-            (computed, failure)
+            (computed, failure, deferred)
         };
         let compare = || {
-            let (computed, failure) = compute(super::reads::view(&installed.plan, self.slot));
+            let (computed, failure, deferred) =
+                compute(super::reads::view(&installed.plan, self.slot));
             if check_loads() {
-                let (whole, other) = compute(None);
+                let (whole, other, other_deferred) = compute(None);
+                assert_eq!(
+                    deferred.is_some(),
+                    other_deferred.is_some(),
+                    "CF_CHECK_LOADS: view {:?} defer",
+                    self.slot
+                );
                 assert_eq!(
                     computed.as_ref().map(Computed::sent),
                     whole.as_ref().map(Computed::sent),
@@ -350,9 +394,9 @@ impl Read {
                     );
                 }
             }
-            (computed, failure)
+            (computed, failure, deferred)
         };
-        let (computed, failure) = if check_loads() {
+        let (computed, failure, deferred) = if check_loads() {
             commonfabric_core_store::binding::Reader::with_snapshot(
                 &live.reader,
                 crate::lifecycle::now() / 1000,
@@ -362,6 +406,10 @@ impl Read {
         } else {
             compare()
         };
+        if let Some(dependencies) = deferred {
+            self.defer(live, delta, &dependencies);
+            return None;
+        }
         self.limit = failure.and_then(|(error, visible)| {
             if visible && error.cause == commonfabric_core_exec::Refusal::Limit {
                 error.bound
@@ -374,7 +422,11 @@ impl Read {
             next,
             mut positions,
             dependencies,
+            unchanged,
         } = computed?;
+        if delta {
+            self.unchanged = unchanged;
+        }
         let view = self.slot;
         let count = &demand.window.count;
         if let Some(delivery) = &mut self.delivery {
@@ -524,8 +576,9 @@ impl Read {
             session: &session,
             policy: &policy,
         };
-        let (bytes, next) = if delta {
+        let (bytes, next, unchanged) = if delta {
             let edits = views::diff(self.recipient.views(sub)?, &image);
+            let unchanged = edits.values().all(|changes| changes.is_empty());
             let frame = client::Frame {
                 sequence: 1,
                 plans: vec![],
@@ -557,7 +610,7 @@ impl Read {
             else {
                 return None;
             };
-            (f.deltas.pop()?.delta, checked.into_recipient())
+            (f.deltas.pop()?.delta, checked.into_recipient(), unchanged)
         } else {
             let first = client::First {
                 sequence: 1,
@@ -584,13 +637,14 @@ impl Read {
             };
             let mut next = Recipient::new(session.clone());
             next.admit(&checked).ok()?;
-            (f.rows, next)
+            (f.rows, next, false)
         };
         Some(Computed {
             bytes,
             next,
             positions,
             dependencies,
+            unchanged,
         })
     }
 }
@@ -603,6 +657,7 @@ struct Computed {
     next: Recipient,
     positions: Positions,
     dependencies: std::collections::BTreeSet<[u8; 32]>,
+    unchanged: bool,
 }
 
 impl Computed {

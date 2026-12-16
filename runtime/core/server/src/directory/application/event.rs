@@ -383,7 +383,12 @@ impl Live {
                         registry,
                     )
                 };
+                // A busy source gives no evidence of absence. Leave the event
+                // retryable under the same ID, without committing a refusal.
                 let mut prepared = match prepared {
+                    _ if !self.application.busy_sources.borrow().is_empty() => {
+                        Err(ReasonClass::Unavailable)
+                    }
                     Err(class @ (ReasonClass::Invalid | ReasonClass::NotFound)) => Err(class),
                     Err(class) => Ok((
                         EventOverlay::new(invocation(
@@ -566,16 +571,6 @@ impl Live {
             resolver.checked_arguments(store, &ids, &message, true)?
         };
         drop(ids);
-        if !p.plan.interface.requires.is_empty() {
-            super::inputs::check_arguments(
-                self,
-                peer,
-                p,
-                p.plan.handlers[&handler].argument_row_type,
-                &input,
-            )
-            .ok_or(ReasonClass::Invalid)?;
-        }
         let Value::Record(fields) = &*input.value else {
             return Err(ReasonClass::Invalid);
         };
@@ -965,16 +960,6 @@ impl Execution<'_> {
                 claim = Some(id);
             }
         }
-        let query_bindings = BTreeMap::new();
-        let authority = BTreeMap::new();
-        let mut evaluator = Evaluator::new(
-            &verified,
-            &world,
-            &caller,
-            &self.application.identity,
-            &query_bindings,
-            &authority,
-        );
         // Replay takes the original labels from admission, even when the
         // signing session has since closed or changed its read bound.
         let logged_label = |index: usize| {
@@ -985,6 +970,62 @@ impl Execution<'_> {
                 .and_then(super::ui::portable)
                 .ok_or(ReasonClass::Policy)
         };
+        let mut external = BTreeMap::new();
+        let mut supplied = None;
+        if let Input::Verb(peer, m, ..) = input {
+            let class = logged_label(0)?;
+            let mut argument = commonfabric_core_abi::Core::pending_arguments(
+                &m.arguments,
+                &labels.intern(class).map_err(|_| ReasonClass::Policy)?,
+            )
+            .ok_or(ReasonClass::Invalid)?;
+            let mut edges = std::collections::BTreeSet::new();
+            super::inputs::instance_arguments(
+                plan,
+                definition.argument_row_type,
+                &mut argument,
+                &mut edges,
+                &mut external,
+            )
+            .ok_or(ReasonClass::Invalid)?;
+            if !edges.is_empty() {
+                let live = self
+                    .live
+                    .filter(|_| installed.branch.is_none())
+                    .ok_or(ReasonClass::NotFound)?;
+                let mut host = crate::exec_core::composition::Frame::directory(
+                    installed.hash,
+                    commonfabric_core_ir::identity::Id::from_bytes(instance),
+                    session.clone(),
+                    caller.clone(),
+                    world,
+                    positions.space,
+                );
+                for edge in edges {
+                    live.project_handle(
+                        peer,
+                        &mut host,
+                        &verified,
+                        (edge.0, edge.1, &mut argument.label.clone()),
+                        external.get(&edge.0).copied(),
+                        &mut labels,
+                    )
+                    .ok_or(ReasonClass::NotFound)?;
+                }
+                world = host.world;
+            }
+            supplied = Some(argument);
+        }
+        let query_bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let mut evaluator = Evaluator::new(
+            &verified,
+            &world,
+            &caller,
+            &self.application.identity,
+            &query_bindings,
+            &authority,
+        );
         let mut values = BTreeMap::new();
         let allocations = Default::default();
         if installed.ui.is_some()
@@ -1051,14 +1092,8 @@ impl Execution<'_> {
                 fuel = plan.rules[&activation.id].budget.fuel;
                 activation.argument(self, viewer, &mut labels, &mut fuel)?
             }
-            Input::Verb(_, m, ..) => {
-                let mut argument = commonfabric_core_abi::Core::pending_arguments(
-                    &m.arguments,
-                    &labels
-                        .intern(logged_label(0)?)
-                        .map_err(|_| ReasonClass::Policy)?,
-                )
-                .ok_or(ReasonClass::Invalid)?;
+            Input::Verb(..) => {
+                let mut argument = supplied.ok_or(ReasonClass::Invalid)?;
                 crate::directory::files::admit(
                     &mut argument,
                     actor,
@@ -1180,6 +1215,23 @@ impl Execution<'_> {
             });
         }
         let mut effects = Effects::default();
+        effects.external = external;
+        for (&space_id, turn) in self.application.sources.borrow().iter() {
+            if let Some(live) = turn.slot.live.as_ref() {
+                let head = live
+                    .reader
+                    .borrow_mut()
+                    .read(|s| s.image_positions())
+                    .map_err(|_| ReasonClass::Unavailable)?;
+                effects
+                    .basis
+                    .push(commonfabric_core_store::log::RemoteBasisEntry {
+                        space_id,
+                        generation: live.generation,
+                        position: head.batch,
+                    });
+            }
+        }
         // A forwarding verb has no local write. Admit its target under the
         // original principal and commit the receiver's overlay with the
         // original invocation receipt. Mixed or recursive sends fail closed.
@@ -2264,6 +2316,7 @@ fn commit(
         &mut sequencer,
         vec![queued],
         BatchOptions {
+            remote_basis: effects.basis.clone(),
             derive: Some(&mut prepare),
             write_plane: Some(Box::new(|writer, records| {
                 if !records.is_empty() {

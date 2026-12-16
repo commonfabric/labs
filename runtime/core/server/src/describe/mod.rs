@@ -102,6 +102,9 @@ impl Schema<'_> {
                 Type::Array(Box::new(self.ty(*element, next)?))
             }
             TypeDef::Optional { value } => Type::Optional(Box::new(self.ty(*value, next)?)),
+            TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } => Type::Instance(interface.0),
             TypeDef::Reference { kind } => Type::Reference(match kind {
                 RefKind::RowRef { row_type }
                 | RefKind::FieldRef { row_type, .. }

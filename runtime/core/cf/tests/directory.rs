@@ -3530,3 +3530,96 @@ fn custom_home_lock_opts_out_of_system_publications() {
     let base = home["address"].as_str().unwrap();
     assert_eq!(s.ok(&["follows", base])["edits"], json!([]));
 }
+
+#[test]
+fn loom_instance_arguments_use_local_addresses_and_another_spaces_root() {
+    let s = Server::start();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/loom");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let save = |space: &str, file: &str| {
+        s.ok(&["save", space, path.join(file).to_str().unwrap(), "--first"])
+    };
+    let saved = save(space, "main.tsx");
+    let loom = s.ok(&["instantiate", space, saved["lineage"].as_str().unwrap()]);
+    let app = loom["instance"].as_str().unwrap();
+    let saved = save(space, "note.tsx");
+    let lineage = saved["lineage"].as_str().unwrap();
+    let local = s.ok(&["instantiate", space, lineage]);
+    let note = local["instance"].as_str().unwrap();
+    let remote = s.ok(&["create", "--root", lineage]);
+    let other = remote["address"].as_str().unwrap();
+    let lock = s.dir.path().join("note.lock");
+    fs::write(&lock, saved["lock"].as_str().unwrap()).unwrap();
+    s.ok(&[
+        "save",
+        other,
+        path.join("note.tsx").to_str().unwrap(),
+        "--first",
+        "--lock",
+        lock.to_str().unwrap(),
+    ]);
+    let remote = s.ok(&["instantiate", other, lineage, "--root"]);
+    let description = s.ok(&["describe", app]);
+    let verb = description["exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "addPanel")
+        .unwrap();
+    let ty = &verb["event"]["record"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "piece")
+        .unwrap()["type"];
+    assert!(ty["instance"].is_u64(), "{ty}");
+    let add = format!("{app}/addPanel");
+    let short = note.rsplit('/').next().unwrap();
+    for (label, piece) in [
+        ("Local", note),
+        ("Short", short),
+        ("Hex", &short[7..]),
+        ("Other", remote["instance"].as_str().unwrap()),
+        ("Root", other),
+    ] {
+        s.ok(&[
+            "call",
+            &add,
+            &json!({"label":label,"piece":piece}).to_string(),
+        ]);
+    }
+    let panels = s.ok(&["read", &format!("{app}/panels")]);
+    for label in ["Local", "Short", "Hex", "Other", "Root"] {
+        assert!(panels["edits"].to_string().contains(label), "{panels}");
+    }
+    // The second viewer owns none of the panels, so only the open flag
+    // can be true in each projected panel.
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let open = || {
+        let view = s.run(2, &["read", &format!("{app}/panels")], 0);
+        scalar(&view)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|panel| panel.as_object().unwrap().values().any(|v| v == true))
+            .count()
+    };
+    assert_eq!(open(), 3);
+    s.ok(&["grant", other, &did(2), "reader", "--confirm-stdin"]);
+    assert_eq!(open(), 5);
+    for piece in ["cfrow1:abc", &format!("{note}/title"), "bad address"] {
+        assert_eq!(
+            s.run(
+                1,
+                &[
+                    "call",
+                    &add,
+                    &json!({"label":"Bad","piece":piece}).to_string()
+                ],
+                2
+            )["status"],
+            "usage"
+        );
+    }
+}
