@@ -1,4 +1,4 @@
-//! Isolates unreadable inputs before a single-row display projection runs.
+//! Isolates unreadable inputs before a display projection runs.
 //! Reading them in the function would put their labels on its fuel observation
 //! and refuse even the independent children of a link.
 
@@ -10,6 +10,7 @@ impl Evaluator<'_> {
     pub fn read_display(
         &self,
         view: ViewId,
+        display: &Clearance,
         args: &[Datum],
         labels: &mut LabelDictionary,
         budget: u64,
@@ -18,7 +19,7 @@ impl Evaluator<'_> {
         let query = self.plan.views.get(&view).ok_or(Refusal::Missing)?.query;
         evaluate(
             self,
-            (query, args, Some(view)),
+            (query, args, Some((view, display))),
             labels.public(),
             labels,
             budget,
@@ -30,6 +31,7 @@ impl Evaluator<'_> {
 
 #[derive(Default)]
 pub(super) struct Mask {
+    pub reads: Option<Rc<crate::runtime::DisplayReads>>,
     pub scans: Vec<usize>,
     pub fields: Vec<u32>,
 }
@@ -41,6 +43,7 @@ impl Read<'_, '_> {
     pub(super) fn mask_display(
         &mut self,
         view: ViewId,
+        display: &Clearance,
         query: &QueryDef,
         params: &mut [(ParameterId, (&Parameter, Datum))],
     ) -> Result<Mask, Refusal> {
@@ -60,10 +63,33 @@ impl Read<'_, '_> {
             .collect::<std::collections::BTreeSet<_>>();
         let mut mask = Mask::default();
         let end = query.output.node.0 as usize;
-        if holes.is_empty()
-            || !query.nodes[..end]
-                .iter()
-                .all(|n| matches!(n.operator, Operator::Scan { .. }))
+        if holes.is_empty() {
+            return Ok(mask);
+        }
+        if let Operator::Map {
+            function,
+            sub_key: None,
+            ..
+        }
+        | Operator::Project {
+            function,
+            filter: false,
+            ..
+        } = query.nodes[end].operator
+        {
+            let body = &plan.functions[function.0 as usize].body;
+            self.charge(body.instructions.len())?;
+            mask.reads = display_reads(body, &holes).map(|slots| {
+                Rc::new(crate::runtime::DisplayReads {
+                    slots,
+                    display: display.clone(),
+                })
+            });
+            return Ok(mask);
+        }
+        if !query.nodes[..end]
+            .iter()
+            .all(|n| matches!(n.operator, Operator::Scan { .. }))
         {
             return Ok(mask);
         }
@@ -88,7 +114,11 @@ impl Read<'_, '_> {
             let denied = !self
                 .labels
                 .can_access_id(clearance, &label)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| Refusal::Refused)?
+                || !self
+                    .labels
+                    .can_access_id(display, &label)
+                    .map_err(|_| Refusal::Refused)?;
             if denied {
                 mask.scans.push(index);
             }
@@ -96,7 +126,9 @@ impl Read<'_, '_> {
         }
         let mut denied = std::collections::BTreeSet::new();
         for (id, (param, datum)) in params {
-            if !cfc::readable(datum, clearance, self.labels).map_err(|_| Refusal::Refused)? {
+            if !cfc::readable(datum, clearance, self.labels).map_err(|_| Refusal::Refused)?
+                || !cfc::readable(datum, display, self.labels).map_err(|_| Refusal::Refused)?
+            {
                 denied.insert(*id);
                 // These placeholders stay within the function. The checked
                 // projection erases every affected field before windowing.
@@ -198,4 +230,47 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusa
             .collect());
     }
     Err(Refusal::Refused)
+}
+
+// Only terminal RowGet instructions feeding the returned record directly may
+// omit a read. A second use in any computation keeps the normal read checks.
+fn display_reads(body: &Block, holes: &std::collections::BTreeSet<u32>) -> Option<Vec<bool>> {
+    use Operation::*;
+    let (record, prefix) = body.instructions.split_last()?;
+    let RecordNew { fields } = &record.operation else {
+        return None;
+    };
+    let base = body.parameters.len();
+    if !matches!(body.exit, Exit::Return{value:Some(id)} if id.0 as usize == base + prefix.len()) {
+        return None;
+    }
+    let mut omit = vec![false; base + prefix.len()];
+    for entry in fields {
+        omit[entry.value.0 as usize] = holes.contains(&entry.field);
+    }
+    for entry in fields {
+        if !holes.contains(&entry.field) {
+            omit[entry.value.0 as usize] = false;
+        }
+    }
+    for instruction in prefix {
+        instruction.result?;
+        let mut used = |v: &ValueId| omit[v.0 as usize] = false;
+        match &instruction.operation {
+            RowGet { row, .. } | RowResolve { row, .. } => used(row),
+            Constant { .. } | OptionalNone => {}
+            Library { arguments, .. } => arguments.iter().for_each(used),
+            OptionalSome { value }
+            | OptionalGet { value }
+            | OptionalIsSome { value }
+            | Convert { value, .. }
+            | Not { value } => used(value),
+            NumberCompare { left, right, .. } | NumberArithmetic { left, right, .. } => {
+                used(left);
+                used(right);
+            }
+            _ => return None,
+        }
+    }
+    Some(omit)
 }

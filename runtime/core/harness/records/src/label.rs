@@ -293,6 +293,7 @@ kernel_form!(IntegrityAtomForm, "IntegrityAtom", |generator| {
                 object(json!({ "subject": string() }), &["subject"], true),
             ),
             variant("prompt_slot_influence", json!(influence)),
+            { "type": "string", "const": "direct_event_input" },
         ],
     })
 });

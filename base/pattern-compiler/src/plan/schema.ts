@@ -1939,7 +1939,7 @@ const interfaceDef: Codec<InterfaceDef> = {
       senderHandlers.write(writer, value.ownerHandlers);
     }
     if (value.openedHandlers?.size) {
-      writer.tag(0xf7);
+      writer.tag(0xf6);
       senderHandlers.write(writer, value.openedHandlers);
     }
   },
@@ -1992,7 +1992,7 @@ const interfaceDef: Codec<InterfaceDef> = {
       }
       exports = { ...exports, ownerHandlers: handlers };
     }
-    if (reader.peekTag() === 0xf7) {
+    if (reader.peekTag() === 0xf6) {
       reader.tag();
       const handlers = senderHandlers.read(reader);
       if (!handlers.size) {

@@ -128,6 +128,16 @@ fn exercise(fixture: &serde_json::Value) {
                     panic!("missing card")
                 };
                 if scenario != "activity" {
+                    // The unsliced collection exports each item under its
+                    // locked output ID. The window exposes the item directly.
+                    let card = if scenario == "all" {
+                        let Value::Record(item) = &*card[&query.0].value else {
+                            panic!("missing exported item")
+                        };
+                        item
+                    } else {
+                        card
+                    };
                     assert_eq!(
                         *card[&0].value,
                         Value::Text(Text::from(format!("Topic {}", offset + 1).as_str()))

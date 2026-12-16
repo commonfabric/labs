@@ -81,7 +81,10 @@ export function bindLink(
           if (
             parsed && ["http:", "https:"].includes(parsed.protocol) &&
             parsed.host && !parsed.username && !parsed.password &&
-            !url.split("/")[2].includes("@")
+            !url.slice(url.indexOf("://") + 3).split(/[/?#]/, 1)[0].includes(
+              "@",
+            ) &&
+            !url.includes("\\")
           ) {
             activate = () => options.onOpenExternalUrl?.(url, value[0] === "1");
           }

@@ -323,7 +323,7 @@ fn window(
     let mut image = views::Image::new();
     let mut counters = Default::default();
     views::walk(plan, sub, |id, nested| {
-        let mut out = eval.read_display(id, &[], labels, 16_777_216, &mut counters)?;
+        let mut out = eval.read_display(id, display, &[], labels, 16_777_216, &mut counters)?;
         let slot = if let Some(w) = nested {
             out = eval.template_window(
                 plan.views[&id].query,

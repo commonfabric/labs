@@ -23,6 +23,7 @@ pub fn join_integrity(a: &[IntegrityAtom], b: &[IntegrityAtom]) -> Vec<Integrity
                 IntegrityAtom::PolicyCertified { .. } => true,
                 // Value-bound claims under §15.
                 IntegrityAtom::RepresentsPrincipal { .. }
+                | IntegrityAtom::DirectEventInput
                 | IntegrityAtom::AuthoredBy { .. }
                 | IntegrityAtom::ExternalIngest(_)
                 | IntegrityAtom::TransformedBy(_) => false,

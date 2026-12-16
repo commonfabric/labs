@@ -356,6 +356,7 @@ fn integrity_atoms() -> Vec<kernel::IntegrityAtom> {
             subject: "did:key:ada".into(),
         },
         IntegrityAtom::PromptSlotInfluence(Box::new(influence())),
+        IntegrityAtom::DirectEventInput,
     ]
 }
 
@@ -377,6 +378,7 @@ fn integrity_variant(atom: &kernel::IntegrityAtom) -> &'static str {
         IntegrityAtom::RuntimeImage { .. } => "runtime_image",
         IntegrityAtom::RepresentsPrincipal { .. } => "represents_principal",
         IntegrityAtom::PromptSlotInfluence(_) => "prompt_slot_influence",
+        IntegrityAtom::DirectEventInput => "direct_event_input",
     }
 }
 
@@ -419,6 +421,7 @@ fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
             "runtime_image",
             "represents_principal",
             "prompt_slot_influence",
+            "direct_event_input",
         ],
     );
 

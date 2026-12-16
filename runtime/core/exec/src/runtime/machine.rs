@@ -282,6 +282,8 @@ struct Machine<'p, 'e, 'k> {
     trace_reads: bool,
     #[cfg(not(target_arch = "wasm32"))]
     projection: Option<Projection>,
+    #[cfg(not(target_arch = "wasm32"))]
+    display_reads: Option<Rc<crate::runtime::DisplayReads>>,
 }
 
 #[derive(Default, Clone)]
@@ -290,6 +292,8 @@ pub(crate) struct QueryInputs {
     pub trace_reads: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub projection: Option<Projection>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub display_reads: Option<Rc<crate::runtime::DisplayReads>>,
 }
 
 /// Selects the inherited control label and host state for a function run.
@@ -372,6 +376,8 @@ pub(crate) fn execute(
         trace_reads: query.trace_reads,
         #[cfg(not(target_arch = "wasm32"))]
         projection: query.projection,
+        #[cfg(not(target_arch = "wasm32"))]
+        display_reads: query.display_reads,
         legacy_reasons,
     };
     #[cfg(not(target_arch = "wasm32"))]

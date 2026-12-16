@@ -364,13 +364,16 @@ pub fn release_links(
 ) {
     use commonfabric_core_kernel::IntegrityAtom;
     for (&(view, _), output) in image {
+        let mut released = PlanSet::new();
         for hole in plan
             .templates
             .values()
             .filter(|t| t.view == view)
             .flat_map(|t| t.holes.values())
         {
-            if !matches!(hole.sink, SinkClass::InsideLink | SinkClass::OutsideLink) {
+            if !matches!(hole.sink, SinkClass::InsideLink | SinkClass::OutsideLink)
+                || !released.insert(hole.field)
+            {
                 continue;
             }
             let constant = constant_column(plan, view, hole.field);
@@ -379,16 +382,17 @@ pub fn release_links(
                     continue;
                 };
                 // RULING-PENDING(LABEL-109) Only direct constants and unchanged
-                // person-authored values may bypass review. Composition drops
-                // the AuthoredBy claim at the operation that changes the text.
+                // person-supplied text may bypass review. A policy may attest
+                // authorship independently of the origin of the bytes.
                 let value = match (&hole.sink, &field.value) {
                     (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
                     (SinkClass::OutsideLink, Some(Stored::Text(bytes))) => {
                         let authored = field.labels.last().is_some_and(|label| {
-                            label.integrity.iter().any(|atom| {
-                                matches!(atom, IntegrityAtom::AuthoredBy { sender, message_id: None }
-                                    if sender.starts_with("did:"))
-                            })
+                            label.integrity.contains(&IntegrityAtom::DirectEventInput)
+                                && label.integrity.iter().any(|atom| {
+                                    matches!(atom, IntegrityAtom::AuthoredBy { sender, message_id: None }
+                                        if sender.starts_with("did:"))
+                                })
                         });
                         let needs_review = !constant && !authored;
                         std::str::from_utf8(bytes)

@@ -162,6 +162,200 @@ impl Schema<'_> {
         Ok(editors)
     }
 
+    // Link release replaces the column in every row of the view. No other
+    // consumer may see the replacement or the original destination.
+    pub(super) fn display_columns(&self) -> Check<PersonInputs> {
+        let mut inputs = PersonInputs::new();
+        let mut reserved = PlanSet::new();
+        let display = |sink: &SinkClass| {
+            matches!(
+                sink,
+                SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
+            )
+        };
+        for template in self.plan.templates.values() {
+            let mut title = false;
+            for hole in template.holes.values() {
+                if display(&hole.sink) {
+                    require(
+                        reserved.insert((template.view, hole.field)),
+                        InvalidTemplate,
+                    )?;
+                    if hole.sink == SinkClass::Title {
+                        require(!title, InvalidTemplate)?;
+                        title = true;
+                    }
+                }
+            }
+        }
+        let ordinary = |view, field| require(!reserved.contains(&(view, field)), InvalidTemplate);
+        for template in self.plan.templates.values() {
+            let view = template.view;
+            for hole in template.holes.values() {
+                if !display(&hole.sink) {
+                    ordinary(view, hole.field)?;
+                }
+            }
+            let check =
+                |id: &HoleId| ordinary(view, template.holes.get(id).ok_or(UnknownHole(*id))?.field);
+            let mut nodes = vec![&template.root];
+            let mut bindings = vec![];
+            while let Some(node) = nodes.pop() {
+                let events = match node {
+                    TemplateNode::Element {
+                        children,
+                        events,
+                        attributes,
+                        ..
+                    }
+                    | TemplateNode::Component {
+                        children,
+                        events,
+                        properties: attributes,
+                        ..
+                    } => {
+                        nodes.extend(children);
+                        for attr in attributes.values() {
+                            if let Attribute::Hole { hole } = attr {
+                                require(
+                                    template
+                                        .holes
+                                        .get(hole)
+                                        .is_some_and(|h| h.sink != SinkClass::Title),
+                                    InvalidTemplate,
+                                )?;
+                            }
+                        }
+                        events
+                    }
+                    TemplateNode::Guest { frame, events } => {
+                        for id in frame.bindings.iter().filter_map(|b| b.hole) {
+                            check(&id)?;
+                        }
+                        events
+                    }
+                    TemplateNode::Fragment { children } => {
+                        nodes.extend(children);
+                        continue;
+                    }
+                    TemplateNode::Region {
+                        selector,
+                        arms,
+                        default,
+                    } => {
+                        check(selector)?;
+                        // Region arms read the enclosing row without a new projection.
+                        for &arm in arms.values().chain(default) {
+                            require(self.template(arm)?.view == view, InvalidTemplate)?;
+                        }
+                        continue;
+                    }
+                    TemplateNode::MemberView {
+                        member: selector, ..
+                    }
+                    | TemplateNode::Hole { hole: selector } => {
+                        check(selector)?;
+                        continue;
+                    }
+                    TemplateNode::List {
+                        view, window, item, ..
+                    } => {
+                        let item = self.template(*item)?;
+                        require(item.view == *view, InvalidTemplate)?;
+                        for key in &window.order {
+                            if let OrderColumn::Field { field } = key.column {
+                                ordinary(*view, field)?;
+                            }
+                        }
+                        continue;
+                    }
+                    TemplateNode::Application {
+                        bindings: args,
+                        sub_plan,
+                    } => {
+                        bindings.extend(args.values());
+                        bindings.extend(self.plan.interface.ref_sites.get(sub_plan));
+                        continue;
+                    }
+                    TemplateNode::Text { .. } => continue,
+                };
+                for (name, event) in events {
+                    // The signature covers captures and guest messages too.
+                    // Only an unambiguous control value can attest a copy.
+                    if let EventBindingTarget::Handler { handler }
+                    | EventBindingTarget::Reviewed { handler, .. }
+                    | EventBindingTarget::VerbRef {
+                        reference: Binding::Verb { handler, .. },
+                    } = &event.target
+                    {
+                        let text_edit = match node {
+                            TemplateNode::Element { tag, .. }
+                            | TemplateNode::Component { component: tag, .. } => matches!(
+                                (tag.index_key(), name.index_key()),
+                                (b"input" | b"textarea", b"input" | b"change")
+                                    | (
+                                        b"cf-input" | b"cf-textarea",
+                                        b"cf-input" | b"cf-change" | b"cf-submit"
+                                    )
+                            ),
+                            _ => false,
+                        };
+                        for (&field, arg) in &event.arguments {
+                            let key = (*handler, field);
+                            let person = text_edit
+                                && matches!(arg, EventArgument::Payload { name } if name.index_key() == b"value");
+                            let allowed = person && inputs.get(&key).copied().unwrap_or(true);
+                            inputs.insert(key, allowed);
+                        }
+                    }
+                    for arg in event
+                        .arguments
+                        .values()
+                        .chain(event.lookups.iter().flat_map(|l| l.parameters.values()))
+                    {
+                        if let EventArgument::Column { field } = arg {
+                            ordinary(view, *field)?;
+                        }
+                    }
+                    match &event.target {
+                        EventBindingTarget::VerbRef { reference }
+                        | EventBindingTarget::FieldRef { reference } => bindings.push(reference),
+                        EventBindingTarget::Reviewed { discloses, .. } => {
+                            for id in discloses {
+                                check(id)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Prediction::Predict { holes } = &event.prediction {
+                        for id in holes {
+                            require(
+                                template
+                                    .holes
+                                    .get(id)
+                                    .is_some_and(|h| h.sink != SinkClass::Title),
+                                InvalidTemplate,
+                            )?;
+                        }
+                    }
+                }
+            }
+            while let Some(binding) = bindings.pop() {
+                match binding {
+                    Binding::Column { field } | Binding::FieldRef { row: field, .. } => {
+                        ordinary(view, *field)?
+                    }
+                    Binding::Query { captured, .. }
+                    | Binding::Verb {
+                        state: captured, ..
+                    } => bindings.extend(captured.values()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(inputs)
+    }
+
     fn text_binding(&self, input: InputId) -> Check<bool> {
         let (row, field, writable) = match *self.reference(self.input(input)?.ty)? {
             RefKind::FieldRef { row_type, field } => (row_type, field, false),

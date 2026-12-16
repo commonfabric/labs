@@ -246,6 +246,31 @@ describe("plan-codec", () => {
       ).toThrow("InvalidInteger");
     });
 
+    it("keeps opened handlers separate from owner authority", () => {
+      const plan = decodeExecutablePlan(RUST_EXECUTABLE);
+      for (const owner of [false, true]) {
+        const executable = {
+          ...plan,
+          interface: {
+            ...plan.interface,
+            ...(owner && { ownerHandlers: new Set([1]) }),
+            openedHandlers: new Set([0]),
+          },
+        };
+        const bytes = concat(
+          RUST_EXECUTABLE,
+          owner
+            ? Uint8Array.of(0xf8, 1, 1, 0xf6, 1, 0)
+            : Uint8Array.of(0xf6, 1, 0),
+        );
+        expect(encodeExecutablePlan(executable).bytes).toEqual(bytes);
+        expect(decodeExecutablePlan(bytes)).toEqual(executable);
+      }
+      expect(() =>
+        decodeExecutablePlan(concat(RUST_EXECUTABLE, Uint8Array.of(0xf6, 0)))
+      ).toThrow("InvalidInteger");
+    });
+
     it("round-trips BlobSource, Blob, and operations 102 through 107", () => {
       const plan = decodeExecutablePlan(RUST_EXECUTABLE);
       const firstFn = plan.functions[0]!;

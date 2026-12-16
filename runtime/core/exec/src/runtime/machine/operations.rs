@@ -51,6 +51,40 @@ impl Machine<'_, '_, '_> {
     // additionally observes authenticated membership and the field policy.
     fn project(&mut self, frame: &Frame<'_>, id: ValueId, field: FieldId) -> Step<Option<Slot>> {
         let source = self.arg(frame, id)?;
+        // RULING-PENDING(LABEL-109) Only a display-only leaf can be absent.
+        // Resolve row existence normally, even when its field is unreadable.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(reads) = &self.display_reads
+            && reads.slots.get(frame.slots.len()) == Some(&true)
+        {
+            let display = reads.display.clone();
+            let clearance = self.environment.session.clearance();
+            let item = match source.value.as_ref() {
+                Value::Record(data) => data.get(&field.0).cloned(),
+                Value::Reference(Reference::Row(key)) => {
+                    let item = self.existence(key, &source)?.fields.get(&field).cloned();
+                    let floor = self
+                        .environment
+                        .world
+                        .field_labels
+                        .get(&(key.relation, field))
+                        .ok_or_else(Failure::policy_unavailable)?;
+                    if !self.labels.can_access_id(clearance, floor)?
+                        || !self.labels.can_access_id(&display, floor)?
+                    {
+                        return self.immutable_result(Value::Undefined);
+                    }
+                    item
+                }
+                _ => return Err(Failure::invalid_value()),
+            };
+            if let Some(item) = item
+                && (!crate::cfc::readable(&item, clearance, self.labels)?
+                    || !crate::cfc::readable(&item, &display, self.labels)?)
+            {
+                return self.immutable_result(Value::Undefined);
+            }
+        }
         match source.value.as_ref() {
             Value::Record(data) => match data.get(&field.0) {
                 None => self.immutable_result(Value::Undefined),

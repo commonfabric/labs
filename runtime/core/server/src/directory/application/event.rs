@@ -1372,6 +1372,7 @@ impl Execution<'_> {
                     matches!(
                         atom,
                         commonfabric_core_kernel::IntegrityAtom::ExternalIngest(_)
+                            | commonfabric_core_kernel::IntegrityAtom::DirectEventInput
                     )
                 })
             {

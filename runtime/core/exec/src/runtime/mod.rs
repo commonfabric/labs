@@ -26,6 +26,12 @@ mod value;
 mod world;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use machine::Projection;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct DisplayReads {
+    pub slots: Vec<bool>,
+    pub display: commonfabric_core_kernel::Clearance,
+}
 pub(crate) use machine::{ExecutionOrigin, QueryInputs, execute};
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};
 pub use world::*;

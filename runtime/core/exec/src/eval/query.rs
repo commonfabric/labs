@@ -10,7 +10,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{
     Fuel,
     collections::{MAX_ELEMENTS, MAX_VALUE_BYTES},
@@ -100,7 +100,7 @@ pub(super) fn recompute(
 /// construction. Its count comes from the same snapshot's durable partials.
 pub(super) fn evaluate(
     evaluator: &Evaluator<'_>,
-    (query, arguments, display): (QueryId, &[Datum], Option<ViewId>),
+    (query, arguments, display): (QueryId, &[Datum], Option<(ViewId, &Clearance)>),
     branch: TimedLabel,
     labels: &mut LabelDictionary,
     budget: u64,
@@ -168,7 +168,7 @@ struct Read<'a, 'b> {
     queries: Vec<QueryId>,
     #[cfg(not(target_arch = "wasm32"))]
     grouped_counts: Option<BTreeMap<Id, i64>>,
-    display: Option<ViewId>,
+    display: Option<(ViewId, &'a Clearance)>,
     row_bytes: usize,
     unavailable: Vec<Unavailable>,
 }
@@ -310,7 +310,7 @@ impl Read<'_, '_> {
         let mask = self
             .display
             .take()
-            .map(|view| self.mask_display(view, query, &mut params))
+            .map(|(view, display)| self.mask_display(view, display, query, &mut params))
             .transpose()?
             .unwrap_or_default();
         #[cfg(target_arch = "wasm32")]
@@ -421,7 +421,15 @@ impl Read<'_, '_> {
                     filtered = Some(rows);
                     continue;
                 }
-                self.node(id, query, node, &results, &params)?
+                self.node(
+                    id,
+                    query,
+                    node,
+                    &results,
+                    &params,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if i == end { mask.reads.clone() } else { None },
+                )?
             } else {
                 Vec::new()
             };
@@ -453,7 +461,19 @@ impl Read<'_, '_> {
                     kind: RefKind::RowRef { .. }
                 }
             );
-            if i != end && !usage.windowed && rows.len() > MAX_ELEMENTS && !references {
+            // A scan feeding only the final one-to-one projection also
+            // stays in rows. Neither operator builds a language array.
+            let projected_scan = matches!(node.operator, Operator::Scan { .. })
+                && usage.uses == 1
+                && matches!(&query.nodes[end].operator,
+                    Operator::Map { from, sub_key: None, .. }
+                    | Operator::Project { from, filter: false, .. } if from.node.0 as usize == i);
+            if i != end
+                && !usage.windowed
+                && rows.len() > MAX_ELEMENTS
+                && !references
+                && !projected_scan
+            {
                 return Err(self.bound(Limit::Elements, MAX_ELEMENTS as u64));
             }
             self.charge(rows.len())?;
@@ -546,15 +566,21 @@ impl Read<'_, '_> {
         node: &QueryNode,
         graph: &[Rows],
         params: &Params<'_>,
+        #[cfg(not(target_arch = "wasm32"))] display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     ) -> Result<Rows, Refusal> {
         let rows = |from: &QueryEdge| graph[from.node.0 as usize].as_slice();
         match &node.operator {
             Operator::Project { from, .. }
             | Operator::Lookup { from, .. }
             | Operator::Filter { from, .. }
-            | Operator::Map { from, .. } => {
-                self.transform(&node.operator, rows(from), graph, params)
-            }
+            | Operator::Map { from, .. } => self.transform(
+                &node.operator,
+                rows(from),
+                graph,
+                params,
+                #[cfg(not(target_arch = "wasm32"))]
+                display_reads,
+            ),
             Operator::Sort { from, compare } => {
                 let input = rows(from);
                 let sorted = crate::merge_order(self, input.len(), Self::charge, |read, i, j| {
@@ -816,6 +842,7 @@ impl Read<'_, '_> {
         input: &[OutputRow],
         graph: &[Rows],
         params: &Params<'_>,
+        #[cfg(not(target_arch = "wasm32"))] display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     ) -> Result<Rows, Refusal> {
         let mut output = Vec::new();
         let (args, guarded, inputs) = match operator {
@@ -847,6 +874,11 @@ impl Read<'_, '_> {
             }
             _ => (Vec::new(), Vec::new(), QueryInputs::default()),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let inputs = QueryInputs {
+            display_reads,
+            ..inputs
+        };
         for row in input {
             let record = match operator {
                 Operator::Project {
@@ -873,7 +905,12 @@ impl Read<'_, '_> {
                 Operator::Map {
                     function, sub_key, ..
                 } => {
-                    let record = self.unary(*function, &row.record)?;
+                    let (record, _) = self.call_observed(
+                        *function,
+                        vec![row.record.clone()],
+                        &[],
+                        inputs.clone(),
+                    )?;
                     if let Some(key) = sub_key {
                         let items = self.array_items(&record)?;
                         for (index, item) in items.iter().enumerate() {

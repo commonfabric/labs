@@ -183,6 +183,9 @@ pub enum IntegrityAtom {
     /// RULING-PENDING(LABEL-101) Provenance for one prompt invocation.
     #[cfg(not(target_arch = "wasm32"))]
     PromptSlotInfluence(Box<PromptSlotInfluence>),
+    /// RULING-PENDING(LABEL-109) The stored text is an unchanged event field.
+    /// Only the accompanying AuthoredBy claim identifies the supplier.
+    DirectEventInput,
 }
 
 /// Trusted admission evidence for the exact bytes named by `value_digest`.

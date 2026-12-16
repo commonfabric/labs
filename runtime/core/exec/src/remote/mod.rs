@@ -97,10 +97,21 @@ impl RemoteRow {
 }
 
 fn resolve(labels: &LabelDictionary, handle: &TimedLabel) -> Outcome<Evidence> {
-    labels
-        .resolve(handle)
-        .map(|label| Arc::new(label.clone()))
-        .map_err(|_| Failure::Refusal)
+    use commonfabric_core_kernel::{IntegrityAtom, Label};
+    let label = labels.resolve(handle).map_err(|_| Failure::Refusal)?;
+    // A local event copy grants no automatic navigation at another host.
+    if label.integrity().contains(&IntegrityAtom::DirectEventInput) {
+        let mut integrity = label.integrity().to_vec();
+        integrity.retain(|atom| *atom != IntegrityAtom::DirectEventInput);
+        let plain = Label {
+            confidentiality: label.confidentiality().to_vec(),
+            integrity,
+        };
+        return FactoredLabel::new(plain, label.exchange_units().to_vec())
+            .map(Arc::new)
+            .map_err(|_| Failure::Refusal);
+    }
+    Ok(Arc::new(label.clone()))
 }
 
 impl RemoteField {

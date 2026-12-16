@@ -506,7 +506,7 @@ impl Wire for IntegrityAtom {
             // RULING-PENDING(LABEL-101) Local invocation evidence stays local.
             #[cfg(not(target_arch = "wasm32"))]
             Self::PromptSlotInfluence(_) => Err(Refusal),
-            Self::TransformedBy(_) => Err(Refusal),
+            Self::TransformedBy(_) | Self::DirectEventInput => Err(Refusal),
             Self::PolicyCertified {
                 policy_id,
                 enforcer,

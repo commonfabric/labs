@@ -780,7 +780,7 @@ type Room={title:string};
 type Private=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"${
   new SigningKey().did
 }"}];
-type State={secret:Confidential<Default<number,0>,Private>;hidden:Confidential<Default<Room[],[]>,Private>;bookmark:Confidential<Default<string,"https://private.example.test/">,Private>;rooms:Default<Room[],[]>;title:Default<string,"Rooms">;url:Default<string,"">};
+type State={captured:Default<string,"">;typed:Default<string,"">;secret:Confidential<Default<number,0>,Private>;hidden:Confidential<Default<Room[],[]>,Private>;bookmark:Confidential<Default<string,"https://private.example.test/">,Private>;rooms:Default<Room[],[]>;title:Default<string,"Rooms">;url:Default<string,"">};
 const add=handler<void,State>((_,s)=>{
  s.rooms.push({title:s.title});
  const room=s.rooms.at(-1);
@@ -788,6 +788,8 @@ const add=handler<void,State>((_,s)=>{
  return open(room);
 });
 const clear=handler<void,State>((_,s)=>{s.title="";});
+const save=handler<{value:string},State>((e,s)=>{s.typed=e.value;});
+const capture=handler<{value:string},State>((e,s)=>{s.captured=e.value;});
 const rename=handler<void,State>((_,s)=>{s.title=s.title==="Updated"?"Again":"Updated";s.url="https://example.test/?title="+s.title;});
 export default pattern((s:PatternState<State>)=>({
  add:add(s),[TITLE]:s.title,
@@ -800,6 +802,10 @@ export default pattern((s:PatternState<State>)=>({
  <a href={s.bookmark}><span>Private bookmark</span></a>
  <a href={s.rooms.at(0)}><span>First room</span></a><a href={undefined}>Missing</a>
  <a href="https://example.test/constant">Constant</a>
+ <input aria-label="Bookmark URL" onInput={save(s)}/>
+ <a href={s.typed}>Typed</a>
+ <button onClick={()=>capture(s)({value:"https://example.test/captured/"+s.title})}>Capture</button>
+ <a href={s.captured}>Captured</a>
  <a href={s.url}>Composed</a>
  <a href="javascript:alert(1)">Script</a><a href="data:text/plain,hi">Data</a>
  <a href="blob:bad">Blob</a><a href="file:///bad">File</a><a href="cf://bad">Address</a>
@@ -885,14 +891,26 @@ async function exerciseLinks(
     expect(page.url()).toBe(route.href);
   }
   await opensTab(() => constant.click());
-  await page.getByRole("link", { name: "Composed" }).click();
+  const typed = "https://example.test/typed?email=a@b.com";
+  await page.getByLabel("Bookmark URL").fill(typed);
   const dialog = page.getByRole("dialog");
+  await opensTab(() => page.getByRole("link", { name: "Typed" }).click());
+  expect(await dialog.count()).toBe(0);
+  expect(requests).toEqual(["https://example.test/constant", typed]);
+  await page.getByRole("button", { name: "Capture", exact: true }).click();
+  await page.getByRole("link", { name: "Captured" }).click();
+  await dialog.getByText("https://example.test/captured/Updated", {
+    exact: true,
+  })
+    .waitFor();
+  await dialog.getByText("Cancel", { exact: true }).click();
+  await page.getByRole("link", { name: "Composed" }).click();
   await dialog.getByText("https://example.test/?title=Updated", { exact: true })
     .waitFor();
-  expect(requests).toHaveLength(1);
+  expect(requests).toHaveLength(2);
   const confirm = dialog.getByText("Open link", { exact: true });
   await confirm.evaluate((button) => (button as HTMLElement).click());
-  expect(requests).toHaveLength(1);
+  expect(requests).toHaveLength(2);
   await opensTab(() => confirm.click());
   const root = await client.resolve(address);
   if (root.kind !== "found") throw new Error("Missing root");

@@ -83,8 +83,9 @@ impl Frame {
                     .find(|f| f.name.accepts(&required.name));
                 let matched = column.filter(|c| {
                     reader.accepts_export(required.ty.ty, &provider.plan, c.ty.ty)
-                        || optional_inner
-                            .is_some_and(|inner| reader.accepts_export(inner, &provider.plan, c.ty.ty))
+                        || optional_inner.is_some_and(|inner| {
+                            reader.accepts_export(inner, &provider.plan, c.ty.ty)
+                        })
                 });
                 if let Some(column) = matched {
                     let wrap_some = optional_inner.is_some()

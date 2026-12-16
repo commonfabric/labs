@@ -28,6 +28,30 @@ const list: ListRef = { instance: 1, list: 0 };
 
 describe("Renderer", () => {
   describe("template mounts", () => {
+    it("allows @ in a query or fragment and rejects userinfo and backslashes", () => {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("a", [], [["href", { kind: "Hole", hole: 0 }]]),
+          [{ kind: "OutsideLink" }],
+        ),
+      );
+      expect(renderer.apply([mount(1, 1)])).toEqual([]);
+      for (
+        const [url, allowed] of [
+          ["https://example.com?email=a@b.com", true],
+          ["https://example.com#section@1", true],
+          ["https://user@example.com", false],
+          ["https://@example.com", false],
+          ["https://example.com\\path", false],
+        ] as const
+      ) {
+        expect(renderer.apply([setHole(1, 0, "0" + url)])).toEqual([]);
+        expect(root.elements("a")).toHaveLength(allowed ? 1 : 0);
+      }
+    });
+
     it("retains the children when a destination is withheld and resets an empty title", () => {
       const titles: (string | undefined)[] = [];
       const { root, renderer } = fixture({

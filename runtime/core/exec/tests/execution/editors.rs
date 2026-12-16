@@ -128,7 +128,12 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
         })
         .unwrap();
     for (tag, name, sink, worlds) in [
-        ("a", "href", Url, ["/one", "https://example.org/two"]),
+        (
+            "a",
+            "href",
+            OutsideLink,
+            ["https://example.org/one", "https://example.org/two"],
+        ),
         (
             "cf-markdown",
             "content",
@@ -221,6 +226,12 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
                 if allowed {
                     assert_eq!((result, cause), (Ok(()), None), "{tag} {name}");
                     assert!(matches!(delivery.deltas.as_slice(), [Delta::Insert { .. }]));
+                    // Only a server-released destination activates a link.
+                    let shown = if name == "href" {
+                        Value::Undefined
+                    } else {
+                        shown
+                    };
                     assert!(delivery.render.changes.iter().any(
                         |c| matches!(c, Change::SetHole { value, .. } if *value.value == shown)
                     ));
@@ -264,8 +275,8 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             "https://example.org/private",
         ),
         (
-            "a",
-            "href",
+            "video",
+            "poster",
             SinkClass::Url,
             SinkKind::Url,
             "javascript:private",
@@ -302,7 +313,7 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             *root = TemplateNode::Fragment {
                 children: vec![
                     root.clone(),
-                    display_plan("a", "href", SinkClass::Url).0.templates[&TemplateId(0)]
+                    display_plan("video", "poster", SinkClass::Url).0.templates[&TemplateId(0)]
                         .root
                         .clone(),
                 ],
@@ -353,6 +364,11 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
         assert!(!format!("{cause:?}").contains(text));
         assert_eq!(diagnose(|| ()).1, None);
     }
+    let (anchor, _) = display_plan("a", "href", SinkClass::Url);
+    assert_eq!(
+        verify_plan(&anchor).unwrap_err(),
+        commonfabric_core_verify::PlanRejection::InvalidTemplate
+    );
     let (unknown, _) = display_plan(
         "cf-unknown",
         "content",

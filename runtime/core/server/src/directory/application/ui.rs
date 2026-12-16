@@ -796,7 +796,7 @@ pub(super) fn view_image(
         } else {
             &[]
         };
-        let mut output = eval.read_display(id, args, labels, 16_777_216, &mut counters)?;
+        let mut output = eval.read_display(id, display, args, labels, 16_777_216, &mut counters)?;
         let slot = if let Some(w) = nested {
             output =
                 eval.template_window(query, w, args, &output, labels, 16_777_216, &mut counters)?;
@@ -887,28 +887,13 @@ fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn t_label_42_link_release() {
+    fn compile_links(source: &str) -> (ExecutablePlan, commonfabric_core_compiler::PlanLock) {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
-        use commonfabric_core_exec::{
-            Datum, Reference, RowKey, Value as V,
-            eval::{OutputRow, QueryOutput},
-            runtime::QueryOrder,
-        };
-        use commonfabric_core_kernel::{Atom, ExternalIngest, IntegrityAtom};
-        const SOURCE: &str = r#"
-import {pattern,UI,TITLE,type PatternState,type Default} from '@commonfabric/pattern-language';
-type State={rooms:Default<{title:string}[],[]>;bookmark:string};
-export default pattern((s:PatternState<State>)=>({
- [TITLE]:s.bookmark,[UI]:<div><a href="https://example.org/">Site</a><a href={s.bookmark}>Bookmark</a>
- {s.rooms.map(room=><a href={room}>Room</a>)}</div>
-}));
-"#;
         let compiled = compile_in_process(&CompileRequest {
             entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), SOURCE.into())].into(),
+            modules: [("main.tsx".into(), source.into())].into(),
             lock: None,
             edits: Default::default(),
             lock_mode: LockMode::Init,
@@ -921,132 +906,371 @@ export default pattern((s:PatternState<State>)=>({
         else {
             panic!("{compiled:?}")
         };
-        let plan = decode_executable(&bundle.plan_bytes).unwrap();
+        (
+            decode_executable(&bundle.plan_bytes).unwrap(),
+            bundle.updated_lock,
+        )
+    }
+
+    fn link_member(n: u8) -> BrowserSession {
+        BrowserSession {
+            id: vec![n],
+            principal: did(&[n; 32]),
+        }
+    }
+
+    #[test]
+    fn t_label_42_link_release() {
+        use commonfabric_core_exec::{Datum, Value as V, runtime::apply_rows};
+        use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
+        let (plan, lock) = compile_links(
+            r#"
+import {handler,pattern,UI,type PatternState,type Default,type AuthoredByCurrentUser,type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+type State = {
+ secret:Default<string,"secret">; bookmark:string; composed:string; selected:string;
+ attested:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof save>>;
+ copy:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof save>>;
+ bookmarks:Default<{url:string;label:string}[],[]>;
+};
+const save=handler<{url:string},State>((e,s)=>{
+ s.bookmark=e.url;
+ s.bookmarks.push({url:e.url,label:"Saved"});
+ s.composed="https://x.test/"+s.secret;
+ s.selected=s.secret==="secret"?e.url:"https://example.org/other";
+ s.attested="https://x.test/"+s.secret;
+ s.copy=e.url;
+});
+export const Links=pattern((s:PatternState<State>)=>({
+ save:save(s),
+ [UI]:<div>
+ <a href="https://example.org/">Site</a>
+ <a href={s.bookmark}>Bookmark</a>
+ <a href={s.composed}>Composed</a>
+ <a href={s.selected}>Selected</a>
+ <a href={s.attested}>Attested</a>
+ <a href={s.copy}>Copy</a>
+ {s.bookmarks.map(b=><a href={b.url}>{b.label}</a>)}
+ </div>
+}));
+"#,
+        );
         let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
-        let world = World::default();
         let identity = SpaceIdentity::new(&[7; 32]);
         let mut labels = LabelDictionary::new();
-        let (session, display) = BrowserPolicy::default()
-            .session(
-                &BrowserSession {
-                    id: vec![1],
-                    principal: "bob".into(),
-                },
-                0,
-                &labels,
-            )
-            .unwrap();
+        let member = link_member(1);
+        let mut policy = BrowserPolicy::default();
+        let mut rows = vec![];
+        bind_locked_inputs(
+            &plan,
+            &lock,
+            &mut policy,
+            &Default::default(),
+            &mut rows,
+            &labels.public(),
+        )
+        .unwrap();
+        for (&id, def) in &plan.policies {
+            policy.bindings.insert(id, 0);
+            if def.integrity != IntegrityExpr::None {
+                let mut floor = vec![];
+                integrity(&def.integrity, &member.principal, &mut floor).unwrap();
+                policy.floors.insert(id, floor);
+            }
+        }
+        let (session, display) = policy.session(&member, 0, &labels).unwrap();
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
-        let evaluator = Evaluator::new(
-            &verified, &world, &session, &identity, &bindings, &authority,
-        );
-        let holes = |kind| {
-            plan.templates
-                .values()
-                .flat_map(|t| {
-                    t.holes
-                        .values()
-                        .filter(|h| h.sink == kind)
-                        .map(|h| (t.view, h.field))
-                })
-                .collect::<Vec<_>>()
+        let (&handler, definition) = plan.handlers.iter().next().unwrap();
+        let request = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            plan: verified.hash(),
+            view: ViewId(lock.views.active["entry#Links.[UI]"]),
+            params: vec![],
+            window: Default::default(),
         };
-        let outside = holes(SinkClass::OutsideLink);
-        let inside = holes(SinkClass::InsideLink)[0];
-        let secret = Label {
-            confidentiality: vec![vec![Atom::User("alice".into())]],
-            ..Default::default()
-        };
-        let mut project = |(view, key): (ViewId, FieldId), value, label: Label| {
-            let readable = label.confidentiality.is_empty();
-            let datum = Datum::new(value, labels.intern(label).unwrap());
-            let row = OutputRow {
-                id: Id::from_bytes([1; 32]),
-                record: Datum::new(V::Record([(key.0, datum)].into()), labels.public()),
-                order: std::rc::Rc::new(QueryOrder::Ordinal(0)),
-            };
-            let output = QueryOutput {
-                rows: vec![row],
-                existence: labels.public(),
-                cursors: Default::default(),
-            };
-            let packed =
-                views::pack_window(&evaluator, &display, view, &output, &mut labels).unwrap();
-            let mut image = views::Image::from([((view, 0), packed)]);
-            views::release_links(
+        for (channel, review) in [
+            ("person", 0),
+            ("connector", 1),
+            ("model", 1),
+            ("forwarded", 1),
+        ] {
+            let mut world = client::materialize(
+                &policy,
                 &plan,
+                rows.clone(),
+                &mut labels,
+                &Default::default(),
+            )
+            .unwrap();
+            let eval = Evaluator::new(
+                &verified, &world, &session, &identity, &bindings, &authority,
+            );
+            let source = if matches!(channel, "person" | "forwarded") {
+                event::authored(PrincipalId([1; 32]))
+            } else if channel == "model" {
+                Label {
+                    integrity: vec![IntegrityAtom::PolicyCertified {
+                        policy_id: "model".into(),
+                        enforcer: None,
+                    }],
+                    ..Default::default()
+                }
+            } else {
+                Label {
+                    integrity: vec![IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+                        channel: channel.into(),
+                        audience: member.principal.clone(),
+                        received_at: "1".into(),
+                        value_digest: "abc".into(),
+                    })],
+                    ..Default::default()
+                }
+            };
+            let label = labels.intern(source).unwrap();
+            let url = format!("https://example.org/{channel}");
+            let input = Datum::new(V::Text(url.as_str().into()), label.clone());
+            let root = if channel == "forwarded" {
+                labels.public()
+            } else {
+                label
+            };
+            let mut args = vec![Datum::new(V::Record([(0, input)].into()), root)];
+            for &id in definition.state.values() {
+                args.push(eval.input(id, &mut labels).unwrap());
+            }
+            let changes = eval
+                .handler(handler, args, 1, &mut labels, 1_000_000)
+                .unwrap();
+            apply_rows(&mut world, &changes, &1u32.to_le_bytes());
+            let eval = Evaluator::new(
+                &verified, &world, &session, &identity, &bindings, &authority,
+            );
+            let mut image =
+                view_image(&plan, &request, &eval, &display, &mut labels, true).unwrap();
+            views::check_window(eval, &request, display.clone(), &image, &mut labels).unwrap();
+            views::release_links(&plan, &mut image, |_| unreachable!(), web_url);
+            let mut actual = vec![];
+            for output in image.values() {
+                for row in &output.rows {
+                    for field in row.fields.values() {
+                        if let Some(Value::Opaque(bytes)) = &field.value {
+                            actual.push(String::from_utf8(bytes.clone()).unwrap());
+                        }
+                    }
+                }
+            }
+            actual.sort();
+            let mut expected = vec!["0https://example.org/".to_owned()];
+            expected.extend(vec![format!("{review}{url}"); 3]);
+            expected.push(format!("1{url}"));
+            expected.extend(vec!["1https://x.test/secret".to_owned(); 2]);
+            expected.sort();
+            assert_eq!(actual, expected, "{channel}");
+        }
+    }
+
+    #[test]
+    fn t_label_42_two_members_receive_only_readable_list_destinations() {
+        let (mut plan, lock) = compile_links(&r#"
+import {pattern,UI,type PatternState,type Default,type PerUser,type Confidential} from '@commonfabric/pattern-language';
+type Private=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State={
+  bookmarks:Default<{label:string;url:Confidential<string,Private>}[],[]>;
+  personal:PerUser<Default<{url:string}[],[]>>;
+  hidden:Confidential<Default<{name:string}[],[]>,Private>;
+};
+export const Links=pattern((s:PatternState<State>)=>({
+ [UI]:<div>
+ <a href="bad">Invalid</a>
+ {s.bookmarks.map(b=><a href={b.url}>{b.label}</a>)}
+ {s.personal.map(b=><a href={b.url}>Personal</a>)}
+ <a href={s.hidden.at(0)}>Private list</a>
+ <a href={s.bookmarks.at(s.hidden.length-1)}>Public target</a>
+ </div>
+}));
+"#.replace("OWNER", &link_member(1).principal));
+        check_list_delivery(&plan, &lock);
+        // The same unary projection also admits the simpler Map operator.
+        let mut changed = false;
+        for (_, query) in plan.queries.iter_mut() {
+            let op = &mut query.nodes[query.output.node.0 as usize].operator;
+            if let Operator::Project {
+                from,
+                function,
+                sources,
+                arguments,
+                first: false,
+                filter: false,
+            } = op
+                && sources.is_empty()
+                && arguments.is_empty()
+            {
+                *op = Operator::Map {
+                    from: from.clone(),
+                    function: *function,
+                    sub_key: None,
+                };
+                changed = true;
+            }
+        }
+        assert!(changed);
+        check_list_delivery(&plan, &lock);
+    }
+
+    fn check_list_delivery(plan: &ExecutablePlan, lock: &commonfabric_core_compiler::PlanLock) {
+        use commonfabric_core_exec::{Datum, Row, RowKey, Value as V};
+        let verified = commonfabric_core_verify::verify_plan(plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let policy = BrowserPolicy::default();
+        let mut world =
+            client::materialize(&policy, plan, vec![], &mut labels, &Default::default()).unwrap();
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let key = |scope, count, id| RowKey {
+            relation: *plan
+                .relations
+                .iter()
+                .find(|(_, r)| r.scope == scope && r.fields.len() == count)
+                .unwrap()
+                .0,
+            id: Id::from_bytes([id; 32]),
+        };
+        let shared = key(Scope::PerSpace, 2, 8);
+        let target = key(Scope::PerSpace, 1, 9);
+        let private = key(Scope::PerUser, 1, 10);
+        let row = |key: &RowKey, values: &[(&str, &str)]| Row {
+            existence: labels.public(),
+            fields: values
+                .iter()
+                .map(|(name, value)| {
+                    let id = FieldId(lock.fields[&key.relation.0].active[*name]);
+                    (id, Datum::new(V::Text((*value).into()), labels.public()))
+                })
+                .collect(),
+        };
+        const SECRET: &str = "https://private.test/shared";
+        const PERSONAL: &str = "https://private.test/personal";
+        const ADDRESS: &str = "public-target-address";
+        world.rows.insert(
+            shared.clone(),
+            row(&shared, &[("label", "Public label"), ("url", SECRET)]),
+        );
+        world
+            .rows
+            .insert(target.clone(), row(&target, &[("name", "Target")]));
+        let mut other = world.clone();
+        other
+            .rows
+            .insert(private.clone(), row(&private, &[("url", PERSONAL)]));
+        other
+            .partitions
+            .insert(private.clone(), 1u32.to_le_bytes().to_vec());
+        let mut deliver = |world: &World, n: u8, extra_access: bool| {
+            let member = link_member(n);
+            let mut policy = BrowserPolicy {
+                partition: n.into(),
+                instance: [3; 32],
+                ..Default::default()
+            };
+            if extra_access {
+                policy
+                    .access
+                    .facts
+                    .push(commonfabric_core_kernel::Atom::User(
+                        link_member(1).principal,
+                    ));
+            }
+            let (viewer, display) = policy.session(&member, 0, &labels).unwrap();
+            let bindings = BTreeMap::new();
+            let authority = BTreeMap::new();
+            let eval = Evaluator::new(&verified, world, &viewer, &identity, &bindings, &authority);
+            let request = BrowserSubscription {
+                id: 1,
+                space: vec![1; 32],
+                instance: policy.instance.to_vec(),
+                plan: verified.hash(),
+                view: ViewId(lock.views.active["entry#Links.[UI]"]),
+                params: vec![],
+                window: Default::default(),
+            };
+            let mut image = view_image(plan, &request, &eval, &display, &mut labels, true).unwrap();
+            views::check_window(eval, &request, display, &image, &mut labels).unwrap();
+            let mut resolved = vec![];
+            views::release_links(
+                plan,
                 &mut image,
-                |_| {
-                    assert!(readable, "a hidden reference must never reach resolution");
-                    None
+                |id| {
+                    resolved.push(id);
+                    Some(ADDRESS.to_owned())
                 },
                 web_url,
             );
-            image[&(view, 0)].rows[0].fields[&key.0].clone()
-        };
-        let url = |s: &str| V::Text(Text::from(s));
-        let bookmark = outside[1];
-        let hidden = project(bookmark, url("https://private.test/"), secret.clone());
-        assert_eq!(
-            hidden,
-            project(bookmark, url("https://other.test/"), secret.clone())
-        );
-        assert_eq!(hidden, project(bookmark, url("bad"), Label::default()));
-        let ty = plan
-            .templates
-            .values()
-            .flat_map(|t| t.holes.values())
-            .find(|h| h.sink == SinkClass::InsideLink)
-            .unwrap()
-            .ty;
-        let TypeDef::Reference {
-            kind: RefKind::RowRef { row_type },
-        } = plan.types[ty.0 as usize]
-        else {
-            panic!()
-        };
-        let relation = *plan
-            .relations
-            .iter()
-            .find(|(_, r)| r.row_type == row_type)
-            .unwrap()
-            .0;
-        let row = V::Reference(Reference::Row(RowKey {
-            relation,
-            id: Id::from_bytes([9; 32]),
-        }));
-        let title = holes(SinkClass::Title)[0];
-        assert_eq!(hidden, project(title, url("private"), secret.clone()));
-        assert_eq!(hidden, project(inside, row.clone(), secret));
-        assert_eq!(hidden, project(inside, row, Label::default()));
-        assert_eq!(hidden.value, Some(Value::Opaque(vec![])));
-        let site = "https://example.org/";
-        let released = |review: u8| Some(Value::Opaque(format!("{review}{site}").into_bytes()));
-        assert_eq!(
-            project(outside[0], url(site), Label::default()).value,
-            released(0)
-        );
-        let person = event::authored(PrincipalId([4; 32]));
-        assert_eq!(
-            project(bookmark, url(site), person.clone()).value,
-            released(0)
-        );
-        let composed = commonfabric_core_kernel::join_labels(&person, &Label::default());
-        assert_eq!(project(bookmark, url(site), composed).value, released(1));
-        for channel in ["connector", "model"] {
-            let source = IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
-                channel: channel.into(),
-                audience: "bob".into(),
-                received_at: "1".into(),
-                value_digest: "abc".into(),
-            });
-            let label = Label {
-                integrity: vec![source],
-                ..Default::default()
+            let withheld = |sink: SinkClass| {
+                plan.templates
+                    .values()
+                    .filter(|t| t.view == request.view)
+                    .flat_map(|t| t.holes.values())
+                    .filter(|h| h.sink == sink)
+                    .filter(|h| {
+                        image[&(request.view, 0)].rows[0].fields[&h.field.0].value
+                            == Some(Value::Opaque(vec![]))
+                    })
+                    .count()
             };
-            assert_eq!(project(bookmark, url(site), label).value, released(1));
+            assert_eq!(withheld(SinkClass::OutsideLink), 1);
+            resolved.sort();
+            assert_eq!(
+                resolved,
+                if n == 1 {
+                    vec![*shared.id.as_bytes(), *target.id.as_bytes()]
+                } else {
+                    vec![]
+                }
+            );
+            let first = client::First {
+                sequence: 1,
+                request_id: 1,
+                space_position: 1,
+                user_position: Some(1),
+                policy: policy.clone(),
+                session: member.clone(),
+                subscription: request,
+                rows: vec![],
+                plans: vec![client::PlanBytes {
+                    hash: verified.hash(),
+                    bytes: encode_executable(plan).unwrap(),
+                }],
+            };
+            let release = Release {
+                plan: &verified,
+                session: &member,
+                policy: &policy,
+            };
+            let checked = release.first_views(&first, &[], &[], true, image).unwrap();
+            commonfabric_core_abi::encode_first(&checked).unwrap()
+        };
+        let reader = deliver(&world, 2, false);
+        assert_eq!(reader, deliver(&other, 2, false));
+        let restricted = deliver(&other, 2, true);
+        let owner = deliver(&other, 1, false);
+        let contains = |bytes: &[u8], s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
+        for value in [SECRET, PERSONAL, ADDRESS] {
+            assert!(contains(&owner, value), "{value}");
+            assert!(!contains(&reader, value), "{value}");
+            assert!(!contains(&restricted, value), "{value}");
         }
+        assert!(
+            !reader
+                .windows(32)
+                .any(|w| w == private.id.as_bytes() || w == target.id.as_bytes())
+        );
+        let text = "Public label"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert!(reader.windows(text.len()).any(|w| w == text));
+        assert!(restricted.windows(text.len()).any(|w| w == text));
     }
 
     #[test]

@@ -727,7 +727,7 @@ impl<'a> Lower<'a, '_> {
             }
         }
         for (&id, hole) in &p.holes {
-            if matches!(hole.sink, SinkClass::Trusted { .. }) {
+            if matches!(hole.sink, SinkClass::Trusted { .. } | SinkClass::Title) {
                 continue;
             }
             let (_, value) = &p.values[hole.field.0 as usize];

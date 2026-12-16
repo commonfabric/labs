@@ -819,7 +819,7 @@ impl Wire for InterfaceDef {
             self.owner_handlers.write(writer)?;
         }
         if !self.opened_handlers.is_empty() {
-            writer.tag(0xf7)?;
+            writer.tag(0xf6)?;
             self.opened_handlers.write(writer)?;
         }
         Ok(())
@@ -922,7 +922,7 @@ impl Wire for InterfaceDef {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }
-        if reader.peek_tag() == Some(0xf7) {
+        if reader.peek_tag() == Some(0xf6) {
             reader.tag()?;
             interface.opened_handlers = Wire::read(reader)?;
             if interface.opened_handlers.is_empty() {

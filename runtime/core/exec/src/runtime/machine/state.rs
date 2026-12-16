@@ -762,6 +762,10 @@ impl Machine<'_, '_, '_> {
             }
         }
         collect_files(&datum.value, &mut evidence);
+        self.add_evidence(datum, evidence)
+    }
+
+    fn add_evidence(&mut self, datum: &mut Datum, mut evidence: Vec<IntegrityAtom>) -> Step<()> {
         if evidence.is_empty() {
             return Ok(());
         }
@@ -1082,7 +1086,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             if let Change::Set(key, field, value) = &mut entry.change {
-                Self::join_into(self.labels, overwrite.as_ref(), &mut value.label)?;
+                self.join_write(overwrite.as_ref(), value)?;
                 self.stamp_field(&entry.site, value)?;
                 self.attest(key, *field, value, false, Some(&entry.site))?;
                 self.admit(&entry.destination, &value.label, &entry.site)?;
@@ -1103,7 +1107,7 @@ impl Machine<'_, '_, '_> {
             if let Change::Create(key, row) = &mut entry.change {
                 Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
-                    Self::join_into(self.labels, self.branch.as_ref(), &mut value.label)?;
+                    self.join_write(self.branch.clone().as_ref(), value)?;
                     self.stamp_field(&entry.site, value)?;
                     self.attest(key, *field, value, true, None)?;
                     self.charge(1)?;
@@ -1127,6 +1131,109 @@ impl Machine<'_, '_, '_> {
         }
         self.overlay.staged = changes;
         Ok(())
+    }
+
+    // RULING-PENDING(LABEL-109) Follow only a direct event projection in the
+    // entry block, optionally through the literal supplied to RowCreate.
+    // The event leaf, its authenticated supplier and the SSA producer must
+    // all agree. Equal text and policy attestations cannot establish a copy.
+    fn direct_author(
+        &mut self,
+        frame: &Frame<'_>,
+        field: FieldId,
+        value: &Datum,
+    ) -> Step<Option<IntegrityAtom>> {
+        let Some(handler) = self.handler else {
+            return Ok(None);
+        };
+        if !matches!(*value.value, Value::Text(_))
+            || !frame.path.is_empty()
+            || self.plan.handlers[&handler].function != frame.function
+        {
+            return Ok(None);
+        }
+        let body = frame.block;
+        let prefix = &body.instructions[..frame.next - 1];
+        self.charge(prefix.len() as u64)?;
+        let producer = |id: ValueId| {
+            let index = (id.0 as usize).checked_sub(body.parameters.len())?;
+            prefix
+                .iter()
+                .filter(|i| i.result.is_some())
+                .nth(index)
+                .map(|i| &i.operation)
+        };
+        let slot = match body.instructions[frame.next - 1].operation {
+            Operation::FieldSet { value, .. } | Operation::RowSet { value, .. } => value,
+            Operation::RowCreate { record, .. } => {
+                let Some(Operation::RecordNew { fields }) = producer(record) else {
+                    return Ok(None);
+                };
+                let Some(entry) = fields.iter().find(|v| v.field == field.0) else {
+                    return Ok(None);
+                };
+                entry.value
+            }
+            _ => return Ok(None),
+        };
+        let Some(Operation::RowGet {
+            row: ValueId(0),
+            field: source,
+        }) = producer(slot)
+        else {
+            return Ok(None);
+        };
+        let event = &frame.slot(ValueId(0))?.datum;
+        let Value::Record(args) = &*event.value else {
+            return Ok(None);
+        };
+        let Some(input) = args.get(&source.0) else {
+            return Ok(None);
+        };
+        if !std::rc::Rc::ptr_eq(&input.value, &value.value)
+            || input.label != event.label
+            || !self.environment.plan.person_input(handler, *source)
+        {
+            return Ok(None);
+        }
+        let label = Self::resolve(self.labels, &input.label)?;
+        let [
+            atom @ IntegrityAtom::AuthoredBy {
+                sender,
+                message_id: None,
+            },
+        ] = label.integrity()
+        else {
+            return Ok(None);
+        };
+        Ok((sender.starts_with("did:")
+            && self
+                .environment
+                .session
+                .is_reader(&Text::from(sender.as_str())))
+        .then(|| atom.clone()))
+    }
+
+    fn join_write(&mut self, observation: Option<&TimedLabel>, value: &mut Datum) -> Step<()> {
+        let prior = Self::resolve(self.labels, &value.label)?;
+        let author = prior
+            .integrity()
+            .contains(&IntegrityAtom::DirectEventInput)
+            .then(|| {
+                prior
+                    .integrity()
+                    .iter()
+                    .find(|a| matches!(a, IntegrityAtom::AuthoredBy { .. }))
+                    .cloned()
+            })
+            .flatten();
+        Self::join_into(self.labels, observation, &mut value.label)?;
+        self.preserve_author(value, author)
+    }
+
+    fn preserve_author(&mut self, value: &mut Datum, author: Option<IntegrityAtom>) -> Step<()> {
+        let Some(author) = author else { return Ok(()) };
+        self.add_evidence(value, vec![author, IntegrityAtom::DirectEventInput])
     }
 
     /// For a direct copy, recover the value's certifications from the
@@ -1265,7 +1372,9 @@ impl Machine<'_, '_, '_> {
         if *value.value == Value::Undefined && !field_info.ty.optional {
             return Err(Failure::invalid_value());
         }
+        let author = self.direct_author(frame, field, &value)?;
         value.label = self.operation_label()?;
+        self.preserve_author(&mut value, author)?;
         self.attest(key, field, &mut value, false, None)?;
         let text = self.text_write(
             (key.clone(), field),
@@ -1339,7 +1448,9 @@ impl Machine<'_, '_, '_> {
                 return Err(Failure::invalid_value());
             }
             Self::storable(&value)?;
+            let author = self.direct_author(frame, *field, &value)?;
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
+            self.preserve_author(&mut value, author)?;
             self.attest(&key, *field, &mut value, true, None)?;
             values.insert(*field, value);
         }

@@ -4608,6 +4608,90 @@ fn embedding_uses_the_repeatable_sink_declared_by_its_response() {
 }
 
 #[test]
+fn display_destinations_own_their_columns_across_templates() {
+    for (sink, ty) in [
+        (SinkClass::InsideLink, ROW_REF),
+        (SinkClass::OutsideLink, STRING),
+        (SinkClass::Title, STRING),
+    ] {
+        let mut plan = query_fixture();
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        for id in [FieldId(1), FieldId(2)] {
+            fields.insert(
+                id,
+                FieldType {
+                    optional: true,
+                    ..field(ty)
+                },
+            );
+            let relation = plan.relations.get_mut(&RELATION).unwrap();
+            let mut column = relation.fields[&FIELD].clone();
+            column.ty = fields[&id].clone();
+            column.default = None;
+            relation.fields.insert(id, column);
+        }
+        let hole = Hole {
+            field: FieldId(1),
+            ty,
+            sink: sink.clone(),
+        };
+        plan.templates
+            .get_mut(&TEMPLATE)
+            .unwrap()
+            .holes
+            .insert(HoleId(0), hole.clone());
+        mutation(&plan, InvalidTemplate, |plan| {
+            plan.templates.get_mut(&TEMPLATE).unwrap().holes.insert(
+                HoleId(1),
+                Hole {
+                    sink: SinkClass::Text,
+                    ..hole.clone()
+                },
+            );
+        });
+        mutation(&plan, InvalidTemplate, |plan| {
+            let mut other = plan.templates[&TEMPLATE].clone();
+            other.holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::Text;
+            plan.templates.insert(TemplateId(1), other);
+        });
+        mutation(&plan, InvalidTemplate, |plan| {
+            let TemplateNode::Element { events, .. } =
+                &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+            else {
+                unreachable!()
+            };
+            events
+                .values_mut()
+                .next()
+                .unwrap()
+                .arguments
+                .insert(FieldId(1), EventArgument::Column { field: FieldId(1) });
+        });
+        if sink == SinkClass::Title {
+            mutation(&plan, InvalidTemplate, |plan| {
+                plan.templates.get_mut(&TEMPLATE).unwrap().holes.insert(
+                    HoleId(1),
+                    Hole {
+                        field: FieldId(2),
+                        ..hole.clone()
+                    },
+                );
+            });
+            mutation(&plan, InvalidTemplate, |plan| {
+                let TemplateNode::Element { children, .. } =
+                    &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+                else {
+                    unreachable!()
+                };
+                children.push(TemplateNode::Hole { hole: HoleId(0) });
+            });
+        }
+    }
+}
+
+#[test]
 fn sinks_match_every_template_use_site() {
     let mut plan = query_fixture();
     let id = HoleId(0);
