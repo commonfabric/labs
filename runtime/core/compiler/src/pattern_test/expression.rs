@@ -7,6 +7,7 @@ use Shape as S;
 struct Env {
     slots: Vec<(String, Shape)>,
     read: Option<String>,
+    event: Option<Span>,
 }
 
 impl Env {
@@ -72,6 +73,7 @@ impl Context<'_> {
             let mut env = Env {
                 slots: vec![(name.name.to_string(), want.clone())],
                 read: None,
+                event: None,
             };
             let expr = self.check(body, &S::Bool, false, &mut env)?;
             return Ok(Expect::Predicate(self.module.source(e.span()), expr));
@@ -134,6 +136,9 @@ impl Context<'_> {
                     .to_string(),
             );
         }
+        if read && !partial {
+            env.event = Some(e.get_inner_expression().span());
+        }
         self.check(e, want, partial, &mut env)
     }
 
@@ -159,10 +164,18 @@ impl Context<'_> {
                 let t = fields
                     .get(&k)
                     .ok_or_else(|| m.error(p.key.span(), format!("unknown field `{k}`")))?;
-                if values
-                    .insert(k, self.check(&p.value, t, partial, env)?)
-                    .is_some()
+                let value = if env.event == Some(o.span)
+                    && (matches!(t, S::Instance)
+                        || matches!(t,S::Optional(inner) if **inner==S::Instance))
+                    && let Some(name) = id(p.value.get_inner_expression())
+                    && env.read.as_deref() != Some(name)
+                    && let Some(&index) = self.instances.get(name)
                 {
+                    Expr::Instance(index)
+                } else {
+                    self.check(&p.value, t, partial, env)?
+                };
+                if values.insert(k, value).is_some() {
                     return Err(m.error(p.span(), "duplicate field"));
                 }
             }

@@ -76,7 +76,11 @@ It uses the core's admission, handler, commit, and labeled read paths.
 - `ben.sends(verb, event)` expects a commit. Append `.returns(undefined)`
   to check a unit result or `.refused("policy")` to require that refusal
   class. A callback that destructures `read` can obtain a current value or
-  row reference through the acting principal's exports.
+  row reference through the acting principal's exports. For an `InstanceRef`
+  event field, pass a pattern applied in this test, as in
+  `ben.sends(loom.addPanel, { label: "Ideas", piece: note })` with
+  `const note = Note({ title: "Ideas" })`. The runner checks the provider's
+  exports and the actor's read access.
 - `ada.sees(view, expected)` checks the fields you state. A list compares
   every row in order. Import `including` to require a subset in any order.
   Use a predicate such as `rows => rows.every(row => row.votes > 0)` for a

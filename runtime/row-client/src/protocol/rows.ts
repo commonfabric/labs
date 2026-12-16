@@ -43,6 +43,7 @@ function check(type: StructuralType, value: ResultValue): void {
       if (value.kind !== "array") break;
       for (const item of value.items) if (item) check(type.element, item);
       return;
+    case "instance":
     case "reference":
       if (value.kind === "ref") return;
       break;

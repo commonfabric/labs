@@ -88,10 +88,10 @@ function isOwner(principal: Principal): boolean {
 /** The name of the member's own profile where it names them, else the copy. */
 function shownName(row: Member): string {
   if (row.profile === undefined) return row.displayName;
+  // Check availability before reading the profile in the viewer's session.
+  if (isUnavailable(row.profile.profile)) return row.displayName;
   const record = row.profile.profile;
-  // A profile the viewer cannot read, or one that names someone else, shows
-  // the name the member copied here.
-  if (isUnavailable(record) || record === undefined) return row.displayName;
+  if (record === undefined) return row.displayName;
   if (principalOf(record.principal, "represents-principal") === row.principal) {
     return record.displayName;
   }

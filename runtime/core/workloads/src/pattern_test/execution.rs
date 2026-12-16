@@ -289,6 +289,87 @@ impl Runner<'_> {
     }
 
     pub(super) fn snapshot(&mut self, actor: usize, index: usize) -> Result<Snapshot> {
+        let mut snap = self.local_snapshot(actor, index)?;
+        if self.role(actor).is_some_and(space::Role::can_read) {
+            let plan = self.instances[index].plan.verified();
+            let mut edges = std::collections::BTreeMap::new();
+            for (key, row) in &snap.world.rows {
+                for (&field, v) in &row.fields {
+                    let ty = plan.relations[&key.relation].fields[&field].ty.ty;
+                    if let TypeDef::Reference {
+                        kind: RefKind::Instance { interface },
+                    } = plan.types[ty.0 as usize]
+                        && let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) =
+                            *v.value
+                        && let Some(provider) =
+                            self.instances.iter().position(|i| i.id == *id.as_bytes())
+                    {
+                        edges.insert(
+                            (provider, interface),
+                            self.labels
+                                .join_ids(&row.existence, &v.label)
+                                .map_err(debug)?,
+                        );
+                    }
+                }
+            }
+            for ((provider, interface), label) in edges {
+                self.project_instance(actor, index, &mut snap, provider, interface, label)?;
+            }
+        }
+        Ok(snap)
+    }
+
+    fn project_instance(
+        &mut self,
+        actor: usize,
+        index: usize,
+        host: &mut Snapshot,
+        provider: usize,
+        interface: InterfaceId,
+        label: commonfabric_core_kernel::TimedLabel,
+    ) -> Result<()> {
+        let snap = self.local_snapshot(actor, provider)?;
+        let source = &self.instances[provider];
+        let browser = client::BrowserSession {
+            id: (actor as u64).to_le_bytes().to_vec(),
+            principal: self.actors[self.session_principals[actor]]
+                .key
+                .did()
+                .to_string(),
+        };
+        let id = commonfabric_core_ir::identity::Id::from_bytes(source.id);
+        let frame = Frame::directory(
+            source.plan.verified().hash(),
+            id,
+            browser,
+            snap.session,
+            snap.world,
+            0,
+        );
+        let declaration = source.declaration(source.source.plans.len() - 1)?;
+        let role = self.role(actor).ok_or("missing role")?;
+        let site = commonfabric_core_server::exec_core::composition::ReferenceSite {
+            handle: id,
+            interface,
+            role,
+            label,
+        };
+        frame
+            .project_reference(
+                &self.instances[index].plan.verified(),
+                site,
+                &declaration,
+                &snap.identity,
+                &mut self.labels,
+                None,
+                &mut host.world,
+                &host.session,
+            )
+            .map_err(debug)
+    }
+
+    fn local_snapshot(&mut self, actor: usize, index: usize) -> Result<Snapshot> {
         let instance = &self.instances[index];
         let plan = instance.plan.verified();
         let principal = &self.actors[self.session_principals[actor]];
@@ -664,7 +745,14 @@ impl Runner<'_> {
         let mut args = PlanTable::new();
         for (expr, shape, optional, id, ty, reference) in schema {
             let Some(expr) = expr else { continue };
-            let v = if reference {
+            let v = if let Expr::Instance(provider) = expr {
+                let id =
+                    commonfabric_core_ir::identity::Id::from_bytes(self.instances[*provider].id);
+                Datum::new(
+                    Value::Reference(commonfabric_core_exec::Reference::Handle(id)),
+                    self.labels.public(),
+                )
+            } else if reference {
                 self.row_argument(actor, index, expr)?
             } else {
                 let v = self.eval(actor, expr, &mut vec![])?;
@@ -757,6 +845,46 @@ impl Runner<'_> {
             return Ok(refused(ReasonClass::Policy));
         }
         let mut snap = self.snapshot(actor, index)?;
+        let plan = self.instances[index].plan.verified();
+        let mut edges = vec![];
+        if let Value::Record(fields) = &*arg.value
+            && let TypeDef::Row { fields: schema } =
+                &plan.types[plan.handlers[&handler].argument_row_type.0 as usize]
+        {
+            for (&field, v) in fields {
+                if let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) = *v.value
+                    && let TypeDef::Reference {
+                        kind: RefKind::Instance { interface },
+                    } = plan.types[schema[&FieldId(field)].ty.0 as usize]
+                {
+                    let Some(provider) = self.instances.iter().position(|i| i.id == *id.as_bytes())
+                    else {
+                        return Ok(refused(ReasonClass::NotFound));
+                    };
+                    if !role.can_read()
+                        || !plan.accepts_slot(interface, &self.instances[provider].plan.verified())
+                    {
+                        return Ok(refused(ReasonClass::NotFound));
+                    }
+                    edges.push((provider, interface));
+                }
+            }
+        }
+        for (provider, interface) in edges {
+            if self
+                .project_instance(
+                    actor,
+                    index,
+                    &mut snap,
+                    provider,
+                    interface,
+                    arg.label.clone(),
+                )
+                .is_err()
+            {
+                return Ok(refused(ReasonClass::NotFound));
+            }
+        }
         if let Some(result) = self.dialog_command(actor, index, handler, &arg, &mut snap)? {
             return Ok(result);
         }

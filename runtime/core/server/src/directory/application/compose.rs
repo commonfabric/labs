@@ -19,12 +19,26 @@ impl Program {
     pub(super) fn load(live: &Live, p: &InstancePlan) -> Option<Self> {
         let assets = live.application.assets(live.core.store(), p.hash).ok()?;
         let lock = PlanLock::parse(std::str::from_utf8(p.lock.as_ref()?).ok()?).ok()?;
-        let name = lock.relations.active.iter().find_map(|(path, n)| {
-            p.plan
-                .relations
-                .contains_key(&RelationId(*n))
-                .then(|| path.rsplit_once('/').map(|(root, _)| root.to_owned()))?
-        })?;
+        let name = lock
+            .relations
+            .active
+            .iter()
+            .find_map(|(path, n)| {
+                p.plan
+                    .relations
+                    .contains_key(&RelationId(*n))
+                    .then(|| path.rsplit_once('/').map(|(root, _)| root.to_owned()))?
+            })
+            .or_else(|| {
+                // A provider can export a view without any singleton state.
+                lock.views.active.iter().find_map(|(path, n)| {
+                    p.plan
+                        .interface
+                        .outputs
+                        .contains_key(&ViewId(*n))
+                        .then(|| path.rsplit_once('.').map(|(root, _)| root.to_owned()))?
+                })
+            })?;
         Some(Self {
             assets,
             hash: p.hash,
@@ -57,6 +71,95 @@ impl Projection {
 }
 
 impl Live {
+    // Never wait for another writer while holding this space. Keep successful
+    // turns until publication so source membership cannot change at commit.
+    fn source(&self, space: super::super::SpaceId) -> Option<std::cell::Ref<'_, Live>> {
+        let directory = self.application.directory.upgrade()?;
+        let mut sources = self.application.sources.borrow_mut();
+        if let std::collections::btree_map::Entry::Vacant(slot) = sources.entry(space) {
+            let mut turn = directory.available(space)?;
+            turn.slot.wake(&directory, space).ok()?;
+            slot.insert(turn);
+        }
+        drop(sources);
+        std::cell::Ref::filter_map(self.application.sources.borrow(), |s| {
+            s[&space].slot.live.as_deref()
+        })
+        .ok()
+    }
+
+    pub(super) fn project_handle(
+        &self,
+        peer: &Peer,
+        host: &mut Frame,
+        reader: &commonfabric_core_exec::VerifiedPlan,
+        edge: (Id, InterfaceId, commonfabric_core_kernel::TimedLabel),
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+        labels: &mut LabelDictionary,
+    ) -> Option<()> {
+        let (handle, interface, label) = edge;
+        let remote;
+        let (live, id) = if let Some(address) = external {
+            if !peer.verified.covers(&address.space) || address.space == self.core.space_id() {
+                return None;
+            }
+            remote = self.source(address.space)?;
+            (&*remote, address.instance)
+        } else {
+            (self, handle)
+        };
+        let role = peer.access(live).filter(|role| role.can_read())?;
+        let target = live.instance_plan(peer, *id.as_bytes(), None)?;
+        // A public handle must never reveal a protected existence label.
+        if target.existence != Default::default() {
+            return None;
+        }
+        let provider = Program::load(live, &target)?;
+        let pd = provider.declaration();
+        if !reader.accepts_slot(interface, &pd.plan) {
+            return None;
+        }
+        let mut nested = live.projection(peer, *id.as_bytes(), &target, true)?;
+        let frame = nested.frame(target.hash)?;
+        let members = if external.is_some() && reader.reads_space_members() {
+            Some(
+                commonfabric_core_exec::runtime::MemberSnapshot::project(
+                    live.core.store(),
+                    &did(&peer.session.principal.0),
+                    labels,
+                )
+                .ok()?,
+            )
+        } else {
+            None
+        };
+        let site = crate::exec_core::composition::ReferenceSite {
+            handle,
+            interface,
+            label,
+            role,
+        };
+        frame
+            .project_reference(
+                reader,
+                site,
+                &pd,
+                &live.application.identity,
+                labels,
+                Some(&mut nested.labels),
+                &mut host.world,
+                &host.session,
+            )
+            .ok()?;
+        if let Some(members) = members {
+            host.world.instance_members.insert(
+                handle,
+                (did(&peer.session.principal.0).as_str().into(), members),
+            );
+        }
+        Some(())
+    }
+
     pub(super) fn composed(
         &self,
         peer: &Peer,
@@ -113,6 +216,46 @@ impl Live {
         let mut exports = BTreeMap::new();
         for (id, edges) in targets {
             current.dependencies.insert(*id.as_bytes());
+            let external = self
+                .reader
+                .borrow_mut()
+                .read(|s| s.external_instance(id))
+                .ok()?;
+            if let Some(address) = external {
+                current.dependencies.insert(address.space);
+                for (row, field, interface) in edges {
+                    let occurrence = &host.world.rows[&row];
+                    let mark = current
+                        .labels
+                        .join_ids(&occurrence.existence, &occurrence.fields[&field].label)
+                        .ok()?;
+                    if self
+                        .project_handle(
+                            peer,
+                            &mut host,
+                            &d.plan,
+                            (id, interface, mark.clone()),
+                            Some(address),
+                            &mut current.labels,
+                        )
+                        .is_none()
+                    {
+                        for export in std::iter::once(None).chain(
+                            d.plan.interface.requires[&interface]
+                                .outputs
+                                .keys()
+                                .copied()
+                                .map(Some),
+                        ) {
+                            host.world.member_unavailable.insert(
+                                (id, interface, export),
+                                commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
                 for (row, field, interface) in edges {
                     let occurrence = &host.world.rows[&row];
@@ -327,6 +470,8 @@ use commonfabric_core_store::{
 
 #[derive(Default)]
 pub(super) struct Effects {
+    pub external: BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
+    pub basis: Vec<commonfabric_core_store::log::RemoteBasisEntry>,
     pub removed_owners: Vec<Id>,
     pub file_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
@@ -353,7 +498,8 @@ impl Effects {
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
-        if self.flags.is_empty()
+        if self.external.is_empty()
+            && self.flags.is_empty()
             && self.removed_owners.is_empty()
             && self.child.is_none()
             && self.patterns.is_empty()
@@ -363,6 +509,9 @@ impl Effects {
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
             return Ok(());
         };
+        for &target in self.external.values() {
+            writer.bind_external_instance(target)?;
+        }
         for &owner in &self.removed_owners {
             writer.remove_owned(owner)?;
         }

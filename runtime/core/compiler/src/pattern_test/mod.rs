@@ -261,6 +261,7 @@ fn shape(t: &Ty) -> Shape {
         Ty::Undefined | Ty::Void => Shape::Undefined,
         Ty::Principal => Shape::Principal,
         Ty::Blob => Shape::Blob,
+        Ty::Instance(_) => Shape::Instance,
         Ty::Verb(e) => Shape::Verb(boxed(e)),
         Ty::Optional(t) => Shape::Optional(boxed(t)),
         Ty::Array(e, _) => Shape::Array(boxed(e)),

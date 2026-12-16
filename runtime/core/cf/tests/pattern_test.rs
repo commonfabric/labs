@@ -1395,3 +1395,45 @@ fn handler_creates_a_linked_child_with_its_inputs() {
         })
         .unwrap();
 }
+
+#[test]
+fn loom_reads_applied_note_and_profile_instances_as_the_caller() {
+    let dir = scenario(
+        include_str!("../../../../patterns/system/loom/main.tsx"),
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import { Loom } from "./main.tsx";
+import { Note } from "./note.tsx";
+import { Profile } from "./profile.tsx";
+export const refs = test("instance arguments", t => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const eve = t.stranger("Eve");
+    const sender = t.sender("Sender");
+    const note = Note({title:"Reading"});
+    const profile = Profile({});
+    const loom = Loom({});
+    return [
+        ada.sends(profile.publish, {name:"Ada Lovelace"}),
+        sender.sends(loom.join, {displayName:"Sender", profile}).refused("not-found"),
+        ada.sends(loom.addPanel, {label:"Mismatch", piece:profile}).refused("not-found"),
+        eve.sends(loom.addPanel, {label:"Denied", piece:note}).refused("not-found"),
+        ben.sends(loom.addPanel, {label:"Book", piece:note}),
+        ada.sees(loom.panels, [{label:"Book", open:true}]),
+        ben.sends(loom.join, {displayName:"Ben", profile}).refused("handler"),
+        ada.sends(loom.join, {displayName:"A.", profile}),
+        ben.sees(loom.roster, rows => rows.some(row => row.name === "Ada Lovelace")),
+    ];
+});"#,
+    );
+    fs::write(
+        dir.path().join("note.tsx"),
+        include_str!("../../../../patterns/system/loom/note.tsx"),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("profile.tsx"),
+        include_str!("fixtures/instance-refs/profile.tsx"),
+    )
+    .unwrap();
+    assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS instance arguments"));
+}

@@ -470,6 +470,7 @@ impl Shared {
             && (!peer.verified.chain().is_empty() || peer.verified.has_read_grant()))
         .then(|| self.authority.read().expect("authority turn"));
         if let Some(live) = slot.live.as_mut() {
+            live.application.directory = Arc::downgrade(self);
             live.application.homes = self.homes.clone();
         }
         let instance = match &request {
@@ -504,6 +505,9 @@ impl Shared {
             }
         }
         let result = self.serve(slot, peer, request, extensions, compiled, admission);
+        if let Some(live) = slot.live.as_mut() {
+            self.finish_sources(live);
+        }
         if home && write {
             if let Some(live) = slot.live.as_ref() {
                 if live.engine.is_none() {
@@ -512,6 +516,8 @@ impl Shared {
             } else {
                 self.homes.remove(id);
             }
+        }
+        if write {
             self.invalidate_home(id);
         }
         slot.last_activity = std::time::Instant::now();
@@ -519,6 +525,31 @@ impl Shared {
             self.deliver(turn);
         }
         result
+    }
+
+    // Register dependencies before releasing the source turns so no
+    // membership change can fall between a baseline and its first delta.
+    fn finish_sources(&self, live: &mut Live) {
+        live.application.directory = Default::default();
+        let sources = std::mem::take(live.application.sources.get_mut());
+        if sources.is_empty() {
+            return;
+        }
+        let mut watchers = self.watchers.lock().unwrap();
+        for (&peer, sub) in &live.subscribers {
+            for &source in sources.keys() {
+                if sub.demands.values().any(|d| {
+                    d.application
+                        .as_ref()
+                        .is_some_and(|read| read.dependencies.contains(&source))
+                }) {
+                    watchers
+                        .entry(source)
+                        .or_default()
+                        .insert((live.core.space_id(), peer), sub.peer.clone());
+                }
+            }
+        }
     }
 
     pub(super) fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
@@ -540,6 +571,8 @@ impl Shared {
         for id in targets {
             let directory = self.clone();
             self.tasks.spawn(async move {
+                // The committing turn can still hold its own writer.
+                drop(directory.turn(home).await);
                 let mut turn = directory.turn(id).await;
                 let permit = tokio::select! {
                     _ = directory.stop.cancelled() => return,
@@ -550,7 +583,12 @@ impl Shared {
                     if turn.slot.live.is_some()
                         && let Err(e) = turn
                             .slot
-                            .update(|live| live.refresh_home(home, &directory.policy))
+                            .update(|mut live| {
+                                live.application.directory = Arc::downgrade(&directory);
+                                let mut live = live.refresh_home(home, &directory.policy)?;
+                                directory.finish_sources(&mut live);
+                                Ok(live)
+                            })
                     {
                         eprintln!("Home refresh failed: {e}");
                     }
@@ -1547,6 +1585,7 @@ impl Live {
                     // A membership or plan change can end an application read
                     // without changing any of its rows.
                     match (&demand.application, &publication) {
+                        (Some(read), Publication::Home(home)) if read.dependencies.contains(home) => {}
                         (Some(read), Publication::Home(home))
                             if peer.uses_home(*home)
                                 && read.current(self, &peer, demand.branch).is_some_and(|p| {
@@ -1593,9 +1632,18 @@ impl Live {
                         }
                         _ => {}
                     }
-                    if let Some(delta) =
-                        demand.release(self, &peer, sub, &mut batch.dictionaries, true)
-                    {
+                    let source_update = matches!(publication,Publication::Home(source)
+                        if demand.application.as_ref().is_some_and(|r|r.dependencies.contains(&source)));
+                    let tables = &mut batch.dictionaries;
+                    let before = (tables.plans.len(),tables.identifiers.len(),tables.labels.len());
+                    if let Some(delta) = demand.release(self, &peer, sub, tables, true) {
+                        // Do not announce writes that changed no visible row.
+                        if source_update && demand.application.as_ref().is_some_and(|r|r.unchanged) {
+                            tables.plans.truncate(before.0);
+                            tables.identifiers.truncate(before.1);
+                            tables.labels.truncate(before.2);
+                            return true;
+                        }
                         batch.deltas.push(SubscriptionDelta {
                             sub_id: sub,
                             request_id: None,

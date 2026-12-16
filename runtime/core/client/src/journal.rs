@@ -61,6 +61,8 @@ struct Entry {
     verb: String,
     reserved: bool,
     args: Json,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    instances: Vec<String>,
     branch: Option<u64>,
     request: String,
 }
@@ -159,7 +161,7 @@ impl Client {
         id: Id,
         address: &Address,
         verb: &str,
-        args: Json,
+        (args, instances): (Json, Vec<String>),
         bytes: Vec<u8>,
         reserved: bool,
     ) -> Result<LabeledOutcome> {
@@ -172,6 +174,7 @@ impl Client {
             verb: verb.into(),
             reserved,
             args,
+            instances,
             branch: self.branch,
             request: hex::encode(&bytes),
         };
@@ -204,7 +207,26 @@ impl Client {
             return Err(usage("Retry window elapsed").into());
         }
         let bytes = hex::decode(&entry.request)?;
+        self.resolve_instances(&entry).await?;
         self.transmit(&entry, bytes).await
+    }
+
+    // Session naming rights expire on disconnect. Resolve the exact IDs from
+    // admission, including the original target of any root alias.
+    async fn resolve_instances(&mut self, entry: &Entry) -> Result<()> {
+        if !entry.instances.is_empty() {
+            let target = parse_lenient(&entry.target, None)?;
+            self.lookup(&at(
+                &target,
+                target.entity().ok_or("Missing entity")?.clone(),
+                vec![],
+            )?)
+            .await?;
+            for address in &entry.instances {
+                self.lookup(&parse_lenient(address, None)?).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Queries a call from any session of its original principal.
@@ -383,6 +405,7 @@ impl Client {
                 {
                     return Err(e);
                 }
+                next.resolve_instances(entry).await?;
                 let reply = next.exchange(bytes).await?;
                 *self = next;
                 reply

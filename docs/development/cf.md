@@ -307,7 +307,12 @@ which principal reads it.
   whose text field has ID 1, use `cf call "$app/add" '{"1":"milk"}'`.
   Bytes use hex, decimals use `{"coefficient":125,"scale":2}`, and a row
   reference takes an object with a numeric `relation` and a same-space
-  `address`. Each call starts with the session defaults. Draft resets stay
+  `address`. An instance field takes an address string. Use a full instance
+  address on this deployment, a space address for its designated root, or
+  a local `cfrow1:` ID or 64 hex digits. For example,
+  `addPanel` takes a `piece` address for an instance that exports a title.
+  The caller must be able to read the piece. Other viewers need their own access to open it.
+  Each call starts with the session defaults. Draft resets stay
   local to that call. The response includes `client_event_id` and `outcome_target`.
 
 ## Recover a lost reply

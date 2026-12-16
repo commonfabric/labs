@@ -3728,3 +3728,211 @@ async fn t_space_13_member_rule_runs_without_a_subscription() {
     }
     server.stop().await;
 }
+
+#[tokio::test]
+async fn instance_arguments_check_each_provider_as_the_current_reader() {
+    use commonfabric_core_client::{Client, Credentials, Journal, Read, parse_lenient};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let note = include_str!("../../../../patterns/system/loom/note.tsx");
+    let loom = include_str!("../../../../patterns/system/loom/main.tsx");
+    let (frame, _, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", loom), ("note.tsx", note)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let address = |space, frame: &FrameMessage| {
+        let Value::Bytes(instance) = result(frame) else {
+            panic!("{frame:?}")
+        };
+        format!(
+            "cf://{}/{}/cfrow1:{}",
+            server.addr,
+            did(&space),
+            hex::encode(instance)
+        )
+    };
+    let app = address(target.0, &frame);
+    let mut owner = server.connect(1).await;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        note,
+        None,
+        options(11, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted { lock, .. } = saved else {
+        panic!("{saved:?}")
+    };
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let mut event = instantiate(target, &lock, Default::default());
+    event.client_event_id = vec![12; 32];
+    let local = address(target.0, &invoke(&mut owner, event).await);
+
+    let (remote, _, other) = install_instance(
+        &server,
+        11,
+        "profile.tsx",
+        &[(
+            "profile.tsx",
+            include_str!("../../cf/tests/fixtures/instance-refs/profile.tsx"),
+        )],
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    commit(&mut owner, other, 49, SpaceVerb::Revoke(person(2))).await;
+    let profile = address(other.0, &remote);
+    let endpoint = format!("ws://{}", server.addr);
+    let connect = |n| {
+        Client::connect(
+            &endpoint,
+            Arc::new(Credentials {
+                signer: key(n),
+                chain: vec![],
+                scope: None,
+                deployment: Some(key(99).did().clone()),
+            }),
+            Journal(dir.path().join(format!("journal-{n}"))),
+            None,
+        )
+    };
+    let mut ada = connect(1).await.unwrap();
+    let mut ben = connect(2).await.unwrap();
+    let verb = |app: &str, name: &str| parse_lenient(&format!("{app}/{name}"), None).unwrap();
+    let add = verb(&app, "addPanel");
+    let panel = |piece: &str| json!({"piece":piece,"label":"Notebook"});
+    let mut confirm = |_: &serde_json::Value| Ok(false);
+    let reply = ada
+        .call(&add, panel(&local), [21; 32], &mut confirm)
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let reply = ada
+        .call(&add, panel(&profile), [22; 32], &mut confirm)
+        .await
+        .unwrap();
+    assert_eq!(reply["class"], "not-found", "{reply}");
+    let reply = ada
+        .call(
+            &verb(&profile, "publish"),
+            json!({"name":"Ada Lovelace"}),
+            [23; 32],
+            &mut confirm,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let join = verb(&app, "join");
+    let args = json!({"displayName":"Copy","profile":profile});
+    let reply = ada
+        .call(&join, args.clone(), [24; 32], &mut confirm)
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let roster = verb(&app, "roster");
+    let read = ada.read(&roster, Read::default()).await.unwrap();
+    assert!(read["edits"].to_string().contains("Ada Lovelace"), "{read}");
+    let read = ben.read(&roster, Read::default()).await.unwrap();
+    assert!(read["edits"].to_string().contains("Copy"), "{read}");
+    let mut replay = connect(1).await.unwrap();
+    let receipt = replay.replay([24; 32]).await.unwrap();
+    assert_eq!(receipt["status"], "committed", "{receipt}");
+    drop(replay);
+
+    let observer = connect(2).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let updates = observer.follow(&roster, Read::default(), |v| {
+        tx.send(v)?;
+        Ok(())
+    });
+    let changes = async {
+        assert!(
+            rx.recv().await.unwrap()["edits"]
+                .to_string()
+                .contains("Copy")
+        );
+        commit(
+            &mut owner,
+            other,
+            50,
+            SpaceVerb::Grant(person(2), Role::Reader),
+        )
+        .await;
+        assert!(
+            rx.recv().await.unwrap()["edits"]
+                .to_string()
+                .contains("Ada Lovelace")
+        );
+        // Remember both IDs on the same socket. Submit the well-formed
+        // join after revocation without going through the client's lookup.
+        let mut stale = server.connect(2).await;
+        for address in [&app, &profile] {
+            assert!(matches!(
+                lookup_address(&mut stale, address.clone()).await,
+                Resolved::Found { .. }
+            ));
+        }
+        commit(&mut owner, other, 51, SpaceVerb::Revoke(person(2))).await;
+        let path = dir
+            .path()
+            .join("journal-1")
+            .join(format!("{}.json", hex::encode([24; 32])));
+        let entry: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let bytes = hex::decode(entry["request"].as_str().unwrap()).unwrap();
+        let ClientMessage::Event(mut message) = ClientMessage::decode(&bytes).unwrap() else {
+            panic!()
+        };
+        message.client_event_id = vec![52; 32];
+        let refused = invoke(&mut stale, message).await;
+        assert!(
+            matches!(&refused.outcomes[0].kind,Outcome::Refused{reason} if reason.class()==ReasonClass::NotFound),
+            "{refused:?}"
+        );
+        assert!(
+            rx.recv().await.unwrap()["edits"]
+                .to_string()
+                .contains("Copy")
+        );
+    };
+    tokio::select! {
+        result=updates => panic!("subscription ended: {result:?}"),
+        result=tokio::time::timeout(std::time::Duration::from_secs(10),changes) => result.unwrap(),
+    }
+    for piece in [
+        profile,
+        format!("cfrow1:{}", "ab".repeat(32)),
+        format!("cf://{}/{}", server.addr, did(&id(70))),
+    ] {
+        let err = ben
+            .call(&add, panel(&piece), [25; 32], &mut confirm)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<commonfabric_core_client::Failure>()
+                .unwrap()
+                .0["status"],
+            "not-found"
+        );
+    }
+    let err = ada
+        .call(&add, panel("cfrow1:abc"), [26; 32], &mut confirm)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<commonfabric_core_client::Failure>()
+            .unwrap()
+            .0["status"],
+        "usage"
+    );
+    drop((ada, ben, owner));
+    server.stop().await;
+}

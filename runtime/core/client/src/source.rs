@@ -97,7 +97,7 @@ impl Client {
             self.saved(&reply, id, true, address)
         } else {
             Ok(self
-                .submit_labeled(id, address, "save", args, bytes, false)
+                .submit_labeled(id, address, "save", (args, vec![]), bytes, false)
                 .await?
                 .json)
         }

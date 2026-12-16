@@ -30,6 +30,7 @@ pub(crate) struct Read {
     pub(super) slot: ViewId,
     recipient: Recipient,
     pub positions: Positions,
+    pub(in crate::directory) unchanged: bool,
     pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
 }
 
@@ -206,6 +207,7 @@ impl Read {
                 id: peer.id.to_vec(),
             }),
             positions: Positions::default(),
+            unchanged: false,
             dependencies: Default::default(),
         })
     }
@@ -391,6 +393,7 @@ impl Read {
         };
         let (mut bytes, next) = if delta {
             let edits = views::diff(self.recipient.views(sub)?, &image);
+            self.unchanged = edits.values().all(|changes| changes.is_empty());
             let frame = client::Frame {
                 sequence: 1,
                 plans: vec![],

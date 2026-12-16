@@ -51,6 +51,8 @@ pub enum Reference {
         writable: bool,
     },
     Handle(Id),
+    /// A pending wire input. Admission binds it to a local handle before execution.
+    ExternalInstance(Box<([u8; 32], Id)>),
     Pattern {
         use_id: SubPlanUseId,
         bindings: PlanTable<InputId, Datum>,

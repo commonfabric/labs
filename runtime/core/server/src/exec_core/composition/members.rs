@@ -12,7 +12,111 @@ pub struct Projection {
     pub(super) instance: Id,
 }
 
+/// The occurrence label guards availability even when an export is absent.
+pub struct ReferenceSite {
+    pub handle: Id,
+    pub interface: InterfaceId,
+    pub role: commonfabric_core_exec::roles::Role,
+    pub label: TimedLabel,
+}
+
 impl Frame {
+    /// Projects the verified provider under the current reader's clearance.
+    /// An event has a handle but no stored occurrence to bind it to yet.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_reference(
+        &self,
+        reader: &VerifiedPlan,
+        site: ReferenceSite,
+        provider: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        source_labels: Option<&mut LabelDictionary>,
+        world: &mut World,
+        session: &Session,
+    ) -> HostResult<()> {
+        let ReferenceSite {
+            handle,
+            interface,
+            role,
+            label,
+        } = site;
+        if self.hash != provider.plan.hash() || !reader.accepts_slot(interface, &provider.plan) {
+            return Err("Mismatched instance".into());
+        }
+        if !role.can_read() {
+            return Err("Unavailable instance".into());
+        }
+        let mut projected = Vec::new();
+        let mut source_labels = source_labels;
+        let mut counters = EvalCounters::default();
+        for (&field, required) in &reader.interface.requires[&interface].outputs {
+            let slot = (handle, interface, Some(field));
+            let output = provider
+                .plan
+                .interface
+                .outputs
+                .values()
+                .find(|out| out.name.accepts(&required.name));
+            let value = if let Some(output) = output {
+                let column = output
+                    .fields
+                    .values()
+                    .find(|f| f.name.accepts(&required.name))
+                    .ok_or("Missing export field")?;
+                if !reader.accepts_export(required.ty.ty, &provider.plan, column.ty.ty) {
+                    return Err("Mismatched export".into());
+                }
+                let name = String::from_utf16(&output.name.current.to_utf16())?;
+                if let Some(source) = source_labels.as_deref_mut() {
+                    self.export(provider, identity, source, &name, &mut counters)
+                        .ok()
+                        .and_then(|p| {
+                            commonfabric_core_exec::across::transfer(&p.datum, source, labels).ok()
+                        })
+                } else {
+                    self.export(provider, identity, labels, &name, &mut counters)
+                        .ok()
+                        .map(|p| p.datum)
+                }
+            } else {
+                Some(Datum::new(Value::Undefined, labels.public()))
+            };
+            projected.push((slot, value));
+        }
+        // A later field can still fail its contract. Install nothing until all
+        // fields have been checked.
+        world
+            .instance_roles
+            .insert(handle, (self.actor.principal.as_str().into(), role));
+        let view = (handle, interface, None);
+        let flag = |b| Datum::new(Value::Bool(b), label.clone());
+        world.member_unavailable.insert(view, flag(false));
+        world.member_values.insert(
+            view,
+            Datum::new(
+                if crate::http::root_view(&provider.plan).is_some() {
+                    Value::Some(flag(true))
+                } else {
+                    Value::Undefined
+                },
+                label.clone(),
+            ),
+        );
+        for (slot, value) in projected {
+            let readable = value.as_ref().is_some_and(|v| {
+                commonfabric_core_exec::cfc::readable(v, session.clearance(), labels) == Ok(true)
+            });
+            world.member_unavailable.insert(slot, flag(!readable));
+            if readable && let Some(value) = value {
+                world.member_values.insert(slot, value);
+            } else {
+                world.member_values.remove(&slot);
+            }
+        }
+        Ok(())
+    }
+
     pub fn export(
         &self,
         decl: &Declaration,

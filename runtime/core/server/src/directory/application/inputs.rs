@@ -583,24 +583,43 @@ pub(super) fn validate_handle(
     Ok(target.hash)
 }
 
-pub(super) fn check_arguments(
-    live: &Live,
-    peer: &Peer,
-    p: &InstancePlan,
+/// Replaces qualified wire addresses with their storage handles. Only
+/// declared instance slots can introduce a handle into a verb.
+pub(super) fn instance_arguments(
+    plan: &ExecutablePlan,
     ty: TypeId,
-    value: &commonfabric_core_exec::Datum,
+    value: &mut commonfabric_core_exec::Datum,
+    edges: &mut BTreeSet<(Id, InterfaceId)>,
+    external: &mut BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
 ) -> Option<()> {
     use commonfabric_core_exec::{Reference, Value as V};
-    let field = &p.plan.types[ty.0 as usize];
-    match &*value.value {
-        V::Reference(Reference::Handle(id)) => {
+    let field = &plan.types[ty.0 as usize];
+    let mut child = |ty, item: &mut commonfabric_core_exec::Datum| {
+        instance_arguments(plan, ty, item, edges, external)
+    };
+    match std::rc::Rc::make_mut(&mut value.value) {
+        V::Reference(r @ (Reference::Handle(_) | Reference::ExternalInstance(_))) => {
             let TypeDef::Reference {
                 kind: RefKind::Instance { interface },
             } = field
             else {
                 return None;
             };
-            validate_handle(live, peer, p.hash, &p.plan, *interface, *id.as_bytes()).ok()?;
+            let id = match r {
+                Reference::Handle(id) => *id,
+                Reference::ExternalInstance(target) => {
+                    let target = commonfabric_core_store::instances::ExternalInstance {
+                        space: target.0,
+                        instance: target.1,
+                    };
+                    let id = target.handle();
+                    external.insert(id, target);
+                    *r = Reference::Handle(id);
+                    id
+                }
+                _ => unreachable!(),
+            };
+            edges.insert((id, *interface));
         }
         V::Record(items) => {
             for (&id, item) in items {
@@ -609,28 +628,37 @@ pub(super) fn check_arguments(
                     TypeDef::Record { fields } => fields.get(&id)?.ty,
                     _ => return None,
                 };
-                check_arguments(live, peer, p, ty, item)?;
+                child(ty, item)?;
             }
         }
-        V::Array(items) => {
-            let TypeDef::Array { element } = field else {
+        V::Array(items) | V::Set(items) => {
+            let (TypeDef::Array { element } | TypeDef::Set { element }) = field else {
                 return None;
             };
             for item in items {
-                check_arguments(live, peer, p, *element, item)?;
+                child(*element, item)?;
+            }
+        }
+        V::Map(entries) => {
+            let TypeDef::Map { key, value } = field else {
+                return None;
+            };
+            for (k, v) in entries {
+                child(*key, k)?;
+                child(*value, v)?;
             }
         }
         V::Some(item) => {
-            let TypeDef::Optional { value } = field else {
+            let (TypeDef::Optional { value } | TypeDef::Available { value }) = field else {
                 return None;
             };
-            check_arguments(live, peer, p, *value, item)?;
+            child(*value, item)?;
         }
         V::Union { tag, payload } => {
             let TypeDef::Union { cases } = field else {
                 return None;
             };
-            check_arguments(live, peer, p, *cases.get(tag)?, payload)?;
+            child(*cases.get(tag)?, payload)?;
         }
         _ => {}
     }
