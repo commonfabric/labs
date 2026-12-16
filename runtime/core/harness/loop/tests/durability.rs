@@ -11,8 +11,8 @@ use harness_loop::TurnStart;
 use harness_loop::{ModelResponse, NativeTool, Options};
 use harness_records::{
     Boundary, CallId, Check, Class, Disposition, EnforcementMode, Event, EventBody, EventId,
-    EventKind, Label, LoopClass, LoopTool, MessageSource, Owed, PromptPart, PromptRole, RunOutcome,
-    SessionId, SessionStatus, Subject, ToolEffect, ToolName, TrustKind, Usage, Verdict,
+    EventKind, Label, LimitName, LoopClass, LoopTool, MessageSource, Owed, PromptPart, PromptRole,
+    RunOutcome, SessionId, SessionStatus, Subject, ToolEffect, ToolName, TrustKind, Usage, Verdict,
     usage::TokenCounts,
 };
 use harness_store::Store;
@@ -227,6 +227,32 @@ async fn agent_18_a_change_of_a_canceled_run_is_recorded_where_it_took_effect_an
         let told = world.kit.canceled.lock().unwrap().len() - told;
         assert_eq!(told, usize::from(!took_effect));
     }
+}
+
+#[tokio::test]
+async fn agent_10_a_run_killed_at_its_limit_on_output_is_at_it_after_a_resume() {
+    let mut profile = profile();
+    profile.limits.output_bytes = 1;
+    let mut world = World::new(profile, vec![]);
+    world.script.push([calls(&[("no_such_tool", json!({}))])]);
+    world.script.push([says("never sent")]);
+    // The opening, the start, and the response with its attempt. The input
+    // of its call and its text are above the limit.
+    world.restart(Some(4));
+
+    let session = world.open("one").await;
+    let start = TurnStart {
+        parts: vec![part(PromptRole::Context, "go")],
+        ..TurnStart::default()
+    };
+    world.harness.start(&session, start).await.unwrap();
+    assert!(world.harness.drive(&session).await.is_err());
+
+    let RunOutcome::Failed { failure } = resume(&mut world, &session).await else {
+        panic!("the run did not fail");
+    };
+    assert_eq!(failure.limit, Some(LimitName::OutputBytes));
+    assert_eq!(world.script.seen().len(), 1);
 }
 
 /// The events of the turn that no kill interrupts.

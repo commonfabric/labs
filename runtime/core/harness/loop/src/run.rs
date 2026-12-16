@@ -755,6 +755,11 @@ impl Run {
                 }
                 return Err(Stop::Cancel);
             }
+            // The limit is on what the model wrote, so a run that is resumed
+            // after the response that passed it is at the limit too.
+            if self.state.output_bytes > self.live.profile().limits.output_bytes {
+                return Err(Stop::Fail(failure::limit(LimitName::OutputBytes)));
+            }
             if self.state.open_calls() {
                 self.calls().await?;
             }
@@ -946,11 +951,7 @@ impl Run {
         }
         self.fit().await?;
         let (attempt, number, started, response) = self.attempts().await?;
-        self.respond(attempt, number, started, response).await?;
-        if self.state.output_bytes > limits.output_bytes {
-            return Err(Stop::Fail(failure::limit(LimitName::OutputBytes)));
-        }
-        Ok(())
+        self.respond(attempt, number, started, response).await
     }
 
     /// The model's context size in tokens: the smaller of what the profile
