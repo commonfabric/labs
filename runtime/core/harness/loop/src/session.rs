@@ -601,10 +601,9 @@ impl Harness {
         })
     }
 
-    /// Gives the run in flight of a session this process holds the signal
-    /// of the run that started it, so that canceling the parent cancels the
-    /// child (AGENT-43).
-    pub(crate) fn adopt(&self, session: &SessionId, canceled: Canceled) {
+    /// Before resuming a run, attach its parent's cancellation signal
+    /// (AGENT-43) or the worker's live lease (RUN-27).
+    pub fn adopt(&self, session: &SessionId, canceled: Canceled) {
         if let Ok(live) = self.live(session) {
             let mut flight = lock(&live.flight);
             if let Some(held) = flight.as_ref() {
@@ -881,7 +880,7 @@ impl Harness {
     /// the session had in flight fails with the class `interrupted`
     /// (RUN-25). Neither says what either side holds there.
     pub async fn refuse_restore(&self, session: &SessionId, field: &'static str) -> Failure {
-        if let Err(failure) = self.end_unrestored(session, field).await {
+        if let Err(failure) = self.end_unrestored(session, Some(field)).await {
             return failure;
         }
         configuration_at(
@@ -890,12 +889,18 @@ impl Harness {
         )
     }
 
+    /// Ends a stored request after another worker took over. No gateway
+    /// or provider is opened, even for an outstanding call (RUN-27).
+    pub async fn supersede_stored(&self, session: &SessionId) -> Result<(), Failure> {
+        self.end_unrestored(session, None).await
+    }
+
     /// Ends the run in flight of a session that is not restored. The run
     /// reads its log alone: no provider is opened, and no request is sent.
     async fn end_unrestored(
         &self,
         session: &SessionId,
-        field: &'static str,
+        field: Option<&'static str>,
     ) -> Result<(), Failure> {
         let store = &self.setup().store;
         let Some(stored) = store.session(session).map_err(failure::store)? else {
@@ -926,8 +931,11 @@ impl Harness {
             .map_err(failure::store)?;
         let flight = lock(&live.flight).clone();
         if let Some(flight) = flight {
+            if field.is_none() {
+                flight.canceled.supersede();
+            }
             Run::load(self.clone(), Arc::new(live), flight, None)?
-                .interrupt(Some(field))
+                .interrupt(field)
                 .await?;
         }
         Ok(())
@@ -972,6 +980,7 @@ impl Harness {
         given: &BTreeMap<ProfileName, Profile>,
     ) -> Result<Live, harness_store::StoreError> {
         let store = &self.setup().store;
+        let conversation = self.stored_conversation(&stored)?;
         let snapshot = stored.snapshot;
         let mut tools = Vec::new();
         for (place, opened) in assembled.providers.iter().enumerate() {
@@ -1013,13 +1022,6 @@ impl Harness {
             }
         }
         tools.extend(loop_tools(&snapshot.profile));
-        let last = store.events(&stored.id, stored.next_position.saturating_sub(1), 1)?;
-        let conversation = last
-            .into_iter()
-            .next()
-            .and_then(|event| event.labels)
-            .map(|labels| labels.conversation)
-            .unwrap_or_default();
         let flight = match (stored.in_flight, stored.turn, stored.run) {
             (true, Some(turn), Some(run)) => {
                 // A run whose cancel was stored is canceled from the start
@@ -1259,7 +1261,9 @@ impl Harness {
         self.start_with(session, turn, Canceled::new()).await
     }
 
-    pub(crate) async fn start_with(
+    /// Starts a turn whose cancellation signal is also held by its parent
+    /// or the worker that maintains its lease.
+    pub async fn start_with(
         &self,
         session: &SessionId,
         turn: TurnStart,
@@ -1548,6 +1552,42 @@ impl Harness {
                 "The session's run is in flight. Cancel it and wait for its terminal state.",
             ));
         }
+        let conversation = lock(&live.conversation).clone();
+        self.record_close(session, conversation).await
+    }
+
+    fn stored_conversation(&self, stored: &StoredSession) -> Result<Label, StoreError> {
+        let last =
+            self.setup()
+                .store
+                .events(&stored.id, stored.next_position.saturating_sub(1), 1)?;
+        Ok(last
+            .into_iter()
+            .next()
+            .and_then(|event| event.labels)
+            .map(|labels| labels.conversation)
+            .unwrap_or_default())
+    }
+
+    /// Closes a terminal request from its verified log without restoring providers.
+    pub async fn close_stored(&self, session: &SessionId) -> Result<(), Failure> {
+        let store = &self.setup().store;
+        let stored = store
+            .session(session)
+            .map_err(failure::store)?
+            .ok_or_else(|| caller(Class::not_found(), "The store holds no such session."))?;
+        if stored.status != SessionStatus::Open || stored.in_flight || stored.run.is_none() {
+            return Err(caller(
+                LoopClass::Busy.into(),
+                "Expected an open session with a terminal run.",
+            ));
+        }
+        store.verify(session).map_err(failure::store)?;
+        let conversation = self.stored_conversation(&stored).map_err(failure::store)?;
+        self.record_close(session, conversation).await
+    }
+
+    async fn record_close(&self, session: &SessionId, conversation: Label) -> Result<(), Failure> {
         let store = &self.setup().store;
         store
             .record(
@@ -1559,7 +1599,7 @@ impl Harness {
                     body: EventBody::SessionClosed(SessionClosed {}),
                     labels: Some(EventLabels {
                         event: None,
-                        conversation: lock(&live.conversation).clone(),
+                        conversation,
                     }),
                 }],
             )

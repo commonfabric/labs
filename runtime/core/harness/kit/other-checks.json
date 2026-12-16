@@ -513,5 +513,26 @@
     "id": "RUN-20",
     "check": "T-RUN-9 in harness-binary tests/audit.rs verifies the age, failed and successful archive, store removal event and file removal.",
     "package": "H.8"
+  },
+  {
+    "id": "RUN-3",
+    "part": "A job started by a pattern goes on independently of a control connection.",
+    "check": "T-RUN-1 compares the event log and export of a pattern job with those of run. See tests/worker.rs of harness-binary.",
+    "package": "H.13"
+  },
+  {
+    "id": "RUN-15",
+    "check": "T-RUN-12 races two delegated workers, checks requester and prompt authority, renews a bounded lease and records one result. It also checks refusal at the lease cap and write floor. See tests/worker.rs of harness-binary.",
+    "package": "H.13"
+  },
+  {
+    "id": "RUN-27",
+    "check": "T-RUN-12 restarts under a live claim and after takeover, withholds a renewal through expiry and checks supersession, claimant history and the new prompt. See tests/worker.rs of harness-binary.",
+    "package": "H.13"
+  },
+  {
+    "id": "RUN-28",
+    "check": "RUN-28 checks that a request for progress receives the latest report per interval and a refusal leaves the run in flight. See tests/worker.rs of harness-binary.",
+    "package": "H.13"
   }
 ]

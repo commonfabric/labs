@@ -757,9 +757,12 @@ impl Run {
                 )
             },
         };
-        self.end(interrupted, differs.is_none())
-            .await?
-            .ok_or_else(|| failure::corrupt("a failed run did not end"))
+        self.end(
+            interrupted,
+            differs.is_none() && !self.flight.canceled.superseded(),
+        )
+        .await?
+        .ok_or_else(|| failure::corrupt("a failed run did not end"))
     }
 
     fn status(&self, status: RunStatus) {
@@ -1511,7 +1514,16 @@ impl Run {
         let flight = self.flight.clone();
         let (report, status) = {
             let inbox = lock(&flight.inbox);
-            let outcome = if self.state.cancel_requested || self.flight.canceled.is_canceled() {
+            let canceled = flight.canceled.is_canceled();
+            let outcome = if flight.canceled.superseded() {
+                RunOutcome::Failed {
+                    failure: failure::failure(
+                        Class::superseded(),
+                        harness_records::Boundary::Mediator,
+                        "The worker no longer holds the request's lease.",
+                    ),
+                }
+            } else if self.state.cancel_requested || canceled {
                 // A request to cancel that was accepted before the run ended
                 // cancels it, whatever the run had come to.
                 RunOutcome::Cancelled

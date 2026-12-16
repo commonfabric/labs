@@ -35,9 +35,9 @@ type Result<T> = client::Result<T>;
 
 /// The identity and delegation are paths so the signing key and chain
 /// stay out of the session snapshot and model context.
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Settings {
+pub struct Settings {
     target: String,
     deployment: String,
     identity: PathBuf,
@@ -204,25 +204,60 @@ enum Phase {
     Settle,
 }
 
-impl Engine {
-    async fn connect(
-        settings: &Settings,
-        opening: Opening<'_>,
-        bound: Vec<MlDsa65Did>,
-    ) -> Result<Self> {
-        let target = parse_lenient(&settings.target, None)?;
+/// An authenticated, bounded acts-for session on a configured instance.
+pub struct Delegated {
+    pub client: Client,
+    pub target: Address,
+    pub issuer: MlDsa65Did,
+    pub signer: String,
+    delegate: Id,
+    scope: Scope,
+}
+
+impl Settings {
+    /// Whether a provider opens on the same deployment with this signing
+    /// key and chain, independently of its target and journal.
+    pub fn same_authority(&self, settings: &Map<String, Value>) -> bool {
+        serde_json::from_value::<Self>(Value::Object(settings.clone())).is_ok_and(|other| {
+            self.deployment == other.deployment
+                && self.identity == other.identity
+                && self.delegation == other.delegation
+        })
+    }
+
+    /// Opens a client with a separate journal for each consumer. The scope
+    /// signed at session opening is bounded even for a public ceiling.
+    pub async fn connect(&self, ceiling: &Label, journal_name: &str) -> Result<Delegated> {
+        self.open(reads(ceiling)?, journal_name).await
+    }
+
+    /// Reads the local configuration independently of the current validity
+    /// of the delegation. Each connection verifies the chain at its own time.
+    pub fn request_queue(&self, ceiling: &Label) -> Result<(String, String)> {
+        let (target, credentials, _) = self.credentials(reads(ceiling)?)?;
+        let issuer = credentials
+            .chain
+            .first()
+            .ok_or("Missing delegation")?
+            .issuer
+            .to_string();
+        Journal(self.journal.clone()).prepare()?;
+        Ok((target.to_string(), issuer))
+    }
+
+    fn credentials(&self, bound: Vec<MlDsa65Did>) -> Result<(Address, Credentials, Scope)> {
+        let target = parse_lenient(&self.target, None)?;
         if target.entity().is_none() || !target.tokens().is_empty() || target.space().is_none() {
             return Err("Expected a Fabric instance address".into());
         }
-        let ceiling = opening.profile.ceiling.clone();
-        let key = Zeroizing::new(fs::read(&settings.identity)?);
+        let key = Zeroizing::new(fs::read(&self.identity)?);
         let seed = Zeroizing::new(if key.len() == 32 {
             key.as_slice().try_into()?
         } else {
             client::fixed(std::str::from_utf8(&key)?.trim())?
         });
         let signer = SigningKey::from_seed(&seed);
-        let chain = settings
+        let chain = self
             .delegation
             .iter()
             .map(|p| Ok(Delegation::decode(&fs::read(p)?)?))
@@ -230,23 +265,32 @@ impl Engine {
         let mut scope = chain.last().ok_or("Missing delegation")?.scope.clone();
         scope.reads = Some(bound);
         scope.further = false;
-        let actor = verify_chain(&chain, signer.did(), Some(&scope), client::now(), |_| false)?;
-        if !actor.acts_for || !scope.spaces.contains(&target.space().unwrap().parse()?) {
-            return Err(commonfabric_core_identity::IdentityError::InvalidDelegation.into());
-        }
-        let key_id = signer.did().to_string();
-        let deployment = settings.deployment.parse()?;
-        let journal = Journal(
-            settings
-                .journal
-                .join(Digest::of(opening.session.as_str().as_bytes()).as_str()),
-        );
         let credentials = Credentials {
             signer,
             chain,
             scope: Some(scope.clone()),
-            deployment: Some(deployment),
+            deployment: Some(self.deployment.parse()?),
         };
+        Ok((target, credentials, scope))
+    }
+
+    async fn open(&self, bound: Vec<MlDsa65Did>, journal_name: &str) -> Result<Delegated> {
+        let (target, credentials, scope) = self.credentials(bound)?;
+        let actor = verify_chain(
+            &credentials.chain,
+            credentials.signer.did(),
+            Some(&scope),
+            client::now(),
+            |_| false,
+        )?;
+        if !actor.acts_for || !scope.spaces.contains(&target.space().unwrap().parse()?) {
+            return Err(commonfabric_core_identity::IdentityError::InvalidDelegation.into());
+        }
+        let key_id = credentials.signer.did().to_string();
+        let journal = Journal(
+            self.journal
+                .join(Digest::of(journal_name.as_bytes()).as_str()),
+        );
         let scheme = match target.authority().host() {
             "localhost" | "127.0.0.1" | "[::1]" => "ws",
             _ => "wss",
@@ -259,13 +303,39 @@ impl Engine {
         )
         .await?;
         client.manual_recovery();
-        let catalog = Catalog::open(&mut client, &target, &scope).await?;
-        Ok(Self {
+        Ok(Delegated {
             client,
+            target,
             scope,
             issuer: actor.issuer,
             delegate: actor.principal.digest(),
             signer: key_id,
+        })
+    }
+}
+
+impl Engine {
+    async fn connect(
+        settings: &Settings,
+        opening: Opening<'_>,
+        bound: Vec<MlDsa65Did>,
+    ) -> Result<Self> {
+        let ceiling = opening.profile.ceiling.clone();
+        let Delegated {
+            mut client,
+            target,
+            scope,
+            issuer,
+            delegate,
+            signer,
+        } = settings.open(bound, opening.session.as_str()).await?;
+        let catalog = Catalog::open(&mut client, &target, &scope).await?;
+        Ok(Self {
+            client,
+            scope,
+            issuer,
+            delegate,
+            signer,
             ceiling,
             target,
             catalog,

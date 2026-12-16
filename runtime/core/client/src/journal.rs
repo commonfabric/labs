@@ -80,7 +80,11 @@ struct Entry {
 }
 
 impl Journal {
-    fn publish(&self, name: &str, value: &impl Serialize, replace: bool) -> Result<()> {
+    /// Creates the private journal directory, or checks that its path is a directory.
+    pub fn prepare(&self) -> Result<()> {
+        if self.0.as_os_str().is_empty() {
+            return Err("Missing journal path".into());
+        }
         let mut dir = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -88,6 +92,11 @@ impl Journal {
             dir.mode(0o700);
         }
         dir.recursive(true).create(&self.0)?;
+        Ok(())
+    }
+
+    fn publish(&self, name: &str, value: &impl Serialize, replace: bool) -> Result<()> {
+        self.prepare()?;
         let mut file = NamedTempFile::new_in(&self.0)?;
         serde_json::to_writer(&mut file, value)?;
         file.as_file().sync_all()?;
@@ -338,21 +347,54 @@ impl Client {
         Ok(entry)
     }
 
+    fn optional_entry(&self, id: Id) -> Result<Option<Entry>> {
+        match self.entry(id) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(e) if matches!(e.downcast_ref(), Some(ClientError::JournalUnknown(_))) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Returns the original creation time and arguments for recovery on
     /// this principal and deployment. A missing request was never sent.
     pub fn journaled(&self, id: Id) -> Result<Option<(u64, String, Json)>> {
-        let entry = match self.entry(id) {
-            Ok(entry) => entry,
-            Err(e) if matches!(e.downcast_ref(), Some(ClientError::JournalUnknown(_))) => {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
+        let Some(entry) = self.optional_entry(id)? else {
+            return Ok(None);
         };
         let created = match ClientMessage::decode_scoped(&hex::decode(&entry.request)?) {
             Ok((ClientMessage::Event(event), _, _)) => event.created_at_ms as u64,
             _ => entry.timestamp,
         };
         Ok(Some((created, entry.verb, entry.args)))
+    }
+
+    /// Whether this event has a durable refusal, even after the replay
+    /// window ends. An absent or ambiguous receipt cannot authorize a new ID.
+    pub fn journaled_refusal(&self, id: Id) -> Result<bool> {
+        let Some(entry) = self.optional_entry(id)? else {
+            return Ok(false);
+        };
+        Ok(self
+            .local_receipt(&entry)?
+            .is_some_and(|receipt| receipt["status"] == "refused"))
+    }
+
+    fn local_receipt(&self, entry: &Entry) -> Result<Option<Json>> {
+        let path = self
+            .journal
+            .0
+            .join(format!("{}.receipt", entry.client_event_id));
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let receipt: Json = serde_json::from_reader(file)?;
+        if receipt["client_event_id"] != entry.client_event_id || receipt["address"] != entry.target
+        {
+            return Err(ClientError::Journal("Journal receipt mismatch".into()).into());
+        }
+        Ok(Some(receipt))
     }
 
     /// Resends the original request, including its timestamp, branch and evidence.
@@ -418,20 +460,7 @@ impl Client {
                 Some((SourceMessage::SavePattern { .. }, _))
             )
         {
-            let path = self
-                .journal
-                .0
-                .join(format!("{}.receipt", entry.client_event_id));
-            let file = match File::open(path) {
-                Ok(file) => file,
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e.into()),
-            };
-            let json: Json = serde_json::from_reader(file)?;
-            if json["client_event_id"] != entry.client_event_id || json["address"] != entry.target {
-                return Err(ClientError::Journal("Save receipt mismatch".into()).into());
-            }
-            return Ok(Some(LabeledOutcome {
+            return Ok(self.local_receipt(&entry)?.map(|json| LabeledOutcome {
                 json,
                 ..Default::default()
             }));

@@ -824,6 +824,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "commonfabric-core-address",
+ "commonfabric-core-client",
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",

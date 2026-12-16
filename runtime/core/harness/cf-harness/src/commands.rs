@@ -25,10 +25,11 @@ usage: cf-harness COMMAND [--home DIRECTORY] [OPTION...]
       session. A PROMPT of `-` is read from standard input.
   run --session SESSION [--json] [PROMPT]
       Resumes the session's run, or starts its next turn.
-  serve [--socket PATH] [--console] | serve --stdio
+  serve [--requests] [--socket PATH] [--console] | serve --stdio [--requests]
       Serves the control protocol on a Unix socket, `serve.sock` of the home
       where none is named, or on standard input and output. With
       --console, prints the loopback URL of the console on standard error.
+      With --requests, follows the configured delegated request queues.
   export --session SESSION --to DIRECTORY
       Writes a session's records as files.
   audit DIRECTORY [--signer DID]
@@ -238,7 +239,11 @@ fn command(mut given: Vec<String>) -> Result<u8, End> {
         }
         "serve" => {
             let values = with_faults(&["--socket"]);
-            serve(Arguments::read(given, &values, &["--stdio", "--console"])?)
+            serve(Arguments::read(
+                given,
+                &values,
+                &["--stdio", "--console", "--requests"],
+            )?)
         }
         "audit" => {
             let mut arguments = Arguments::read(given, &["--signer", "--from"], &[])?;
@@ -370,10 +375,12 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
     let injected = arguments.injected()?;
     let stdio = arguments.flag("--stdio");
     let console = arguments.flag("--console");
+    let requests = arguments.flag("--requests");
     let stated = arguments.value("--socket")?.map(PathBuf::from);
     if arguments.single("option")?.is_some() || (stdio && (stated.is_some() || console)) {
         return Err(End::Arguments(
-            "Use `serve [--socket PATH] [--console]` or `serve --stdio`.".into(),
+            "Use `serve [--requests] [--socket PATH] [--console]` or `serve --stdio [--requests]`."
+                .into(),
         ));
     }
     let home = Home::open(arguments.home)?;
@@ -387,6 +394,9 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
         };
         let service = Service::open(&home, &configuration, &injected)?;
         service.retain().await?;
+        if requests {
+            crate::worker::serve(&service, &configuration)?;
+        }
         // The runs of the last process are resumed while connections are
         // served. A request that names one of their sessions waits for it.
         service.spawn({
@@ -412,7 +422,7 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
             tokio::select! {
                 () = served => Ok(()),
                 () = asked_to_end() => Ok(()),
-                reason = service.failure() => Err(reason),
+                reason = service.failure() => Err(format!("The store failed: {reason}.")),
             }
         } else {
             let path = stated.unwrap_or_else(|| home.socket());
@@ -445,11 +455,11 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
                 () = pages => Ok(()),
                 () = served => Ok(()),
                 () = asked_to_end() => Ok(()),
-                reason = service.failure() => Err(reason),
+                reason = service.failure() => Err(format!("The store failed: {reason}.")),
             }
         };
         let stopped = service.stop().await;
-        ended.map_err(|reason| format!("The store failed: {reason}."))?;
+        ended?;
         stopped
     });
     // A read of standard input that waits cannot be stopped, so the runtime
