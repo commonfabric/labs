@@ -40,6 +40,25 @@ describe("template properties", () => {
       ...["label", "description", "expandable", "expanded", "disabled"].map((
         n,
       ) => ["cf-list-item", n]),
+      ...[
+        "name",
+        "code",
+        "ctrl",
+        "meta",
+        "alt",
+        "shift",
+        "ignoreEditable",
+        "preventDefault",
+        "stopPropagation",
+        "allowRepeat",
+      ].map((n) => ["cf-keybind", n]),
+      ["cf-collapsible", "open"],
+      ["cf-collapsible", "disabled"],
+      ["cf-resizable-panel-group", "direction"],
+      ["cf-resizable-panel-group", "stackBelow"],
+      ...["minSize", "defaultSize", "maxSize", "collapsible", "hideWhenStacked"]
+        .map((n) => ["cf-resizable-panel", n]),
+      ["cf-resizable-handle", "withHandle"],
     ]
   ) {
     it(`accepts the declared ${name} property on ${tag}`, () => {
@@ -64,13 +83,16 @@ describe("template properties", () => {
 
   // Each is a property the element has, or once had, that the component table
   // does not declare: the heading's theme, the chip's retired variant, the
-  // text's hidden flag and the list item's own slot state.
+  // text's hidden flag, the list item's own slot state, the keybind's key
+  // (which JSX keeps for list identity) and the group's measured width.
   for (
     const [tag, name] of [
       ["cf-heading", "theme"],
       ["cf-chip", "variant"],
       ["cf-text", "hidden"],
       ["cf-list-item", "_hasDetail"],
+      ["cf-keybind", "key"],
+      ["cf-resizable-panel-group", "_width"],
     ]
   ) {
     it(`refuses the undeclared ${name} property on ${tag}`, () => {

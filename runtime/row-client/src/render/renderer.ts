@@ -34,6 +34,7 @@ type Fault = "unknown-target" | "invalid-change";
 /** The events each control's binding accepts only from the control itself. */
 const OWN_EVENTS = new Map([
   ["cf-chip", ["cf-click", "cf-remove"]],
+  ["cf-collapsible", ["cf-toggle"]],
   ["cf-list-item", ["cf-click", "cf-expand"]],
   ["cf-tabs", ["cf-change"]],
 ]);
