@@ -419,11 +419,12 @@ struct Welcome {
   [SERVER-42](11-server-host.md#configuration-deployment-and-backup),
   set its environment override to a different value and check that only
   the selected setting changes. Check the served browser files, permitted
-  development origins, manifest reload, authority behind a proxy, offered
-  and required features, and creation limits. Repeat the feature check
-  after reload. A principal the configuration does not name opens a
-  session, is refused `create` where the configuration bounds it, redeems
-  an invitation, and reads a space that grants `everyone` a role. The
+  development origins, permitted host origins, manifest reload, authority
+  behind a proxy, offered and required features, and creation limits.
+  Repeat the feature check after reload. A principal the configuration
+  does not name opens a session, is refused `create` where the
+  configuration bounds it, redeems an invitation, and reads a space that
+  grants `everyone` a role. The
   binary does not start without its signing key. The list of
   configuration keys holds none that names an owner, a member, a space, a
   plan, or a root instance, and no route of the operator's changes a member

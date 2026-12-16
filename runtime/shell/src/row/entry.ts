@@ -401,7 +401,9 @@ function report(error: unknown) {
 
 /**
  * Opens invitations lazily so the fragment is gone before any network
- * request. The page's entry consumes a device link before it calls this.
+ * request. The page's entry consumes a device link before it calls this. An
+ * earlier build that loads this one passes no link, since it consumed the
+ * fragment itself.
  */
 export async function startRowShell(
   initialUrl = location.href,
@@ -440,7 +442,10 @@ export async function startRowShell(
       try {
         const module = await import(url);
         if (typeof module.startRowShell === "function") {
-          await module.startRowShell(initialUrl, resources(build));
+          // This build consumed the device link before it loaded the next.
+          await module.startRowShell(initialUrl, resources(build), {
+            kind: "absent",
+          });
         }
       } finally {
         URL.revokeObjectURL(url);

@@ -97,7 +97,17 @@ impl Server {
 
     /// Sends one Origin header for each entry of `origins`.
     fn upgrade_with(&self, host: &str, origins: &[&str]) -> Result<WebSocket<TcpStream>, u16> {
-        let mut request = format!("ws://{}{}", self.address, self.ws)
+        self.upgrade_at(&self.ws, host, origins)
+    }
+
+    /// Opens a socket at `path` with exactly the given Host and Origin headers.
+    fn upgrade_at(
+        &self,
+        path: &str,
+        host: &str,
+        origins: &[&str],
+    ) -> Result<WebSocket<TcpStream>, u16> {
+        let mut request = format!("ws://{}{}", self.address, path)
             .into_client_request()
             .unwrap();
         let headers = request.headers_mut();
@@ -345,7 +355,12 @@ fn host_server() -> Server {
         &["--dev-origin", "http://localhost:3000"],
         &[(
             "CF_HOST_ORIGINS",
-            &json!([HOST_ORIGIN, LOCAL_HOST_ORIGIN]).to_string(),
+            &json!([
+                HOST_ORIGIN,
+                LOCAL_HOST_ORIGIN,
+                "http://[::ffff:7f00:1]:9000"
+            ])
+            .to_string(),
         )],
     )
 }
@@ -420,6 +435,13 @@ fn a_listed_host_origin_opens_a_session_bound_to_the_server_authority() {
                 "{path}"
             );
         }
+        // The compile socket is not for a host's page.
+        assert_eq!(
+            server
+                .upgrade_at("/api/compile", &address, &[origin])
+                .unwrap_err(),
+            400
+        );
         // Nothing else is shared, the socket included.
         for path in ["/ws", "/api/compile", "/health", "/operator/wake-followers"] {
             let reply = server.request("OPTIONS", path, &address, &[origin]);
@@ -440,6 +462,7 @@ fn a_request_without_an_origin_keeps_working_without_access_headers() {
         open(&mut socket, &address),
         Control::Welcome { .. }
     ));
+    assert!(server.upgrade_at("/api/compile", &address, &[]).is_ok());
     let reply = server.request("GET", "/.well-known/cf-server", &address, &[]);
     assert_eq!(reply.status, 200);
     assert!(reply.all("access-control-allow-origin").is_empty());
@@ -508,6 +531,10 @@ fn rejects_host_origins_a_browser_never_sends_before_opening_the_server() {
         "https://host:443",
         "http://host:80",
         "http://[0:0:0:0:0:0:0:1]:8080",
+        "http://[::ffff:127.0.0.1]:8080",
+        "http://0x7f.1:8080",
+        "http://127.0.0.1.:8080",
+        "http://host:08080",
         "ftp://host",
         "null",
         "",

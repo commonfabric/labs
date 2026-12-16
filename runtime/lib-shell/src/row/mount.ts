@@ -169,6 +169,7 @@ export async function mountPattern(
 ) {
   const { socket, token } = await engine(server, device, end);
   const live = new WebSocketRowTransport();
+  let worker: ReturnType<typeof openWorkerCore> | undefined;
   try {
     const { first, bytes, request } = await baseline(socket, sub);
     const identifiers = new FrameReader(first.identifiers, "payload");
@@ -187,7 +188,7 @@ export async function mountPattern(
     registerComponents();
     live.connect(socket);
     const transport = firstTransport(request, bytes, live);
-    const worker = openWorkerCore(
+    worker = openWorkerCore(
       new URL(assets.wasm, location.origin),
       new URL(assets.worker, location.origin),
     );
@@ -269,6 +270,7 @@ export async function mountPattern(
       send: live.send.bind(live),
     };
   } catch (error) {
+    worker?.close();
     socket.close();
     throw error;
   }
@@ -311,23 +313,27 @@ export type MountEnd =
   /** The caller closed it. */
   | { kind: "closed" }
   /**
-   * The server ended the session and the mount does not open another: an
+   * The server ended the session and the mount opens no other: an
    * `authority` closing when the device's delegation expired or was revoked,
-   * an `authentication` refusal, or a `protocol` closing.
+   * or a refusal: `authentication` for a chain that does not hold,
+   * `unavailable`, or `features`.
    */
   | { kind: "ended"; message: EndSession }
   /**
    * The deployment requires a newer build, which is verified here. The host
-   * serves it and mounts again with the same journal, which replays the
-   * actions saved for it. `unconfirmed` lists actions that could not be
-   * saved.
+   * serves it and mounts again with `journal`, which sends the actions saved
+   * under it again. `unconfirmed` lists actions that could not be saved.
    */
   | {
     kind: "update";
     build: VerifiedBuild;
+    journal: string;
     unconfirmed: readonly UnconfirmedAction[];
   }
-  /** Opening the address again after a lost connection failed. */
+  /**
+   * Opening the address again failed, or the element left the page while
+   * the mount opened it.
+   */
   | { kind: "failed"; error: unknown };
 
 /** What a mount needs besides its element and address. */
@@ -348,9 +354,9 @@ export interface MountOptions {
   onError?: (error: unknown) => void;
 
   /**
-   * Names the journal of actions not yet confirmed. A mount that takes over
-   * a journal another mount saved, after an update, sends its actions again.
-   * It defaults to a name of its own.
+   * Names the journal of actions not yet confirmed. A mount given the
+   * journal of a mount that ended with `update` sends the actions saved
+   * there again. It defaults to a name of the mount's own.
    */
   journal?: string;
 }
@@ -360,7 +366,13 @@ export interface Mount {
   /** Settles with what ended the mount. */
   readonly ended: Promise<MountEnd>;
 
-  /** Resolves once the view has applied what the server has sent. */
+  /** The name of the mount's journal. */
+  readonly journal: string;
+
+  /**
+   * Resolves once the view has applied what the server has sent. It rejects
+   * while the mount is opening its view again, until the new view is drawn.
+   */
   whenSettled(): Promise<void>;
 
   /** Ends the mount's sessions and empties its element. */
@@ -370,16 +382,20 @@ export interface Mount {
 /**
  * Opens `address` on `options.deployment` as `options.device`, and draws the
  * interface it designates in `element`. An address that names only a space
- * opens the space's root. The mount touches nothing of the page outside
- * `element`, and several can share a page.
+ * opens the space's root. The mount leaves the page's location, history and
+ * title alone. Beyond `element`, it defines the custom elements patterns
+ * draw with, unless the page has, and shows a pattern's review in a dialog
+ * on the page. Several mounts can share a page.
  *
- * A lost connection, a server restart, and a renewed delegation each open
- * the address again on new sessions: the view subscribes afresh and the
- * journal sends every unconfirmed action again under its identifier. Any
- * other end of a session ends the mount, and `ended` says why.
+ * A lost connection, a session the server did not renew, a server restart,
+ * and a renewed delegation each open the address again on new sessions: the
+ * view subscribes afresh and the journal sends every unconfirmed action
+ * again under its identifier. Any other end of a session ends the mount, and
+ * `ended` says why, also when the server refused the first session.
  *
- * @throws Error when the address is on another deployment, resolves to
- * nothing, or has no interface, or when the first session is refused.
+ * @throws Error when the address is on another deployment, the element is
+ * not in a page, the server cannot be reached, or the address resolves to
+ * nothing or to no interface.
  */
 export async function mountAddress(
   element: HTMLElement,
@@ -388,6 +404,7 @@ export async function mountAddress(
 ): Promise<Mount> {
   const { deployment, device, assets } = options;
   const report = options.onError ?? reportError;
+  const journal = options.journal ?? crypto.randomUUID();
   const target = parseAddressStrict(address);
   const space = target.space;
   if (!space || !address.startsWith("cf://" + deployment.base.host + "/")) {
@@ -399,10 +416,12 @@ export async function mountAddress(
     : formatAddress({ ...target, entity: { kind: "root" }, tokens: [] });
   const ended = Promise.withResolvers<MountEnd>();
   let pattern: Awaited<ReturnType<typeof mountPattern>>;
+  // The number of renewals the current pattern's session opened after.
+  let chain = 0;
+  let renewals = 0;
   let done = false;
   let ending = false;
   let restartDelay: number | undefined;
-  let renewals = 0;
   let unconfirmed: readonly UnconfirmedAction[] = [];
 
   function release() {
@@ -423,11 +442,19 @@ export async function mountAddress(
 
   function end(message: EndSession) {
     if (done || ending) return Promise.resolve();
-    if (message.kind === "closing" && message.reason === "restart") {
-      // The engine closes its socket next, and the mount opens again after
-      // the interval the server asked for.
-      restartDelay = message.retryAfterMs ?? 0;
-      return Promise.resolve();
+    // The engine closes its socket after each of these, and the mount opens
+    // the address again: after the interval a restart asks for, at once for
+    // a lease the server did not renew, and at once for a chain a renewal
+    // already replaced.
+    if (message.kind === "closing") {
+      if (message.reason === "restart") {
+        restartDelay = message.retryAfterMs ?? 0;
+        return Promise.resolve();
+      }
+      if (
+        message.reason === "expired" ||
+        message.reason === "authority" && chain !== renewals
+      ) return Promise.resolve();
     }
     ending = true;
     return session.end(message).then(
@@ -438,25 +465,35 @@ export async function mountAddress(
     );
   }
 
+  /** Boots the session, again after each restart the server announces. */
+  async function open() {
+    while (!done && !ending) {
+      const delay = restartDelay;
+      restartDelay = undefined;
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      if (done || ending) return;
+      try {
+        await session.boot();
+        return;
+      } catch (error) {
+        if (restartDelay === undefined) throw error;
+      }
+    }
+  }
+
   function reopen() {
     release();
-    const delay = restartDelay;
-    restartDelay = undefined;
-    const wait = delay
-      ? new Promise((resolve) => setTimeout(resolve, delay))
-      : Promise.resolve();
-    wait.then(() => done || ending ? undefined : session.boot()).catch(
-      (error) => finish({ kind: "failed", error }),
-    );
+    open().catch((error) => finish({ kind: "failed", error }));
   }
 
   const session = new RowSession(
     deployment,
     device.principal,
-    options.journal ?? crypto.randomUUID(),
+    journal,
     {
       connect: () => Promise.resolve(),
       async subscribeFresh() {
+        if (done || ending) return;
         release();
         const renewal = renewals;
         const connection = await connectDevice(deployment, device, space, end);
@@ -485,12 +522,23 @@ export async function mountAddress(
           end,
           report,
         );
-        if (!active) return;
+        if (!active) {
+          // A fresh subscription the session asked for mounted instead,
+          // unless the element left the page.
+          if (!pattern && !element.isConnected) {
+            finish({
+              kind: "failed",
+              error: new Error("The element left the page"),
+            });
+          }
+          return;
+        }
         if (done || ending) {
           await active.close();
           return;
         }
         pattern = active;
+        chain = renewal;
         active.socket.addEventListener("close", () => {
           if (pattern === active && !done && !ending) reopen();
         }, { once: true });
@@ -503,7 +551,7 @@ export async function mountAddress(
         element.replaceChildren();
       },
       replace(build) {
-        finish({ kind: "update", build, unconfirmed });
+        finish({ kind: "update", build, journal, unconfirmed });
       },
       warn(actions, proceed) {
         unconfirmed = actions;
@@ -518,13 +566,18 @@ export async function mountAddress(
     if (!done && !ending) pattern?.socket.close();
   });
   try {
-    await session.boot();
+    await open();
   } catch (error) {
-    finish({ kind: "failed", error });
-    throw error;
+    // A session the server ended while opening reports through `ended`.
+    if (!ending) {
+      finish({ kind: "failed", error });
+      throw error;
+    }
+    await ended.promise;
   }
   return {
     ended: ended.promise,
+    journal,
     whenSettled: () =>
       pattern?.whenSettled() ?? Promise.reject(new Error("Not mounted")),
     async close() {

@@ -1298,7 +1298,7 @@ async fn compile_socket(
         )
             .into_response();
     };
-    let Some(authority) = socket::authority(&state, &headers) else {
+    let Some(authority) = socket::own_authority(&state, &headers) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let tracked = state.connections.token();

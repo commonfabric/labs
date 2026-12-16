@@ -14,7 +14,7 @@ import {
   SigningKey,
 } from "../../../row-client/src/identity/mod.ts";
 import { savedDevice } from "../../test/device.fixture.ts";
-import { DeviceIdentity, DeviceRequest } from "./device-identity.ts";
+import { DeviceIdentity } from "./device-identity.ts";
 
 const hour = 3_600_000n;
 
@@ -111,7 +111,7 @@ describe("DeviceIdentity", () => {
       const person = new SigningKey();
       const port = storage();
       const start = BigInt(Date.now());
-      const request = new DeviceRequest(port);
+      const request = DeviceIdentity.request(port);
       expect(request.did).toMatch(/^did:/);
       expect(request.did).not.toBe(person.did);
       expect(await binaryRecords(port).read("cf.row.device.v1"))
@@ -139,9 +139,10 @@ describe("DeviceIdentity", () => {
       );
       expect(handshake.message.chain).toEqual([signed]);
       expect(handshake.message.signingKey).toBe(request.did);
-      // Neither object exposes its key.
+      // The request's only data is the key's identifier, and the device
+      // has none.
       expect([JSON.stringify(request), JSON.stringify(device)])
-        .toEqual(["{}", "{}"]);
+        .toEqual([JSON.stringify({ did: request.did }), "{}"]);
       const restored = await DeviceIdentity.restore(port, () => start);
       expect([restored?.principal, restored?.did, restored?.expires])
         .toEqual([person.did, request.did, start + hour]);
@@ -154,7 +155,7 @@ describe("DeviceIdentity", () => {
       const other = new SigningKey();
       const start = BigInt(Date.now());
       const port = storage();
-      const request = new DeviceRequest(port);
+      const request = DeviceIdentity.request(port);
       const narrow: Scope = { ...fullScope, role: "reader" };
       const tampered = statement(person, request.did, start);
       tampered[tampered.length - 1] ^= 1;
@@ -225,7 +226,7 @@ describe("DeviceIdentity", () => {
       const port = storage();
       const start = BigInt(Date.now());
       let time = start;
-      const request = new DeviceRequest(port);
+      const request = DeviceIdentity.request(port);
       const device = await request.accept(
         statement(person, request.did, start),
         person.did,
@@ -292,7 +293,7 @@ describe("DeviceIdentity", () => {
       const person = new SigningKey();
       const port = storage();
       const start = BigInt(Date.now());
-      const request = new DeviceRequest(port);
+      const request = DeviceIdentity.request(port);
       const device = await request.accept(
         statement(person, request.did, start),
         person.did,

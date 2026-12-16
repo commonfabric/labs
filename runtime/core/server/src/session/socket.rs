@@ -23,7 +23,19 @@ pub(super) async fn alive() -> Response {
     Json(serde_json::json!({"status":"ready"})).into_response()
 }
 
+/// The authority a session from these headers binds, for the session socket
+/// and the description: the server's own, a development origin's, or the
+/// server's own for a page on a listed host origin.
 pub(super) fn authority(state: &HttpState, headers: &HeaderMap) -> Option<String> {
+    admitted(state, headers, true)
+}
+
+/// As `authority`, for a socket no page of a host origin opens.
+pub(super) fn own_authority(state: &HttpState, headers: &HeaderMap) -> Option<String> {
+    admitted(state, headers, false)
+}
+
+fn admitted(state: &HttpState, headers: &HeaderMap, hosts: bool) -> Option<String> {
     let deployment = &state.auth.deployment;
     let expected = deployment
         .config
@@ -46,7 +58,7 @@ pub(super) fn authority(state: &HttpState, headers: &HeaderMap) -> Option<String
         }
         // A listed host's page reaches this server at its own authority, so
         // the exchange binds that authority and not the page's.
-        if state.auth.host_origins.contains(origin) {
+        if hosts && state.auth.host_origins.contains(origin) {
             return local.then(|| host.to_owned());
         }
         if !local || (origin != format!("http://{host}") && origin != format!("https://{host}")) {

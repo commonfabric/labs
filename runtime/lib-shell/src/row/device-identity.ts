@@ -163,62 +163,29 @@ export interface AcceptOptions {
 }
 
 /**
- * A key this page made for a host to delegate to. The host reads `did`,
- * has a `represents` statement signed for it wherever the person's key is,
- * and passes the statement to `accept`. The private key never leaves this
- * object, and nothing is stored until a statement is accepted.
+ * A key this page made for a host to delegate to. The host reads `did`, has
+ * a `represents` statement signed for it wherever the person's key is, and
+ * passes the statement to `accept`. `DeviceIdentity.request` makes one.
  */
-export class DeviceRequest {
-  readonly #storage: StoragePort;
-  readonly #seed = crypto.getRandomValues(new Uint8Array(32));
-  readonly #key = new SigningKey(this.#seed);
-  #accepted = false;
-
-  /** Makes a key whose device record `accept` writes to `storage`. */
-  constructor(storage: StoragePort) {
-    this.#storage = storage;
-  }
-
+export interface DeviceRequest {
   /** The key's identifier, which the host names as the delegate. */
-  get did() {
-    return this.#key.did;
-  }
+  readonly did: string;
 
   /**
    * Verifies `statement` in full and stores the device with it, for
-   * `DeviceIdentity.restore` after a reload.
+   * `DeviceIdentity.restore` after a reload. The page tests the times
+   * against its own clock, so a host gives `notBefore` a margin for the
+   * difference between its clock and the page's.
    *
    * @throws Error when the statement is not a current `represents`
    * delegation from `principal` to this key with the expected scope, or when
    * this request has already accepted one.
    */
-  async accept(
+  accept(
     statement: Bytes,
     principal: string,
-    { scope = fullScope, now = () => BigInt(Date.now()) }: AcceptOptions = {},
-  ) {
-    if (this.#accepted) {
-      throw new Error("This device request has already accepted a statement");
-    }
-    const copy = statement.slice();
-    hostStatement(copy, this.#key, principal, scope, now());
-    this.#accepted = true;
-    const device = new DeviceIdentity(
-      this.#key,
-      copy,
-      principal,
-      now,
-      this.#storage,
-    );
-    await binaryRecords(this.#storage).write(storageKey, {
-      principal,
-      deviceSeed: this.#seed,
-      chain: [copy],
-    });
-    this.#storage.removeItem(storageKey);
-    this.#seed.fill(0);
-    return device;
-  }
+    options?: AcceptOptions,
+  ): Promise<DeviceIdentity>;
 }
 
 /** Loads and verifies a single device link before using its key. */
@@ -232,11 +199,7 @@ export class DeviceIdentity {
   #expires: bigint;
   #now: () => bigint;
 
-  /**
-   * Verifies `statement` for `key` before the key signs anything. `link`,
-   * `restore` and `DeviceRequest.accept` construct one.
-   */
-  constructor(
+  private constructor(
     key: SigningKey,
     statement: Bytes,
     principal: string,
@@ -572,6 +535,54 @@ export class DeviceIdentity {
       throw new Error("Unexpected root identity");
     }
     return sign(key);
+  }
+
+  /**
+   * Makes a key for a host to delegate to. The private key never leaves the
+   * request or the device it accepts a statement for, and nothing is stored
+   * until a statement is accepted. The stored seed is readable by any script
+   * of the page's origin, as the shell's own is, so a host serves nothing
+   * untrusted from that origin.
+   */
+  static request(storage: StoragePort): DeviceRequest {
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const key = new SigningKey(seed);
+    let accepted = false;
+    return {
+      did: key.did,
+      async accept(
+        statement,
+        principal,
+        { scope = fullScope, now = () => BigInt(Date.now()) } = {},
+      ) {
+        if (accepted) {
+          throw new Error(
+            "This device request has already accepted a statement",
+          );
+        }
+        const copy = statement.slice();
+        hostStatement(copy, key, principal, scope, now());
+        accepted = true;
+        try {
+          const device = new DeviceIdentity(
+            key,
+            copy,
+            principal,
+            now,
+            storage,
+          );
+          await binaryRecords(storage).write(storageKey, {
+            principal,
+            deviceSeed: seed,
+            chain: [copy],
+          });
+          storage.removeItem(storageKey);
+          return device;
+        } finally {
+          seed.fill(0);
+        }
+      },
+    };
   }
 
   /** Stores the device's private seed and one public, signed link. */

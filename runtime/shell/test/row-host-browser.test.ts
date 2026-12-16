@@ -64,7 +64,7 @@ const describe = (d) => [d.principal, d.did, String(d.expires)];
 globalThis.host = {
   errors: [],
   request() {
-    request = new row.DeviceRequest(localStorage);
+    request = row.DeviceIdentity.request(localStorage);
     return request.did;
   },
   async accept(hex, principal) {
@@ -213,7 +213,11 @@ describe("row-host-browser", { ignore: unavailable }, () => {
             listed.publish(build, deployment, served);
             unlisted.publish(build, deployment, served);
 
-            const sent: { kind: string; chain: string }[] = [];
+            const sent: {
+              kind: string;
+              chain: string;
+              closed: () => boolean;
+            }[] = [];
             page.on("websocket", (socket) => {
               socket.on("framesent", ({ payload }) => {
                 if (typeof payload === "string") return;
@@ -227,6 +231,7 @@ describe("row-host-browser", { ignore: unavailable }, () => {
                 sent.push({
                   kind: control.clientKind,
                   chain: control.chain[0]?.toHex() ?? "",
+                  closed: () => socket.isClosed(),
                 });
               });
             });
@@ -311,6 +316,10 @@ describe("row-host-browser", { ignore: unavailable }, () => {
               expect(sent.filter((s) => s.chain === newer && s.kind === kind))
                 .toHaveLength(2);
             }
+            // Every session under the older statement has closed.
+            expect(
+              sent.filter((s) => s.chain === first).map((s) => s.closed()),
+            ).toEqual([true, true, true, true]);
             await counter("second", 2).click();
             await Promise.all([counter("first", 3), counter("second", 3)]
               .map((c) => c.waitFor()));
@@ -338,7 +347,7 @@ describe("row-host-browser", { ignore: unavailable }, () => {
             const brief = await page.evaluate(() => host.request());
             await page.evaluate(
               ([s, p]) => host.accept(s, p),
-              [delegation(owner, brief, 6_000n), owner.did],
+              [delegation(owner, brief, 15_000n), owner.did],
             );
             await page.evaluate(([i, a]) => host.mount(i, a), [
               "third",
@@ -373,8 +382,7 @@ describe("row-host-browser", { ignore: unavailable }, () => {
                 ([i, a]) => host.failure(i, a),
                 ["first", address],
               ),
-            ).not.toBe("mounted");
-            expect(await page.locator("#first").innerHTML()).toBe("");
+            ).toBe("Failed to fetch");
           },
           installBuild("../shell/src/row/start.ts"),
           false,

@@ -1,13 +1,13 @@
 /**
  * The build's main module. Loaded by the shell's own page, it starts the
  * shell; an update imports it and calls `startRowShell`. A host that serves
- * the build from its own origin imports it for `DeviceRequest`,
- * `DeviceIdentity` and `mountAddress`, and nothing here touches its page.
+ * the build from its own origin imports it for `DeviceIdentity` and
+ * `mountAddress`, and nothing here touches its page.
  */
 
 import {
   DeviceIdentity,
-  DeviceRequest,
+  type DeviceRequest,
   type Mount,
   mountAddress,
   type MountEnd,
@@ -20,7 +20,7 @@ import { startRowShell } from "./entry.ts";
 
 export {
   DeviceIdentity,
-  DeviceRequest,
+  type DeviceRequest,
   type Mount,
   mountAddress,
   type MountEnd,
