@@ -57,39 +57,32 @@ fn steps() -> Loaded {
 #[test]
 fn t_htest_1_harness_time_leaves_out_what_the_harness_waits_on_and_holds_its_own_delay() {
     // Other work on the machine only adds to a time, so each figure is the
-    // least of several runs.
-    const RUNS: usize = 7;
+    // least of its runs. The three take turns, so that a busy minute is in
+    // the runs of each.
+    const ROUNDS: usize = 15;
     const DELAY: Duration = Duration::from_millis(25);
     let loaded = steps();
     let measure = |faults: &[&str], delay: Duration| -> Duration {
-        (0..RUNS)
-            .map(|_| {
-                let options = Options {
-                    delay,
-                    ..Options::default()
-                };
-                let places = Places::new().unwrap();
-                let ran = run_world_with(
-                    &loaded.scenario,
-                    &Binary {
-                        path: env!("CARGO_BIN_EXE_cf-harness").into(),
-                        faults: faults.iter().map(|fault| (*fault).to_owned()).collect(),
-                    },
-                    &places,
-                    None,
-                    options,
-                )
-                .unwrap();
-                assert_eq!(ran.failures, Vec::<String>::new());
-                ran.time.harness
-            })
-            .min()
-            .unwrap()
+        let options = Options {
+            delay,
+            ..Options::default()
+        };
+        let binary = Binary {
+            path: env!("CARGO_BIN_EXE_cf-harness").into(),
+            faults: faults.iter().map(|fault| (*fault).to_owned()).collect(),
+        };
+        let places = Places::new().unwrap();
+        let ran = run_world_with(&loaded.scenario, &binary, &places, None, options).unwrap();
+        assert_eq!(ran.failures, Vec::<String>::new());
+        ran.time.harness
     };
-
-    let plain = measure(&[], Duration::ZERO);
-    let delayed = measure(&[], DELAY);
-    let slowed = measure(&["step-slowed"], Duration::ZERO);
+    let [mut plain, mut delayed, mut slowed] = [Duration::MAX; 3];
+    for _ in 0..ROUNDS {
+        plain = plain.min(measure(&[], Duration::ZERO));
+        delayed = delayed.min(measure(&[], DELAY));
+        slowed = slowed.min(measure(&["step-slowed"], Duration::ZERO));
+    }
+    eprintln!("plain {plain:?}, delayed {delayed:?}, slowed {slowed:?}");
 
     // Every step waits twice, on the gateway and on the endpoint.
     let waited = DELAY * (2 * STEPS as u32 - 1);

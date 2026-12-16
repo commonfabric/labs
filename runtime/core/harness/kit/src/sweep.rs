@@ -293,31 +293,120 @@ fn message_waited(whole: &Ran, stored: usize) -> bool {
         .any(|event| event["kind"] == "turn-message" && event["body"]["source"] == "caller")
 }
 
-/// Compares a run with an interrupted outcome with the run that was not
-/// interrupted. A call that was interrupted is not waited on, so the
-/// changes of status around its outcome are absent. The loop wrote the text
-/// of its outcome, so no label of it is tested either. The events after it
-/// have other positions. The events are compared without all of these. The
-/// tool took effect at most as often (AGENT-47).
-fn compare_interrupted(whole: &Ran, interrupted: &Ran) -> Vec<String> {
-    let events = |ran: &Ran| {
-        let mut ran = ran.clone();
-        ran.observed.events.retain(|event| {
-            event["kind"] != "status-changed"
-                && !(event["kind"] == "decision" && event["body"]["check"] == "ceiling")
+/// The events of a run's session and, from its export, those of each child,
+/// a list for each session.
+fn sessions_events(ran: &Ran) -> Vec<Vec<Value>> {
+    let children = ran
+        .observed
+        .export
+        .iter()
+        .flatten()
+        .filter(|(path, _)| path.starts_with("children/") && path.ends_with("events.jsonl"))
+        .map(|(_, bytes)| {
+            bytes
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| serde_json::from_slice(line).ok())
+                .collect()
         });
-        for event in &mut ran.observed.events {
-            if let Some(members) = event.as_object_mut() {
-                members.remove("id");
-                members.remove("position");
-            }
-        }
-        event_lines(&ran)
-    };
-    let mut differences: Vec<String> =
-        compare_lines("the events", &events(whole), &events(interrupted))
+    std::iter::once(ran.observed.events.clone())
+        .chain(children)
+        .collect()
+}
+
+/// Whether a call of the run, or of a child's, is marked as interrupted.
+fn has_interrupted(ran: &Ran) -> bool {
+    sessions_events(ran).iter().flatten().any(is_interrupted)
+}
+
+/// The outcomes of calls among the events of each session, in order.
+fn outcomes(sessions: &[Vec<Value>]) -> Vec<Vec<&Value>> {
+    sessions
+        .iter()
+        .map(|events| {
+            events
+                .iter()
+                .filter(|event| event["kind"] == "tool-call-outcome")
+                .collect()
+        })
+        .collect()
+}
+
+/// The identifiers, in the run `of`, of the calls that `interrupted` marks
+/// as interrupted. Each run mints its own, so a call is found by its place.
+fn interrupted_calls(of: &[Vec<Value>], interrupted: &[Vec<Value>]) -> Vec<Value> {
+    outcomes(interrupted)
+        .iter()
+        .zip(outcomes(of))
+        .flat_map(|(marked, outcomes)| {
+            marked
+                .iter()
+                .zip(outcomes)
+                .filter(|(marked, _)| is_interrupted(marked))
+                .map(|(_, outcome)| outcome["body"]["record"]["call"].clone())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Compares a run with an interrupted outcome with the run that was not
+/// interrupted, in its session and in each child's. A call that was
+/// interrupted is not waited on, so the changes of status around its outcome
+/// are absent. The loop wrote the text of its outcome, so no label of it is
+/// tested either, and the outcome names no resource for the report to list.
+/// The events after it have other positions. The events are compared without
+/// all of these. The tool took effect at most as often (AGENT-47).
+fn compare_interrupted(whole: &Ran, interrupted: &Ran) -> Vec<String> {
+    let marked = sessions_events(interrupted);
+    let events = |ran: &Ran| -> Vec<Vec<Vec<u8>>> {
+        let sessions = sessions_events(ran);
+        let calls = interrupted_calls(&sessions, &marked);
+        sessions
             .into_iter()
-            .collect();
+            .map(|mut events| {
+                events.retain(|event| {
+                    event["kind"] != "status-changed"
+                        && !(event["kind"] == "decision" && event["body"]["check"] == "ceiling")
+                });
+                for event in &mut events {
+                    if let Some(members) = event.as_object_mut() {
+                        members.remove("id");
+                        members.remove("position");
+                    }
+                    let Some(report) = event
+                        .pointer_mut("/body/report")
+                        .and_then(Value::as_object_mut)
+                    else {
+                        continue;
+                    };
+                    if let Some(Value::Array(resources)) = report.get_mut("resources") {
+                        resources.retain(|resource| !calls.contains(&resource["call"]));
+                        if resources.is_empty() {
+                            report.remove("resources");
+                        }
+                    }
+                }
+                let mut ran = ran.clone();
+                ran.observed.events = events;
+                event_lines(&ran)
+            })
+            .collect()
+    };
+    let (first, second) = (events(whole), events(interrupted));
+    let mut differences = Vec::new();
+    if first.len() != second.len() {
+        differences.push(format!(
+            "the interrupted run has {} children, and the run that was not interrupted has {}",
+            second.len() - 1,
+            first.len() - 1
+        ));
+    }
+    for (place, (first, second)) in first.iter().zip(&second).enumerate() {
+        let what = match place {
+            0 => "the events".to_owned(),
+            child => format!("the events of child {child}"),
+        };
+        differences.extend(compare_lines(&what, first, second));
+    }
     for (endpoint, other) in whole
         .observed
         .endpoints
@@ -467,7 +556,7 @@ fn sweep_worlds(
                     if ran.restarts == 0 && !ends_the_process(world.scenario) {
                         found.push("the harness did not end its process there".into());
                     }
-                    if ran.observed.events.iter().any(is_interrupted) {
+                    if has_interrupted(&ran) {
                         // What the scenario states of the call, and what its
                         // model was shown of it, are of the outcome that the
                         // interrupted one stands for.

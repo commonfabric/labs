@@ -383,9 +383,10 @@ interrupted (AGENT-47). The events are therefore compared for equality, and a
 other run has the outcome of the same call: the two records state the same
 `call`, `response`, `ordinal`, `tool`, `provider`, `effect`, and `input`, with
 identifiers replaced as above. In a run with such an outcome, the changes of
-status around it and the positions after it are left out, and the tool took
-effect at most as often. The rows of the engine's server are compared once a
-driver can be given a row server.
+status around it, the resources the report lists for it, and the positions after
+it are left out, in its session and in each child's, and the tool took effect at
+most as often. The rows of the engine's server are compared once a driver can be
+given a row server.
 
 A message that arrived while a request was in flight is in the request a resumed
 run sends, where the uninterrupted run sent it with the request after. At such a
