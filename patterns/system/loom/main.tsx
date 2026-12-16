@@ -284,7 +284,9 @@ export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
       open: !isRefused(myRole(p.piece)),
     })),
     rows: shown,
-    hiddenRows: state.hidden.map((h) => h.panel),
+    hiddenRows: state.panels.filter((p) =>
+      state.hidden.some((h) => h.panel === p)
+    ),
     people: state.people.map((p) => ({
       principal: p.principal,
       displayName: p.displayName,
