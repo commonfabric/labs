@@ -4,6 +4,8 @@ import {
   connectDevice,
   type Deployment,
   type DeviceConnection,
+  mountPattern,
+  type PatternAssets,
   type RecordStatement,
   type RowSession,
   spaceDigest,
@@ -18,7 +20,7 @@ import {
 } from "@commonfabric/row-client/protocol";
 
 import {
-  consumeDeviceLinkFragment,
+  type DeviceLinkFragment,
   looksLikeDeviceLink,
 } from "../lib/device-link.ts";
 import { action, element } from "./controls.ts";
@@ -28,7 +30,6 @@ import { readLocation, rowLocation } from "./location.ts";
 import { committed, previewInvitation } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
 import { directoryFor, displayPanels, localSpace } from "./panels.ts";
-import { mountPattern, type PatternAssets } from "./pattern.ts";
 import { deviceLogin, promptRoot } from "./sign-in.ts";
 import { proposeSpaceAct } from "./space-act.ts";
 import {
@@ -39,8 +40,6 @@ import {
 
 // Embedding applications can serve the same verified inventory independently.
 export { embeddingBuild };
-
-const initialDeviceLink = consumeDeviceLinkFragment();
 
 /** Pins a same-origin deployment before sending a device proof. */
 async function deployment(): Promise<Deployment> {
@@ -400,10 +399,14 @@ function report(error: unknown) {
   );
 }
 
-/** Opens invitations lazily so the fragment is gone before any network request. */
+/**
+ * Opens invitations lazily so the fragment is gone before any network
+ * request. The page's entry consumes a device link before it calls this.
+ */
 export async function startRowShell(
   initialUrl = location.href,
   assets?: PatternAssets,
+  initialDeviceLink: DeviceLinkFragment = { kind: "absent" },
 ) {
   // The HTML bootstrap captures the URL before importing this module.
   if (looksLikeDeviceLink(new URL(initialUrl).hash)) initialUrl = location.href;

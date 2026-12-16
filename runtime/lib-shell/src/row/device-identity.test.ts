@@ -3,6 +3,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { binaryRecords } from "@commonfabric/row-client/host";
+import type { Bytes } from "@commonfabric/row-client/protocol";
 
 import {
   decodeDelegation,
@@ -157,7 +158,7 @@ describe("DeviceIdentity", () => {
       const narrow: Scope = { ...fullScope, role: "reader" };
       const tampered = statement(person, request.did, start);
       tampered[tampered.length - 1] ^= 1;
-      const cases: [Uint8Array, string, string][] = [
+      const cases: [Bytes, string, string][] = [
         [
           statement(person, request.did, start, { kind: "acts-for" }),
           person.did,
