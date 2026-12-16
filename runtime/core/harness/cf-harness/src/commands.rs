@@ -153,7 +153,7 @@ impl Arguments {
         match (self.value("--profile")?, self.value("--profile-file")?) {
             (None, None) => Ok(None),
             (Some(name), None) => Ok(Some(ProfileChoice::Name(name.into()))),
-            (None, Some(path)) => run::profile_file(&path.into())
+            (None, Some(path)) => run::profile_file(std::path::Path::new(&path))
                 .map(Some)
                 .map_err(End::Arguments),
             (Some(_), Some(_)) => Err(End::Arguments(
@@ -173,7 +173,7 @@ impl Arguments {
 
     #[cfg(not(feature = "faults"))]
     fn injected(&mut self) -> Result<Injected, End> {
-        Ok(Injected)
+        Ok(Injected::default())
     }
 }
 

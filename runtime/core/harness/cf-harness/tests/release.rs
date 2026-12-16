@@ -14,7 +14,13 @@ fn cargo(arguments: &[&str]) -> std::process::Output {
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("release");
     Command::new(env!("CARGO"))
         .args(arguments)
-        .args(["--locked", "--release", "--bin", "cf-harness", "--target-dir"])
+        .args([
+            "--locked",
+            "--release",
+            "--bin",
+            "cf-harness",
+            "--target-dir",
+        ])
         .arg(&directory)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
@@ -30,7 +36,11 @@ fn htest_8_a_release_has_no_defect_and_none_can_be_built_into_one() {
     assert!(said.contains("no release has it"), "{said}");
 
     let built = cargo(&["build"]);
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("release/release/cf-harness");
     let binary = std::fs::read(&path).unwrap();
     for name in [
@@ -40,7 +50,9 @@ fn htest_8_a_release_has_no_defect_and_none_can_be_built_into_one() {
         "is no fault of this build",
     ] {
         assert!(
-            !binary.windows(name.len()).any(|window| window == name.as_bytes()),
+            !binary
+                .windows(name.len())
+                .any(|window| window == name.as_bytes()),
             "the release holds `{name}`"
         );
     }

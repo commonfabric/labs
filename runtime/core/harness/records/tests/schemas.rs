@@ -17,8 +17,8 @@ use harness_records::{
     BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, CapturedCommand, Class, Digest, EffectClass,
     Ending, Event, INDEX_FILE, Label, LoopClass, LoopTool, METHODS, Message, PartContent, Profile,
     PromptEvidence, PromptPart, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS, Request,
-    RunOutcome, SecretDigest, SentEvent, SentReport, SentRunOutcome, SessionId, ShownEvent,
-    Snapshot, TerminalReport, ToolEffect, ToolOutcome, WithheldEvent, WorkerResult, bundle, index,
+    RunOutcome, SecretDigest, SentEvent, SentReport, SentRunOutcome, ShownEvent, Snapshot,
+    TerminalReport, ToolEffect, ToolOutcome, WithheldEvent, WorkerResult, bundle, index,
     label::KERNEL_FORMS, reencode, schema_revisions,
 };
 use serde_json::{Value, json};

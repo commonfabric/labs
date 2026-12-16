@@ -294,7 +294,7 @@ pub type Injected = crate::faults::Faults;
 /// A build without the feature `faults` has none.
 #[cfg(not(feature = "faults"))]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Injected;
+pub struct Injected(());
 
 impl Service {
     /// Opens the store of `home` and everything a session needs. Another
@@ -315,7 +315,7 @@ impl Service {
         #[cfg(feature = "faults")]
         injected.apply(&mut surfaces, &mut store_options, &mut options);
         #[cfg(not(feature = "faults"))]
-        let Injected = injected;
+        let Injected(()) = injected;
         let surfaces = Arc::new(surfaces);
 
         let store = Store::open(&home.work_root(configuration), store_options)
@@ -929,10 +929,11 @@ impl Service {
             return self.state(session);
         }
         self.opened(session).await?;
+        let no_run = Class::from(LoopClass::Ended);
         match self.harness.cancel(session).await {
             Ok(()) => {}
             // No run is in flight, or the run ended first.
-            Err(failure) if failure.class == Class::from(LoopClass::Ended) => {}
+            Err(failure) if failure.class == no_run => {}
             Err(failure) => return Err(refusal(failure)),
         }
         self.take_up(session, &slot);

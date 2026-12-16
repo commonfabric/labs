@@ -58,6 +58,7 @@ fn scripted(tool: &str, outcome: ToolOutcome, then: Option<ToolOutcome>) -> Scri
         then,
         repeats_input: false,
         hold: false,
+        fails: false,
     }
 }
 

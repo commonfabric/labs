@@ -5,7 +5,7 @@
 //! that harness. Otherwise it opens the store itself and speaks the same
 //! protocol over a pipe inside its own process, to the code `serve` runs.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use harness_records::{
     Call, ConnectParams, ConnectionSecret, EventFrame, EventsFollowParams, EventsFollowResult,
@@ -327,7 +327,7 @@ pub(crate) fn print(report: &SentReport, json: bool) {
 }
 
 /// The path a `--profile-file` names, read as a profile.
-pub(crate) fn profile_file(path: &PathBuf) -> Result<ProfileChoice, String> {
+pub(crate) fn profile_file(path: &Path) -> Result<ProfileChoice, String> {
     let bytes = crate::private::read(path, crate::private::Exposure::Read)?
         .ok_or_else(|| format!("There is no file {}.", path.display()))?;
     Ok(ProfileChoice::Inline(Box::new(crate::home::parse(

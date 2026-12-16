@@ -588,3 +588,90 @@ fn run_25_a_run_in_flight_fails_as_interrupted_where_the_configuration_says_so()
     assert_eq!(failure["class"], "interrupted");
     assert_eq!(world.gateway.recorded().len(), 1);
 }
+
+#[test]
+fn t_agent_14_two_sessions_of_one_process_each_send_their_own_attribution() {
+    let world = World::new((0..4).map(|_| says("Hello.")).collect(), json!({}));
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let mut open = |id: &str, attribution: Value| {
+        client.raw(
+            id,
+            "session.open",
+            json!({ "profile": { "name": "main" }, "attribution": attribution }),
+        )
+    };
+    let long = open("long", json!({ "invoker": "x".repeat(49) }));
+    assert_eq!(long["error"]["class"], "invalid");
+    let sessions: Vec<SessionId> = [("one", "cfs"), ("two", "console")]
+        .iter()
+        .map(|(id, invoker)| {
+            open(id, json!({ "invoker": invoker }))["result"]["session"]["session"]
+                .as_str()
+                .unwrap()
+                .into()
+        })
+        .collect();
+    for turn in 0..2 {
+        for session in &sessions {
+            client.say(session, "Say hello.").unwrap();
+            client.after_runs(session, turn + 1);
+        }
+    }
+    let sent: Vec<Vec<String>> = world
+        .gateway
+        .recorded()
+        .iter()
+        .map(|request| {
+            let mut values: Vec<String> = request
+                .headers
+                .iter()
+                .filter(|(name, _)| name.to_ascii_lowercase().contains("harness"))
+                .map(|(_, value)| value.clone())
+                .collect();
+            values.sort();
+            values
+        })
+        .collect();
+    let expected = |invoker: &str, session: &SessionId| {
+        let mut values = vec![invoker.to_owned(), session.to_string()];
+        values.sort();
+        values
+    };
+    for (place, values) in sent.iter().enumerate() {
+        let (invoker, session) = [("cfs", &sessions[0]), ("console", &sessions[1])][place % 2];
+        assert_eq!(*values, expected(invoker, session));
+    }
+    // The snapshot says who supplied each field.
+    let directory = world.export_directory("one");
+    let export = client.export(&sessions[0], &directory);
+    let snapshot: Value = serde_json::from_slice(&export["snapshot.json"]).unwrap();
+    assert_eq!(snapshot["attribution"]["invoker"]["source"], "caller");
+    assert_eq!(snapshot["attribution"]["session"]["source"], "harness");
+}
+
+#[test]
+fn run_26_a_connections_default_label_is_joined_with_what_its_caller_states() {
+    let ada = json!({ "confidentiality": [[{ "user": "did:key:z6MkAda" }]], "integrity": [] });
+    let public = json!({ "confidentiality": [], "integrity": [] });
+    let world = World::new(vec![says("Hello.")], json!({}));
+    world.configure(&json!({ "connections": { "socket": {
+        "plain": {}, "labeled": { "default_label": ada } } } }));
+    let serving = world.listen();
+    let part = json!({ "role": "context", "text": "Say hello.", "label": public });
+    // The session's ceiling is public, so a part that takes the entry's
+    // default label is above it, whatever its sender states.
+    for (entry, accepted) in [("labeled", false), ("plain", true)] {
+        let mut client = serving.connect(entry);
+        let session = client.open(None).unwrap().session;
+        let started = client.start(&session, part.clone(), None);
+        match accepted {
+            true => {
+                started.unwrap();
+                client.after_runs(&session, 1);
+            }
+            false => assert_eq!(started.unwrap_err().class.as_str(), "ceiling"),
+        }
+    }
+    assert_eq!(world.gateway.recorded().len(), 1);
+}
