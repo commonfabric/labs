@@ -17,18 +17,86 @@ import { build } from "../scripts/build-browser.ts";
 import { decodeClientMessage } from "../src/protocol/mod.ts";
 import { chrome, root, unitOnly } from "./browser.ts";
 
+const SAFE_PATTERN = `// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
+
+import {
+  type Confidential,
+  type CurrentPrincipal,
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type PerSpace,
+  type PerUser,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type Private = Confidential<
+  Default<string, "">,
+  readonly [{
+    type: "https://commonfabric.org/cfc/atom/User";
+    subject: CurrentPrincipal;
+  }]
+>;
+
+interface State {
+  note: PerUser<Private>;
+  shared: PerSpace<Default<string, "">>;
+  marks: PerSpace<Default<number, 0>>;
+}
+
+type Edit = { detail: { value: string } };
+
+const save = handler<Edit, Pick<State, "note">>(({ detail }, state) => {
+  state.note = detail.value;
+});
+
+const copy = handler<void, Pick<State, "shared">>(
+  (_, state) => {
+    state.shared = "clicked";
+  },
+);
+
+const mark = handler<void, Pick<State, "marks">>((_, state) => {
+  state.marks = state.marks + 1;
+});
+
+export const Probe = pattern((state: PatternState<State>) => ({
+  [UI]: (
+    <section>
+      <cf-input oncf-submit={save(state)} />
+      <cf-card onClick={copy(state)}>{state.note}</cf-card>
+      <cf-button onClick={mark(state)}>Mark</cf-button>
+      <span className="shared">{state.shared}</span>
+      <span className="marks">{state.marks}</span>
+    </section>
+  ),
+}));
+
+export default Probe;
+`;
+
 describe("event fields", { ignore: unitOnly }, () => {
-  it("send no element text from one member's view to another member", async () => {
+  it("rejects element text bindings at compile time and sends no element text between members", async () => {
     await using resources = new AsyncDisposableStack();
     const dir = await Deno.makeTempDir();
     resources.defer(() => Deno.remove(dir, { recursive: true }));
-    await build(
-      fromFileUrl(
-        new URL("runtime/row-client/integration/event-fields.tsx", root),
+    const rejectedDir = join(dir, "rejected");
+    await Deno.mkdir(rejectedDir);
+    await expect(
+      build(
+        fromFileUrl(
+          new URL("runtime/row-client/integration/event-fields.tsx", root),
+        ),
+        rejectedDir,
+        "127.0.0.1:0",
       ),
-      dir,
-      "127.0.0.1:0",
-    );
+    ).rejects.toThrow("Native pattern compilation failed");
+
+    const safeEntry = join(dir, "safe.tsx");
+    await Deno.writeTextFile(safeEntry, SAFE_PATTERN);
+    await build(safeEntry, dir, "127.0.0.1:0");
     const { child, ids, signers } = await provision(resources, [{ dir }], dir);
     await chrome(async (ada) => {
       const ben = await ada.context().newPage();
@@ -61,26 +129,30 @@ describe("event fields", { ignore: unitOnly }, () => {
       await ada.locator("cf-card", { hasText: secret }).waitFor();
       expect(await ben.locator("cf-card").textContent()).toBe("");
 
-      // Count the events Ada's page sends from the card's click through a
-      // later click whose commit shows that everything before it arrived.
       let sent = 0;
+      const secretBytes = new TextEncoder().encode(secret);
+      let leaked = false;
       socket.on("framesent", ({ payload }) => {
         if (typeof payload === "string") return;
-        if (decodeClientMessage(new Uint8Array(payload)).kind === "event") {
+        const bytes = new Uint8Array(payload);
+        if (decodeClientMessage(bytes).kind === "event") {
           sent++;
+          if (new TextDecoder().decode(bytes).includes(secret)) leaked = true;
         }
       });
-      await ada.locator("cf-card").click();
+      await commitGesture(socket, () => ada.locator("cf-card").click());
       await commitGesture(
         socket,
         () => ada.getByRole("button", { name: "Mark" }).click(),
       );
-      expect(sent).toBe(1);
+      expect(sent).toBe(2);
+      expect(secretBytes.length).toBeGreaterThan(0);
+      expect(leaked).toBe(false);
 
       // A fresh first screen shows what the server releases to Ben.
       await visit(ben, 1);
       expect(await ben.locator("span.marks").textContent()).toBe("1");
-      expect(await ben.locator("span.shared").textContent()).toBe("");
+      expect(await ben.locator("span.shared").textContent()).toBe("clicked");
     });
   });
 });
