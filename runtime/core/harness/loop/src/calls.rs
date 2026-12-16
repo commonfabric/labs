@@ -22,7 +22,7 @@ use crate::{
     run::{CallFiles, ResponseCall, Run, owed_text},
     schema_check,
     session::{Source, Tool, enforcing, lock},
-    signal::{BoxFuture, join_all},
+    signal::{BoxFuture, try_join_all},
 };
 
 const NO_SUCH_TOOL: &str = "No tool of that name is offered in this session.";
@@ -33,11 +33,17 @@ const NO_EVIDENCE: &str = "The call changes something, and this turn holds no di
 const NO_FLOW: &str =
     "The call's input would leave the deployment, and this conversation may not be sent there.";
 const INTERRUPTED: &str = "The call was interrupted, and whether it took effect is not known.";
+const SENT_UNKNOWN: &str = "The call was sent and interrupted. Its effect is unknown.";
 const TIMED_OUT: &str = "The call was pending and reached its deadline.";
 
-/// How long a canceled run waits for what became of a call an earlier
-/// process had started.
-const ASKED_AFTER_CANCEL_MS: u64 = 2_000;
+/// How long a run that ends waits for its providers to cancel the calls that
+/// were sent and to say what became of them (AGENT-18). It is for all of the
+/// run's calls together.
+const ASKED_AT_END_MS: u64 = 2_000;
+
+/// Reserve the rest of the bound for the outcome query even if the
+/// provider never acknowledges cancellation.
+const CANCEL_FIRST_MS: u64 = 1_000;
 
 const TURN_ENDED: &str = "The turn has ended.";
 const OVERTAKEN: &str =
@@ -100,6 +106,9 @@ pub(crate) struct Prepared {
     pub(crate) ordinal: usize,
     pub(crate) call: ResponseCall,
     pub(crate) started: Timestamp,
+    /// Set at dispatch, after the last check for cancellation. On recovery
+    /// a provider call may already have been sent (AGENT-47).
+    pub(crate) sent: bool,
     pub(crate) tool: Option<Tool>,
     pub(crate) effect: Option<EffectClass>,
     /// The input with the referent's identity at each reference position.
@@ -120,6 +129,18 @@ pub(crate) enum Performed {
         outcome: Box<ToolOutcome>,
         label: Label,
     },
+}
+
+fn unknown_effect() -> Performed {
+    Performed::Shown(Shown::failed(Class::interrupted(), false, SENT_UNKNOWN))
+}
+
+/// A call that its run ended before recording: one that was sent, or that an
+/// earlier process may have sent, or one whose outcome is known (AGENT-18).
+pub(crate) struct Unsettled {
+    prepared: Prepared,
+    /// What the call came to, where that is known.
+    returned: Option<Performed>,
 }
 
 /// The response whose calls are handled.
@@ -244,53 +265,22 @@ impl Run {
     /// is durable before the next call starts. Every outcome is durable when
     /// this returns (AGENT-13, AGENT-46).
     pub(crate) async fn calls(&mut self) -> Step<()> {
-        let Some(response) = &self.state.response else {
+        let Some(head) = self.head() else {
             return Ok(());
         };
-        let head = Head {
-            id: response.id.clone(),
-            time: response.time,
-            conversation: response.conversation.clone(),
-        };
-        let open: Vec<(usize, ResponseCall)> = response
-            .calls
-            .iter()
-            .cloned()
-            .enumerate()
-            .skip(response.outcomes)
-            .collect();
         let limit = self.live.profile().limits.tool_calls;
-        // The open calls up to the first that is not a read may have
-        // started before this task took the run.
-        let mut resuming = std::mem::take(&mut self.resumed);
         let mut group: Vec<Prepared> = Vec::new();
-        for (ordinal, call) in open {
+        for (ordinal, call) in self.open() {
             if self.state.finish.is_some() {
                 break;
             }
-            let canceled = self.flight.canceled.is_canceled();
-            if canceled && !resuming {
-                return Err(Stop::Cancel);
-            }
+            // A canceled run takes up what had started and starts nothing.
+            self.check_running()?;
             if self.state.calls + group.len() as u64 >= limit {
                 self.settle(&head, group).await?;
                 return Err(Stop::Fail(failure::limit(LimitName::ToolCalls)));
             }
-            let prepared = self.prepare(&head, ordinal, call, resuming).await?;
-            // A canceled run takes up what had started and starts nothing.
-            if canceled {
-                match prepared.action {
-                    Action::Loop(_) => return Err(Stop::Cancel),
-                    Action::Delegate(plan) if plan.draft.is_some() => {
-                        self.abandon_child(*plan).await;
-                        return Err(Stop::Cancel);
-                    }
-                    Action::Invoke { .. } => {
-                        return self.end_invoked(&head, prepared).await;
-                    }
-                    _ => {}
-                }
-            }
+            let prepared = self.prepare(&head, ordinal, call, self.resumed).await?;
             let read = prepared.effect == Some(EffectClass::Read);
             let beside = match &prepared.action {
                 Action::Done(_) => true,
@@ -306,15 +296,266 @@ impl Run {
                 group.push(prepared);
                 continue;
             }
-            self.settle(&head, std::mem::take(&mut group)).await?;
+            if let Err(stop) = self.settle(&head, std::mem::take(&mut group)).await {
+                if let Action::Delegate(plan) = prepared.action {
+                    self.abandon_child(*plan).await;
+                }
+                return Err(stop);
+            }
             self.settle(&head, vec![prepared]).await?;
             if !read {
                 self.sync().await?;
-                resuming = false;
+                self.resumed = false;
             }
         }
         self.settle(&head, group).await?;
+        self.resumed = false;
         self.sync().await
+    }
+
+    /// The calls of the last response that have no outcome, with their
+    /// places in it.
+    fn open(&self) -> Vec<(usize, ResponseCall)> {
+        let Some(response) = &self.state.response else {
+            return Vec::new();
+        };
+        let calls = response.calls.iter().cloned().enumerate();
+        calls.skip(response.outcomes).collect()
+    }
+
+    /// Checks again between calls that can finish in the same poll.
+    fn check_running(&self) -> Step<()> {
+        if self.flight.canceled.is_canceled() {
+            return Err(Stop::Cancel);
+        }
+        if self.now() >= self.deadline {
+            return Err(Stop::Fail(failure::limit(LimitName::ElapsedTime)));
+        }
+        Ok(())
+    }
+
+    /// Finds what another process may have sent before this run ended.
+    /// The log has no dispatch event. Only the prefix through the first
+    /// change can have started without a durable outcome (AGENT-46, AGENT-47).
+    async fn recover_open(&mut self, head: &Head, restored: bool) -> Step<()> {
+        let limits = &self.live.profile().limits;
+        if !self.resumed
+            || self.state.finish.is_some()
+            || self.state.output_bytes > limits.output_bytes
+        {
+            return Ok(());
+        }
+        let left = limits.tool_calls.saturating_sub(self.state.calls);
+        for (ordinal, call) in self.open().into_iter().take(left as usize) {
+            if let Some(held) = self
+                .unsettled
+                .iter()
+                .find(|held| held.prepared.ordinal == ordinal)
+            {
+                if held.prepared.sent && held.prepared.effect != Some(EffectClass::Read) {
+                    break;
+                }
+                continue;
+            }
+            let local = self
+                .live
+                .tool(&call.tool)
+                .is_some_and(|tool| matches!(tool.source, Source::Loop(_)));
+            if local && !self.child_started(&call.call)? {
+                continue;
+            }
+            // A refused restore admits no provider traffic (RUN-25).
+            // The snapshot alone cannot establish which changes passed
+            // the gate, so any of its provider calls may have started.
+            let mut prepared = if restored {
+                self.prepare(head, ordinal, call, true).await?
+            } else {
+                let mut prepared = self.unprepared(ordinal, call);
+                let effect = self
+                    .live
+                    .snapshot
+                    .providers
+                    .iter()
+                    .flat_map(|provider| &provider.tools)
+                    .find(|tool| tool.name.as_str() == prepared.call.tool)
+                    .map(|tool| tool.effect);
+                if !local && effect.is_none() {
+                    continue;
+                }
+                prepared.effect = match effect {
+                    Some(ToolEffect::Read) => Some(EffectClass::Read),
+                    Some(ToolEffect::Change) => Some(EffectClass::Change),
+                    Some(ToolEffect::External) => Some(EffectClass::External),
+                    _ => None,
+                };
+                prepared
+            };
+            // A refused change can be grouped with concurrent reads.
+            // Only a dispatched change requires a sync before the next call.
+            let barrier = matches!(prepared.action, Action::Invoke { .. } | Action::Delegate(_))
+                && prepared.effect != Some(EffectClass::Read);
+            let returned = match prepared.action {
+                Action::Delegate(plan) => {
+                    prepared.action = Action::Done(Shown::ok(""));
+                    match Box::pin(self.run_child(head, &mut prepared, *plan, true)).await {
+                        Ok(done) => Some(done),
+                        Err(Stop::Store(failure)) => return Err(Stop::Store(failure)),
+                        Err(_) => None,
+                    }
+                }
+                Action::Done(ref shown) if restored => Some(Performed::Shown(shown.clone())),
+                _ => None,
+            };
+            self.unsettled.push(Unsettled { prepared, returned });
+            if barrier {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn head(&self) -> Option<Head> {
+        self.state.response.as_ref().map(|response| Head {
+            id: response.id.clone(),
+            time: response.time,
+            conversation: response.conversation.clone(),
+        })
+    }
+
+    /// Queues outstanding outcomes for the terminal append. The provider
+    /// gets one bounded chance to report each unresolved call's effect.
+    /// Its result passes the same mediation as a live call's (AGENT-18).
+    pub(crate) async fn close_started(&mut self, restored: bool) -> Step<()> {
+        let Some(head) = self.head() else {
+            return Ok(());
+        };
+        self.recover_open(&head, restored).await?;
+        let mut started = std::mem::take(&mut self.unsettled);
+        if started.is_empty() {
+            return Ok(());
+        }
+        started.sort_by_key(|held| held.prepared.ordinal);
+        let until = Timestamp(self.now().0.saturating_add(ASKED_AT_END_MS));
+        // A completed sibling keeps its result even if the provider has
+        // already forgotten it. Only empty slots are polled.
+        let mut outcomes: Vec<_> = started
+            .iter_mut()
+            .map(|held| held.returned.take())
+            .collect();
+        let asked = started
+            .iter()
+            .map(|held| -> BoxFuture<'_, Step<Performed>> {
+                Box::pin(async {
+                    Ok(self
+                        .ask(&head, &held.prepared, until)
+                        .await
+                        .map(|outcome| Performed::Returned(Box::new(outcome)))
+                        .unwrap_or_else(unknown_effect))
+                })
+            })
+            .collect();
+        try_join_all(asked, &mut outcomes).await?;
+        let mut open = self.open().into_iter();
+        for (held, returned) in started.into_iter().zip(outcomes) {
+            let mut prepared = held.prepared;
+            // Only a call never dispatched can precede a sent call here.
+            for (ordinal, call) in open.by_ref() {
+                if ordinal == prepared.ordinal {
+                    break;
+                }
+                let class = if self.flight.canceled.is_canceled() {
+                    LoopClass::Cancelled
+                } else {
+                    LoopClass::NotRun
+                };
+                let input = self.content(&call.input).await?;
+                let closing = self.closing(&head.id, ordinal, &call, class.into(), input);
+                self.push(closing, None);
+            }
+            let decided = prepared.decisions.len();
+            let returned = returned.expect("each call has an outcome after the wait");
+            match self.stage_call(&head, &mut prepared, returned).await {
+                // An unusable provider outcome still belongs to a sent call.
+                Err(Stop::Fail(_)) => {
+                    prepared.decisions.truncate(decided);
+                    self.stage_call(&head, &mut prepared, unknown_effect())
+                        .await?;
+                }
+                other => other?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks a call's provider to cancel it and what became of it, until
+    /// `until`. The cancel is not given up when the outcome is there, since
+    /// it completes when every process the call started has ended (AGENT-18).
+    async fn ask(&self, head: &Head, prepared: &Prepared, until: Timestamp) -> Option<ToolOutcome> {
+        let (Action::Invoke { place, .. }, Some(tool)) = (&prepared.action, &prepared.tool) else {
+            return None;
+        };
+        let provider = &self.live.providers[*place].provider;
+        let context = self.call_context(head, prepared);
+        let progress = self.progress(prepared);
+        let files = self.call_files(*place, prepared);
+        let clock = &self.h.setup().clock;
+        let mut cancel = provider.cancel(&prepared.call.call);
+        let mut over = clock.at(until);
+        let first = Timestamp(until.0.saturating_sub(ASKED_AT_END_MS - CANCEL_FIRST_MS));
+        let mut canceled = tokio::select! {
+            biased;
+            () = &mut cancel => true,
+            () = clock.at(first) => false,
+        };
+        let mut outcome = provider.outcome(Call {
+            context: &context,
+            tool: &tool.descriptor.name,
+            input: &prepared.resolved,
+            references: &prepared.references,
+            canceled: &self.flight.canceled,
+            files: &files,
+            progress: &progress,
+        });
+        let mut answered = None;
+        while !canceled || answered.is_none() {
+            tokio::select! {
+                biased;
+                given = &mut outcome, if answered.is_none() => answered = Some(given),
+                () = &mut cancel, if !canceled => canceled = true,
+                () = &mut over => break,
+            }
+        }
+        // A call that is still pending has no outcome yet.
+        answered?
+            .ok()
+            .flatten()
+            .filter(|outcome| !matches!(outcome.disposition, Disposition::Pending { .. }))
+    }
+
+    /// Keeps a completed outcome or a sent call the run still has to close.
+    fn keep_unsettled(&mut self, prepared: Prepared, mut returned: Option<Performed>) {
+        if matches!(&returned, Some(Performed::Returned(outcome)) if matches!(outcome.disposition, Disposition::Pending { .. }))
+        {
+            returned = None;
+        }
+        if returned.is_some() || prepared.sent {
+            self.unsettled.push(Unsettled { prepared, returned });
+        }
+    }
+
+    fn unprepared(&self, ordinal: usize, call: ResponseCall) -> Prepared {
+        Prepared {
+            ordinal,
+            started: self.now(),
+            sent: false,
+            tool: None,
+            effect: None,
+            resolved: call.input.clone(),
+            references: Vec::new(),
+            decisions: Vec::new(),
+            action: Action::Done(Shown::ok("")),
+            call,
+        }
     }
 
     fn done(&self, mut prepared: Prepared, shown: Shown) -> Prepared {
@@ -333,17 +574,7 @@ impl Run {
         resuming: bool,
     ) -> Step<Prepared> {
         let mode = self.mode();
-        let mut prepared = Prepared {
-            ordinal,
-            started: self.now(),
-            tool: None,
-            effect: None,
-            resolved: call.input.clone(),
-            references: Vec::new(),
-            decisions: Vec::new(),
-            action: Action::Done(Shown::ok("")),
-            call,
-        };
+        let mut prepared = self.unprepared(ordinal, call);
         let Some(tool) = self.live.tool(&prepared.call.tool) else {
             let shown = Shown::failed(Class::not_found(), true, NO_SUCH_TOOL);
             return Ok(self.done(prepared, shown));
@@ -509,6 +740,7 @@ impl Run {
                 }
             }
         }
+        prepared.sent = matches!(prepared.action, Action::Invoke { resume: true, .. });
         Ok(prepared)
     }
 
@@ -549,54 +781,6 @@ impl Run {
         }
     }
 
-    /// Ends a provider's call that an earlier process may have started, in a
-    /// run that was canceled. Nothing is invoked. A call that may have
-    /// changed something and that has an outcome by now is recorded with
-    /// it, so that the log says what took effect. Any other is canceled at
-    /// its provider (AGENT-18).
-    async fn end_invoked(&mut self, head: &Head, prepared: Prepared) -> Step<()> {
-        let (Action::Invoke { place, .. }, Some(tool)) = (&prepared.action, &prepared.tool) else {
-            return Err(Stop::Cancel);
-        };
-        let (provider, name) = (
-            self.live.providers[*place].provider.clone(),
-            tool.descriptor.name.clone(),
-        );
-        let id = prepared.call.call.clone();
-        // A call known to be pending has no outcome to ask for.
-        let waited = self.state.awaited_since.iter().any(|(call, _)| *call == id);
-        let mut returned = None;
-        if prepared.effect != Some(EffectClass::Read) && !waited {
-            let context = self.call_context(head, &prepared);
-            let progress = self.progress(&prepared);
-            let files = self.call_files(*place, &prepared);
-            let asked = provider.outcome(Call {
-                context: &context,
-                tool: &name,
-                input: &prepared.resolved,
-                references: &prepared.references,
-                canceled: &self.flight.canceled,
-                files: &files,
-                progress: &progress,
-            });
-            let bound = Timestamp(self.now().0.saturating_add(ASKED_AFTER_CANCEL_MS));
-            returned = tokio::select! {
-                biased;
-                asked = asked => asked.ok().flatten(),
-                () = self.h.setup().clock.at(bound) => None,
-            };
-        }
-        match returned {
-            Some(returned) if !matches!(returned.disposition, Disposition::Pending { .. }) => {
-                self.record_call(head, prepared, Performed::Returned(Box::new(returned)))
-                    .await?;
-                self.sync().await?;
-            }
-            _ => provider.cancel(&id).await,
-        }
-        Err(Stop::Cancel)
-    }
-
     /// Invokes a call's provider. For a call that may have started in an
     /// earlier process, the provider is asked for the outcome first. Where
     /// it holds none, a call whose effect class is `read` is sent again
@@ -607,7 +791,7 @@ impl Run {
     /// is stored when a call starts, so a call that had not started when the
     /// process ended is resumed the same way and may be shown as
     /// interrupted too (AGENT-47).
-    async fn perform(&self, head: &Head, prepared: &Prepared) -> Step<Performed> {
+    async fn perform(&self, head: &Head, prepared: &mut Prepared) -> Step<Performed> {
         let (place, resume) = match &prepared.action {
             Action::Invoke { place, resume } => (*place, *resume),
             Action::Done(shown) => return Ok(Performed::Shown(shown.clone())),
@@ -650,6 +834,8 @@ impl Run {
                 )));
             }
         }
+        self.check_running()?;
+        prepared.sent = true;
         Ok(Performed::Returned(Box::new(provider.invoke(call).await?)))
     }
 
@@ -712,29 +898,21 @@ impl Run {
         }
     }
 
-    /// Waits for calls in flight. When the run is canceled or reaches the
-    /// limit on its elapsed time, each call's provider is told to cancel it,
-    /// which completes when every process the call started has ended
-    /// (AGENT-18).
+    /// Waits for calls in flight. Where the run is canceled or reaches the
+    /// limit on its elapsed time first, it returns that too, beside what each
+    /// call that had ended returned. What was sent is closed with the run
+    /// ([`Self::close_started`]).
     async fn attend_calls<'a>(
         &'a self,
-        group: &'a [Prepared],
         futures: Vec<BoxFuture<'a, Step<Performed>>>,
-    ) -> Step<Vec<Step<Performed>>> {
-        match self.attend(join_all(futures)).await {
-            Ok(results) => Ok(results),
-            Err(stop) => {
-                for prepared in group {
-                    if let Action::Invoke { place, .. } = &prepared.action {
-                        self.live.providers[*place]
-                            .provider
-                            .cancel(&prepared.call.call)
-                            .await;
-                    }
-                }
-                Err(stop)
-            }
-        }
+    ) -> (Vec<Option<Performed>>, Option<Stop>) {
+        let mut performed = futures.iter().map(|_| None).collect::<Vec<_>>();
+        let stop = self
+            .attend(try_join_all(futures, &mut performed))
+            .await
+            .and_then(|result| result)
+            .err();
+        (performed, stop)
     }
 
     /// Runs a group of calls at the same time, then mediates and records
@@ -765,19 +943,32 @@ impl Run {
                 pending: None,
             });
         }
-        let performed = self.perform_group(head, &mut group).await;
+        let (performed, mut stop) = self.perform_group(head, &mut group).await;
         lock(&self.flight.view).calls.clear();
-        for (prepared, performed) in group.into_iter().zip(performed?) {
-            self.record_call(head, prepared, performed?).await?;
+        for (mut prepared, performed) in group.into_iter().zip(performed) {
+            match performed {
+                Some(performed) if stop.is_none() => {
+                    let decided = prepared.decisions.len();
+                    let recorded = self.stage_call(head, &mut prepared, performed).await;
+                    if let Err(failed) = recorded {
+                        prepared.decisions.truncate(decided);
+                        self.keep_unsettled(prepared, None);
+                        stop = Some(failed);
+                    } else {
+                        self.flush()?;
+                    }
+                }
+                performed => self.keep_unsettled(prepared, performed),
+            }
         }
-        Ok(())
+        stop.map_or(Ok(()), Err)
     }
 
     async fn perform_group(
         &mut self,
         head: &Head,
         group: &mut [Prepared],
-    ) -> Step<Vec<Step<Performed>>> {
+    ) -> (Vec<Option<Performed>>, Option<Stop>) {
         // A tool of the loop changes the run's own state, so it runs alone.
         if let [prepared] = group
             && matches!(prepared.action, Action::Loop(_) | Action::Delegate(_))
@@ -785,28 +976,40 @@ impl Run {
             let performed =
                 match std::mem::replace(&mut prepared.action, Action::Done(Shown::ok(""))) {
                     Action::Loop(tool) => self.perform_loop(tool, prepared),
-                    Action::Delegate(plan) => self.run_child(head, prepared, *plan).await,
+                    Action::Delegate(plan) => match self.check_running() {
+                        Ok(()) => Box::pin(self.run_child(head, prepared, *plan, false)).await,
+                        Err(stop) => {
+                            self.abandon_child(*plan).await;
+                            Err(stop)
+                        }
+                    },
                     Action::Done(_) | Action::Invoke { .. } => {
                         Err(Stop::Fail(failure::corrupt("a call changed while it ran")))
                     }
                 };
-            return Ok(vec![performed]);
+            return match performed {
+                Ok(done) => (vec![Some(done)], None),
+                Err(stop) => (vec![None], Some(stop)),
+            };
         }
 
         let futures = group
-            .iter()
+            .iter_mut()
             .map(|prepared| -> BoxFuture<'_, Step<Performed>> {
                 Box::pin(self.perform(head, prepared))
             })
             .collect();
-        let mut performed = self.attend_calls(group, futures).await?;
+        let (mut performed, stop) = self.attend_calls(futures).await;
+        if stop.is_some() {
+            return (performed, stop);
+        }
 
         // A call whose provider returned `pending` keeps the run awaiting.
         let pending: Vec<(usize, Awaited)> = performed
             .iter()
             .enumerate()
             .filter_map(|(index, performed)| match performed {
-                Ok(Performed::Returned(returned)) => match returned.disposition {
+                Some(Performed::Returned(returned)) => match returned.disposition {
                     Disposition::Pending { on } => Some((
                         index,
                         Awaited {
@@ -837,9 +1040,11 @@ impl Run {
         for (index, _) in late {
             if let Action::Invoke { place, .. } = &group[index].action {
                 let provider = &self.live.providers[*place].provider;
-                provider.cancel(&group[index].call.call).await;
+                if let Err(stop) = self.attend(provider.cancel(&group[index].call.call)).await {
+                    return (performed, Some(stop));
+                }
             }
-            performed[index] = Ok(Performed::Shown(Shown::failed(
+            performed[index] = Some(Performed::Shown(Shown::failed(
                 Class::timeout(),
                 false,
                 TIMED_OUT,
@@ -848,10 +1053,13 @@ impl Run {
         if pending.is_empty() {
             // A run resumed while it was awaiting may be given the outcome
             // at once, and no longer waits (AGENT-47).
-            self.awaiting(Vec::new())?;
-            return Ok(performed);
+            let stop = self.awaiting(Vec::new()).err();
+            return (performed, stop);
         }
-        self.awaiting(pending.iter().map(|(_, awaited)| awaited.clone()).collect())?;
+        let awaited = pending.iter().map(|(_, awaited)| awaited.clone()).collect();
+        if let Err(stop) = self.awaiting(awaited) {
+            return (performed, Some(stop));
+        }
         {
             let mut view = lock(&self.flight.view);
             for (_, awaited) in &pending {
@@ -867,12 +1075,15 @@ impl Run {
                 Box::pin(self.settled(head, &group[*index], until))
             })
             .collect();
-        let settled = self.attend_calls(group, futures).await?;
+        let (settled, stop) = self.attend_calls(futures).await;
         for ((index, _), settled) in pending.iter().zip(settled) {
             performed[*index] = settled;
         }
-        self.awaiting(Vec::new())?;
-        Ok(performed)
+        let stop = match stop {
+            Some(stop) => Some(stop),
+            None => self.awaiting(Vec::new()).err(),
+        };
+        (performed, stop)
     }
 
     /// Runs `finish`, `submit_result`, or `report_progress` (AGENT-16).
@@ -926,12 +1137,12 @@ impl Run {
         Ok(Performed::Shown(shown))
     }
 
-    /// Mediates a call's outcome and records it with the decisions that
-    /// were made for the call, in one append (AGENT-34, AGENT-51).
-    async fn record_call(
+    /// Mediates a call's outcome and queues its events for one append with
+    /// its decisions (AGENT-34, AGENT-51). A mediation failure queues nothing.
+    async fn stage_call(
         &mut self,
         head: &Head,
-        mut prepared: Prepared,
+        prepared: &mut Prepared,
         performed: Performed,
     ) -> Step<()> {
         let place = match (&prepared.tool, &prepared.action) {
@@ -942,6 +1153,7 @@ impl Run {
             _ => None,
         };
         let provider = place.map(|place| self.live.providers[place].name.clone());
+        let input = self.content(&prepared.resolved).await?;
         let mut receipts = Vec::new();
         let mediated = match performed {
             Performed::Shown(shown) => Mediated {
@@ -992,23 +1204,25 @@ impl Run {
                 let outcome = *returned;
                 receipts = outcome.receipts.clone();
                 let described = outcome.described.clone();
-                if let (Some(usage), Some(provider)) = (&outcome.usage, &provider) {
+                let usage = outcome.usage.clone();
+                let mediated = self.mediate(prepared, outcome, assigned).await?;
+                if let (Some(usage), Some(provider)) = (usage, &provider) {
                     self.push(
                         EventBody::Usage(UsageRecord {
                             source: UsageSource::Call {
                                 call: prepared.call.call.clone(),
                                 provider: provider.clone(),
                             },
-                            usage: usage.clone(),
+                            usage,
                         }),
                         None,
                     );
                 }
                 self.described(place, described);
-                self.mediate(&mut prepared, outcome, assigned).await?
+                mediated
             }
             Performed::Labeled { outcome, label } => {
-                self.mediate(&mut prepared, *outcome, Some(label)).await?
+                self.mediate(prepared, *outcome, Some(label)).await?
             }
         };
 
@@ -1046,7 +1260,7 @@ impl Run {
             receipts,
         };
         let raw = ToolCallRaw {
-            input: self.content(&prepared.resolved).await?,
+            input,
             outcome: mediated.kept,
             label: mediated.label.clone(),
         };
@@ -1058,7 +1272,7 @@ impl Run {
             })),
             shown_label,
         );
-        self.flush()
+        Ok(())
     }
 
     /// Takes the descriptors a provider described again (TOOL-18). A tool

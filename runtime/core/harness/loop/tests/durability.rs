@@ -162,12 +162,12 @@ async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_res
         }
         expected.push(EventKind::CancelRequested);
         if in_a_call {
-            // The call that had no outcome is closed as canceled.
+            // The call that had no outcome is recorded as interrupted.
             expected.push(EventKind::ToolCallOutcome);
             assert_eq!(
                 world.outcomes(&session)[0].record.outcome.disposition,
                 Disposition::Failed {
-                    class: Class::new("cancelled").unwrap(),
+                    class: Class::interrupted(),
                     correctable: false
                 }
             );
@@ -175,6 +175,61 @@ async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_res
         expected.push(EventKind::RunCancelled);
         assert_eq!(kinds(&world.events(&session)), expected, "{in_a_call}");
     }
+}
+
+#[tokio::test]
+async fn agent_18_a_refused_change_does_not_hide_a_sent_read_after_restart() {
+    let mut read = tool("read", ToolEffect::Read, "");
+    read.descriptor.concurrent = true;
+    read.behavior = Behavior::Hang;
+    let mut world = World::new(profile(), vec![send(None, false), read]);
+    world
+        .script
+        .push([calls(&[("send", json!({})), ("read", json!({}))])]);
+    let session = world.open("one").await;
+    world
+        .harness
+        .start(
+            &session,
+            TurnStart {
+                parts: vec![part(PromptRole::Context, "look")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Neither outcome is durable when the read starts. The first call
+    // lacks evidence and shares the read's group.
+    tokio::select! {
+        biased;
+        () = world.called(Some("read")) => {}
+        _ = world.harness.drive(&session) => panic!("the read never ends"),
+    }
+    world.harness.cancel(&session).await.unwrap();
+    assert_eq!(resume(&mut world, &session).await, RunOutcome::Cancelled);
+    let records = world.outcomes(&session);
+    assert_eq!(records.len(), 2);
+    assert!(matches!(
+        records[0].record.outcome.disposition,
+        Disposition::Refused { .. }
+    ));
+    let read = &records[1].record;
+    assert_eq!(
+        *world.kit.canceled.lock().unwrap(),
+        std::slice::from_ref(&read.call)
+    );
+    assert_eq!(
+        *world.kit.outcome_asked.lock().unwrap(),
+        std::slice::from_ref(&read.call)
+    );
+    assert!(
+        read.outcome
+            .view
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("effect is unknown")
+    );
 }
 
 #[tokio::test]
@@ -261,11 +316,11 @@ async fn agent_18_a_change_of_a_canceled_run_is_recorded_where_it_took_effect_an
             assert_eq!(*recorded, Disposition::Ok);
         } else {
             assert!(
-                matches!(recorded, Disposition::Failed { class, .. } if class.as_str() == "cancelled")
+                matches!(recorded, Disposition::Failed { class, .. } if *class == Class::interrupted())
             );
         }
         let told = world.kit.canceled.lock().unwrap().len() - told;
-        assert_eq!(told, usize::from(!took_effect));
+        assert_eq!(told, 1);
     }
 }
 
@@ -895,6 +950,25 @@ async fn agent_47_a_resume_refuses_a_configuration_that_differs_from_the_snapsho
     assert_eq!(failure.class, Class::interrupted());
     assert!(failure.message.contains("`providers`"));
     assert!(!failure.message.contains("another"));
+    // No traffic goes to a provider whose authority could not be restored.
+    assert!(world.kit.canceled.lock().unwrap().is_empty());
+    assert!(world.kit.outcome_asked.lock().unwrap().is_empty());
+    let closed = &world.outcomes(&session)[0].record.outcome;
+    assert_eq!(
+        closed.disposition,
+        Disposition::Failed {
+            class: Class::interrupted(),
+            correctable: false
+        }
+    );
+    assert!(
+        closed
+            .view
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("effect is unknown")
+    );
     assert!(world.store.sessions_in_flight().unwrap().is_empty());
 
     // A change that bears no authority is not refused.
@@ -913,6 +987,55 @@ async fn agent_47_a_resume_refuses_a_configuration_that_differs_from_the_snapsho
     assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
     let stored = world.store.session(&session).unwrap().unwrap();
     assert_eq!(stored.snapshot.profile.limits.tool_calls, 50);
+}
+
+#[tokio::test]
+async fn agent_18_a_restart_at_the_deadline_or_without_resume_closes_a_sent_change() {
+    for expired in [true, false] {
+        for known in [true, false] {
+            let (mut world, session) = started(send(Some(60_000), true), None).await;
+            tokio::select! {
+                biased;
+                () = world.called(None) => {}
+                _ = world.harness.drive(&session) => panic!("the call never ends"),
+            }
+            let id = world.kit.received.lock().unwrap()[0].1.clone();
+            if known {
+                *world.kit.on_cancel.lock().unwrap() =
+                    Some(outcome("delivered", Some(Label::default())));
+            }
+            world.restart(None);
+            world.harness.restore(&session, None).await.unwrap();
+            let report = if expired {
+                world.clock.advance(profile().limits.elapsed_ms);
+                world.harness.drive(&session).await.unwrap()
+            } else {
+                world.harness.interrupt(&session).await.unwrap()
+            };
+            let RunOutcome::Failed { failure } = report.outcome else {
+                panic!("the run must fail");
+            };
+            if expired {
+                assert_eq!(failure.limit, Some(LimitName::ElapsedTime));
+            } else {
+                assert_eq!(failure.class, Class::interrupted());
+            }
+            assert_eq!(world.kit.received.lock().unwrap().len(), 1);
+            assert_eq!(
+                *world.kit.canceled.lock().unwrap(),
+                std::slice::from_ref(&id)
+            );
+            assert_eq!(*world.kit.outcome_asked.lock().unwrap(), [id]);
+            let records = world.outcomes(&session);
+            assert_eq!(records.len(), 1);
+            let shown = &records[0].record.outcome.view.as_ref().unwrap().text;
+            if known {
+                assert_eq!(shown, "delivered");
+            } else {
+                assert!(shown.contains("was sent") && shown.contains("effect is unknown"));
+            }
+        }
+    }
 }
 
 #[tokio::test]

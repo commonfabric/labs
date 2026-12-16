@@ -167,6 +167,23 @@
             "kind": "cancel-requested"
           },
           {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "confirm_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "interrupted"
+              },
+              {
+                "pointer": "/body/record/outcome/view/text",
+                "equals": "The call was sent and interrupted. Its effect is unknown."
+              }
+            ]
+          },
+          {
             "kind": "run-cancelled"
           }
         ],

@@ -427,6 +427,21 @@ fn interrupted_calls(of: &[Vec<Value>], interrupted: &[Vec<Value>]) -> Vec<Value
         .collect()
 }
 
+/// A cancellation can itself leave an interrupted outcome (AGENT-18).
+/// The order of the events distinguishes it from a call interrupted on
+/// restart before the kit could cancel it (AGENT-47).
+fn canceled_before(sessions: &[Vec<Value>], calls: &[Value]) -> bool {
+    sessions.iter().any(|events| {
+        events.iter().enumerate().any(|(index, event)| {
+            is_interrupted(event)
+                && calls.contains(&event["body"]["record"]["call"])
+                && events[..index].iter().any(|earlier| {
+                    earlier["kind"] == "cancel-requested" && earlier["run"] == event["run"]
+                })
+        })
+    })
+}
+
 /// Compares a run with an interrupted outcome with the run that was not
 /// interrupted, in its session and in each child's. A call that was
 /// interrupted is not waited on, so the changes of status around its outcome
@@ -444,12 +459,15 @@ fn compare_interrupted(whole: &Ran, interrupted: &Ran) -> Vec<String> {
     let marked = sessions_events(interrupted);
     let unmarked = sessions_events(whole);
     let of_whole = interrupted_calls(&unmarked, &marked);
-    let canceled = of_whole.iter().any(|call| {
-        unmarked.iter().flatten().any(|event| {
-            event["body"]["record"]["call"] == *call
-                && event["body"]["record"]["outcome"]["disposition"]["class"] == "cancelled"
-        })
-    });
+    let missed_cancel = canceled_before(&unmarked, &of_whole)
+        && !canceled_before(&marked, &interrupted_calls(&marked, &marked));
+    let canceled = missed_cancel
+        || of_whole.iter().any(|call| {
+            unmarked.iter().flatten().any(|event| {
+                event["body"]["record"]["call"] == *call
+                    && event["body"]["record"]["outcome"]["disposition"]["class"] == "cancelled"
+            })
+        });
     let ended = interrupted.observed.events.iter().any(is_end);
     let mut differences = Vec::new();
     if canceled && !ended {
@@ -932,6 +950,24 @@ mod tests {
         assert_eq!(compare_interrupted(&whole, &earlier).len(), 1);
         let open = resumed("model-message", of("model-attempt"));
         assert_eq!(compare_interrupted(&whole, &open).len(), 1);
+    }
+
+    #[test]
+    fn htest_15_a_cancel_before_both_interruptions_requires_the_same_terminal_event() {
+        let run = |canceled: bool, end: &str| {
+            let mut events = vec![of("turn-started"), of("model-message")];
+            if canceled {
+                events.push(of("cancel-requested"));
+            }
+            events.push(outcome("call_1", "confirm_order", interrupted()));
+            events.push(of(end));
+            ran(events)
+        };
+        let whole = run(true, "run-cancelled");
+        let early = run(false, "run-failed");
+        assert!(compare_interrupted(&whole, &early).is_empty());
+        let wrong = run(true, "run-failed");
+        assert!(!compare_interrupted(&whole, &wrong).is_empty());
     }
 
     #[test]

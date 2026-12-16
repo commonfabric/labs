@@ -967,6 +967,82 @@ async fn t_agent_15_canceling_a_run_cancels_its_child() {
 }
 
 #[tokio::test]
+async fn agent_18_the_child_closes_its_call_before_its_parent_ends() {
+    for cancel in [true, false] {
+        for known in [true, false] {
+            let mut slow = tool("slow", ToolEffect::Change, "");
+            slow.behavior = Behavior::Hang;
+            let world = world(parent(), helper(&["slow"]), vec![slow]);
+            if known {
+                *world.kit.on_cancel.lock().unwrap() =
+                    Some(outcome("changed", Some(Label::default())));
+            }
+            world
+                .script
+                .push([delegate("make a change"), calls(&[("slow", json!({}))])]);
+            let session = world.open("one").await;
+            // The child's own time would run out later than the parent's.
+            world
+                .harness
+                .start(
+                    &session,
+                    TurnStart {
+                        parts: vec![command("delegate it")],
+                        ..TurnStart::default()
+                    },
+                )
+                .await
+                .unwrap();
+            world.clock.advance(100);
+            let (report, ()) = tokio::join!(world.harness.drive(&session), async {
+                world.called(Some("slow")).await;
+                if cancel {
+                    world.harness.cancel(&session).await.unwrap();
+                } else {
+                    world.clock.advance(profile().limits.elapsed_ms - 100);
+                }
+            });
+            let report = report.unwrap();
+            if cancel {
+                assert_eq!(report.outcome, RunOutcome::Cancelled);
+                assert_eq!(report.children[0].state, Some(TerminalState::Cancelled));
+            } else {
+                assert!(
+                    matches!(report.outcome, RunOutcome::Failed { failure } if failure.limit == Some(LimitName::ElapsedTime))
+                );
+                assert_eq!(report.children[0].state, Some(TerminalState::Failed));
+            }
+            let child = child_of(&world, &session).unwrap();
+            let direct = &world.outcomes(&child)[0].record;
+            assert_eq!(
+                *world.kit.canceled.lock().unwrap(),
+                std::slice::from_ref(&direct.call)
+            );
+            assert_eq!(
+                *world.kit.outcome_asked.lock().unwrap(),
+                std::slice::from_ref(&direct.call)
+            );
+            let text = &direct.outcome.view.as_ref().unwrap().text;
+            if known {
+                assert_eq!(text, "changed");
+            } else {
+                assert!(text.contains("effect is unknown"));
+            }
+            let delegate = &world.outcomes(&session)[0].record;
+            assert_eq!(direct.delegate.as_ref(), Some(&delegate.call));
+            let shown = &delegate.outcome.view.as_ref().unwrap().text;
+            assert!(shown.contains(if cancel {
+                "child run was canceled"
+            } else {
+                "child run failed"
+            }));
+            assert!(!shown.contains("not run"));
+            assert!(world.store.sessions_in_flight().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn agent_18_a_run_resumed_after_its_cancel_cancels_the_child_it_had_started() {
     let mut world = world(parent(), helper(&["peek"]), kit_tools());
     // The parent's opening, start, attempt, message, decisions, and child,

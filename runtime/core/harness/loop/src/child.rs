@@ -7,10 +7,10 @@ use std::{
 };
 
 use harness_records::{
-    Boundary, Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode, EventBody,
-    Failure, HandleSource, Limits, LoopClass, ModelView, ParentRef, Profile, ProfileChoice,
-    ProfileName, ProfileOwed, PromptPart, PromptRole, RunOutcome, SessionId, SnapshotProfile, Span,
-    Subject, ToolDescriptor, ToolOutcome, Verdict,
+    Boundary, CallId, Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode,
+    EventBody, Failure, HandleSource, Limits, LoopClass, ModelView, ParentRef, Profile,
+    ProfileChoice, ProfileName, ProfileOwed, PromptPart, PromptRole, RunOutcome, SessionId,
+    SnapshotProfile, Span, Subject, ToolDescriptor, ToolOutcome, Verdict,
     event::{ChildCompleted, ChildStarted},
     run::ChildRecord,
 };
@@ -25,6 +25,7 @@ use crate::{
     run::{Grant, Run, last_report, terminal},
     schema_check,
     session::{Draft, OpenRequest, TurnStart, enforcing},
+    signal::Canceled,
 };
 
 const NO_SUCH_PROFILE: &str = "This session's profile names no child profile of that name.";
@@ -248,10 +249,7 @@ impl Run {
             )));
         }
         let call = &prepared.call.call;
-        let session = SessionId(format!(
-            "child-{}",
-            call.as_str().trim_start_matches("call-")
-        ));
+        let session = child_session(call);
         let store = self.h.setup().store.clone();
         let stored = store.session(&session)?;
         // The child's profile is one the session was opened with, which the
@@ -411,6 +409,12 @@ impl Run {
         }
     }
 
+    /// Whether a child was made for a `delegate` call.
+    pub(crate) fn child_started(&self, call: &CallId) -> Step<bool> {
+        let stored = self.h.setup().store.session(&child_session(call))?;
+        Ok(stored.is_some_and(|child| child.turns > 0))
+    }
+
     /// Closes the providers of a child that is not started.
     pub(crate) async fn abandon_child(&self, plan: ChildPlan) {
         if let Some(draft) = plan.draft {
@@ -425,8 +429,9 @@ impl Run {
     pub(crate) async fn run_child(
         &mut self,
         head: &Head,
-        prepared: &Prepared,
+        prepared: &mut Prepared,
         plan: ChildPlan,
+        closing: bool,
     ) -> Step<Performed> {
         let failed = || {
             Ok(Performed::Shown(Shown::failed(
@@ -517,7 +522,17 @@ impl Run {
                 return failed();
             }
         } else {
-            self.h.adopt(&session, self.flight.canceled.clone());
+            // A parent ending at a limit or on an error must also stop an
+            // existing child. Keep that signal local to the child so the
+            // parent's own failure is preserved.
+            let signal = if closing {
+                let signal = Canceled::new();
+                signal.cancel();
+                signal
+            } else {
+                self.flight.canceled.clone()
+            };
+            self.h.adopt(&session, signal);
         }
         let Some(stored) = store.session(&session)? else {
             return failed();
@@ -525,6 +540,7 @@ impl Run {
         let Some(run) = stored.run.clone() else {
             return failed();
         };
+        prepared.sent = true;
         let mut record = ChildRecord {
             call: call.clone(),
             session: session.clone(),
@@ -545,6 +561,7 @@ impl Run {
 
         if stored.in_flight {
             let grant = Grant {
+                deadline: self.deadline,
                 evidence: self.evidence(),
                 delegate: call.clone(),
                 class,
@@ -580,10 +597,6 @@ impl Run {
             );
             self.flush()?;
         }
-        if self.flight.canceled.is_canceled() {
-            return Err(Stop::Cancel);
-        }
-
         // The return is checked against the schema of the result the
         // child's profile says its run owes (AGENT-15), whatever the child's
         // own run checked (AGENT-42).
@@ -658,7 +671,14 @@ impl Run {
     }
 }
 
-/// A decision of a test of a child's bounds.
+/// The session of the child a `delegate` call starts.
+fn child_session(call: &CallId) -> SessionId {
+    SessionId(format!(
+        "child-{}",
+        call.as_str().trim_start_matches("call-")
+    ))
+}
+
 /// Whether a failure of a child is a failure of the store, which stops
 /// the parent as a failure of the store in the parent does: the parent
 /// records nothing more, and a later process resumes it (AGENT-43).
@@ -666,6 +686,7 @@ fn of_store(failure: &Failure) -> bool {
     failure.boundary == Boundary::Store
 }
 
+/// A decision of a test of a child's bounds.
 fn decision(
     subject: Subject,
     verdict: Verdict,

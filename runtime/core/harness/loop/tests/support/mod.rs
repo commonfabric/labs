@@ -350,6 +350,11 @@ pub struct Kit {
     stalled: std::sync::atomic::AtomicBool,
     pub outcome_asked: Mutex<Vec<CallId>>,
     pub canceled: Mutex<Vec<CallId>>,
+    /// An outcome that becomes available only when cancellation arrives.
+    pub on_cancel: Mutex<Option<ToolOutcome>>,
+    /// Which cleanup operations never complete.
+    pub hang_cancel: Mutex<bool>,
+    pub hang_outcome: Mutex<bool>,
     pub openings: Mutex<Vec<(SessionId, String, Option<CallId>)>>,
     /// The outcomes the provider holds by a call's identifier.
     pub outcomes: Mutex<HashMap<CallId, ToolOutcome>>,
@@ -531,6 +536,9 @@ impl Provider for KitInstance {
                 .lock()
                 .unwrap()
                 .push(call.context.call.clone());
+            if *kit.hang_outcome.lock().unwrap() {
+                std::future::pending::<()>().await;
+            }
             if *kit.forgetful.lock().unwrap() {
                 return Ok(None);
             }
@@ -563,6 +571,16 @@ impl Provider for KitInstance {
     fn cancel<'a>(&'a self, call: &'a CallId) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             self.0.canceled.lock().unwrap().push(call.clone());
+            if let Some(outcome) = self.0.on_cancel.lock().unwrap().clone() {
+                self.0
+                    .outcomes
+                    .lock()
+                    .unwrap()
+                    .insert(call.clone(), outcome);
+            }
+            if *self.0.hang_cancel.lock().unwrap() {
+                std::future::pending::<()>().await;
+            }
         })
     }
 

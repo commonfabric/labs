@@ -135,10 +135,10 @@ of a session of its own (AGENT-39).
   the conversation's label, its handle table, and its providers. The context a
   later turn starts with holds everything the earlier runs stored, whether a run
   completed, failed, or was canceled: its prompt parts, each response, and each
-  outcome, with every call that had no outcome closed by one that says it did
-  not run or was canceled. It does not keep authority: the evidence of a turn's
-  direct commands authorizes calls of that turn's run and of no later one
-  (AH-CFC-5).
+  outcome. For calls still open when a run ended, the context holds the
+  outcomes recorded under AGENT-18, including any uncertainty about the
+  effect of a sent call. The evidence of a turn's direct commands authorizes
+  calls of that turn's run and of no later one (AH-CFC-5).
 - **AGENT-9.** A run is created, then running, then in exactly one of
   `completed`, `failed`, or `cancelled` (AH-LIFE-1). While it waits on a
   person or on a tool provider that has not returned, it is running with

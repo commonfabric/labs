@@ -909,7 +909,21 @@ async fn agent_10_a_run_that_reaches_a_limit_fails_with_the_limits_name() {
                 _ => None,
             })
             .sum();
-        assert_eq!(world.outcomes(&session).len(), made, "{limit:?}");
+        let outcomes = world.outcomes(&session);
+        assert_eq!(outcomes.len(), made, "{limit:?}");
+        let sent = world.kit.received.lock().unwrap();
+        for call in &outcomes {
+            let ran = sent.iter().any(|(_, id)| id == &call.record.call);
+            let shown = &call.record.outcome;
+            assert_eq!(shown.disposition == Disposition::Ok, ran, "{limit:?}");
+            assert_eq!(
+                shown.view.as_ref().unwrap().text.contains("not run"),
+                !ran,
+                "{limit:?}"
+            );
+        }
+        assert!(world.kit.canceled.lock().unwrap().is_empty());
+        assert!(world.kit.outcome_asked.lock().unwrap().is_empty());
         (failure, world.kit.invoked().len())
     };
 
@@ -1312,7 +1326,7 @@ async fn t_agent_15_canceling_during_a_call_cancels_the_call_at_its_provider() {
     assert_eq!(
         outcomes[0].record.outcome.disposition,
         Disposition::Failed {
-            class: Class::new("cancelled").unwrap(),
+            class: Class::interrupted(),
             correctable: false
         }
     );
@@ -1322,6 +1336,222 @@ async fn t_agent_15_canceling_during_a_call_cancels_the_call_at_its_provider() {
         .filter(|event| event.body.kind() == EventKind::RunCancelled)
         .count();
     assert_eq!(cancelled, 1);
+}
+
+#[tokio::test]
+async fn agent_18_cancel_and_elapsed_time_close_sent_and_queued_changes_in_order() {
+    for cancel in [true, false] {
+        for pending in [true, false] {
+            for known in [true, false] {
+                let mut first = change();
+                first.behavior = if pending {
+                    Behavior::Pending(Arc::new(|_| unreachable!()))
+                } else {
+                    Behavior::Hang
+                };
+                let world = World::new(profile(), vec![first, look()]);
+                if known {
+                    let mut returned = outcome("already changed", Some(Label::default()));
+                    returned.resources.push(harness_records::Resource {
+                        kind: "file".into(),
+                        locator: "output".into(),
+                        retention: "session".into(),
+                        removal: "delete".into(),
+                    });
+                    *world.kit.on_cancel.lock().unwrap() = Some(returned);
+                }
+                world.script.push([
+                    calls(&[("change", json!({})), ("look", json!({}))]),
+                    says("done"),
+                ]);
+                let session = world.open("one").await;
+                let (report, ()) =
+                    tokio::join!(world.turn(&session, vec![command("change it")]), async {
+                        if pending {
+                            world.awaiting(&session).await;
+                        } else {
+                            world.called(None).await;
+                        }
+                        if cancel {
+                            world.harness.cancel(&session).await.unwrap();
+                        } else {
+                            world.clock.advance(profile().limits.elapsed_ms);
+                        }
+                    });
+                if cancel {
+                    assert_eq!(report.outcome, RunOutcome::Cancelled);
+                } else {
+                    assert_eq!(
+                        failure_of(&report.outcome).limit,
+                        Some(LimitName::ElapsedTime)
+                    );
+                }
+                let records = world.outcomes(&session);
+                assert_eq!(records.len(), 2);
+                let id = records[0].record.call.clone();
+                assert_eq!(
+                    *world.kit.received.lock().unwrap(),
+                    [("change".into(), id.clone())]
+                );
+                assert_eq!(
+                    *world.kit.canceled.lock().unwrap(),
+                    std::slice::from_ref(&id)
+                );
+                assert_eq!(*world.kit.outcome_asked.lock().unwrap(), [id]);
+                assert_eq!(records[0].record.provider.as_ref().unwrap().as_str(), "kit");
+                assert_eq!(records[0].raw.as_ref().unwrap().outcome.is_some(), known);
+                assert_eq!(records[1].record.provider, None);
+                assert_eq!(report.resources.len(), usize::from(known));
+                if known {
+                    assert_eq!(report.resources[0].call, records[0].record.call);
+                }
+
+                world
+                    .turn(&session, vec![part(PromptRole::Context, "what happened?")])
+                    .await;
+                let shown = shown_outcomes(&world.script.seen()[1].context);
+                assert_eq!(shown.len(), 2);
+                if known {
+                    assert_eq!(shown[0], (Disposition::Ok, "already changed".to_owned()));
+                } else {
+                    assert_eq!(
+                        shown[0].0,
+                        Disposition::Failed {
+                            class: Class::interrupted(),
+                            correctable: false
+                        }
+                    );
+                    assert!(shown[0].1.contains("was sent"));
+                    assert!(shown[0].1.contains("effect is unknown"));
+                }
+                assert!(!shown[0].1.contains("not run"));
+                assert!(shown[1].1.contains("not run"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_18_hung_providers_share_one_deadline_and_a_completed_read_survives() {
+    for (cancel_hangs, outcome_hangs) in [(false, true), (true, true), (true, false)] {
+        let mut slow = tool("slow", ToolEffect::Read, "");
+        slow.behavior = Behavior::Hang;
+        slow.descriptor.concurrent = true;
+        let mut fast = look();
+        fast.descriptor.concurrent = true;
+        let world = World::new(profile(), vec![slow, fast]);
+        *world.kit.hang_cancel.lock().unwrap() = cancel_hangs;
+        *world.kit.hang_outcome.lock().unwrap() = outcome_hangs;
+        *world.kit.on_cancel.lock().unwrap() = Some(outcome("found", Some(Label::default())));
+        world.script.push([calls(&[
+            ("slow", json!({})),
+            ("look", json!({})),
+            ("slow", json!({})),
+        ])]);
+        let session = world.open("one").await;
+        let run = async {
+            tokio::join!(world.turn(&session, vec![command("look")]), async {
+                until(
+                    || world.kit.received.lock().unwrap().len(),
+                    |count| *count == 3,
+                )
+                .await;
+                world.harness.cancel(&session).await.unwrap();
+                until(
+                    || world.kit.canceled.lock().unwrap().len(),
+                    |count| *count == 2,
+                )
+                .await;
+                world.clock.advance(1_000);
+                until(
+                    || world.kit.outcome_asked.lock().unwrap().len(),
+                    |count| *count == 2,
+                )
+                .await;
+                world.clock.advance(1_000);
+            })
+        };
+        let (report, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .unwrap();
+        assert_eq!(report.outcome, RunOutcome::Cancelled);
+        let records = world.outcomes(&session);
+        assert_eq!(records.len(), 3);
+        let text = |index: usize| {
+            records[index]
+                .record
+                .outcome
+                .view
+                .as_ref()
+                .unwrap()
+                .text
+                .as_str()
+        };
+        assert_eq!(text(1), "it is there");
+        for index in [0, 2] {
+            if outcome_hangs {
+                assert!(text(index).contains("effect is unknown"));
+            } else {
+                assert_eq!(text(index), "found");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_18_a_provider_fault_stops_other_reads_and_preserves_their_outcomes() {
+    for known in [true, false] {
+        let mut first = look();
+        first.descriptor.concurrent = true;
+        first.behavior = Behavior::Hang;
+        let mut broken = tool_with(descriptor("broken", ToolEffect::Read), |_| {
+            Err(Fault {
+                boundary: Boundary::Tool,
+                class: Class::fault(),
+                message: "The provider failed.".into(),
+                detail: None,
+            })
+        });
+        broken.descriptor.concurrent = true;
+        let world = World::new(profile(), vec![first, broken, change()]);
+        if known {
+            *world.kit.on_cancel.lock().unwrap() = Some(outcome("found", Some(Label::default())));
+        }
+        world.script.push([calls(&[
+            ("look", json!({})),
+            ("broken", json!({})),
+            ("change", json!({})),
+        ])]);
+        let session = world.open("one").await;
+        let report = world.turn(&session, vec![command("go")]).await;
+        assert_eq!(failure_of(&report.outcome).boundary, Boundary::Tool);
+        let records = world.outcomes(&session);
+        assert_eq!(records.len(), 3);
+        let ids = [
+            records[0].record.call.clone(),
+            records[1].record.call.clone(),
+        ];
+        assert_eq!(*world.kit.canceled.lock().unwrap(), ids);
+        assert_eq!(*world.kit.outcome_asked.lock().unwrap(), ids);
+        for record in &records[..2] {
+            let text = &record.record.outcome.view.as_ref().unwrap().text;
+            if known {
+                assert_eq!(text, "found");
+            } else {
+                assert!(text.contains("effect is unknown"));
+            }
+        }
+        assert!(
+            records[2]
+                .record
+                .outcome
+                .view
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("not run")
+        );
+    }
 }
 
 #[tokio::test]
@@ -1372,6 +1602,19 @@ async fn agent_18_a_call_is_not_sent_once_a_cancel_was_accepted() {
             "{after_the_gate}"
         );
         assert_eq!(world.script.seen().len(), 1, "{after_the_gate}");
+        assert!(world.kit.canceled.lock().unwrap().is_empty());
+        assert!(world.kit.outcome_asked.lock().unwrap().is_empty());
+        for outcome in world.outcomes(&session) {
+            assert!(
+                outcome
+                    .record
+                    .outcome
+                    .view
+                    .unwrap()
+                    .text
+                    .contains("not run")
+            );
+        }
     }
 }
 
@@ -2222,8 +2465,7 @@ async fn agent_49_a_later_turns_context_holds_what_an_earlier_run_stored_however
         assert_eq!(shown.len(), 2, "{ending}");
         assert_eq!(shown[0].0.as_deref(), Some("I will look first."));
         // Each call has one outcome, which follows its response: the one
-        // its tool returned, or one that says the call was not run or was
-        // canceled.
+        // its tool returned, an interruption, or a call never sent.
         let outcomes: Vec<(harness_records::CallId, Disposition)> = context
             .iter()
             .filter_map(|item| match item {
@@ -2253,7 +2495,10 @@ async fn agent_49_a_later_turns_context_holds_what_an_earlier_run_stored_however
             ],
             _ => vec![
                 Disposition::Ok,
-                failed(LoopClass::Cancelled),
+                Disposition::Failed {
+                    class: Class::interrupted(),
+                    correctable: false,
+                },
                 failed(LoopClass::Cancelled),
             ],
         };
