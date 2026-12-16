@@ -132,6 +132,8 @@ impl Captures {
 /// What a harness under test is started with.
 #[derive(Clone, Debug)]
 pub struct Setup<'a> {
+    /// Only tier two can start a container (HTEST-14).
+    pub tier: crate::scenario::Tier,
     /// The profile of the session. The address and the secret of each tool
     /// endpoint the kit serves are already written into its provider's
     /// entry.

@@ -3,12 +3,12 @@
 
 use std::{
     collections::BTreeSet,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 use harness_records::{
     Boundary, CallId, Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode,
-    EventBody, Failure, HandleSource, Limits, LoopClass, ModelView, ParentRef, Profile,
+    EventBody, Failure, HandleSource, Limits, LoopClass, ModelView, Mount, ParentRef, Profile,
     ProfileChoice, ProfileName, ProfileOwed, PromptPart, PromptRole, RunOutcome, SessionId,
     SnapshotProfile, Span, Subject, ToolDescriptor, ToolOutcome, Verdict,
     event::{ChildCompleted, ChildStarted},
@@ -24,7 +24,7 @@ use crate::{
     provider::Reference,
     run::{Grant, Run, last_report, terminal},
     schema_check,
-    session::{Draft, OpenRequest, TurnStart, enforcing},
+    session::{Draft, OpenRequest, TurnStart, digests, enforcing},
     signal::Canceled,
 };
 
@@ -74,10 +74,53 @@ fn rank(mode: EnforcementMode) -> u8 {
     }
 }
 
-/// The field of a child's profile at which its limits, its mounts, or its
-/// enforcement mode are wider than its parent's, or `None` where none is
-/// (AGENT-39).
-fn wider<S, T>(child: &Profile<S>, parent: &Profile<T>) -> Option<&'static str> {
+/// Whether the child keeps the parent's write and confidentiality bounds.
+fn preserves(child: &Mount, held: &Mount) -> bool {
+    (held.writable || !child.writable)
+        && held.label.as_ref().is_none_or(|label| {
+            labels::within(label, child.label.as_ref().unwrap_or(&Default::default()))
+        })
+}
+
+/// Checks both the authority at each child root and every more restrictive
+/// subtree it would expose through that root (AGENT-39).
+fn mounts_within(child: &[Mount], parent: &[Mount]) -> bool {
+    child.iter().all(|mount| {
+        let Some(closest) = parent
+            .iter()
+            .filter(|held| inside(&mount.source, &held.source))
+            .max_by_key(|held| Path::new(&held.source).components().count())
+        else {
+            return false;
+        };
+        parent.iter().all(|held| {
+            let source = Path::new(&held.source);
+            if source == Path::new(&closest.source) {
+                return preserves(mount, held);
+            }
+            let Ok(rest) = source.strip_prefix(&mount.source) else {
+                return true;
+            };
+            if preserves(mount, held) {
+                return true;
+            }
+            // A second target elsewhere leaves the outer view unguarded.
+            let target = Path::new(&mount.target).join(rest);
+            child.iter().any(|nested| {
+                Path::new(&nested.source) == source
+                    && Path::new(&nested.target) == target
+                    && preserves(nested, held)
+            })
+        })
+    })
+}
+
+/// The first field at which the child exceeds the parent's bounds (AGENT-39).
+fn wider(
+    child: &SnapshotProfile,
+    parent: &SnapshotProfile,
+    providers: &dyn crate::Providers,
+) -> Option<&'static str> {
     // Every member of the limits is named here, so that a member added to
     // them is compared too, or the build fails.
     let Limits {
@@ -122,21 +165,40 @@ fn wider<S, T>(child: &Profile<S>, parent: &Profile<T>) -> Option<&'static str> 
     }) {
         return Some("limits.cost");
     }
-    // Each of the child's mounts is a part of one of its parent's, and is
-    // writable only where that one is.
-    let mounted = child.mounts.iter().all(|mount| {
-        parent
-            .mounts
-            .iter()
-            .any(|held| inside(&mount.source, &held.source) && (held.writable || !mount.writable))
-    });
-    if !mounted {
+    if !mounts_within(&child.mounts, &parent.mounts) {
         return Some("mounts");
     }
     if rank(child.enforcement) < rank(parent.enforcement) {
         return Some("enforcement");
     }
-    None
+    providers
+        .validate_child(parent, child)
+        .err()
+        .map(|_| "providers")
+}
+
+/// The directory on the host that `directory`, a path of the sandbox,
+/// resolves to: the source of the mount it is in, with the rest of the path.
+/// A profile with no mount has no sandbox to resolve in, and its working
+/// directory is the host's.
+pub fn workspace(mounts: &[Mount], directory: &str) -> String {
+    mounts
+        .iter()
+        .filter_map(|mount| {
+            let rest = Path::new(directory).strip_prefix(&mount.target).ok()?;
+            Some((mount.target.len(), Path::new(&mount.source).join(rest)))
+        })
+        .max_by_key(|(length, _)| *length)
+        .map_or_else(
+            || directory.to_owned(),
+            // Joining an empty rest adds a separator to the end.
+            |(_, path)| {
+                path.components()
+                    .collect::<PathBuf>()
+                    .to_string_lossy()
+                    .into_owned()
+            },
+        )
 }
 
 /// Whether `path` is `root` or below it, read as it is written. A path
@@ -170,7 +232,20 @@ fn inside_mounts<S>(profile: &Profile<S>) -> bool {
 pub(crate) fn check_profiles(
     resolve: &dyn Fn(&ProfileName) -> Option<Profile>,
     profile: &Profile,
+    providers: &dyn crate::Providers,
 ) -> Result<(), Failure> {
+    let validate = |profile: &Profile, prefix: &str| {
+        for (index, entry) in profile.providers.iter().enumerate() {
+            if let Err(fault) = providers.validate(entry) {
+                return Err(Failure {
+                    field: Some(format!("{prefix}providers.{index}").into()),
+                    ..fault.into()
+                });
+            }
+        }
+        Ok(())
+    };
+    validate(profile, "")?;
     if !inside_mounts(profile) {
         return Err(failure::configuration_at(
             "working_directory",
@@ -179,9 +254,10 @@ pub(crate) fn check_profiles(
     }
     let mut seen = BTreeSet::new();
     let mut next = Vec::new();
-    check_children(resolve, profile, &mut seen, &mut next)?;
-    while let Some(parent) = next.pop() {
-        check_children(resolve, &parent, &mut seen, &mut next)?;
+    check_children(resolve, providers, profile, &mut seen, &mut next)?;
+    while let Some((name, parent)) = next.pop() {
+        validate(&parent, &format!("child_profiles.{name}."))?;
+        check_children(resolve, providers, &parent, &mut seen, &mut next)?;
     }
     Ok(())
 }
@@ -190,10 +266,15 @@ pub(crate) fn check_profiles(
 /// each that `seen` does not hold.
 fn check_children(
     resolve: &dyn Fn(&ProfileName) -> Option<Profile>,
+    providers: &dyn crate::Providers,
     parent: &Profile,
     seen: &mut BTreeSet<ProfileName>,
-    next: &mut Vec<Profile>,
+    next: &mut Vec<(ProfileName, Profile)>,
 ) -> Result<(), Failure> {
+    if parent.child_profiles.is_empty() {
+        return Ok(());
+    }
+    let snapshot = digests(parent);
     for name in &parent.child_profiles {
         let Some(child) = resolve(name) else {
             return Err(failure::configuration_at(
@@ -204,7 +285,7 @@ fn check_children(
                 ),
             ));
         };
-        if let Some(field) = wider(&child, parent) {
+        if let Some(field) = wider(&digests(&child), &snapshot, providers) {
             return Err(failure::configuration_at(
                 format!("child_profiles.{name}.{field}"),
                 format!("The child profile `{name}` is wider than the profile that names it."),
@@ -217,7 +298,7 @@ fn check_children(
             ));
         }
         if seen.insert(name.clone()) {
-            next.push(child);
+            next.push((name.clone(), child));
         }
     }
     Ok(())
@@ -256,15 +337,7 @@ impl Run {
         let resolved = self.h.child_profile(&self.live, &input.profile);
         let child: SnapshotProfile = match (&stored, &resolved) {
             (Some(stored), _) => stored.snapshot.profile.clone(),
-            (None, Some((profile, _))) => {
-                // The profile is checked against the parent's snapshot at the
-                // call as well as at open: the configuration's profile of the
-                // name may have changed since (AGENT-39).
-                if wider(profile, &parent).is_some() || !inside_mounts(profile) {
-                    return Ok(Err(Shown::refused(LoopClass::Child.into(), NOT_WITHIN)));
-                }
-                crate::session::digests(profile)
-            }
+            (None, Some((profile, _))) => digests(profile),
             (None, None) => {
                 return Ok(Err(Shown::failed(
                     Class::not_found(),
@@ -273,6 +346,13 @@ impl Run {
                 )));
             }
         };
+
+        // A named profile can change between session open and delegation.
+        if wider(&child, &parent, self.h.setup().providers.as_ref()).is_some()
+            || !inside_mounts(&child)
+        {
+            return Ok(Err(Shown::refused(LoopClass::Child.into(), NOT_WITHIN)));
+        }
 
         // The kernel tests the child's ceiling against the parent's, and
         // the label of the child's prompt against the child's ceiling.
@@ -370,7 +450,7 @@ impl Run {
                     credential_owner: Some(self.live.snapshot.credential.owner.clone()),
                     attribution: self.live.snapshot.attribution.clone(),
                     caller: None,
-                    workspace: self.live.snapshot.workspace.clone(),
+                    workspace: workspace(&child.mounts, &child.working_directory),
                     salt: Some(digest_bytes(&salt)),
                 };
                 let parent = self.parent_ref(prepared);

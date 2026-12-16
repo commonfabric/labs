@@ -382,6 +382,44 @@ async fn refused(world: &World) -> harness_records::Failure {
 }
 
 #[tokio::test]
+async fn agent_39_children_preserve_the_most_specific_mount_and_its_subtree() {
+    let mut bounded = parent();
+    bounded.working_directory = "/workspace".into();
+    let mut private = mount("/data/private", "/workspace/private", false);
+    private.label = Some(secret("ada"));
+    bounded.mounts = vec![private.clone(), mount("/data", "/workspace", true)];
+
+    let outer = mount("/data", "/helper", true);
+    private.target = "/helper/private".into();
+    let mut writable = private.clone();
+    writable.writable = true;
+    let public = mount("/data/private/notes", "/helper", false);
+    let mut misplaced = private.clone();
+    misplaced.target = "/elsewhere".into();
+    for mounts in [
+        vec![writable],
+        vec![public],
+        vec![outer.clone()],
+        vec![outer.clone(), misplaced],
+    ] {
+        let mut child = helper(&["peek"]);
+        child.working_directory = mounts[0].target.clone();
+        child.mounts = mounts;
+        let attempt = world(bounded.clone(), child, kit_tools());
+        assert_eq!(
+            refused(&attempt).await.field.as_deref(),
+            Some("child_profiles.helper.mounts")
+        );
+    }
+    for mounts in [vec![private.clone()], vec![outer, private]] {
+        let mut child = helper(&["peek"]);
+        child.working_directory = mounts[0].target.clone();
+        child.mounts = mounts;
+        world(bounded.clone(), child, kit_tools()).open("one").await;
+    }
+}
+
+#[tokio::test]
 async fn agent_39_a_profile_that_names_a_child_profile_wider_than_itself_refuses_the_session() {
     // A parent with a mount and with limits on context and cost, and a child
     // within each of its bounds.

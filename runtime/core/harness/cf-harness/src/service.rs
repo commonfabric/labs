@@ -20,11 +20,11 @@ use std::{
 
 use base64::Engine as _;
 use commonfabric_core_kernel as kernel;
-use harness_loop::{Harness, OpenRequest, Options, RunView, Setup, TurnStart};
+use harness_loop::{Harness, OpenRequest, Options, RunView, Setup, TurnStart, workspace};
 use harness_model::{CredentialFile, ModelGateways, ProcessEnvironment};
 use harness_records::{
     Attribution, AttributionField, AttributionSource, AttributionValue, Boundary, Class, Digest,
-    Event, EventBody, EventsReadResult, ExportResult, Failure, Label, LoopClass, Mount, Profile,
+    Event, EventBody, EventsReadResult, ExportResult, Failure, Label, LoopClass, Profile,
     ProfileChoice, ProfileName, PromptPart, ProtocolError, RunId, RunOutcome, RunState, RunStatus,
     SentEvent, SentPart, SessionId, SessionOpenParams, SessionState, SessionStatus, SessionSummary,
     ShownEvent, Snapshot, TurnId, TurnMessageParams, TurnResult, TurnStartParams, WithheldEvent,
@@ -193,30 +193,6 @@ pub(crate) fn no_session() -> ProtocolError {
     )
 }
 
-/// The directory on the host that `directory`, a path of the sandbox,
-/// resolves to: the source of the mount it is in, with the rest of the path.
-/// A profile with no mount has no sandbox to resolve in, and its working
-/// directory is the host's.
-pub(crate) fn workspace(mounts: &[Mount], directory: &str) -> String {
-    mounts
-        .iter()
-        .filter_map(|mount| {
-            let rest = Path::new(directory).strip_prefix(&mount.target).ok()?;
-            Some((mount.target.len(), Path::new(&mount.source).join(rest)))
-        })
-        .max_by_key(|(length, _)| *length)
-        .map_or_else(
-            || directory.to_owned(),
-            // Joining an empty rest adds a separator to the end.
-            |(_, path)| {
-                path.components()
-                    .collect::<PathBuf>()
-                    .to_string_lossy()
-                    .into_owned()
-            },
-        )
-}
-
 /// Whether a caller whose own ceiling is `ceiling` may be sent something
 /// with the label `label`. The test is the kernel's (AGENT-3, RUN-10).
 fn cleared(label: &Label, ceiling: &Label) -> bool {
@@ -334,7 +310,7 @@ impl Service {
         let hub = Arc::new(Hub::default());
         let harness = Harness::new(Setup {
             store: store.clone(),
-            providers: Arc::new(ConfiguredProviders),
+            providers: Arc::new(ConfiguredProviders(home.work_root(configuration))),
             gateways: gateways.clone(),
             profiles: profiles.clone(),
             surfaces: surfaces.clone(),
@@ -396,10 +372,7 @@ impl Service {
     pub async fn stop(&self) -> Result<(), String> {
         let mut tasks = std::mem::take(&mut *lock(&self.tasks));
         tasks.shutdown().await;
-        let held: Vec<SessionId> = lock(&self.sessions).keys().cloned().collect();
-        for session in held {
-            self.harness.forget(&session).await;
-        }
+        self.harness.forget_all().await;
         self.store
             .sync()
             .await
@@ -1327,6 +1300,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use harness_records::Mount;
 
     fn mount(source: &str, target: &str) -> Mount {
         Mount {

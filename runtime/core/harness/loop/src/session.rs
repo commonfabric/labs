@@ -403,7 +403,7 @@ impl Harness {
                 .cloned()
                 .or_else(|| setup.profiles.profile(name))
         };
-        crate::child::check_profiles(&resolve, &profile)?;
+        crate::child::check_profiles(&resolve, &profile, setup.providers.as_ref())?;
         let digests = digests(&profile);
         let assembled = self
             .assemble(
@@ -1576,6 +1576,15 @@ impl Harness {
     pub async fn forget(&self, session: &SessionId) {
         let live = lock(&self.shared.sessions).remove(session);
         if let Some(live) = live {
+            live.close_providers().await;
+        }
+    }
+
+    /// Drains every provider after run tasks stop, including sessions
+    /// started by delegation that have no slot on the caller's connection.
+    pub async fn forget_all(&self) {
+        let sessions = std::mem::take(&mut *lock(&self.shared.sessions));
+        for live in sessions.into_values() {
             live.close_providers().await;
         }
     }

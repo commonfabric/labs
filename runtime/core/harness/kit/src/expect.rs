@@ -456,9 +456,19 @@ pub struct RecordMatch {
 
 impl RecordMatch {
     fn holds(&self, export: &Export) -> bool {
-        let Some(bytes) = export.get(&self.file) else {
-            return false;
-        };
+        if self.file == "children/*/events.jsonl" {
+            return export.iter().any(|(path, bytes)| {
+                path.starts_with("children/")
+                    && path.ends_with("/events.jsonl")
+                    && self.in_file(bytes)
+            });
+        }
+        export
+            .get(&self.file)
+            .is_some_and(|bytes| self.in_file(bytes))
+    }
+
+    fn in_file(&self, bytes: &[u8]) -> bool {
         let document: Vec<Value> = match serde_json::from_slice(bytes) {
             Ok(document) => vec![document],
             Err(_) => bytes

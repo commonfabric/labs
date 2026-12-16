@@ -26,7 +26,10 @@
           "name": "sandbox",
           "source": {
             "built_in": {
-              "provider": "sandbox"
+              "provider": "sandbox",
+              "settings": {
+                "runtime": "runsc"
+              }
             }
           },
           "trust": "mediator",

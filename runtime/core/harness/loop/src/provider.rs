@@ -181,12 +181,34 @@ pub trait Provider: Send + Sync {
     /// has ended (AGENT-18).
     fn cancel<'a>(&'a self, call: &'a CallId) -> BoxFuture<'a, ()>;
 
+    /// A local process must be reaped even if the bound for querying
+    /// the outcome has passed (AGENT-18).
+    fn owns_processes(&self) -> bool {
+        false
+    }
+
     /// Closes the provider for the session.
     fn close(&self) -> BoxFuture<'_, ()>;
 }
 
 /// Makes the providers of a session from the configuration.
 pub trait Providers: Send + Sync {
+    /// Checks mandatory configuration even for optional providers, whose
+    /// runtime dependencies may be unavailable at open (RUN-14).
+    fn validate(&self, _entry: &ProviderEntry) -> Result<(), Fault> {
+        Ok(())
+    }
+
+    /// Checks provider-specific bounds on each delegation, both at session
+    /// open and against the parent's stored profile at the call (AGENT-39).
+    fn validate_child(
+        &self,
+        _parent: &SnapshotProfile,
+        _child: &SnapshotProfile,
+    ) -> Result<(), Fault> {
+        Ok(())
+    }
+
     /// The provider for one entry of a profile, not yet opened. A child's
     /// providers are made for it by this method and share nothing with its
     /// parent's (AGENT-39).

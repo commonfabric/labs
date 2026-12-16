@@ -2,7 +2,11 @@
   "title": "A `delegate` call that names a child profile the session's profile does not list starts no child, and the run goes on",
   "tier": 1,
   "today": {
-    "kept": true
+    "kept": false,
+    "changed_by": [
+      "RUN-13"
+    ],
+    "does": "Reports a denied call for a profile the parent does not name."
   },
   "checks": {
     "clauses": [],
@@ -109,7 +113,15 @@
               },
               {
                 "pointer": "/body/record/outcome/disposition/state",
-                "equals": "refused"
+                "equals": "failed"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "not-found"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/correctable",
+                "equals": true
               }
             ]
           }

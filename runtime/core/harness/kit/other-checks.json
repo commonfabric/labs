@@ -191,5 +191,79 @@
     "part": "The attachment bytes of an external tool outcome.",
     "check": "T-TOOL-9, the model request and exported file in `tests/release.rs` of `harness-reference-endpoint`, and validation and recovery in `tests/provider.rs` of `harness-external-tools`",
     "package": "H.12"
+  },
+  {
+    "id": "AGENT-14",
+    "check": "T-RUN-13 and T-AGENT-17 inject a containment failure at the process boundary in harness-binary/tests/sandbox.rs.",
+    "package": "H.6",
+    "part": "Containment failure while launching a command."
+  },
+  {
+    "id": "AGENT-18",
+    "check": "T-RUN-2 and T-AGENT-15 close a session while its command and child are running in harness-binary/tests/sandbox.rs.",
+    "package": "H.6",
+    "part": "That canceling a command ends every process of its container."
+  },
+  {
+    "id": "AGENT-52",
+    "check": "T-TOOL-15 checks the work root under a mount with a real command and a file call in harness-binary/tests/sandbox.rs.",
+    "package": "H.6"
+  },
+  {
+    "id": "AH-CAP-2",
+    "check": "T-RUN-15 checks the capabilities of the binary, the parent and a child in harness-binary/tests/sandbox.rs and tests/commands.rs.",
+    "package": "H.6"
+  },
+  {
+    "id": "AH-CFC-2",
+    "check": "T-TOOL-7 redirects descriptor 4 on a real command and tests forged stdout in harness-binary/tests/sandbox.rs. Malformed records are checked in harness-sandbox/src/cfc.rs.",
+    "package": "H.6",
+    "part": "The result descriptor is absent while stdout holds a forged record."
+  },
+  {
+    "id": "AH-CONT-5",
+    "check": "T-TOOL-15 checks the work root under a mount with a real command and a file call in harness-binary/tests/sandbox.rs.",
+    "package": "H.6"
+  },
+  {
+    "id": "AH-DEL-2",
+    "check": "T-RUN-15 checks the capabilities of the binary, the parent and a child in harness-binary/tests/sandbox.rs and tests/commands.rs.",
+    "package": "H.6",
+    "part": "The sandbox tools and host powers of a child profile."
+  },
+  {
+    "id": "AH-INT-5",
+    "check": "T-RUN-2 and T-AGENT-15 close a session while its command and child are running in harness-binary/tests/sandbox.rs.",
+    "package": "H.6",
+    "part": "A session close stops the container before returning."
+  },
+  {
+    "id": "AH-LIFE-3",
+    "check": "T-RUN-2 and T-AGENT-15 close a session while its command and child are running in harness-binary/tests/sandbox.rs.",
+    "package": "H.6",
+    "part": "Canceling a command that started a child process."
+  },
+  {
+    "id": "RUN-2",
+    "check": "T-RUN-15 checks the capabilities of the binary, the parent and a child in harness-binary/tests/sandbox.rs and tests/commands.rs.",
+    "package": "H.6"
+  },
+  {
+    "id": "TOOL-23",
+    "check": "T-TOOL-7 redirects descriptor 4 on a real command and tests forged stdout in harness-binary/tests/sandbox.rs. Malformed records are checked in harness-sandbox/src/cfc.rs.",
+    "package": "H.6",
+    "part": "Missing or malformed evidence."
+  },
+  {
+    "id": "TOOL-25",
+    "check": "T-RUN-2 and T-AGENT-15 close a session while its command and child are running in harness-binary/tests/sandbox.rs.",
+    "package": "H.6",
+    "part": "Canceling an active container and its child."
+  },
+  {
+    "id": "AH-CONT-4",
+    "part": "Constrained forwarding to one loopback port on Linux and refusal of constrained forwarding on macOS.",
+    "check": "T-TOOL-15 in harness-binary/tests/sandbox.rs.",
+    "package": "H.6"
   }
 ]
