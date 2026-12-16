@@ -26,6 +26,7 @@ pub(super) struct Projection {
     pub head: (u64, u64),
     position: Option<commonfabric_core_kernel::MemoPosition>,
     plan: Option<PlanHash>,
+    integrity_facts: Vec<Atom>,
     time: u64,
 }
 
@@ -306,33 +307,34 @@ impl Worlds {
         let head = (root.positions().generation, root.positions().batch);
         // Mark the entry invalid until all fallible updates have succeeded.
         let position = entry.position.take();
-        let rebuild = entry.head != head
+        let mut rebuild = entry.head != head
             || entry.loaded != loaded
             || entry.plan != Some(verified.hash())
             || entry.time > policy.time
+            // Resolved integrity floors capture both the clock and the facts
+            // of a session. Two sessions can share a principal and position.
+            || (!entry.world.integrity.is_empty()
+                && (entry.time != policy.time || entry.integrity_facts != policy.access.facts))
             || position != Some(policy.position)
             || entry.expiry.is_some_and(|t| t < policy.time as i64);
         if rebuild {
-            *entry = Projection::default();
-            entry.dictionary.advance_positions(policy.position)?;
-            entry.head = head;
+            entry.dirty.clear();
             entry.dirty.extend(
                 self.touched
                     .iter()
                     .filter(|(r, _)| r.lineage == plan.header.lineage),
             );
-            entry.loaded = loaded;
         }
         let mut changed = Vec::new();
         for &(k, id) in &entry.dirty {
-            if !entry.loaded.contains(&k.relation) {
+            if !loaded.contains(&k.relation) {
                 continue;
             }
             let row_key = RowKey {
                 relation: k.relation,
                 id: Id::from_bytes(id),
             };
-            entry.references.remove(&id);
+            let was_visible = entry.references.remove(&id).is_some();
             entry.world.rows.remove(&row_key);
             entry.world.row_order.remove(&row_key);
             entry.world.partitions.remove(&row_key);
@@ -346,13 +348,29 @@ impl Worlds {
                 let source = root.relation(k).ok_or("Missing loaded relation")?;
                 source.slot(&id).and_then(|slot| source.row(slot))
             };
-            if let Some(row) = current
-                && visible(plan, k.relation, &row, p)
+            let current = current.filter(|row| visible(plan, k.relation, row, p));
+            // Other rows can still refer to a disappearing target. A replaced
+            // row can also be the last user of a class checked by check_local.
+            // Rehydrate when a row-level update cannot retire that state.
+            if was_visible
+                && (current.is_none()
+                    || entry.classes.keys().any(|&class| class != 0)
+                    || entry.expired.contains(&k.relation))
             {
+                rebuild = true;
+            }
+            if let Some(row) = current {
                 changed.push(confirmed_row(k.relation, row));
             }
         }
         if rebuild {
+            *entry = Projection {
+                loaded,
+                head,
+                dirty: std::mem::take(&mut entry.dirty),
+                ..Default::default()
+            };
+            entry.dictionary.advance_positions(policy.position)?;
             entry.load(plan, policy, labels, root, p, changed)?;
         } else {
             entry.register(&changed)?;
@@ -371,6 +389,9 @@ impl Projection {
         self.dirty.clear();
         self.position = Some(policy.position);
         self.plan = Some(hash);
+        if !self.world.integrity.is_empty() {
+            self.integrity_facts.clone_from(&policy.access.facts);
+        }
         self.time = policy.time;
     }
 
@@ -503,6 +524,286 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Worlds {
+        pub(crate) fn mark_projection(&mut self) -> Option<bool> {
+            let projection = self.entries.values_mut().next()?;
+            Some(
+                projection
+                    .classes
+                    .insert(42, projection.dictionary.public())
+                    .is_some(),
+            )
+        }
+
+        /// Returns whether the projection retained its class table and how
+        /// many rows it exposes at this head, time and plan.
+        pub(crate) fn probe_projection(
+            &mut self,
+            batch: u64,
+            time: u64,
+            changed: bool,
+        ) -> HostResult<(bool, usize)> {
+            let labels = LabelStore::default();
+            let policy = BrowserPolicy {
+                time,
+                position: labels.position(),
+                ..Default::default()
+            };
+            let mut source = fixture::fixture();
+            if changed {
+                source.constants[0] = Constant::Value {
+                    ty: fixture::INT,
+                    value: Literal::Int { value: 99 },
+                };
+            }
+            let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+            let positions = image::Positions {
+                batch,
+                ..Default::default()
+            };
+            let mut image = MemoryImage::new(positions.clone());
+            let mut row = fixture::confirmed(1, 1).row;
+            row.expiry = Some(10);
+            let columns = client::storage_columns(&source, fixture::REL).unwrap();
+            let relation =
+                image
+                    .accounting()
+                    .build_relation(key(&source, fixture::REL), &columns, [row])?;
+            image.install_relation(relation, &positions, &[])?;
+            let projection = self.project(
+                &plan,
+                PrincipalId([9; 32]),
+                &policy,
+                &labels,
+                image.sequenced(),
+                None,
+            )?;
+            let reused = projection
+                .classes
+                .insert(42, projection.dictionary.public())
+                .is_some();
+            Ok((reused, projection.world.rows.len()))
+        }
+    }
+
+    #[test]
+    fn cached_integrity_clearances_follow_the_current_session_facts_and_time() -> HostResult<()> {
+        let mut source = fixture::fixture();
+        let id = PolicyId(1);
+        let integrity = IntegrityExpr::Atom {
+            atom: PolicyAtom {
+                kind: atom_kind::AUTHORED_BY,
+                parameters: vec![AtomParameter::Context {
+                    value: ContextValue::Principal,
+                }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            },
+        };
+        let labels = LabelStore::default();
+        let mut policy = BrowserPolicy {
+            position: labels.position(),
+            floors: [(id, integrity_floor(&integrity, "reader")?)].into(),
+            ..Default::default()
+        };
+        source.policies.insert(
+            id,
+            PolicyDef {
+                confidentiality: Confidentiality {
+                    clauses: Default::default(),
+                },
+                integrity,
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: None,
+            },
+        );
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let image = MemoryImage::new(Default::default());
+        let fact = Atom::User("reader".into());
+        let label = FactoredLabel::new(
+            Label {
+                confidentiality: vec![vec![fact.clone()], vec![Atom::Expires(10)]],
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: "reader".into(),
+                    message_id: None,
+                }],
+            },
+            vec![],
+        )?;
+        let mut worlds = Worlds::default();
+        for (time, granted, expected) in [
+            (10, true, true),
+            (10, false, false),
+            (10, true, true),
+            (11, true, false),
+        ] {
+            policy.time = time;
+            policy.access.facts = granted.then(|| fact.clone()).into_iter().collect();
+            let read = |cache: &mut Worlds| -> HostResult<bool> {
+                let projection = cache.project(
+                    &plan,
+                    PrincipalId([9; 32]),
+                    &policy,
+                    &labels,
+                    image.sequenced(),
+                    None,
+                )?;
+                Ok(projection.world.integrity[&id].allows(&label))
+            };
+            assert_eq!(read(&mut Worlds::default())?, expected);
+            assert_eq!(read(&mut worlds)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_contiguous_relabel_drops_old_classes_and_a_grant_change_rebuilds() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let private = labels.write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                ..Default::default()
+            })
+        })?;
+        let mut policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let mut worlds = Worlds::default();
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let relation = key(&source, fixture::REL);
+        let columns = client::storage_columns(&source, fixture::REL).unwrap();
+        let mut row = Row {
+            id: [1; 32],
+            partition: 0,
+            owner: [0; 32],
+            issuer: None,
+            labels: Default::default(),
+            expiry: None,
+            version: 1,
+            occurrence: None,
+            fields: [(fixture::KEY.0, Stored::Int(7))].into(),
+            field_labels: Default::default(),
+            reference_labels: Default::default(),
+            visibility: Default::default(),
+        };
+        row.labels.existence = private;
+        for batch in [1, 2, 2] {
+            let head = image::Positions {
+                batch,
+                ..Default::default()
+            };
+            let mut image = MemoryImage::new(head.clone());
+            let data =
+                image
+                    .accounting()
+                    .build_relation(relation, &columns, [row.clone().into()])?;
+            image.install_relation(data, &head, &[])?;
+            let projection = worlds.project(
+                &plan,
+                PrincipalId([9; 32]),
+                &policy,
+                &labels,
+                image.sequenced(),
+                None,
+            )?;
+            assert_eq!(projection.world.rows.len(), 1);
+            assert_eq!(projection.classes.contains_key(&private), batch == 1);
+            if batch == 1 {
+                row.version += 1;
+                row.labels.existence = 0;
+                let mut event = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                event.upserts.push((relation, row.clone()));
+                worlds.observe(&event);
+                worlds.committed(0, 2);
+            } else {
+                assert!(
+                    projection
+                        .classes
+                        .insert(private, projection.dictionary.public())
+                        .is_none()
+                );
+                policy.position.grants += 1;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_a_referenced_row_refuses_the_same_reads_as_cold_hydration() -> HostResult<()> {
+        let mut source = fixture::fixture();
+        let links = RelationId(1);
+        let mut relation = source.relations[&fixture::REL].clone();
+        relation.row_type = TypeId(source.types.len() as u32);
+        let reference = fixture::field(fixture::REF);
+        relation.fields.get_mut(&fixture::KEY).unwrap().ty = reference.clone();
+        source.types.push(TypeDef::Row {
+            fields: [(fixture::KEY, reference)].into(),
+        });
+        source.relations.insert(links, relation);
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let labels = LabelStore::default();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let mut cache = Worlds::default();
+        for batch in [1, 2] {
+            let head = image::Positions {
+                batch,
+                ..Default::default()
+            };
+            let mut image = MemoryImage::new(head.clone());
+            let target = fixture::confirmed(1, 1).row;
+            let link = image::Row {
+                id: [2; 32],
+                fields: [(fixture::KEY.0, Stored::Ref(target.id))].into(),
+                ..Default::default()
+            };
+            if batch == 2 {
+                let mut event = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                event.deletes.push((key(&source, fixture::REL), target.id));
+                cache.observe(&event);
+                cache.committed(0, batch);
+            }
+            for (r, row) in [
+                (fixture::REL, (batch == 1).then_some(target)),
+                (links, Some(link)),
+            ] {
+                let columns = client::storage_columns(&source, r).unwrap();
+                let data = image
+                    .accounting()
+                    .build_relation(key(&source, r), &columns, row)?;
+                image.install_relation(data, &head, &[])?;
+            }
+            let read = |worlds: &mut Worlds| {
+                worlds
+                    .project(
+                        &plan,
+                        PrincipalId([9; 32]),
+                        &policy,
+                        &labels,
+                        image.sequenced(),
+                        None,
+                    )
+                    .map(|p| p.world.rows.len())
+            };
+            let cold = read(&mut Worlds::default());
+            if batch == 1 {
+                assert_eq!(cold?, 2);
+                assert_eq!(read(&mut cache)?, 2);
+            } else {
+                assert!(cold.is_err());
+                assert!(read(&mut cache).is_err());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn projection_resolves_forward_references_only_to_visible_rows_across_ranges() {

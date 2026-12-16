@@ -9,7 +9,7 @@ use crate::{
     HostResult,
     exec_core::{ExecSpaceCore, Worlds, install},
     http::PlanAssets,
-    protocol::{ClientMessage, with_generation},
+    protocol::{ClientMessage, ServerMessage, with_generation},
     queue::{Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
@@ -44,12 +44,92 @@ struct Client {
     presence_position: Option<commonfabric_core_kernel::MemoPosition>,
 }
 
+// A projection contains Rc values. Keep it on one worker even when the
+// next directory turn arrives on a different thread. The space turn bounds
+// each engine to one outstanding job and stays held through publication.
+type Job = Box<dyn FnOnce(&mut BTreeMap<SpaceId, Worlds>) + Send>;
+type Worker = std::sync::mpsc::Sender<Job>;
+
+pub(super) struct WorldPool {
+    limit: usize,
+    workers: std::sync::Mutex<std::collections::VecDeque<Worker>>,
+}
+
+impl WorldPool {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            workers: Default::default(),
+        }
+    }
+
+    fn attach(&self, id: SpaceId) -> HostResult<Arc<EngineWorlds>> {
+        let mut workers = self.workers.lock().expect("engine workers");
+        let worker = if workers.len() < self.limit {
+            let (send, jobs) = std::sync::mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("row-engine".into())
+                .spawn(move || {
+                    let mut spaces = BTreeMap::new();
+                    for job in jobs {
+                        job(&mut spaces);
+                    }
+                })?;
+            send
+        } else {
+            workers.pop_front().expect("positive worker count")
+        };
+        workers.push_back(worker.clone());
+        Ok(Arc::new(EngineWorlds { id, worker }))
+    }
+}
+
+struct EngineWorlds {
+    id: SpaceId,
+    worker: Worker,
+}
+
+impl EngineWorlds {
+    fn run<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(&mut Worlds) -> HostResult<T> + Send + 'static,
+    ) -> HostResult<T> {
+        let id = self.id;
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let (send, reply) = std::sync::mpsc::sync_channel(1);
+        self.worker
+            .send(Box::new(move |spaces| {
+                let _guard = runtime.as_ref().map(|handle| handle.enter());
+                let worlds = spaces.entry(id).or_default();
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(worlds)));
+                let _ = send.send(result);
+            }))
+            .map_err(|_| "Engine worker stopped")?;
+        match reply.recv()? {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+}
+
+impl Drop for EngineWorlds {
+    fn drop(&mut self) {
+        // Retirement and reattachment are ordered by the same space turn.
+        let id = self.id;
+        let _ = self.worker.send(Box::new(move |spaces| {
+            spaces.remove(&id);
+        }));
+    }
+}
+
 pub(super) struct Engine {
     id: SpaceId,
     root: commonfabric_core_store::instances::Instance,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
     core: ExecSpaceCore,
+    worlds: Arc<EngineWorlds>,
     members: Option<super::application::Members>,
     paused: Option<Paused>,
 }
@@ -337,6 +417,13 @@ impl Live {
                 root,
                 queue,
                 core,
+                worlds: self
+                    .application
+                    .directory
+                    .upgrade()
+                    .ok_or("Directory stopped")?
+                    .worlds
+                    .attach(id)?,
                 members,
                 paused: Some(paused),
                 clients: BTreeMap::new(),
@@ -406,7 +493,7 @@ impl Live {
             engine.clients[&peer.id].session.expect_reply();
         }
         queue.request(engine.clients[&peer.id].session.clone(), message, size)?;
-        self.core = Self::pump(engine, store, policy, self.generation)?;
+        self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
         if writing {
             self.publish_response(*root.id.as_bytes())?;
         }
@@ -428,28 +515,55 @@ impl Live {
                 }
             }
             let store = self.core.into_store()?;
-            self.core = Self::pump(engine, store, policy, self.generation)?;
+            self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
         }
         self.publish_home(home)?;
         Ok(self)
     }
 
     fn pump(
-        engine: &mut Engine,
+        slot: &mut Option<Engine>,
         store: commonfabric_core_store::binding::Store,
         policy: &CreationPolicy,
         generation: u64,
     ) -> HostResult<SpaceInstance> {
-        let queue = &engine.queue;
-        let mut running = engine.paused.take().unwrap().resume(store);
+        let engine = slot.take().expect("active engine");
+        let (engine, store) = engine.pump(store, generation)?;
+        *slot = Some(engine);
+        let mut core = SpaceInstance::open(store, policy.sender_role)?;
+        policy.configure(&mut core);
+        Ok(core)
+    }
+}
+
+impl Engine {
+    fn pump(
+        mut self,
+        store: commonfabric_core_store::binding::Store,
+        generation: u64,
+    ) -> HostResult<(Self, commonfabric_core_store::binding::Store)> {
+        self.worlds.clone().run(move |worlds| {
+            let store = self.drain(store, worlds, generation)?;
+            Ok((self, store))
+        })
+    }
+
+    fn drain(
+        &mut self,
+        store: commonfabric_core_store::binding::Store,
+        worlds: &mut Worlds,
+        generation: u64,
+    ) -> HostResult<commonfabric_core_store::binding::Store> {
+        let queue = &self.queue;
+        let mut running = self.paused.take().unwrap().resume(store);
         loop {
             while let Some(step) = queue.take_step() {
-                let source = engine
+                let source = self
                     .members
                     .as_ref()
                     .map(|m| m.source(running.store()))
                     .transpose()?;
-                let run = || running.step(queue, &mut engine.core, &mut Worlds::default(), step);
+                let run = || running.step(queue, &mut self.core, worlds, step);
                 if let Some(source) = source {
                     commonfabric_core_exec::client::member::with_source(source, run)?;
                 } else {
@@ -457,7 +571,7 @@ impl Live {
                 }
             }
             let mut resync = false;
-            for client in engine.clients.values_mut() {
+            for client in self.clients.values_mut() {
                 let Some(peer) = client.peer.upgrade() else {
                     continue;
                 };
@@ -466,31 +580,31 @@ impl Live {
                     continue;
                 }
                 if let Some(relay) = peer.presence.get()
-                    && let Some(reads) = engine.core.presence_updates(
+                    && let Some(reads) = self.core.presence_updates(
                         client.session.acting,
-                        engine.id,
+                        self.id,
                         peer.verified.cap(),
                         running.policy_position(),
                         &mut client.presence_position,
                     )
                 {
-                    relay.replace(peer.id, engine.id, reads);
+                    relay.replace(peer.id, self.id, reads);
                 }
                 while let Ok(wake) = client.output.try_recv() {
                     if let Some(bytes) = client.session.next_write(Some(wake)) {
-                        if let Ok(message) = crate::protocol::ServerMessage::decode(&bytes) {
-                            peer.ids.lock().unwrap().delivery(engine.id, &message);
+                        let message = ServerMessage::decode(&bytes);
+                        if let Ok(message) = &message {
+                            peer.ids.lock().unwrap().delivery(self.id, message);
                         }
-                        if matches!(
-                            crate::protocol::ServerMessage::decode(&bytes),
-                            Ok(crate::protocol::ServerMessage::Refusal(_))
-                        ) || matches!(
-                            bytes.get(5),
-                            Some(
-                                &commonfabric_core_abi::collaborative::TEXT
-                                    | &commonfabric_core_abi::collaborative::PRESENCE
+                        if matches!(message, Ok(ServerMessage::Refusal(_)))
+                            || matches!(
+                                bytes.get(5),
+                                Some(
+                                    &commonfabric_core_abi::collaborative::TEXT
+                                        | &commonfabric_core_abi::collaborative::PRESENCE
+                                )
                             )
-                        ) {
+                        {
                             peer.send(bytes);
                         } else {
                             peer.send(with_generation(bytes, generation)?);
@@ -507,10 +621,8 @@ impl Live {
             }
         }
         let (store, paused) = running.pause()?;
-        engine.paused = Some(paused);
-        let mut core = SpaceInstance::open(store, policy.sender_role)?;
-        policy.configure(&mut core);
-        Ok(core)
+        self.paused = Some(paused);
+        Ok(store)
     }
 }
 
@@ -541,7 +653,7 @@ impl Live {
         }
         let (store, paused) = running.pause()?;
         engine.paused = Some(paused);
-        self.core = Self::pump(engine, store, policy, self.generation)?;
+        self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
         Ok(self)
     }
 
@@ -551,7 +663,12 @@ impl Live {
         {
             engine.core.authorities().remove(&client.session.acting.id);
             engine.queue.disconnect(&client.session);
-            self.core = Self::pump(engine, self.core.into_store()?, policy, self.generation)?;
+            self.core = Self::pump(
+                &mut self.engine,
+                self.core.into_store()?,
+                policy,
+                self.generation,
+            )?;
         }
         Ok(self)
     }
@@ -603,4 +720,105 @@ impl Peer {
             });
         }
     }
+}
+
+#[test]
+fn engine_worlds_survive_turns_and_retire_with_the_engine() -> HostResult<()> {
+    let pool = WorldPool::new(1);
+    let engine = pool.attach([1; 32])?;
+    let other = pool.attach([2; 32])?;
+    let project = |batch, time, changed| {
+        move |worlds: &mut Worlds| worlds.probe_projection(batch, time, changed)
+    };
+    assert_eq!(engine.run(project(1, 9, false))?, (false, 1));
+    assert_eq!(other.run(project(1, 9, false))?, (false, 1));
+    assert_eq!(engine.run(project(1, 10, false))?, (true, 1));
+    assert_eq!(engine.run(project(1, 11, false))?, (false, 0));
+    assert_eq!(engine.run(project(1, 9, false))?, (false, 1));
+    assert_eq!(engine.run(project(2, 9, false))?, (false, 1));
+    assert_eq!(engine.run(project(2, 9, true))?, (false, 1));
+    drop(engine);
+    let reopened = pool.attach([1; 32])?;
+    assert_eq!(reopened.run(project(2, 9, true))?, (false, 1));
+    Ok(())
+}
+
+#[test]
+fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
+    use crate::{
+        exec_core::fixture::*,
+        protocol::{SubscribeMessage, ViewWindow},
+    };
+    use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_ir::plan::{encode_executable, executable_hash};
+    use commonfabric_core_store::{binding::Store, instances::Instance, members::Role};
+
+    let dir = tempfile::tempdir()?;
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let hash = executable_hash(&plan).unwrap();
+    std::fs::write(
+        dir.path()
+            .join(format!("{}.plan", crate::auth::hex(&hash.0))),
+        encode_executable(&plan).unwrap(),
+    )?;
+    let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[])?);
+    let principal = PrincipalId(SigningKey::from_seed(&[1; 32]).did().to_bytes());
+    let seed =
+        serde_json::from_value(serde_json::json!({"rows":[{"relation":0,"fields":{"0":42}}]}))?;
+    let mut core = ExecSpaceCore::new(plans, vec![principal], seed);
+    core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+    let config = SpaceConfig {
+        id: vec![1; 32],
+        database: dir.path().join("db"),
+        limits: Default::default(),
+    };
+    let queue = config.queue(true)?;
+    let mut store = Store::open(&config.database)?;
+    store.set_member(Subject::Principal(principal), Some(Role::Owner))?;
+    let running = Running::from_store(store, &config, &mut core, &queue, None)?;
+    let (mut store, paused) = running.pause()?;
+    let lineage = plan.header.lineage;
+    let id = store.configured_instance(lineage)?;
+    let pool = WorldPool::new(1);
+    let mut engine = Engine {
+        id: [1; 32],
+        root: Instance {
+            id,
+            plan: hash,
+            owner: None,
+            lineage,
+        },
+        queue: queue.clone(),
+        clients: Default::default(),
+        core,
+        worlds: pool.attach([1; 32])?,
+        members: None,
+        paused: Some(paused),
+    };
+    let (session, _output) = queue.connect(principal, principal).unwrap();
+    for sub_id in [1, 2] {
+        let request = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id,
+            request_id: 1,
+            space: config.id.clone(),
+            instance: id.as_bytes().to_vec(),
+            view: VIEW.0,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        });
+        queue.request(session.clone(), request, 1)?;
+        (engine, store) = engine.pump(store, 1)?;
+        assert_eq!(
+            engine.worlds.run(|worlds| Ok(worlds.mark_projection()))?,
+            Some(sub_id == 2)
+        );
+    }
+    Ok(())
 }

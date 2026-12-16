@@ -2855,6 +2855,71 @@ fn retiring_the_newest_grant_or_policy_never_reopens_a_sibling() {
 }
 
 #[test]
+fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
+    use commonfabric_core_ir::identity::Id;
+    let mut first = baseline(&fixture());
+    let expires = |end| Label {
+        confidentiality: vec![vec![Atom::Expires(end)]],
+        ..Default::default()
+    };
+    let id = Id::from_bytes([1; 32]);
+    let edits = vec![
+        views::Edit::Existence(expires(2)),
+        views::Edit::Update {
+            support: None,
+            id,
+            label: Some(expires(3)),
+            fields: [(
+                0,
+                Some(views::Field {
+                    wrapped: false,
+                    value: None,
+                    labels: vec![Label::default(), expires(4)],
+                    references: Default::default(),
+                }),
+            )]
+            .into(),
+        },
+    ];
+    first.policy.mounts = Some(vec![views::Mount {
+        parent: 0,
+        template: TemplateId(0),
+        row: id,
+        slot: 0,
+        instance: id,
+        plan: first.subscription.plan,
+        view: first.subscription.view,
+        changes: [((first.subscription.view, 0), edits)].into(),
+    }]);
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    assert_eq!(core.next_deadline(1000.), Some(3));
+    assert_eq!(core.next_deadline(3000.), Some(4));
+    assert_eq!(core.next_deadline(4000.), Some(5));
+    assert_eq!(core.next_deadline(5000.), None);
+
+    core.frame(Frame {
+        sequence: 2,
+        plans: vec![],
+        settlements: vec![],
+        deltas: vec![ConfirmedDelta {
+            window: None,
+            policy: Some(BrowserPolicy {
+                mounts: Some(vec![]),
+                ..Default::default()
+            }),
+            request_id: None,
+            subscription: 1,
+            space_position: 2,
+            user_position: None,
+            edits: vec![],
+        }],
+    })
+    .unwrap();
+    assert_eq!(core.next_deadline(1000.), None);
+}
+
+#[test]
 fn label_expiry_schedules_a_repaint_without_a_row_deadline_or_write() {
     for field in [false, true] {
         let mut first = baseline(&fixture());

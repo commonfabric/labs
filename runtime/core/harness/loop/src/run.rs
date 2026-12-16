@@ -1170,27 +1170,30 @@ impl Run {
         let sent = self.attend(self.live.gateway.send(request, &parts)).await;
         let arrived = parts.arrived.load(std::sync::atomic::Ordering::Acquire);
         let unreported = || usage::unreported(&self.live.profile().model.model);
-        match sent {
+        let (stop, usage) = match sent {
             Ok(Ok(mut response)) => {
                 response.usage.get_or_insert_with(unreported);
-                Ok(Ok(response))
+                return Ok(Ok(response));
             }
-            Ok(Err(mut failed)) => {
+            // The adapter can observe cancellation during its poll, after
+            // attend checked the same signal. Its error ends the wait just
+            // like the signal, without recording a failed model attempt.
+            Ok(Err(mut failed)) if !self.flight.canceled.is_canceled() => {
                 if arrived {
                     failed.usage.get_or_insert_with(|| Box::new(unreported()));
                 }
-                Ok(Err(failed))
+                return Ok(Err(failed));
             }
-            Err(stop) => {
-                if arrived {
-                    let record = self.usage_of(attempt, unreported(), None);
-                    self.push(record, None);
-                    // The run ends now, and takes the record with it.
-                    self.last_attempt = std::mem::take(&mut self.pending);
-                }
-                Err(stop)
-            }
+            Ok(Err(failure)) => (Stop::Cancel, failure.usage),
+            Err(stop) => (stop, None),
+        };
+        if arrived || usage.is_some() {
+            let record = self.usage_of(attempt, usage.map_or_else(unreported, |u| *u), None);
+            self.push(record, None);
+            // The run ends now, and takes the record with it.
+            self.last_attempt = std::mem::take(&mut self.pending);
         }
+        Err(stop)
     }
 
     /// Replaces the context with a summary of it, as an event. A

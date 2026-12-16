@@ -1217,11 +1217,11 @@ impl Drop for LookupPool {
 }
 
 fn lookup_pool() -> HostResult<LookupPool> {
-    const WORKERS: usize = 8;
-    let (send, receive) = tokio::sync::mpsc::channel::<Lookup>(WORKERS);
+    let count = crate::launch::directory_workers()?;
+    let (send, receive) = tokio::sync::mpsc::channel::<Lookup>(count.saturating_mul(4).max(32));
     let receive = Arc::new(Mutex::new(receive));
-    let mut workers = Vec::with_capacity(WORKERS);
-    for _ in 0..WORKERS {
+    let mut workers = Vec::with_capacity(count);
+    for _ in 0..count {
         let queue = receive.clone();
         let runtime = tokio::runtime::Handle::current();
         workers.push(
@@ -1241,6 +1241,43 @@ fn lookup_pool() -> HostResult<LookupPool> {
         send: Some(send),
         workers,
     })
+}
+
+#[tokio::test]
+async fn lookup_pool_respects_directory_workers() {
+    // Each child gets its own environment without racing other server tests.
+    const CASE: &str = "CF_TEST_LOOKUP_WORKERS";
+    if let Ok(value) = std::env::var(CASE) {
+        let pool = lookup_pool();
+        if let Ok(count @ 1..=128) = value.parse::<usize>() {
+            let pool = pool.unwrap();
+            assert_eq!(pool.workers.len(), count);
+            assert_eq!(
+                pool.send.as_ref().unwrap().max_capacity(),
+                (count * 4).max(32)
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let directory =
+                crate::directory::Directory::open(dir.path(), Default::default()).unwrap();
+            assert_eq!(directory.delivery_permits(), count);
+        } else {
+            assert!(pool.is_err());
+        }
+        return;
+    }
+    for value in ["64", "2", "0", "129", "invalid"] {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "http::lookup_pool_respects_directory_workers"])
+            .env("CF_DIRECTORY_WORKERS", value)
+            .env(CASE, value)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && output.contains("1 passed"),
+            "{value}: {output}"
+        );
+    }
 }
 
 impl HttpState {

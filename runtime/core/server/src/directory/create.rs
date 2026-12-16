@@ -404,6 +404,11 @@ pub struct Directory {
 }
 
 impl Directory {
+    #[cfg(test)]
+    pub(crate) fn delivery_permits(&self) -> usize {
+        self.shared.deliveries.available_permits()
+    }
+
     pub(crate) async fn shutdown(&self) {
         self.shared.stop.cancel();
         self.shared.tasks.close();
@@ -438,6 +443,7 @@ pub(crate) struct Shared {
     effects: Registries,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) tasks: tokio_util::task::TaskTracker,
+    pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
     pub(super) root: PathBuf,
@@ -513,6 +519,7 @@ impl Directory {
     }
 
     fn open_with(path: &Path, policy: CreationPolicy, effects: Registries) -> HostResult<Self> {
+        let workers = crate::launch::directory_workers()?;
         let mut policy = policy;
         policy.reviewed_actions.extend(super::system::decisions());
         let canonical_hash = |s: &str| decode_hex::<32>(s).is_some_and(|hash| hex(&hash) == s);
@@ -589,7 +596,8 @@ impl Directory {
             effects,
             stop: Default::default(),
             tasks: tokio_util::task::TaskTracker::new(),
-            deliveries: Arc::new(tokio::sync::Semaphore::new(8)),
+            worlds: super::engine::WorldPool::new(workers),
+            deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             worker_timers: Default::default(),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,

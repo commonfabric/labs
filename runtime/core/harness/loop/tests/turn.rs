@@ -1015,6 +1015,47 @@ async fn agent_53_an_output_too_large_for_an_events_row_is_whole_in_a_file() {
 }
 
 #[tokio::test]
+async fn cancellation_during_the_gateway_poll_records_no_failed_attempt() {
+    // The loop has polled cancellation. The gateway sees it in the same poll
+    // and returns its cancellation error before the loop can select again.
+    let world = World::new(profile(), vec![]);
+    world.script.push([Reply::Hang]);
+    let session = world.open("one").await;
+    let accepted = Messages::default();
+    *world.script.on_request.lock().unwrap() = Some(Box::new({
+        let harness = world.harness.clone();
+        let session = session.clone();
+        let accepted = accepted.clone();
+        move |_| {
+            let (harness, session) = (harness.clone(), session.clone());
+            accepted
+                .lock()
+                .unwrap()
+                .push(arrive(async move { harness.cancel(&session).await }));
+        }
+    }));
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+    assert_eq!(answers(&accepted).await, [Ok(())]);
+    assert_eq!(report.outcome, RunOutcome::Cancelled);
+    let kinds: Vec<_> = world
+        .events(&session)
+        .iter()
+        .map(|event| event.body.kind())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            EventKind::SessionOpened,
+            EventKind::TurnStarted,
+            EventKind::CancelRequested,
+            EventKind::RunCancelled
+        ]
+    );
+}
+
+#[tokio::test]
 async fn t_agent_15_canceling_during_a_model_request_records_cancelled_once() {
     let world = World::new(profile(), vec![]);
     world.script.push([Reply::Hang]);

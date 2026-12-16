@@ -60,13 +60,30 @@ builds.
 
 **1. Per-request server work log (`CF_WORK_LOG`).** Documented in
 `runtime/core/server/README.md` and implemented in
-`runtime/core/server/src/directory/work.rs`. Point `CF_WORK_LOG` at a JSONL file
-when starting `cf serve`. Every space request (`subscribe`, `window`, `event`,
-`other`) logs wall time in `micros` (including space wake), reader counters
-(`rows_read`, `rows_decoded`, `pages_read`), and writer counters (`rows_read`,
-`pages_read`, `bytes_read`, `bytes_written`, `syncs`, `transactions`). This
-single log immediately separates CPU time, storage scan size, and fsync count
-without recompiling.
+`runtime/core/server/src/directory/work.rs`. From the checkout root, for a
+deployment initialized in `.cf/dev` and assets built by `deno task row-assets`,
+run
+
+```sh
+CF_WORK_LOG=/tmp/work.jsonl bin/cf serve .cf/dev --assets runtime/core/target/row-assets
+```
+
+`bin/cf dev` handles local setup and interactive diagnosis. The checkout
+launcher builds a debug binary. For comparable timings use the release
+`commonfabric-row-server` with the deployment's `server.json` (see below).
+
+Each line names the request (`subscribe`, `window`, `event`, `other`), reader
+work (`rows_read`, `rows_decoded`, `pages_read`) and `writer` work (`rows_read`,
+`pages_read`, `bytes_read`, `bytes_written`, `syncs`, `transactions`). Wall time
+in `micros` starts with the space `Turn` already held and includes wake. Waiting
+for the space mutex and queueing in `lookup_pool` both precede it
+(`runtime/core/server/src/session/socket.rs`). Compare wire latency against
+`micros` at fixed RTT and payload size as concurrency rises. A growing gap
+exposes queueing alongside transport and client overhead. Compare one hot space
+with many independent spaces to distinguish the mutex from the pool. For engine
+requests, the wait for the space's assigned `row-engine` worker falls inside
+`micros`. Profile those threads separately from the `row-directory` workers
+sampled by `load.py`.
 
 **2. Load-narrowing soundness check (`CF_CHECK_LOADS`).** Implemented in
 `runtime/core/server/src/directory/application/read.rs` and
@@ -85,8 +102,19 @@ server, store, search, and executor scaling without browser variance
   (`commonfabric-core-floors`, `runtime/core/floors/browser.mjs`) and
   `runtime/core/results.py` (`--check-targets`) establish raw SQLite, Wasm, and
   DOM lower bounds.
-- **Document control / Gate A**: `runtime/core/workloads/document_control/`
-  (`gate-a` and `gate-a-parked`).
+- **Gate A**: `runtime/core/workloads/document_control/` (`gate-a` and
+  `gate-a-parked`). The release example takes a workload name, including
+  `fabrichat`, `home` and `mixed` (`runtime/core/workloads/fabrichat/`,
+  `runtime/core/workloads/home/`, `runtime/core/workloads/mixed/`). Search and
+  effects are separate test targets. For bulk commit throughput the sequencer
+  measurement is ignored by default.
+
+  ```sh
+  cargo run --locked --release -p commonfabric-core-workloads --example gate-a -- fabrichat
+  cargo test --locked --release -p commonfabric-core-workloads --test search-embeddings --test effects-workload -- --nocapture
+  cargo test --locked --release -p commonfabric-core-store --test sequencer bulk::consecutive -- --ignored --nocapture
+  ```
+
 - **Topics scale & server figures**: `runtime/core/workloads/topics/README.md`
   (`cargo test --release --locked -p commonfabric-core-workloads --test
   topics-figures -- --measure`).
@@ -99,16 +127,44 @@ server, store, search, and executor scaling without browser variance
   `mail-floors`), comparing server timings against a hand-written SQLite floor
   and tracking memory and disk amplification
   (`docs/plans/compiled-row-runtime/large-store-lane.md`).
-- **Multi-user load and worker contention (Linux-only)**:
-  `runtime/core/workloads/load.py`. Drives prebuilt `commonfabric-row-server`
-  and `load_test` (`runtime/core/workloads/src/bin/load_test/`), measuring
-  sustained throughput, latency percentiles, process `VmRSS`/`VmHWM`, open file
-  descriptors, SQLite + WAL sizes, and Linux `/proc/<pid>/task` `row-directory`
-  worker CPU and `wchan` wait samples. Note that `load.py` strips all `CF_*`
-  environment variables before spawning the server, so `CF_WORK_LOG` cannot be
-  passed through it.
-- **Browser Wasm bundle budget**: `runtime/core/check-wasm-size.sh` checks the
-  gzipped Wasm binary against `runtime/core/wasm-size-ceiling.txt`.
+- **Multi-user capacity**: the pinned Watershed `c4-highcpu-32` baseline in
+  `docs/history/development/performance/2026-12-15-watershed-load-test/README.md`
+  budgeted about 120 edits/s across ten-person Shared Note spaces. One hot room
+  has a different limit. Compare offered and in-window throughput, receipt and
+  peer p95, missed deliveries, RSS, file descriptors and WAL size. On Linux,
+  `runtime/core/workloads/load.py` samples `row-directory` CPU and `wchan` with
+  `--sample-workers`. `--replay` repeats cases and sampling from a JSONL file
+  and `--table` summarizes results.
+
+  ```sh
+  ulimit -n 131072
+  cargo build --locked --release --bin commonfabric-row-server --bin load_test
+  python3 workloads/load.py --sample-workers note:600:60:1200:10:256 > sample.jsonl
+  python3 workloads/load.py --replay sample.jsonl > replay.jsonl
+  python3 workloads/load.py --table replay.jsonl
+  ```
+
+  The wrapper clears all `CF_*` variables. To vary `CF_DIRECTORY_WORKERS` or
+  collect `CF_WORK_LOG`, run `runtime/core/workloads/src/bin/load_test/`
+  directly. Use a fresh private directory per run. The fixture holds every test
+  key. For more than 100 spaces set `ulimit -n 131072` in both shells.
+
+  ```sh
+  bin="${CARGO_TARGET_DIR:-target}/release"
+  "$bin/load_test" seed ./case-data note 600 60
+  CF_WORK_LOG=/tmp/work.jsonl "$bin/commonfabric-row-server" ./case-data/server.json
+  # In another shell in runtime/core, set PORT to the printed port.
+  "${CARGO_TARGET_DIR:-target}/release/load_test" run ./case-data/fixture.json "ws://127.0.0.1:${PORT}/ws" 1200 10 256
+  ```
+
+- **Browser startup budget**: `runtime/core/wasm/build-browser.sh` produces the
+  artifact whose exports and gzip size `runtime/core/check-wasm-size.sh` checks
+  against the ABI and `runtime/core/wasm-size-ceiling.txt`.
+
+  ```sh
+  ./wasm/build-browser.sh /tmp/browser.wasm
+  ./check-wasm-size.sh --enforce --browser-abi /tmp/browser.wasm
+  ```
 
 **4. End-to-end wire and browser demo benchmarks
 (`deno task bench-row-demos`).** Entry point:
@@ -124,6 +180,15 @@ with optional 50 ms RTT (`--with-rtt`). Keep `--suite`, `--iterations`,
 `--topics-snapshot`, and `CF_RELEASE_DIR` fixed across comparisons, and pass
 `--no-record` during local experiments so
 `runtime/core/workloads/demo-timings.jsonl` stays untouched.
+
+For server wire latency without Chrome, run
+`deno task bench-row-demos --only server --skip-rust-workloads --no-record`. The
+report records `layers: "server"`. Passing `--layers server` to the CLI fails
+argument validation. `runtime/row-client/scripts/bench-wire.ts` measures
+`sentBytes` for the request and `payloadBytes` for request plus reply.
+`runtime/row-client/scripts/bench-chat.ts` supplies reviewed sends,
+`runtime/row-client/scripts/bench-topics.ts` checks topic results and
+`runtime/row-client/scripts/bench-stress.ts` drives bursts and checks votes.
 
 **5. Native CPU, lock, and syscall profiling.** Profile `cf` or a workload
 binary built with `--release` (enable debug symbols if needed via
@@ -171,17 +236,33 @@ row stack:
   misses those paths, reads scan the whole relation — the tell in `CF_WORK_LOG`
   is `rows_read` growing linearly with table size while `rows_decoded` or the
   returned window stays fixed.
-- **Rebuilding state or re-scanning on every turn/viewer.** Dropping transient
-  worlds between turns (`runtime/core/server/src/directory/engine.rs`), running
-  full relation scans per subscriber on write fan-out, or evaluating an entire
-  room template to check a single disclosed slot turns a single write into
-  `O(viewers * rows)` work.
-- **Directory worker starvation under I/O wait.** Blocking synchronous SQLite
-  syncs on `lookup_pool()` in `runtime/core/server/src/http.rs` (currently a
-  fixed pool of 8 `row-directory` workers; `CF_DIRECTORY_WORKERS` in
-  `runtime/core/server/src/launch.rs` is parsed but not yet wired) starves
-  unrelated spaces; inspect `wchan` under concurrency to separate sync wait from
-  CPU saturation.
+- **Browser mount breadth.** In
+  `runtime/core/server/src/directory/application/mod.rs`,
+  `installed.ui.is_some()` bypasses the named load in
+  `runtime/core/server/src/directory/application/reads.rs`. Compare a mounted UI
+  with the same row query before attributing a full scan to the compiler.
+- **Subscriber fan-out.** Under the space's `SpaceMutex`, `Live::release` in
+  `runtime/core/server/src/directory/routing.rs` checks each subscriber.
+  `runtime/core/server/src/directory/application/ui.rs` can call `verify_plan`
+  per release when verified assets are absent. Vary viewers at fixed rows. For
+  engine turns check projection reuse in
+  `runtime/core/server/src/directory/engine.rs` and the invalidation conditions
+  in `runtime/core/server/src/exec_core/world.rs`.
+- **Signed gesture amplification.** Trace the signed JSON and signature byte
+  array from `runtime/row-client/src/trusted/review.ts` through
+  `runtime/core/server/src/directory/gesture.rs`. Compare `sentBytes` with
+  writer bytes and WAL growth per committed gesture, preserving the evidence.
+- **Writes on quiet paths.** Unexpected transactions or syncs on a read, reopen
+  or empty drain warrant checking `LabelStore::write`, `Outbox::open` and
+  `catalog.mark_open` for writes with no state change. Preserve durable recovery
+  marks and verify reopen behavior.
+- **Directory worker starvation.** `lookup_pool` in
+  `runtime/core/server/src/http.rs` and the delivery semaphore in
+  `runtime/core/server/src/directory/create.rs` use the budget from
+  `runtime/core/server/src/launch.rs`. It defaults to available parallelism
+  clamped to 8–32. Set `CF_DIRECTORY_WORKERS` to 1–128 to test whether more
+  workers than CPUs help when synchronous writes block. Check `wchan` and CPU
+  together.
 - **Over-wide text search or unbounded candidate scoring.** Verify text search
   work stays bounded per `docs/specs/compiled-row-runtime/15-search.md` by
   inspecting matched rows and index entries read across store sizes.
@@ -207,12 +288,11 @@ row stack:
   of one arm then all of the other.
 - **State hardware and sync characteristics.** Durable targets in
   `docs/specs/compiled-row-runtime/01-targets-and-measurement.md` ("Reference
-  hardware") assume ~1 ms stable-media syncs; see
-  `docs/development/compiled-row-reference-machine.md` (including
-  `runtime/runner/bench/server-controls/sync-check.ts`) for how developer
-  reference-machine runs are calibrated and reported, and run multi-user
-  capacity benchmarks (`runtime/core/workloads/load.py`) on target Linux server
-  hardware.
+  hardware") assume ~1 ms stable-media syncs. Calibrate native syncs with
+  `cargo run --locked --release -p commonfabric-core-floors` (`F1-sqlite`). See
+  `docs/development/compiled-row-reference-machine.md` for reference runs.
+  `runtime/runner/bench/server-controls/sync-check.ts` covers the Cell runtime.
+  Measure multi-user capacity on target Linux hardware.
 - **Never sleep to stabilize a measurement.** Wait on explicit protocol
   outcomes, frame deliveries, or DOM state
   (`docs/development/waiting-in-tests.md`).

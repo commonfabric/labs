@@ -1844,6 +1844,12 @@ struct Deadlines {
 }
 
 impl Deadlines {
+    fn include_fields<'a>(&mut self, fields: impl Iterator<Item = &'a views::Field>) {
+        for label in fields.flat_map(|field| &field.labels) {
+            self.include(&label.confidentiality);
+        }
+    }
+
     fn include(&mut self, clauses: &[commonfabric_core_kernel::Clause]) {
         for atom in clauses.iter().flatten() {
             if let Atom::Expires(end) = atom
@@ -1889,8 +1895,22 @@ impl BrowserCore {
                 .chain(view.members.values())
             {
                 result.include(&row.label.confidentiality);
-                for label in row.fields.values().flat_map(|field| &field.labels) {
-                    result.include(&label.confidentiality);
+                result.include_fields(row.fields.values());
+            }
+        }
+        // Each mount carries its own child image as edits against an empty
+        // view. Nested slots are entries in the same flat mount table.
+        for mount in policy.mounts.iter().flatten() {
+            for edit in mount.changes.values().flatten() {
+                match edit {
+                    views::Edit::Existence(label) => result.include(&label.confidentiality),
+                    views::Edit::Update { label, fields, .. } => {
+                        if let Some(label) = label {
+                            result.include(&label.confidentiality);
+                        }
+                        result.include_fields(fields.values().flatten());
+                    }
+                    views::Edit::Remove(_) | views::Edit::Place { .. } => {}
                 }
             }
         }
