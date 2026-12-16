@@ -287,7 +287,7 @@ describe("the repository's gate suites", () => {
   });
 
   it("is reached by the inputs the gates that enumerate their own name", async () => {
-    // Three gates hold their inputs as constants, and the declarations
+    // Two gates hold their inputs as constants, and the declarations
     // here are a second copy of the same facts. Comparing the copies is
     // what catches a gate that grows an input its declaration does not
     // name, which the two tests above cannot see.
