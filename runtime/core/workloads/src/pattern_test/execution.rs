@@ -742,11 +742,11 @@ impl Runner<'_> {
             }
             (
                 TypeDef::Reference {
-                    kind: RefKind::RowRef { .. },
+                    kind: RefKind::RowRef { row_type },
                 },
                 _,
                 _,
-            ) => return self.row_argument(actor, index, expr),
+            ) => return self.row_argument(actor, index, *row_type, expr),
             (TypeDef::Optional { .. }, _, Expr::Undefined) => Value::Undefined,
             (
                 TypeDef::Optional { value },
@@ -815,7 +815,13 @@ impl Runner<'_> {
 
     // A row's identity comes from a delivered export. A structural copy of
     // its visible fields is not a reference to the stored row.
-    fn row_argument(&mut self, actor: usize, index: usize, expr: &Expr) -> Result<Datum> {
+    fn row_argument(
+        &mut self,
+        actor: usize,
+        index: usize,
+        row_type: TypeId,
+        expr: &Expr,
+    ) -> Result<Datum> {
         let Expr::Index(list, position) = expr else {
             return Err("expected a row from read".into());
         };
@@ -841,6 +847,20 @@ impl Runner<'_> {
             .iter()
             .find(|(_, o)| text(&o.name.current) == target.name)
             .ok_or("missing export")?;
+        let view_def = &plan.views[&view];
+        let scanned = (view_def.row_type == row_type).then(|| {
+            plan.queries[&view_def.query]
+                .nodes
+                .iter()
+                .find_map(|n| match n.operator {
+                    commonfabric_core_ir::plan::Operator::Scan { relation }
+                        if plan.relations[&relation].row_type == row_type =>
+                    {
+                        Some(relation)
+                    }
+                    _ => None,
+                })
+        });
         let field = out
             .fields
             .values()
@@ -848,6 +868,18 @@ impl Runner<'_> {
             .ok_or("missing output field")?
             .field;
         let output = self.query(actor, index, view, params)?;
+        if let Some(Some(relation)) = scanned {
+            let row = output.rows.get(i).ok_or("missing row")?;
+            return Ok(Datum::new(
+                Value::Reference(commonfabric_core_exec::Reference::Row(
+                    commonfabric_core_exec::RowKey {
+                        relation,
+                        id: row.id,
+                    },
+                )),
+                row.record.label.clone(),
+            ));
+        }
         if let [row] = output.rows.as_slice()
             && let Value::Array(rows) = &*row.field(field).map_err(debug)?.value
         {
