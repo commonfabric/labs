@@ -65,18 +65,12 @@ impl ExecSpaceCore {
                 "Application write outside the installed lineage",
             ));
         }
-        let batch = Self::ensure_directory_text(store, plan, hash)?;
-        // Retirement can span several WAL batches. Finish before the event
-        // can change any source row, even when the new plan has no searches.
-        let unfinished = store.read(|s| s.unfinished_directory_text_sites(&lineage.0))?;
-        for &id in batch.retire.iter().chain(&unfinished) {
-            store.clear_text_site(id)?;
-        }
-        Ok(batch)
+        Self::ensure_directory_text(store, plan, hash)
     }
 
     /// A pattern upgrade can add an index to a populated relation without
-    /// an intervening event. Finish the build before the first subscription.
+    /// an intervening event. Finish the build and retire superseded sites
+    /// before the first subscription or write.
     pub(crate) fn ensure_directory_text(
         store: &mut Store,
         plan: &ExecutablePlan,
@@ -109,6 +103,12 @@ impl ExecSpaceCore {
             batch.sites.entry(lineage).or_default().insert(id, site);
         }
         batch.retire = published.into_values().collect();
+        // Retirement can span several WAL batches. Finish before a read or
+        // event uses the new plan, even when the new plan has no searches.
+        let unfinished = store.read(|s| s.unfinished_directory_text_sites(&lineage.0))?;
+        for &id in batch.retire.iter().chain(&unfinished) {
+            store.clear_text_site(id)?;
+        }
         Ok(batch)
     }
 }
