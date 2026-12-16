@@ -70,6 +70,21 @@ impl<'a> Checker<'a, '_> {
     pub(super) fn jsx(&mut self, x: &'a JSXElement<'a>) -> Result<Ty> {
         self.step(|c| c.element(x))
     }
+    /// Named event interfaces and inline records lower to the same payload.
+    /// Every field, including an optional one, requests data from the host.
+    fn event_data(&mut self, sent: &Ty, read: &Ty, span: Span) -> Result<()> {
+        let (Some(fields), Some(requested)) = (sent.fields(), read.fields()) else {
+            return self.require(sent, read, span);
+        };
+        for (name, field) in requested {
+            let Some(source) = fields.get(name) else {
+                return Err(self.error(span, &format!("the event sends no {name}")));
+            };
+            self.event_data(&source.ty, &field.ty.present(), span)?;
+        }
+        Ok(())
+    }
+
     // An event choice selects a binding, so its leaves need not take
     // the same payload. Each leaf is checked in its own narrowed scope.
     fn event_choices(
@@ -77,6 +92,7 @@ impl<'a> Checker<'a, '_> {
         expr: &'a Expression<'a>,
         tag: &str,
         attribute: &str,
+        open: &JSXOpeningElement,
     ) -> Result<usize> {
         self.step(|c| {
             let expr = expr.get_inner_expression();
@@ -84,10 +100,10 @@ impl<'a> Checker<'a, '_> {
                 c.expr(&branch.test, None)?;
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
-                let yes = c.event_choices(&branch.consequent, tag, attribute)?;
+                let yes = c.event_choices(&branch.consequent, tag, attribute, open)?;
                 let facts = std::mem::replace(&mut c.flow.facts, saved);
                 c.narrow(&branch.test, false)?;
-                let no = c.event_choices(&branch.alternate, tag, attribute)?;
+                let no = c.event_choices(&branch.alternate, tag, attribute, open)?;
                 c.flow.facts.retain(|k, v| facts.get(k) == Some(v));
                 return Ok(yes + no);
             }
@@ -104,44 +120,42 @@ impl<'a> Checker<'a, '_> {
                         field.attributes.iter().any(|(name, _)| name == "Presence")
                     })
             {
+                let sent = sent_data(tag, attribute, open);
+                // Presence lowers a scalar to "value" and a record to its
+                // fields. Optional row references come from handlers only.
+                let ty = ty.present();
+                let expected = if let Some(fields) = ty.fields() {
+                    let mut payload = fields.clone();
+                    payload.retain(|_, field| {
+                        !matches!(&field.ty, T::Optional(inner)
+                            if matches!(inner.as_ref(), T::Row(..) | T::Ref(_)))
+                    });
+                    T::Record(payload.into())
+                } else {
+                    T::record([("value", ty)])
+                };
+                c.event_data(&sent, &expected, expr.span())?;
                 return Ok(1);
             }
-            if attribute == "oncf-files" && !matches!(ty.present(), T::Undefined) {
-                let file = T::record([("file", T::Blob), ("name", T::String)]);
-                let expected = T::record([("files", file.array())]);
+            if matches!(attribute, "oncf-files" | "oncf-selection-change")
+                && !matches!(ty.present(), T::Undefined)
+            {
                 let T::Verb(event) = ty.present() else {
-                    return Err(c.error(expr.span(), "bind a file handler"));
+                    return Err(c.error(expr.span(), "bind a handler for this event"));
                 };
+                let expected = sent_data(tag, attribute, open);
                 c.require(&expected, &event, expr.span())?;
                 c.require(&event, &expected, expr.span())?;
+                return Ok(1);
             }
-            if attribute == "oncf-selection-change" && !matches!(ty.present(), T::Undefined) {
-                let detail = T::record([
-                    ("from", T::Number),
-                    ("to", T::Number),
-                    ("version", T::Number),
-                    ("hasUnconfirmedBefore", T::Bool),
-                ]);
-                let expected = T::record([("detail", detail)]);
-                let T::Verb(event) = ty.present() else {
-                    return Err(c.error(expr.span(), "bind an editor selection handler"));
-                };
-                c.require(&expected, &event, expr.span())?;
-                c.require(&event, &expected, expr.span())?;
-            }
-            // A bound handler reads only fields its element's event sends,
-            // and one that takes `void` reads none. The lowering refuses an
-            // event arrow with parameters, so only a verb can read the event.
-            if let (Some(sent), T::Verb(event)) = (sent_data(tag, attribute), ty.present())
+            if let T::Verb(event) = ty.present()
                 && !matches!(event.present(), T::Void | T::Undefined)
             {
-                let sent_fields = sent.fields().cloned().unwrap_or_default();
-                if let Some(read) = event.fields()
-                    && let Some(name) = read.keys().find(|name| !sent_fields.contains_key(*name))
-                {
-                    return Err(c.error(expr.span(), &format!("the event sends no {name}")));
-                }
-                c.require(&sent, &event, expr.span())?;
+                c.event_data(
+                    &sent_data(tag, attribute, open),
+                    &event.present(),
+                    expr.span(),
+                )?;
             }
             if !matches!(
                 ty.present(),
@@ -429,7 +443,7 @@ impl<'a> Checker<'a, '_> {
                                 .as_expression()
                                 .ok_or_else(|| c.bad(a.span, "expected a value"))?;
                             if special.contains_key(k) && k.starts_with("on") {
-                                if tag == "cf-principal-input" {
+                                if tag == "cf-principal-input" && k == "oncf-change" {
                                     let T::Verb(event) = c.expr(expr, None)? else {
                                         return Err(c.error(a.span, "bind a principal handler"));
                                     };
@@ -439,7 +453,7 @@ impl<'a> Checker<'a, '_> {
                                     supplied.insert(k.into());
                                     continue;
                                 }
-                                let leaves = c.event_choices(expr, tag, k)?;
+                                let leaves = c.event_choices(expr, tag, k, open)?;
                                 choices = choices.saturating_mul(leaves);
                                 if !supplied.insert(k.into()) {
                                     return Err(c.error(a.span, "duplicate event"));
@@ -574,31 +588,97 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
-/// The data an element's event sends, when the compiler checks the handler
-/// bound to it. A native element's event sends what a person entered into a
-/// form control and nothing of the page, such as rendered text, an attribute
-/// or the time of the event (CLIENT-30).
-fn sent_data(tag: &str, attribute: &str) -> Option<Ty> {
-    let native = !tag.contains('-');
+/// Fields the browser host supplies for this binding (CLIENT-30). A handler
+/// can ignore fields or take no argument. Every unlisted event sends none.
+fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
     match (tag, attribute) {
-        // The event's own type names the event, not anything on the page.
-        ("input", "onInput" | "onChange") => Some(T::record([
+        ("input", "onInput" | "onChange") if checkable(open) => T::record([
             ("value", T::String),
             ("checked", T::Bool),
             ("type", T::String),
-        ])),
-        ("textarea" | "select", "onInput" | "onChange") => {
-            Some(T::record([("value", T::String), ("type", T::String)]))
+        ]),
+        ("input" | "textarea" | "select", "onInput" | "onChange") => {
+            T::record([("value", T::String), ("type", T::String)])
         }
-        (_, "onClick" | "onSubmit" | "onInput" | "onChange") if native => Some(T::record([])),
-        // A control's own properties came from the pattern, so an event
-        // carries only what the person entered (CLIENT-30).
-        ("cf-chip", "oncf-click" | "oncf-remove") | ("cf-list-item", "oncf-click") => {
-            Some(T::record([]))
+        (_, "onPointerMove") if !tag.contains('-') => {
+            T::record([("x", T::Number), ("y", T::Number)])
         }
-        ("cf-list-item", "oncf-expand") => Some(T::record([("expanded", T::Bool)])),
-        _ => None,
+        ("cf-input" | "cf-textarea", "oncf-input" | "oncf-change" | "oncf-submit")
+        | ("cf-select", "oncf-change" | "onChange")
+        | ("cf-tabs" | "cf-image-input", "oncf-change") => text_data(),
+        ("cf-input" | "cf-textarea", "oncf-keydown") => T::record([
+            ("key", T::String),
+            ("altKey", T::Bool),
+            ("ctrlKey", T::Bool),
+            ("metaKey", T::Bool),
+            ("shiftKey", T::Bool),
+        ]),
+        ("cf-checkbox", "oncf-change") => T::record([("checked", T::Bool)]),
+        ("cf-list-item", "oncf-expand") => T::record([("expanded", T::Bool)]),
+        ("cf-markdown", "oncf-checkbox-change") => {
+            T::record([("checked", T::Bool), ("index", T::Number)])
+        }
+        ("cf-message-input", "oncf-send") => T::record([("message", T::String)]),
+        ("cf-submit-input", "onSubmit") => T::record([
+            ("text", T::String),
+            ("value", T::String),
+            ("detail", T::record([("value", T::String)])),
+        ]),
+        ("cf-file", "oncf-files") => {
+            let file = T::record([("file", T::Blob), ("name", T::String)]);
+            T::record([("files", file.array())])
+        }
+        ("cf-code-editor", "oncf-selection-change" | "oncf-change") => {
+            let selection = T::record([
+                ("from", T::Number),
+                ("to", T::Number),
+                ("version", T::Number),
+                ("hasUnconfirmedBefore", T::Bool),
+            ]);
+            if attribute == "oncf-selection-change" {
+                T::record([("detail", selection)])
+            } else {
+                selection
+            }
+        }
+        _ => T::record([]),
     }
+}
+
+/// A compiled detail argument wraps the same scalar as a direct value.
+fn text_data() -> Ty {
+    T::record([
+        ("value", T::String),
+        ("detail", T::record([("value", T::String)])),
+    ])
+}
+
+/// Only a statically checkable input guarantees a checked state.
+fn checkable(open: &JSXOpeningElement) -> bool {
+    open.attributes.iter().any(|item| {
+        let JSXAttributeItem::Attribute(a) = item else {
+            return false;
+        };
+        if !matches!(&a.name, JSXAttributeName::Identifier(id) if id.name == "type") {
+            return false;
+        }
+        let literal = match &a.value {
+            Some(JSXAttributeValue::StringLiteral(l)) => crate::frontend::jsx_attribute(l),
+            Some(JSXAttributeValue::ExpressionContainer(e)) => {
+                let Some(Expression::StringLiteral(l)) = e
+                    .expression
+                    .as_expression()
+                    .map(Expression::get_inner_expression)
+                else {
+                    return false;
+                };
+                l.value.as_str().into()
+            }
+            _ => return false,
+        };
+        literal.index_key().eq_ignore_ascii_case(b"checkbox")
+            || literal.index_key().eq_ignore_ascii_case(b"radio")
+    })
 }
 
 fn attribute_type(text: &str) -> Option<Ty> {

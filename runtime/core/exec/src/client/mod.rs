@@ -86,6 +86,18 @@ pub struct BrowserSession {
     pub principal: String,
 }
 
+/// The authenticated supplier of a public input. This attests to the
+/// source of the submission, independently of any reviewed gesture.
+pub fn supplied_label(principal: String) -> commonfabric_core_kernel::Label {
+    commonfabric_core_kernel::Label {
+        integrity: vec![commonfabric_core_kernel::IntegrityAtom::AuthoredBy {
+            sender: principal,
+            message_id: None,
+        }],
+        ..Default::default()
+    }
+}
+
 /// The authenticated subscription descriptor and its query inputs.
 #[derive(Clone)]
 pub struct BrowserSubscription {
@@ -1004,6 +1016,7 @@ impl BrowserCore {
         }
         let mut observed = crate::runtime::Observations::default();
         let fields = prediction::arguments(
+            &browser,
             &gesture,
             binding,
             row.as_ref(),

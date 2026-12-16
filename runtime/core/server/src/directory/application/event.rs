@@ -334,6 +334,12 @@ impl Live {
                         self.application.reserved()?.release(&entry);
                         return Ok((self, rejected(ReasonClass::Policy), false));
                     };
+                    // RULING-PENDING(LABEL-92) The same authenticated session
+                    // supplies the arguments and session inputs (CLIENT-53).
+                    // IDENT-26 floors and delegate provenance remain separate.
+                    if bound.is_none() && !peer.session.acts_for {
+                        arguments[0].label = label;
+                    }
                     arguments.push(LoggedArgument {
                         value: message.session_values.clone(),
                         label: capture_class.unwrap_or(label),
@@ -2336,13 +2342,7 @@ impl super::Worker {
 }
 
 pub(super) fn authored(actor: PrincipalId) -> commonfabric_core_kernel::Label {
-    commonfabric_core_kernel::Label {
-        integrity: vec![commonfabric_core_kernel::IntegrityAtom::AuthoredBy {
-            sender: did(&actor.0),
-            message_id: None,
-        }],
-        ..Default::default()
-    }
+    client::supplied_label(did(&actor.0))
 }
 
 impl Live {

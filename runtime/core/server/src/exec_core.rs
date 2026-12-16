@@ -271,10 +271,7 @@ fn private(name: &str) -> Label {
 pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 5] {
     let name = subject(principal);
     let owner = private(&name);
-    let authored = claim(IntegrityAtom::AuthoredBy {
-        sender: name.clone(),
-        message_id: None,
-    });
+    let authored = client::supplied_label(name.clone());
     let represented = claim(IntegrityAtom::RepresentsPrincipal { subject: name });
     // LANG-123 and LABEL-104 apply to private fields as well. The witness
     // belongs to the same label as the field's confidentiality.
@@ -428,13 +425,7 @@ impl BrowserBindings {
         for &principal in &self.principals {
             self.supplied.insert(
                 principal.0,
-                class(
-                    &labels,
-                    claim(IntegrityAtom::AuthoredBy {
-                        sender: subject(principal),
-                        message_id: None,
-                    }),
-                )?,
+                class(&labels, client::supplied_label(subject(principal)))?,
             );
         }
         Ok(labels)
@@ -867,10 +858,11 @@ impl BrowserBindings {
         } else {
             None
         };
+        let supplied = dictionary.intern(client::supplied_label(subject(actor.principal)))?;
         let argument = if rule.is_none() {
             let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
                 &message.arguments,
-                &dictionary.public(),
+                &supplied,
                 &resolved,
             ) else {
                 return decline(ReasonClass::Invalid);
@@ -879,10 +871,6 @@ impl BrowserBindings {
         } else {
             None
         };
-        let supplied = dictionary.intern(claim(IntegrityAtom::AuthoredBy {
-            sender: subject(actor.principal),
-            message_id: None,
-        }))?;
         let Some(values) = commonfabric_core_abi::Core::session_inputs(
             &message.session_values,
             &supplied,
@@ -1994,16 +1982,23 @@ impl Bindings for BrowserBindings {
                     return Err(ReasonClass::Policy);
                 }
             }
+            // Editor operations carry a separate submission, without an
+            // event argument row. Ordinary inputs share the supplier class.
+            let label = if message.handler == EDIT {
+                0
+            } else {
+                *supplied
+                    .get(&actor.principal.0)
+                    .ok_or(ReasonClass::NotFound)?
+            };
             let mut arguments = vec![LoggedArgument {
                 value: message.arguments.clone(),
-                label: 0,
+                label,
             }];
             if !message.session_values.is_empty() {
                 arguments.push(LoggedArgument {
                     value: message.session_values.clone(),
-                    label: *supplied
-                        .get(&actor.principal.0)
-                        .ok_or(ReasonClass::NotFound)?,
+                    label,
                 });
             }
             Ok(EventInput {
