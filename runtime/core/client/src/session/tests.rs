@@ -30,6 +30,7 @@ fn credentials(seed: u8) -> Credentials {
 
 fn destination(server: &SigningKey) -> Result<Destination> {
     Ok(Destination {
+        config: Default::default(),
         endpoint: "ws://localhost".into(),
         authority: Authority::new("localhost", None)?,
         deployment: server.did().clone(),
@@ -172,11 +173,14 @@ async fn idle_lease_signs_the_current_nonce_and_reports_closing() -> Result<()> 
         .await
     };
     let receive = async {
-        let mut client = client.await?;
+        let client = client.await?;
         assert_eq!(client.token(), &[3; 32]);
         let status = client
-            .receive()
+            .routes
+            .listen_for_close()
+            .recv()
             .await
+            .unwrap()
             .unwrap_err()
             .downcast::<Failure>()
             .unwrap()
@@ -300,7 +304,7 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
         send(&mut peer, 7, ServerMessage::Frame(frame).encode()?).await
     };
     let clients = async {
-        let mut a = Client::authenticate(
+        let a = Client::authenticate(
             socket,
             "localhost".into(),
             destination(&server)?,
@@ -309,7 +313,7 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
             None,
         )
         .await?;
-        let mut b = a
+        let b = a
             .open_further_session_with_grant(profile.clone(), Some(grant.clone()))
             .await?;
         assert_eq!((a.session(), b.session()), (0, 7));
@@ -330,18 +334,27 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
             panic!()
         };
         assert_eq!(error.to_string(), "Session limit reached");
-        a.send(subscribe.clone()).await?;
-        b.send(subscribe.clone()).await?;
-        for client in [&mut a, &mut b] {
-            let ServerMessage::First(m) = ServerMessage::decode(&client.receive().await?)? else {
+        let mut first_a = a
+            .start_request(Key::Request(11), subscribe.clone(), false)
+            .await?;
+        let mut first_b = b
+            .start_request(Key::Request(11), subscribe.clone(), false)
+            .await?;
+        let mut replies = Vec::new();
+        for (client, inbox) in [(&a, &mut first_a), (&b, &mut first_b)] {
+            let ServerMessage::First(m) = ServerMessage::decode(&inbox.receive().await?)? else {
                 panic!()
             };
             assert_eq!(m.rows, [client.session() as u8]);
-            client.sequence(m.seq)?;
-            client.send(event.clone()).await?;
+            replies.push(
+                client
+                    .start_request(Key::Request(m.sub_id), event.clone(), false)
+                    .await?,
+            );
         }
         assert_eq!(
-            a.receive()
+            replies[0]
+                .receive()
                 .await
                 .unwrap_err()
                 .downcast::<Failure>()
@@ -349,13 +362,165 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
                 .0["reason"],
             "expired"
         );
-        assert!(a.send(event.clone()).await.is_err());
-        let ServerMessage::Frame(frame) = ServerMessage::decode(&b.receive().await?)? else {
+        assert!(!a.is_connected());
+        assert!(
+            a.start_request(Key::Request(8), event.clone(), false)
+                .await
+                .is_err()
+        );
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&replies[1].receive().await?)?
+        else {
             panic!()
         };
-        b.sequence(frame.seq)?;
+        assert_eq!(frame.seq, 2);
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
     timeout(TIMEOUT, async { tokio::try_join!(respond, clients) }).await??;
+    Ok(())
+}
+
+#[test]
+fn private_roots_accept_pem_bundles_and_reject_empty_or_invalid_inputs() {
+    let root = include_bytes!("test-root.crt.txt").as_slice();
+    let config = |pem| ClientConfig {
+        ca_roots: vec![pem],
+        ..Default::default()
+    };
+    assert!(config([root, root].concat()).tls().is_ok());
+    assert!(config(vec![]).tls().is_err());
+    assert!(
+        config(b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----".to_vec())
+            .tls()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<()> {
+    use commonfabric_core_protocol::protocol::{FirstMessage, UnsubscribeMessage};
+
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
+        for seq in 1..=2 {
+            let ClientMessage::Subscribe(sub) = ClientMessage::decode(&binary(&mut peer).await?)?
+            else {
+                panic!()
+            };
+            send(
+                &mut peer,
+                0,
+                ServerMessage::First(FirstMessage {
+                    seq,
+                    sub_id: sub.sub_id,
+                    request_id: sub.request_id,
+                    positions: Default::default(),
+                    dictionaries: Default::default(),
+                    rows: vec![],
+                    support_rows: vec![],
+                    changes: None,
+                })
+                .encode()?,
+            )
+            .await?;
+            assert_eq!(
+                ClientMessage::decode(&binary(&mut peer).await?)?,
+                ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: sub.sub_id })
+            );
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let receive = async {
+        let client = Client::authenticate(
+            socket,
+            "localhost".into(),
+            destination(&server)?,
+            person.clone(),
+            None,
+            None,
+        )
+        .await?;
+        let base = client.home_address()?;
+        for explicit in [true, false] {
+            let mut sub = client
+                .open_read(&base, [7; 32], 1, Default::default(), false)
+                .await?;
+            assert!(!sub.next().await?.delta);
+            if explicit {
+                sub.unfollow().await?;
+            }
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_reply_cannot_complete_another_request() -> Result<()> {
+    use commonfabric_core_protocol::resolve::{Resolve, Resolved, ResolvedMessage};
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
+        let first = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        let second = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        assert_ne!(first.request_id, second.request_id);
+        let reply = |seq, request_id, result| {
+            ResolvedMessage {
+                seq,
+                request_id,
+                result,
+            }
+            .encode()
+            .unwrap()
+        };
+        send(
+            &mut peer,
+            0,
+            reply(1, second.request_id, Resolved::NotFound),
+        )
+        .await?;
+        let third = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        send(
+            &mut peer,
+            0,
+            reply(
+                2,
+                first.request_id,
+                Resolved::Unavailable { retry_after_ms: 25 },
+            ),
+        )
+        .await?;
+        send(&mut peer, 0, reply(3, third.request_id, Resolved::NotFound)).await
+    };
+    let receive = async {
+        let mut dest = destination(&server)?;
+        dest.config = Arc::new(ClientConfig {
+            request_timeout: Duration::from_millis(500),
+            ..Default::default()
+        });
+        let client =
+            Client::authenticate(socket, "localhost".into(), dest, person.clone(), None, None)
+                .await?;
+        let address = client.home_address()?;
+        let handle = client.handle();
+        let slow = handle.resolve(&address);
+        tokio::pin!(slow);
+        tokio::select! {
+            biased;
+            result = &mut slow => panic!("First finished before second: {result:?}"),
+            result = handle.resolve(&address) => assert!(result.unwrap_err().is_not_found()),
+        }
+        assert!(slow.await.unwrap_err().is_timeout());
+        assert!(handle.resolve(&address).await.unwrap_err().is_not_found());
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
     Ok(())
 }

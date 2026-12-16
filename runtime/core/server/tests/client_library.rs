@@ -1,0 +1,419 @@
+//! Exercises the native service API through signed directory sessions.
+
+#![cfg(not(target_arch = "wasm32"))]
+#![forbid(unsafe_code)]
+
+use commonfabric_core_client::{
+    Address, Client, ClientConfig, ClientError, Condition, Credentials, Entity, Journal, Read,
+    Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient, space,
+};
+use commonfabric_core_identity::SigningKey;
+use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_server::{
+    HostResult,
+    auth::Auth,
+    compile::{CompileConfig, CompileMode},
+    directory::CreationPolicy,
+    http::serve_directory,
+};
+use serde_json::{Value as Json, json};
+use std::{fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
+
+const SOURCE: &str = r#"
+import { BlobRef, Default, PerSpace, handler, pattern, PatternState } from "@commonfabric/pattern-language";
+interface Item { title: string }
+interface Attachment { file: BlobRef }
+type State = { items: PerSpace<Default<Item[],[]>>; files: PerSpace<Default<Attachment[],[]>> };
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+const attach = handler<{file:BlobRef},State>(({file},s)=>{s.files.push({file});});
+export const List = pattern((s:PatternState<State>)=>({
+    add:append(s), attach:attach(s), items:s.items.map(i=>i.title), files:s.files.map(i=>({file:i.file}))
+}));
+"#;
+
+fn key(n: u8) -> SigningKey {
+    SigningKey::from_seed(&[n; 32])
+}
+
+struct Server {
+    addr: SocketAddr,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<HostResult<()>>,
+}
+
+impl Server {
+    async fn start(dir: &Path, addr: Option<SocketAddr>, deployment: u8) -> Self {
+        let public = dir.join("public");
+        fs::create_dir_all(&public).unwrap();
+        let listener = TcpListener::bind(addr.unwrap_or(([127, 0, 0, 1], 0).into()))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, done) = oneshot::channel();
+        let task = tokio::spawn(serve_directory(
+            listener,
+            public,
+            Auth::new(key(deployment), Default::default()).unwrap(),
+            dir.join("spaces"),
+            CreationPolicy {
+                creators: [(key(1).did().to_string(), 2)].into(),
+                max_file_bytes: 300_000,
+                max_pending_file_bytes: 500_000,
+                upload_lifetime_ms: 60_000,
+                ..Default::default()
+            },
+            CompileConfig {
+                mode: CompileMode::InProcess,
+                ..Default::default()
+            },
+            async {
+                let _ = done.await;
+            },
+        ));
+        Self { addr, stop, task }
+    }
+
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+    }
+
+    async fn connect(&self, journal: Journal, signer: u8) -> Client {
+        Client::connect_with_config(
+            &format!("ws://{}", self.addr),
+            credentials(signer),
+            journal,
+            None,
+            ClientConfig::default(),
+        )
+        .await
+        .unwrap()
+    }
+}
+
+fn credentials(signer: u8) -> Arc<Credentials> {
+    Arc::new(Credentials {
+        signer: key(signer),
+        chain: vec![],
+        scope: None,
+        deployment: Some(key(99).did().clone()),
+    })
+}
+
+fn export(app: &Address, name: &str) -> Address {
+    at(app, app.entity().unwrap().clone(), vec![name.to_string()]).unwrap()
+}
+
+async fn install(client: &mut Client, base: &Address, lock: Option<Vec<u8>>) -> Json {
+    let upgrade = lock.is_some();
+    let source = if upgrade {
+        SOURCE.replace("add:append(s)", "count:s.items.length, add:append(s)")
+    } else {
+        SOURCE.to_owned()
+    };
+    let saved = client
+        .send_save(
+            base,
+            Save {
+                bundle: SourceBundle {
+                    entry: "main.tsx".into(),
+                    modules: [("main.tsx".into(), source)].into(),
+                    lock,
+                },
+                condition: if upgrade {
+                    Condition::Revision(1)
+                } else {
+                    Condition::First
+                },
+                check: false,
+                update_lock: upgrade,
+                edits: vec![],
+                event_id: if upgrade { [4; 32] } else { [2; 32] },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved["status"], "committed", "{saved}");
+    saved
+}
+
+async fn setup(client: &mut Client) -> (Address, Vec<u8>) {
+    let created = client.create(false, None, [1; 32]).await.unwrap();
+    assert_eq!(created["status"], "committed", "{created}");
+    let base = parse_lenient(created["address"].as_str().unwrap(), None).unwrap();
+    let saved = install(client, &base, None).await;
+    let instantiate = at(&base, Entity::SpaceInstance, vec!["instantiate".into()]).unwrap();
+    let reply = client
+        .call(
+            &instantiate,
+            json!({"lineage":saved["lineage"],"bindings":{},"root":false}),
+            [3; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    (
+        parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap(),
+        saved["lock"].as_str().unwrap().as_bytes().to_vec(),
+    )
+}
+
+fn update(delivery: &TypedDelivery) -> &TypedRow {
+    delivery
+        .changes
+        .values()
+        .flatten()
+        .find_map(|edit| match edit {
+            TypedEdit::Update(row) => Some(row),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{delivery:?}"))
+}
+
+#[tokio::test]
+async fn concurrent_calls_reads_and_two_follows_share_one_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal(dir.path().join("journal"));
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(journal.clone(), 1).await;
+    let (app, _) = setup(&mut client).await;
+    let items = export(&app, "items");
+    let add = export(&app, "add");
+    let handle = client.handle();
+    let mut a = handle.follow_handle(&items, Read::default()).await.unwrap();
+    let mut b = client.follow_handle(&items, Read::default()).await.unwrap();
+    assert!(!a.next().await.unwrap().delta);
+    assert!(!b.next().await.unwrap().delta);
+    let mut confirm = |_: &Json| Ok(false);
+    let args = json!({"title":"violet"});
+    let (reply, read, first, second) = timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            handle.call(&add, args.clone(), [5; 32], &mut confirm),
+            handle.read(&items, Read::default()),
+            a.next(),
+            b.next()
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply.unwrap()["status"], "committed");
+    assert_eq!(read.unwrap()["status"], "first");
+    let delta = first.unwrap();
+    assert!(delta.delta);
+    assert_eq!(delta, second.unwrap());
+    let delivery = handle.read_typed(&items, Read::default()).await.unwrap();
+    let row = update(&delivery);
+    assert!(row.row_label.is_some());
+    let field = &row.fields[0];
+    assert_eq!(field.field_name.as_deref(), Some("items"), "{delivery:?}");
+    assert_eq!(field.value, Some(TypedValue::Text("violet".into())));
+    assert!(!field.labels.is_empty());
+    assert_eq!(update(&delta).fields, row.fields);
+    a.unfollow().await.unwrap();
+    drop(b);
+    assert!(client.is_connected());
+    assert!(matches!(
+        handle.call(&add, args.clone(), [5; 32], &mut confirm).await,
+        Err(ClientError::JournalAlreadyUsed(_))
+    ));
+    assert_eq!(
+        handle
+            .call(&add, args, [6; 32], &mut confirm)
+            .await
+            .unwrap()["status"],
+        "committed"
+    );
+    assert_eq!(
+        handle.read(&items, Read::default()).await.unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        journal
+            .prune_settled(Some(Duration::from_secs(3600)))
+            .unwrap(),
+        0
+    );
+    let pending = journal.0.join(format!("{}.receipt", hex::encode([6; 32])));
+    fs::remove_file(pending).unwrap();
+    assert!(matches!(
+        journal.clear([6; 32]),
+        Err(ClientError::Journal(_))
+    ));
+    journal.clear([5; 32]).unwrap();
+    assert!(matches!(
+        handle.replay([5; 32]).await,
+        Err(ClientError::JournalUnknown(_))
+    ));
+    assert_eq!(journal.prune_settled(None).unwrap(), 3);
+    assert_eq!(journal.list(true).unwrap().len(), 1);
+    assert_eq!(handle.replay([6; 32]).await.unwrap()["status"], "committed");
+    assert_eq!(journal.prune_settled(None).unwrap(), 1);
+    assert!(journal.list(false).unwrap().is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn cache_tracks_upgrades_and_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let journal = Journal(dir.path().join("journal"));
+    let mut client = server.connect(journal.clone(), 1).await;
+    let (app, lock) = setup(&mut client).await;
+    let handle = client.handle();
+    let old = handle.describe(&app).await.unwrap();
+    handle
+        .read(&export(&app, "items"), Read::default())
+        .await
+        .unwrap();
+    assert_eq!(handle.describe(&app).await.unwrap().seq, old.seq);
+    handle.clear_cache();
+    assert!(handle.describe(&app).await.unwrap().seq > old.seq);
+    let mut editor = server.connect(journal, 1).await;
+    let base = Address::new(
+        app.authority().clone(),
+        app.space().map(str::to_owned),
+        None,
+        vec![],
+    )
+    .unwrap();
+    install(&mut editor, &base, Some(lock)).await;
+    let new = handle.describe(&app).await.unwrap();
+    assert_ne!(old.plan_hash, new.plan_hash);
+    assert!(new.exports.iter().any(|e| e.name == "count"));
+    let subject = hex::encode(key(2).did().digest());
+    let reader = server.connect(Journal(dir.path().join("reader")), 2).await;
+    let reader = reader.handle();
+    for (verb, args, id) in [
+        ("grant", json!({"subject":subject,"role":1}), 7),
+        ("revoke", json!({"subject":subject}), 8),
+    ] {
+        let target = at(&app, Entity::SpaceInstance, vec![verb.into()]).unwrap();
+        let reply = client
+            .call(&target, args, [id; 32], &mut |_| Ok(true))
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "committed", "{reply}");
+        let result = reader.describe(&app).await;
+        if verb == "grant" {
+            assert_eq!(result.unwrap().plan_hash, new.plan_hash);
+        } else {
+            assert!(
+                matches!(result, Err(ClientError::NotFound(_))),
+                "{result:?}"
+            );
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn restart_reopens_only_the_pinned_deployment() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let addr = server.addr;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    assert!(client.is_connected());
+    let base = client.home_address().unwrap();
+    server.stop().await;
+    assert!(client.resolve(&base).await.is_err());
+    assert!(!client.is_connected());
+    assert!(matches!(
+        client.reconnect().await,
+        Err(ClientError::Unreachable(_))
+    ));
+    let other = Server::start(dir.path(), Some(addr), 98).await;
+    assert!(
+        client
+            .reconnect()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("identity mismatch")
+    );
+    assert!(!client.is_connected());
+    other.stop().await;
+    let server = Server::start(dir.path(), Some(addr), 99).await;
+    client.reconnect().await.unwrap();
+    assert!(client.is_connected());
+    assert_eq!(
+        client.create(true, None, [1; 32]).await.unwrap()["status"],
+        "committed"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stalled_discovery_obeys_the_connect_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = ClientConfig {
+        connect_timeout: Duration::from_millis(20),
+        ..Default::default()
+    };
+    let result = Client::connect_with_config(
+        &format!("ws://{}", listener.local_addr().unwrap()),
+        credentials(1),
+        Journal(Default::default()),
+        None,
+        config,
+    )
+    .await;
+    assert!(matches!(result, Err(ClientError::Timeout)));
+}
+
+#[tokio::test]
+async fn upload_receipt_commits_and_fetches_exact_file_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, _) = setup(&mut client).await;
+    let space = space(&app).unwrap();
+    let Some(Entity::Row(instance)) = app.entity() else {
+        panic!()
+    };
+    let src = dir.path().join("data.bin");
+    let dest = dir.path().join("download.bin");
+    let data = (0..180_123).map(|n| n as u8).collect::<Vec<_>>();
+    fs::write(&src, &data).unwrap();
+    let receipt = client
+        .upload_file(space, &src, "application/octet-stream")
+        .await
+        .unwrap();
+    assert_eq!(receipt.hash, hex::encode(content_hash(&data)));
+    assert_eq!(receipt.size, data.len() as u64);
+    let reply = client
+        .call(
+            &export(&app, "attach"),
+            json!({"file":receipt}),
+            [5; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let delivery = client
+        .read_typed(&export(&app, "files"), Read::default())
+        .await
+        .unwrap();
+    let view = delivery.changes.first_key_value().unwrap().0.0;
+    let row = update(&delivery);
+    let column = row.fields[0].field_id;
+    client
+        .fetch_to_file(space, *instance, view, row.id, column, &dest)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    assert!(
+        client
+            .fetch_to_file(space, *instance, view, [0xff; 32], column, &dest)
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    server.stop().await;
+}

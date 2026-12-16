@@ -4,6 +4,7 @@
 use std::{
     fs::{self, File},
     path::PathBuf,
+    time::{Duration, SystemTime},
 };
 
 use commonfabric_core_ir::bundle::content_hash;
@@ -17,9 +18,10 @@ use commonfabric_core_protocol::{
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use crate::session::Key;
 use crate::{
-    Address, Client, Entity, Id, Json, Label, Result, at, fixed, json, now, parse_lenient, space,
-    usage, values,
+    Address, Client, ClientError, ClientResult, Entity, Id, Json, Label, Result, at, fixed, json,
+    now, parse_lenient, space, usage, values,
 };
 
 /// A verb response with the label of the observation the server released.
@@ -85,12 +87,9 @@ impl Journal {
         } else {
             file.persist_noclobber(path).map_err(|e| {
                 if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-                    std::io::Error::new(
-                        e.error.kind(),
-                        "Event ID already journaled. Use outcome or replay.",
-                    )
+                    ClientError::JournalAlreadyUsed(name.trim_end_matches(".json").into())
                 } else {
-                    e.error
+                    ClientError::Journal(e.error.to_string())
                 }
             })?;
         }
@@ -99,14 +98,89 @@ impl Journal {
         Ok(())
     }
 
+    fn open_entry(&self, name: &str) -> ClientResult<File> {
+        File::open(self.0.join(format!("{name}.json"))).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ClientError::JournalUnknown(name.into())
+            } else {
+                ClientError::Journal(e.to_string())
+            }
+        })
+    }
+
     fn load(&self, id: Id) -> Result<Entry> {
         let name = hex::encode(id);
+        let file = self.open_entry(&name)?;
         let entry: Entry =
-            serde_json::from_reader(File::open(self.0.join(format!("{name}.json")))?)?;
+            serde_json::from_reader(file).map_err(|e| ClientError::Journal(e.to_string()))?;
         if entry.client_event_id != name {
-            return Err("Journal identifier mismatch".into());
+            return Err(ClientError::Journal("Journal identifier mismatch".into()).into());
         }
         Ok(entry)
+    }
+
+    // Settlement and deletion both touch the receipt. A concurrent replay
+    // must never recreate a receipt after its request has been pruned.
+    fn lock_entry(&self, name: &str) -> ClientResult<File> {
+        let file = self.open_entry(name)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Deletes a settled request and its receipt. Pending requests are retained.
+    pub fn clear(&self, id: Id) -> ClientResult<()> {
+        let name = hex::encode(id);
+        let _lock = self.lock_entry(&name)?;
+        self.load(id).map_err(ClientError::classify)?;
+        let receipt = self.0.join(format!("{name}.receipt"));
+        if !receipt.try_exists()? {
+            return Err(ClientError::Journal("Cannot clear a pending event".into()));
+        }
+        let saved: Json = serde_json::from_reader(File::open(&receipt)?)
+            .map_err(|e| ClientError::Journal(e.to_string()))?;
+        if saved["client_event_id"] != name || !saved["status"].is_string() {
+            return Err(ClientError::Journal("Invalid settlement receipt".into()));
+        }
+        // Keep the request ID reserved until the old receipt is gone.
+        fs::remove_file(receipt)?;
+        fs::remove_file(self.0.join(format!("{name}.json")))?;
+        #[cfg(unix)]
+        File::open(&self.0)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Prunes by receipt modification time. `None` selects every settled event.
+    pub fn prune_settled(&self, older_than: Option<Duration>) -> ClientResult<usize> {
+        if !self.0.try_exists()? {
+            return Ok(0);
+        }
+        let now = SystemTime::now();
+        let mut removed = 0;
+        for file in fs::read_dir(&self.0)? {
+            let file = file?;
+            let path = file.path();
+            if path.extension().is_none_or(|ext| ext != "receipt") || !file.file_type()?.is_file() {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| fixed::<32>(s).ok())
+            else {
+                continue;
+            };
+            if let Some(age) = older_than
+                && now
+                    .duration_since(file.metadata()?.modified()?)
+                    .unwrap_or_default()
+                    < age
+            {
+                continue;
+            }
+            self.clear(id)?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     /// Lists receipts and pending requests without exposing arguments or proofs.
@@ -178,9 +252,13 @@ impl Client {
             branch: self.branch,
             request: hex::encode(&bytes),
         };
-        self.journal
-            .publish(&format!("{}.json", entry.client_event_id), &entry, false)?;
-        self.transmit(&entry, bytes).await
+        let journal = self.journal.clone();
+        let entry = tokio::task::spawn_blocking(move || -> Result<_> {
+            journal.publish(&format!("{}.json", entry.client_event_id), &entry, false)?;
+            Ok(entry)
+        })
+        .await??;
+        self.transmit(entry, bytes, false).await
     }
 
     fn entry(&self, id: Id) -> Result<Entry> {
@@ -208,7 +286,7 @@ impl Client {
         }
         let bytes = hex::decode(&entry.request)?;
         self.resolve_instances(&entry).await?;
-        self.transmit(&entry, bytes).await
+        self.transmit(entry, bytes, true).await
     }
 
     // Session naming rights expire on disconnect. Resolve the exact IDs from
@@ -253,11 +331,10 @@ impl Client {
             .into());
         };
         let address = parse_lenient(&entry.target, None)?;
-        let mut result = self
+        let result = self
             .query_labeled(&address, query_target(&event, branch)?, id)
             .await?;
-        self.record(&entry, &mut result.json)?;
-        Ok(result)
+        self.record(entry, result).await
     }
 
     pub async fn query(&mut self, address: &Address, target: Id, id: Id) -> Result<Json> {
@@ -273,23 +350,26 @@ impl Client {
     ) -> Result<LabeledOutcome> {
         self.check_authority(address)?;
         let request = OutcomeQuery {
-            request_id: 1,
+            request_id: self.request_id()?,
             space_id: space(address)?,
             target,
             client_event_id: id,
         };
         let bytes = self
-            .exchange(request.encode().ok_or("Invalid outcome request")?)
+            .exchange(
+                Key::Request(request.request_id),
+                request.encode().ok_or("Invalid outcome request")?,
+            )
             .await?;
         let Some(Settled {
-            seq,
-            request_id: 1,
+            seq: _,
+            request_id: _,
             state,
         }) = Settled::decode(&bytes)
         else {
             return Err("Expected settled".into());
         };
-        self.sequence(seq)?;
+
         let mut reply = match state {
             SettledState::Found(receipt) if receipt.event.as_deref() == Some(id.as_slice()) => {
                 LabeledOutcome::from_receipt(values::receipt(&receipt, address)?, &receipt)
@@ -310,7 +390,16 @@ impl Client {
         Ok(reply)
     }
 
-    fn record(&self, entry: &Entry, result: &mut Json) -> Result<()> {
+    async fn record(&self, entry: Entry, mut outcome: LabeledOutcome) -> Result<LabeledOutcome> {
+        let journal = self.journal.clone();
+        tokio::task::spawn_blocking(move || {
+            Self::settle(&journal, &entry, &mut outcome.json)?;
+            Ok(outcome)
+        })
+        .await?
+    }
+
+    fn settle(journal: &Journal, entry: &Entry, result: &mut Json) -> Result<()> {
         result["client_event_id"] = json!(entry.client_event_id);
         result["address"] = json!(entry.target);
         if entry.reserved && result["status"] == "committed" {
@@ -332,20 +421,33 @@ impl Client {
             result["status"].as_str(),
             Some("busy" | "admitted" | "not-recorded")
         ) {
+            let _lock = journal.lock_entry(&entry.client_event_id)?;
+            let current = journal.load(fixed(&entry.client_event_id)?)?;
+            if current.timestamp != entry.timestamp || current.request != entry.request {
+                return Err(ClientError::Journal(
+                    "Journal request changed during settlement".into(),
+                )
+                .into());
+            }
             let name = format!("{}.receipt", entry.client_event_id);
-            let previous = self.journal.0.join(&name);
+            let previous = journal.0.join(&name);
             if previous.try_exists()? {
                 let old: Json = serde_json::from_reader(File::open(previous)?)?;
                 if old["status"] != "rejected" {
                     return Ok(());
                 }
             }
-            self.journal.publish(&name, result, true)?;
+            journal.publish(&name, result, true)?;
         }
         Ok(())
     }
 
-    async fn transmit(&mut self, entry: &Entry, bytes: Vec<u8>) -> Result<LabeledOutcome> {
+    async fn transmit(
+        &mut self,
+        entry: Entry,
+        mut bytes: Vec<u8>,
+        replay: bool,
+    ) -> Result<LabeledOutcome> {
         let address = parse_lenient(&entry.target, None)?;
         let id = fixed::<32>(&entry.client_event_id)?;
         let space_id = space(&address)?;
@@ -375,13 +477,31 @@ impl Client {
             }
             _ => (None, false),
         };
-        let create = Create::decode(&bytes).is_some_and(|c| {
-            c.genesis.space_id == space_id && c.genesis.first_owner == self.principal.digest()
-        });
         let mut needs_edits = false;
-        if event.is_none() && !create && !designation {
-            let Some((SourceMessage::SavePattern { space, .. }, options)) =
-                SourceMessage::decode_with(&bytes)
+        let create = Create::decode(&bytes);
+        let is_create = create.is_some();
+        // The journal preserves the proof and payload. Correlation IDs belong
+        // to the current lease, including on replay of an older journal.
+        let key = if event.is_some() || designation {
+            Key::Event(id)
+        } else if let Some(mut create) = create {
+            if create.genesis.space_id != space_id
+                || create.genesis.first_owner != self.principal.digest()
+            {
+                return Err("Invalid journal genesis".into());
+            }
+            if replay {
+                create.request_id = self.request_id()?;
+                bytes = create.encode().ok_or("Invalid genesis")?;
+            }
+            Key::Request(create.request_id)
+        } else {
+            let Some((mut request, options)) = SourceMessage::decode_with(&bytes) else {
+                return Err("Invalid journal request".into());
+            };
+            let SourceMessage::SavePattern {
+                space, request_id, ..
+            } = &mut request
             else {
                 return Err("Invalid journal request".into());
             };
@@ -390,21 +510,33 @@ impl Client {
                 return Err("Server does not offer lock-edits".into());
             }
             if options.client_event_id.as_deref() != Some(&id)
-                || space != space_id
+                || *space != space_id
                 || options.branch != entry.branch
                 || options.check
             {
                 return Err("Invalid journal save".into());
             }
-        }
-        let reply = match self.exchange(bytes.clone()).await {
+            if replay {
+                *request_id = self.request_id()?;
+            }
+            let key = Key::Request(*request_id);
+            if replay {
+                bytes = request
+                    .encode_with(&options)
+                    .ok_or("Invalid journal save")?;
+            }
+            key
+        };
+        let reply = match self.exchange(key, bytes.clone()).await {
             Ok(reply) => reply,
             Err(e)
                 if e.is::<std::io::Error>()
                     || e.is::<tokio_tungstenite::tungstenite::Error>()
-                    || e.is::<tokio::time::error::Elapsed>() =>
+                    || e.is::<tokio::time::error::Elapsed>()
+                    || e.downcast_ref::<ClientError>()
+                        .is_some_and(ClientError::is_unreachable) =>
             {
-                let mut next = self.reconnect().await?;
+                let mut next = self.reopened().await?;
                 if (needs_edits && !next.lock_edits)
                     || next.deployment != self.deployment
                     || next.principal != self.principal
@@ -412,16 +544,16 @@ impl Client {
                 {
                     return Err(e);
                 }
-                next.resolve_instances(entry).await?;
-                let reply = next.exchange(bytes).await?;
+                next.resolve_instances(&entry).await?;
+                let reply = next.exchange(key, bytes).await?;
                 *self = next;
                 reply
             }
             Err(e) => return Err(e),
         };
-        let mut result = if event.is_some() || designation {
+        let result = if event.is_some() || designation {
             let (frame, _) = FrameMessage::decode_batch(&reply)?;
-            self.sequence(frame.seq)?;
+
             let item = frame
                 .replies
                 .iter()
@@ -443,7 +575,7 @@ impl Client {
                 },
             }
         } else {
-            let json = if create {
+            let json = if is_create {
                 self.created(&reply, &address)?
             } else {
                 self.saved(&reply, id, false, &address)?
@@ -453,7 +585,13 @@ impl Client {
                 ..Default::default()
             }
         };
-        self.record(entry, &mut result.json)?;
-        Ok(result)
+        if matches!(
+            result.json["status"].as_str(),
+            Some("plan-changed" | "refused" | "undisclosed")
+        ) || entry.verb == "save"
+        {
+            self.clear_cache();
+        }
+        self.record(entry, result).await
     }
 }

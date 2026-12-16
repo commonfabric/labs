@@ -26,17 +26,69 @@ use tokio::{
 };
 use tokio_rustls::{
     TlsConnector,
-    rustls::{ClientConfig, RootCertStore},
+    rustls::{
+        ClientConfig as TlsConfig, RootCertStore,
+        pki_types::{CertificateDer, pem::PemObject},
+    },
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-use crate::{Failure, Id, Journal, Json, Result, json, random, usage};
+mod routes;
+use crate::{ClientError, ClientResult, Failure, Id, Journal, Json, Result, json, random, usage};
+use routes::Routes;
+pub(crate) use routes::{Inbox, Key};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Network deadlines and additional PEM certificates trusted by both transports.
+#[derive(Clone, Debug)]
+pub struct ClientConfig {
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub ca_roots: Vec<Vec<u8>>,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: TIMEOUT,
+            request_timeout: TIMEOUT,
+            ca_roots: Vec::new(),
+        }
+    }
+}
+
+impl ClientConfig {
+    fn tls(&self) -> Result<Arc<TlsConfig>> {
+        let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for pem in &self.ca_roots {
+            let count = roots.len();
+            for der in CertificateDer::pem_slice_iter(pem) {
+                roots
+                    .add(der.map_err(|_| usage("Invalid PEM certificate"))?)
+                    .map_err(|_| usage("Invalid CA certificate"))?;
+            }
+            if roots.len() == count {
+                return Err(usage("Expected a PEM certificate").into());
+            }
+        }
+        #[expect(
+            deprecated,
+            reason = "Use the same ring provider as the WebSocket transport"
+        )]
+        let config = TlsConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        Ok(Arc::new(config))
+    }
+}
 
 /// Key and ordered authority statements for one session.
 pub struct Credentials {
@@ -47,22 +99,24 @@ pub struct Credentials {
 }
 
 struct Destination {
+    config: Arc<ClientConfig>,
     endpoint: String,
     authority: Authority,
     deployment: MlDsa65Did,
     journal: Journal,
 }
 
-/// One sequential request or subscription stream on a shared connection.
+/// A lease on a shared socket. Clones share request routing and interface metadata.
+#[derive(Clone)]
 pub struct Client {
     commands: mpsc::Sender<Command>,
-    inbox: mpsc::Receiver<Result<Vec<u8>>>,
+    routes: Arc<Routes>,
     session: u32,
     reads_for: Option<ReadDelegation>,
     /// Session count bound advertised by the deployment.
     pub max_sessions: Option<u32>,
     pub(crate) lock_edits: bool,
-    pub(crate) system_patterns: Option<Json>,
+    pub(crate) system_patterns: Option<Arc<Json>>,
     pub(crate) credentials: Arc<Credentials>,
     pub(crate) endpoint: String,
     pub(crate) journal: Journal,
@@ -72,32 +126,33 @@ pub struct Client {
     pub(crate) principal: MlDsa65Did,
     pub(crate) branch: Option<u64>,
     token: Id,
-    sequence: u64,
+    pub(crate) config: Arc<ClientConfig>,
+    pub(crate) cache: crate::read::Cache,
     pub retry_window_ms: u64,
     pub limits: Limits,
 }
 
-async fn http_json(authority: &str, tls: bool, request: Request<Full<Bytes>>) -> Result<Json> {
+pub(crate) async fn http<B>(
+    authority: &str,
+    tls: bool,
+    config: &ClientConfig,
+    request: Request<B>,
+) -> Result<hyper::Response<hyper::body::Incoming>>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let host = authority.parse::<hyper::http::uri::Authority>()?;
     let name = host.host().trim_matches(['[', ']']);
-    let tcp =
-        TcpStream::connect((name, host.port_u16().unwrap_or(if tls { 443 } else { 80 }))).await?;
+    let tcp = TcpStream::connect((name, host.port_u16().unwrap_or(if tls { 443 } else { 80 })))
+        .await
+        .map_err(|e| ClientError::Unreachable(e.to_string()))?;
     let stream = if tls {
-        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        #[expect(
-            deprecated,
-            reason = "Use the same ring provider as the WebSocket transport"
-        )]
-        let config = ClientConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
         MaybeTlsStream::Rustls(
-            TlsConnector::from(Arc::new(config))
+            TlsConnector::from(config.tls()?)
                 .connect(name.to_owned().try_into()?, tcp)
-                .await?,
+                .await
+                .map_err(|e| ClientError::Unreachable(e.to_string()))?,
         )
     } else {
         MaybeTlsStream::Plain(tcp)
@@ -106,8 +161,23 @@ async fn http_json(authority: &str, tls: bool, request: Request<Full<Bytes>>) ->
     tokio::spawn(connection);
     let response = sender.send_request(request).await?;
     if !response.status().is_success() {
-        return Err(format!("Server returned {}", response.status()).into());
+        let message = format!("Server returned {}", response.status());
+        return Err(if response.status() == hyper::StatusCode::NOT_FOUND {
+            ClientError::NotFound(message)
+        } else {
+            ClientError::Refused {
+                class: Some(response.status().to_string()),
+                message,
+            }
+        }
+        .into());
     }
+    Ok(response)
+}
+
+pub(crate) async fn response_json(
+    response: hyper::Response<hyper::body::Incoming>,
+) -> Result<Json> {
     let bytes = Limited::new(response.into_body(), 1024 * 1024)
         .collect()
         .await?
@@ -115,11 +185,11 @@ async fn http_json(authority: &str, tls: bool, request: Request<Full<Bytes>>) ->
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-async fn discover(authority: &str, tls: bool) -> Result<Json> {
+async fn discover(authority: &str, tls: bool, config: &ClientConfig) -> Result<Json> {
     let request = Request::get("/.well-known/cf-server")
         .header("host", authority)
         .body(Full::default())?;
-    let mut body = http_json(authority, tls, request).await?;
+    let mut body = response_json(http(authority, tls, config, request).await?).await?;
     let signature = body
         .as_object_mut()
         .and_then(|m| m.remove("signature"))
@@ -194,6 +264,7 @@ fn control(bytes: &[u8]) -> Result<Option<Control>> {
 async fn discover_endpoint(
     endpoint: &str,
     credentials: &Credentials,
+    config: &ClientConfig,
 ) -> Result<(Uri, Authority, MlDsa65Did, Json)> {
     let uri: Uri = endpoint
         .parse()
@@ -212,7 +283,7 @@ async fn discover_endpoint(
         .ok_or_else(|| usage("Expected a WebSocket origin"))?;
     let authority = Authority::new(host.host(), host.port_u16())?;
     let host = host.as_str();
-    let body = discover(host, scheme == "wss").await?;
+    let body = discover(host, scheme == "wss", config).await?;
     let deployment: MlDsa65Did = body["identity"]
         .as_str()
         .ok_or("No deployment identity")?
@@ -239,8 +310,11 @@ impl Client {
         if !credentials.chain.is_empty() || credentials.scope.is_some() {
             return Err(usage("Use a direct operator key without a session scope").into());
         }
-        let (uri, _, deployment, _) =
-            timeout(TIMEOUT, discover_endpoint(endpoint, credentials)).await??;
+        let (uri, _, deployment, _) = timeout(
+            TIMEOUT,
+            discover_endpoint(endpoint, credentials, &ClientConfig::default()),
+        )
+        .await??;
         // The operator waits for all destinations, including any paged
         // migrations interleaved with live writers.
         timeout(Duration::from_secs(300), async {
@@ -259,7 +333,16 @@ impl Client {
                 .header("host", authority)
                 .header("content-type", "application/octet-stream")
                 .body(Full::new(Bytes::from(body)))?;
-            http_json(authority, uri.scheme_str() == Some("wss"), request).await
+            response_json(
+                http(
+                    authority,
+                    uri.scheme_str() == Some("wss"),
+                    &ClientConfig::default(),
+                    request,
+                )
+                .await?,
+            )
+            .await
         })
         .await?
     }
@@ -271,75 +354,120 @@ impl Client {
         journal: Journal,
         branch: Option<u64>,
     ) -> Result<Self> {
-        timeout(
-            TIMEOUT,
-            Self::open(endpoint, credentials, journal, branch, None),
+        Self::connect_inner(
+            endpoint,
+            credentials,
+            journal,
+            branch,
+            None,
+            Arc::new(ClientConfig::default()),
+            None,
         )
-        .await?
+        .await
     }
 
-    pub(crate) async fn reconnect(&self) -> Result<Self> {
-        let mut next = timeout(
-            TIMEOUT,
-            Self::open(
-                &self.endpoint,
-                self.credentials.clone(),
-                self.journal.clone(),
-                self.branch,
-                self.reads_for.clone(),
-            ),
+    /// Applies one deadline to discovery, TLS, and signed session opening.
+    pub async fn connect_with_config(
+        endpoint: &str,
+        credentials: Arc<Credentials>,
+        journal: Journal,
+        branch: Option<u64>,
+        config: ClientConfig,
+    ) -> ClientResult<Self> {
+        Self::connect_inner(
+            endpoint,
+            credentials,
+            journal,
+            branch,
+            None,
+            Arc::new(config),
+            None,
         )
-        .await??;
+        .await
+        .map_err(ClientError::classify)
+    }
+
+    /// Replaces this lease only after authenticating the same deployment.
+    /// Handles and subscriptions on the prior lease remain bound to it.
+    pub async fn reconnect(&mut self) -> ClientResult<()> {
+        *self = self.reopened().await.map_err(ClientError::classify)?;
+        Ok(())
+    }
+
+    pub(crate) async fn reopened(&self) -> Result<Self> {
+        let mut next = Self::connect_inner(
+            &self.endpoint,
+            self.credentials.clone(),
+            self.journal.clone(),
+            self.branch,
+            self.reads_for.clone(),
+            self.config.clone(),
+            Some(&self.deployment),
+        )
+        .await?;
         next.journal_root = self.journal_root.clone();
         Ok(next)
     }
 
-    async fn open(
+    async fn connect_inner(
         endpoint: &str,
         credentials: Arc<Credentials>,
         journal: Journal,
         branch: Option<u64>,
         reads_for: Option<ReadDelegation>,
+        config: Arc<ClientConfig>,
+        pinned: Option<&MlDsa65Did>,
     ) -> Result<Self> {
-        let (uri, authority, deployment, body) = discover_endpoint(endpoint, &credentials).await?;
-        let scheme = uri.scheme_str().ok_or("Missing deployment scheme")?;
-        let host = uri
-            .authority()
-            .ok_or("Missing deployment authority")?
-            .as_str();
-        let path = body["socket"]
-            .as_str()
-            .filter(|p| p.starts_with('/') && !p.starts_with("//"))
-            .ok_or("Expected same-origin socket path")?;
-        let mut request = format!("{scheme}://{host}{path}").into_client_request()?;
-        request
-            .headers_mut()
-            .insert("sec-websocket-protocol", PROTOCOL.parse()?);
-        let (socket, response) = connect_async(request).await?;
-        if response
-            .headers()
-            .get("sec-websocket-protocol")
-            .is_none_or(|h| h != PROTOCOL)
-        {
-            return Err("Row protocol missing".into());
-        }
-        let destination = Destination {
-            endpoint: endpoint.into(),
-            authority,
-            deployment,
-            journal,
-        };
-        let mut client = Self::authenticate(
-            socket,
-            host.into(),
-            destination,
-            credentials,
-            reads_for,
-            branch,
-        )
-        .await?;
-        client.system_patterns = body.get("system_patterns").cloned();
-        Ok(client)
+        timeout(config.connect_timeout, async {
+            let tls = config.tls()?;
+            let (uri, authority, deployment, body) =
+                discover_endpoint(endpoint, &credentials, &config).await?;
+            if pinned.is_some_and(|d| d != &deployment) {
+                return Err("Deployment identity mismatch".into());
+            }
+            let scheme = uri.scheme_str().ok_or("Missing deployment scheme")?;
+            let host = uri
+                .authority()
+                .ok_or("Missing deployment authority")?
+                .as_str();
+            let path = body["socket"]
+                .as_str()
+                .filter(|p| p.starts_with('/') && !p.starts_with("//"))
+                .ok_or("Expected same-origin socket path")?;
+            let mut request = format!("{scheme}://{host}{path}").into_client_request()?;
+            request
+                .headers_mut()
+                .insert("sec-websocket-protocol", PROTOCOL.parse()?);
+            let (socket, response) =
+                connect_async_tls_with_config(request, None, false, Some(Connector::Rustls(tls)))
+                    .await?;
+            if response
+                .headers()
+                .get("sec-websocket-protocol")
+                .is_none_or(|h| h != PROTOCOL)
+            {
+                return Err("Row protocol missing".into());
+            }
+            let destination = Destination {
+                config,
+                endpoint: endpoint.into(),
+                authority,
+                deployment,
+                journal,
+            };
+            let mut client = Self::authenticate(
+                socket,
+                host.into(),
+                destination,
+                credentials,
+                reads_for,
+                branch,
+            )
+            .await?;
+            client.system_patterns = body.get("system_patterns").cloned().map(Arc::new);
+            Ok(client)
+        })
+        .await?
     }
 
     async fn authenticate(
@@ -353,6 +481,7 @@ impl Client {
         let (commands, ready) = Connection::start(
             socket,
             host,
+            destination.config.request_timeout,
             destination.deployment.clone(),
             credentials.clone(),
             reads_for.clone(),
@@ -376,6 +505,7 @@ impl Client {
         branch: Option<u64>,
     ) -> Self {
         let Destination {
+            config,
             endpoint,
             authority,
             deployment,
@@ -397,10 +527,11 @@ impl Client {
             branch,
             reads_for,
             session: ready.session,
-            inbox: ready.inbox,
+            routes: ready.routes,
             principal: ready.principal,
             token: ready.token,
-            sequence: 0,
+            config,
+            cache: Default::default(),
             retry_window_ms: ready.retry_window_ms,
             limits: ready.limits,
             max_sessions: ready.max_sessions,
@@ -424,7 +555,7 @@ impl Client {
         if self.commands.is_closed() {
             return Err(disconnected().into());
         }
-        if self.inbox.is_closed() {
+        if !self.is_connected() {
             return Err("Session closed".into());
         }
         if credentials
@@ -435,12 +566,16 @@ impl Client {
             return Err("Deployment identity mismatch".into());
         }
         let (opening, ready) = Opening::new(credentials.clone(), reads_for.clone(), true);
-        self.commands
-            .send(Command::Further(Box::new(opening)))
-            .await
-            .map_err(|_| disconnected())?;
-        let ready = timeout(TIMEOUT, ready).await??;
+        let ready = timeout(self.config.request_timeout, async {
+            self.commands
+                .send(Command::Further(Box::new(opening)))
+                .await
+                .map_err(|_| disconnected())?;
+            ready.await.map_err(|_| disconnected())
+        })
+        .await??;
         let destination = Destination {
+            config: self.config.clone(),
             endpoint: self.endpoint.clone(),
             journal: self.journal_root.clone(),
             authority: self.authority.clone(),
@@ -471,65 +606,6 @@ impl Client {
     pub fn token(&self) -> &Id {
         &self.token
     }
-
-    pub(crate) fn sequence(&mut self, seq: u64) -> Result<()> {
-        if seq != self.sequence + 1 {
-            return Err("Out-of-order session delivery".into());
-        }
-        self.sequence = seq;
-        Ok(())
-    }
-
-    async fn send(&mut self, bytes: Vec<u8>) -> Result<()> {
-        if self.commands.is_closed() {
-            return Err(disconnected().into());
-        }
-        if self.inbox.is_closed() {
-            return Err("Session closed".into());
-        }
-        let bytes = Routing {
-            session: self.session,
-            ..Default::default()
-        }
-        .attach(bytes)
-        .ok_or("Invalid request route")?;
-        if bytes.len() > self.limits.message as usize {
-            return Err(usage("Request exceeds deployment limit").into());
-        }
-        timeout(
-            TIMEOUT,
-            self.commands.send(Command::Send(self.session, bytes)),
-        )
-        .await?
-        .map_err(|_| disconnected())?;
-        Ok(())
-    }
-
-    pub(crate) async fn exchange(&mut self, bytes: Vec<u8>) -> Result<Vec<u8>> {
-        self.send(bytes).await?;
-        timeout(TIMEOUT, self.receive()).await?
-    }
-
-    pub(crate) async fn receive(&mut self) -> Result<Vec<u8>> {
-        let bytes = self.inbox.recv().await.ok_or_else(disconnected)??;
-        if let Ok(ServerMessage::Refusal(m)) = ServerMessage::decode(&bytes) {
-            self.sequence(m.seq)?;
-            let detail = match m.reason {
-                Refusal::Busy { retry_after_ms } => {
-                    json!({"status":"busy","retry_after_ms":retry_after_ms})
-                }
-                Refusal::NotFound => json!({"status":"refused","class":"not-found"}),
-                Refusal::Limit { limit, value } => json!({
-                    "status":"refused",
-                    "class":"budget",
-                    "detail":commonfabric_core_protocol::outcome::Detail::Limit { limit, value },
-                }),
-                Refusal::Refused => json!({"status":"refused"}),
-            };
-            return Err(Failure(detail).into());
-        }
-        Ok(bytes)
-    }
 }
 
 fn disconnected() -> std::io::Error {
@@ -543,7 +619,7 @@ struct Ready {
     lock_edits: bool,
     session: u32,
     principal: MlDsa65Did,
-    inbox: mpsc::Receiver<Result<Vec<u8>>>,
+    routes: Arc<Routes>,
     retry_window_ms: u64,
     token: Id,
     limits: Limits,
@@ -552,7 +628,7 @@ struct Ready {
 
 enum Command {
     Further(Box<Opening>),
-    Send(u32, Vec<u8>),
+    Send(u32, Vec<u8>, Option<oneshot::Sender<()>>),
 }
 
 struct Opening {
@@ -646,12 +722,21 @@ impl Opening {
 
 struct Lease {
     credentials: Arc<Credentials>,
-    deliveries: mpsc::Sender<Result<Vec<u8>>>,
+    routes: std::sync::Weak<Routes>,
+    sequence: u64,
     proof: Proof,
     nonce: [u8; 16],
     renewing: bool,
     renew_at: Option<Instant>,
     expires: Instant,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(routes) = self.routes.upgrade() {
+            routes.close(None);
+        }
+    }
 }
 
 impl Lease {
@@ -678,6 +763,7 @@ impl Lease {
 /// One task owns all socket I/O. A slow transcript cannot block another
 /// session's renewals or consume its replies.
 struct Connection {
+    request_timeout: Duration,
     socket: Socket,
     host: String,
     deployment: MlDsa65Did,
@@ -690,6 +776,7 @@ impl Connection {
     fn start(
         socket: Socket,
         host: String,
+        request_timeout: Duration,
         deployment: MlDsa65Did,
         credentials: Arc<Credentials>,
         reads_for: Option<ReadDelegation>,
@@ -697,6 +784,7 @@ impl Connection {
         let (opening, ready) = Opening::new(credentials, reads_for, false);
         let (tx, rx) = mpsc::channel(16);
         let mut connection = Self {
+            request_timeout,
             socket,
             host,
             deployment,
@@ -715,7 +803,11 @@ impl Connection {
     }
 
     async fn send(&mut self, bytes: Vec<u8>) -> Result<()> {
-        timeout(TIMEOUT, self.socket.send(Message::Binary(bytes.into()))).await??;
+        timeout(
+            self.request_timeout,
+            self.socket.send(Message::Binary(bytes.into())),
+        )
+        .await??;
         Ok(())
     }
 
@@ -743,9 +835,12 @@ impl Connection {
 
     async fn command(&mut self, command: Command) -> Result<()> {
         match command {
-            Command::Send(id, bytes) => {
+            Command::Send(id, bytes, sent) => {
                 if self.leases.contains_key(&id) {
                     self.send(bytes).await?;
+                    if let Some(sent) = sent {
+                        let _ = sent.send(());
+                    }
                 }
             }
             Command::Further(opening) => {
@@ -766,8 +861,12 @@ impl Connection {
 
     async fn renew(&mut self, session: u32) -> Result<()> {
         let lease = self.leases.get_mut(&session).ok_or("Unknown session")?;
-        if lease.deliveries.is_closed() || Instant::now() >= lease.expires {
-            let _ = lease.deliveries.try_send(Err("Lease expired".into()));
+        if lease.routes.strong_count() == 0 || Instant::now() >= lease.expires {
+            if let Some(routes) = lease.routes.upgrade() {
+                routes.close(Some(&Failure(
+                    json!({"status":"closing","reason":"expired"}),
+                )));
+            }
             self.leases.remove(&session);
             return Ok(());
         }
@@ -803,10 +902,10 @@ impl Connection {
             if !matches!(kind, 4..=7 | 10 | 11 | 21 | 23 | 25 | 27 | 29) {
                 return Err("Unexpected client message".into());
             }
-            if let Some(lease) = self.leases.get(&id)
-                && lease.deliveries.try_send(Ok(bytes)).is_err()
+            if let Some(lease) = self.leases.get_mut(&id)
+                && let Some(routes) = lease.routes.upgrade()
             {
-                self.leases.remove(&id);
+                routes.dispatch(bytes.into(), &mut lease.sequence)?;
             }
             return Ok(());
         }
@@ -816,8 +915,10 @@ impl Connection {
                 let _ = opening.reply.send(Err(error));
             }
             Err(error) => {
-                if let Some(lease) = self.leases.remove(&id) {
-                    let _ = lease.deliveries.try_send(Err(error));
+                if let Some(lease) = self.leases.remove(&id)
+                    && let Some(routes) = lease.routes.upgrade()
+                {
+                    routes.close(error.downcast_ref());
                 }
             }
             Ok(Some(Control::Challenge {
@@ -865,12 +966,12 @@ impl Connection {
                     return Err("Invalid session principal or number".into());
                 }
                 self.limit = route.max_sessions.or(self.limit);
-                let (deliveries, inbox) = mpsc::channel(32);
+                let routes = Arc::new(Routes::default());
                 let ready = Ready {
                     lock_edits: offers.iter().any(|name| name == LOCK_EDITS),
                     session: id,
                     principal: proof.principal.clone(),
-                    inbox,
+                    routes: routes.clone(),
                     retry_window_ms,
                     limits,
                     token,
@@ -878,7 +979,8 @@ impl Connection {
                 };
                 let mut lease = Lease {
                     credentials: opening.credentials.clone(),
-                    deliveries,
+                    routes: Arc::downgrade(&routes),
+                    sequence: 0,
                     proof,
                     nonce: renewal_nonce,
                     renewing: false,
@@ -902,7 +1004,9 @@ impl Connection {
                     Err("Unexpected renewal".into())
                 };
                 if let Err(error) = result {
-                    let _ = lease.deliveries.try_send(Err(error));
+                    if let Some(routes) = lease.routes.upgrade() {
+                        routes.close(error.downcast_ref());
+                    }
                     self.leases.remove(&id);
                 }
             }

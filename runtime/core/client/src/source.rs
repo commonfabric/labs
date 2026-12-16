@@ -1,5 +1,6 @@
 //! Conditional installs, nonmutating compile reports and direct source reads.
 
+use crate::session::Key;
 use crate::{Address, Client, Id, Json, Result, SourceBundle, json, space, usage, values};
 use commonfabric_core_protocol::{
     administration::{Condition as WireCondition, Options},
@@ -78,8 +79,9 @@ impl Client {
         };
         let entry = save.bundle.entry.clone();
         let args = json!({"entry":entry,"condition":format!("{condition:?}")});
+        let request_id = self.request_id()?;
         let bytes = SourceMessage::SavePattern {
-            request_id: 1,
+            request_id,
             space: space(address)?.to_vec(),
             bundle: save.bundle,
             lock_mode,
@@ -93,7 +95,7 @@ impl Client {
             )
         })?;
         if save.check {
-            let reply = self.exchange(bytes).await?;
+            let reply = self.exchange(Key::Request(request_id), bytes).await?;
             self.saved(&reply, id, true, address)
         } else {
             Ok(self
@@ -112,8 +114,8 @@ impl Client {
     ) -> Result<Json> {
         let Some((
             SourceMessage::SavePatternResult {
-                seq,
-                request_id: 1,
+                seq: _,
+                request_id: _,
                 result,
                 outcome,
             },
@@ -122,7 +124,7 @@ impl Client {
         else {
             return Err("Expected save result".into());
         };
-        self.sequence(seq)?;
+
         if options.client_event_id.as_deref().is_some_and(|v| v != id) {
             return Err("Save ID mismatch".into());
         }
@@ -208,18 +210,22 @@ impl Client {
     /// Fetches the owner's bundle without opening any subscription.
     pub async fn source(&mut self, address: &Address, hash: Id) -> Result<Json> {
         self.check_authority(address)?;
+        let request_id = self.request_id()?;
         let request = SourceMessage::FetchSource {
-            request_id: 1,
+            request_id,
             space: space(address)?.to_vec(),
             plan_hash: hash,
         };
         let bytes = self
-            .exchange(request.encode().ok_or("Invalid source request")?)
+            .exchange(
+                Key::Request(request_id),
+                request.encode().ok_or("Invalid source request")?,
+            )
             .await?;
         let Some((
             SourceMessage::SourceReply {
-                seq,
-                request_id: 1,
+                seq: _,
+                request_id: _,
                 plan_hash,
                 result,
             },
@@ -228,7 +234,7 @@ impl Client {
         else {
             return Err("Expected source reply".into());
         };
-        self.sequence(seq)?;
+
         if plan_hash != hash {
             return Err("Source plan mismatch".into());
         }
