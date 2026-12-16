@@ -263,6 +263,22 @@ describe("runner-controller", () => {
           });
         });
 
+        it("keeps the report held over the one a new connection opens with when either does not say when its pass ended", async () => {
+          for (const [held, opening] of [[undefined, NOW], [NOW, undefined]]) {
+            const fake = new FakeController();
+            await fake.controller.connect();
+            await fake.write(encodeReport({ kind: 3, atMs: held, errors: ["x"] }));
+            await fake.end();
+            await fake.controller.connect();
+            let calls = 0;
+            fake.controller.listen(() => calls++);
+
+            await fake.write(joined(encodeReport({ ...FULL, kind: 1, atMs: opening }), encodeReport({ kind: 3, errors: ["y"] })));
+
+            expect([calls, fake.controller.state?.latest?.failure]).toEqual([1, "y"]);
+          }
+        });
+
         it("keeps a failure over the earlier pass a new connection opens with", async () => {
           const fake = new FakeController();
           await fake.controller.connect();

@@ -847,12 +847,12 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
       // whose runner neither works nor waits is taken to be still starting. A
       // report that does not give those numbers is of no help here.
       const fleet = pool.fleet;
-      const counted = fleet !== null && fleet.idle !== null && fleet.busy !== null && fleet.target !== null;
-      const handoff = fleet?.handoff ?? 0;
+      const counted = fleet !== null && fleet.idle !== null && fleet.busy !== null && fleet.handoff !== null &&
+        fleet.target !== null;
       const began = counted ? fleet.began ?? Infinity : Infinity;
       const started = box.jobs.filter((job) => (job.since ?? -Infinity) > began).length;
-      const waiting = counted ? Math.max(0, fleet.idle - fleet.trimmed - handoff) : box.idle;
-      const starting = counted ? fleet.target - fleet.busy - handoff - waiting : 0;
+      const waiting = counted ? Math.max(0, fleet.idle - fleet.trimmed - fleet.handoff) : box.idle;
+      const starting = counted ? fleet.target - fleet.busy - fleet.handoff - waiting : 0;
       const idle = Math.max(0, waiting - started);
       const vms = Math.max(0, starting + Math.min(0, waiting - started));
       const boxKey = `${pool.id}\n${box.id}`;

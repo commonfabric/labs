@@ -1070,9 +1070,12 @@ describe("runner-board", () => {
 
     describe("the idle runners and starting VMs in a box of places", () => {
       // What holds each of the six places of the box, given `jobs` and the
-      // controller's report `fleet`, or none.
+      // controller's report `fleet`, which hands no jobs out unless it says,
+      // or none.
       const occupants = (jobs: ActiveJob[], fleet?: Partial<ControllerReport>) => {
-        const fleets: Record<string, ControllerReport> = fleet === undefined ? {} : { [BOX]: controllerReport(fleet) };
+        const fleets: Record<string, ControllerReport> = fleet === undefined
+          ? {}
+          : { [BOX]: controllerReport({ handoff: 0, ...fleet }) };
         const built = board(jobs, autoscaledRunners(), [], { [BOX]: 6 }, fleets);
         return boxOf(steadyBoard(built, newSteadiness()), AUTOSCALED_POOL, BOX).slots
           ?.map((slot) => slot.job?.id ?? slot.occupant);
@@ -1095,7 +1098,7 @@ describe("runner-board", () => {
           const { idle, starting } = boxOf(
             steadyBoard(
               board([on(1, first)], autoscaledRunners(), [], { [BOX]: capacity }, {
-                [BOX]: controllerReport({ busy: 1, idle: 5, trimmed: 1, target: 9 }),
+                [BOX]: controllerReport({ busy: 1, idle: 5, handoff: 0, trimmed: 1, target: 9 }),
               }),
               newSteadiness(),
             ),
@@ -1133,8 +1136,9 @@ describe("runner-board", () => {
           .toEqual([1, "runner", "runner", "vm", null, null]);
       });
 
-      it("puts the idle runners GitHub lists in the first empty places when the report does not say how many VMs the controller wants, or how many runners are busy or idle", () => {
-        for (const fleet of [{ idle: 3, target: 4 }, { idle: 3, busy: 0 }, { busy: 0, target: 4 }]) {
+      it("puts the idle runners GitHub lists in the first empty places when the report does not say how many VMs the controller wants, or how many runners are busy, idle or handed jobs", () => {
+        const unsaid = [{ idle: 3, target: 4 }, { idle: 3, busy: 0 }, { busy: 0, target: 4 }, { idle: 3, busy: 0, target: 4, handoff: null }];
+        for (const fleet of unsaid) {
           expect(occupants([on(1, first)], fleet)).toEqual([1, "runner", null, null, null, null]);
         }
       });

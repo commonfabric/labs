@@ -637,7 +637,7 @@ describe("runner-view", () => {
             const elements = mount();
             const { view } = viewOf(elements);
 
-            view.show(fleetBoard(controllerReport({ busy: 0, idle: 1, target: 2 })), noOutcome, true);
+            view.show(fleetBoard(controllerReport({ busy: 0, idle: 1, handoff: 0, target: 2 })), noOutcome, true);
 
             const rings = context2dOf(elements.chrome).marks.flatMap((mark) =>
               mark.kind === "stroke" && mark.shapes.length === 1 && mark.shapes[0].kind === "circle"
@@ -1118,7 +1118,7 @@ describe("runner-view", () => {
           it("names a place holding an idle runner, one holding a starting VM, and an empty one", () => {
             const elements = mount();
             const { view } = viewOf(elements);
-            view.show(fleetBoard(controllerReport({ busy: 0, idle: 1, target: 2 })), noOutcome, true);
+            view.show(fleetBoard(controllerReport({ busy: 0, idle: 1, handoff: 0, target: 2 })), noOutcome, true);
 
             const names = outlines(elements.chrome).slice(0, 3).map(({ x, y }) => {
               pointAt(elements.board, x, y);
@@ -1417,7 +1417,7 @@ describe("runner-view", () => {
       const elements = mount();
       const { opened } = await follow(elements);
       const socket = opened[0][1];
-      const pass = controllerReport({ busy: 0, idle: 2, target: 5, requested: 1 });
+      const pass = controllerReport({ busy: 0, idle: 2, handoff: 0, target: 5, requested: 1 });
       const wanted = () => texts(elements.chrome).some(({ text }) => text.endsWith("2 idle · 2 booting · 1 requested"));
 
       socket.deliver(snapshot([], { controller: heard(pass) }));

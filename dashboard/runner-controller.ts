@@ -217,7 +217,8 @@ export class RunnerController {
    * each report, and tells the listeners of each, and of the connection's
    * end. The report a connection opens with, the controller's last pass that
    * succeeded, is held only if that pass ended after the one held, so that a
-   * failure since is kept.
+   * failure since is kept; when either does not say when it ended, the one
+   * held is kept.
    */
   async #hear(connection: RelayConnection): Promise<void> {
     const frames = new FrameReader(connection.readable);
@@ -229,7 +230,9 @@ export class RunnerController {
         const report = await readReport(frames);
         if (report === undefined) break;
         this.#heardAt = Date.now();
-        const older = first && (report?.at ?? Infinity) < (this.#latest?.at ?? -Infinity);
+        const held = this.#latest;
+        const at = report?.at ?? null;
+        const older = first && held !== null && (at === null || held.at === null || at < held.at);
         first = false;
         if (report === null || older) continue;
         this.#latest = report;

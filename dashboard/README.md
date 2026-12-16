@@ -995,9 +995,9 @@ repository) streams a report of each of its passes, which the server reads
 controller and its latest pass succeeded, the `cf-spot` pool shows what that
 pass reported, as the pass left the fleet. Its idle runners, without those it
 removed as surplus and those it had handed jobs, and rather than those GitHub
-lists, wait in the box's first empty places. Every other VM it wants that has
-no runner working on a job is taken to be still starting, and waits in the
-empty places after them, outlined in dashes, less strongly than an idle runner
+lists, wait in the box's first empty places. Every other VM it wants, whose
+runner neither works on a job nor has just been handed one, is taken to be
+still starting, and waits in the empty places after them, outlined in dashes, less strongly than an idle runner
 and more strongly than an empty place. Each job still running that started
 after the pass began has taken one of them, an idle runner first, so it is not
 counted twice. The pool's heading ends with how many of its runners are idle,
