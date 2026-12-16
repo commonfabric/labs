@@ -208,10 +208,11 @@ struct State {
     /// Whether a process of the harness has ended. One of its requests may
     /// be read from the connection it left afterwards.
     ended: bool,
-    /// The last request of a process that ended, by its place in
-    /// `recorded`, where the harness's store holds no attempt for it, so
-    /// that the harness may send it again.
-    unstored: Option<usize>,
+    /// The requests of a process that ended, by their place in `recorded`,
+    /// that the harness's store holds no attempt for, so that the harness
+    /// may send them again. A failed attempt need not be durable before the
+    /// next is sent, so there can be several.
+    unstored: Vec<usize>,
     /// The requests, by their place in `recorded`, that the harness sent
     /// again after its process ended.
     repeated: BTreeSet<usize>,
@@ -451,15 +452,16 @@ impl Handler for Shared {
                 format!("request {number}: the kit did not say what the harness had stored"),
             );
         }
-        // The first request of a process that was started again is the last
-        // one of the process before, where the response to that was lost
-        // with the process.
-        if let Some(earlier) = state.unstored.take()
+        // The first request of a process that was started again is the first
+        // one of the process before whose attempt was lost with it. Those
+        // after it are sent again in their turn.
+        let unstored = std::mem::take(&mut state.unstored);
+        if let Some(&earlier) = unstored.first()
             && state.recorded[earlier].body == state.recorded[index].body
             && let Some(step) = state.recorded[earlier].step
         {
             state.next = step;
-            state.repeated.insert(earlier);
+            state.repeated.extend(unstored);
         }
         let step = state.next;
         let Some(expected) = self.script.steps.get(step) else {
@@ -729,9 +731,7 @@ impl Gateway {
                 state.recorded[*index].step.is_some() && !state.repeated.contains(index)
             })
             .collect();
-        state.unstored = (attempts < sent.len())
-            .then(|| sent.last().copied())
-            .flatten();
+        state.unstored = sent.get(attempts..).unwrap_or_default().to_vec();
         self.shared.changed.notify_all();
     }
 
@@ -1104,6 +1104,34 @@ mod tests {
         let reply = json(&asking.join().unwrap());
         assert_eq!(reply["output"][0]["content"][0]["text"], "late");
         assert!(gateway.recorded()[0].left.is_some());
+    }
+
+    #[test]
+    fn htest_15_each_request_whose_attempt_was_lost_is_served_again_by_its_step() {
+        let status = |code| Step {
+            format: None,
+            capture: Vec::new(),
+            hold: false,
+            respond: Respond::Status(StatusReply {
+                code,
+                body: Value::Null,
+            }),
+        };
+        let steps = vec![status(503), status(502), message("Hello.")];
+        let gateway = gateway(WireFormat::Responses, steps);
+        let body = json!({ "model": "m", "input": "go" });
+        let codes = |count: usize| -> Vec<u16> {
+            (0..count)
+                .map(|_| post(&gateway, "/v1/responses", &body).status)
+                .collect()
+        };
+        assert_eq!(codes(3), [503, 502, 200]);
+        // The store holds the first attempt alone.
+        gateway.interrupted();
+        gateway.resumed(1);
+        assert_eq!(codes(2), [502, 200]);
+        assert_eq!(gateway.recorded_once().len(), 3);
+        assert!(gateway.problems().is_empty());
     }
 
     #[test]
