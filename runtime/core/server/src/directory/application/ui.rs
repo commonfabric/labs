@@ -434,7 +434,7 @@ impl Browser {
         if let Some(members) = &members {
             eval.query_bindings = Some(members);
         }
-        let mut image = view_image(plan, &request, &eval, &display, labels, project)?;
+        let mut image = view_image(plan, &request, &eval, &display, labels, project).ok()?;
         windows.origins = projection.origins;
         if project {
             windows.collect(live, peer, &eval, &request, &display, &image, labels, 0, 0)?;
@@ -673,8 +673,18 @@ impl Browser {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReadFailure {
+    pub cause: commonfabric_core_exec::Refusal,
+    pub bound: Option<(crate::protocol::call::Limit, u64)>,
+}
+
 /// Check every window selected by the template, even when a row client
 /// requests only the outer view. Delivery filters the result to that slot.
+///
+/// A refused evaluation gives the bound it reached, where it reached one.
+/// Which bound that is depends on everything the evaluation read (LABEL-34),
+/// so the caller decides whether its recipient may learn it.
 pub(super) fn view_image(
     plan: &ExecutablePlan,
     request: &BrowserSubscription,
@@ -682,15 +692,15 @@ pub(super) fn view_image(
     display: &commonfabric_core_kernel::Clearance,
     labels: &mut LabelDictionary,
     directory: bool,
-) -> Option<views::Image> {
+) -> Result<views::Image, ReadFailure> {
     let params = request
         .params
         .iter()
         .map(|p| constant_datum(p, &labels.public()))
         .collect::<Vec<_>>();
-    let mut counters = Default::default();
+    let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
     let mut image = views::Image::new();
-    views::walk(plan, request, |id, nested| {
+    let walked = views::walk(plan, request, |id, nested| {
         let query = plan.views[&id].query;
         let args = if nested.is_none()
             || plan.queries[&query]
@@ -730,9 +740,14 @@ pub(super) fn view_image(
             },
         );
         Ok(output.rows)
-    })
-    .ok()?;
-    Some(image)
+    });
+    match walked {
+        Ok(_) => Ok(image),
+        Err(cause) => Err(ReadFailure {
+            cause,
+            bound: counters.limit,
+        }),
+    }
 }
 
 /// The directory publishes every changed subscription in one frame. Each

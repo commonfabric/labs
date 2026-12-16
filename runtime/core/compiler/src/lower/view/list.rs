@@ -24,6 +24,7 @@ pub(super) struct PipelineOutput {
     pub mapped: bool,
     pub window: Option<Window>,
     pub untraced: bool,
+    pub collection_type: Option<TypeId>,
 }
 
 impl Pipeline {
@@ -780,6 +781,69 @@ impl<'a> Lower<'a, '_> {
         Ok(Some((edge, spec)))
     }
 
+    /// Recognizes stages that preserve the rows of a stored collection.
+    fn collection_rows(&mut self, f: &Frame, mut e: &'a Expression<'a>) -> Result<bool> {
+        let mut staged = false;
+        while let Expression::CallExpression(call) = e.get_inner_expression() {
+            if !matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,n) if matches!(n.as_str(),"filter"|"toSorted"|"slice"|"toReversed"))
+            {
+                return Ok(false);
+            }
+            let Some(member) = call.callee.as_member_expression() else {
+                return Ok(false);
+            };
+            staged = true;
+            e = member.object();
+        }
+        Ok(staged
+            && matches!(self.binding(f, e), Some(Binding::Field(name)) if self
+                .state
+                .get(&name)
+                .is_some_and(|s| s.field.is_none() && self.plan.inputs[&s.input].wish.is_none())))
+    }
+
+    /// Declares the index a window over a sort by one number field reads
+    /// (PLAN-101): the field, then the collection's order. A sort by
+    /// anything else declares none and is answered by a pass.
+    fn declare_window_index(&mut self, pipe: &Pipeline) {
+        let [scan, sort, window] = pipe.nodes.as_slice() else {
+            return;
+        };
+        let (Operator::Scan { relation }, Operator::Sort { compare, .. }, Operator::Window { .. }) =
+            (&scan.operator, &sort.operator, &window.operator)
+        else {
+            return;
+        };
+        let Some((sorted, field, direction)) =
+            commonfabric_core_verify::row_field_sort(&self.plan, *compare)
+        else {
+            return;
+        };
+        if sorted != *relation {
+            return;
+        }
+        let keys = commonfabric_core_verify::sorted_window_key(field, direction.clone());
+        let indexes = &mut self.plan.relations.get_mut(relation).unwrap().indexes;
+        if indexes
+            .values()
+            .any(|index| matches!(index, IndexDef::Ordered { keys: declared } if *declared == keys))
+        {
+            return;
+        }
+        // The index is named by its key, so the same key has the same
+        // name in every plan of the lineage.
+        let mut id = field.0
+            ^ if direction == Direction::Descending {
+                1 << 31
+            } else {
+                0
+            };
+        while indexes.contains_key(&SearchIndexId(id)) {
+            id = id.wrapping_add(1);
+        }
+        indexes.insert(SearchIndexId(id), IndexDef::Ordered { keys });
+    }
+
     pub(super) fn pipeline_output(
         &mut self,
         f: &mut Frame,
@@ -806,6 +870,7 @@ impl<'a> Lower<'a, '_> {
         };
         let mut mapped = map.is_some();
         let mut tail = None;
+        let mut collection_type = None;
         let mut edge = if let Some((edge, spec)) = self.output_window(&mut pipe, f, e, path)? {
             mapped = true;
             tail = Some(spec);
@@ -821,6 +886,19 @@ impl<'a> Lower<'a, '_> {
             // A bare union exports one value per row just like an identity map.
             mapped = !count;
             self.list_source(&mut pipe, window, 0)?
+        } else if map.is_none() && !count && self.collection_rows(f, window)? {
+            // A bare sort or filter exports the stored columns (PLAN-102).
+            // A map that returns a reference still exports that one value.
+            mapped = true;
+            let edge = self.list_source(&mut pipe, window, 0)?;
+            if let TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            } = self.plan.types[edge.row_type.0 as usize]
+            {
+                collection_type = Some(row_type);
+            }
+            self.declare_window_index(&pipe);
+            edge
         } else {
             return Ok(None);
         };
@@ -874,6 +952,7 @@ impl<'a> Lower<'a, '_> {
             edge,
             value,
             mapped,
+            collection_type,
         }))
     }
 

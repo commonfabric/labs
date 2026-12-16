@@ -155,6 +155,25 @@ On Unix, send the process SIGHUP to reload the feature lists from the same file.
 Sessions that no longer satisfy the requirements receive a closing message.
 Other settings take effect at startup.
 
+Set `CF_WORK_LOG` to a file path to record the store work of each request to a
+space. The server appends one JSON line for each request: its kind (`subscribe`,
+`window`, `event` or `other`), its time in `micros` from entering the directory
+to its outcome, which includes waking the space, the `rows_read`, `rows_decoded`
+and `pages_read` that the store binding counted on the space's projection reader
+while the request was served, and under `writer` the `rows_read`, `pages_read`,
+`bytes_read`, `bytes_written`, `syncs` and `transactions` it counted on the
+space's writer connection. A line holds no content of the space. The setting has
+no field in the configuration file and is read once at startup.
+
+Set `CF_CHECK_LOADS` to any value to check that a read loads everything its
+result depends on. A read of a row client loads only the relations its view
+reads. With the setting, the server computes each such read a second time from
+every relation of the instance, and panics with both results when the rows and
+labels it would send, the positions, the read's dependencies or the bound it
+would state differ. Every read then costs a load of the whole instance, so the
+setting is for tests and for diagnosis. It has no field in the configuration
+file and is read once at startup.
+
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact
 origin such as `https://example.ts.net:8090` can be supplied with

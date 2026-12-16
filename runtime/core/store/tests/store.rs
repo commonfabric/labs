@@ -660,6 +660,165 @@ fn t_store_17_migrates_layouts_and_promotes_columns_atomically() {
     );
 }
 
+/// Default keys need no dictionary entries. An unknown key class refuses
+/// the installation before publication.
+#[test]
+fn t_store_17_a_new_index_puts_rows_with_default_labels_in_the_default_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = Store::open(&path).unwrap();
+    let mut plan = plan();
+    store.install_plan(&plan).unwrap();
+    let public = (0..3).map(|n| row(n, 0)).collect::<Vec<_>>();
+    store
+        .write(|write| {
+            for row in &public {
+                write.upsert(RELATION, row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let added = Index::Declared(124);
+    plan.relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .indexes
+        .insert(
+            SearchIndexId(124),
+            IndexDef::Ordered {
+                keys: vec![OrderKey {
+                    column: OrderColumn::Field { field: FieldId(2) },
+                    direction: Direction::Descending,
+                }],
+            },
+        );
+    store.install_plan(&plan).unwrap();
+    let newest = |store: &mut Store| {
+        store
+            .reader()
+            .unwrap()
+            .read(|read| {
+                read.window(
+                    RELATION,
+                    Window {
+                        class: 0,
+                        ..window(added)
+                    },
+                )
+            })
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(newest(&mut store), [id(2), id(1), id(0)]);
+    store.park().unwrap();
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(newest(&mut store), [id(2), id(1), id(0)]);
+
+    // A row with a label of its own: a field's label enters the class of an
+    // index on that field, and only the host can join the two.
+    let mut labeled = row(3, 0);
+    labeled.field_labels.insert(2, GRANTED);
+    labeled.visibility.insert(added, GRANTED);
+    store
+        .write(|write| write.upsert(RELATION, &labeled))
+        .unwrap();
+    plan.relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .indexes
+        .insert(
+            SearchIndexId(125),
+            IndexDef::Ordered {
+                keys: vec![OrderKey {
+                    column: OrderColumn::Field { field: FieldId(2) },
+                    direction: Direction::Ascending,
+                }],
+            },
+        );
+    assert!(store.install_plan(&plan).is_err());
+}
+
+/// The first free position counts only one owner's rows of one partition. A
+/// row with no position, or one that can expire, leaves it unknown.
+#[test]
+fn an_append_position_follows_the_rows_of_its_owner_and_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let at = |number: u64, owner: u64, partition: u32, position: Option<u64>| Row {
+        owner: id(owner),
+        partition,
+        occurrence: position.map(|position| position.to_be_bytes().to_vec()),
+        ..row(number, 0)
+    };
+    let mut expiring = at(5, 12, 0, Some(3));
+    expiring.expiry = Some(commonfabric_core_store::TimestampSecs(63));
+    let rows = [
+        at(0, 10, 0, Some(4)),
+        at(1, 10, 0, Some(300)),
+        at(2, 10, 7, Some(9)),
+        at(3, 11, 0, Some(1)),
+        at(4, 11, 0, None),
+        expiring,
+    ];
+    store
+        .write(|write| {
+            for row in &rows {
+                write.upsert(RELATION, row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    let mut next = |owner, partition| {
+        reader
+            .read(|read| read.append_position(RELATION, &id(owner), partition))
+            .unwrap()
+    };
+    assert_eq!(next(10, 0), Some(301));
+    assert_eq!(next(10, 7), Some(10));
+    assert_eq!(next(13, 0), Some(0), "an owner with no rows");
+    assert_eq!(next(11, 0), None, "a row has no position");
+    assert_eq!(next(12, 0), None, "a row can expire");
+}
+
+fn append_fallback(position: Option<u64>, expiry: Option<i64>) {
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&plan()).unwrap();
+    let mut row = row(1, 0);
+    row.occurrence = position.map(|n| n.to_be_bytes().to_vec());
+    row.expiry = expiry.map(commonfabric_core_store::TimestampSecs);
+    store
+        .write(|write| {
+            write.upsert(RELATION, &row)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .read(|s| s.append_position(RELATION, &row.owner, row.partition))
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn an_expiring_row_requires_a_full_append_load() {
+    append_fallback(Some(3), Some(63));
+}
+
+#[test]
+fn an_unpositioned_row_requires_a_full_append_load() {
+    append_fallback(None, None);
+}
+
+#[test]
+fn the_last_position_requires_a_full_append_load() {
+    append_fallback(Some(u64::MAX), None);
+}
+
 #[test]
 fn t_store_23_repeated_edits_do_not_rewrite_large_payloads() {
     let dir = tempfile::tempdir().unwrap();
@@ -1713,4 +1872,37 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
             .read(|s| s.scan_relation(RELATION))
             .is_err()
     );
+}
+
+#[test]
+fn paired_projections_keep_one_snapshot_and_expiry_time_across_a_commit() {
+    use commonfabric_core_store::binding::Reader;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("paired")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let reader = std::cell::RefCell::new(store.reader().unwrap());
+    let count = || {
+        reader
+            .borrow_mut()
+            .read(|s| s.scan_relation(RELATION))
+            .unwrap()
+            .len()
+    };
+    Reader::with_snapshot(&reader, 42, || {
+        assert_eq!(count(), 0);
+        store
+            .write(|w| {
+                w.upsert(RELATION, &row(1, 0))?;
+                Ok(())
+            })
+            .unwrap();
+        Reader::with_snapshot(&reader, 43, || {
+            assert_eq!(reader.borrow().snapshot_time(), Some(42));
+            assert_eq!(count(), 0);
+        })
+        .unwrap();
+    })
+    .unwrap();
+    assert_eq!(reader.borrow().snapshot_time(), None);
+    assert_eq!(count(), 1);
 }

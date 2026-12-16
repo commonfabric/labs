@@ -62,38 +62,22 @@ pub fn valid_path(path: &str) -> bool {
 /// Keeps binary assets in the compiler's string map. Only non-module files
 /// use this reversible escape. Wire frames and the store carry the raw bytes.
 pub fn source_text(path: &str, bytes: &[u8]) -> Result<String> {
-    let text = str::from_utf8(bytes);
-    if path.ends_with(".ts") || path.ends_with(".tsx") {
-        return text
-            .map(str::to_owned)
-            .map_err(|_| BundleError::InvalidText);
-    }
-    if let Ok(s) = text
-        && !s.starts_with('\0')
-    {
-        return Ok(s.to_owned());
-    }
-    Ok(std::iter::once('\0')
-        .chain(bytes.iter().copied().map(char::from))
-        .collect())
+    crate::source_encoding::source_text(path, bytes).map_err(|e| match e {
+        crate::source_encoding::SourceEncodingError::InvalidText => BundleError::InvalidText,
+        crate::source_encoding::SourceEncodingError::InvalidEncoding => {
+            BundleError::InvalidEncoding
+        }
+    })
 }
 
 /// Recovers the exact bytes used to compute a file's digest.
 pub fn source_bytes(path: &str, text: &str) -> Result<Vec<u8>> {
-    if !path.ends_with(".ts")
-        && !path.ends_with(".tsx")
-        && let Some(payload) = text.strip_prefix('\0')
-    {
-        let bytes = payload
-            .chars()
-            .map(|c| u8::try_from(c).map_err(|_| BundleError::InvalidText))
-            .collect::<Result<Vec<_>>>()?;
-        if str::from_utf8(&bytes).is_ok_and(|s| !s.starts_with('\0')) {
-            return Err(BundleError::InvalidEncoding);
+    crate::source_encoding::source_bytes(path, text).map_err(|e| match e {
+        crate::source_encoding::SourceEncodingError::InvalidText => BundleError::InvalidText,
+        crate::source_encoding::SourceEncodingError::InvalidEncoding => {
+            BundleError::InvalidEncoding
         }
-        return Ok(bytes);
-    }
-    Ok(text.as_bytes().to_vec())
+    })
 }
 
 pub fn file_bytes((path, text): (String, String)) -> Result<(String, Vec<u8>)> {

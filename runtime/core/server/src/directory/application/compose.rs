@@ -76,6 +76,7 @@ impl Live {
             installed,
             skip,
             labels,
+            None,
         )?;
         if installed.branch.is_some()
             || installed.plan.interface.requires.is_empty()
@@ -334,10 +335,14 @@ pub(super) struct Effects {
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
+    /// The first free position of each relation the event appended to and
+    /// did not load, by the owner of its rows.
+    pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
     flags: Vec<(LineageId, SiteId, Id, Labeled)>,
 }
 
 /// A checked creation staged for the parent invocation's transaction.
+#[derive(PartialEq, Eq)]
 pub struct Child {
     label: u32,
     plan: ExecutablePlan,
@@ -346,6 +351,25 @@ pub struct Child {
 }
 
 impl Effects {
+    /// Append hints belong only to the selective loader. Every committed
+    /// change, including edits outside the row overlay, must agree.
+    pub(super) fn same_changes(&self, other: &Self) -> bool {
+        let destination = |effects: &Self| {
+            effects
+                .destination
+                .as_ref()
+                .map(|(id, plan)| (*id, plan.hash))
+        };
+        self.removed_owners == other.removed_owners
+            && self.file_labels == other.file_labels
+            && self.session_columns == other.session_columns
+            && self.child == other.child
+            && self.edits == other.edits
+            && self.patterns == other.patterns
+            && self.flags == other.flags
+            && destination(self) == destination(other)
+    }
+
     pub(super) fn commit(
         &self,
         writer: &Writer<'_>,

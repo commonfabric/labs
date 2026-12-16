@@ -49,7 +49,10 @@ impl Evaluator<'_> {
                 label
             }
             Err(Disposition::Refused { reason })
-                if matches!(reason.detail(), Some(Detail::Handler(_))) =>
+                if matches!(
+                    reason.detail(),
+                    Some(Detail::Handler(_) | Detail::Limit { .. })
+                ) =>
             {
                 // The invocation API discards failed traces. Recover the fault
                 // from the same immutable snapshot and fuel limit. No staged
@@ -69,10 +72,14 @@ impl Evaluator<'_> {
                     {
                         return None;
                     }
-                    let RunFault::FailedAssertion(text) = error.fault else {
-                        return None;
+                    let detail = match error.fault {
+                        RunFault::FailedAssertion(text) => Detail::Handler(text.to_utf16()),
+                        _ => {
+                            let (limit, value) = run.bound?;
+                            Detail::Limit { limit, value }
+                        }
                     };
-                    if reason.detail() != Some(&Detail::Handler(text.to_utf16())) {
+                    if reason.detail() != Some(&detail) {
                         return None;
                     }
                     super::views::portable(labels, &error.label).ok()

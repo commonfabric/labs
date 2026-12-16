@@ -1631,6 +1631,91 @@ pub fn numeric_window_sort(
     Some((FieldId(*field), direction))
 }
 
+/// The index key of a window over a sort of a stored relation's rows by one
+/// of their number fields: the field in the sort's direction, then the
+/// collection's order, then the row's identity, which is the order a stable
+/// sort leaves equal fields in (PLAN-101).
+pub fn sorted_window_key(field: FieldId, direction: Direction) -> Vec<OrderKey> {
+    let key = |column, direction| OrderKey { column, direction };
+    vec![
+        key(OrderColumn::Field { field }, direction),
+        key(OrderColumn::InputOrder, Direction::Ascending),
+        key(OrderColumn::RowIdentity, Direction::Ascending),
+    ]
+}
+
+/// Recognizes a sort of a relation's rows by the difference of one number
+/// field, as `(a, b) => a.field - b.field` or its reverse compiles for a
+/// collection of stored rows. The field is a required number of the
+/// relation's own row, so no row is without the key. A row whose field is
+/// NaN, which the comparison finds equal to every number, makes the
+/// comparison differ from the order of an index, and the reader of an index
+/// checks for one. The index ties the two zeros, as the comparison does.
+pub fn row_field_sort(
+    plan: &ExecutablePlan,
+    compare: FunctionId,
+) -> Option<(RelationId, FieldId, Direction)> {
+    let body = &plan.functions.get(compare.0 as usize)?.body;
+    let [first, a, second, b, diff] = body.instructions.as_slice() else {
+        return None;
+    };
+    let (
+        Operation::RowResolve {
+            relation,
+            row: first_row,
+        },
+        Operation::RowGet {
+            row: ValueId(2),
+            field,
+        },
+        Operation::RowResolve {
+            relation: other_relation,
+            row: second_row,
+        },
+        Operation::RowGet {
+            row: ValueId(4),
+            field: other,
+        },
+        Operation::NumberArithmetic {
+            op: Arithmetic::Subtract,
+            left: ValueId(3),
+            right: ValueId(5),
+        },
+        Exit::Return {
+            value: Some(ValueId(6)),
+        },
+    ) = (
+        &first.operation,
+        &a.operation,
+        &second.operation,
+        &b.operation,
+        &diff.operation,
+        &body.exit,
+    )
+    else {
+        return None;
+    };
+    let definition = plan.relations.get(relation)?;
+    let column = definition.fields.get(field)?;
+    if body.parameters.len() != 2
+        || relation != other_relation
+        || field != other
+        || column.ty.optional
+        || column.ty.requires_integrity.is_some()
+        || column.nested_path.is_some()
+        || !matches!(plan.types.get(column.ty.ty.0 as usize)?, TypeDef::Number)
+    {
+        return None;
+    }
+    // The comparison is positive where its first row sorts after its second.
+    let direction = match (first_row.0, second_row.0) {
+        (0, 1) => Direction::Ascending,
+        (1, 0) => Direction::Descending,
+        _ => return None,
+    };
+    Some((*relation, *field, direction))
+}
+
 impl VerifiedPlan<'_> {
     /// Checks a view at installation, once the host has resolved bindings,
     /// expiring relations and remote mirrors. The portable check proves the

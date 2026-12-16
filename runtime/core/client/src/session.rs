@@ -519,6 +519,11 @@ impl Client {
                     json!({"status":"busy","retry_after_ms":retry_after_ms})
                 }
                 Refusal::NotFound => json!({"status":"refused","class":"not-found"}),
+                Refusal::Limit { limit, value } => json!({
+                    "status":"refused",
+                    "class":"budget",
+                    "detail":commonfabric_core_protocol::outcome::Detail::Limit { limit, value },
+                }),
                 Refusal::Refused => json!({"status":"refused"}),
             };
             return Err(Failure(detail).into());

@@ -42,7 +42,7 @@ mod flows;
 mod imports;
 mod profile;
 mod query;
-pub use query::numeric_window_sort;
+pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
 pub use sections::{safe_preview_url, safe_property, safe_url};

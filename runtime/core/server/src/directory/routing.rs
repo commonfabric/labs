@@ -184,6 +184,15 @@ impl Peer {
     }
 
     pub(super) fn refuse(&self, request: &Request) {
+        self.refuse_bound(request, None);
+    }
+
+    /// Refuses a read, naming the bound it reached where one is given.
+    pub(super) fn refuse_bound(
+        &self,
+        request: &Request,
+        bound: Option<(crate::protocol::call::Limit, u64)>,
+    ) {
         let denial = match request {
             Request::View(ClientMessage::Subscribe(m), _) => Some((m.sub_id, m.request_id)),
             Request::View(ClientMessage::Window(m), _) => Some((m.sub_id, m.request_id)),
@@ -195,7 +204,10 @@ impl Peer {
                     seq: 1,
                     sub_id,
                     request_id,
-                    reason: crate::protocol::Refusal::NotFound,
+                    reason: match bound {
+                        Some((limit, value)) => crate::protocol::Refusal::Limit { limit, value },
+                        None => crate::protocol::Refusal::NotFound,
+                    },
                 })
                 .encode()
                 .expect("bounded subscription refusal"),
@@ -343,6 +355,8 @@ impl Shared {
         extensions: Options,
         compiled: super::source::Compilations,
     ) -> HostResult<()> {
+        // The work log's time for a request includes waking its space.
+        let entered = std::time::Instant::now();
         let actor = peer.session.principal;
         if let Request::CreationReview(m) = &request {
             let g = &m.genesis;
@@ -503,7 +517,24 @@ impl Shared {
                 }
             }
         }
+        let recorded = super::work::kind(&request);
+        if recorded.is_some()
+            && let Some(live) = slot.live.as_ref()
+        {
+            live.reader.borrow().take_work();
+            live.core.store().take_work();
+        }
         let result = self.serve(slot, peer, request, extensions, compiled, admission);
+        if let Some(kind) = recorded
+            && let Some(live) = slot.live.as_ref()
+        {
+            super::work::record(
+                kind,
+                entered.elapsed(),
+                live.reader.borrow().take_work(),
+                live.core.store().take_work(),
+            );
+        }
         if home && write {
             if let Some(live) = slot.live.as_ref() {
                 if live.engine.is_none() {
@@ -1019,7 +1050,7 @@ impl Shared {
                     let mut dictionaries = frame().dictionaries;
                     let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
                     else {
-                        peer.refuse(&request);
+                        peer.refuse_bound(&request, demand.limit());
                         return Ok(());
                     };
                     if let Some(app) = &demand.application {
@@ -1083,6 +1114,7 @@ impl Shared {
                     }
                     bytes.map(|bytes| (bytes, d.positions(live.positions_for(peer, branch))))
                 });
+                let bound = subscriber.demands.get(&m.sub_id).and_then(Demand::limit);
                 live.subscribers.insert(peer.id, subscriber);
                 if let Some((delta, positions)) = delta {
                     batch.deltas.push(SubscriptionDelta {
@@ -1093,7 +1125,8 @@ impl Shared {
                     });
                     Some(batch.encode_batch(live.generation, &[])?)
                 } else {
-                    None
+                    peer.refuse_bound(&request, bound);
+                    return Ok(());
                 }
             }
             Request::View(ClientMessage::Unsubscribe(m), _) => {

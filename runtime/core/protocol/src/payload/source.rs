@@ -471,7 +471,7 @@ impl SourceBundle {
             write_string(w, path)?;
             blob_out(
                 w,
-                &commonfabric_core_ir::bundle::source_bytes(path, source)
+                &commonfabric_core_ir::source_encoding::source_bytes(path, source)
                     .map_err(|_| Error::Encoding)?,
             )?;
         }
@@ -490,7 +490,7 @@ impl SourceBundle {
             {
                 return Err(Error::Encoding);
             }
-            let source = commonfabric_core_ir::bundle::source_text(&path, blob(r)?)
+            let source = commonfabric_core_ir::source_encoding::source_text(&path, blob(r)?)
                 .map_err(|_| Error::Encoding)?;
             modules.insert(path, source);
         }

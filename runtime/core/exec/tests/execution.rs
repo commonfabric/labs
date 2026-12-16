@@ -825,6 +825,97 @@ fn viewer_parameters_isolate_own_rows_inside_the_same_class() {
 }
 
 #[test]
+fn call_29_nested_calls_and_array_construction_report_profile_depths() {
+    use commonfabric_core_exec::runtime::Limit;
+    use commonfabric_core_oplib::collections::MAX_DEPTH;
+    let mut plan = fixture();
+    let mut callee = PureBody::new(vec![INT]).finish(&mut plan, INT, ValueId(0));
+    for _ in 0..16 {
+        let mut body = PureBody::new(vec![INT]);
+        let value = body.add(
+            INT,
+            Operation::Call {
+                function: callee,
+                arguments: vec![ValueId(0)],
+            },
+        );
+        let caller = body.finish(&mut plan, INT, value);
+        plan.functions[caller.0 as usize].calls.insert(callee);
+        callee = caller;
+    }
+    let mut body = PureBody::new(vec![INT]);
+    let (mut ty, mut value) = (INT, ValueId(0));
+    for _ in 0..=MAX_DEPTH {
+        ty = plan_type(&mut plan, TypeDef::Array { element: ty });
+        value = body.add(
+            ty,
+            Operation::ArrayNew {
+                elements: vec![value],
+            },
+        );
+    }
+    let deep = body.finish(&mut plan, ty, value);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[5; 32]);
+    let world = world(&labels);
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let eval = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+    for (function, bound) in [
+        (callee, (Limit::CallDepth, 16)),
+        (deep, (Limit::ValueDepth, MAX_DEPTH as u64)),
+    ] {
+        let input = Datum::new(Value::Int(1), labels.public());
+        let run = eval
+            .function(function, vec![input], &mut labels, 1_000_000)
+            .unwrap();
+        assert!(run.result.is_err());
+        assert_eq!(run.bound, Some(bound));
+    }
+}
+
+#[test]
+fn call_29_nested_query_preserves_value_bytes() {
+    use commonfabric_core_exec::runtime::Limit;
+    use commonfabric_core_oplib::collections::MAX_VALUE_BYTES;
+    let mut plan = fixture();
+    let reader = query_reader(&mut plan, QUERY);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[5; 32]);
+    let mut w = world(&labels);
+    for n in 0..=MAX_VALUE_BYTES / 256 {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        w.rows.insert(
+            RowKey {
+                relation: REL,
+                id: commonfabric_core_ir::identity::Id::from_bytes(id),
+            },
+            Row {
+                existence: labels.public(),
+                fields: [(KEY, Datum::new(Value::Int(1), labels.public()))].into(),
+            },
+        );
+    }
+    let run = Evaluator::new(
+        &verified,
+        &w,
+        &viewer,
+        &identity,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .function(reader, vec![], &mut labels, 16_777_216)
+    .unwrap();
+    assert!(run.result.is_err());
+    assert_eq!(run.bound, Some((Limit::ValueBytes, MAX_VALUE_BYTES as u64)));
+}
+
+#[test]
 fn ordered_windows_match_reference_with_ties_and_offset() {
     let mut plan = fixture();
     let query = plan.queries.get_mut(&QUERY).unwrap();
@@ -901,6 +992,21 @@ fn ordered_windows_match_reference_with_ties_and_offset() {
         let output = evaluator
             .query(QUERY, &[], &mut labels, 65_536, &mut counters)
             .unwrap();
+        if index == 5 {
+            for budget in 0..counters.fuel_used {
+                let mut costs = EvalCounters::default();
+                assert_eq!(
+                    evaluator
+                        .query(QUERY, &[], &mut labels, budget, &mut costs)
+                        .err(),
+                    Some(Refusal::Limit)
+                );
+                assert_eq!(
+                    costs.limit,
+                    Some((commonfabric_core_exec::runtime::Limit::Fuel, budget))
+                );
+            }
+        }
         let reference = interpret(
             &plan,
             FunctionId(2),
@@ -5224,7 +5330,7 @@ fn t_call_8_missing_removed_and_unreadable_references_have_one_reason() {
 fn t_call_17_hides_only_the_confidential_return_and_classifies_exhaustion() {
     use commonfabric_core_store::schema::{
         Value as Stored,
-        outcome::{Disposition, Reason, ReasonClass, Shown},
+        outcome::{Detail, Disposition, Limit, Reason, Shown},
     };
     let mut plan = fixture();
     let mut function = plan.functions[0].clone();
@@ -5281,7 +5387,10 @@ fn t_call_17_hides_only_the_confidential_return_and_classifies_exhaustion() {
     assert_eq!(
         exhausted,
         Disposition::Refused {
-            reason: Reason::new(ReasonClass::Budget)
+            reason: Reason::detailed(Detail::Limit {
+                limit: Limit::Fuel,
+                value: 0,
+            })
         }
     );
 }

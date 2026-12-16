@@ -347,6 +347,9 @@ pub struct World {
     pub existence_ceilings: PlanTable<RelationId, TimedLabel>,
     /// Stored occurrence order where it differs from row-identifier order.
     pub row_order: SnapshotTable<(u64, TimedLabel)>,
+    /// The first free position of a relation whose stored rows are not in
+    /// `rows`. An event can append to such a relation and read nothing of it.
+    pub append_positions: PlanTable<RelationId, u64>,
     /// Order positions named by authenticated query cursors.
     /// The cursor value's label covers the saved order, including upstream keys.
     pub cursors: PlanTable<Bytes, QueryCursor>,
@@ -644,13 +647,21 @@ impl World {
         keys
     }
 
+    /// Whether every omitted prefix can stay omitted for this entire batch.
+    pub fn append_fits(&self, changes: &[Staged]) -> bool {
+        self.append_positions.iter().all(|(&relation,&start)| {
+            let count = changes.iter().filter(|entry| matches!(&entry.change, Change::Create(key,_) if key.relation == relation)).count();
+            start.checked_add(count.saturating_sub(1) as u64).is_some()
+        })
+    }
+
     /// Returns the first free position after the stored order if every row
     /// has a position and all the new occurrences fit. An unpositioned row
     /// sorts after every explicit position, so it needs a dense assignment.
     fn append_start(&self, relation: RelationId, count: usize) -> Option<u64> {
         let start = RowKey::start(relation);
         let mut order = self.row_order.range(start.clone()..);
-        let mut next = 0;
+        let mut next = self.append_positions.get(&relation).copied().unwrap_or(0);
         for (key, _) in self.rows.range(start..) {
             if key.relation != relation {
                 break;

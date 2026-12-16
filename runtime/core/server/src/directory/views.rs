@@ -842,6 +842,12 @@ impl Demand {
             .map_or(fallback, |read| read.positions)
     }
 
+    /// The bound the last refused release reached, where the session may be
+    /// told it.
+    pub fn limit(&self) -> Option<(crate::protocol::call::Limit, u64)> {
+        self.application.as_ref()?.limit
+    }
+
     /// Checks the live relation before computing even an empty delta.
     pub fn release(
         &mut self,

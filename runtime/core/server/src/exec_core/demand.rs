@@ -224,16 +224,34 @@ impl Demand {
 
 // Row references can be nested in a compound value. Their targets must arrive
 // in the same checked image even when the query never follows the reference.
-pub(super) fn include_targets(plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
+pub(crate) fn include_targets(plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
     let fields = |id: &RelationId| plan.relations[id].fields.values().map(|f| f.ty.ty);
-    let mut work = relations.iter().flat_map(fields).collect::<Vec<_>>();
+    let work = relations.iter().flat_map(fields).collect::<Vec<_>>();
+    if include_type_targets(plan, work, relations).is_none() {
+        relations.extend(plan.relations.keys().copied());
+    }
+}
+
+/// Adds the relations whose rows a value of one of `work`'s types can
+/// reference, and the relations those rows can reference in turn.
+pub(crate) fn include_type_targets(
+    plan: &ExecutablePlan,
+    mut work: Vec<TypeId>,
+    relations: &mut BTreeSet<RelationId>,
+) -> Option<()> {
+    let fields = |id: &RelationId| plan.relations[id].fields.values().map(|f| f.ty.ty);
     let mut seen = BTreeSet::new();
     while let Some(ty) = work.pop() {
         if !seen.insert(ty) {
             continue;
         }
-        match &plan.types[ty.0 as usize] {
-            TypeDef::Optional { value } | TypeDef::Array { element: value } => work.push(*value),
+        match plan.types.get(ty.0 as usize)? {
+            TypeDef::Optional { value }
+            | TypeDef::Available { value }
+            | TypeDef::Set { element: value }
+            | TypeDef::Array { element: value } => work.push(*value),
+            TypeDef::Map { key, value } => work.extend([*key, *value]),
+            TypeDef::Row { fields } => work.extend(fields.values().map(|f| f.ty)),
             TypeDef::Union { cases } => work.extend(cases.values()),
             TypeDef::Record { fields } => work.extend(fields.values().map(|f| f.ty)),
             TypeDef::Reference {
@@ -242,15 +260,49 @@ pub(super) fn include_targets(plan: &ExecutablePlan, relations: &mut BTreeSet<Re
                     | RefKind::Writable { row_type, .. }
                     | RefKind::FieldRef { row_type, .. },
             } => {
+                let mut found = false;
                 for (&id, relation) in &plan.relations {
-                    if relation.row_type == *row_type && relations.insert(id) {
-                        work.extend(fields(&id));
+                    if relation.row_type == *row_type {
+                        found = true;
+                        if relations.insert(id) {
+                            work.extend(fields(&id));
+                        }
                     }
                 }
+                if !found {
+                    return None;
+                }
             }
-            _ => {}
+            TypeDef::Reference {
+                kind:
+                    RefKind::Collection { .. }
+                    | RefKind::Output { .. }
+                    | RefKind::Query { .. }
+                    | RefKind::Members { .. }
+                    | RefKind::PerRowRef { .. }
+                    | RefKind::PatternRef { .. }
+                    | RefKind::Verb { .. }
+                    | RefKind::Instance { .. },
+            } => {}
+            TypeDef::FunctionLocal { .. } | TypeDef::Signature { .. } => return None,
+            TypeDef::Unit
+            | TypeDef::Bool
+            | TypeDef::Number
+            | TypeDef::Int
+            | TypeDef::Decimal { .. }
+            | TypeDef::String
+            | TypeDef::Bytes
+            | TypeDef::Principal
+            | TypeDef::Time
+            | TypeDef::Date
+            | TypeDef::Opaque
+            | TypeDef::Enum { .. }
+            | TypeDef::UnavailableReason
+            | TypeDef::Vector { .. }
+            | TypeDef::Blob => {}
         }
     }
+    Some(())
 }
 
 impl Demand {
@@ -321,7 +373,7 @@ impl Demand {
 }
 
 /// Resolves transitive query dependencies from verified input summaries.
-pub(super) fn collections(
+pub(crate) fn collections(
     plan: &ExecutablePlan,
     inputs: impl IntoIterator<Item = ViewInput>,
 ) -> BTreeSet<RelationId> {

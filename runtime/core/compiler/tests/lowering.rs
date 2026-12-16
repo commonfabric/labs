@@ -4598,6 +4598,148 @@ fn viewer_role_is_private_to_view_evaluation() {
     );
 }
 
+// T-PLAN-25, the row of PLAN-101 for a window, and PLAN-102
+#[test]
+fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
+    use commonfabric_core_ir::plan::{
+        Direction, IndexDef, Operator, OrderColumn, OrderKey, TypeDef,
+    };
+    let source = |exports: &str| {
+        format!(
+            r#"import {{pattern, type PatternState, type Default}} from "@commonfabric/pattern-language";
+            type Item = {{at:number,key:string}};
+            export default pattern((s:PatternState<{{items:Default<Item[],[]>}}>) => ({{ {exports} }}));"#
+        )
+    };
+    let ordered = |plan: &ExecutablePlan| {
+        plan.relations
+            .values()
+            .flat_map(|relation| relation.indexes.values())
+            .filter_map(|index| match index {
+                IndexDef::Ordered { keys } => Some(keys.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (_, plan) = accepted(&request(&source(
+        "newest:s.items.toSorted((a,b)=>b.at-a.at).slice(0,5), \
+         first:s.items.toSorted((a,b)=>b.at-a.at).slice(0,20), \
+         oldest:s.items.toSorted((a,b)=>a.at-b.at).slice(0,5)",
+    )));
+    let at = plan
+        .relations
+        .values()
+        .find_map(|relation| {
+            relation.fields.iter().find_map(|(id, field)| {
+                (field.nested_path.is_none()
+                    && matches!(plan.types[field.ty.ty.0 as usize], TypeDef::Number))
+                .then_some(*id)
+            })
+        })
+        .unwrap();
+    let key = |direction| {
+        vec![
+            OrderKey {
+                column: OrderColumn::Field { field: at },
+                direction,
+            },
+            OrderKey {
+                column: OrderColumn::InputOrder,
+                direction: Direction::Ascending,
+            },
+            OrderKey {
+                column: OrderColumn::RowIdentity,
+                direction: Direction::Ascending,
+            },
+        ]
+    };
+    // Two windows in one order read one index.
+    let mut declared = ordered(&plan);
+    declared.sort_by_key(|keys| keys[0].direction == Direction::Ascending);
+    assert_eq!(
+        declared,
+        [key(Direction::Descending), key(Direction::Ascending)]
+    );
+    // Each export is a view of the collection's rows (PLAN-102): its query
+    // is the window and a map of each row to the export's row type, with no
+    // step that gathers the rows into one value.
+    for name in ["newest", "first", "oldest"] {
+        let (view, _) = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, output)| output.name.current == name.into())
+            .unwrap_or_else(|| panic!("{name}"));
+        let query = &plan.queries[&plan.views[view].query];
+        let operators = query
+            .nodes
+            .iter()
+            .map(|node| &node.operator)
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(
+                operators[..],
+                [
+                    Operator::Scan { .. },
+                    Operator::Sort { .. },
+                    Operator::Window { .. },
+                    Operator::Map { .. }
+                ]
+            ),
+            "{name}: {operators:?}"
+        );
+        let output = query.nodes[query.output.node.0 as usize].row_type;
+        let Operator::Scan { relation } = operators[0] else {
+            unreachable!()
+        };
+        let source = &plan.relations[relation];
+        assert_eq!(output, source.row_type);
+        let export = &plan.interface.outputs[view];
+        assert_eq!(export.row_type, source.row_type);
+        assert_eq!(export.fields.len(), 2);
+        for (id, column) in &export.fields {
+            assert_eq!(id.0, column.field.0);
+            assert_eq!(column.ty, source.fields[&column.field].ty);
+            assert_eq!(
+                column.name.current,
+                if column.field == at { "at" } else { "key" }.into()
+            );
+        }
+    }
+
+    let optional = source(
+        "filtered:s.items.filter((item)=>item.at>0), ranked:s.items.toSorted((a,b)=>a.at-b.at)",
+    )
+    .replace("key:string", "key?:string");
+    let (_, projected) = accepted(&request(&optional));
+    for name in ["filtered", "ranked"] {
+        let view = projected
+            .interface
+            .outputs
+            .values()
+            .find(|output| output.name.current == name.into())
+            .unwrap();
+        let source = projected
+            .relations
+            .values()
+            .find(|def| def.row_type == view.row_type)
+            .unwrap();
+        assert_eq!(view.fields.len(), 2);
+        for (id, column) in &view.fields {
+            assert_eq!(id.0, column.field.0);
+            assert_eq!(column.ty, source.fields[&column.field].ty);
+            assert_eq!(column.ty.optional, column.name.current == "key".into());
+        }
+    }
+
+    // A sort by anything but the difference of one number field declares
+    // no index, and a pass answers it.
+    let (_, plan) = accepted(&request(&source(
+        "byKey:s.items.toSorted((a,b)=>a.key < b.key ? -1 : 1).slice(0,5)",
+    )));
+    assert_eq!(ordered(&plan), Vec::<Vec<OrderKey>>::new());
+}
+
 #[test]
 fn t_lang_122_reviewed_constants_and_disclosures_after_a_fold() {
     let source = r#"import {pattern,handler,UI,type PatternState,type Principal,type TrustedActionWrite} from "@commonfabric/pattern-language";
