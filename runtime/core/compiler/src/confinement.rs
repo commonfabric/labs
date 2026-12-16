@@ -81,8 +81,9 @@ fn restrict() -> bool {
             }
         }
     }
-    // macOS 27.2.1 kills a process that enters `kSBXProfilePureComputation`,
-    // so the profile is given as source, which zero `flags` select.
+    // A process built against the macOS 27 SDK or later is killed on entering
+    // a named profile, so the profile is given as source, which zero `flags`
+    // select.
     // SAFETY: The profile is a static C string. The optional diagnostic is
     // discarded on immediate process exit.
     unsafe {
