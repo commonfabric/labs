@@ -14,7 +14,7 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::TemplateNode;
+use commonfabric_core_ir::plan::{ExecutablePlan, Scope, TemplateNode};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -87,6 +87,36 @@ impl Engine {
     }
 }
 
+// Browser prediction needs whole singleton rows. When the viewer cannot
+// read a user column, let the directory send only the checked projection.
+// Viewer-only preferences can still use local prediction.
+fn needs_user_projection(plan: &ExecutablePlan, peer: &Peer) -> bool {
+    use commonfabric_core_kernel::{Atom, can_access, make_principal};
+    let mut floors = plan
+        .relations
+        .values()
+        .filter(|relation| relation.scope == Scope::PerUser)
+        .flat_map(|relation| {
+            relation
+                .fields
+                .values()
+                .filter_map(|field| field.floor.or(relation.policies.declared_floor))
+        })
+        .map(|id| &plan.policies[&id])
+        .filter(|policy| !policy.confidentiality.clauses.is_empty())
+        .peekable();
+    if floors.peek().is_none() {
+        return false;
+    }
+    let name = crate::auth::did(&peer.session.principal.0);
+    let facts = [Atom::User(name.clone())];
+    let viewer = make_principal(crate::lifecycle::now() / 1000, &facts);
+    floors.any(|policy| {
+        !crate::exec_core::audience(policy, &name, &BTreeMap::new())
+            .is_ok_and(|label| can_access(&viewer, &label))
+    })
+}
+
 pub(super) fn handles(
     live: &Live,
     peer: &Peer,
@@ -119,6 +149,7 @@ pub(super) fn handles(
         || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
         || plan.plan.types.iter().any(|ty| matches!(ty, commonfabric_core_ir::plan::TypeDef::Blob))
         || plan.plan.reads_membership()
+        || needs_user_projection(&plan.plan, peer)
         || plan.plan.templates.values().any(|t| proposes_space_act(&t.root))
         || install::configured(live.core.store(), plan.plan.header.lineage)
             .is_ok_and(|configured| configured.is_none_or(|c| c.id.as_bytes() != &instance))

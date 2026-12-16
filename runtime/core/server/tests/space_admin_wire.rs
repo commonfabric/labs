@@ -1143,6 +1143,206 @@ async fn invoke_unit(socket: &mut Socket, target: Space, name: &str, nonce: u8) 
     assert_eq!(result(&invoke(socket, verb).await), &Value::Unit);
 }
 
+async fn assert_hidden(socket: &mut Socket, app: Space, view: u32) {
+    assert!(matches!(
+        read(socket, app, view, vec![], None).await,
+        ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::NotFound,
+            ..
+        })
+    ));
+}
+
+async fn public_profile(scope: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, type PatternState, type Default, type Confidential, type CurrentPrincipal, type SCOPE, type JSX, UI}
+    from '@commonfabric/pattern-language';
+type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+type State = {
+    displayName: Default<string,"Ada">;
+    draft: SCOPE<Confidential<Default<string,"unpublished">, Owner>>;
+    preference: SCOPE<Confidential<Default<boolean,false>, readonly [{
+        type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+    }]>>;
+};
+export const Profile = pattern((s: PatternState<State>): {
+    name: string; privateDraft: Confidential<string, Owner>; [UI]: JSX.Element;
+} => ({name: s.displayName, privateDraft: s.draft, [UI]: <p>{s.displayName}</p>}));
+"#.replace("SCOPE", scope).replace("OWNER", &did(&id(1)));
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let name = lock.views.active["entry#Profile.name"];
+    let draft = lock.views.active["entry#Profile.privateDraft"];
+    let mut owner = server.connect(1).await;
+    commit(
+        &mut owner,
+        target,
+        4,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let scope = Scope {
+        role: Ceiling::Reader,
+        ..Scope::ALL
+    };
+    let (mut capped, welcome) = server
+        .scoped(3, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(welcome, Control::Welcome { .. }));
+    assert_value(
+        &rows(&mut capped, app, name, None).await,
+        Value::text(&"Ada".into()),
+    );
+    assert_hidden(&mut capped, app, draft).await;
+    for actor in [2, 3] {
+        let mut member = server.connect(actor).await;
+        assert_value(
+            &rows(&mut member, app, name, None).await,
+            Value::text(&"Ada".into()),
+        );
+        assert_value(
+            &subscribe(&mut member, app, name).await.rows,
+            Value::text(&"Ada".into()),
+        );
+        let public_view = lock.views.active["entry#Profile.[UI]"];
+        assert_value(
+            &rows(&mut member, app, public_view, None).await,
+            Value::text(&"Ada".into()),
+        );
+        assert_hidden(&mut member, app, draft).await;
+        let denied = exchange(&mut member, subscription(app.0, app.1, draft)).await;
+        assert!(matches!(
+            ServerMessage::decode(&denied).unwrap(),
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::NotFound,
+                ..
+            })
+        ));
+    }
+    assert_value(
+        &rows(&mut owner, app, draft, None).await,
+        Value::text(&"unpublished".into()),
+    );
+    for actor in [1, 2] {
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), actor).await;
+        socket::subscription(
+            browser,
+            app.0.to_vec(),
+            instance.clone(),
+            false,
+            lock.views.active["entry#Profile.[UI]"],
+        )
+        .await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn public_profile_with_confidential_user_draft() {
+    public_profile("PerUser").await;
+}
+
+#[tokio::test]
+async fn public_profile_with_confidential_session_draft() {
+    public_profile("PerSession").await;
+}
+
+#[tokio::test]
+async fn confidential_drafts_follow_the_authenticated_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Confidential,
+    type CurrentPrincipal, type PerUser} from '@commonfabric/pattern-language';
+type State = {draft: PerUser<Confidential<Default<string,"empty">, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}]>>};
+const edit = handler<void,State>((_,s)=>{s.draft="unpublished";});
+export const Profile = pattern((s: PatternState<State>) => ({
+    edit: edit(s), draft: s.draft
+}));
+"#;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let draft = lock.views.active["entry#Profile.draft"];
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "edit", 5).await;
+    assert_value(
+        &rows(&mut server.connect(2).await, app, draft, None).await,
+        Value::text(&"empty".into()),
+    );
+    assert_value(
+        &rows(&mut owner, app, draft, None).await,
+        Value::text(&"unpublished".into()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sole_representation_policy_attests_the_issuer() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Principal,
+    type RepresentsCurrentUser} from '@commonfabric/pattern-language';
+type State = {profiles: Default<{principal: RepresentsCurrentUser<Principal>}[], []>};
+const add = handler<void,State>((_,s,{issuer})=>{s.profiles.push({principal:issuer});});
+export const Profile = pattern((s: PatternState<State>) => ({
+    add: add(s), people: s.profiles.map(p => p.principal)
+}));
+"#;
+    let (frame, lock, _) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let people = lock.views.active["entry#Profile.people"];
+    let mut owner = server.connect(1).await;
+    assert!(ids(&rows(&mut owner, app, people, None).await).is_empty());
+    invoke_unit(&mut owner, app, "add", 5).await;
+    assert_value(&rows(&mut owner, app, people, None).await, principal(1));
+    let mut stranger = server.connect(3).await;
+    assert_hidden(&mut stranger, app, people).await;
+    let start = now() / 1000 * 1000;
+    let scope = Scope {
+        spaces: commonfabric_core_identity::Covered::Only(vec![key(11).did().clone()]),
+        ..Scope::ALL
+    };
+    let link = Delegation::issue(
+        &key(1),
+        key(4).did().clone(),
+        Kind::ActsFor,
+        scope,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let (mut delegate, welcome) = server.open(4, vec![link.encode().unwrap()]).await;
+    assert!(matches!(welcome, Control::Welcome { .. }));
+    assert_hidden(&mut delegate, app, people).await;
+    server.stop().await;
+}
+
 /// LABEL-98 and LABEL-104 preserve both the private reader and the attested identity.
 #[tokio::test]
 async fn private_home_profile_attests_only_its_owner_across_spaces() {

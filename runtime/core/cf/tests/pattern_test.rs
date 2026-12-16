@@ -1274,3 +1274,103 @@ export const membership = test("room roles", t => {
         "seed 0\nPASS room roles\n"
     );
 }
+
+#[test]
+fn members_reads_the_grants_for_distinct_test_principals() {
+    let dir = scenario(
+        r#"import {members, pattern, type PatternState} from "@commonfabric/pattern-language";
+        export default pattern((s: PatternState<{}>) => ({
+            roles: members().map(m => m.role), count: members().length
+        }));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+        import Room from "./main.tsx";
+        export const roster = test("roster", t => {
+            const owner = t.owner("Ada");
+            const writer = t.writer("Ben");
+            const reader = t.reader("Cat");
+            const again = reader.session("second");
+            const stranger = t.stranger("Dan");
+            const room = Room({});
+            return [
+                owner.sees(room.count, 3),
+                writer.sees(room.roles, ["owner", "writer", "reader"]),
+                reader.sees(room.count, 3),
+                again.sees(room.count, 3)
+            ];
+        });"#,
+    );
+    assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS roster"));
+}
+
+#[test]
+fn handler_creates_a_linked_child_with_its_inputs() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::{instances::Source, schema::Value as Stored, space::AdminChange};
+
+    let dir = scenario(
+        r#"import {handler, members, pattern, type Default, type PerUser, type InstanceRef, type PatternState, UI}
+            from "@commonfabric/pattern-language";
+        interface Card {preference: string; title: string; people: number}
+        export const Note = pattern((s: PatternState<{title: string; preference: PerUser<Default<string, "Fresh">>}>) => ({
+            title: s.title, preference: s.preference, people: members().length, [UI]: <p>{s.title}</p>
+        }));
+        type State = {cards: Default<{item: InstanceRef<Card>}[], []>};
+        const add = handler<{title: string}, State>(({title}, s) => {
+            const item: InstanceRef<Card> = Note({title});
+            s.cards.push({item});
+            if (title === "") throw new Error("Title required");
+        });
+        export default pattern((s: PatternState<State>) => ({
+            add: add(s), count: s.cards.length, titles: s.cards.map(c => c.item.title),
+            preferences: s.cards.map(c => c.item.preference), sizes: s.cards.map(c => c.item.people)
+        }));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+        import Board from "./main.tsx";
+        export const create = test("create", t => {
+            const owner = t.owner("Ada");
+            const reader = t.reader("Ben");
+            const board = Board({});
+            return [
+                owner.sends(board.add, {title: ""}).refused("handler"),
+                owner.sees(board.count, 0),
+                owner.sends(board.add, {title: "One"}),
+                owner.sees(board.count, 1),
+                reader.sees(board.titles, ["One"]),
+                reader.sees(board.preferences, ["Fresh"]),
+                reader.sees(board.sizes, [2])
+            ];
+        });"#,
+    );
+    let output = run(
+        dir.path(),
+        &["--json", "--store-dir", "kept", "main.test.ts"],
+        0,
+    );
+    let report: Value = serde_json::from_str(&output).unwrap();
+    let store = Store::open(Path::new(report["tests"][0]["store"].as_str().unwrap())).unwrap();
+    let children = store
+        .admin_changes(0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, _, change)| {
+            if let AdminChange::Instantiate { id, .. } = change {
+                Some(Id::from_bytes(id))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 1);
+    store
+        .read(|snapshot| {
+            let child = snapshot.instance(children[0])?.unwrap();
+            let bindings = snapshot.bindings(child.id)?;
+            assert_eq!(bindings.len(), 1);
+            let Source::Value(title) = &bindings.values().next().unwrap().source else {
+                panic!()
+            };
+            assert_eq!(title.value, Stored::text(&"One".into()));
+            Ok(())
+        })
+        .unwrap();
+}

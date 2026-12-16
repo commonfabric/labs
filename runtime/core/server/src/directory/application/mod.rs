@@ -2,6 +2,7 @@
 //! checked projections and durable receipts cross the socket boundary.
 
 mod compose;
+pub use compose::Child;
 mod context;
 mod demand;
 pub(super) mod inputs;
@@ -190,6 +191,9 @@ impl Live {
         let Some(plan) = self.instance_plan(peer, instance, None) else {
             return Ok(self);
         };
+        if plan.plan.policies.is_empty() {
+            return Ok(self);
+        }
         let bindings = self
             .reader
             .borrow_mut()
@@ -680,10 +684,12 @@ impl Execution<'_> {
         } else if let Some(ui) = ui {
             ui.bind(plan, &mut policy, &store, actor)?;
         } else if inputs::uses_principal(plan)
-            || plan
-                .policies
-                .values()
-                .any(|p| p.authorized_writers.is_some())
+            || plan.policies.values().any(|p| {
+                p.authorized_writers.is_some()
+                    || p.authorship.is_some()
+                    || p.represented_principal.is_some()
+                    || p.integrity != IntegrityExpr::None
+            })
         {
             Ui {
                 inputs: None,

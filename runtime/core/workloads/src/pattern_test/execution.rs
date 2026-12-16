@@ -12,6 +12,7 @@ use commonfabric_core_exec::{
     },
 };
 use commonfabric_core_kernel::{Clearance, Label};
+use commonfabric_core_server::exec_core::composition::Frame;
 use commonfabric_core_store::{
     binding,
     events::{Admission, EventTarget},
@@ -350,7 +351,10 @@ impl Runner<'_> {
             partition: partition_id,
             ..Default::default()
         };
-        if self.role(actor).is_some_and(space::Role::can_read) {
+        if policy.viewer_role.is_some_and(space::Role::can_read) {
+            if plan.reads_space_members() || !instance.children.is_empty() {
+                policy.space_members.clone_from(&self.members);
+            }
             let reader = commonfabric_core_kernel::Atom::SpaceReader {
                 space,
                 principal: browser.principal.clone(),
@@ -441,13 +445,17 @@ impl Runner<'_> {
                 world.row_order.insert(key.clone(), order.clone());
             }
         }
-        Ok(Snapshot {
+        let mut snapshot = Snapshot {
             world,
             session,
             display,
             identity: self.store.space_identity().map_err(debug)?,
             partition: partition_id,
-        })
+        };
+        if policy.viewer_role.is_some_and(space::Role::can_read) {
+            instance.project_children(&mut snapshot, browser, &policy, &mut self.labels)?;
+        }
+        Ok(snapshot)
     }
 
     fn query(
@@ -754,6 +762,7 @@ impl Runner<'_> {
         }
         let instance = &mut self.instances[index];
         let plan = instance.plan.verified();
+        Frame::prepare_creations(&plan, &mut snap.world, &mut self.labels).map_err(debug)?;
         for id in plan.effects.keys() {
             snap.world.destinations.insert(
                 Destination::Effect(*id),
@@ -961,6 +970,25 @@ impl Runner<'_> {
                 }
             }
         }
+        let mut creations = changes
+            .iter()
+            .filter(|e| matches!(e.change, Change::CreateInstance { .. }));
+        let child = if let Some(staged) = creations.next() {
+            // The directory admits one checked creation per invocation.
+            if creations.next().is_none()
+                && let Ok((pending, state)) =
+                    instance.stage_child(staged, &snap.world, &self.labels, &self.store)
+            {
+                pending.prepare(&mut self.store, principal).map_err(debug)?;
+                Some((pending, state))
+            } else {
+                changes.clear();
+                disposition = refused(ReasonClass::Policy);
+                None
+            }
+        } else {
+            None
+        };
         let mut touched = std::collections::BTreeSet::new();
         let mut initial_text = Map::new();
         let mut sends = vec![];
@@ -989,6 +1017,7 @@ impl Runner<'_> {
                 | Change::Remove(k)
                 | Change::Create(k, _)
                 | Change::MoveAfter(k, _) => k,
+                Change::CreateInstance { .. } => continue,
                 Change::Enqueue(id, payload) => {
                     let req = commonfabric_core_exec::outbox::native::Request::encode(
                         payload,
@@ -1160,10 +1189,16 @@ impl Runner<'_> {
                 .collect();
             overlay.upserts.push((rel, stored));
         }
-        let options = BatchOptions {
+        let mut options = BatchOptions {
             coarse_time_ms: self.time,
             ..Default::default()
         };
+        let created = child.map(|(child, state)| {
+            options.write_plane = Some(Box::new(move |writer, _| {
+                child.commit(writer, ingress, principal)
+            }));
+            state
+        });
         let mut pending = Some(overlay);
         let report = commonfabric_core_exec::outbox::OutboxCheck {
             sinks: &self.effects.sinks,
@@ -1203,7 +1238,10 @@ impl Runner<'_> {
             },
         )
         .map_err(|e| format!("commit: {e:?}"))?;
-        if report.accepted == 1 {
+        if report.outcomes[0].1.applied() {
+            if let Some(state) = created {
+                instance.children.insert(state);
+            }
             let rows = instance.sessions.entry(actor).or_default();
             for (k, edit) in edits {
                 if let Some(v) = edit {

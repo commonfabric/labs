@@ -318,6 +318,7 @@ fn compact(schedule: &mut ParkSchedule) {
 }
 
 pub(crate) mod application;
+pub use application::Child;
 mod catalog;
 mod create;
 pub(crate) mod files;
