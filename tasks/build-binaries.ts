@@ -753,22 +753,7 @@ export async function runBuildBinaries(
       // `SERVER_EXECUTION_WORKER_HEAP_LIMIT_MB` from its heartbeats instead.
       // A compiled binary reads no V8 flags when it starts, so this is the
       // limit every deployment runs with.
-      //
-      // The other two let `perf` on the host name the JavaScript a thread
-      // runs, serving workers' threads included: V8 writes the name and
-      // address of each compiled function to `/tmp/perf-<pid>.map`, and
-      // gives interpreted frames a native frame of their own. A stalled
-      // worker answers nothing, so sampling it from outside is the only way
-      // to see what it runs (2026-11-14, toolshed 8020 on Estuary). The map
-      // grows with each function compiled and is never trimmed; these come
-      // off once that investigation is done.
-      //
-      // `--perf-basic-prof-only-functions` also switches on V8's event log,
-      // which V8 otherwise writes to an `isolate-<address>-<pid>-v8.log` file
-      // in the working directory for each isolate. `--no-logfile-per-isolate`
-      // and `--logfile=+` give each isolate's log an unnamed temporary file
-      // instead, which the system frees when that isolate ends.
-      "--v8-flags=--max-old-space-size=16384,--perf-basic-prof-only-functions,--interpreted-frames-native-stack,--no-logfile-per-isolate,--logfile=+",
+      "--v8-flags=--max-old-space-size=16384",
     ],
     binaries: requestedBinaries(args),
     cachedOnly: Deno.env.get("CF_DENO_DEPENDENCIES_INSTALLED") === "1",
