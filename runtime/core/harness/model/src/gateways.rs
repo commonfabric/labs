@@ -190,8 +190,9 @@ impl ModelGateways {
         self.entries.get(gateway).map(|entry| &entry.config)
     }
 
-    /// The secrets a request to a gateway would be sent with now, of every
-    /// kind and length.
+    /// Every secret held now for requests to a gateway, of every length: what
+    /// a request is sent with, and the refresh token, which no request
+    /// carries but a recording must not hold either.
     pub(crate) fn secrets(
         &self,
         gateway: &str,
