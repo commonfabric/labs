@@ -354,9 +354,9 @@ fn owner_and_certified_writer_are_independent() {
 #[test]
 fn active_admin_role_certifies_only_the_authorized_assignment() {
     let admin = include_str!("../../../../../patterns/system/cfc/admin/mod.ts");
-    let begin = admin.find("export interface AdminRoleAssignment").unwrap();
+    let begin = admin.find("export type AdminRoleAssignment").unwrap();
     let end = admin
-        .find("export interface AdminRegistryStoredValue")
+        .find("export type AdminRegistryStoredValue")
         .unwrap();
     let main = [
         r#"import {pattern,handler,type Writable,type PatternState,type AddIntegrity,type WriteAuthorizedBy,type RequiresIntegrity} from "@commonfabric/pattern-language";

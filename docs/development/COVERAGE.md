@@ -1193,61 +1193,17 @@ gsutil cp gs://commontools-build-artifacts/workspace-artifacts/labs-<commit-sha>
 
 ## Which suite collects which coverage
 
-A run that collects coverage has each lane measure the suites it runs. The full
-run on `main` measures every suite, both server-execution arms of each included,
-because the baselines and the repository-wide trend both come out of it. A pull
-request measures only the members of the measured sets whose gates its plan
-chose, and runs everything else with coverage off, since a profile no gate
-judges is time spent on something nothing reads. The lane hands a measured batch
-a coverage directory of its suite's own. A suite whose runner is `deno test`
-over files writes one directory under it per workspace member, so that what one
-member's tests reached is converted on its own. `pattern-unit` and
-`pattern-reload` write one directory named for the suite.
+The `workspace-unit` suite collects V8 coverage for the Deno tests of active
+members. Each measured set owns a member's Deno tests and excludes its browser
+tests. A pull request measures the sets its plan selects. A full run supplies
+the coverage baselines and the repository-wide trend.
 
-Runtime (V8) coverage comes from every suite whose runner is `deno test` over
-files, and from `pattern-unit` and `pattern-reload`. The suites that run the
-command line's integration scripts, `cli-core` and `cli-fuse`, collect none, and
-neither do the repository gates. Authored-pattern coverage comes from three
-suites, which the topology declares:
+The frozen Cell members listed in `tasks/test-topology/unit.ts` contribute no
+tests or measured sets. Native tests, including `cf test patterns/`, run in
+`compiled-row-core.yml` outside the Deno coverage lanes. The repository gates
+and binary build collect no coverage.
 
-| Suite | Runtime (V8) coverage | Authored-pattern coverage |
-| --- | --- | --- |
-| `pattern-unit` | yes | yes (`cf test` with `CF_PATTERN_COVERAGE_DIR`) |
-| `pattern-integration`, the arm with server execution off | yes | yes (browser worker collector) |
-| `pattern-reload` | yes | yes (browser worker collector) |
-
-A suite whose runner writes LCOV reports of its own names the environment
-variable the runner reads the directory for them from, and the lane
-(`base/ci/src/ci-lane.ts`) hands each measured batch of such a suite the
-directory its V8 profiles go in through that variable too. The three pattern
-suites name `CF_PATTERN_COVERAGE_DIR`, each where its command is built in
-`tasks/test-topology/patterns.ts`: `pattern-integration` as the `lcovVariable`
-of `fileSuite()` and `pattern-unit` as that of `pathSuite()` (both in
-`base/ci/src/test-topology/suite.ts`), and `pattern-reload`, whose command
-that file builds itself, by setting the variable beside `DENO_COVERAGE_DIR`.
-When the lane converts the profiles it joins the reports written there to what
-they convert to, naming files relative to the checkout; a report that cannot
-be read, or that names a source file other than one the checkout holds, by its
-path inside the checkout or relative to it, fails the lane, naming the report
-and the line, once the lane has said everything else it says. A lane that
-converts nothing, because it was told to stop or threw, still leaves each such
-report, its paths made relative the same way, under `lcov/runner/` in its
-coverage directory, where the repository-wide figure reads it and no measured
-set is scored from it. The pattern suites declare no measured set, so only the
-full run measures them, and their reports reach the repository-wide figure
-alone.
-
-The pattern unit suite runs each `patterns/**/*.test.tsx` file through
-`cf test` in-process. The two integration suites run browser-driven `deno test`
-files against a running Toolshed server. Both kinds of authored-pattern coverage
-feed the same `coverage-debt: patterns` figure.
-
-The pattern integration suite runs in two server-execution arms, and only the
-arm with the flag off collects authored-pattern coverage. The instrumentation
-records what the browser's runtime worker compiles, which is the whole of what
-ran only where that worker is the sole compiler; the arm with server execution
-on has a second compiler on the server. The arm with it off measures the same
-pattern files, so nothing goes unmeasured. Both arms collect runtime coverage.
+### Cell coverage instrumentation outside the lanes
 
 The compile byte cache is available to `cf test` through
 `CF_COMPILE_CACHE_FILE`. Coverage and non-coverage compiles use different cache

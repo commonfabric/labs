@@ -48,7 +48,9 @@ pub(crate) struct Peer {
     retries: Mutex<std::collections::BTreeSet<Retry>>,
     pub(super) ids: Mutex<crate::resolve::SessionIds>,
     pub verified: Verified,
-    registry: crate::lifecycle::Sessions,
+    pub(super) registry: crate::lifecycle::Sessions,
+    /// Set by the transport when it dispatches negotiated presence messages.
+    pub(crate) presence: std::sync::OnceLock<crate::presence::dispatch::Relay>,
     token: [u8; 32],
     pub closed: CancellationToken,
     output: mpsc::Sender<(Vec<u8>, OwnedSemaphorePermit)>,
@@ -101,6 +103,7 @@ impl Peer {
                 session,
                 verified,
                 registry,
+                presence: Default::default(),
                 token,
                 output,
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
@@ -433,7 +436,13 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         }
-        slot.wake(self, id)?;
+        if let Err(error) = slot.wake(self, id) {
+            eprintln!(
+                "Directory wake failed for {}: {error}",
+                crate::auth::did(&id)
+            );
+            return Err(error);
+        }
         let admission = if admission.deferred {
             let Some(admission) = self.admit(peer, &mut request, false) else {
                 return Ok(());
@@ -789,9 +798,9 @@ impl Shared {
         if peer.engine
             && branch.is_none()
             && let Request::View(message, options) = &request
-            && !matches!(message,ClientMessage::Event(m) if access==Role::Sender || m.evidence.is_some() || self.policy.reviewed_actions.iter().any(|a|a.verb==m.handler))
+            && !matches!(message, ClientMessage::Event(m) if access == Role::Sender || m.evidence.is_some())
             && !matches!(message, ClientMessage::Event(m) if self.system_event(live,peer,m))
-            && super::engine::handles(live, peer, message)
+            && super::engine::handles(live, peer, message, &self.policy)
         {
             if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
                 peer.refuse(&request);

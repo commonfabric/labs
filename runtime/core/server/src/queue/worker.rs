@@ -341,6 +341,10 @@ impl Paused {
 }
 
 impl Running {
+    pub(crate) fn policy_position(&self) -> commonfabric_core_kernel::MemoPosition {
+        self.labels.position()
+    }
+
     pub(crate) fn pause(self) -> HostResult<(Store, Paused)> {
         let Writer::Direct { store, ingress } = self.writer else {
             return Err("Expected a directory writer".into());

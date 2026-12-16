@@ -230,6 +230,7 @@ impl<'p> Machine<'p, '_, '_> {
                 .ok_or(RunFault::InvalidPlan.into())
         };
         match &node.operator {
+            Operator::Present { .. } => Ok(Vec::new()),
             Operator::Scan { relation } => self.scan(
                 *relation,
                 matches!(

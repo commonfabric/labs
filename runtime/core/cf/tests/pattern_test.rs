@@ -45,6 +45,72 @@ fn prints_the_default_seed_without_a_writable_temp_directory() {
 }
 
 #[test]
+fn explicit_root_allows_a_test_to_import_a_sibling_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    let suite = dir.path().join("suite");
+    let shared = dir.path().join("shared");
+    fs::create_dir(&suite).unwrap();
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("main.tsx"), PATTERN).unwrap();
+    fs::write(
+        suite.join("main.test.ts"),
+        TEST.replace("./main.tsx", "../shared/main.tsx"),
+    )
+    .unwrap();
+    fs::write(shared.join("unrelated.ts"), "invalid source!").unwrap();
+    run(&suite, &["main.test.ts"], 2);
+    run(&suite, &["--root", ".", "main.test.ts"], 2);
+    let output = run(&suite, &["--root", "..", "main.test.ts"], 0);
+    assert_eq!(output, "seed 0\nPASS a vote is counted once\n");
+    assert_eq!(run(dir.path(), &["suite", "--root", "."], 0), output);
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_root_refuses_an_entry_or_import_outside_the_root() {
+    let dir = fixture();
+    let suite = dir.path().join("suite");
+    fs::create_dir(&suite).unwrap();
+    fs::write(suite.join("main.test.ts"), TEST).unwrap();
+    std::os::unix::fs::symlink("../main.tsx", suite.join("main.tsx")).unwrap();
+    for file in ["main.test.ts", "suite/main.test.ts"] {
+        let output = run(dir.path(), &["--root", "suite", file, "--json"], 2);
+        let report: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(report["kind"], "CompileFailed");
+        assert_eq!(report["tests"], serde_json::json!([]));
+        assert!(
+            report["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("root")
+        );
+    }
+}
+
+#[test]
+fn rooted_test_resolves_the_parsed_test_api_specifier() {
+    let dir = scenario(
+        PATTERN,
+        &TEST.replace("language/test", r"language/\u0074est"),
+    );
+    let output = run(dir.path(), &["--root", ".", "main.test.ts"], 0);
+    assert_eq!(output, "seed 0\nPASS a vote is counted once\n");
+}
+
+#[test]
+fn rooted_test_reports_the_byte_limit_before_decoding_a_split_character() {
+    let dir = fixture();
+    let source = " ".repeat(commonfabric_core_compiler::MAX_MODULE_BYTES) + "é";
+    fs::write(dir.path().join("main.tsx"), source).unwrap();
+    let output = run(dir.path(), &["--root", ".", "main.test.ts", "--json"], 2);
+    let report: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        report["diagnostics"][0]["message"],
+        "source byte limit exceeded"
+    );
+}
+
+#[test]
 fn files_without_exported_tests_fail_compilation() {
     let dir = fixture();
     fs::write(dir.path().join("empty.test.ts"), "").unwrap();

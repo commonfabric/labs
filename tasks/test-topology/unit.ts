@@ -21,13 +21,6 @@
  * anything there unless the member's own runner writes records. That is why running whole
  * is a decision listed with its reason rather than a shape a task can fall
  * into unnoticed.
- *
- * `runtime/runner` is a suite of its own rather than one more member.
- * Nothing about how it runs differs; what differs is what its
- * measurements mean. In the reference build the workspace members
- * recorded about one and a half seconds of measured tests for every
- * second of test step, and the runner package about seven tenths, so one
- * fitted correction cannot describe both.
  */
 
 import * as path from "@std/path";
@@ -58,8 +51,41 @@ import { compiledRowTest } from "./compiled-row.ts";
 import { packageDirOf, withoutPackageParent } from "../package-layout.ts";
 import { readWorkspaceMembers } from "../workspace-tests.ts";
 
-/** The member the runner suite owns; every other member is the other one. */
-const RUNNER_MEMBER = "./runtime/runner";
+/**
+ * Cell packages kept in the workspace for the Deno harness and porting.
+ * Their tests stay outside the lanes. The native workflow owns the harness
+ * row adapter and the server controls under the runner.
+ */
+export const FROZEN_CELL_PACKAGES: ReadonlySet<string> = new Set([
+  "base/api",
+  "base/data-model",
+  "base/data-model-schema",
+  "base/home-schemas",
+  "base/iframe-sandbox",
+  "base/js-compiler",
+  "base/llm",
+  "base/schema-generator",
+  "base/spec-model",
+  "base/static",
+  "base/ts-transformers",
+  "runtime/agent-runner",
+  "runtime/cf-harness",
+  "runtime/generated-patterns",
+  "runtime/html",
+  "runtime/memory",
+  "runtime/navigation",
+  "runtime/pattern-index",
+  "runtime/piece",
+  "runtime/runner",
+]);
+
+/** Reads the workspace members eligible for lane tests and coverage. */
+async function activeMembers(root: string): Promise<string[]> {
+  const members = await readWorkspaceMembers(path.join(root, "deno.jsonc"));
+  return members.filter((member) =>
+    !FROZEN_CELL_PACKAGES.has(member.replace(/^\.\//, ""))
+  );
+}
 
 /** How a browser half is named as a unit, so it cannot be read as a file. */
 const BROWSER_SUFFIX = "#browser-test";
@@ -81,17 +107,6 @@ export const EXCLUDED_FROM_COVERAGE_GATE: ReadonlyMap<
   string,
   CoverageExclusion
 > = new Map([
-  ["runtime/generated-patterns", {
-    kind: "source",
-    reason: "Its test task defines no tests. Its test files run in the " +
-      "`generated-patterns` suite.",
-  }],
-  ["base/home-schemas", { kind: "source", reason: "It has no tests." }],
-  ["runtime/runner", {
-    kind: "size",
-    reason: "Its whole set is past what the most lanes a run may take " +
-      "hold together.",
-  }],
   ["runtime/deno-web-test", {
     kind: "source",
     reason: "Its tests drive the browser harness end to end.",
@@ -152,7 +167,7 @@ export function memberScope(memberPath: string): string {
  * and records under its own scope.
  */
 export async function coverageMembers(root: string): Promise<CoverageMember[]> {
-  return (await readWorkspaceMembers(path.join(root, "deno.jsonc")))
+  return (await activeMembers(root))
     .map((member) => member.replace(/^\.\//, ""))
     .filter((member) => packageDirOf(member) !== undefined)
     .sort()
@@ -217,7 +232,7 @@ async function readMember(
     member.browserFiles = (await memberTestFiles(memberDir, {
       paths: tasks.browserPaths,
       ignores: [],
-    })).map(relative);
+    }, "browser")).map(relative);
   }
   if (tasks.denoTest === undefined) {
     if (!tasks.denoHalf) return member;
@@ -301,16 +316,8 @@ function measuredSetOf(
   };
 }
 
-/**
- * Builds a suite over a set of members. The two unit suites differ only
- * in which members they hold and what they are called, so they are one
- * implementation with two callers.
- */
-function unitSuite(
-  id: string,
-  needs: readonly string[],
-  members: readonly Member[],
-): Suite {
+/** Builds the lane's unit suite over the active workspace members. */
+function unitSuite(members: readonly Member[]): Suite {
   const byUnit = new Map<string, Member>();
   const byScope = new Map<string, Member>();
   const units: string[] = [];
@@ -348,9 +355,9 @@ function unitSuite(
     .filter((set): set is MeasuredSet => set !== undefined);
 
   return {
-    id,
+    id: "workspace-unit",
     recordSurfaces,
-    needs,
+    needs: ["deno", "fuse", "browser"],
     units,
     unavailable: [],
     whole,
@@ -475,7 +482,7 @@ function unitSuite(
 }
 
 /**
- * The two unit suites, read from the working tree. `runsWhole` is the members
+ * The workspace unit suite, read from the working tree. `runsWhole` is the members
  * allowed a Deno-only half a lane cannot hand a file list, which for this
  * repository is {@link RUNS_WHOLE}. Every member it lists has to be one of the
  * workspace's.
@@ -484,7 +491,7 @@ export async function loadUnitSuites(
   root: string,
   runsWhole: ReadonlyMap<string, string> = new Map(),
 ): Promise<Suite[]> {
-  const memberPaths = await readWorkspaceMembers(path.join(root, "deno.jsonc"));
+  const memberPaths = await activeMembers(root);
   const strays = [...runsWhole.keys()]
     .filter((memberPath) => !memberPaths.includes(memberPath));
   if (strays.length > 0) {
@@ -495,7 +502,6 @@ export async function loadUnitSuites(
     );
   }
   const members: Member[] = [];
-  let runner: Member | undefined;
   for (const memberPath of memberPaths) {
     const member = await readMember(
       root,
@@ -503,15 +509,7 @@ export async function loadUnitSuites(
       runsWhole,
       memberPaths,
     );
-    if (member === undefined) continue;
-    if (memberPath === RUNNER_MEMBER) runner = member;
-    else members.push(member);
+    if (member !== undefined) members.push(member);
   }
-  const suites = [
-    unitSuite("workspace-unit", ["deno", "fuse", "browser"], members),
-  ];
-  if (runner !== undefined) {
-    suites.push(unitSuite("runner-unit", ["deno"], [runner]));
-  }
-  return suites;
+  return [unitSuite(members)];
 }

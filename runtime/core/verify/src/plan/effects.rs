@@ -115,7 +115,7 @@ impl Schema<'_> {
             }
         }
         for effect in self.plan.effects.values() {
-            let (_, request) = self.pure(effect.request)?;
+            let (_, request) = self.durable_pure(effect.request)?;
             require(!effect.sink.index_key().is_empty(), InvalidBinding)?;
             self.storable(request)?;
             self.storable(effect.response)?;
@@ -124,20 +124,21 @@ impl Schema<'_> {
                 FunctionSignature,
             )?;
             require(
-                effect.response == self.handler(effect.receiver)?.argument_row_type,
+                effect.response == self.durable_handler(effect.receiver)?.argument_row_type,
                 FunctionSignature,
             )?;
         }
         for rule in self.plan.rules.values() {
-            let query = self.query(rule.query)?;
+            let query = self.durable_query(rule.query)?;
+            let handler = self.durable_handler(rule.handler)?;
             require(
-                query.output.row_type == self.handler(rule.handler)?.argument_row_type,
+                query.output.row_type == handler.argument_row_type,
                 InvalidRule,
             )?;
             match &rule.trigger {
                 RuleTrigger::Demand { view } => {
                     self.view(*view)?;
-                    let effects = &self.handler(rule.handler)?.effects;
+                    let effects = &handler.effects;
                     require(effects.sends.is_empty(), InvalidRule)?;
                     for &id in &effects.effects {
                         require(self.effect(id)?.repeatable, InvalidRule)?;
@@ -215,7 +216,7 @@ impl Schema<'_> {
         for target in &effects.sends {
             match *target {
                 EventTarget::Handler { handler } => {
-                    self.handler(handler)?;
+                    self.durable_handler(handler)?;
                 }
                 EventTarget::Member { interface, verb } => {
                     self.verb(interface, verb)?;

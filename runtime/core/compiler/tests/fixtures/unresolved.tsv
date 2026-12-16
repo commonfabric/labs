@@ -1,9 +1,7 @@
 case	file	line	column	Unresolved type
-fabrichat	survey/fabrichat/main.tsx	65	5	intersection requires records or rows
-home	survey/home/main.tsx	261	77	give each record a distinct literal tag
 mixed-list	survey/mixed-list/main.tsx	196	36	object is outside LANG-100, write a record type or JSX.Element
 mixed-board	survey/mixed-board/main.tsx	399	32	object is outside LANG-100, write a record type or JSX.Element
-test/authoring-types.tsx	test/authoring-types.tsx	48	29	conditional type; write a concrete type
+test/authoring-types.tsx	test/authoring-types.tsx	59	29	conditional type; write a concrete type
 syntax-0	fixture.tsx	1	23	write a parameter type
 syntax-9	fixture.tsx	1	57	write a parameter type
 syntax-12	fixture.tsx	1	22	write a scalar, record or array type
@@ -42,11 +40,11 @@ syntax-61	fixture.tsx	4	18	write a scalar, record or array type
 syntax-62	fixture.tsx	1	44	write a scalar, record or array type
 syntax-65	fixture.tsx	1	1	write one function implementation without overloads
 syntax-66	fixture.tsx	1	27	unsupported expression
-authoring-1	fixture.tsx	5	28	write both pattern type arguments or type the first parameter as PatternState<Input>
-authoring-2	fixture.tsx	4	28	write both pattern type arguments or type the first parameter as PatternState<Input>
 authoring-3	fixture.tsx	5	28	write both pattern type arguments or type the first parameter as PatternState<Input>
-authoring-5	fixture.tsx	4	28	write both pattern type arguments or type the first parameter as PatternState<Input>
-authoring-7	fixture.tsx	4	60	write a supported AnyOf type with its arguments
+authoring-4	fixture.tsx	4	28	write both pattern type arguments or type the first parameter as PatternState<Input>
+authoring-5	fixture.tsx	5	28	write both pattern type arguments or type the first parameter as PatternState<Input>
+authoring-7	fixture.tsx	4	28	write both pattern type arguments or type the first parameter as PatternState<Input>
+authoring-9	fixture.tsx	5	28	write both pattern type arguments or type the first parameter as PatternState<Input>
 Array.[Symbol.iterator]	fixture.tsx	1	48	unresolved name Symbol
 Array.[Symbol.unscopables]	fixture.tsx	1	48	unresolved name Symbol
 Array.copyWithin	fixture.tsx	1	42	unsupported member copyWithin for Array
@@ -251,7 +249,6 @@ Uint8Array.indexOf	fixture.tsx	1	44	unsupported member indexOf for Bytes
 Uint8Array.join	fixture.tsx	1	44	unsupported member join for Bytes
 Uint8Array.keys	fixture.tsx	1	44	unsupported member keys for Bytes
 Uint8Array.lastIndexOf	fixture.tsx	1	44	unsupported member lastIndexOf for Bytes
-Uint8Array.length	fixture.tsx	1	44	unsupported member length for Bytes
 Uint8Array.map	fixture.tsx	1	44	unsupported member map for Bytes
 Uint8Array.reduce	fixture.tsx	1	44	unsupported member reduce for Bytes
 Uint8Array.reduceRight	fixture.tsx	1	44	unsupported member reduceRight for Bytes
