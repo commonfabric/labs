@@ -26,12 +26,13 @@ const TOOL: SessionNotification = {
  * load replays `replay`, with the transport's `calls` in order. With `held`,
  * a prompt sends nothing and stays open until the test settles `prompt`, and
  * a load stays open, once it has replayed, until the test settles `load`;
- * `loading` resolves when a load begins.
+ * `loading` resolves when a load begins. With `loads` false, the agent
+ * advertises no load.
  */
 async function setup(
   updates: SessionNotification[],
   replay: SessionNotification[] = [],
-  { resumes = false, held = false } = {},
+  { resumes = false, held = false, loads = true } = {},
 ) {
   let notify: (notification: SessionNotification) => void = () => {};
   const calls: string[] = [];
@@ -46,10 +47,11 @@ async function setup(
       Promise.resolve({
         protocolVersion: 1,
         agentCapabilities: {
-          loadSession: true,
+          loadSession: loads,
           sessionCapabilities: { list: {}, ...(resumes ? { resume: {} } : {}) },
         },
       }),
+    newSession: () => Promise.resolve({ sessionId: "minted" }),
     listSessions: () =>
       Promise.resolve({
         sessions: [{ sessionId: "session-1", cwd: "/work/labs" }],
@@ -99,6 +101,38 @@ async function setup(
 
 describe("AcpDriver", () => {
   describe("instance members", () => {
+    describe("startSession()", () => {
+      it("delivers the updates of a started session under the agent's session ID, each with the message ID a `readSession()` gives it", async () => {
+        const update = { ...CHUNK, sessionId: "minted" };
+        const f = await setup([update]);
+        const events: DriverEvent[] = [];
+        const read: NativeSessionSnapshot[] = [];
+        const onEvent = (event: DriverEvent) => {
+          events.push(event);
+        };
+        await f.driver.startSession("chosen-id", { text: "hello" }, {
+          onEvent,
+        });
+        await f.driver.prompt("minted", { text: "again" }, {
+          onEvent,
+          onSessionActive: async () => {
+            read.push(await f.driver.readSession("minted"));
+          },
+        });
+        expect(events.map((event) => event.nativeSessionId)).toEqual([
+          "minted",
+          "minted",
+        ]);
+        expect(events.map((event) => event.native)).toEqual([update, update]);
+        expect(events.map((event) => event.message?.id)).toEqual([
+          "update-1",
+          "update-3",
+        ]);
+        expect(read[0].normalizedMessages.map((message) => message.id))
+          .toEqual(["update-0", "update-1", "update-2", "update-3"]);
+      });
+    });
+
     describe("prompt()", () => {
       it("delivers the prompt's session updates to `onEvent` unmodified and in order", async () => {
         const f = await setup([CHUNK, TOOL]);
@@ -182,6 +216,24 @@ describe("AcpDriver", () => {
         });
         await f.driver.prompt("session-1", { text: "go" });
         expect(f.calls).toEqual(["load", "prompt", "resume", "prompt"]);
+      });
+
+      it("delivers the updates of a prompt for a session resumed in an agent that cannot load it, from sequence 0", async () => {
+        const f = await setup([CHUNK, TOOL], [], {
+          resumes: true,
+          loads: false,
+        });
+        const events: DriverEvent[] = [];
+        await f.driver.prompt("session-1", { text: "go" }, {
+          onEvent: (event) => {
+            events.push(event);
+          },
+        });
+        expect(f.calls).toEqual(["resume", "prompt"]);
+        expect(events.map((event) => [event.sequence, event.native])).toEqual([
+          [0, CHUNK],
+          [1, TOOL],
+        ]);
       });
 
       it("sends a prompt only once a `readSession()` load of its session has ended", async () => {

@@ -183,8 +183,10 @@ export function streamSource(
       currentSignal(signal)?.throwIfAborted();
       outcome.errors.push({ message: String(error) });
     } finally {
+      // A driver without inventory lists only what it started itself, which
+      // says nothing about the sessions it did not list.
       outcome.complete = enumerationComplete && sessionsComplete &&
-        outcome.errors.length === 0;
+        outcome.errors.length === 0 && driver.source.capabilities.inventory;
     }
   };
   return { source: driver.source, sessions: sessions(), retained, outcome };
@@ -274,7 +276,10 @@ export async function collectSource(
     sessions,
     retained,
     errors,
+    // As in `streamSource()`, what a driver without inventory lists says
+    // nothing about the sessions it did not list.
     complete: enumerationComplete && errors.length === 0 &&
+      driver.source.capabilities.inventory &&
       sessions.every((session) => session.complete),
   };
 }

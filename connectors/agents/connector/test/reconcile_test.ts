@@ -76,6 +76,35 @@ test("collectSource consumes every page and prepares stable session snapshots", 
   assertEquals(first.snapshotHash.startsWith("sha256:"), true);
 });
 
+test("collectSource reports an incomplete inventory for a driver without the inventory capability", async () => {
+  const base = fakeDriver();
+  const collected = await collectSource({
+    ...base,
+    source: {
+      ...base.source,
+      capabilities: { ...base.source.capabilities, inventory: false },
+    },
+  });
+  assertEquals(collected.complete, false);
+  assertEquals(collected.sessions.length, 2);
+});
+
+test("streamSource reports an incomplete inventory for a driver without the inventory capability", async () => {
+  const base = fakeDriver();
+  const stream = streamSource({
+    ...base,
+    source: {
+      ...base.source,
+      capabilities: { ...base.source.capabilities, inventory: false },
+    },
+  });
+  let read = 0;
+  for await (const _session of stream.sessions) read++;
+  assertEquals(read, 2);
+  assertEquals(stream.outcome.complete, false);
+  assertEquals(stream.outcome.errors, []);
+});
+
 test("collectSource lists a session the retain predicate accepts without reading it", async () => {
   const reads: string[] = [];
   const base = fakeDriver();

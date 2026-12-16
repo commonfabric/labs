@@ -9,11 +9,12 @@ import { AcpDriver, type AcpTransport } from "../../src/drivers/acp.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
 /**
- * A started driver over a transport that lists the session `session-1` and
- * leaves each `session/prompt` open until the test settles it through
- * `prompts`, in the order they were sent. After `disconnect()`, the transport
- * throws at a `session/prompt` instead of returning, as one does that has
- * stopped. `concurrent` is the source's `acpConcurrentPrompts`.
+ * A started driver over a transport that lists the session `session-1`,
+ * creates the session `minted`, and leaves each `session/prompt` open until
+ * the test settles it through `prompts`, in the order they were sent. After
+ * `disconnect()`, the transport throws at a `session/prompt` instead of
+ * returning, as one does that has stopped. `concurrent` is the source's
+ * `acpConcurrentPrompts`.
  */
 async function setup(concurrent?: boolean) {
   const prompts: Array<
@@ -38,6 +39,7 @@ async function setup(concurrent?: boolean) {
         sessions: [{ sessionId: "session-1", cwd: "/work/labs" }],
       }),
     loadSession: () => Promise.resolve({}),
+    newSession: () => Promise.resolve({ sessionId: "minted" }),
     resumeSession: () => Promise.resolve({}),
     prompt(params: PromptRequest) {
       if (broken) throw new Error("ACP transport is not initialized");
@@ -148,6 +150,26 @@ describe("AcpDriver", () => {
         f.prompts[1].resolve({ stopReason: "max_tokens" });
         f.prompts[0].resolve({ stopReason: "end_turn" });
         expect((await running).result).toEqual({ stopReason: "max_tokens" });
+      });
+
+      it("takes input for a session it started under the agent's session ID and under the ID the start named", async () => {
+        const f = await setup(true);
+        const sent = Promise.withResolvers<void>();
+        const running = f.driver.startSession("chosen-id", { text: "go" }, {
+          onCancellationReady: sent.resolve,
+        });
+        await sent.promise;
+        await f.driver.sendInput("chosen-id", { text: "more" });
+        await f.driver.sendInput("minted", { text: "again" });
+        expect(f.prompts.map((prompt) => prompt.text)).toEqual([
+          "go",
+          "more",
+          "again",
+        ]);
+        for (const prompt of f.prompts) {
+          prompt.resolve({ stopReason: "end_turn" });
+        }
+        expect((await running).affectedSession).toBe("minted");
       });
 
       it("reports the command's outcome as unknown when the agent refuses the input's prompt", async () => {
