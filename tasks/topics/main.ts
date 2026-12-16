@@ -36,7 +36,7 @@ signing key. CF_SERVER, CF_DEPLOYMENT and CF_JOURNAL work as in cf.
   follow TOPIC... --seen FILE  Print changes since last seen or wait for one.
       --only KINDS         Comma-separated ${kinds.join(", ")}.
       --match REGEX        Match change text. Filtered changes count as seen.
-      --agent-name NAME    Ignore comments and links signed by NAME.
+      --agent-name NAME    Ignore new comments and links by NAME.
   watch                    Stream recent activity until Ctrl-C.
   browse [TOPIC]           Search, read, file and reply interactively.
 
@@ -133,38 +133,42 @@ async function browse(
   if (!Deno.stdin.isTerminal()) throw new Error("Run browse in a terminal.");
   let term: string | null = initial ?? "";
   while (term !== null && term !== "q") {
-    const reply = /^reply (\S+)$/.exec(term);
-    if (term === "new" || reply) {
-      const target = reply ? find(topics, reply[1]) : undefined;
-      const title = target ? "top/" + target.number : prompt("Title")?.trim();
-      const text = title && prompt(target ? "Comment on " + title : "Body");
-      if (
-        title && text?.trim() &&
-        confirm(target ? "Post comment?" : "File Topic?")
+    try {
+      const reply = /^reply (\S+)$/.exec(term);
+      if (term === "new" || reply) {
+        const target = reply ? find(topics, reply[1]) : undefined;
+        const title = target ? "top/" + target.number : prompt("Title")?.trim();
+        const text = title && prompt(target ? "Comment on " + title : "Body");
+        if (
+          title && text?.trim() &&
+          confirm(target ? "Post comment?" : "File Topic?")
+        ) {
+          await write(board, topics, {
+            command: target ? "comment" : "new",
+            args: [title, text],
+            agent: agent || prompt("Author")?.trim(),
+          });
+          topics = await refresh(board);
+        }
+      } else if (
+        /^(?:top\/|#)?\d+$/.test(term) || term.startsWith("cf://") ||
+        term.startsWith("cfrow1:")
       ) {
-        await write(board, topics, {
-          command: target ? "comment" : "new",
-          args: [title, text],
-          agent: agent || prompt("Author")?.trim(),
-        });
-        topics = await refresh(board);
+        const t = find(topics, term);
+        console.log(formatTopic(t, t.address));
+      } else {
+        if (term === "refresh") {
+          topics = await refresh(board);
+          term = "";
+        }
+        console.log(
+          searchTopics(topics, [pattern(term)]).slice(0, 20).map((hit) =>
+            line(hit.topic)
+          ).join("\n"),
+        );
       }
-    } else if (
-      /^(?:top\/|#)?\d+$/.test(term) || term.startsWith("cf://") ||
-      term.startsWith("cfrow1:")
-    ) {
-      const t = find(topics, term);
-      console.log(formatTopic(t, t.address));
-    } else {
-      if (term === "refresh") {
-        topics = await refresh(board);
-        term = "";
-      }
-      console.log(
-        searchTopics(topics, [pattern(term)]).slice(0, 20).map((hit) =>
-          line(hit.topic)
-        ).join("\n"),
-      );
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
     }
     term = prompt("Search, Topic number, new, reply NUMBER, refresh or q");
   }

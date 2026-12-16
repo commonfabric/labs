@@ -3,6 +3,7 @@
 import { z } from "zod";
 
 import { sha256 } from "@commonfabric/content-hash";
+import { tokenize } from "@commonfabric/pattern-language/tokenizer";
 
 import { type Board, cf, load, refresh, save } from "./board.ts";
 import { record } from "./follow.ts";
@@ -44,10 +45,8 @@ export function split(text: string) {
 export function checkIndexedText(value: string) {
   // FTS5 reserves 18 bytes of the 32 KiB term for the field identifier.
   const encoder = new TextEncoder();
-  for (const [word] of value.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
-    if (
-      encoder.encode(word.normalize("NFD").toLowerCase()).length > 32768 - 18
-    ) {
+  for (const { term } of tokenize(value)) {
+    if (encoder.encode(term).length > 32768 - 18) {
       throw new Error(
         "Break up the long word in the Topic title or body before submitting it.",
       );

@@ -410,9 +410,11 @@ export const Topics = pattern((state: PatternState<Board>) => {
     })),
     // A single subscription can wake clients for edits anywhere on the board.
     revision: state.revision ?? 0,
-    // Slice before projecting so the server bounds intermediate records too.
-    threads: (start: number) =>
-      state.topics.slice(start, start + 512).map((row) => ({
+    // Page the stored rows first. A page of retracted rows can be empty
+    // even when later pages contain live discussions.
+    threads: (start: number) => ({
+      next: start + 512 < state.topics.length ? start + 512 : 0,
+      rows: state.topics.slice(start, start + 512).map((row) => ({
         address: row,
         value: {
           activity: row.lastActivityAt,
@@ -427,13 +429,12 @@ export const Topics = pattern((state: PatternState<Board>) => {
           title: row.title,
         },
       })),
-    replies: (start: number) =>
-      state.comments.filter((row) => row.retracted === undefined).slice(
-        start,
-        start + 512,
-      ).map((
-        row,
-      ) => ({
+    }),
+    replies: (start: number) => ({
+      next: start + 512 < state.comments.length ? start + 512 : 0,
+      rows: state.comments.slice(start, start + 512).filter((row) =>
+        row.retracted === undefined
+      ).map((row) => ({
         address: row,
         value: {
           author: row.posted.by.name,
@@ -443,13 +444,12 @@ export const Topics = pattern((state: PatternState<Board>) => {
           topic: row.topic,
         },
       })),
-    links: (start: number) =>
-      state.links.filter((row) => row.retracted === undefined).slice(
-        start,
-        start + 512,
-      ).map((
-        row,
-      ) => ({
+    }),
+    links: (start: number) => ({
+      next: start + 512 < state.links.length ? start + 512 : 0,
+      rows: state.links.slice(start, start + 512).filter((row) =>
+        row.retracted === undefined
+      ).map((row) => ({
         address: row,
         value: {
           author: row.posted.by.name,
@@ -460,11 +460,14 @@ export const Topics = pattern((state: PatternState<Board>) => {
           url: row.url,
         },
       })),
-    mentions: (start: number) =>
-      state.mentions.slice(start, start + 512).map((row) => ({
+    }),
+    mentions: (start: number) => ({
+      next: start + 512 < state.mentions.length ? start + 512 : 0,
+      rows: state.mentions.slice(start, start + 512).map((row) => ({
         address: row,
         value: { source: row.source, target: row.target },
       })),
+    }),
     retractLink: dropLink,
     retractComment: dropComment,
     cite,

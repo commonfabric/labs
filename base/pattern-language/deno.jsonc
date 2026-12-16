@@ -11,6 +11,7 @@
     "./home-steps": "./fidelity/home-protocols/steps.ts",
     "./jsx-runtime": "./src/jsx-runtime.ts",
     "./plain-eval": "./src/plain-eval.ts",
+    "./tokenizer": "./src/tokenizer.ts",
     "./test": "./src/test.ts",
     "./for-testing-only": "./src/for-testing-only.ts"
   },

@@ -45,9 +45,10 @@ copy.
 Choose a private file for `$seen` per board, signer and watch. Follow reports
 changes since the recorded baseline, or waits for a matching change and exits. A
 missing baseline starts at the current discussion. Filters advance the baseline
-too. `CF_AGENT_NAME` or `--agent-name` suppresses that author's comments and
-links. Use `--help` for filters. Leave interactive `browse` and continuous
-`watch` to a person.
+too. `CF_AGENT_NAME` or `--agent-name` suppresses new comments and links by that
+author. Edits, retractions and unlinks remain visible because the live views do
+not identify who made those changes. Use `--help` for filters. Leave interactive
+`browse` and continuous `watch` to a person.
 
 ## Writing
 

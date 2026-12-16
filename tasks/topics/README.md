@@ -22,15 +22,14 @@ task, `--identity FILE` overrides the configured key file.
 ## Reading a discussion
 
 Each shared edit increments the board revision, including edits through the
-browser. Each discussion query accepts a numeric offset into its live rows. It
-selects up to 512 rows before constructing their result records, keeping the
-intermediate projection within the runtime budget. The client advances by the
-returned row count until the first empty page and compares revisions before
-publishing a new copy. A concurrent edit can interrupt a sync. Run sync again if
-this happens. Follow subscribes to the revision using `cf follow` and compares
-live row addresses with the saved discussions. Each follow reports net changes
-between observations. A comment posted and retracted between observations leaves
-no live row.
+browser. Each discussion query reads up to 512 stored rows, then omits retracted
+rows and projects the live records. The client follows the returned offset even
+when every row on a page has been retracted. A next offset of zero ends the
+query. The client compares revisions before publishing a new copy. A concurrent
+edit can interrupt a sync. Run sync again if this happens. Follow subscribes to
+the revision using `cf follow` and compares live row addresses with the saved
+discussions. Each follow reports net changes between observations. A comment
+posted and retracted between observations leaves no live row.
 
 The local copy is under `commonfabric/topics` in `$XDG_CACHE_HOME` or
 `~/.cache`, scoped to the server, deployment pin, instance and signer.
@@ -51,7 +50,8 @@ Run `browse` to search, open a Topic by number, or type `refresh` to read the
 board again. Use `new` or `reply 42` for short interactive writes. The prompt
 asks for confirmation before dispatch. Use the command line and stdin for
 multiline Markdown. Titles and bodies are indexed for browser searches. Split
-exceptionally long words that exceed the index term limit of 32,750 bytes.
+exceptionally long words that exceed the index term limit of 32,750 bytes after
+search normalization.
 
 ## Verifying writes
 

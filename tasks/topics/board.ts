@@ -124,7 +124,7 @@ export function rowsOf(data: z.infer<typeof page>) {
 }
 
 // cf read accepts a positional literal list in --parameters. The board
-// queries each take a single numeric offset into the live rows.
+// queries each take a single numeric offset into the stored rows.
 function offset(start: number) {
   const writer = new FrameWriter("payload");
   writer.u32(1);
@@ -133,24 +133,25 @@ function offset(start: number) {
   return writer.finish().toHex();
 }
 
-const windowRows = z.array(
-  z.object({ 0: row, 1: z.record(z.string(), z.unknown()) }),
-);
+const windowResult = z.object({
+  0: z.int().nonnegative(),
+  1: z.array(z.object({ 0: row, 1: z.record(z.string(), z.unknown()) })),
+});
 
-/** Reads consecutive windows of live rows up to the first empty result. */
+/** Follows the board's next offset even across fully retracted windows. */
 export async function readWindows(
   fetchPage: (parameters: string) => Promise<unknown>,
 ) {
   const rows = [];
   const seen = new Set<string>();
+  let start = 0;
   for (;;) {
-    const data = page.parse(await fetchPage(offset(rows.length)));
+    const data = page.parse(await fetchPage(offset(start)));
     const result = rowsOf(data);
     if (result.length !== 1) {
       throw new Error("Expected one Topics query result.");
     }
-    const batch = windowRows.parse(result[0].value);
-    if (!batch.length) return rows;
+    const { 0: next, 1: batch } = windowResult.parse(result[0].value);
     for (const { 0: address, 1: value } of batch) {
       if (seen.has(address)) {
         throw new Error("A row occurred twice while paging the Topics board.");
@@ -158,6 +159,9 @@ export async function readWindows(
       seen.add(address);
       rows.push({ address, value });
     }
+    if (!next) return rows;
+    if (next <= start) throw new Error("The Topics page did not advance.");
+    start = next;
   }
 }
 

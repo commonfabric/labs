@@ -72,9 +72,9 @@ describe("Topics board", () => {
       value: "one",
     }]);
   });
-  it("advances the query by live row count and stops on an empty page", async () => {
+  it("follows offsets across empty pages and stops on the last nonempty page", async () => {
     const field = { 0: "example" };
-    const page = (addresses: string[]) => ({
+    const page = (next: number, addresses: string[]) => ({
       generation: 1,
       status: "first",
       edits: [
@@ -83,27 +83,32 @@ describe("Topics board", () => {
           op: "update",
           address: first,
           fields: {
-            42: addresses.map((address) => ({ 0: address, 1: field })),
+            42: {
+              0: next,
+              1: addresses.map((address) => ({ 0: address, 1: field })),
+            },
           },
         },
       ],
     });
     const parameters: string[] = [];
-    const pages = [page([first, second]), page([])];
+    const pages = [page(512, []), page(0, [first, second])];
     const result = await readWindows((params) => {
       parameters.push(params);
       return Promise.resolve(pages.shift());
     });
     expect(parameters).toEqual([
       "01000000030000000000000000",
-      "01000000030000000000000040",
+      "01000000030000000000008040",
     ]);
     expect(result).toEqual([{ address: first, value: field }, {
       address: second,
       value: field,
     }]);
-    await expect(readWindows(() => Promise.resolve(page([first])))).rejects
+    await expect(readWindows(() => Promise.resolve(page(512, [first])))).rejects
       .toThrow(/twice/);
+    await expect(readWindows(() => Promise.resolve(page(512, [])))).rejects
+      .toThrow(/advance/);
   });
   it("rejects incomplete windows and missing parents", () => {
     expect(() =>
@@ -162,6 +167,16 @@ describe("Topics board", () => {
       .toEqual(["7"]);
     expect(searchTopics(topics, [/cold/i], { fields: ["title"] })).toEqual([]);
   });
+  it("reports changed comment text once under its original row identity", () => {
+    const topics = board();
+    const before = find(topics, "7");
+    const after = structuredClone(before);
+    after.comments[0].body = "Revised";
+    expect(changes(before, after, topics)).toEqual([{
+      kind: "edited",
+      text: "Revised",
+    }]);
+  });
   it("reports only the removed row when the first comment is retracted", () => {
     const topics = board();
     const before = find(topics, "7");
@@ -199,6 +214,9 @@ describe("Topics board", () => {
   });
   it("accepts long prose and catches an oversized indexed word", () => {
     checkIndexedText("a bc".repeat(12000));
+    checkIndexedText("猫".repeat(11000));
+    checkIndexedText("a".repeat(32750));
+    expect(() => checkIndexedText("և".repeat(11000))).toThrow(/long word/);
     expect(() => checkIndexedText("a".repeat(32751))).toThrow(/long word/);
   });
   it("keeps a surrogate pair intact at the codec boundary", () => {

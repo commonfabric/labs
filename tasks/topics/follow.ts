@@ -10,6 +10,7 @@ import { discussion, type Topic } from "./mirror.ts";
 /** Kinds accepted by the follow filter. */
 export const kinds = [
   "comment",
+  "edited",
   "retracted",
   "retitled",
   "body",
@@ -41,9 +42,12 @@ export function changes(before: Topic, after: Topic, topics: Topic[]) {
       false,
     ]] as const
   ) {
-    const comments = new Set(left.comments.map((c) => c.address));
+    const comments = new Map(left.comments.map((c) => [c.address, c]));
     for (const c of right.comments) {
-      if (!comments.has(c.address)) {
+      const previous = comments.get(c.address);
+      if (previous && added && previous.body !== c.body) {
+        results.push({ kind: "edited", text: c.body });
+      } else if (!previous) {
         results.push({
           kind: added ? "comment" : "retracted",
           text: c.body,

@@ -364,10 +364,11 @@ which principal reads it.
 - `call VERB [JSON]` sends an argument record, defaulting to `{}`. Match
   the field names or numeric IDs from `describe`. For example, for a verb
   whose text field has ID 1, use `cf call "$app/add" '{"1":"milk"}'`.
-  Bytes use hex, decimals use `{"coefficient":125,"scale":2}`, and a row
-  reference on the main line accepts the full same-space row address
-  from a view or a creation receipt. The directory resolves the address
-  against the handler's declared row type. Clients with a previously
+  Bytes use hex and decimals use `{"coefficient":125,"scale":2}`. On the
+  main line, pass a full same-space row address from a view or creation
+  receipt for a row reference. This works both for top-level fields and
+  for references nested in records and arrays. The directory resolves
+  the address against the handler's declared row type. Clients with a previously
   delivered row ID and its numeric relation can also pass an object with
   `relation` and `address`. An instance field takes an address string. Use a full instance
   address on this deployment, a space address for its designated root, or
