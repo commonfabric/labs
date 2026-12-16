@@ -163,6 +163,10 @@ impl Client {
             "status": "described", "address": address.to_string(),
             "lineage": hex::encode(d.lineage.0), "plan_hash": hex::encode(d.plan_hash.0),
             "existence":d.existence.as_ref().map(values::observation),
+            "indexes": d.indexes.iter().map(|i|json!({
+                "relation":i.relation,"index":i.index,"query":i.query,
+                "expression":i.expression,"keys":i.keys
+            })).collect::<Vec<_>>(),
             "exports": exports
         }))
     }

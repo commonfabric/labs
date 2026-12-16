@@ -422,6 +422,18 @@ impl Schema<'_> {
                 self.optional_policy(verb.caller_requirements)?;
             }
         }
+        for (&query, read) in &interface.index_reads {
+            let relation = self.relation(read.relation)?;
+            let Some(IndexDef::Ordered { keys }) = relation.indexes.get(&read.index) else {
+                return Err(QueryOrder);
+            };
+            require(
+                row_lookup(self.plan, query).is_some_and(|expr| {
+                    expr.relation == read.relation && expr.accepts(relation, keys)
+                }),
+                QueryOrder,
+            )?;
+        }
         for (&id, work) in &interface.relation_work {
             self.relation(id)?;
             self.work(work)?;

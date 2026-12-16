@@ -324,8 +324,20 @@ impl Read {
                 });
             (computed, failure)
         };
+        let params = commonfabric_core_abi::view_parameters(&demand.parameters)?;
+        let names = super::reads::view(
+            &installed.plan,
+            self.slot,
+            &params,
+            demand
+                .window
+                .cursor
+                .is_empty()
+                .then_some(demand.window.count),
+        );
+        let pin = check_loads() || names.as_ref().is_some_and(|n| n.indexed());
         let compare = || {
-            let (computed, failure) = compute(super::reads::view(&installed.plan, self.slot));
+            let (computed, failure) = compute(names);
             if check_loads() {
                 let (whole, other) = compute(None);
                 assert_eq!(
@@ -352,7 +364,7 @@ impl Read {
             }
             (computed, failure)
         };
-        let (computed, failure) = if check_loads() {
+        let (computed, failure) = if pin {
             commonfabric_core_store::binding::Reader::with_snapshot(
                 &live.reader,
                 crate::lifecycle::now() / 1000,

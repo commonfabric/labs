@@ -5142,3 +5142,115 @@ fn guest_private_input_cannot_drive_a_public_write() {
         );
     }
 }
+
+#[test]
+fn t_plan_25_equality_indexes() {
+    let (compiled, plan) = accepted(&request(
+        r#"import {pattern, type PatternState, type Default, type PerUser} from "@commonfabric/pattern-language";
+        type Item = {at:number,key:string};
+        export default pattern((s:PatternState<{items:Default<Item[],[]>, selected:PerUser<Default<string,"">>}>) => ({
+            matches:s.items.filter(r=>r.key==="one"),
+            thread:s.items.filter(r=>r.key===s.selected).toSorted((a,b)=>a.at-b.at),
+            page:s.items.filter(r=>r.key===s.selected).toSorted((a,b)=>b.at-a.at).slice(0,50),
+            lookup:s.items.filter(r=>42===r.at),
+            titles:s.items.filter(r=>r.key==="one").map(r=>r.at),
+            other:s.items.filter(r=>r.key!=="one"),
+        }));"#,
+    ));
+    use commonfabric_core_ir::plan::*;
+    let read = |name: &str| {
+        let view = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, out)| out.name.current == name.into())
+            .unwrap()
+            .0;
+        let id = plan.views[view].query;
+        plan.interface.index_reads.get(&id)
+    };
+    let keys = |name: &str| {
+        let r = read(name).unwrap();
+        let IndexDef::Ordered { keys } = &plan.relations[&r.relation].indexes[&r.index] else {
+            panic!()
+        };
+        keys
+    };
+    assert_eq!(plan.interface.index_reads.len(), 5);
+    assert_eq!(read("titles"), read("matches"));
+    assert!(read("other").is_none());
+    assert!(compiled.diagnostics.iter().any(|d| d.rule == "VIEW-11"));
+    assert_eq!(keys("thread").len(), 4);
+    assert_eq!(keys("thread")[0], keys("page")[0]);
+    assert_eq!(keys("thread")[0].direction, Direction::Ascending);
+    assert_eq!(keys("thread")[1].direction, Direction::Ascending);
+    assert_eq!(keys("page")[1].direction, Direction::Descending);
+    assert_eq!(keys("lookup").len(), 2);
+    assert_eq!(keys("lookup")[0], keys("thread")[1]);
+    assert!(
+        ["thread", "page"]
+            .iter()
+            .any(|n| read(n) == read("matches"))
+    );
+    let mut invalid = plan.clone();
+    invalid
+        .interface
+        .index_reads
+        .values_mut()
+        .next()
+        .unwrap()
+        .index = SearchIndexId(0);
+    assert!(verify_plan(&invalid).is_err());
+}
+
+#[test]
+fn t_plan_25_mail_thread_uses_the_conversation_and_sent_time() {
+    let (_, plan) = accepted(&request(include_str!("../../workloads/mail/main.ts")));
+    for name in ["thread", "recent"] {
+        let view = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, out)| out.name.current == name.into())
+            .unwrap()
+            .0;
+        let id = plan.views[view].query;
+        assert!(
+            plan.interface.index_reads.contains_key(&id),
+            "{name}: {:?}",
+            plan.queries[&id]
+        );
+        let read = commonfabric_core_verify::row_lookup(&plan, id).unwrap();
+        assert_eq!(read.equality.is_some(), name == "thread");
+        assert!(read.sort.is_some());
+    }
+}
+
+#[test]
+fn t_plan_25_caller_key() {
+    let (_, plan) = accepted(&request(
+        r#"import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+        export default pattern((s:PatternState<{rows:Default<{key:string,at:number}[],[]>}>)=>({
+            rowsByKey:(params:{thread:string})=>s.rows.filter(r=>r.key===params.thread).toSorted((a,b)=>a.at-b.at).slice(0,5)
+        }));"#,
+    ));
+    assert_eq!(plan.interface.index_reads.len(), 1, "{:?}", plan.queries);
+}
+
+#[test]
+fn t_plan_25_a_separate_sort_label_requires_a_separate_index() {
+    let (_, plan) = accepted(&request(
+        r#"import {pattern,type PatternState,type Default,type Confidential} from "@commonfabric/pattern-language";
+        type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+        type Item={key:string,at:Confidential<number,Team>};
+        type State={items:Default<Item[],[]>};
+        type Outputs={matches:Confidential<Item[],Team>,page:Confidential<Item[],Team>};
+        export default pattern<State,Outputs>(s=>({
+            matches:s.items.filter(r=>r.key==="one"),
+            page:s.items.filter(r=>r.key==="one").toSorted((a,b)=>a.at-b.at).slice(0,50),
+        }));"#,
+    ));
+    let reads = plan.interface.index_reads.values().collect::<Vec<_>>();
+    assert_eq!(reads.len(), 2);
+    assert_ne!(reads[0].index, reads[1].index);
+}

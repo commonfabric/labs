@@ -1031,3 +1031,176 @@ async fn t_client_20_and_89_redaction_follows_the_person_across_sessions_and_res
         server.stop().await;
     }
 }
+
+#[tokio::test]
+async fn t_view_26_indexed_expressions_match_full_loads_under_read_bounds() {
+    use commonfabric_core_ir::plan::{LineageId, RelationId};
+    use commonfabric_core_store::schema::RelationKey;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
+type State={items:Default<{thread:string,at:number}[],[]>; selected:PerUser<Default<string,"a">>};
+const seed=handler<void,State>((_,s)=>{
+    for (const n of [9,5,5,4]) s.items.push({thread:n===9?"b":"a",at:n});
+});
+export const Threads=pattern((s:PatternState<State>)=>({
+    seed:seed(s),
+    matches:s.items.filter(r=>r.thread==="a"),
+    thread:s.items.filter(r=>r.thread===s.selected).toSorted((a,b)=>b.at-a.at).slice(0,2),
+    byKey:(params:{thread:string})=>s.items.filter(r=>r.thread===params.thread).toSorted((a,b)=>b.at-a.at).slice(0,2),
+    missing:s.items.filter(r=>r.thread==="absent")
+}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "seed", 7).await;
+    let description = Described::decode(
+        &exchange(
+            &mut owner,
+            Describe {
+                request_id: 1,
+                space: app.0,
+                instance: app.1,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .await,
+    )
+    .unwrap();
+    let view = |name: &str| lock.views.active[&format!("entry#Threads.{name}")];
+    assert_eq!(description.indexes.len(), 4);
+    let by_key = description
+        .exports
+        .iter()
+        .find(|e| e.name == "byKey")
+        .unwrap();
+    let commonfabric_core_protocol::describe::Type::Record(members) = &by_key.parameters[0].ty
+    else {
+        panic!("expected a record parameter");
+    };
+    for (key, count) in [("a", 2), ("b", 1), ("none", 0)] {
+        let mut args = commonfabric_core_protocol::wire::Writer::payload();
+        args.u32(1).unwrap();
+        args.byte(9).unwrap(); // Record
+        args.u32(1).unwrap();
+        args.u32(members[0].id).unwrap();
+        args.byte(4).unwrap(); // String
+        args.text(&key.encode_utf16().collect::<Vec<_>>()).unwrap();
+        let reply = read(&mut owner, app, view("byKey"), args.finish(), None).await;
+        let ServerMessage::First(first) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(ids(&first.rows).len(), count);
+    }
+    let thread = description
+        .indexes
+        .iter()
+        .find(|i| i.expression.starts_with("thread filter("))
+        .unwrap();
+    assert_eq!(thread.keys.len(), 4);
+    assert!(thread.keys[1].ends_with(" desc"));
+    for (name, count) in [("matches", 3), ("thread", 2), ("missing", 0)] {
+        assert_eq!(
+            ids(&rows(&mut owner, app, view(name), None).await).len(),
+            count
+        );
+    }
+    server.stop().await;
+    // The same store contains a public row and a row visible only to the
+    // owner. Its existence contributes to every strict membership read.
+    {
+        let mut store = Store::open(
+            sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite"),
+        )
+        .unwrap();
+        let class = LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| tx.intern_class(private()))
+            .unwrap();
+        let relation = RelationKey {
+            lineage: LineageId([42; 32]),
+            relation: RelationId(thread.relation),
+        };
+        let mut items = store.read(|s| s.scan_relation(relation)).unwrap();
+        let row = items
+            .iter_mut()
+            .find(|row| row.occurrence == Some(0u64.to_be_bytes().to_vec()))
+            .unwrap();
+        row.labels.existence = class;
+        for value in row.visibility.values_mut() {
+            *value = class;
+        }
+        store.write(|w| w.upsert(relation, row)).unwrap();
+    }
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let mut viewer = server.connect(2).await;
+    let scope = Scope {
+        reads: Some(vec![]),
+        ..Scope::ALL
+    };
+    let (mut bounded, _) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    for (name, count) in [("thread", 2), ("matches", 3), ("missing", 0)] {
+        assert_eq!(
+            ids(&rows(&mut owner, app, view(name), None).await).len(),
+            count
+        );
+        assert_hidden(&mut viewer, app, view(name)).await;
+        assert_hidden(&mut bounded, app, view(name)).await;
+    }
+    // A separate read delegation supplies the owner's clearance only
+    // within the delegation's own ceiling.
+    use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor};
+    for restricted in [false, true] {
+        let grant = ReadDelegation::issue(
+            &key(1),
+            key(2).did().clone(),
+            ReadsFor,
+            Scope {
+                spaces: Covered::Only(vec![key(10).did().clone()]),
+                role: Ceiling::Reader,
+                further: false,
+                verbs: Covered::Only(vec![]),
+                reads: restricted.then(Vec::new),
+            },
+            now() - 1000,
+            Some(now() + 60000),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        let (session, welcome) = multiplex::further_at(
+            &mut owner,
+            server.addr,
+            vec![multiplex::control()],
+            Some(&grant),
+        )
+        .await;
+        assert!(matches!(welcome, Control::Welcome { .. }), "{welcome:?}");
+        let reply = multiplex::routed(
+            &mut owner,
+            session,
+            subscription(app.0, app.1, view("thread")),
+        )
+        .await;
+        match ServerMessage::decode(&reply).unwrap() {
+            ServerMessage::First(first) if !restricted => assert_eq!(ids(&first.rows).len(), 2),
+            ServerMessage::Refusal(_) if restricted => (),
+            other => panic!("unexpected delegated read {other:?}"),
+        }
+    }
+    server.stop().await;
+}

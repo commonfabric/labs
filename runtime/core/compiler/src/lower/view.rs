@@ -1898,7 +1898,16 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             };
             let query = QueryId(id);
-            let pipeline = if name == "[UI]" || caller.is_some() {
+            let pipeline = if name == "[UI]" {
+                None
+            } else if let Some(returned) = caller
+                && self.collection_rows(&f, returned)?.is_some()
+            {
+                let saved = self.projection.replace((f.clone(), parameters.clone()));
+                let result = self.pipeline_output(&mut f, returned, query, &path)?;
+                self.projection = saved;
+                result
+            } else if caller.is_some() {
                 None
             } else {
                 self.pipeline_output(&mut f, e, query, &path)?
@@ -2356,6 +2365,19 @@ impl<'a> Lower<'a, '_> {
                     guards,
                 },
             );
+            if self.plan.queries[&query]
+                .nodes
+                .iter()
+                .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }))
+                && commonfabric_core_verify::row_lookup(&self.plan, query).is_none()
+            {
+                self.notice(
+                    file,
+                    e.span(),
+                    "VIEW-11",
+                    "The filter scans the collection.",
+                );
+            }
             self.plan.views.insert(
                 view,
                 ViewDef {

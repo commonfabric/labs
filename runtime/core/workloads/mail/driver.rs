@@ -394,6 +394,7 @@ struct Mail {
     extra: u64,
     /// How far into the server's work log `served` has read.
     work_read: u64,
+    last_work: [u64; 3],
 }
 
 impl Mail {
@@ -473,6 +474,7 @@ impl Mail {
         use std::io::{Read as _, Seek as _, SeekFrom};
         let path = work_log(&self.server.deployment);
         let mut micros = None;
+        self.last_work = [0; 3];
         for _ in 0..50 {
             let mut text = String::new();
             let mut file = std::fs::File::open(&path).ok()?;
@@ -486,6 +488,12 @@ impl Mail {
                     continue;
                 };
                 if kinds.is_empty() || kinds.iter().any(|kind| line["request"] == *kind) {
+                    for (n, key) in ["rows_read", "rows_decoded", "pages_read"]
+                        .iter()
+                        .enumerate()
+                    {
+                        self.last_work[n] += line[*key].as_u64()?;
+                    }
                     *micros.get_or_insert(0.0) += line["micros"].as_f64()?;
                 }
             }
@@ -738,6 +746,17 @@ impl Mail {
                 break;
             }
             let sample = self.read("thread", 50).await?;
+            if sample.server_ms.is_some() {
+                let [read, decoded, pages] = self.last_work;
+                note(
+                    "work.rows_with_key",
+                    rows,
+                    json!({
+                        "rows_read":read, "rows_decoded":decoded, "pages_read":pages,
+                        "expected":expected.min(50)
+                    }),
+                );
+            }
             if thread.add(&sample) {
                 thread.expect(
                     "thread",
@@ -1233,6 +1252,7 @@ async fn measure(options: Options) -> Result<()> {
         text_bytes: 0,
         extra: 0,
         work_read: 0,
+        last_work: [0; 3],
     };
     for size in mail.options.sizes.clone() {
         let filled = mail.fill(size).await?;
