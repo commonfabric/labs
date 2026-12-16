@@ -55,8 +55,8 @@ export async function webkit(run: (page: Page) => Promise<void>) {
 }
 
 /**
- * Whether Playwright has installed a browser whose directory starts with
- * `name`, in its default cache or in `PLAYWRIGHT_BROWSERS_PATH`.
+ * Whether Playwright has finished installing a browser whose directory
+ * starts with `name`, in its default cache or in `PLAYWRIGHT_BROWSERS_PATH`.
  */
 export function playwrightInstalled(name: string) {
   const home = Deno.env.get("HOME") ?? "";
@@ -66,7 +66,10 @@ export function playwrightInstalled(name: string) {
       : home + "/.cache/ms-playwright");
   try {
     return [...Deno.readDirSync(cache)].some((entry) =>
-      entry.isDirectory && entry.name.startsWith(name + "-")
+      entry.isDirectory && entry.name.startsWith(name + "-") &&
+      [...Deno.readDirSync(cache + "/" + entry.name)].some((file) =>
+        file.name === "INSTALLATION_COMPLETE"
+      )
     );
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return false;
