@@ -216,6 +216,7 @@ fn project_windows(
     assets: Option<&crate::http::PlanAssets>,
 ) -> Option<bool> {
     if is_directory(installed)
+        || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
         || installed.plan.templates.values().any(|template| {
             template
                 .holes
@@ -271,7 +272,8 @@ fn outside_url(url: &str) -> bool {
     let Ok(uri) = destination.parse::<axum::http::Uri>() else {
         return false;
     };
-    matches!(uri.scheme_str(), Some("http" | "https"))
+    uri.scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
         && uri.authority().is_some_and(|a| {
             !a.host().is_empty()
                 && !a.as_str().contains('@')
@@ -942,6 +944,8 @@ mod tests {
 
     #[test]
     fn web_destinations_keep_fragments_out_of_the_authority() {
+        assert!(outside_url("HTTP://example.com"));
+        assert!(outside_url("HTTPS://example.com"));
         assert!(outside_url("https://example.com#section@1"));
         assert!(outside_url("http://example.com/path?q=@#anchor"));
         assert!(outside_url("mailto:team@example.org?subject=Hello%20there"));

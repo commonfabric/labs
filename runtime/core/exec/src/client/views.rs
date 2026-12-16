@@ -337,13 +337,19 @@ fn constant_column(plan: &ExecutablePlan, view: ViewId, field: FieldId) -> bool 
     let Exit::Return { value: Some(slot) } = body.exit else {
         return false;
     };
-    let op = |v: ValueId| {
-        body.instructions
-            .iter()
-            .filter(|i| i.result.is_some())
-            .nth((v.0 as usize).checked_sub(body.parameters.len())?)
-            .map(|i| &i.operation)
-    };
+    // A nested return can bypass the record constructed for the outer exit.
+    if body.instructions.iter().any(|i| {
+        matches!(
+            i.operation,
+            Operation::If { .. }
+                | Operation::Switch { .. }
+                | Operation::Block { .. }
+                | Operation::Loop { .. }
+        )
+    }) {
+        return false;
+    }
+    let op = |v| producer(body, v).map(|(_, op)| op);
     let record = single_record(body, slot).unwrap_or(slot);
     let Some(Operation::RecordNew { fields }) = op(record) else {
         return false;
@@ -383,6 +389,8 @@ pub fn release_links(
                     (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
                     (SinkClass::OutsideLink, Some(Stored::Text(bytes)))
                         if commonfabric_core_kernel::links::can_release(
+                            &output.existence,
+                            &row.label,
                             &field.labels,
                             constant,
                         ) =>
@@ -1352,11 +1360,28 @@ fn guarded_copy(body: &Block, slot: ValueId) -> Option<ValueId> {
     None
 }
 
-fn single_record(body: &Block, slot: ValueId) -> Option<ValueId> {
+/// Maps a block-local slot to its instruction position and operation.
+/// Only instructions with a result allocate a slot after the parameters.
+fn producer(body: &Block, slot: ValueId) -> Option<(usize, &Operation)> {
     let index = (slot.0 as usize).checked_sub(body.parameters.len())?;
-    let Operation::ArrayNew { elements } = &body.instructions.get(index)?.operation else {
+    body.instructions
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.result.is_some())
+        .nth(index)
+        .map(|(at, i)| (at, &i.operation))
+}
+
+/// Recognizes a singleton array constructed immediately before the exit.
+fn single_record(body: &Block, slot: ValueId) -> Option<ValueId> {
+    let (at, Operation::ArrayNew { elements }) = producer(body, slot)? else {
         return None;
     };
+    // Verified SSA excludes forward uses. A final allocation leaves no
+    // instruction that could read, alias, or mutate the returned array.
+    if at + 1 != body.instructions.len() {
+        return None;
+    }
     let [record] = elements.as_slice() else {
         return None;
     };
