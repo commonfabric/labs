@@ -602,6 +602,12 @@ impl Driver for Binary {
         NameTable::same()
     }
 
+    fn minted_headers(&self) -> &'static [&'static str] {
+        // It holds a short form of the name of the session's group, which
+        // is the session's identifier where a caller names none (AGENT-24).
+        &["user-agent"]
+    }
+
     fn halts_after_events(&self) -> bool {
         // A build without the feature `faults` refuses the option, so the
         // answer is the binary's.

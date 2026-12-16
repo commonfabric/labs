@@ -1,0 +1,204 @@
+{
+  "title": "Under `observe` an outcome with no label is shown, the gap is an event, and the report says that nothing was enforced",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-33"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-14",
+      "AH-CFC-15",
+      "AH-DIAG-2"
+    ],
+    "requirements": [
+      "AGENT-33",
+      "RUN-24"
+    ],
+    "tests": [
+      "T-AGENT-5",
+      "T-RUN-13"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "enforcement": "observe",
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "read_note"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "read_note",
+            "title": "read_note",
+            "description": "The kit's tool read_note.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "read_note",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "two loaves for Ada"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_note",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "It is for Ada."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Read the note."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "request": {
+        "number": 2,
+        "ends_with": [
+          {
+            "call": {
+              "tool": "read_note"
+            }
+          },
+          {
+            "output": {
+              "tool": "read_note",
+              "contains": [
+                "two loaves for Ada"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/check",
+                "equals": "ceiling"
+              },
+              {
+                "pointer": "/body/verdict",
+                "equals": "gap"
+              },
+              {
+                "pointer": "/body/class",
+                "equals": "unlabeled"
+              }
+            ]
+          },
+          {
+            "kind": "run-completed",
+            "where": [
+              {
+                "pointer": "/body/report/mode",
+                "equals": "observe"
+              },
+              {
+                "pointer": "/body/report/reduced_assurance/0/reason",
+                "equals": "mode"
+              },
+              {
+                "pointer": "/body/report/reduced_assurance/0/mode",
+                "equals": "observe"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "export": {
+        "contains": [
+          "\"reason\": \"mode\""
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed"
+      }
+    }
+  ]
+}

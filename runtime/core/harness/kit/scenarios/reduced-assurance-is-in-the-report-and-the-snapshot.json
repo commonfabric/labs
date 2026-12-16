@@ -1,0 +1,142 @@
+{
+  "title": "A session with an unvouched provider and general network access says both in its report and in its snapshot",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "RUN-24"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-DIAG-2"
+    ],
+    "requirements": [
+      "RUN-24"
+    ],
+    "tests": [
+      "T-RUN-13"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "enforcement": "enforce-explicit",
+      "network": {
+        "posture": "general"
+      },
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "unvouched",
+          "required": true,
+          "tools": [
+            "list_flavors"
+          ],
+          "default_label": {
+            "confidentiality": [],
+            "integrity": []
+          }
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "list_flavors",
+            "title": "list_flavors",
+            "description": "The kit's tool list_flavors.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": []
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Hello."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "run-completed",
+            "where": [
+              {
+                "pointer": "/body/report/mode",
+                "equals": "enforce-explicit"
+              },
+              {
+                "pointer": "/body/report/reduced_assurance",
+                "equals": [
+                  {
+                    "reason": "unvouched-provider",
+                    "provider": "bakery"
+                  },
+                  {
+                    "reason": "general-network"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "export": {
+        "contains": [
+          "\"reason\": \"general-network\"",
+          "\"reason\": \"unvouched-provider\""
+        ]
+      }
+    }
+  ]
+}

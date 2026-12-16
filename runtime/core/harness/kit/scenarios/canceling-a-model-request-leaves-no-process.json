@@ -1,0 +1,78 @@
+{
+  "title": "Canceling a run during a model request closes the request and leaves no process the harness started",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-18"
+    ],
+    "does": "Today's harness does the same. The adapter reads the processes of its group, and the scenario is not marked as kept, since a Deno process starts others of its own."
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-3"
+    ],
+    "requirements": [
+      "AGENT-18"
+    ],
+    "tests": [
+      "T-AGENT-15"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Too late."
+          }
+        },
+        "hold": true
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    },
+    {
+      "await_request": {
+        "count": 1
+      }
+    },
+    {
+      "cancel": {}
+    },
+    {
+      "await_run_end": {}
+    },
+    {
+      "await_close": {
+        "step": 1
+      }
+    }
+  ],
+  "expect": [
+    {
+      "run": {
+        "state": "cancelled"
+      }
+    },
+    {
+      "processes": {
+        "left": 0
+      }
+    }
+  ]
+}
