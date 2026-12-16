@@ -17,7 +17,6 @@ import {
   chooseProfile,
   createPiece,
   createProfile,
-  dismissOffer,
   editChatName,
   editProfileName,
   editQuery,
@@ -32,7 +31,6 @@ import {
   join,
   leave,
   matches,
-  offer,
   openSpace,
   pin,
   publishChatProfile,
@@ -52,6 +50,14 @@ import {
   toggleTask,
   withdrawChatProfile,
 } from "./model.ts";
+import {
+  blockSender,
+  dismissOffer,
+  listed,
+  offer,
+  pruneOffers,
+  unblockSender,
+} from "./inbox.ts";
 
 /** The owner sees the manager. Other viewers receive only an unavailable message. */
 export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
@@ -88,7 +94,8 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     { id: "other", label: "Other states" },
   ];
   const activeOffers = state.offers.filter((row) =>
-    viewer === state.owner && !state.choices.some((c) => c.delivery === row)
+    viewer === state.owner &&
+    listed(row, state.offers, state.choices, state.blocked)
   );
   const first = viewer !== state.owner || state.defaultProfile !== ""
     ? undefined
@@ -137,12 +144,22 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     activeOffers: activeOffers.map((row) => ({
       delivery: row,
       did: row.did,
+      fromName: row.fromName,
+      fromPrincipal: row.fromPrincipal,
+      id: row.id,
       instance: row.instance,
       invitationId: row.invitationId,
       note: row.note,
+      title: row.title,
     })),
+    blockedSenders: state.blocked.filter(() => viewer === state.owner).map((
+      row,
+    ) => ({ who: row.who })),
     acceptOffer: acceptOffer(state),
     dismissOffer: dismissOffer(state),
+    blockSender: blockSender(state),
+    unblockSender: unblockSender(state),
+    pruneOffers: pruneOffers(state),
     join: join(state),
     leave: leave(state),
     offer: offer(state),
