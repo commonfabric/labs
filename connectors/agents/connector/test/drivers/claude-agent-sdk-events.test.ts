@@ -73,6 +73,21 @@ function setup(messages: unknown[]) {
 describe("ClaudeAgentSdkDriver", () => {
   describe("instance members", () => {
     describe("prompt()", () => {
+      it("delivers an SDK message that is not an object without a normalized view", async () => {
+        const f = setup(["keepalive", RESULT]);
+        const events: DriverEvent[] = [];
+        const result = await f.driver.prompt(SESSION_ID, { text: "go" }, {
+          onEvent: (event) => {
+            events.push(event);
+          },
+        });
+        expect(result.status).toBe("succeeded");
+        expect(events.map((event) => [event.native, event.message])).toEqual([
+          ["keepalive", undefined],
+          [RESULT, undefined],
+        ]);
+      });
+
       it("delivers each SDK message to `onEvent` unmodified and in order, the result last, before it resolves", async () => {
         const f = setup([ASSISTANT, RESULT]);
         const events: DriverEvent[] = [];

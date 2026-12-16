@@ -120,6 +120,26 @@ describe("AcpDriver", () => {
         }]);
       });
 
+      it("offers an option of a kind the driver does not know as kind `other`, under its own ID", async () => {
+        const f = await setup({
+          ...REQUEST,
+          options: [
+            ...REQUEST.options,
+            { optionId: "later", name: "Ask me later", kind: "defer" },
+          ] as RequestPermissionRequest["options"],
+        });
+        const offered: PermissionRequest["options"][] = [];
+        await f.decided((request) => {
+          offered.push(request.options);
+          return Promise.resolve({ outcome: "deny" });
+        });
+        expect(offered[0]?.at(-1)).toEqual({
+          id: "later",
+          label: "Ask me later",
+          kind: "other",
+        });
+      });
+
       it("selects the agent's allow-once option for an allow decision and its reject-once option for a deny decision", async () => {
         const f = await setup();
         const allowed = await f.decided(() =>

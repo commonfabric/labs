@@ -587,16 +587,21 @@ export class AcpDriver implements AgentDriver {
     // A load that began before this prompt ends before the prompt is sent.
     await this.#loadQueues.get(nativeSessionId);
     const kept = this.#records.get(nativeSessionId);
-    // A replay reports a prompt as a user message chunk, so a kept record
-    // holds the prompt in that shape.
-    kept?.push({
-      sessionUpdate: "user_message_chunk",
-      content: { type: "text", text },
-    });
+    // Where the prompt's first update falls among the updates kept of the
+    // session.
+    let updates = 0;
+    if (kept) {
+      // A replay reports a prompt as a user message chunk, so a kept record
+      // holds the prompt in that shape.
+      updates = kept.push({
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text },
+      });
+    }
     if (options.onEvent) {
       this.#eventSinks.set(nativeSessionId, {
         deliver: commandEventSink(nativeSessionId, options.onEvent),
-        updates: kept?.length ?? 0,
+        updates,
       });
     }
     const permissions = options.onPermissionRequest

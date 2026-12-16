@@ -115,6 +115,28 @@ describe("CodexAppServerDriver", () => {
         }
       });
 
+      it("delivers an item or delta notification that names no item without a normalized view, and no notification that names no thread", async () => {
+        const f = await startFakeCodexDriver();
+        try {
+          const events: DriverEvent[] = [];
+          await f.driver.prompt("thread-1", { text: "stream fragments" }, {
+            onEvent: (event) => {
+              events.push(event);
+            },
+          });
+          expect(events.map((event) => [method(event), event.message])).toEqual(
+            [
+              ["turn/started", undefined],
+              ["item/started", undefined],
+              ["item/agentMessage/delta", undefined],
+              ["turn/completed", undefined],
+            ],
+          );
+        } finally {
+          await f.stop();
+        }
+      });
+
       it("returns the turn's outcome when `onEvent` throws on every event", async () => {
         const f = await startFakeCodexDriver();
         try {

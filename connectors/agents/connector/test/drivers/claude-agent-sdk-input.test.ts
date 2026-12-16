@@ -135,6 +135,32 @@ describe("ClaudeAgentSdkDriver", () => {
         });
       });
 
+      it("gives input to a query that was already waiting for its next user message", async () => {
+        const waiting = Promise.withResolvers<void>();
+        const taken: Array<string | undefined> = [];
+        const f = setup(async function* (read) {
+          const first = await read();
+          taken.push(text(first));
+          yield replay(first);
+          const next = read();
+          waiting.resolve();
+          const second = await next;
+          taken.push(text(second));
+          yield replay(second);
+          yield SUCCESS;
+          await read();
+        });
+        const running = f.driver.prompt(SESSION_ID, { text: "go" }, {
+          acceptInput: true,
+        });
+        await waiting.promise;
+        const sent = await f.driver.sendInput(SESSION_ID, { text: "more" });
+        const result = await running;
+        expect(sent).toEqual({ status: "succeeded" });
+        expect(taken).toEqual(["go", "more"]);
+        expect(result.status).toBe("succeeded");
+      });
+
       it("keeps the prompt running past a result that precedes the turn taking the input up, and resolves with the later result", async () => {
         const f = setup(async function* (read) {
           yield replay(await read());

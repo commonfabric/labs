@@ -101,6 +101,11 @@ for line in sys.stdin:
             after.append({"method": "item/started", "params": {"threadId": "other-thread", "turnId": "turn-9", "item": {"id": "item-other", "type": "agentMessage", "text": "elsewhere"}}})
             after.append({"method": "item/completed", "params": dict(scope, item=AGENT_ITEM)})
             after.append("complete")
+        elif text == "stream fragments":
+            after.append({"method": "item/started", "params": dict(scope, item={"type": "agentMessage", "text": ""})})
+            after.append({"method": "item/agentMessage/delta", "params": dict(scope, delta="hello")})
+            after.append({"method": "mcpServer/startupStatus/updated", "params": {"name": "docs", "status": "ready"}})
+            after.append("complete")
         elif text == "report limits":
             after.append({"method": "account/rateLimits/updated", "params": {"rateLimits": RATE_LIMITS}})
             after.append("complete")
