@@ -1051,8 +1051,9 @@ async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
     let payload = reply.strip_prefix(b"CRAB\x01\0").unwrap();
     assert_eq!(&payload[..8], &[0; 8]);
     assert_eq!(&payload[8..13], &[1, 1, 0, 0, 0]);
-    assert_eq!(payload[13..17], ((payload.len() - 17) as u32).to_le_bytes());
-    let message = ClientMessage::decode(&payload[17..]).unwrap();
+    let len = u32::from_le_bytes(payload[13..17].try_into().unwrap()) as usize;
+    assert_eq!(payload[17 + len..], [0; 4]);
+    let message = ClientMessage::decode(&payload[17..17 + len]).unwrap();
     let ClientMessage::Event(event) = &message else {
         panic!()
     };
