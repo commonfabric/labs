@@ -488,6 +488,20 @@ impl<'a> Checker<'a, '_> {
                 self.require(&event, &row, s)?;
                 T::Void
             }
+            ("present", [], [field]) => {
+                let value = self.expr(field, None)?.present();
+                let mut row = T::record([
+                    ("own", T::Bool),
+                    ("principal", T::Principal),
+                    ("value", value),
+                ]);
+                if let T::Record(fields) = &mut row {
+                    for field in Rc::make_mut(fields).values_mut() {
+                        field.readonly = true;
+                    }
+                }
+                T::Array(row.into(), Mode::Readonly)
+            }
             ("myRole" | "members", [], [] | [_]) => {
                 if let [reference] = args
                     && !matches!(

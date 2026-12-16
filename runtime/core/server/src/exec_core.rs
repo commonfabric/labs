@@ -130,6 +130,7 @@ struct Peer {
     session: BrowserSession,
     actor: ActingSession,
     recipient: Recipient,
+    presence_dirty: bool,
     demand: BTreeMap<u32, Demand>,
 }
 
@@ -998,7 +999,7 @@ impl BrowserBindings {
                         relation: key.relation,
                         field: *field,
                     };
-                    if inputs.contains(&input) {
+                    if inputs.contains(&input) && !plan.relations[&key.relation].presence() {
                         let ty = &plan.relations[&key.relation].fields[field].ty;
                         let packed = checked(views::Field::pack(plan, ty, value, dictionary))?;
                         self.session_edits
@@ -1230,6 +1231,7 @@ impl BrowserBindings {
         let peer = self.peers.entry(actor.id).or_insert_with(|| Peer {
             actor,
             recipient: Recipient::new(session.clone()),
+            presence_dirty: false,
             session,
             demand: BTreeMap::new(),
         });
@@ -1280,6 +1282,7 @@ impl BrowserBindings {
         };
         checked(peer.recipient.admit(&checked_first))?;
         peer.demand.insert(request.sub_id, demand);
+        peer.presence_dirty = true;
         Ok(reply)
     }
 
@@ -1296,6 +1299,7 @@ impl BrowserBindings {
         worlds: &mut Worlds,
     ) -> HostResult<FrameDelivery> {
         let mut projections = views::Frames::new();
+        let mut presence_dirty = request.is_some();
         let mut peer = self.peers.remove(&id).ok_or("Missing session")?;
         let previous = request.and_then(|w| {
             peer.demand
@@ -1430,12 +1434,18 @@ impl BrowserBindings {
                         &current,
                     );
                     if !changes.is_empty() {
+                        presence_dirty |= changes.values().flatten().any(|edit| {
+                            matches!(edit, views::Edit::Place { .. } | views::Edit::Remove(_))
+                        });
                         projections.insert(sub, changes);
                     }
                 } else {
                     self.bind_slots(&mut policy, demand, &demand.applied)?;
                 }
+                let policy_changed = peer.recipient.policy_position(sub) != Some(policy.position);
+                presence_dirty |= policy_changed;
                 if request.is_none()
+                    && !policy_changed
                     && edits.is_empty()
                     && !projections.contains_key(&sub)
                     && demand.applied == policy.members
@@ -1504,6 +1514,7 @@ impl BrowserBindings {
                 return Err("Expected frame".into());
             };
             peer.recipient = delivery.into_recipient();
+            peer.presence_dirty |= presence_dirty;
             for (sub, applied) in applied_updates {
                 peer.demand.get_mut(&sub).expect("active demand").applied = applied;
             }
@@ -1548,6 +1559,7 @@ impl Bindings for BrowserBindings {
                     return true;
                 }
                 peer.recipient.unsubscribe(sub);
+                peer.presence_dirty = true;
                 false
             });
             !peer.demand.is_empty()
@@ -2059,7 +2071,7 @@ impl Bindings for BrowserBindings {
     }
     fn unsubscribe(&mut self, _: CoreRead, actor: ActingSession, sub: u32) {
         if let Some(peer) = self.peers.get_mut(&actor.id) {
-            peer.demand.remove(&sub);
+            peer.presence_dirty |= peer.demand.remove(&sub).is_some();
             peer.recipient.unsubscribe(sub);
             if peer.demand.is_empty() {
                 self.peers.remove(&actor.id);
@@ -2341,6 +2353,89 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 }
 
 impl ExecSpaceCore {
+    /// A missing peer after the final unsubscribe needs one empty replacement.
+    /// An unchanged peer needs no label dictionary or materialized world.
+    pub(crate) fn presence_updates(
+        &mut self,
+        actor: ActingSession,
+        space: [u8; 32],
+        cap: commonfabric_core_exec::roles::Role,
+        position: commonfabric_core_kernel::MemoPosition,
+        last: &mut Option<commonfabric_core_kernel::MemoPosition>,
+    ) -> Option<crate::presence::dispatch::Reads> {
+        use commonfabric_core_protocol::presence::{Channel, Owner, Room};
+        let mut reads = crate::presence::dispatch::Reads::new();
+        let Some(peer) = self
+            .bindings
+            .peers
+            .get_mut(&actor.id)
+            .filter(|peer| peer.actor == actor)
+        else {
+            return last.take().map(|_| reads);
+        };
+        if !peer.presence_dirty && *last == Some(position) {
+            return None;
+        }
+        *last = Some(position);
+        peer.presence_dirty = false;
+        for (&id, demand) in &peer.demand {
+            // A policy advancement invalidates a grant even when a replacement
+            // image has not yet passed release.
+            if peer.recipient.policy_position(id) != Some(position) {
+                continue;
+            }
+            let hash = demand.subscription.plan;
+            let Some(asset) = self.assets.entries.get(&hash) else {
+                continue;
+            };
+            let plan = asset.installed.verified();
+            let Ok(grants) = peer.recipient.presence_grants(id, &plan, cap) else {
+                continue;
+            };
+            let Ok(instance) = demand.subscription.instance.as_slice().try_into() else {
+                continue;
+            };
+            for (field, grant) in grants {
+                let relation = &plan.relations[&field.relation];
+                let channel =
+                    if relation.fields[&field.field].storage == StorageClass::CollaborativeText {
+                        Channel::Caret
+                    } else {
+                        Channel::Field
+                    };
+                let owners = if channel == Channel::Caret || relation.presence() {
+                    vec![Owner::Instance(instance)]
+                } else {
+                    peer.recipient
+                        .views(id)
+                        .into_iter()
+                        .flat_map(|views| views.values())
+                        .flat_map(|view| &view.rows)
+                        .filter_map(|row| {
+                            peer.recipient
+                                .confirmed(id, row.id.as_bytes())
+                                .filter(|r| r.relation == field.relation)
+                                .map(|_| Owner::Row(*row.id.as_bytes()))
+                        })
+                        .collect()
+                };
+                for owner in owners {
+                    let room = Room {
+                        space,
+                        owner,
+                        field: field.field.0,
+                        channel,
+                    };
+                    reads
+                        .entry(id)
+                        .or_default()
+                        .insert(room, (hash, grant.clone()));
+                }
+            }
+        }
+        Some(reads)
+    }
+
     /// Returns an installed plan for the exact bytes read under this writer turn.
     pub(crate) fn matching_plan(&self, hash: PlanHash, bytes: &[u8]) -> Option<&ExecutablePlan> {
         let asset = self.assets.installed_plan(hash)?;

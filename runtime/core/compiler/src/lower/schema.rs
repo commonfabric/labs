@@ -51,7 +51,8 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
             "uiContract" | "ownerPrincipal" | "AddIntegrity" => {
                 d.policies.push(format!("{path}:{n}"))
             }
-            "AllowListingSkip" | "Wish" | "Default" | "PerSpace" | "PerUser" | "PerSession" => {}
+            "AllowListingSkip" | "Wish" | "Default" | "PerSpace" | "PerUser" | "PerSession"
+            | "Presence" => {}
             _ => {
                 return Err(policy_error(&format!(
                     "unsupported policy or wrapper {n} on {path}"
@@ -140,13 +141,17 @@ pub(super) fn wish(f: &Field) -> Option<WishSpec> {
     })
 }
 
+fn attribute_present(f: &Field) -> bool {
+    f.attributes.iter().any(|(name, _)| name == "Presence")
+}
+
 fn scope(f: &Field) -> std::result::Result<Scope, String> {
     let mut scope = None;
     for (n, _) in &f.attributes {
         let s = match n.as_str() {
             "PerSpace" => Scope::PerSpace,
             "PerUser" => Scope::PerUser,
-            "PerSession" => Scope::PerSession,
+            "Presence" | "PerSession" => Scope::PerSession,
             _ => continue,
         };
         if scope.replace(s).is_some() {
@@ -273,7 +278,12 @@ pub(super) fn inventory(
             );
         } else {
             d.exports.push(format!("state:{path}"));
-            let key = format!("{root}/{scope:?}");
+            let key = if attribute_present(f) {
+                d.handlers.push(format!("presence:{root}/Presence.{name}"));
+                format!("{root}/Presence")
+            } else {
+                format!("{root}/{scope:?}")
+            };
             rows.entry(key.clone())
                 .or_insert_with(|| Row {
                     path: key,
@@ -320,7 +330,7 @@ pub(super) fn inventory(
     // identity. References to them share a single durable type.
     let standalone = state
         .values()
-        .filter(|field| wish(field).is_none())
+        .filter(|field| wish(field).is_none() && !attribute_present(field))
         .filter_map(|field| {
             let ty = match &field.ty {
                 Ty::Optional(t) => t.as_ref(),
@@ -1120,7 +1130,16 @@ impl Lower<'_, '_> {
                 let optional = matches!(f.ty, Ty::Optional(_))
                     || (row.collection.is_none()
                         && matches!(&f.ty, Ty::Array(element, _) if matches!(&**element,Ty::Instance(_))));
-                let storage = if matches!(&f.ty, Ty::Text)
+                let storage = if attribute_present(f) {
+                    if matches!(&f.ty,Ty::Optional(t) if matches!(**t,Ty::Text)) {
+                        return Err(Error::error(
+                            "",
+                            "PLAN-80",
+                            "Presence cannot contain collaborative text",
+                        ));
+                    }
+                    StorageClass::Presence
+                } else if matches!(&f.ty, Ty::Text)
                     || matches!(&f.ty,Ty::Writable(t) if **t==Ty::Text)
                 {
                     StorageClass::CollaborativeText
@@ -1131,7 +1150,7 @@ impl Lower<'_, '_> {
                     Ty::Writable(t) | Ty::Optional(t) => t,
                     other => other,
                 })?;
-                if optional && attribute(f, "Default").is_some() {
+                if optional && !attribute_present(f) && attribute(f, "Default").is_some() {
                     return Err(policy_error("optional fields cannot also have defaults"));
                 }
                 let default = match attribute(f, "Default") {
@@ -1382,7 +1401,10 @@ impl Lower<'_, '_> {
                             scope: wish(&row.fields[name]).map(|_| row.scope),
                             ty,
                             kind,
-                            default: if def.storage == StorageClass::CollaborativeText {
+                            default: if matches!(
+                                def.storage,
+                                StorageClass::CollaborativeText | StorageClass::Presence
+                            ) {
                                 None
                             } else {
                                 def.default

@@ -581,3 +581,135 @@ async fn welcome_sends_limits_only_to_sessions_listing_presence() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// The same verified plan drives local paint, remote entries and settlement.
+#[test]
+fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_exec::{
+        client::{BrowserCore, Frame, Gesture, Outcome as ResultKind, Settlement},
+        render::{Change, InstanceRef},
+    };
+    use commonfabric_core_ir::plan::{
+        FieldId, FieldUse, InputId, RelationId, ViewId, decode_hashed_executable,
+    };
+    use commonfabric_core_store::schema::Value;
+    let src = r#"
+    import {handler,pattern,present,type Presence,type PatternState,type Default,UI} from '@commonfabric/pattern-language';
+    interface State { pointer:Presence<number>; saved:Default<number,0> }
+    const move=handler<void,State>((_,s)=>{s.pointer=3;});
+    const drop=handler<void,State>((_,s)=>{s.saved=3;s.pointer=undefined;});
+    export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><button onClick={move(s)}>move</button><button onClick={drop(s)}>drop</button>{present(s.pointer).map(e=><span>{e.own ? e.value : s.saved + e.value}</span>)}</div>}));
+    "#;
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), src.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let (plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let lock = &compiled.updated_lock;
+    let root = &compiled.root;
+    let mut first = fixture::baseline(&plan);
+    first.subscription.view = ViewId(lock.views.active[&format!("{root}.[UI]")]);
+    first.subscription.space = vec![1; 32];
+    first.subscription.instance = vec![2; 32];
+    first.policy.instance = [2; 32];
+    for (scope, name) in [("Presence", "pointer"), ("PerSpace", "saved")] {
+        let relation = RelationId(lock.relations.active[&format!("{root}/{scope}")]);
+        let field = FieldId(lock.fields[&relation.0].active[name]);
+        for kind in ["input", "state"] {
+            let input = InputId(lock.exports.active[&format!("{kind}:{root}.{name}")]);
+            if plan.inputs.contains_key(&input) {
+                first
+                    .policy
+                    .inputs
+                    .insert(input, FieldUse { relation, field });
+            }
+        }
+        if name == "saved" {
+            first.rows[0].relation = relation;
+            first.rows[0].row.fields = [(field.0, Value::Number(0))].into();
+        }
+    }
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let initial = core.tick(0.).unwrap();
+    let Change::Mount { instance, .. } = initial.changes[0] else {
+        panic!("missing root")
+    };
+    let click = |binding| Gesture {
+        instance: InstanceRef::Explicit(instance),
+        binding,
+        event_type: "click".into(),
+        handles: Default::default(),
+        payload: Default::default(),
+    };
+    let drag = core.submit(click(0), 1.).unwrap();
+    assert!(drag.event.is_none());
+    assert!(
+        drag.render
+            .changes
+            .iter()
+            .any(|c| matches!(c, Change::ListInsert { .. }))
+    );
+    let value = Value::Number(3f64.to_bits());
+    let rooms = core.publications();
+    assert_eq!(rooms.len(), 1);
+    assert_eq!(rooms[0].value.as_ref(), Some(&value));
+    core.replace_presence(1, rooms[0].field, vec![(17, [7; 32], value.clone())])
+        .unwrap();
+    assert!(
+        core.tick(2.)
+            .unwrap()
+            .changes
+            .iter()
+            .any(|c| matches!(c,Change::ListInsert{key,..} if key.as_bytes()[31]==17))
+    );
+    for (sequence, outcome) in [(2, ResultKind::Refused), (3, ResultKind::Committed)] {
+        let drop = core.submit(click(1), 3.).unwrap();
+        assert!(
+            drop.render
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::ListRemove { .. }))
+        );
+        let event = drop.event.unwrap();
+        assert!(event.session_values.is_empty());
+        assert_eq!(core.publications()[0].value.as_ref(), Some(&value));
+        core.frame(Frame {
+            sequence,
+            deltas: vec![],
+            plans: vec![],
+            settlements: vec![Settlement {
+                id: event.id,
+                outcome,
+                allocations: vec![],
+            }],
+        })
+        .unwrap();
+        let settled = core.tick(4.).unwrap();
+        assert_eq!(
+            settled
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::ListInsert { .. })),
+            outcome == ResultKind::Refused
+        );
+        assert_eq!(
+            core.publications()[0].value.is_some(),
+            outcome == ResultKind::Refused
+        );
+    }
+}

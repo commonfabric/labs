@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(relation) = plan.relations.get(&RelationId(id)) else {
                 continue;
             };
-            let Some(prefix) = name.strip_suffix(&format!("/{:?}", relation.scope)) else {
+            let Some(prefix) = name.strip_suffix(&format!("/{}", relation.scope_name())) else {
                 continue;
             };
             for (column, &field) in &lock.fields[&id].active {

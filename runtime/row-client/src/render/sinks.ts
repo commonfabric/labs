@@ -133,7 +133,7 @@ const componentProperties = new Map<string, readonly string[]>([
   ["cf-checkbox", "checked disabled indeterminate".split(" ")],
   [
     "cf-code-editor",
-    "disabled highlights language lineNumbers placeholder readonly value wordWrap"
+    "disabled highlights profiles language lineNumbers placeholder readonly value wordWrap"
       .split(" "),
   ],
   [

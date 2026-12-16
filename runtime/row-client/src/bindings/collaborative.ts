@@ -8,6 +8,7 @@ import type {
   Replacement,
   TextEdit,
 } from "../protocol/collaborative.ts";
+import { didFromDigest } from "../identity/principal.ts";
 import type { EventOutcome } from "../protocol/messages.ts";
 import type { DomElement } from "../render/mod.ts";
 import type { CoreBridge } from "../worker/mod.ts";
@@ -67,6 +68,7 @@ export class CollaborativeEditor {
   #sent?: InFlight;
   #waiting: readonly Replacement[] = [];
   #peers: readonly Peer[] = [];
+  #profiles?: Map<string, string>;
   #admitted = false;
   #marks: readonly Highlight[] = [];
   #paint = 0;
@@ -123,6 +125,17 @@ export class CollaborativeEditor {
   property(key: string, value: unknown) {
     const { input } = this.#surface;
     switch (key) {
+      case "profiles":
+        this.#profiles = new Map();
+        if (Array.isArray(value)) {
+          for (const row of value) {
+            if (typeof row?.[0] === "string" && typeof row?.[1] === "string") {
+              this.#profiles.set(row[1], row[0]);
+            }
+          }
+        }
+        this.#draw();
+        break;
       case "highlights":
         this.#marks = highlights(value);
         this.#draw();
@@ -200,6 +213,19 @@ export class CollaborativeEditor {
     );
     mounted.delete(this.#element);
     this.#surface.dispose();
+  }
+
+  /** Receives a complete caret room from the negotiated relay. */
+  carets(sub: number, peers: readonly Peer[]) {
+    if (this.#address.subId === sub) {
+      this.presence({
+        kind: "presence",
+        seq: 0n,
+        ...this.#address,
+        admitted: true,
+        peers,
+      });
+    }
   }
 
   /** Applies membership changes immediately, including during composition. */
@@ -485,6 +511,15 @@ export class CollaborativeEditor {
     if (!current) return this.#surface.paint([], []);
     const peers = this.#peers.filter((p) =>
       p.version === current.version && p.to <= current.text.length
+    ).map((peer) =>
+      this.#profiles
+        ? {
+          ...peer,
+          name: this.#profiles.get(
+            didFromDigest(Uint8Array.fromHex(peer.principal)),
+          ) ?? "",
+        }
+        : peer
     );
     if (!this.#sent || !this.#marks.length && !peers.length) {
       return this.#surface.paint(

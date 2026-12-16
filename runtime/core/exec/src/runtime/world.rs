@@ -293,6 +293,8 @@ impl ReferenceRead {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// Other tabs' values in the client image, keyed by the host's entry number.
+    pub presence: PlanTable<FieldUse, PlanTable<u64, (Text, Datum)>>,
     /// Foreign instance projections authenticated for a single reader.
     pub instance_members: PlanTable<Id, (Text, super::MemberSnapshot)>,
     /// Instance handles resolved by the host in this viewer's snapshot.

@@ -78,6 +78,34 @@ impl Frame {
 }
 
 impl<'a> Lower<'a, '_> {
+    pub(in crate::lower) fn presence_query(
+        &mut self,
+        query: QueryId,
+        field: FieldUse,
+        element: TypeId,
+    ) {
+        let mut pipe = Pipeline::default();
+        pipe.inputs.insert(ViewInput::Relation {
+            relation: field.relation,
+        });
+        let output = pipe.add(element, Operator::Present { field });
+        self.pipeline_labels(query, &mut pipe);
+        self.plan.queries.insert(
+            query,
+            QueryDef {
+                parameters: vec![],
+                nodes: pipe.nodes,
+                output,
+                viewer_dependent: false,
+                inputs: pipe.inputs,
+                identity: ElementIdentity::Input { from: NodeId(0) },
+                row_set_mode: RowSetMode::Strict,
+                evaluation: Evaluation::Recompute,
+                guards: vec![],
+            },
+        );
+    }
+
     pub(in crate::lower) fn private_scan(
         &mut self,
         relation: RelationId,
@@ -219,6 +247,10 @@ impl<'a> Lower<'a, '_> {
                 _ => continue,
             };
             let fun = &self.plan.functions[function.0 as usize];
+            for nested in &fun.effects.reads.queries {
+                pipe.inputs
+                    .extend(self.plan.queries[nested].inputs.iter().cloned());
+            }
             pipe.inputs.extend(
                 fun.effects
                     .reads
@@ -476,7 +508,9 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::CallExpression(c) => {
                 let method = match self.graph.operation(&f.file, c)? {
-                    Ty::Author(name) if name == "members" => return Ok(Some(true)),
+                    Ty::Author(name) if name == "members" || name == "present" => {
+                        return Ok(Some(true));
+                    }
                     Ty::Method(_, method) => method,
                     _ => return Ok(None),
                 };
@@ -1053,6 +1087,15 @@ impl<'a> Lower<'a, '_> {
                     }
                     _ => Err(Error::error(&file, "PLAN-61", "unsupported list stage")),
                 }
+            }
+            Ty::Author(name) if name == "present" => {
+                let (field, _, trace) = self.presence_field(base, args[0])?;
+                pipe.trace.extend(trace);
+                pipe.inputs.insert(ViewInput::Relation {
+                    relation: field.relation,
+                });
+                let element = self.presence_type(&field);
+                Ok(pipe.add(element, Operator::Present { field }))
             }
             Ty::Author(name) if name == "members" => {
                 pipe.inputs.insert(ViewInput::Viewer);

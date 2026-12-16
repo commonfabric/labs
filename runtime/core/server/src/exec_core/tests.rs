@@ -397,6 +397,79 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
     assert_eq!(cold, subscribe(2));
 }
 
+#[test]
+fn presence_updates_follow_demand_and_policy_positions_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let hash = write(dir.path(), &plan);
+    let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[]).unwrap());
+    let actor = ActingSession {
+        id: SessionId(1),
+        principal: PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest()),
+    };
+    let mut core = ExecSpaceCore::new(plans, vec![actor.principal], Default::default());
+    core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+    let mut store = Store::open(dir.path().join("db")).unwrap();
+    store
+        .set_member(
+            commonfabric_core_store::members::Subject::Principal(actor.principal),
+            Some(Role::Owner),
+        )
+        .unwrap();
+    core.open(&mut store).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let request = scan_request(store.configured_instance(plan.header.lineage).unwrap());
+    core.prepare_view(&mut store, &labels, actor, &request)
+        .unwrap();
+    let sequencer = Sequencer::open(&mut store, Default::default()).unwrap();
+    let mut position = labels.position();
+    let mut last = None;
+    let mut update = |core: &mut ExecSpaceCore, pos| {
+        core.presence_updates(actor, [1; 32], Role::Owner, pos, &mut last)
+    };
+    assert!(update(&mut core, position).is_none());
+    let mut worlds = Worlds::default();
+    macro_rules! read {
+        () => {
+            CoreRead {
+                worlds: &mut worlds,
+                sequencer: &sequencer,
+                labels: &mut labels,
+            }
+        };
+    }
+    assert!(matches!(
+        core.subscribe(read!(), actor, request).unwrap(),
+        ViewReply::Delivery(_)
+    ));
+    assert!(update(&mut core, position).is_some());
+    assert!(update(&mut core, position).is_none());
+    let request = WindowMessage {
+        sub_id: 1,
+        request_id: 2,
+        window: WireWindow {
+            cursor: vec![],
+            count: 5,
+        },
+    };
+    assert!(matches!(
+        core.window(read!(), actor, request).unwrap(),
+        ViewReply::Delivery(_)
+    ));
+    assert!(update(&mut core, position).is_some());
+    assert!(update(&mut core, position).is_none());
+    position.policy += 1;
+    assert!(update(&mut core, position).unwrap().is_empty());
+    assert!(update(&mut core, position).is_none());
+    position.grants += 1;
+    assert!(update(&mut core, position).unwrap().is_empty());
+    assert!(update(&mut core, position).is_none());
+    core.unsubscribe(read!(), actor, 1);
+    assert!(update(&mut core, position).unwrap().is_empty());
+    assert!(update(&mut core, position).is_none());
+}
+
 #[path = "../../tests/support/nested.rs"]
 mod nested;
 
