@@ -627,6 +627,15 @@ impl Store {
                      VALUES ('store_instance_id', randomblob(32))",
                 [],
             )?;
+            if db
+                .query("SELECT 1 FROM plans LIMIT 1", [], |_| Ok(()))?
+                .is_empty()
+            {
+                db.execute(
+                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'01')",
+                    [],
+                )?;
+            }
             validate(db)
         })
     }

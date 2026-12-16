@@ -465,31 +465,45 @@ pub(super) fn cover_windows(
             continue;
         }
         let name = index_name(Index::Declared(id.0));
-        let physical = format!("{}_scoped", physical_index(&table, &name, false));
+        let base = physical_index(&table, &name, false);
         let access = &schema.indexes[&name];
         let order = schema.order(access, false, 0);
         let visibility = format!("v_{name}");
-        let mut payload = schema.value_columns();
-        payload.retain(|column| {
-            column != "id"
-                && column != "owner"
-                && column != &visibility
-                && !access
-                    .keys
-                    .iter()
-                    .any(|&(key, _)| schema.column(key).1 == *column)
-        });
-        let ddl = format!(
-            "CREATE INDEX {physical} ON {table} (v_{name}, owner, {order}, {}) WHERE part=0",
-            payload.join(", ")
-        );
-        let current = db.query(
-            "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?",
-            [&physical],
-            |row| row.get::<_, String>(0),
-        )?;
-        if current.first() != Some(&ddl) {
-            db.batch(&format!("DROP INDEX {physical}; {ddl}"))?;
+        for scoped in [false, true] {
+            let physical = if scoped {
+                format!("{base}_scoped")
+            } else {
+                base.clone()
+            };
+            let mut payload = schema.value_columns();
+            payload.retain(|column| {
+                column != "id"
+                    && (!scoped || column != "owner")
+                    && column != &visibility
+                    && !access
+                        .keys
+                        .iter()
+                        .any(|&(key, _)| schema.column(key).1 == *column)
+            });
+            let ddl = if scoped {
+                format!(
+                    "CREATE INDEX {physical} ON {table} (v_{name}, owner, {order}, {}) WHERE part=0",
+                    payload.join(", ")
+                )
+            } else {
+                format!(
+                    "CREATE INDEX {physical} ON {table} (v_{name}, {order}, {})",
+                    payload.join(", ")
+                )
+            };
+            let current = db.query(
+                "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?",
+                [&physical],
+                |row| row.get::<_, String>(0),
+            )?;
+            if current.first() != Some(&ddl) {
+                db.batch(&format!("DROP INDEX {physical}; {ddl}"))?;
+            }
         }
     }
     Ok(())

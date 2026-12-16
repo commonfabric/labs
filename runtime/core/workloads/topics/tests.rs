@@ -412,9 +412,10 @@ fn window_counts(board: &mut Fixture, view: ViewId) -> (u64, u64, u64) {
 }
 
 fn seek_page_budget(topics: usize) -> u64 {
-    // SQLite reads eight schema pages and six data pages at 100 topics.
+    // SQLite reads sixteen schema pages (including owner-scoped projection
+    // and label-admission indexes) and six data pages at 100 topics.
     // Each end of the visibility range can add one level per decade.
-    8 + 6 + 2 * u64::from(topics.ilog10() - 2)
+    16 + 6 + 2 * u64::from(topics.ilog10() - 2)
 }
 
 fn scaling_counts() -> Vec<(usize, usize, (u64, u64, u64))> {

@@ -145,7 +145,10 @@ fn plan() -> ExecutablePlan {
 fn installed(path: &Path) -> Store {
     let mut store = Store::open(path).unwrap();
     store.install_plan(&plan()).unwrap();
-    store
+    // Drain any passive checkpoint scheduled by plan DDL so tests measuring
+    // writer syncs do not race an asynchronous WAL reset.
+    store.park().unwrap();
+    Store::open(path).unwrap()
 }
 
 fn id(number: u64) -> [u8; 32] {
