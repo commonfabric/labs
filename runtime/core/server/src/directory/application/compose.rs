@@ -1098,7 +1098,7 @@ type State = {entries:Default<Entry[], []>};
 const append = handler<Entry, State>(({piece},s)=>{s.entries.push({piece});});
 export const Book = pattern((s:PatternState<State>)=>({
     append:append(s),
-    titles:s.entries.map(row=>row.piece.title),
+    headings:s.entries.map(row=>row.piece.title),
     available:s.entries.map(row=>isUnavailable(row.piece.title) ? "unavailable" : row.piece.title)
 }));
 "#,
@@ -1180,7 +1180,7 @@ export const Book = pattern((s:PatternState<State>)=>({
         41,
     );
     busy(
-        exchange(&mut socket, subscribe("titles", false, 1)).await,
+        exchange(&mut socket, subscribe("headings", false, 1)).await,
         1,
         41,
     );
@@ -1201,7 +1201,7 @@ export const Book = pattern((s:PatternState<State>)=>({
 
     let retry = exchange(&mut socket, subscribe("available", true, 2)).await;
     assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 2));
-    let retry = exchange(&mut socket, subscribe("titles", false, 1)).await;
+    let retry = exchange(&mut socket, subscribe("headings", false, 1)).await;
     assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 1));
 
     let held = shared.turn(space(&note)?).await;
