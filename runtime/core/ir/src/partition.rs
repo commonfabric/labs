@@ -8,6 +8,7 @@ pub enum Scope {
     Space,
     User,
     Session,
+    Presence,
 }
 
 /// The partition of one admitted actor's relation.
@@ -52,7 +53,7 @@ impl<'a> AuthenticatedScope<'a> {
                 space: self.space,
                 actor: self.actor,
             },
-            Scope::Session => Partition::Session {
+            Scope::Session | Scope::Presence => Partition::Session {
                 space: self.space,
                 actor: self.actor,
                 session: self.session,

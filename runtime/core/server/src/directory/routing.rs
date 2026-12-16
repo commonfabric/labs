@@ -48,7 +48,7 @@ pub(crate) struct Peer {
     retries: Mutex<std::collections::BTreeSet<Retry>>,
     pub(super) ids: Mutex<crate::resolve::SessionIds>,
     pub verified: Verified,
-    registry: crate::lifecycle::Sessions,
+    pub(super) registry: crate::lifecycle::Sessions,
     token: [u8; 32],
     pub closed: CancellationToken,
     output: mpsc::Sender<(Vec<u8>, OwnedSemaphorePermit)>,

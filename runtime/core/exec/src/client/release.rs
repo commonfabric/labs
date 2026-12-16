@@ -584,3 +584,78 @@ impl First {
         core.tick_composed(self.policy.time as f64 * 1000.)
     }
 }
+
+impl Recipient {
+    /// Resolves the current subscription against exactly the labels admitted
+    /// with its image. No room identifier comes from the publisher.
+    pub fn presence_grants(
+        &self,
+        id: u32,
+        plan: &VerifiedPlan,
+        cap: commonfabric_core_store::schema::Role,
+    ) -> Result<Vec<(FieldUse, presence::Grant)>, Refusal> {
+        let sub = self.subscriptions.get(&id).ok_or(Refusal::Missing)?;
+        if plan.hash() != sub.request.plan {
+            return Err(Refusal::Refused);
+        }
+        let fields = presence::fields(plan, &sub.policy, sub.request.view);
+        if fields.is_empty() {
+            return Ok(vec![]);
+        }
+        let role = sub.policy.viewer_role.ok_or(Refusal::Refused)?.min(cap);
+        let mut labels = LabelDictionary::default();
+        let mut classes = PlanTable::new();
+        for (&key, label) in &self.labels {
+            classes.insert(
+                key,
+                labels.intern(label.clone()).map_err(|_| Refusal::Refused)?,
+            );
+        }
+        let world = materialize(
+            &sub.policy,
+            plan,
+            sub.rows.values().cloned(),
+            &mut labels,
+            &classes,
+        )?;
+        let (_, display) = sub.policy.session(&self.session, 0, &labels)?;
+        let mut grants = Vec::new();
+        for field in fields {
+            let def = &plan.relations[&field.relation].fields[&field.field];
+            let label = &world.field_labels[&(field.relation, field.field)];
+            let declared = views::portable(&labels, label)?;
+            let mut readable = labels
+                .can_access_id(&display, label)
+                .map_err(|_| Refusal::Refused)?;
+            if def.storage == StorageClass::CollaborativeText {
+                readable &= sub.policy.inputs.iter().any(|(input, binding)| {
+                    binding == &field && world.may_receive_presence(&mut labels, &display, *input)
+                });
+            }
+            let mut required = Vec::new();
+            for policy in [def.ty.requires_integrity, def.write_ceiling]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(patterns) = sub.policy.floors.get(&policy) {
+                    required.extend_from_slice(patterns);
+                }
+            }
+            let mut grant = presence::Grant::resolve(
+                role,
+                &self.session.principal,
+                readable,
+                declared,
+                &required,
+            );
+            if def
+                .write_ceiling
+                .is_some_and(|p| plan.policies[&p].authorized_writers.is_some())
+            {
+                grant.writable = false;
+            }
+            grants.push((field, grant));
+        }
+        Ok(grants)
+    }
+}

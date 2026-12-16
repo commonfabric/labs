@@ -608,8 +608,61 @@ impl<'a> Schema<'a> {
     }
 
     pub fn relations_and_inputs(&self) -> Check {
-        for relation in self.plan.relations.values() {
+        for (&id, relation) in &self.plan.relations {
             self.layout(relation)?;
+            for (&field, def) in &relation.fields {
+                if def.storage != StorageClass::Presence {
+                    continue;
+                }
+                require(
+                    relation.presence()
+                        || self.plan.interface.field_scopes.get(&FieldUse {
+                            relation: id,
+                            field,
+                        }) == Some(&Scope::PerSession),
+                    InvalidRelationShape,
+                )?;
+                require(
+                    def.ty.optional && relation.indexes.is_empty(),
+                    InvalidRelationShape,
+                )?;
+                for policy in [def.ty.requires_integrity, def.write_ceiling, def.floor]
+                    .into_iter()
+                    .flatten()
+                {
+                    require(
+                        self.plan
+                            .policies
+                            .get(&policy)
+                            .ok_or(InvalidPolicy)?
+                            .authorized_writers
+                            .is_none(),
+                        InvalidPolicy,
+                    )?;
+                }
+                let mut seen = PlanKeys::new();
+                let mut pending = vec![def.ty.ty];
+                while let Some(ty) = pending.pop() {
+                    self.charge(1)?;
+                    if !seen.insert(ty) {
+                        continue;
+                    }
+                    match self.ty(ty)? {
+                        TypeDef::Bool
+                        | TypeDef::Number
+                        | TypeDef::Int
+                        | TypeDef::String
+                        | TypeDef::Bytes
+                        | TypeDef::Principal
+                        | TypeDef::Enum { .. }
+                        | TypeDef::Reference {
+                            kind: RefKind::RowRef { .. },
+                        } => {}
+                        TypeDef::Record { fields } => pending.extend(fields.values().map(|f| f.ty)),
+                        _ => return Err(InvalidRelationShape),
+                    }
+                }
+            }
         }
         for input in self.plan.inputs.values() {
             if matches!(

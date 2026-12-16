@@ -1,5 +1,10 @@
 /** A signed row session for driving a live server without prediction. */
 
+import {
+  encodePresence,
+  type PresenceMessage,
+  type PresentMessage,
+} from "../protocol/presence.ts";
 import { discontinuity, sessionSocket } from "../host/transport.ts";
 import { didFromDigest, type SigningKey } from "../identity/mod.ts";
 import {
@@ -154,6 +159,7 @@ export class RowDriver {
   readonly #key: SigningKey;
   #reserved?: string;
   readonly #messages: Delivery[] = [];
+  readonly #rooms = new Set<(message: PresenceMessage) => void>();
   readonly #listeners = new Set<(frame: FrameMessage) => void>();
   #changed = Promise.withResolvers<void>();
   #failure?: Error;
@@ -185,6 +191,9 @@ export class RowDriver {
       this.#listeners.clear();
       this.#failure = error;
       this.#changed.resolve();
+      this.#rooms.clear();
+    }, (message) => {
+      for (const listener of this.#rooms) listener(message);
     });
   }
 
@@ -200,6 +209,29 @@ export class RowDriver {
   /** Maximum number of simultaneous sessions advertised by the deployment. */
   get maxSessions() {
     return this.#connection.maxSessions;
+  }
+
+  /** Subscribes to unsequenced deltas separately from the event transcript. */
+  onPresence(listener: (message: PresenceMessage) => void) {
+    this.#rooms.add(listener);
+    return () => this.#rooms.delete(listener);
+  }
+
+  /** Sends a best-effort publication for a subscribed room. */
+  present(message: PresentMessage) {
+    const limits = this.#welcome?.limits.presence;
+    if (!limits || (message.value?.length ?? 0) > limits.maxPresenceBytes) {
+      return false;
+    }
+    try {
+      this.#connection.send(
+        encodePresence({ ...message, session: this.session }),
+        this.#welcome,
+      );
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Acting principal verified against the deployment's welcome. */

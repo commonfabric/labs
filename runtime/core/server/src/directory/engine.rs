@@ -393,6 +393,14 @@ impl Live {
                         }
                     }
                 }
+                if let Some(relay) = peer.registry.relay() {
+                    let reads = engine.core.presence_reads(
+                        client.session.acting,
+                        engine.id,
+                        peer.verified.cap(),
+                    );
+                    relay.replace(peer.id, engine.id, reads);
+                }
                 if client.session.begin_resync() {
                     queue.resync(client.session.acting.id);
                     resync = true;

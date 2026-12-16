@@ -187,7 +187,12 @@ impl<'a> Lower<'a, '_> {
             && !effects.context.contains(&ContextValue::SessionKey)
             && !effects.context.contains(&ContextValue::Time)
             && !effects.context.contains(&ContextValue::Random)
-            && effects.reads.queries.is_empty()
+            && effects.reads.queries.iter().all(|q| {
+                self.plan
+                    .queries
+                    .get(q)
+                    .is_some_and(QueryDef::reads_presence)
+            })
             && effects.reads.inputs.iter().all(|input| {
                 effects
                     .reads
@@ -293,6 +298,102 @@ impl<'a> Lower<'a, '_> {
         }))
     }
 
+    /// A direct event binding uses the same local write path as a handler.
+    fn presence_event(&mut self, f: &Frame, name: &str, span: Span) -> Result<EventBinding> {
+        let slot = &self.state[name];
+        let input = slot
+            .writable
+            .ok_or_else(|| f.fail("expected writable presence"))?;
+        let path = self
+            .lock
+            .relations
+            .active
+            .iter()
+            .find(|(_, id)| **id == slot.relation.0)
+            .ok_or_else(|| f.fail("unknown presence relation"))?
+            .0;
+        let handler = HandlerId(self.lock.handlers.active[&format!("presence:{path}.{name}")]);
+        let ty = self.plan.relations[&slot.relation].fields[&slot.field.unwrap()]
+            .ty
+            .ty;
+        let record = matches!(self.plan.types[ty.0 as usize], TypeDef::Record { .. });
+        let fields: Map<_, _> = match &self.plan.types[ty.0 as usize] {
+            TypeDef::Record { fields } => fields
+                .iter()
+                // Native events supply scalars. An optional row reference
+                // can only be populated by a pattern handler.
+                .filter(|(_, field)| {
+                    !field.optional
+                        || !matches!(
+                            self.plan.types[field.ty.0 as usize],
+                            TypeDef::Reference { .. }
+                        )
+                })
+                .map(|(&id, field)| (FieldId(id), field.clone()))
+                .collect(),
+            _ => [(FieldId(0), field_type(ty))].into(),
+        };
+        let arguments = fields
+            .keys()
+            .map(|&id| {
+                let key = if record {
+                    self.names[&ty][id.0 as usize].as_str()
+                } else {
+                    "value"
+                };
+                (id, EventArgument::Payload { name: key.into() })
+            })
+            .collect();
+        let argument_row_type = self.ty(TypeDef::Row {
+            fields: fields.clone(),
+        });
+        if !self.plan.handlers.contains_key(&handler) {
+            let mut inner = self.frame(&f.file, false);
+            let row = inner.param(argument_row_type);
+            let reference = inner.param(self.plan.inputs[&input].ty);
+            let state = [(ParameterId(reference.id.0), input)].into();
+            inner.slots.insert(name.into(), reference);
+            let mut values = Map::new();
+            for (field, def) in fields {
+                let trace = [self.influence(&inner, "event", span, None, true)].into();
+                let argument = self.read_type(&def);
+                values.insert(
+                    field,
+                    inner.push(argument, Operation::RowGet { row: row.id, field }, trace),
+                );
+            }
+            let value = if record {
+                self.event_record(&mut inner, ty, values)
+            } else {
+                values.remove(&FieldId(0)).unwrap()
+            };
+            self.write(&mut inner, name, span, value)?;
+            let result = self.ty(TypeDef::Unit);
+            let function = self.finish(inner, result, true)?;
+            let effects = self.plan.functions[function.0 as usize].effects.clone();
+            self.plan.handlers.insert(
+                handler,
+                HandlerDef {
+                    function,
+                    argument_row_type,
+                    state,
+                    result,
+                    exported_verb: None,
+                    bound: true,
+                    effects,
+                },
+            );
+        }
+        Ok(EventBinding {
+            target: EventBindingTarget::Handler { handler },
+            argument_row_type,
+            arguments,
+            lookups: vec![],
+            session_reads: Set::new(),
+            prediction: Prediction::SessionLocal,
+        })
+    }
+
     fn event(
         &mut self,
         f: &mut Frame,
@@ -326,6 +427,12 @@ impl<'a> Lower<'a, '_> {
         };
         if handler.is_none() {
             let callee = invocation.map_or(e, |c| &c.callee);
+            if let Some(Binding::Field(name)) = self.binding(f, callee)
+                && let Some(slot) = self.state.get(&name)
+                && self.plan.relations[&slot.relation].presence()
+            {
+                return self.presence_event(f, &name, callee.span());
+            }
             if let Some(Binding::Field(name)) = self.binding(f, callee)
                 && let Some(slot) = self.state.get(&name)
                 && let TypeDef::Reference {
@@ -1831,7 +1938,12 @@ impl<'a> Lower<'a, '_> {
                     !schema::write_attribute(role)
                         && !matches!(
                             role.as_str(),
-                            "Confidential" | "Default" | "PerSpace" | "PerUser" | "PerSession"
+                            "Confidential"
+                                | "Default"
+                                | "PerSpace"
+                                | "PerUser"
+                                | "PerSession"
+                                | "Presence"
                         )
                 }) {
                     return Err(self.graph.error(

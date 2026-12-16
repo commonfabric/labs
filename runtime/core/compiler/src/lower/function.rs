@@ -298,6 +298,7 @@ impl<'a> Lower<'a, '_> {
                     "Default"
                         | "PerSpace"
                         | "PerSession"
+                        | "Presence"
                         | "PerUser"
                         | "Confidential"
                         | "RequiresMemberIntegrity"
@@ -773,7 +774,13 @@ impl<'a> Lower<'a, '_> {
         self.write(f, name, span, value)
     }
 
-    fn write(&mut self, f: &mut Frame, name: &str, span: Span, value: Value) -> Result<()> {
+    pub(super) fn write(
+        &mut self,
+        f: &mut Frame,
+        name: &str,
+        span: Span,
+        value: Value,
+    ) -> Result<()> {
         let reference = f
             .slots
             .get(name)

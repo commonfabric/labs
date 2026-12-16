@@ -4460,3 +4460,91 @@ fn t_space_13_members_are_read_only_in_views_and_handlers() {
         }));"#,
     ));
 }
+
+#[test]
+fn t_lang_28_presence_is_local_until_a_stored_drop() {
+    let src = r#"
+    import {handler,pattern,present,type Presence,type PatternState,type Default,UI} from '@commonfabric/pattern-language';
+    interface State { pointer:Presence<number>; saved:Default<number,0> }
+    const move=handler<void,State>((_,s)=>{s.pointer=3;});
+    const drop=handler<void,State>((_,s)=>{s.saved=3;s.pointer=undefined;});
+    export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><button onClick={move(s)}>move</button><button onClick={drop(s)}>drop</button>{present(s.pointer).map(e=><span>{e.value}</span>)}</div>}));
+    "#;
+    let (_, plan) = accepted(&request(src));
+    assert!(plan.relations.values().any(|r| r.presence()));
+    assert!(plan.queries.values().any(|q| q.reads_presence()));
+    accepted(&request(
+        &src.replace("s.pointer=3", "s.pointer=present(s.pointer).length"),
+    ));
+    accepted(&request(
+        &src.replace("Presence<number>", "Presence<Default<number,1>>"),
+    ));
+}
+
+#[test]
+fn t_lang_28_presence_event_reference_sets_the_field() {
+    accepted(&request(
+        r#"
+        import {pattern,present,type Presence,type PatternState,UI} from '@commonfabric/pattern-language';
+        interface State { pointer:Presence<{x:number;y:number}>; name:Presence<string> }
+        export const Board=pattern((s:PatternState<State>)=>({
+            [UI]:<div onPointerMove={s.pointer}><input onInput={s.name}/>{present(s.pointer).map(e=><span>{e.value.x}</span>)}</div>
+        }));
+    "#,
+    ));
+}
+
+#[test]
+fn t_lang_28_rejects_non_values_and_durable_presence_reads() {
+    let source = r#"
+        import {pattern,handler,present,type Vector,type PatternRef,type WriteAuthorizedBy,type Text,type BlobRef,type Presence,type PatternState,type Default,UI} from '@commonfabric/pattern-language';
+        interface State { pointer:Presence<number>; saved:Default<number,0> }
+        const drop=handler<void,State>((_,s)=>{s.saved=1;});
+        export const Board=pattern((s:PatternState<State>)=>({[UI]:<button onClick={drop(s)}>drop</button>}));
+    "#;
+    accepted(&request(source));
+    accepted(&request(&source.replace("interface State {", "interface Card { title:string; pointer:Presence<number> } interface State { cards:Default<Card[],[]>;")));
+    for ty in [
+        "number[]",
+        "Text",
+        "BlobRef",
+        "Vector<'numbers'>",
+        "PatternRef<{name:string},{name:string}>",
+        "WriteAuthorizedBy<number,typeof drop>",
+        "{ nested: BlobRef }",
+        "{ x: string[] }",
+    ] {
+        let bad = source.replace("Presence<number>", &format!("Presence<{ty}>"));
+        assert!(
+            matches!(parity(&request(&bad)), CompileResponse::Rejected(_)),
+            "{ty}"
+        );
+    }
+    for bad in [
+        source.replace("s.saved=1", "s.saved=present(s.pointer).length"),
+        source.replace("[UI]:", "count:present(s.pointer).length,[UI]:"),
+        source.replace("drop</button>", "{present(s.saved).length}</button>"),
+    ] {
+        assert!(
+            matches!(parity(&request(&bad)), CompileResponse::Rejected(_)),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn t_lang_28_pointer_can_join_a_stored_item_by_reference() {
+    accepted(&request(
+        r#"
+        import {pattern,present,type Presence,type Default,type PatternState,UI} from '@commonfabric/pattern-language';
+        interface Item { x:number; y:number }
+        interface Pointer { x:number; y:number; dragging?:Item }
+        interface State { items:Default<Item[],[]>; pointer:Presence<Pointer> }
+        export default pattern((s:PatternState<State>)=>({
+          [UI]:<div onPointerMove={s.pointer}>{s.items.map(item=>
+            <span>{present(s.pointer).filter(e=>e.value.dragging===item).length}</span>
+          )}</div>
+        }));
+    "#,
+    ));
+}

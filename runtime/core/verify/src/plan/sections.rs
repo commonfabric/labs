@@ -339,7 +339,14 @@ impl Schema<'_> {
         }
         for (&id, output) in &interface.outputs {
             let view = self.view(id)?;
-            require(view.row_type == output.row_type, ViewType)?;
+            require(
+                view.row_type == output.row_type
+                    && self
+                        .query(view.query)?
+                        .presence_fields(self.plan)
+                        .is_empty(),
+                ViewType,
+            )?;
             for field in output.fields.values() {
                 require(
                     self.row_field(output.row_type, field.field)? == &field.ty,
@@ -350,7 +357,9 @@ impl Schema<'_> {
         for export in interface.queries.values() {
             let query = self.query(export.query)?;
             require(
-                export.row_type == query.output.row_type && export.parameters == query.parameters,
+                query.presence_fields(self.plan).is_empty()
+                    && export.row_type == query.output.row_type
+                    && export.parameters == query.parameters,
                 ViewType,
             )?;
             self.work(&export.work)?;
@@ -367,6 +376,15 @@ impl Schema<'_> {
         }
         for (&id, verb) in &interface.verbs {
             let handler = self.handler(verb.handler)?;
+            require(
+                !handler.effects.reads.queries.iter().any(|q| {
+                    self.plan
+                        .queries
+                        .get(q)
+                        .is_some_and(QueryDef::reads_presence)
+                }),
+                InvalidBinding,
+            )?;
             require(
                 handler.exported_verb == Some(id)
                     && handler.argument_row_type == verb.argument_row_type
@@ -1464,6 +1482,16 @@ impl Schema<'_> {
         if let Some(handler) = handler {
             let effects = &self.function(handler.function)?.effects;
             require(lookups == effects.reads.queries, EventLookups)?;
+            require(
+                event.prediction == Prediction::SessionLocal
+                    || !lookups.iter().any(|id| {
+                        self.plan
+                            .queries
+                            .get(id)
+                            .is_some_and(QueryDef::reads_presence)
+                    }),
+                EventPrediction,
+            )?;
             let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
             let mut expected = PlanKeys::new();
             for field in &effects.reads.fields {
@@ -1551,7 +1579,12 @@ impl Schema<'_> {
                                 .inputs
                                 .iter()
                                 .all(|input| captured.contains(input))
-                            && effects.reads.queries.is_empty()
+                            && effects.reads.queries.iter().all(|q| {
+                                self.plan
+                                    .queries
+                                    .get(q)
+                                    .is_some_and(QueryDef::reads_presence)
+                            })
                             && !self.plan.interface.trusted_actions.contains_key(&id)
                             && !self.plan.interface.event_floors.contains_key(&id)
                             && !self.plan.interface.member_requirements.contains_key(&id)

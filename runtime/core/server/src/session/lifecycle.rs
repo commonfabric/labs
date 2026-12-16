@@ -111,9 +111,17 @@ struct Registry {
 
 /// Operator handle for live policy changes and session accounting.
 #[derive(Clone)]
-pub struct Sessions(Arc<Mutex<Registry>>);
+pub struct Sessions(
+    Arc<Mutex<Registry>>,
+    Option<crate::presence::dispatch::Relay>,
+);
 
 impl Sessions {
+    /// Bound only for a deployment configured with presence limits.
+    pub fn relay(&self) -> Option<&crate::presence::dispatch::Relay> {
+        self.1.as_ref()
+    }
+
     /// Revokes incompatible tokens before notifying their socket writers.
     pub fn set_features(&self, features: Features) {
         let mut registry = self.0.lock().expect("sessions");
@@ -227,11 +235,16 @@ impl Deployment {
         {
             return Err("Invalid session durations".into());
         }
-        let sessions = Sessions(Arc::new(Mutex::new(Registry {
-            presence_configured: config.presence.is_some(),
-            features: config.features.clone(),
-            sessions: BTreeMap::new(),
-        })));
+        let sessions = Sessions(
+            Arc::new(Mutex::new(Registry {
+                presence_configured: config.presence.is_some(),
+                features: config.features.clone(),
+                sessions: BTreeMap::new(),
+            })),
+            config
+                .presence
+                .and_then(crate::presence::dispatch::Relay::new),
+        );
         Ok(Self {
             key: Arc::new(key),
             config,
@@ -347,6 +360,11 @@ impl Deployment {
             requirements.understands.iter().any(|f| f == FEATURE)
                 && registry.features.offers.iter().any(|f| f == FEATURE)
         });
+        if presence.is_some()
+            && let Some(relay) = self.sessions.relay()
+        {
+            relay.connect(public_id, verified.principal().digest());
+        }
         registry.sessions.insert(
             token,
             Active {
@@ -461,6 +479,11 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if self.presence.is_some()
+            && let Some(relay) = self.sessions.relay()
+        {
+            relay.disconnect(self.public_id);
+        }
         self.sessions
             .0
             .lock()

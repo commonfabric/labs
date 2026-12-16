@@ -352,7 +352,7 @@ fn pack_output(
             // An untrusted component cannot receive protected annotation
             // ranges. Use an empty decoration list as the component default.
             if directory
-                && matches!(&hole.sink,SinkClass::ComponentProperty{property} if property.index_key()==b"highlights")
+                && matches!(&hole.sink,SinkClass::ComponentProperty{property} if matches!(property.index_key(), b"highlights" | b"profiles"))
                 && matches!(plan.types[hole.ty.0 as usize], TypeDef::Array { .. })
             {
                 restricted.insert(hole.field, (template_id, *key));
@@ -1147,6 +1147,7 @@ pub fn session_fields(
                 ViewInput::Binding { input } => {
                     if let Some(field) = policy.inputs.get(input)
                         && plan.relations[&field.relation].scope == Scope::PerSession
+                        && !plan.relations[&field.relation].presence()
                     {
                         fields.insert(field.clone());
                     }
@@ -1350,6 +1351,8 @@ pub(super) fn overlay(
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
     let plan = evaluator.plan();
+    // A server projection cannot contain another tab's entries.
+    outputs.retain(|(id, _), _| plan.queries[id].presence_fields(plan).is_empty());
     for ((id, _), output) in outputs.iter_mut() {
         let query = &plan.queries[id];
         let (function, arguments, sources, array) =

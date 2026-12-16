@@ -130,6 +130,7 @@ impl Schema<'_> {
         }
         for rule in self.plan.rules.values() {
             let query = self.query(rule.query)?;
+            require(query.presence_fields(self.plan).is_empty(), InvalidBinding)?;
             require(
                 query.output.row_type == self.handler(rule.handler)?.argument_row_type,
                 InvalidRule,

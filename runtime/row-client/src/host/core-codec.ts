@@ -1,5 +1,6 @@
 /** The render and gesture data that crosses the browser core ABI. */
 
+import type { PresentMessage } from "../protocol/presence.ts";
 import type { Bytes, EventMessage } from "../protocol/mod.ts";
 import type {
   Change,
@@ -19,6 +20,7 @@ export interface TemplateRegistration {
 export interface RenderBatch {
   /** Next stored row deadline, in host clock milliseconds. */
   readonly deadlineMs?: number;
+  readonly publications?: readonly PresentMessage[];
 
   readonly templates?: readonly TemplateRegistration[];
   readonly changes: readonly Change[];

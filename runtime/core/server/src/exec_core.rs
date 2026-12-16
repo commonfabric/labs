@@ -998,7 +998,7 @@ impl BrowserBindings {
                         relation: key.relation,
                         field: *field,
                     };
-                    if inputs.contains(&input) {
+                    if inputs.contains(&input) && !plan.relations[&key.relation].presence() {
                         let ty = &plan.relations[&key.relation].fields[field].ty;
                         let packed = checked(views::Field::pack(plan, ty, value, dictionary))?;
                         self.session_edits
@@ -2341,6 +2341,73 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 }
 
 impl ExecSpaceCore {
+    pub(crate) fn presence_reads(
+        &self,
+        actor: ActingSession,
+        space: [u8; 32],
+        cap: commonfabric_core_exec::roles::Role,
+    ) -> crate::presence::dispatch::Reads {
+        use commonfabric_core_protocol::presence::{Channel, Owner, Room};
+        let mut reads = crate::presence::dispatch::Reads::new();
+        let Some(peer) = self.bindings.peers.get(&actor.id) else {
+            return reads;
+        };
+        if peer.actor != actor {
+            return reads;
+        }
+        for (&id, demand) in &peer.demand {
+            let hash = demand.subscription.plan;
+            let Some(asset) = self.assets.entries.get(&hash) else {
+                continue;
+            };
+            let plan = asset.installed.verified();
+            let Ok(grants) = peer.recipient.presence_grants(id, &plan, cap) else {
+                continue;
+            };
+            let Ok(instance) = demand.subscription.instance.as_slice().try_into() else {
+                continue;
+            };
+            for (field, grant) in grants {
+                let relation = &plan.relations[&field.relation];
+                let channel =
+                    if relation.fields[&field.field].storage == StorageClass::CollaborativeText {
+                        Channel::Caret
+                    } else {
+                        Channel::Field
+                    };
+                let owners = if channel == Channel::Caret || relation.presence() {
+                    vec![Owner::Instance(instance)]
+                } else {
+                    peer.recipient
+                        .views(id)
+                        .into_iter()
+                        .flat_map(|views| views.values())
+                        .flat_map(|view| &view.rows)
+                        .filter_map(|row| {
+                            peer.recipient
+                                .confirmed(id, row.id.as_bytes())
+                                .filter(|r| r.relation == field.relation)
+                                .map(|_| Owner::Row(*row.id.as_bytes()))
+                        })
+                        .collect()
+                };
+                for owner in owners {
+                    let room = Room {
+                        space,
+                        owner,
+                        field: field.field.0,
+                        channel,
+                    };
+                    reads
+                        .entry(id)
+                        .or_default()
+                        .insert(room, (hash, grant.clone()));
+                }
+            }
+        }
+        reads
+    }
+
     /// Returns an installed plan for the exact bytes read under this writer turn.
     pub(crate) fn matching_plan(&self, hash: PlanHash, bytes: &[u8]) -> Option<&ExecutablePlan> {
         let asset = self.assets.installed_plan(hash)?;

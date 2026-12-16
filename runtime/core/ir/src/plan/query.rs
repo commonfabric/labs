@@ -64,6 +64,62 @@ record! {
     }
 }
 
+impl QueryDef {
+    /// Include room reads inside a scalar projection, such as a count
+    /// computed by the projection function rather than the list source.
+    pub fn presence_fields(&self, plan: &ExecutablePlan) -> PlanKeys<FieldUse> {
+        let mut fields = PlanKeys::new();
+        let mut pending = vec![self];
+        let mut seen = PlanKeys::new();
+        while let Some(query) = pending.pop() {
+            for node in &query.nodes {
+                let function = match &node.operator {
+                    Operator::Present { field } => {
+                        fields.insert(field.clone());
+                        continue;
+                    }
+                    Operator::ApplyWithArguments { function, .. }
+                    | Operator::Apply { function, .. }
+                    | Operator::Project { function, .. }
+                    | Operator::Map { function, .. }
+                    | Operator::IndexedSearch { function, .. }
+                    | Operator::RecomputedSearch { function, .. }
+                    | Operator::Filter {
+                        predicate: function,
+                        ..
+                    }
+                    | Operator::Sort {
+                        compare: function, ..
+                    }
+                    | Operator::Group { key: function, .. }
+                    | Operator::Distinct { key: function, .. } => function,
+                    _ => continue,
+                };
+                if !seen.insert(*function) {
+                    continue;
+                }
+                if let Some(def) = plan.functions.get(function.0 as usize) {
+                    pending.extend(
+                        def.effects
+                            .reads
+                            .queries
+                            .iter()
+                            .filter_map(|id| plan.queries.get(id)),
+                    );
+                }
+            }
+        }
+        fields
+    }
+
+    /// The room snapshot is an input to the client stage only.
+    pub fn reads_presence(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| matches!(node.operator, Operator::Present { .. }))
+    }
+}
+
 tagged! {
     Operator {
         0 => Scan { relation: RelationId },
@@ -93,6 +149,7 @@ tagged! {
                              rows: TypeId, function: FunctionId, site: SiteId },
         21 => Project { [from: QueryEdge] sources: Vec<QueryEdge>, arguments: Vec<QueryArgument>, function: FunctionId, filter: bool, first: bool },
         22 => Sort { [from: QueryEdge] compare: FunctionId },
+        23 => Present { field: FieldUse },
         20 => RecomputedSearch { [from: QueryEdge] target: QueryArgument,
                                  function: FunctionId, direction: Direction },
     } operands([const { QueryEdge { node: NodeId(0), row_type: TypeId(0) } }; 2])

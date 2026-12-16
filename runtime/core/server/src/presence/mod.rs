@@ -2,6 +2,8 @@
 //! of plan reads through subscription updates and polls only writable sockets
 //! after draining frames. All times are monotonic since the same origin.
 
+pub mod dispatch;
+
 use commonfabric_core_protocol::presence::{
     Entry, Presence, PresenceLimits, Present, Room, Update,
 };
@@ -19,6 +21,9 @@ pub type Principal = [u8; 32];
 pub trait Policy {
     fn may_read(&self, session: Session, room: &Room) -> bool;
     fn may_write(&self, principal: Principal, room: &Room) -> bool;
+    fn session_write(&self, _id: Session, principal: Principal, room: &Room) -> bool {
+        self.may_write(principal, room)
+    }
     fn flows(&self, room: &Room, label: &[u8]) -> bool;
 }
 
@@ -420,7 +425,7 @@ fn reconcile(
         rx.not_relayed = false;
     }
     rx.readable = true;
-    rx.writable = policy.may_write(principal, &room);
+    rx.writable = policy.session_write(id, principal, &room);
     if live
         .entries
         .get(&id)
