@@ -149,6 +149,11 @@ pub struct Options {
     /// For how long the gateway and each endpoint hold every reply
     /// (T-HTEST-1).
     pub delay: Duration,
+    /// How long the kit waits before each of the scenario's actions, and
+    /// after it has started the harness again. With it and [`Self::delay`]
+    /// either of the two can be made the later one, where what a scenario
+    /// does next and what the harness does next have no order of their own.
+    pub pause: Duration,
 }
 
 /// What the store of a process that ended held, read from an export of the
@@ -205,6 +210,19 @@ impl Stored {
     }
 }
 
+/// What the runner is doing for the scenario.
+#[derive(Clone, Copy)]
+enum Doing<'a> {
+    /// An action that waits for nothing of the harness's but its answer.
+    Act,
+    /// Waiting for a number of requests at the gateway.
+    AwaitRequests(usize),
+    /// Waiting for a call to an endpoint, counted from 1.
+    AwaitCall(&'a Endpoint, usize),
+    /// Waiting for something else, or done.
+    Wait,
+}
+
 /// The session of a run, as the runner acts on it. For a run whose harness
 /// ends its own process at a stored event's boundary, each request first
 /// starts the harness again when it has ended, and a request the harness
@@ -214,14 +232,39 @@ struct Acting<'a> {
     gateway: &'a Gateway,
     endpoints: &'a [Endpoint],
     resumes: bool,
+    /// As [`Options::pause`].
+    pause: Duration,
     restarts: usize,
     /// As [`Ran::stored`].
     stored: Option<usize>,
     /// What the kit saw go wrong where it started the harness again.
     failures: Vec<String>,
+    doing: Doing<'a>,
 }
 
-impl Acting<'_> {
+impl<'a> Acting<'a> {
+    /// Takes up the scenario's next action. The gateway answers a harness
+    /// that was started again only while the runner waits for something that
+    /// has not come. Until then the scenario's own actions come first, in
+    /// each run, and not where the harness happened to be slower.
+    fn take_up(&mut self, doing: Doing<'a>) {
+        self.doing = doing;
+        if !self.acts() {
+            self.gateway.acting(false);
+        }
+    }
+
+    /// Whether the runner goes on to the scenario's next action without
+    /// anything more from the harness.
+    fn acts(&self) -> bool {
+        match self.doing {
+            Doing::Act => true,
+            Doing::AwaitRequests(count) => self.gateway.wait_for_requests(count, Duration::ZERO),
+            Doing::AwaitCall(endpoint, call) => endpoint.calls().len() >= call,
+            Doing::Wait => false,
+        }
+    }
+
     /// Starts the harness again when its process ended itself, and returns
     /// whether it had. A request that was in flight at a held step of the
     /// gateway's script is expected a second time, and a call an endpoint
@@ -230,6 +273,7 @@ impl Acting<'_> {
         if !self.resumes || !self.session.halted()? {
             return Ok(false);
         }
+        self.gateway.acting(self.acts());
         self.gateway.interrupted();
         self.reopened();
         let called: Vec<CallId> = self.endpoints.iter().flat_map(Endpoint::calls).collect();
@@ -261,6 +305,7 @@ impl Acting<'_> {
         }
         self.stored.get_or_insert(stored.events);
         self.restarts += 1;
+        std::thread::sleep(self.pause);
         Ok(true)
     }
 
@@ -547,6 +592,27 @@ fn act(
             .expect("a scenario's actions name its own endpoints")
     };
     for action in &scenario.actions {
+        std::thread::sleep(session.pause);
+        session.take_up(match action {
+            Action::Message(_)
+            | Action::Start(_)
+            | Action::Cancel(_)
+            | Action::Close(_)
+            | Action::Release(_) => Doing::Act,
+            Action::AwaitRequest(RequestCount { count }) => Doing::AwaitRequests(*count),
+            Action::AwaitCall(CallRef { endpoint, call }) => {
+                Doing::AwaitCall(endpoint_named(endpoint), *call)
+            }
+            _ => Doing::Wait,
+        });
+        // The next turn is of another run, and a process that is killed takes
+        // its requests with it.
+        if matches!(
+            action,
+            Action::Turn(_) | Action::Start(_) | Action::Restart(_) | Action::Kill(_)
+        ) {
+            gateway.run_ended();
+        }
         match action {
             Action::Turn(parts) => {
                 if prompt(session, parts, false, failures)? && !session.await_run_end(WAIT_LIMIT)? {
@@ -560,8 +626,14 @@ fn act(
             Action::Message(parts) => {
                 prompt(session, parts, true, failures)?;
             }
-            Action::Cancel(_) => session.request(|session| session.cancel())?,
-            Action::Close(_) => session.close()?,
+            Action::Cancel(_) => {
+                session.request(|session| session.cancel())?;
+                gateway.canceled();
+            }
+            Action::Close(_) => {
+                session.close()?;
+                gateway.canceled();
+            }
             Action::AwaitRequest(RequestCount { count }) => {
                 if !session.until(|limit| gateway.wait_for_requests(*count, limit))? {
                     failures.push(format!(
@@ -576,6 +648,7 @@ fn act(
                     failures.push(RUN_DID_NOT_END.into());
                     return Ok(());
                 }
+                gateway.run_ended();
             }
             Action::AwaitClose(StepRef { step }) => {
                 if !session.until(|limit| gateway.wait_for_close(step - 1, limit))? {
@@ -887,11 +960,14 @@ pub fn run_world_with(
         gateway: &gateway,
         endpoints: &endpoints,
         resumes: options.halt_after_events.is_some(),
+        pause: options.pause,
         restarts: 0,
         stored: None,
         failures: Vec::new(),
+        doing: Doing::Wait,
     };
     let acted = act(scenario, &mut session, &mut failures);
+    session.take_up(Doing::Wait);
     let acted_until = clock::now();
     let events = session.request(|session| session.events());
     let export = if options.export

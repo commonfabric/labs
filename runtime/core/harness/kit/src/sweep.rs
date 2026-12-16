@@ -26,6 +26,8 @@
 //! interrupted runs are compared with each other as two runs of the worlds
 //! are (HTEST-12).
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use crate::{
@@ -45,6 +47,16 @@ pub struct Swept {
     pub boundaries: usize,
     /// Each thing that did not hold, as a sentence.
     pub failures: Vec<String>,
+}
+
+/// What a sweep slows down, so that one of two things that race is the later
+/// one at each boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pace {
+    /// As [`Options::delay`].
+    pub delay: Duration,
+    /// As [`Options::pause`].
+    pub pause: Duration,
 }
 
 /// Whether `event` is the outcome of a call that AGENT-47 marks as
@@ -294,16 +306,22 @@ fn is_end(event: &Value) -> bool {
 
 /// The place of a caller's message that arrived while a model request was in
 /// flight, where the first `stored` events of a run hold the message and no
-/// attempt after it.
+/// attempt after it, and the run went on to the request's response. A run
+/// that was canceled first never had one, so the interrupted run is the same
+/// as it in full.
 fn message_waited(whole: &Ran, stored: usize) -> Option<usize> {
     let held = whole.observed.events.get(..stored)?;
     let place = held.iter().rposition(|event| {
         event["kind"] == "turn-message" && event["body"]["source"] == "caller"
     })?;
-    held[place..]
-        .iter()
-        .all(|event| event["kind"] != "model-attempt")
-        .then_some(place)
+    let next = whole.observed.events[place..].iter().find(|event| {
+        is_end(event) || event["kind"] == "cancel-requested" || event["kind"] == "model-attempt"
+    })?;
+    (next["kind"] == "model-attempt"
+        && held[place..]
+            .iter()
+            .all(|event| event["kind"] != "model-attempt"))
+    .then_some(place)
 }
 
 /// Compares a run that was interrupted while a caller's message waited, the
@@ -551,6 +569,7 @@ struct World<'a> {
     /// The world's name in a sentence, empty for a scenario of one world.
     name: &'static str,
     places: Places,
+    pace: Pace,
 }
 
 impl World<'_> {
@@ -562,6 +581,8 @@ impl World<'_> {
         let options = Options {
             halt_after_events,
             export: true,
+            delay: self.pace.delay,
+            pause: self.pace.pause,
             ..Options::default()
         };
         run_world_with(self.scenario, driver, &self.places, None, options)
@@ -571,18 +592,26 @@ impl World<'_> {
 /// Sweeps `scenario`, a scenario of one world, against the harness of
 /// `driver` (HTEST-15).
 pub fn sweep(scenario: &Scenario, driver: &dyn Driver) -> Result<Swept, DriverError> {
-    sweep_worlds(&[scenario], driver, |_, _| Vec::new())
+    sweep_worlds(&[scenario], driver, Pace::default(), |_, _| Vec::new())
 }
 
 /// Sweeps a scenario in each of its worlds against the harness of `driver`
 /// (HTEST-15). For a scenario of two worlds, the two runs at each boundary
 /// are also compared with each other.
 pub fn sweep_loaded(loaded: &Loaded, driver: &dyn Driver) -> Result<Swept, DriverError> {
+    sweep_at(loaded, driver, Pace::default())
+}
+
+/// Sweeps a scenario as [`sweep_loaded`] does, at `pace`.
+pub fn sweep_at(loaded: &Loaded, driver: &dyn Driver, pace: Pace) -> Result<Swept, DriverError> {
     match &loaded.paired {
-        None => sweep(&loaded.scenario, driver),
-        Some(paired) => sweep_worlds(&[&loaded.scenario, &paired.scenario], driver, |a, b| {
-            compare_worlds(paired, a, b)
-        }),
+        None => sweep_worlds(&[&loaded.scenario], driver, pace, |_, _| Vec::new()),
+        Some(paired) => sweep_worlds(
+            &[&loaded.scenario, &paired.scenario],
+            driver,
+            pace,
+            |a, b| compare_worlds(paired, a, b),
+        ),
     }
 }
 
@@ -591,6 +620,7 @@ pub fn sweep_loaded(loaded: &Loaded, driver: &dyn Driver) -> Result<Swept, Drive
 fn sweep_worlds(
     scenarios: &[&Scenario],
     driver: &dyn Driver,
+    pace: Pace,
     paired: impl Fn(&Ran, &Ran) -> Vec<String>,
 ) -> Result<Swept, DriverError> {
     if !driver.halts_after_events() {
@@ -608,6 +638,7 @@ fn sweep_worlds(
         worlds.push(World {
             scenario,
             name,
+            pace,
             places: Places::new()
                 .map_err(|error| DriverError::Failed(format!("the run's directories: {error}")))?,
         });
@@ -707,8 +738,8 @@ fn sweep_worlds(
 
 /// Sweeps a scenario in each of its worlds and gives the result as a
 /// verdict.
-pub fn verdict(loaded: &Loaded, driver: &dyn Driver) -> Verdict {
-    match sweep_loaded(loaded, driver) {
+pub fn verdict(loaded: &Loaded, driver: &dyn Driver, pace: Pace) -> Verdict {
+    match sweep_at(loaded, driver, pace) {
         Ok(swept) if swept.failures.is_empty() => Verdict::Passed,
         Ok(swept) => Verdict::Failed(swept.failures),
         Err(DriverError::Unsupported(what)) => Verdict::Unsupported(what),
@@ -927,6 +958,23 @@ mod tests {
             steps(1, "turn-started", "Nothing."),
         ] {
             assert_eq!(compare_waited(&whole, &other, 1).len(), 1);
+        }
+    }
+
+    #[test]
+    fn htest_15_a_canceled_run_whose_message_waited_is_compared_in_full() {
+        let message = json!({ "kind": "turn-message", "body": { "source": "caller" } });
+        let whole = ran(vec![
+            of("turn-started"),
+            message,
+            of("cancel-requested"),
+            of("run-cancelled"),
+            of("turn-started"),
+            of("model-attempt"),
+            ended("Done."),
+        ]);
+        for stored in 2..=4 {
+            assert_eq!(message_waited(&whole, stored), None);
         }
     }
 

@@ -53,7 +53,7 @@ cargo run -p harness-kit -- run --binary PATH
 
 # The interruption sweep of the same scenarios, or of those named.
 # PATH is a build of the binary with the feature `faults`.
-cargo run -p harness-kit -- sweep --binary PATH [NAME...]
+cargo run -p harness-kit -- sweep --binary PATH [--delay MS] [--pause MS] [NAME...]
 
 # Run a command and record when it started and exited, as the `runsc` wrapper.
 cargo run -p harness-kit -- wrap-runsc RECORD COMMAND [ARGUMENT...]
@@ -382,6 +382,16 @@ names the calls of a response. Of any other the kit cannot tell, and a sweep
 that passes says nothing of it. Prompt parts and a close the harness ended in
 are sent again unless the store holds their event.
 
+A harness that was started again sends its request while the runner goes on with
+the scenario, and the two have no order of their own. So the gateway answers no
+request of such a harness until the runner has made the scenario's next actions,
+up to the next thing it waits for that has not come. A request that is there
+when the runner cancels the run, or that arrives before the canceled run has
+ended, is never answered and takes no step of the script. The same boundary then
+gives the same history however fast either of the two is. `--pause` waits before
+each action and after each restart, and `--delay` holds every reply of the kit's
+servers, so that a sweep can be run with either of the two the slower one.
+
 After each interrupted run the sweep compares, with the run that was not
 interrupted:
 
@@ -409,13 +419,15 @@ finds the run elsewhere. The two are compared up to the cancellation or the
 call, whichever comes first, and the run has to have ended.
 
 A message that arrived while a request was in flight is in the request a resumed
-run sends, where the uninterrupted run sent it with the request after. At such a
-boundary the events up to the message, the number of responses, which may be one
-less, the effects of the tools, and how the run ended are compared (HTEST-15).
-An endpoint with `later_tools` counts the requests for its list from the start
-again with each process, since a harness that finds other tools when it opens a
-provider again refuses the session (TOOL-1). A run that does not end ends the
-scenario's sweep at that boundary.
+run sends, where the uninterrupted run sent it with the request after. Where
+that run received the response of the request in flight, at such a boundary the
+events up to the message, the number of responses, which may be one less, the
+effects of the tools, and how the run ended are compared (HTEST-15). Where the
+run was canceled first, the two runs are the same in full. An endpoint with
+`later_tools` counts the requests for its list from the start again with each
+process, since a harness that finds other tools when it opens a provider again
+refuses the session (TOOL-1). A run that does not end ends the scenario's sweep
+at that boundary.
 
 A resumed run may repeat a request whose attempt was not stored, and the script
 serves it by the same step. Where more than one request before it may be the one

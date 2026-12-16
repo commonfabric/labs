@@ -7,14 +7,17 @@
 
 #![cfg(all(feature = "faults", not(target_arch = "wasm32")))]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use harness_kit::{
     binary::Binary,
     cli::{Summary, sweep_all},
     run::{Verdict, run},
     scenario::{Loaded, Tier, load_all, scenarios_directory},
-    sweep::sweep_loaded,
+    sweep::{Pace, sweep_at, sweep_loaded},
 };
 
 fn binary(faults: &[&str]) -> Binary {
@@ -116,6 +119,37 @@ fn t_htest_8_each_scenario_of_the_first_tier_is_the_same_after_an_interruption()
         assert!(why.starts_with("the built-in provider `"), "{name}: {why}");
     }
     eprintln!("swept {passed} scenarios");
+}
+
+#[test]
+fn t_htest_8_an_interrupted_run_is_the_same_whether_the_kit_or_the_harness_is_slower() {
+    // After a restart the harness sends its request again while the kit goes
+    // on with the scenario. In the first pace the kit is late, in the second
+    // the replies are.
+    let time = Duration::from_millis(150);
+    for pace in [
+        Pace {
+            pause: time,
+            ..Pace::default()
+        },
+        Pace {
+            delay: time,
+            ..Pace::default()
+        },
+    ] {
+        for scenario in [
+            "message-a-canceled-run-never-sent-is-context-of-the-next-turn",
+            "message-reaches-the-model-with-its-next-request",
+            "canceling-a-run-cancels-its-pending-call",
+        ] {
+            let swept = sweep_at(&named(scenario), &binary(&[]), pace).unwrap();
+            assert!(
+                swept.failures.is_empty(),
+                "{scenario} at {pace:?}: {:#?}",
+                swept.failures
+            );
+        }
+    }
 }
 
 #[test]
