@@ -480,7 +480,9 @@ pub(super) fn declarations<'a>(
             if let Ty::Author(name) = op
                 && matches!(
                     name.as_str(),
-                    "embed"
+                    "agent"
+                        | "once"
+                        | "embed"
                         | "generateText"
                         | "generateObject"
                         | "fetchText"
@@ -496,7 +498,10 @@ pub(super) fn declarations<'a>(
                 decl.handlers
                     .extend([path.clone(), format!("{path}/receive")]);
                 decl.views.push(path.clone());
-                if name != "embed" {
+                if name == "agent" {
+                    decl.policies.push(format!("{path}:MaxConfidentiality"));
+                }
+                if !matches!(name.as_str(), "embed" | "once" | "agent") {
                     decl.exports.push(format!("response:{path}"));
                 }
                 if name == "llmDialog" {

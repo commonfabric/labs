@@ -469,6 +469,8 @@ dependencies = [
  "commonfabric-core-verify",
  "futures-util",
  "getrandom 0.4.4",
+ "harness-kit",
+ "harness-records",
  "hex",
  "hmac",
  "hyper",

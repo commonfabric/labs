@@ -69,15 +69,24 @@ impl Block {
     }
 
     fn reads_membership(&self, role: bool) -> bool {
+        self.contains_op(|op| {
+            matches!(op, Operation::MyRole { .. }) && role
+                || matches!(
+                    op,
+                    Operation::Library {
+                        op: LibraryOpId::SPACE_MEMBERS | LibraryOpId::VIEWER_MEMBERS,
+                        ..
+                    }
+                ) && !role
+        })
+    }
+
+    pub fn contains_op(&self, test: impl Fn(&Operation) -> bool) -> bool {
         let mut pending = vec![self];
         while let Some(block) = pending.pop() {
             for instruction in &block.instructions {
                 match &instruction.operation {
-                    Operation::MyRole { .. } if role => return true,
-                    Operation::Library {
-                        op: LibraryOpId::SPACE_MEMBERS | LibraryOpId::VIEWER_MEMBERS,
-                        ..
-                    } if !role => return true,
+                    op if test(op) => return true,
                     Operation::Block { arm } => pending.push(&arm.body),
                     Operation::If { yes, no, .. } => pending.extend([&yes.body, &no.body]),
                     Operation::Loop { body, .. } => pending.push(body),
@@ -301,6 +310,7 @@ tagged! {
         106 => RowProbe { [relation: RelationId, row: ValueId, field: FieldId] reason: Option<UnavailableReason> },
         107 => MyRole { [viewer: ValueId] reference: Option<ValueId> },
         108 => RowSeek { [relation: RelationId, index: SearchIndexId] values: Vec<ValueId>, first: bool },
+        109 => Issue { [rule: RuleId, event: ValueId, key: ValueId] owner: Option<ValueId> },
     } operands([0u32; 4])
 }
 

@@ -1222,7 +1222,7 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
 
   | Field | Holds |
   | --- | --- |
-  | `prompt` | A string, or an array of strings that are its parts |
+  | `prompt` | A string, or a nonempty array of strings that are its parts |
   | `inputs` | A record of references the run may read, under the names the model sees them by: rows, collections, and instances. Each reaches the harness as a reference and never as a value |
   | `tools` | The names of tools the run may use, from those the requester's harness offers |
   | `profile` | The name of a profile the harness holds |

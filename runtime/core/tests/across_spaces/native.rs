@@ -723,7 +723,7 @@ impl Host for TestHost {
                     assert_eq!(direct(source).len(), 1)
                 }
             }
-            assert_eq!(event.principal, [4; 32]);
+            assert_eq!(event.principal, h.principal);
             assert_eq!(fuel.remaining(), 5);
             fuel.charge(5).unwrap();
             self.runs.borrow_mut().push((h.rule, n, h.depth));
@@ -891,6 +891,42 @@ fn latest_folds_pending_canceled_changes_and_carries_the_secret() {
         [EventOutcome::Refused(reason)] if *reason == RefusalReason::class(ReasonClass::Policy)
     ));
     assert!(direct(e.space(B)).is_empty());
+}
+
+#[test]
+fn t_view_27() {
+    let files = setup();
+    let mut writer = rule(RuleMode::LatestState);
+    writer.trigger = Trigger::Writer {
+        space: A,
+        relation: REL,
+        keys: id(0)..=id(100),
+    };
+    let mut engine = files.engine(vec![writer.clone()], 3);
+    let host = TestHost::default();
+    engine.submit(A, vec![action(1, 4)], 1, &host).unwrap();
+    let ticket = engine.pending().next().unwrap().0.ticket;
+    engine.park().unwrap();
+    let mut engine = files.engine(vec![writer.clone()], 3);
+    assert_eq!(engine.pending().next().unwrap().0.ticket, ticket);
+    assert_eq!(engine.pending().next().unwrap().0.principal, [7; 32]);
+    assert_eq!(drain(&mut engine, &host, 2).len(), 1);
+    engine.park().unwrap();
+    let mut engine = files.engine(vec![writer], 3);
+    assert!(drain(&mut engine, &host, 2).is_empty());
+    assert_eq!(direct(engine.space(B)).len(), 1);
+    assert_eq!(direct(engine.space(B))[0].id, id(4));
+    engine.submit(A, vec![action(4, 5)], 3, &host).unwrap();
+    let (pending, _, _) = engine.pending().next().unwrap();
+    assert_eq!(
+        pending.label.confidentiality(),
+        &[vec![Atom::User("ada".into())]]
+    );
+    engine
+        .write_labels(B, |tx| tx.record_revocation(B))
+        .unwrap();
+    assert_eq!(engine.step(4, &host).unwrap().unwrap().refused, 1);
+    assert_eq!(host.runs.borrow().len(), 1);
 }
 
 #[test]

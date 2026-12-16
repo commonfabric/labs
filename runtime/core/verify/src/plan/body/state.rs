@@ -118,6 +118,38 @@ impl InstructionCheck<'_, '_, '_> {
                 self.field_access(reference, row, *field, true)?;
                 0
             }
+            Operation::Issue {
+                rule,
+                event,
+                key,
+                owner,
+            } => {
+                require(self.body.function.kind == FunctionKind::Pure, InvalidRule)?;
+                let rule = s.plan.rules.get(rule).ok_or(InvalidRule)?;
+                let RulePrincipal::Writer { output, .. } = rule.principal else {
+                    return Err(InvalidRule);
+                };
+                self.exact_result(Some(output))?;
+                let arg = s.durable_handler(rule.handler)?.argument_row_type;
+                require(
+                    self.value(*event)?.ty == arg
+                        || matches!(self.ty(*event)?,TypeDef::Optional{value} if *value==arg),
+                    OperandType,
+                )?;
+                require(s.plan.issue_key(self.value(*key)?.ty), OperandType)?;
+                if let Some(owner) = owner {
+                    require(
+                        matches!(
+                            self.ty(*owner)?,
+                            TypeDef::Reference {
+                                kind: RefKind::RowRef { .. }
+                            }
+                        ),
+                        OperandType,
+                    )?;
+                }
+                0
+            }
             Operation::Embedding { sink, text } => {
                 require(
                     !sink.is_empty() && sink != "numbers" && self.ty(*text)? == &TypeDef::String,

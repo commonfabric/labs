@@ -9,6 +9,48 @@ import {
 
 import { Home } from "./main.tsx";
 
+export const agentRequests =
+  test("shows the owner one active notice until completion", (t) => {
+    const owner = t.owner("Owner");
+    const visitor = t.writer("Visitor");
+    const home = Home({ owner });
+    return [
+      visitor.sends(home.announceAgent, {
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+        status: "pending",
+      }).refused("policy"),
+      owner.sends(home.announceAgent, {
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+        status: "pending",
+      }),
+      owner.presses(control("tab", "Agent runs", home)),
+      owner.sees(home.agentNotices, [{
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+      }]),
+      visitor.lacks(control("tab", "Agent runs", home)),
+      owner.sends(home.announceAgent, {
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+        status: "claimed",
+      }),
+      owner.sees(home.agentNotices, [{ requestId: "job" }]),
+      owner.sends(home.announceAgent, {
+        queue: "queue",
+        space: "origin",
+        requestId: "job",
+        status: "completed",
+      }),
+      owner.sees(home.agentNotices, []),
+    ];
+  });
+
 /** Directory names are independent of the membership and identity. */
 export const rename =
   test("keeps names separate for two spaces sharing a label", (t) => {

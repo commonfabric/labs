@@ -58,6 +58,7 @@ pub struct Pattern {
     pub profile: &'static str,
     pub window: u32,
     pub authored: bool,
+    trigger: Option<Label>,
     pub progress: bool,
     pub history: Vec<(u8, u64)>,
     pub until: u64,
@@ -74,11 +75,29 @@ impl Pattern {
             profile: "main",
             window: 100,
             authored: true,
+            trigger: None,
             progress: false,
             history: vec![],
             until: 0,
             result: None,
         }
+    }
+
+    // A claimed stock request with a confidential key and public command.
+    // Supply the trigger only on the certified fields to exercise the
+    // worker independently of the connector's prompt serialization.
+    pub fn private_key() -> Self {
+        let mut pattern = Self::new();
+        pattern.trigger = Some(Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(did(1))]],
+            integrity: vec![IntegrityAtom::PolicyCertified {
+                policy_id: "harness".into(),
+                enforcer: None,
+            }],
+        });
+        pattern.history.push((2, now()));
+        pattern.until = now() + 30_000;
+        pattern
     }
 
     fn row_id(&self) -> [u8; 32] {
@@ -147,6 +166,7 @@ impl Pattern {
         let mut worker = Worker {
             child,
             ws,
+            subscription: None,
             signer,
             lease,
             elevated,
@@ -154,6 +174,14 @@ impl Pattern {
             sub: 0,
         };
         worker.subscribe(self);
+        if self.trigger.is_some() {
+            // Keep the subscription alive while the worker uses its
+            // response-bound session for the result.
+            let (ws, elevated) = self.open(signer);
+            assert!(elevated);
+            worker.subscription = Some(std::mem::replace(&mut worker.ws, ws));
+            worker.seq = 0;
+        }
         worker
     }
 
@@ -190,6 +218,34 @@ impl Pattern {
         if self.progress {
             fields.insert(9, Data::Bool(true));
         }
+        if self.trigger.is_some() {
+            let command = Label {
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: did(self.requester),
+                    message_id: None,
+                }],
+                ..Default::default()
+            };
+            let text = |s: &str| Data::text(&s.into());
+            fields = [
+                (0, principal(2)),
+                (1, fields.remove(&1).unwrap()),
+                (3, text("{}")),
+                (4, seconds(self.until)),
+                (6, text("")),
+                (7, Data::Bool(false)),
+                (8, text(PROMPT)),
+                (9, text(&json!([[PROMPT, command]]).to_string())),
+                (10, text("")),
+                (11, text(&self.id())),
+                (12, principal(self.requester)),
+                (13, text("")),
+                (14, text(r#"{"type":"string"}"#)),
+                (15, text(status)),
+                (16, text("[]")),
+            ]
+            .into();
+        }
         let labels = 1 + fields.len() + 3 * self.history.len();
         let mut w = Writer::payload();
         w.u32(u32::from(delta)).unwrap();
@@ -215,7 +271,12 @@ impl Pattern {
         server::values(&mut w, &Data::Record(fields), 0).unwrap();
         w.u32(labels as u32).unwrap();
         for i in 0..labels {
-            if self.authored && i == labels - 5 - usize::from(self.progress) {
+            if let Some(stamp) = &self.trigger {
+                w.u32(1).unwrap();
+                if i == 0 {
+                    evidence::encode(&mut w, stamp).unwrap();
+                }
+            } else if self.authored && i == labels - 5 - usize::from(self.progress) {
                 w.u32(1).unwrap();
                 evidence::encode(
                     &mut w,
@@ -448,6 +509,7 @@ fn exports() -> Vec<Export> {
 pub struct Worker {
     child: Child,
     ws: Socket,
+    subscription: Option<Socket>,
     signer: u8,
     lease: u64,
     elevated: bool,

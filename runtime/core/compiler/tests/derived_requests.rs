@@ -12,8 +12,8 @@ export const Search = pattern<Input, { waiting: boolean }>(s => {
 
 fn compile(source: &str) -> CompileResponse {
     compile_in_process(&CompileRequest {
-        entry: "main.ts".into(),
-        modules: [("main.ts".into(), source.into())].into(),
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -116,7 +116,7 @@ fn rejects_non_repeatable_or_demand_disabled_at_the_exact_call() {
         let d = &errors[0];
         assert_eq!(d.rule, "EFFECT-21", "{errors:?}");
         assert!(d.message.contains("D14") && d.message.contains("handler"));
-        assert_eq!(d.file, "main.ts");
+        assert_eq!(d.file, "main.tsx");
         assert_eq!(d.line, 4);
         assert_eq!(
             d.column,
@@ -199,4 +199,206 @@ export const App = pattern<{{}}, {{ ok: boolean }}>(() => {{
             "{request}"
         );
     }
+}
+
+const TASKS: &str = r#"import { pattern, once, agent, handler, type PerUser, type PatternState } from "@commonfabric/pattern-language";
+interface Task { text:string; ready:boolean; version:number }
+interface State { tasks:Task[]; stamp:PerUser<string> }
+const stamp=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=stamp(s);
+ return {send, tasks:s.tasks.map(task=>{
+ const saved=once(send,task.ready?{text:task.text}:undefined,task.version);
+ const run=agent<{answer:string}>({prompt:[task.text,"Please summarize"],inputs:{task:task,tasks:s.tasks},key:task.version,progress:true});
+ return {saved:saved.pending, pending:run.pending,answer:run.result?.answer};
+ })};
+});"#;
+
+#[test]
+fn rejects_an_empty_agent_prompt_array() {
+    for empty in ["[]", "[] as string[]"] {
+        let source = TASKS.replace(r#"[task.text,"Please summarize"]"#, empty);
+        assert!(
+            matches!(compile(&source), CompileResponse::Rejected(_)),
+            "{empty}"
+        );
+    }
+}
+
+#[test]
+fn t_lang_30() {
+    let compiled = accepted(TASKS);
+    let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+    assert_eq!(plan.rules.len(), 2);
+    assert!(plan.rules.values().all(|r| matches!(
+        r.principal,
+        RulePrincipal::Writer {
+            scope: Scope::PerSpace,
+            ..
+        }
+    )));
+    assert_eq!(plan.effects.len(), 1);
+    assert!(!plan.effects.values().next().unwrap().repeatable);
+    for bad in [
+        "once(send,{text:task.text},s.tasks)",
+        "once(task.text,{text:task.text})",
+        "once(send,{text:s.stamp})",
+    ] {
+        let source = TASKS.replace(
+            "once(send,task.ready?{text:task.text}:undefined,task.version)",
+            bad,
+        );
+        assert!(
+            !matches!(
+                compile(&source),
+                CompileResponse::Analyzed {
+                    executable: Some(_),
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    // The verifier checks the link even if the plan did not come from
+    // this compiler. A writer rule cannot be redirected to another sink.
+    let mut redirected = plan.clone();
+    redirected.effects.values_mut().next().unwrap().sink = "other".into();
+    assert!(commonfabric_core_verify::verify_plan(&redirected).is_err());
+    let mut missing = plan.clone();
+    let rule = *missing.rules.keys().next().unwrap();
+    missing.relations.remove(&RelationId(rule.0));
+    assert!(commonfabric_core_verify::verify_plan(&missing).is_err());
+    let mut unbudgeted = plan.clone();
+    unbudgeted.rules.get_mut(&rule).unwrap().budget.effects = 0;
+    assert!(commonfabric_core_verify::verify_plan(&unbudgeted).is_err());
+    let bounded = accepted(&TASKS.replace("progress:true", "progress:true,ceiling:[]"));
+    let bounded = decode_executable(&bounded.plan_bytes).unwrap();
+    assert!(bounded.rules.values().any(|r| matches!(
+        r.principal,
+        RulePrincipal::Writer {
+            ceiling: Some(_),
+            ..
+        }
+    )));
+    let scoped = TASKS.replace(
+        "once(send,task.ready?{text:task.text}:undefined,task.version)",
+        "once<PerUser<boolean>>(send,{text:s.stamp})",
+    );
+    accepted(&scoped.replace("agent<{answer:string}>", "agent<PerUser<{answer:string}>>"));
+}
+
+fn tasks_plan() -> ExecutablePlan {
+    decode_executable(&accepted(TASKS).plan_bytes).unwrap()
+}
+
+#[test]
+fn issue_checks_field_overrides_and_nested_bindings() {
+    let mut p = tasks_plan();
+    let q = p.rules.values().next().unwrap().query;
+    let funcs = p.queries[&q].dependencies(&p).1;
+    let field = funcs
+        .iter()
+        .flat_map(|f| &p.functions[f.0 as usize].effects.reads.fields)
+        .next()
+        .unwrap()
+        .clone();
+    for scope in [Scope::PerSession, Scope::PerUser] {
+        p.interface.field_scopes.insert(field.clone(), scope);
+        assert!(!p.issue_scope_allows(&p.queries[&q], Scope::PerSpace));
+        assert!(commonfabric_core_verify::verify_plan(&p).is_err());
+    }
+    p.interface.field_scopes.clear();
+    let input = *p.inputs.keys().next().unwrap();
+    let nested = QueryId(999);
+    let mut child = p.queries[&q].clone();
+    child.inputs.insert(ViewInput::Binding { input });
+    p.queries.insert(nested, child);
+    p.functions[funcs.first().unwrap().0 as usize]
+        .effects
+        .reads
+        .queries
+        .insert(nested);
+    p.inputs.get_mut(&input).unwrap().scope = None;
+    assert!(!p.issue_scope_allows(&p.queries[&q], Scope::PerSpace));
+}
+
+#[test]
+fn issue_requires_exported_target() {
+    let mut p = tasks_plan();
+    let receiver = HandlerId(999);
+    let rule = p
+        .rules
+        .values_mut()
+        .find(|r| matches!(r.principal, RulePrincipal::Writer { agent: false, .. }))
+        .unwrap();
+    let mut hidden = p.handlers[&rule.handler].clone();
+    hidden.exported_verb = None;
+    p.handlers.insert(receiver, hidden);
+    rule.handler = receiver;
+    assert!(commonfabric_core_verify::verify_plan(&p).is_err());
+}
+
+#[test]
+fn marker_rows_are_engine_owned() {
+    for op in 0..3 {
+        let mut p = tasks_plan();
+        let (&id, rule) = p
+            .rules
+            .iter()
+            .find(|(_, r)| matches!(r.principal, RulePrincipal::Writer { agent: false, .. }))
+            .unwrap();
+        let handler = p.handlers.get_mut(&rule.handler).unwrap();
+        let marker = RelationId(id.0);
+        {
+            let effects = &mut handler.effects;
+            match op {
+                0 => {
+                    effects.creates.insert(marker);
+                }
+                1 => {
+                    effects.removes.insert(marker);
+                }
+                _ => {
+                    effects.writes.insert(FieldUse {
+                        relation: marker,
+                        field: FieldId(0),
+                    });
+                }
+            }
+        }
+        assert!(commonfabric_core_verify::verify_plan(&p).is_err(), "{op}");
+    }
+}
+
+#[test]
+fn issue_rejects_local_fields_and_handler_calls() {
+    for ty in ["PerSession", "PerUser", "Presence"] {
+        let source = TASKS
+            .replace(
+                "type PatternState",
+                "type PerSession, type Presence, type PatternState",
+            )
+            .replace("text:string; ready", &format!("text:{ty}<string>; ready"));
+        assert!(
+            matches!(compile(&source), CompileResponse::Rejected(_)),
+            "{ty}"
+        );
+    }
+    let source = TASKS.replace("s.stamp=text;", "once(stamp(s),{text});");
+    assert!(matches!(compile(&source), CompileResponse::Rejected(_)));
+}
+
+#[test]
+fn issue_in_ui_has_an_independent_trigger() {
+    let src = r#"import {pattern, handler, once, UI, type PatternState, type PerSession, type Default} from "@commonfabric/pattern-language";
+interface State { title:Default<string,"a">; draft:PerSession<Default<string,"">> }
+const save=handler<{text:string},State>(({text},s)=>{s.title=text;});
+export const Work=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ const saved=once(send,{text:s.title});
+ return {send,[UI]:<div>{s.draft}{saved.pending}</div>};
+});"#;
+    let p = decode_executable(&accepted(src).plan_bytes).unwrap();
+    let query = p.rules.values().next().unwrap().query;
+    assert!(p.views.values().all(|v| v.query != query));
 }

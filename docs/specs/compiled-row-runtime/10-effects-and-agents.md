@@ -276,10 +276,12 @@ leaves from a handler's commit.
   the harness's sink (EFFECT-48). The request holds the prompt's parts, each
   with its label, the inputs as references, the names of the tools, the
   profile's name, whether progress is asked for, the result's type, the
-  ceiling, and the requester, which is the firing's acting principal. The
-  connector writes it as a row of the `HarnessRequests` instance of the space
-  the call is in (EFFECT-55). The request, what the run reads through its
-  inputs, the progress, and the result are all rows of that space. The
+  ceiling, and the requester, which is the firing's acting principal. Each
+  part carries the firing's confidentiality (VIEW-68) and retains its own
+  authorship (AGENT-50). The connector writes the request as a row of the
+  `HarnessRequests` instance of the space the call is in (EFFECT-55).
+  The request, what the run reads through its inputs, the progress, and
+  the result are all rows of that space. The
   requester's home space holds a notice that points at the request, and
   nothing else of it (EFFECT-64). A harness takes a request only of a person
   whose chain it holds ([RUN-15](28-harness-runs-and-records.md#the-worker)),

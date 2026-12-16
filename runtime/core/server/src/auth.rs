@@ -39,6 +39,12 @@ impl Auth {
         })
     }
 
+    /// Advertises the signed identities of the deployment's published system patterns.
+    pub fn with_system_patterns(mut self) -> Self {
+        self.deployment.system_patterns = true;
+        self
+    }
+
     pub fn with_challenge_limits(mut self, lifetime: Duration, slots: usize) -> Self {
         self.lifetime = lifetime;
         self.pending = Semaphore::new(slots);

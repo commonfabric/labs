@@ -283,6 +283,7 @@ impl Deployment {
                 "publisher":self.key.did().as_str(),
                 "space":self.key.did().as_str(),
                 "home_root":HOME_ROOT.compiled.updated_lock.lineage,
+                "harness_requests_plan":hex(&crate::directory::system::REQUESTS.hash().0),
                 "proposals":PROPOSALS.compiled.updated_lock.lineage,
             });
         }

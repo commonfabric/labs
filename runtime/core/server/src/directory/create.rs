@@ -875,7 +875,7 @@ impl SpaceSlot {
             .store()
             .reader()?
             .read(|s| Ok(s.image_positions()?.space_position + 1))?;
-        Ok(Some(live))
+        Ok(Some(live.drain_issues(None, policy)?.0))
     }
 
     fn discover(&mut self, root: &Path, id: SpaceId) -> HostResult<()> {

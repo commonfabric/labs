@@ -11,7 +11,7 @@ use commonfabric_core_oplib::Fuel;
 use crate::{Reference, Refusal, Value};
 
 /// Holds the variable-size data borrowed by the canonical identity codec.
-pub(super) enum Key<'a> {
+pub(crate) enum Key<'a> {
     Scalar(IdentityKey<'a>),
     Text(Vec<u16>, bool),
     Tuple(Vec<Key<'a>>),
@@ -40,6 +40,7 @@ impl<'a> Key<'a> {
                 })?));
             }
             Value::Reference(Reference::Row(row)) => IdentityKey::Identifier(row.id),
+            Value::Reference(Reference::Handle(id)) => IdentityKey::Identifier(*id),
             _ => return Err(Refusal::InvalidInput),
         }))
     }

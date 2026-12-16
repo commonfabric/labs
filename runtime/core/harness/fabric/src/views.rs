@@ -341,15 +341,23 @@ impl Engine {
     }
 
     pub async fn generic_read(&mut self, call: Call<'_>) -> Result<ToolOutcome> {
-        let addr = instance(call, "target")?;
-        let kind = &call
+        let reference = &call
             .references
             .iter()
             .find(|r| r.pointer == "/target")
             .ok_or_else(invalid)?
-            .referent
-            .kind;
-        let (base, name, row) = match kind.as_str() {
+            .referent;
+        let addr = parse_lenient(&reference.identity, None)?;
+        let Some(Entity::Row(id)) = addr.entity() else {
+            return Err(invalid().into());
+        };
+        let (base, name, row) = match reference.kind.as_str() {
+            "collection" if addr.tokens().len() == 1 => (
+                client::at(&addr, Entity::Row(*id), vec![])?,
+                addr.tokens()[0].as_str(),
+                false,
+            ),
+            _ if !addr.tokens().is_empty() => return Err(invalid().into()),
             "row" => (space(&addr)?, "row", true),
             "instance" => (
                 addr.clone(),

@@ -514,6 +514,8 @@ pub enum HandleSource {
     Outcome(CallId),
     /// The parent named the handle in this `delegate` call (AGENT-40).
     Parent(CallId),
+    /// The worker admitted this named request input (EFFECT-62).
+    Request(String),
 }
 
 /// A value a session holds behind a handle and its model may not be shown:

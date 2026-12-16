@@ -51,6 +51,66 @@ fn run(pattern: &mut Pattern, world: &World) -> Worker {
 }
 
 #[test]
+fn a_private_key_refuses_a_public_profile_before_dispatch() {
+    let pattern = Pattern::private_key();
+    let world = World::new(
+        vec![
+            calls("submit_result", json!({"result":"done"})),
+            says("done"),
+        ],
+        json!({}),
+    );
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let result = worker.event(RESULT);
+    assert!(world.gateway.recorded().is_empty());
+    pattern.check_arguments(&worker, &result, "");
+}
+
+#[test]
+fn a_private_key_raises_the_conversation_of_a_direct_command() {
+    let pattern = Pattern::private_key();
+    let mut world = World::with_bakery(vec![
+        calls("place_order", json!({"loaves":2})),
+        held(says("done")),
+    ]);
+    world.profile.ceiling.0.confidentiality =
+        vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
+    world.profile.providers[0].destination = Some(harness_records::Destination::ToolEndpoint {});
+    world.write_profiles();
+    world.configure(&json!({
+        "gateways":{"kit":{"service":world.profile.ceiling}},
+        "destinations":{"tool_endpoint":harness_records::Label::default()}
+    }));
+    let _worker = pattern.start(&world, 2, 30_000);
+    assert!(world.gateway.wait_for_step(1, LIMIT));
+    assert_eq!(world.endpoint.as_ref().unwrap().effects("place_order"), 0);
+    let bytes: Vec<u8> = rusqlite::Connection::open(world.store())
+        .unwrap()
+        .query_row(
+            "SELECT body FROM event WHERE kind = 'turn-started'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let event: harness_records::Event = serde_json::from_slice(&bytes).unwrap();
+    let harness_records::EventBody::TurnStarted(start) = event.body else {
+        panic!("Expected the start of a turn");
+    };
+    let part = &start.parts[0];
+    assert_eq!(part.role, harness_records::PromptRole::DirectCommand);
+    assert_eq!(
+        part.raw.as_ref().unwrap().label.0.confidentiality,
+        world.profile.ceiling.0.confidentiality
+    );
+    let conversation = event.labels.unwrap().conversation;
+    assert_eq!(
+        conversation.0.confidentiality,
+        world.profile.ceiling.0.confidentiality
+    );
+    world.gateway.release(1);
+}
+
+#[test]
 fn t_run_1_a_pattern_job_and_run_have_the_same_events_and_export() {
     let mut pattern = Pattern::new();
     pattern.authored = false;

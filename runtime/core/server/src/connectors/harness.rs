@@ -38,7 +38,7 @@ impl Harness {
     }
 }
 
-fn requests() -> RelationKey {
+pub(crate) fn requests() -> RelationKey {
     RelationKey {
         lineage: REQUESTS.plan.header.lineage,
         relation: RelationId(
@@ -54,6 +54,111 @@ fn requester(principal: PrincipalId) -> Value {
             .index_key()
             .to_vec(),
     )
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct AgentPayload {
+    #[serde(default)]
+    pub unbounded: bool,
+    pub parts: Vec<(String, Label)>,
+    pub tools: Vec<String>,
+    pub profile: String,
+    pub progress: bool,
+    pub schema: serde_json::Value,
+    pub inputs: BTreeMap<String, serde_json::Value>,
+}
+
+impl AgentPayload {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice(bytes.strip_prefix(&[2])?).ok()
+    }
+}
+
+/// Only the connector constructs this envelope from the admitted typed event.
+pub(crate) fn agent_bytes(
+    payload: &commonfabric_core_exec::Datum,
+    labels: &LabelDictionary,
+    space: [u8; 32],
+    unbounded: bool,
+) -> Option<Vec<u8>> {
+    use commonfabric_core_exec::{Datum, Reference, Value as V};
+    let V::Record(fields) = &*payload.value else {
+        return None;
+    };
+    let field = |id| fields.get(&id).map(|v| &*v.value);
+    let string = |v: &V| {
+        if let V::Text(t) = v {
+            String::from_utf16(&t.to_utf16()).ok()
+        } else {
+            None
+        }
+    };
+    let V::Array(parts) = field(0)? else {
+        return None;
+    };
+    let V::Array(tools) = field(1)? else {
+        return None;
+    };
+    let V::Bool(progress) = field(3)? else {
+        return None;
+    };
+    let trigger = labels.resolve(&payload.label).ok()?;
+    if parts.is_empty() || !trigger.exchange_units().is_empty() {
+        return None;
+    }
+    let parts = parts
+        .iter()
+        .map(|v: &Datum| {
+            let label = labels.resolve(&v.label).ok()?;
+            label.exchange_units().is_empty().then_some(())?;
+            Some((
+                string(&v.value)?,
+                Label {
+                    // VIEW-68 applies to the firing. Authorship belongs to
+                    // the bytes of this part alone (AGENT-50).
+                    confidentiality: label.join(trigger).confidentiality().to_vec(),
+                    integrity: label.integrity().to_vec(),
+                },
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut inputs = BTreeMap::new();
+    for i in (5..fields.len() as u32).step_by(2) {
+        let name = string(field(i)?)?;
+        let reference = match field(i + 1)? {
+            V::Reference(Reference::Row(row)) => {
+                serde_json::json!({"row":hex(row.id.as_bytes()),"relation":row.relation.0,"space":did(&space)})
+            }
+            V::Reference(Reference::Handle(id)) => {
+                serde_json::json!({"instance":hex(id.as_bytes())})
+            }
+            V::Record(pair) => {
+                let V::Int(relation) = &*pair.get(&0)?.value else {
+                    return None;
+                };
+                let path = string(&pair.get(&1)?.value)?;
+                serde_json::json!({"collection":relation,"path":path})
+            }
+            V::Int(relation) => serde_json::json!({"collection":relation,"path":name}),
+            _ => return None,
+        };
+        inputs.insert(name, reference);
+    }
+    let task = AgentPayload {
+        unbounded,
+        parts,
+        tools: tools
+            .iter()
+            .map(|v| string(&v.value))
+            .collect::<Option<_>>()?,
+        profile: string(field(2)?)?,
+        progress: *progress,
+        schema: serde_json::from_str(&string(field(4)?)?).ok()?,
+        inputs,
+    };
+    let mut bytes = vec![2];
+    serde_json::to_writer(&mut bytes, &task).ok()?;
+    Some(bytes)
 }
 
 /// The single row covered by a verified harness reservation.
@@ -79,6 +184,7 @@ impl RequestWrite {
             "claimants",
             "claimedAt",
             "leaseUntil",
+            "milestone",
             "status",
             "result",
         ] {
@@ -174,11 +280,22 @@ impl Registry {
                 return Ok(None);
             }
         }
-        // RULING-PENDING(IDENT-26) Status and result share the response ceiling.
+        // RULING-PENDING(IDENT-26) A run with no declared ceiling may
+        // raise its result and milestones to the actual conversation.
+        let mut response = request.binding.response_label.clone();
+        if let Some(floor) = floor
+            && (verb == REQUESTS.verb("recordResult") || verb == REQUESTS.verb("recordProgress"))
+            && AgentPayload::decode(&request.payload_bytes).is_some_and(|task| task.unbounded)
+        {
+            response.confidentiality = commonfabric_core_kernel::join_confidentiality(
+                &response.confidentiality,
+                &floor.confidentiality,
+            );
+        }
         if target.instance != instance
             || request.state != State::Reserved
             || request.principal != actor
-            || floor.is_some_and(|bound| !can_write(bound, &request.binding.response_label))
+            || floor.is_some_and(|bound| !can_write(bound, &response))
         {
             return Ok(None);
         }
@@ -208,8 +325,12 @@ impl Registry {
                 relation: relation.relation,
                 id: Id::from_bytes(id),
             },
-            response: request.binding.response_label,
+            response,
         }))
+    }
+
+    pub(crate) fn harness_queue(&self, sink: &SinkId) -> Option<[u8; 32]> {
+        self.harnesses.get(sink).map(|h| h.instance)
     }
 
     pub(crate) fn is_harness(&self, sink: &SinkId) -> bool {
@@ -263,8 +384,10 @@ impl OutboxDispatcher {
         let fields = &pattern.compiled.updated_lock.fields[&relation.relation.0].active;
         let mut reader = self.outbox.store().reader()?;
         let installation = reader.read(|s| s.instance(Id::from_bytes(target.instance)))?;
+        let task = AgentPayload::decode(&request.payload_bytes);
         if !installation.is_some_and(|i| i.plan == pattern.hash() && i.lineage == relation.lineage)
-            || !matches!(request.payload_bytes.split_first(), Some((0 | 1, text)) if commonfabric_core_ir::plan::Text::from_index_key(text).is_ok())
+            || task.is_none()
+                && !matches!(request.payload_bytes.split_first(), Some((0 | 1, text)) if commonfabric_core_ir::plan::Text::from_index_key(text).is_ok())
         {
             self.outbox
                 .settle(&request, OutboxResponse::Error(Failure::Destination))?;
@@ -357,16 +480,57 @@ impl OutboxDispatcher {
             now,
             id,
         );
-        let values = [
+        let mut values = vec![
             ("requestId", text(&hex(&id))),
             ("requester", requester(request.principal)),
             ("claimants", Value::Array(vec![])),
-            ("prompt", Value::Text(request.payload_bytes[1..].to_vec())),
+            (
+                "prompt",
+                task.as_ref().map_or_else(
+                    || Value::Text(request.payload_bytes[1..].to_vec()),
+                    |a| {
+                        text(
+                            &a.parts
+                                .iter()
+                                .map(|p| p.0.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        )
+                    },
+                ),
+            ),
             ("status", text("pending")),
             ("leaseUntil", Value::number(0.0)),
             ("claimedAt", Value::number(0.0)),
             ("result", text("")),
         ];
+        if let Some(mut a) = task {
+            for reference in a.inputs.values_mut() {
+                if reference.get("collection").is_some() {
+                    reference["instance"] = serde_json::json!(hex(&request.binding.instance));
+                }
+            }
+            let ceiling = Label {
+                confidentiality: request.binding.response_label.confidentiality.clone(),
+                ..Default::default()
+            };
+            values.extend([
+                ("promptParts", text(&serde_json::to_string(&a.parts)?)),
+                ("inputs", text(&serde_json::to_string(&a.inputs)?)),
+                ("profile", text(&a.profile)),
+                ("progress", Value::Bool(a.progress)),
+                ("tools", text(&serde_json::to_string(&a.tools)?)),
+                (
+                    "readCeiling",
+                    if a.unbounded {
+                        text("")
+                    } else {
+                        text(&serde_json::to_string(&ceiling)?)
+                    },
+                ),
+                ("resultSchema", text(&a.schema.to_string())),
+            ]);
+        }
         let row = Row {
             id,
             owner: target.instance,
@@ -389,13 +553,17 @@ impl OutboxDispatcher {
                         fields[*name],
                         match *name {
                             "prompt" => prompt_class,
-                            "requestId" | "requester" => stamp,
+                            "requestId" | "requester" | "promptParts" | "readCeiling"
+                            | "inputs" | "tools" | "profile" | "progress" | "resultSchema" => stamp,
                             _ => mutable,
                         },
                     )
                 })
                 // The runtime materializes a labeled absent optional as undefined.
-                .chain([(fields["claimant"], mutable)])
+                .chain([
+                    (fields["claimant"], mutable),
+                    (fields["milestone"], mutable),
+                ])
                 .collect(),
             fields: values
                 .into_iter()
@@ -410,12 +578,28 @@ impl OutboxDispatcher {
                 .map(|index| (index, stamp))
                 .collect(),
         };
+        let notice = self.outbox.admission_mut().reserve_internal(
+            request.principal,
+            EventTarget {
+                instance: target.instance,
+                handler: super::NOTICE,
+                owning_row: Some(id),
+            },
+        )?;
+        let firing = commonfabric_core_store::sequencer::RuleFiring {
+            source_ingress: event.ingress,
+            rule: super::NOTICE,
+            ingress: notice.ingress(),
+            principal: notice.principal().0,
+            target: notice.target().encode(),
+        };
         let mut seq = Sequencer::open(self.outbox.store_mut(), Default::default())?;
         let time = now.max(seq.coarse_time_ms());
         let report = seq.submit(
             vec![event],
             &mut |_: &_, _: &mut OverlayView<'_>| {
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                overlay.rule_firings.push(firing.clone());
                 overlay.upserts.push((relation, row.clone()));
                 Ok(overlay)
             },
@@ -429,5 +613,79 @@ impl OutboxDispatcher {
         }
         self.publications.insert(target.instance);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_exec::{Datum, Reference, Value as V};
+    use commonfabric_core_ir::plan::Text;
+
+    #[test]
+    fn refuses_empty_prompts_and_triggers_with_exchange_units() {
+        use commonfabric_core_kernel::{Atom, ExchangeUnit, FactoredLabel};
+
+        let mut labels = LabelDictionary::new();
+        let unit = ExchangeUnit::new(vec![vec![Atom::User("Ana".into())]], vec![], vec![]).unwrap();
+        let trigger = labels
+            .intern(FactoredLabel::new(Label::default(), vec![unit]).unwrap())
+            .unwrap();
+        let datum = |v| Datum::new(v, labels.public());
+        let text = |v: &str| datum(V::Text(Text::from(v)));
+        let payload = |parts, label| {
+            Datum::new(
+                V::Record(
+                    [
+                        (0, datum(V::Array(parts))),
+                        (1, datum(V::Array(vec![]))),
+                        (2, text("")),
+                        (3, datum(V::Bool(false))),
+                        (4, text("{}")),
+                    ]
+                    .into(),
+                ),
+                label,
+            )
+        };
+        for request in [
+            payload(vec![], labels.public()),
+            payload(vec![text("Summarize")], trigger),
+        ] {
+            assert!(agent_bytes(&request, &labels, [1; 32], true).is_none());
+        }
+    }
+
+    #[test]
+    fn row_input_keeps_its_space_relation_and_identity_without_reading_contents() {
+        let labels = LabelDictionary::new();
+        let datum = |v| Datum::new(v, labels.public());
+        let text = |v: &str| datum(V::Text(Text::from(v)));
+        let row = RowKey {
+            relation: RelationId(42),
+            id: Id::from_bytes([3; 32]),
+        };
+        let payload = datum(V::Record(
+            [
+                (0, datum(V::Array(vec![text("Summarize")]))),
+                (1, datum(V::Array(vec![]))),
+                (2, text("")),
+                (3, datum(V::Bool(false))),
+                (4, text("{}")),
+                (5, text("task")),
+                (6, datum(V::Reference(Reference::Row(row)))),
+            ]
+            .into(),
+        ));
+        let space = [1; 32];
+        let bytes = agent_bytes(&payload, &labels, space, true).unwrap();
+        let task = AgentPayload::decode(&bytes).unwrap();
+        assert_eq!(
+            task.inputs["task"],
+            serde_json::json!({
+                "space": did(&space), "row": hex(&[3;32]), "relation": 42
+            })
+        );
+        assert!(task.parts[0].1.confidentiality.is_empty());
     }
 }

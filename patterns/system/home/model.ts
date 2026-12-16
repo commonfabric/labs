@@ -62,6 +62,12 @@ interface Profile {
   lastUsed: number;
 }
 
+interface AgentNotice {
+  requestId: string;
+  space: string;
+  queue: string;
+}
+
 interface Run {
   title: string;
   status: string;
@@ -81,6 +87,7 @@ interface HomeInput extends InboxState {
   profiles: PerSpace<Private<Default<Profile[], []>>>;
   defaultProfile: Preference;
   journal: PerSpace<Private<Default<Journal[], []>>>;
+  agentNotices: PerSpace<Private<Default<AgentNotice[], []>>>;
   runs: PerSpace<Private<Default<Run[], []>>>;
   refusals: PerSpace<Private<Default<Refusal[], []>>>;
   membership: PerSession<Private<Default<string, "saved">>>;
@@ -122,6 +129,36 @@ interface SpaceAct {
   proposal: string;
   complete: boolean;
 }
+
+/** Home keeps the queue address only while a request is active. */
+const announceAgent = handler<
+  RequiresOwner<
+    { requestId: string; space: string; queue: string; status: string }
+  >,
+  Pick<HomeInput, "owner" | "agentNotices" | "runs">
+>(({ requestId, space, queue, status }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  const run = state.runs.find((r) => r.title === requestId);
+  if (
+    run !== undefined &&
+    (run.status === "Completed" || run.status === "Canceled")
+  ) return;
+  const notice = state.agentNotices.find((r) => r.requestId === requestId);
+  if (status === "completed" || status === "canceled") {
+    if (notice !== undefined) state.agentNotices.remove(notice);
+  } else if (notice === undefined) {
+    state.agentNotices.push({ requestId, space, queue });
+  }
+  const label = status === "completed"
+    ? "Completed"
+    : status === "canceled"
+    ? "Canceled"
+    : status === "claimed"
+    ? "In progress"
+    : "Waiting for a harness";
+  if (run === undefined) state.runs.push({ title: requestId, status: label });
+  else run.status = label;
+});
 
 const startSpaceAct = handler<
   RequiresOwner<{ runId: string; proposal: string }>,
@@ -642,6 +679,7 @@ export {
   addJournalEntry,
   addSpace,
   adoptSpace,
+  announceAgent,
   changeMembership,
   chooseProfile,
   createPiece,
