@@ -198,6 +198,7 @@ function commandLine(dir: string, key: string): Surface {
           if (
             result.status !== "first" || typeof result.position !== "number" ||
             typeof result.generation !== "number" ||
+            typeof result.sub_id !== "number" ||
             typeof result.identifiers !== "string" ||
             typeof result.projection !== "string" ||
             typeof result.labels !== "string"
@@ -214,8 +215,8 @@ function commandLine(dir: string, key: string): Surface {
             {
               kind: "first",
               seq: 1n,
-              requestId: 1,
-              subId: 1,
+              requestId: result.sub_id,
+              subId: result.sub_id,
               positions,
               identifiers: Uint8Array.fromHex(result.identifiers),
               labels: Uint8Array.fromHex(result.labels),
@@ -223,7 +224,7 @@ function commandLine(dir: string, key: string): Surface {
               plans: new Uint8Array(),
               supportRows: new Uint8Array(),
             },
-            1,
+            result.sub_id,
             description,
           );
           expect(rows.instance).toBe(instance);

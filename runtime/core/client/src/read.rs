@@ -541,6 +541,7 @@ impl FollowHandle {
         let packet = self.packet().await?;
         delivery(
             &self.address,
+            self.id,
             &packet.rows,
             packet.delta,
             packet.positions,
@@ -677,6 +678,7 @@ fn edits(address: &Address, changes: &Changes<Field>) -> Result<Vec<Json>> {
 
 fn delivery(
     address: &Address,
+    sub_id: u32,
     bytes: &[u8],
     delta: bool,
     positions: commonfabric_core_protocol::protocol::Positions,
@@ -693,6 +695,7 @@ fn delivery(
         .collect::<Result<Vec<_>>>()?;
     let json = json!({
         "status": if delta { "delta" } else { "first" },
+        "sub_id": sub_id,
         "address": address.to_string(), "position": positions.space,
         "user_position": positions.user, "generation": generation, "rows": rows,
         "edits": edits(address, &changes)?,
