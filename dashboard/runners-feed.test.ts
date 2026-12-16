@@ -3,6 +3,7 @@ import { stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 import {
   FAILURE_WINDOW_MS,
+  type ControllerState,
   type LargerRunner,
   type Runner,
   type RunnersMessage,
@@ -20,6 +21,8 @@ import { GITHUB_ORGANIZATION, GitHubStatusError } from "./lib.ts";
 import type { GitHubRun } from "./github-runs.ts";
 import { RELAY_QUIET_MS, RELAY_VOUCH_MS } from "./github-webhooks.ts";
 import { deliveryIdAt, FakeRelay, pushPayload, workflowRunPayload } from "./test/webhook-relay.ts";
+import { CONTROLLER_QUIET_MS } from "./runner-controller.ts";
+import { FakeController } from "./test/runner-controller.ts";
 import { afterEach, beforeEach, describe, it } from "@commonfabric/test-support/test";
 
 const REPO = "example/repo";
@@ -210,6 +213,7 @@ class FakeSocket implements RunnersSocket {
   runnerUpdates: RunnersUpdate[] = [];
   troubles: Trouble[] = [];
   latencies: number[] = [];
+  controllers: (ControllerState | null)[] = [];
   #trouble: Trouble | undefined;
   #waiting: ((snapshot: Snapshot) => void)[] = [];
 
@@ -229,6 +233,8 @@ class FakeSocket implements RunnersSocket {
       this.#trouble = message.trouble;
     } else if (message.type === "delivery") {
       this.latencies.push(message.latency);
+    } else if (message.type === "controller") {
+      this.controllers.push(message.controller);
     } else {
       this.runnerUpdates.push(message);
     }
@@ -241,7 +247,7 @@ class FakeSocket implements RunnersSocket {
   /** How many messages it has been sent. */
   get count(): number {
     return this.snapshots.length + this.news.length + this.pings + this.runnerUpdates.length +
-      this.troubles.length + this.latencies.length;
+      this.troubles.length + this.latencies.length + this.controllers.length;
   }
 
   /** What it was last told is wrong. */
@@ -666,6 +672,80 @@ describe("runners-feed", () => {
           expect(socket.troubles).toEqual([]);
         });
       });
+
+      describe("the controller it is given", () => {
+        // A feed whose controller is a stand-in, and the stand-in, connected.
+        async function controlled(): Promise<{ feed: RunnersFeed; fake: FakeController }> {
+          const fake = new FakeController();
+          await fake.controller.connect();
+          return { feed: new RunnersFeed(github, relay.webhooks, VERSION, {}, fake.controller), fake };
+        }
+
+        it("is in every snapshot, as what the dashboard knows of it", async () => {
+          const { feed, fake } = await controlled();
+          await fake.report({ kind: 1, idle: 2, targetAfter: 40 });
+          const socket = new FakeSocket();
+
+          await feed.serve(socket);
+
+          expect(socket.snapshots[0].controller).toEqual(fake.controller.state);
+          expect(fake.controller.state?.latest?.target).toBe(40);
+        });
+
+        it("is told of to every open page as each report arrives", async () => {
+          const { feed, fake } = await controlled();
+          const socket = new FakeSocket();
+          await feed.serve(socket);
+
+          await fake.report({ idle: 2 });
+          await fake.report({ kind: 3, errors: ["list runners: timed out"] });
+
+          expect(socket.controllers.map((state) => [state?.latest?.idle, state?.latest?.failure])).toEqual([
+            [2, null],
+            [null, "list runners: timed out"],
+          ]);
+        });
+
+        it("is told of on the tick, once, when it goes quiet", async () => {
+          using time = new FakeTime(NOW);
+          const { feed, fake } = await controlled();
+          // A pass that ended a minute before its report arrived, so that the
+          // controller goes quiet before its connection is ended.
+          await fake.report({ idle: 2, atMs: NOW - 60_000 });
+          const socket = new FakeSocket();
+          await feed.serve(socket);
+
+          // The server's tick connects to the controller before it ticks the
+          // feed.
+          const tick = async () => {
+            await fake.controller.connect();
+            await feed.tick();
+          };
+          await tick();
+          expect(socket.controllers).toEqual([]);
+          time.tick(CONTROLLER_QUIET_MS - 60_000);
+          await tick();
+          await tick();
+
+          expect(socket.controllers.map((state) => state?.heard)).toEqual([false]);
+          expect(fake.connections).toBe(1);
+        });
+
+        it("is told of to the pages already open when another opens knowing it has gone quiet", async () => {
+          using time = new FakeTime(NOW);
+          const { feed, fake } = await controlled();
+          await fake.report({ idle: 2 });
+          const first = new FakeSocket();
+          await feed.serve(first);
+          time.tick(CONTROLLER_QUIET_MS);
+
+          const second = new FakeSocket();
+          await feed.serve(second);
+
+          expect(first.controllers.map((state) => state?.heard)).toEqual([false]);
+          expect(second.snapshots[0].controller?.heard).toBe(false);
+        });
+      });
     });
 
     describe("instance members", () => {
@@ -735,6 +815,7 @@ describe("runners-feed", () => {
             runners: [],
             larger: [],
             trouble: SILENT,
+            controller: null,
           }]);
         });
 

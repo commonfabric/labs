@@ -9,6 +9,7 @@ import {
   boxOutOfService,
   buildBoard,
   compareTuples,
+  type ControllerReport,
   isSystemLabel,
   type LargerRunner,
   MOST_PLACES,
@@ -22,6 +23,7 @@ import {
 } from "./runner-board.ts";
 import type { ActiveJob, RecentKind } from "./runner-jobs.ts";
 import { describe, it } from "@commonfabric/test-support/test";
+import { controllerReport } from "./test/runner-controller.ts";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const MAC = ["self-hosted", "macOS", "ARM64", "ci-mac-01", "cf-mac"];
@@ -104,8 +106,9 @@ function board(
   listed: readonly Runner[] = [],
   larger: readonly LargerRunner[] = [],
   maximums: Readonly<Record<string, number>> = {},
+  fleets: Readonly<Record<string, ControllerReport>> = {},
 ): Board {
-  return buildBoard(jobs, listed, larger, maximums, () => undefined);
+  return buildBoard(jobs, listed, larger, maximums, () => undefined, [], fleets);
 }
 
 /** Returns the ID of the pool of `board` that holds job `id`, running or queued. */
@@ -242,6 +245,7 @@ describe("runner-board", () => {
           detail: "self-hosted macOS ARM64 · cf-mac",
           capacity: null,
           shared: [],
+          fleet: null,
           boxes: [{
             id: "ci-mac-01",
             title: "ci-mac-01",
@@ -253,9 +257,11 @@ describe("runner-board", () => {
               outOfService: false,
               job: null,
               place: false,
+              occupant: null,
             })),
             jobs: [],
             idle: 0,
+            starting: 0,
           }],
           queue: [],
         }]);
@@ -1008,6 +1014,18 @@ describe("runner-board", () => {
     });
   });
 
+  describe("buildBoard() given what a fleet's controller reported", () => {
+    it("gives the report to the pool it names, however written, and to no other", () => {
+      const fleet = controllerReport({ idle: 5 });
+      const listed = [...autoscaledRunners(), ...macRunners()];
+
+      const built = board([], listed, [], {}, { "CF-Build, Linux-Autoscale": fleet });
+
+      expect(built.pools.map((pool) => [pool.id, pool.fleet])).toEqual([[MAC_POOL, null], [AUTOSCALED_POOL, fleet]]);
+      expect(board([], listed, [], {}, { "cf-other": fleet }).pools.map((pool) => pool.fleet)).toEqual([null, null]);
+    });
+  });
+
   describe("steadyBoard()", () => {
     const BOX = "cf-build, linux-autoscale";
     const [first, second, third] = autoscaledRunners().map((runner) => runner.name);
@@ -1027,6 +1045,7 @@ describe("runner-board", () => {
         outOfService: false,
         job: expect.objectContaining({ id }),
         place: true,
+        occupant: null,
       })));
       expect(box.jobs).toEqual([]);
     });
@@ -1047,6 +1066,82 @@ describe("runner-board", () => {
       expect(slotJobs(steadied([on(2, second), on(3, first), on(4, third)], memory)))
         .toEqual([3, 2, 4]);
       expect(slotJobs(steadied([], memory))).toEqual([null, null, null]);
+    });
+
+    describe("the idle runners and starting VMs in a box of places", () => {
+      // What holds each of the six places of the box, given `jobs` and the
+      // controller's report `fleet`, which hands no jobs out unless it says,
+      // or none.
+      const occupants = (jobs: ActiveJob[], fleet?: Partial<ControllerReport>) => {
+        const fleets: Record<string, ControllerReport> = fleet === undefined
+          ? {}
+          : { [BOX]: controllerReport({ handoff: 0, ...fleet }) };
+        const built = board(jobs, autoscaledRunners(), [], { [BOX]: 6 }, fleets);
+        return boxOf(steadyBoard(built, newSteadiness()), AUTOSCALED_POOL, BOX).slots
+          ?.map((slot) => slot.job?.id ?? slot.occupant);
+      };
+
+      it("puts the idle runners GitHub lists in the first empty places when no controller is heard", () => {
+        expect(occupants([on(1, first)])).toEqual([1, "runner", null, null, null, null]);
+      });
+
+      it("puts the controller's idle runners in the first empty places, and its starting VMs after them", () => {
+        expect(occupants([on(1, first)], { busy: 1, idle: 2, target: 4 })).toEqual([1, "runner", "runner", "vm", null, null]);
+      });
+
+      it("counts them as the pass left them: without the idle runners it trimmed, every other VM it wants that has no runner working starting", () => {
+        expect(occupants([], { busy: 0, idle: 3, trimmed: 2, target: 4 })).toEqual(["runner", "vm", "vm", "vm", null, null]);
+      });
+
+      it("gives the box the number of its idle runners and VMs starting, whether or not each has a place", () => {
+        const countsOf = (capacity: number) => {
+          const { idle, starting } = boxOf(
+            steadyBoard(
+              board([on(1, first)], autoscaledRunners(), [], { [BOX]: capacity }, {
+                [BOX]: controllerReport({ busy: 1, idle: 5, handoff: 0, trimmed: 1, target: 9 }),
+              }),
+              newSteadiness(),
+            ),
+            AUTOSCALED_POOL,
+            BOX,
+          );
+          return [idle, starting];
+        };
+
+        expect([countsOf(3), countsOf(0)]).toEqual([[4, 4], [4, 4]]);
+      });
+
+      it("counts no more of them than there are empty places", () => {
+        expect(occupants([on(1, first)], { busy: 1, idle: 4, target: 20 })).toEqual([1, "runner", "runner", "runner", "runner", "vm"]);
+      });
+
+      it("takes the jobs that started after the pass began from the idle runners first, then from the starting VMs", () => {
+        const began = 1_000;
+        const started = (id: number, since: number, name: string) => ({ ...on(id, name), since });
+
+        expect(occupants([started(1, began - 1, first), started(2, began + 1, second)], { began, busy: 1, idle: 2, target: 5 }))
+          .toEqual([1, 2, "runner", "vm", "vm", null]);
+        expect(
+          occupants([started(1, began + 1, first), started(2, began + 1, second), started(3, began + 1, third)], {
+            began,
+            busy: 0,
+            idle: 2,
+            target: 4,
+          }),
+        ).toEqual([1, 2, 3, "vm", null, null]);
+      });
+
+      it("counts the runners handed jobs that do not yet read as busy as working, neither idle nor starting", () => {
+        expect(occupants([on(1, first)], { busy: 0, idle: 3, handoff: 1, target: 4 }))
+          .toEqual([1, "runner", "runner", "vm", null, null]);
+      });
+
+      it("puts the idle runners GitHub lists in the first empty places when the report does not say how many VMs the controller wants, or how many runners are busy, idle or handed jobs", () => {
+        const unsaid = [{ idle: 3, target: 4 }, { idle: 3, busy: 0 }, { busy: 0, target: 4 }, { idle: 3, busy: 0, target: 4, handoff: null }];
+        for (const fleet of unsaid) {
+          expect(occupants([on(1, first)], fleet)).toEqual([1, "runner", null, null, null, null]);
+        }
+      });
     });
 
     it("leaves a machine's box as it is", () => {

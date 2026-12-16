@@ -20,7 +20,9 @@
  *
  * Pages are told how many requests to GitHub's API failed in the last
  * `FAILURE_WINDOW_MS` and whether the relay is silent, rather than each
- * failure, and how late each delivery arrived after GitHub made it.
+ * failure, and how late each delivery arrived after GitHub made it. They are
+ * told what the controller that sizes the `cf-spot` fleet reported of each of
+ * its passes, and whether the dashboard hears it.
  */
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
@@ -36,6 +38,7 @@ import {
 import { jobNewsOf, JobTracker, type News, newsOf, type RecentKind, recentKindsOf, runNewsOf } from "./runner-jobs.ts";
 import { runById, type RunRequest, runsUnderWay } from "./github-runs.ts";
 import { CacheFile } from "./history-files.ts";
+import { RunnerController } from "./runner-controller.ts";
 import type { GitHubWebhooks, RelayStream } from "./github-webhooks.ts";
 import type { GitHubCredential } from "./github-auth.ts";
 import {
@@ -260,6 +263,7 @@ function decodeLabels(text: string): RunnerLabels {
 export class RunnersFeed {
   #github: RunnersGitHub;
   #webhooks: GitHubWebhooks;
+  #controller: RunnerController;
   #version: string;
   #key = crypto.randomUUID();
   #tracker = new JobTracker();
@@ -277,6 +281,8 @@ export class RunnersFeed {
   #failures: { readonly at: number; readonly what: string }[] = [];
   /** The trouble every open page was last told of, as JSON. */
   #toldTrouble = "";
+  /** What every open page was last told of the controller, as JSON. */
+  #toldController = "";
   #readUnder: RelayStream | undefined;
   #readAt = -Infinity;
   #triedAt = -Infinity;
@@ -293,16 +299,18 @@ export class RunnersFeed {
    * delivers, and tells each page it serves `version`, so that a page served
    * by another version reloads. It keeps the kinds of job that ran lately in
    * `files.recent`, and the labels of the runners in `files.labels`, when
-   * given.
+   * given. It tells pages what `controller` reports.
    */
   constructor(
     github: RunnersGitHub,
     webhooks: GitHubWebhooks,
     version: string,
     files: { readonly recent?: string; readonly labels?: string } = {},
+    controller: RunnerController = new RunnerController(),
   ) {
     this.#github = github;
     this.#webhooks = webhooks;
+    this.#controller = controller;
     this.#version = version;
     this.#recentFile = files.recent === undefined ? undefined : new CacheFile(files.recent);
     this.#labelsFile = files.labels === undefined ? undefined : new CacheFile(files.labels);
@@ -317,6 +325,7 @@ export class RunnersFeed {
       // are told.
       this.#tellTrouble();
     });
+    controller.listen(() => this.#tellController());
   }
 
   /** What tests read of the feed. */
@@ -384,6 +393,7 @@ export class RunnersFeed {
     // The pages already open are told what is wrong, so that every page
     // knows the same as the new one's snapshot says.
     this.#tellTrouble();
+    this.#tellController();
     void this.#load();
     this.#sockets.add(socket);
     this.#send(socket, JSON.stringify(this.#snapshot()));
@@ -453,7 +463,8 @@ export class RunnersFeed {
   /**
    * Keeps what open pages show current where no delivery says what changed,
    * on the server's tick: tells them the server is still there, when the
-   * relay falls silent, and when failures stop being recent, and, while a
+   * relay falls silent, when failures stop being recent, and when the
+   * controller goes quiet, and, while a
    * reader can see one, reads
    * again the jobs under way the relay no longer vouches for, and the
    * runners, each at most every `REREAD_MS`. Resolves once those reads are
@@ -466,6 +477,7 @@ export class RunnersFeed {
     if (this.#sockets.size === 0) return;
     this.#broadcast({ type: "ping" });
     this.#tellTrouble();
+    this.#tellController();
     if (!this.#watched) return;
     await Promise.all([this.#readRunners(REREAD_MS), this.#readJobs()]);
   }
@@ -837,6 +849,12 @@ export class RunnersFeed {
     if (JSON.stringify(trouble) !== this.#toldTrouble) this.#broadcast({ type: "trouble", trouble });
   }
 
+  /** Helper for the methods that tell pages of the controller, which tells them unless they know. */
+  #tellController(): void {
+    const controller = this.#controller.state;
+    if (JSON.stringify(controller) !== this.#toldController) this.#broadcast({ type: "controller", controller });
+  }
+
   /** Helper for the methods that tell pages what is held, which returns all of it. */
   #snapshot(): RunnersMessage {
     return {
@@ -846,6 +864,7 @@ export class RunnersFeed {
       runners: this.#runners,
       larger: this.#larger,
       trouble: this.#trouble(),
+      controller: this.#controller.state,
     };
   }
 
@@ -867,6 +886,9 @@ export class RunnersFeed {
   #broadcast(message: RunnersMessage): void {
     if (message.type === "snapshot" || message.type === "trouble") {
       this.#toldTrouble = JSON.stringify(message.trouble);
+    }
+    if (message.type === "snapshot" || message.type === "controller") {
+      this.#toldController = JSON.stringify(message.controller);
     }
     const data = JSON.stringify(message);
     for (const socket of this.#sockets) this.#send(socket, data);

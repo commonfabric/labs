@@ -1,19 +1,30 @@
 import { expect } from "@std/expect";
-import { type Board, buildBoard, type Runner, type RunnersMessage, type Trouble } from "../runner-board.ts";
+import {
+  type Board,
+  buildBoard,
+  type ControllerReport,
+  type ControllerState,
+  type Runner,
+  type RunnersMessage,
+  type Trouble,
+} from "../runner-board.ts";
 import { RUN_PALETTES, RunColors } from "../run-colors.ts";
 import { type ActiveJob, type JobNews, JobTracker, type Outcome, type RecentKind, type TrackerSnapshot } from "../runner-jobs.ts";
 import { RUNNER_MAXIMUMS } from "../runner-maximums.ts";
 import {
   BOARD_WIDTH,
+  CONTROLLER_REQUESTS_LOW,
   followRunners,
   openedSocket,
   OUTCOME_COLORS,
   type PageSocket,
   type RunnersElements,
   RunnersView,
+  showController,
   SOCKET_CHECK_MS,
 } from "../runner-view.ts";
 import { type Circle, context2dOf, installBrowser, type Mark, webglOf } from "./fake-browser.ts";
+import { controllerReport } from "./runner-controller.ts";
 import { afterEach, beforeEach, describe, it } from "@commonfabric/test-support/test";
 
 // The page's elements, with the page's IDs, added to the document, the board
@@ -40,9 +51,11 @@ function mount(): RunnersElements {
   const chart = element("span", "chart");
   const latency = element("span", "latency");
   const failures = element("span", "failures");
-  status.append(relay, chart, latency, failures);
+  const controller = element("span", "controller");
+  controller.hidden = true;
+  status.append(controller, relay, chart, latency, failures);
   document.body.append(badge, status, board, legend);
-  return { board, chrome, balls, effects, legend, tooltip, badge, status, relay, chart, latency, failures };
+  return { board, chrome, balls, effects, legend, tooltip, badge, status, relay, chart, latency, failures, controller };
 }
 
 // Shows `board` `width` by `height` pixels of the page inside a border
@@ -171,6 +184,18 @@ function boardOf(
   } = {},
 ): Board {
   return buildBoard(jobs, runners, [], {}, (runId) => pulls.get(runId), recent);
+}
+
+// The board of the pool `cf-spot`, which has places for four jobs, as its
+// controller's report `fleet` says it stands.
+function fleetBoard(fleet: ControllerReport): Board {
+  return buildBoard([], [], [], { "cf-spot": 4 }, () => undefined, [], { "cf-spot": fleet });
+}
+
+// What the dashboard knows of a controller it hears, whose latest report is
+// `latest`.
+function heard(latest: ControllerReport): ControllerState {
+  return { heard: true, latest };
 }
 
 // The kind of the jobs on GitHub's runners that `hostedJob()` makes, as it is
@@ -319,8 +344,9 @@ function checkedClock(): {
 // ends `outcomes`, and `trouble`.
 function snapshot(
   jobs: readonly ActiveJob[],
-  { trouble = CALM, runners = RUNNERS, outcomes = [], version = "v1", runs = [], recent = [] }: {
+  { trouble = CALM, runners = RUNNERS, outcomes = [], version = "v1", runs = [], recent = [], controller = null }: {
     trouble?: Trouble;
+    controller?: ControllerState | null;
     runners?: readonly Runner[];
     outcomes?: readonly (readonly [number, Outcome])[];
     version?: string;
@@ -335,6 +361,7 @@ function snapshot(
     runners,
     larger: [],
     trouble,
+    controller,
   };
 }
 
@@ -604,6 +631,20 @@ describe("runner-view", () => {
             expect(crosses).toHaveLength(1);
             expect(texts(elements.chrome).map(({ text }) => text)).toEqual(expect.arrayContaining(["1", "2", "3"]));
             expect(texts(elements.chrome).map(({ text }) => text)).not.toContain("4");
+          });
+
+          it("outlines a place holding an idle runner most strongly, one holding a starting VM less so, in dashes, and an empty place least", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+
+            view.show(fleetBoard(controllerReport({ busy: 0, idle: 1, handoff: 0, target: 2 })), noOutcome, true);
+
+            const rings = context2dOf(elements.chrome).marks.flatMap((mark) =>
+              mark.kind === "stroke" && mark.shapes.length === 1 && mark.shapes[0].kind === "circle"
+                ? [[mark.color, mark.dashed]]
+                : []
+            );
+            expect(rings).toEqual([["#202020", false], ["#606060", true], ["#909090", false], ["#909090", false]]);
           });
 
           it("labels no slot once the slots are too small to hold a label", () => {
@@ -1074,6 +1115,23 @@ describe("runner-view", () => {
             ]);
           });
 
+          it("names a place holding an idle runner, one holding a starting VM, and an empty one", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+            view.show(fleetBoard(controllerReport({ busy: 0, idle: 1, handoff: 0, target: 2 })), noOutcome, true);
+
+            const names = outlines(elements.chrome).slice(0, 3).map(({ x, y }) => {
+              pointAt(elements.board, x, y);
+              return named(elements);
+            });
+
+            expect(names).toEqual([
+              "cf-spot place 1: idle",
+              "cf-spot place 2: VM starting up",
+              "cf-spot place 3: free",
+            ]);
+          });
+
           it("names the slot of a runner out of service, idle, offline, or finishing a job", () => {
             const elements = mount();
             const { view } = viewOf(elements);
@@ -1257,7 +1315,126 @@ describe("runner-view", () => {
     });
   });
 
+  describe("showController()", () => {
+    const AT = Date.UTC(2026, 11, 16, 4, 30);
+    // What the controller line says, its class, and what it says pointed at.
+    const line = (elements: RunnersElements) => [
+      elements.controller.hidden ? null : elements.controller.textContent,
+      elements.controller.className,
+      elements.controller.title,
+    ];
+
+    it("shows nothing when the dashboard follows no controller", () => {
+      const elements = mount();
+      elements.controller.hidden = false;
+
+      showController(elements, null);
+
+      expect(elements.controller.hidden).toBe(true);
+    });
+
+    it("shows its name behind a green dot while all is well, and the last pass and its notes when pointed at", () => {
+      const elements = mount();
+
+      showController(elements, heard(controllerReport({ at: AT, requestsLeft: CONTROLLER_REQUESTS_LOW, notes: ["one", "two"] })));
+
+      expect(line(elements)).toEqual([
+        "cf-spot controller",
+        "",
+        `The controller that sizes the cf-spot fleet. Its last pass at ${
+          new Date(AT).toLocaleTimeString()
+        } succeeded.\nIt noted: one; two`,
+      ]);
+    });
+
+    it("shows a red dot, and nothing else, for a controller not heard", () => {
+      const elements = mount();
+      const failed = controllerReport({ at: AT, failure: "list runners: timed out", rogue: 2 });
+
+      showController(elements, { heard: false, latest: failed });
+      expect(line(elements)).toEqual([
+        "cf-spot controller: not heard",
+        "bad",
+        `The controller that sizes the cf-spot fleet. The dashboard does not hear it. Its latest pass ended at ${
+          new Date(AT).toLocaleTimeString()
+        }.`,
+      ]);
+      showController(elements, { heard: false, latest: null });
+      expect(elements.controller.title).toBe("The controller that sizes the cf-spot fleet. The dashboard does not hear it.");
+    });
+
+    it("shows a red dot, and everything that is wrong, for a pass that failed or runners the controller did not register", () => {
+      const elements = mount();
+
+      showController(elements, heard(controllerReport({ failure: "list runners: timed out", relay: false })));
+      expect(line(elements)).toEqual([
+        "cf-spot controller: failed, GitHub stream lost",
+        "bad",
+        "The controller that sizes the cf-spot fleet. list runners failed, timed out\n" +
+        "It has lost its stream of GitHub's webhook deliveries, so it sees new jobs only when it counts the queue.",
+      ]);
+      showController(elements, heard(controllerReport({ rogue: 1, notes: ["one"] })));
+      expect(line(elements)).toEqual([
+        "cf-spot controller: 1 rogue runner detected",
+        "bad",
+        "The controller that sizes the cf-spot fleet. 1 runner that it did not register can take the fleet's jobs.\n" +
+        "It noted: one",
+      ]);
+    });
+
+    it("says when a pass failed, at what step, and why, or just why when it names no step", () => {
+      const elements = mount();
+      const failedWith = (failure: string) => {
+        showController(elements, heard(controllerReport({ at: AT, failure })));
+        return elements.controller.title;
+      };
+      const clock = new Date(AT).toLocaleTimeString();
+
+      expect(failedWith("reclaim runners: reconcile(timer) exceeded 90000 ms")).toBe(
+        `The controller that sizes the cf-spot fleet. ${clock}: reclaim runners failed, reconcile(timer) exceeded 90000 ms`,
+      );
+      expect(failedWith("the pass failed for a reason it did not give")).toBe(
+        `The controller that sizes the cf-spot fleet. ${clock}: the pass failed for a reason it did not give`,
+      );
+    });
+
+    it("shows an orange dot for a controller that only observes, or has few GitHub requests left", () => {
+      const elements = mount();
+
+      showController(elements, heard(controllerReport({ observing: true, relay: null, requestsLeft: 1 })));
+
+      expect(line(elements)).toEqual([
+        "cf-spot controller: observe-only mode, 1 GitHub request left",
+        "warn",
+        "The controller that sizes the cf-spot fleet. It only observes the fleet, and changes nothing.\n" +
+        "It has 1 request left of its GitHub allowance for this hour.",
+      ]);
+    });
+  });
+
   describe("followRunners()", () => {
+    it("shows what each message says of the controller, and the fleet it reports only while it is heard and its latest pass succeeded", async () => {
+      const elements = mount();
+      const { opened } = await follow(elements);
+      const socket = opened[0][1];
+      const pass = controllerReport({ busy: 0, idle: 2, handoff: 0, target: 5, requested: 1 });
+      const wanted = () => texts(elements.chrome).some(({ text }) => text.endsWith("2 idle · 2 booting · 1 requested"));
+
+      socket.deliver(snapshot([], { controller: heard(pass) }));
+      expect([elements.controller.textContent, wanted()]).toEqual(["cf-spot controller", true]);
+      socket.deliver({ type: "controller", controller: heard(controllerReport({ ...pass, failure: "timed out" })) });
+      browser.frameUntil(() => browser.framesAsked === 0);
+      expect([elements.controller.textContent, wanted()]).toEqual(["cf-spot controller: failed", false]);
+      socket.deliver({ type: "controller", controller: heard(pass) });
+      browser.frameUntil(() => browser.framesAsked === 0);
+      expect(wanted()).toBe(true);
+      socket.deliver({ type: "controller", controller: { heard: false, latest: pass } });
+      browser.frameUntil(() => browser.framesAsked === 0);
+      expect([elements.controller.textContent, wanted()]).toEqual(["cf-spot controller: not heard", false]);
+      socket.deliver({ type: "controller", controller: null });
+      expect(elements.controller.hidden).toBe(true);
+    });
+
     it("shows no jobs until its socket opens with a snapshot, and then the snapshot's", async () => {
       const elements = mount();
       const { view, opened } = await follow(elements);

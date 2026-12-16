@@ -30,8 +30,8 @@ import {
 import { BallRenderer } from "./runner-gl.ts";
 import { RUN_PALETTES, RunColors } from "./run-colors.ts";
 import { JobTracker, outcomeOf } from "./runner-jobs.ts";
-import { BOARD_INSET, boxCount, CIRCLE_SIZES, counted, layoutBoard } from "./runner-layout.ts";
-import { RUNNER_MAXIMUMS } from "./runner-maximums.ts";
+import { BOARD_INSET, boxCount, CIRCLE_SIZES, counted, fleetSummary, layoutBoard } from "./runner-layout.ts";
+import { CONTROLLED_POOL, RUNNER_MAXIMUMS } from "./runner-maximums.ts";
 import {
   FLIGHT_STEP,
   GRAVITY,
@@ -46,6 +46,7 @@ import {
 } from "./runner-physics.ts";
 import {
   BOARD_WIDTH,
+  CONTROLLER_REQUESTS_LOW,
   followRunners,
   LATENCY_LATE_MS,
   LATENCY_SHOWN_MS,
@@ -53,6 +54,7 @@ import {
   openedSocket,
   OUTCOME_COLORS,
   RunnersView,
+  showController,
   showLatency,
   showTrouble,
   SOCKET_CHECK_MS,
@@ -70,6 +72,8 @@ const CONSTANTS: Readonly<Record<string, unknown>> = {
   BOARD_INSET,
   BOARD_WIDTH,
   CIRCLE_SIZES,
+  CONTROLLED_POOL,
+  CONTROLLER_REQUESTS_LOW,
   FAILURE_WINDOW_MS,
   FLIGHT_STEP,
   GRAVITY,
@@ -98,6 +102,7 @@ const DECLARATIONS: readonly { toString(): string }[] = [
   buildBoard,
   compareTuples,
   counted,
+  fleetSummary,
   followRunners,
   heapDiameter,
   HeapWorld,
@@ -112,6 +117,7 @@ const DECLARATIONS: readonly { toString(): string }[] = [
   RunColors,
   RunnersView,
   runTitle,
+  showController,
   showLatency,
   showTrouble,
   startLeaving,
@@ -153,6 +159,7 @@ followRunners(scheme + "//" + location.host + ${JSON.stringify(RUNNERS_SOCKET_PA
   chart: document.getElementById("chart"),
   latency: document.getElementById("latency"),
   failures: document.getElementById("failures"),
+  controller: document.getElementById("controller"),
 }, openSocket);
 }`;
 }
@@ -196,12 +203,18 @@ ${LIVE_PAGE_STYLES}
   @media (prefers-reduced-motion:reduce){.status .chart{display:none}}
   .status .latency{min-width:3.5em}
   .status .latency.late{color:var(--status-warn-text)}
+  .status .controller{cursor:help}
+  .status .controller::before{content:"● ";color:var(--status-good)}
+  .status .controller.warn{color:var(--status-warn-text)}
+  .status .controller.warn::before{color:var(--status-warn)}
+  .status .controller.bad{color:var(--status-bad-text)}
+  .status .controller.bad::before{color:var(--status-bad)}
   .status .failures{color:var(--status-bad-text);border:1px solid var(--status-bad);border-radius:6px;padding:1px 7px;cursor:help}
   .tooltip .swatch{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px;vertical-align:-1px}
   .tooltip{position:absolute;z-index:3;pointer-events:none;white-space:pre;font-size:10px;line-height:1.35;padding:4px 6px;border-radius:5px;background:var(--surface-deep);color:var(--text);border:1px solid var(--border-strong);box-shadow:0 2px 6px rgba(0,0,0,.2)}
 </style></head><body>
   <div class="top"><a class="back" href="/">← dashboard</a><b>Runners</b>${LIVE_PAGE_BADGE}<span>every job queued or running, colored by run</span>
-    <div class="status" id="status" hidden><span class="relay" id="relay" role="status"></span><span class="chart" id="chart" aria-hidden="true"></span><span class="latency" id="latency"></span><span class="failures" id="failures" role="status" hidden></span></div></div>
+    <div class="status" id="status" hidden><span class="controller" id="controller" role="status" hidden></span><span class="relay" id="relay" role="status"></span><span class="chart" id="chart" aria-hidden="true"></span><span class="latency" id="latency"></span><span class="failures" id="failures" role="status" hidden></span></div></div>
   <div class="stage">
     <div class="board" id="board" role="img"><canvas id="chrome"></canvas><canvas id="balls"></canvas><canvas id="effects"></canvas><div class="tooltip" id="tooltip" hidden></div></div>
     <div class="legend" id="legend" role="list" aria-label="What each color is"></div>
