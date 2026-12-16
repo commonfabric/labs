@@ -490,9 +490,10 @@ export default start((s:PatternState<State>)=>({add:add(s),count:s.count.get()})
 fn output_derivations_do_not_export_unrelated_template_columns() {
     let (a, p) = accepted(&request(COUNTER));
     assert!(!a.diagnostics.iter().any(|d| d.rule == "CLIENT-50"));
-    let (list, _) = accepted(&request(
-        &LIST.replace("<div>", "<div><button onClick={add(s)}>Add</button>"),
-    ));
+    let (list, _) = accepted(&request(&LIST.replace(
+        "<div>",
+        r#"<div><button onClick={() => add(s)({title:"New"})}>Add</button>"#,
+    )));
     assert!(list.diagnostics.iter().any(|d| d.rule == "CLIENT-50"));
     for output in p.interface.outputs.values() {
         let commonfabric_core_ir::plan::TypeDef::Row { fields } =
@@ -2598,18 +2599,20 @@ fn conditional_actions_share_children_and_keep_payloads_on_the_chosen_branch() {
         import {handler,pattern,type PatternState,UI} from '@commonfabric/pattern-language';
         interface State {allowed:boolean; n:number}
         const set=handler<{n:number},State>(({n},s)=>{s.n=n;});
+        const reset=handler<{},State>((_,s)=>{s.n=0;});
         export const App=pattern((s:PatternState<State>)=>{
             const change=set(s);
+            const clear=reset(s);
             return {[UI]:<div>
                 <button onClick={s.allowed ? ()=>change({n:s.n+1}) : s.n>0 ? ()=>change({n:0}) : undefined}
-                    onInput={s.n>1 ? change : undefined}>{s.n}{s.allowed && <span>Ready</span>}</button>
+                    onInput={s.n>1 ? clear : undefined}>{s.n}{s.allowed && <span>Ready</span>}</button>
                 <button onClick={undefined}>Wait</button>
             </div>};
         });
     "#;
     accepted(&request(src));
     assert!(matches!(
-        parity(&request(&src.replace("s.n>1 ? change", "s.n>1 ? 3"))),
+        parity(&request(&src.replace("s.n>1 ? clear", "s.n>1 ? 3"))),
         CompileResponse::Rejected(_)
     ));
 }
@@ -3418,6 +3421,46 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div>
         &request(&source.replace("text={s.name}", "text={42}")),
         "Type error",
     );
+}
+
+#[test]
+fn native_events_send_only_what_a_person_entered() {
+    let source = r#"import {handler,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+interface State {shared:string}
+const tap=handler<{},State>((_,s)=>{s.shared="";});
+const typed=handler<{value:string},State>((e,s)=>{s.shared=e.value;});
+const ticked=handler<{checked:boolean},State>((e,s)=>{s.shared=e.checked?"on":"off";});
+const copy=handler<{textContent:string},State>((e,s)=>{s.shared=e.textContent;});
+const timed=handler<{timeStamp:number},State>((e,s)=>{s.shared=`${e.timeStamp}`;});
+const search=handler<{type?:string;value?:string},State>((e,s)=>{s.shared=e.value ?? "";});
+export default pattern((s:PatternState<State>)=>({[UI]:<div>
+<p onClick={tap(s)}>{s.shared}</p>
+<input onInput={typed(s)}/>
+<input type="checkbox" onChange={ticked(s)}/>
+<textarea onChange={typed(s)}/>
+<textarea onInput={search(s)}/>
+<form onSubmit={tap(s)}><button type="submit">Send</button></form>
+</div>}));"#;
+    accepted(&request(source));
+    // Rendered text, an attribute, the event's time, and a box's state where
+    // a text field has none are the page's, not the person's.
+    for (accepted, replacement) in [
+        ("<p onClick={tap(s)}>", "<p onClick={copy(s)}>"),
+        ("<p onClick={tap(s)}>", "<p onClick={timed(s)}>"),
+        ("<p onClick={tap(s)}>", "<p onClick={typed(s)}>"),
+        ("<input onInput={typed(s)}/>", "<input onInput={copy(s)}/>"),
+        (
+            "<textarea onChange={typed(s)}/>",
+            "<textarea onChange={ticked(s)}/>",
+        ),
+        ("<form onSubmit={tap(s)}>", "<form onSubmit={typed(s)}>"),
+    ] {
+        assert!(source.contains(accepted), "{accepted}");
+        refused(
+            &request(&source.replace(accepted, replacement)),
+            "Type error",
+        );
+    }
 }
 
 #[test]

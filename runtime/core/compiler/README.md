@@ -81,6 +81,13 @@ The `data-ui-action` attribute takes a nonempty quoted string on `button`,
 `cf-button`, `cf-submit-input` and `cf-pattern-install`. It identifies the
 control in the DOM. A name by itself supplies no gesture evidence.
 
+A handler bound to a native element's event reads only what a person entered:
+`value` and the event's `type` from an `input`, `textarea` or `select` on
+`onInput` or `onChange`, with `checked` also on an `input`, and nothing on
+`onClick` or `onSubmit`. Rendered text, attributes and the event's other fields,
+such as its time, belong to the page, so a handler field that names one is a
+compile error.
+
 The display controls `cf-text`, `cf-heading`, `cf-separator`, `cf-chip` and
 `cf-list-item` take plain values of the component's own types, such as a text's
 `variant` and `tone` from their named lists and a heading's numeric `level`. A

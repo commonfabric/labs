@@ -129,9 +129,9 @@ impl<'a> Checker<'a, '_> {
                 c.require(&expected, &event, expr.span())?;
                 c.require(&event, &expected, expr.span())?;
             }
-            // A bound handler reads only fields its control sends, and one
-            // that takes `void` reads none. The lowering refuses an event
-            // arrow with parameters, so only a verb can read the event.
+            // A bound handler reads only fields its element's event sends,
+            // and one that takes `void` reads none. The lowering refuses an
+            // event arrow with parameters, so only a verb can read the event.
             if let (Some(sent), T::Verb(event)) = (sent_data(tag, attribute), ty.present())
                 && !matches!(event.present(), T::Void | T::Undefined)
             {
@@ -574,10 +574,23 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
-/// The data a display control sends with an event, when the compiler checks
-/// the handler bound to it.
+/// The data an element's event sends, when the compiler checks the handler
+/// bound to it. A native element's event sends what a person entered into a
+/// form control and nothing of the page, such as rendered text, an attribute
+/// or the time of the event (CLIENT-30).
 fn sent_data(tag: &str, attribute: &str) -> Option<Ty> {
+    let native = !tag.contains('-');
     match (tag, attribute) {
+        // The event's own type names the event, not anything on the page.
+        ("input", "onInput" | "onChange") => Some(T::record([
+            ("value", T::String),
+            ("checked", T::Bool),
+            ("type", T::String),
+        ])),
+        ("textarea" | "select", "onInput" | "onChange") => {
+            Some(T::record([("value", T::String), ("type", T::String)]))
+        }
+        (_, "onClick" | "onSubmit" | "onInput" | "onChange") if native => Some(T::record([])),
         // A control's own properties came from the pattern, so an event
         // carries only what the person entered (CLIENT-30).
         ("cf-chip", "oncf-click" | "oncf-remove") | ("cf-list-item", "oncf-click") => {
