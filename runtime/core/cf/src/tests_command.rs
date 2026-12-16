@@ -7,7 +7,7 @@ use std::{
 };
 
 use commonfabric_core_compiler::{
-    CompileRequest, Diagnostic, LockMode, MAX_MODULE_BYTES, TestPlan, collect_modules,
+    CompileRequest, Diagnostic, LockMode, MAX_MODULE_BYTES, TestPlan, collect_test_modules,
     compile_test_bundle, compile_test_file,
 };
 use commonfabric_core_workloads::pattern_test::{Report, ResultKind, run_test_plan};
@@ -54,7 +54,7 @@ fn file_error(file: &str, message: &str) -> serde_json::Value {
 
 /// Resolves imports from the selected root while keeping reports relative to
 /// the paths the caller supplied.
-fn compile(path: &Path, root: Option<&Path>) -> Result<TestPlan, Vec<serde_json::Value>> {
+fn compile(path: &Path, root: Option<(&Path, &Path)>) -> Result<TestPlan, Vec<serde_json::Value>> {
     let diagnostics = |base: &Path, errors: Vec<Diagnostic>| {
         errors
             .into_iter()
@@ -64,52 +64,43 @@ fn compile(path: &Path, root: Option<&Path>) -> Result<TestPlan, Vec<serde_json:
             })
             .collect()
     };
-    let Some(root) = root else {
+    let Some((root, base)) = root else {
         return compile_test_file(path)
             .map_err(|errors| diagnostics(path.parent().unwrap_or(Path::new("")), errors));
     };
     let fail = |message: &str| vec![file_error(&path.to_string_lossy(), message)];
-    let canonical = |p: &Path| p.canonicalize().map_err(|e| fail(&e.to_string()));
-    let base = canonical(root)?;
-    let file = canonical(path)?;
+    let file = path.canonicalize().map_err(|e| fail(&e.to_string()))?;
     let entry = file
-        .strip_prefix(&base)
+        .strip_prefix(base)
         .ok()
         .and_then(Path::to_str)
         .filter(|name| !name.is_empty())
         .ok_or_else(|| fail("Test must be inside the bundle root"))?
         .replace(std::path::MAIN_SEPARATOR, "/");
-    let mut original = String::new();
-    let mut modules = collect_modules(&entry, |name| {
+    let modules = collect_test_modules(&entry, |name| {
         let file = match base.join(name).canonicalize() {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        if !file.starts_with(&base) {
+        if !file.starts_with(base) {
             return Err(io::Error::other("Module outside bundle root"));
         }
         if !file.is_file() {
             return Ok(None);
         }
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         std::fs::File::open(file)?
             .take(MAX_MODULE_BYTES as u64 + 1)
-            .read_to_string(&mut text)?;
-        if name == entry {
-            // The public graph collector recognizes only the authoring module.
-            // Resolve the test API as a built-in during discovery, then compile
-            // the original bytes with the test compiler.
-            original = text;
-            let api = commonfabric_core_compiler::AUTHORING_MODULE;
-            text = original
-                .replace(&format!(r#""{api}/test""#), &format!(r#""{api}"     "#))
-                .replace(&format!("'{api}/test'"), &format!("'{api}'     "));
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_MODULE_BYTES {
+            return Err(io::Error::other("source byte limit exceeded"));
         }
-        Ok(Some(text))
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     })
     .map_err(|error| diagnostics(root, vec![error]))?;
-    modules.insert(entry.clone(), original);
     compile_test_bundle(&CompileRequest {
         entry,
         modules,
@@ -135,6 +126,21 @@ pub fn run(
         tests: Vec::new(),
         diagnostics: Vec::new(),
     };
+    let canonical = if let Some(dir) = root {
+        match dir.canonicalize() {
+            Ok(path) => Some(path),
+            Err(error) => {
+                report.kind = ResultKind::CompileFailed;
+                report
+                    .diagnostics
+                    .push(file_error(&dir.to_string_lossy(), &error.to_string()));
+                return print_report(report, json);
+            }
+        }
+    } else {
+        None
+    };
+    let root = root.zip(canonical.as_deref());
     let mut plans = Vec::new();
     let mut files = Vec::new();
     for path in paths {
@@ -180,11 +186,18 @@ pub fn run(
             }
         }
     }
+    print_report(report, json)
+}
+
+fn print_report(report: Report, json: bool) -> ExitCode {
     if json {
         match report.json() {
             Ok(output) => println!("{output}"),
             Err(error) => {
-                eprintln!("seed {seed}\nCannot encode the test report: {error}");
+                eprintln!(
+                    "seed {}\nCannot encode the test report: {error}",
+                    report.seed
+                );
                 return ExitCode::FAILURE;
             }
         }

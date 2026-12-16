@@ -347,15 +347,15 @@ impl Live {
                     seed,
                 );
                 let limits = BatchLimits::default();
-                let prepared = if queued.byte_len() > limits.max_bytes {
-                    Err(ReasonClass::Budget)
-                } else if branch.is_some()
-                    && (message.evidence.is_some()
+                let missing_evidence = message.evidence.is_none()
+                    && (installed.plan.interface.reviewed_writers.contains(&handler)
                         || settings
                             .reviewed_actions
                             .iter()
-                            .any(|s| s.matches(installed.hash, message.handler)))
-                {
+                            .any(|s| s.matches(installed.hash, message.handler)));
+                let prepared = if queued.byte_len() > limits.max_bytes {
+                    Err(ReasonClass::Budget)
+                } else if missing_evidence || branch.is_some() && message.evidence.is_some() {
                     Err(ReasonClass::Evidence)
                 } else {
                     execution.run(

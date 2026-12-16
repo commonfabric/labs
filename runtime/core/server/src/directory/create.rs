@@ -2,7 +2,7 @@
 //! space owns one database. Only the directory retains restore authority.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -69,6 +69,11 @@ pub struct CreationPolicy {
     pub sender_rate: Option<u32>,
     #[serde(default)]
     pub preview_rate: Option<u32>,
+
+    /// Plan hashes whose verified template bindings the deployment endorses.
+    #[serde(default)]
+    pub endorsed_plans: BTreeSet<String>,
+
     #[serde(default)]
     pub reviewed_actions: Vec<super::Surface>,
     #[serde(default)]
@@ -446,11 +451,18 @@ impl Directory {
     ) -> HostResult<Self> {
         let mut policy = policy;
         policy.reviewed_actions.extend(super::system::decisions());
-        let mut actions = std::collections::BTreeSet::new();
+        let canonical_hash = |s: &str| decode_hex::<32>(s).is_some_and(|hash| hex(&hash) == s);
+        if !policy
+            .endorsed_plans
+            .iter()
+            .all(|hash| canonical_hash(hash))
+        {
+            return Err("Invalid endorsed plan hash".into());
+        }
+        let mut actions = BTreeSet::new();
         for surface in &policy.reviewed_actions {
-            if decode_hex::<32>(&surface.plan).is_none_or(|hash| hex(&hash) != surface.plan)
-                || decode_hex::<32>(&surface.template)
-                    .is_none_or(|hash| hex(&hash) != surface.template)
+            if !canonical_hash(&surface.plan)
+                || !canonical_hash(&surface.template)
                 || surface.action.is_empty()
                 || surface.purpose.is_empty()
                 || !actions.insert((

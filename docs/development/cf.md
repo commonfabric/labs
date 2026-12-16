@@ -324,10 +324,16 @@ drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
 ## Reviewed pattern actions
 
 For a `TrustedActionWrite` handler, use the control that discloses the
-reviewed values in the shell. The directory derives the control and its
-inputs from the installed plan's verified template. A matching
-`reviewed_actions` entry takes precedence. Calling the exported verb with
-`cf call` cannot supply a mounted control's gesture.
+reviewed values in the shell. In `creation.json`, list a plan's lowercase
+hex hash in `endorsed_plans` to let the directory derive reviewed controls
+and inputs from its verified templates. The list defaults to empty.
+
+To endorse a single binding, add a `reviewed_actions` entry naming its
+exact plan hash, verb, template hash, and action. This entry takes
+precedence even for a listed plan. If its inputs differ from the mounted
+control's inputs, the directory refuses the action. Without either form
+of endorsement, the directory refuses review and commit. Calling the
+exported verb with `cf call` cannot supply a mounted control's gesture.
 
 ## Membership and sharing
 

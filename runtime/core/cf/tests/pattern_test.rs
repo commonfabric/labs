@@ -88,6 +88,29 @@ fn explicit_root_refuses_an_entry_or_import_outside_the_root() {
 }
 
 #[test]
+fn rooted_test_resolves_the_parsed_test_api_specifier() {
+    let dir = scenario(
+        PATTERN,
+        &TEST.replace("language/test", r"language/\u0074est"),
+    );
+    let output = run(dir.path(), &["--root", ".", "main.test.ts"], 0);
+    assert_eq!(output, "seed 0\nPASS a vote is counted once\n");
+}
+
+#[test]
+fn rooted_test_reports_the_byte_limit_before_decoding_a_split_character() {
+    let dir = fixture();
+    let source = " ".repeat(commonfabric_core_compiler::MAX_MODULE_BYTES) + "é";
+    fs::write(dir.path().join("main.tsx"), source).unwrap();
+    let output = run(dir.path(), &["--root", ".", "main.test.ts", "--json"], 2);
+    let report: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        report["diagnostics"][0]["message"],
+        "source byte limit exceeded"
+    );
+}
+
+#[test]
 fn files_without_exported_tests_fail_compilation() {
     let dir = fixture();
     fs::write(dir.path().join("empty.test.ts"), "").unwrap();
