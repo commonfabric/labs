@@ -357,9 +357,10 @@ exported verb with `cf call` cannot supply a mounted control's gesture.
 For reviewed actions the client requests a nonce, displays the principal,
 target, exact action terms and expiry, and signs terminal evidence after
 you type `yes`. The server supplies the nonce and expiry. The client derives
-the displayed terms from the same canonical arguments it signs. Scripted
-review requires `--confirm-stdin` and a line containing `yes`. A missing,
-declined or expired confirmation prevents submission.
+the displayed terms from the same canonical arguments it signs. Standard
+input must be a terminal. Use `--confirm-stdin` to confirm there when
+standard error is redirected. Piped input, a declined review or an expired
+confirmation prevents submission.
 
 - `members SPACE` lists members. `grant SPACE SUBJECT ROLE` and
   `revoke SPACE SUBJECT` require review. A subject is a principal DID or

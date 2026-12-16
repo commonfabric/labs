@@ -110,8 +110,8 @@ fn view(v: &View) -> Result<Read> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn confirm(terms: &Value, scripted: bool) -> Result<bool> {
-    if !scripted && (!io::stdin().is_terminal() || !io::stderr().is_terminal()) {
+fn confirm(terms: &Value, allow_redirected_prompt: bool) -> Result<bool> {
+    if !io::stdin().is_terminal() || (!allow_redirected_prompt && !io::stderr().is_terminal()) {
         return Ok(false);
     }
     eprintln!("Review the following action\n{terms:#}");

@@ -7,7 +7,7 @@ use std::{fs, path::PathBuf};
 
 use commonfabric_core_exec::space_instance::{
     Busy, ChangeCause, Genesis, InvitationPreview, InvitationSettings, InvitationState, Invite,
-    PrincipalId, QueueLimits, Redeemed, Review, ReviewEvidence, ReviewSurface,
+    PrincipalId, QueueLimits, Redeemed, Review, ReviewError, ReviewEvidence, ReviewSurface,
     Role::*,
     RowViewer, SPACE_VERBS, SPACE_VIEWS, SenderQueueQuota, Session, SpaceInstance,
     SpaceMessageKind,
@@ -337,7 +337,15 @@ fn t_share_1_owner_views_and_reviewed_terms() {
         .unwrap();
     assert_eq!(committed(&original), 2);
     committed(&reviewed(&mut s, A, 5, Grant(Principal(C), Writer)));
-    refused(reviewed(&mut s, C, 6, verb), NotFound);
+    assert!(matches!(
+        s.reviews().issue_nonce(SPACE, verb.id(), C, false, 1, 40),
+        Err(ReviewError::Refused(reason)) if reason.class() == NotFound
+    ));
+    refused(
+        s.invoke(&Crypto, session(C), &[6; 16], verb, Some(&proof), 10)
+            .unwrap(),
+        NotFound,
+    );
     park(s);
     let mut s = dir.open();
     assert_eq!(

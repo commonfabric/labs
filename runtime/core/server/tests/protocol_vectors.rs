@@ -135,3 +135,30 @@ fn t_client_24_template_review_vector() {
     assert!(Review::decode(&raw).is_none());
     assert!(Review::decode_pattern(&raw[..raw.len() - 1]).is_none());
 }
+
+#[test]
+fn t_space_12_native_grant_signing_bytes() {
+    use commonfabric_core_protocol::{
+        admin::{
+            PrincipalId, Review, Role, SpaceVerb, Subject, Surface, space_review_signing_bytes,
+        },
+        space::{PROOF_BYTES, decode_evidence},
+    };
+
+    let grant = SpaceVerb::Grant(Subject::Principal(PrincipalId([2; 32])), Role::Reader);
+    let review = Review {
+        space_id: [9; 32],
+        verb_id: grant.id(),
+        args_digest: grant.args_digest(),
+        nonce: [8; 32],
+        gesture_time_ms: 101,
+        surface: Surface::Native,
+    };
+    let mut bytes = space_review_signing_bytes(&review);
+    assert_eq!(hex::encode(&bytes), corpus()["spaces"]["nativeGrant"]);
+    let surface = bytes.len() - 1;
+    bytes.extend([0; PROOF_BYTES]);
+    assert_eq!(decode_evidence(&bytes).unwrap().review, review);
+    bytes[surface] = 4;
+    assert!(decode_evidence(&bytes).is_none());
+}
