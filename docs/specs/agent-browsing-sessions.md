@@ -1575,13 +1575,17 @@ the passage the integrity atom that CFC BD34 names, `BrowserObserved` with
 locked-down (`credentialed`), the digest of the page's address without its
 fragment, `secure: true` where the host reported that the page loaded over
 https with a certificate it accepted (a locked-down session's page, today),
-and `observedAt`, when the harness recorded the read. It says that this text
-was on a page of that site at that address and time. It does not say who
-wrote the text or that it is true, and the text does not carry
-`NetworkProvenance`. The passage also keeps the page's address, without its
-fragment, labeled with the passage's label and the clause
-`anyOf(User(p), url-address(site))` (CFC BD24), since an address can hold an
-account's identifier or a signed query.
+and `observedAt`, when the harness recorded the read. Each is that of the
+read the text was found in. The atom says that this text was in what that
+read showed, which the harness may have shortened, of a page of that site at
+that address and time. It does not say who wrote the text, that it is true,
+or that the site is an authority on it, and the text does not carry
+`NetworkProvenance`. The atom is bound to the whole text by its digest, so a
+value that repeats part of a passage does not carry it. The passage also
+keeps the page's address, without its fragment, labeled with the passage's
+label and the `url-address` clause of the site (CFC BD24), since an address
+can hold an account's identifier or a signed query. The person's display
+admits that clause, so it can link to the page; no other reader does.
 The main agent asks for one with a `{ "type": "passage" }` leaf. The main agent holds the token and never the text: its
 own label takes the presence of the token, as with any typed answer.
 
@@ -1594,15 +1598,17 @@ cited and at most 50 of them, as `passage` events
 `{ ref, site, text, label, address }`, where `label.integrity` holds the
 `BrowserObserved` atom and `address` is `{ url, label }`, and the job's record
 lists them as `passages`. A passage stored before passages carried their
-address has neither `address` nor `label.integrity`. A browsing run's answer is its
+address has neither `address` nor `label.integrity`; a later job reads its
+text by its label, with no claim of where it came from. A browsing run's answer is its
 text, since such a run has no result schema.
 CFS's `agent.job-status` passes the list through, and the Weaver shows each
 cited passage as plain quoted text beside its site, with fixed words saying
 that the page wrote it; a token with no entry shows a fixed placeholder. A
 later job of the same person that reads the answer may read a passage's text
 and its `BrowserObserved` where its ceiling and observation policy admit the
-passage's label, which keeps the page's two caveats, and its address where
-they also admit the address's label; reading takes the label (CFC BD35).
+passage's label, which keeps the page's two caveats; reading takes the label
+(CFC BD35). It does not read the address, which the atom names only by
+digest.
 Otherwise it sees the bare token.
 
 #### Receipts

@@ -32,7 +32,7 @@ import {
   browserTaskAtom,
   browsingPageCaveat,
   releasedToSiteAtom,
-  urlAddressConfidentiality,
+  urlAddressAtom,
   webAccountDataAtom,
   webAccountDataConfidentiality,
 } from "../../src/cfc-browsing.ts";
@@ -893,7 +893,7 @@ describe("browsing tools", () => {
         url: address,
         confidentiality: [
           ...passage.confidentiality,
-          urlAddressConfidentiality(PERSON, SHOP),
+          urlAddressAtom(PERSON, SHOP),
         ],
       });
     });
@@ -927,6 +927,32 @@ describe("browsing tools", () => {
       expect(newsPassage.observed).not.toHaveProperty("secure");
       expect(newsPassage.observed.credentialed).toBe(false);
       expect(newsPassage.address.url).toBe("https://news.example/today");
+    });
+
+    it("gives a passage the connection and time of the read that showed it, not of the session's latest read", async () => {
+      const name = await open("locked-down", `${SHOP}/help`);
+      host.setTls(name, true);
+      host.setText(name, "Returns are free.");
+      const access = loggedIn(name, { type: "passage" });
+      const engine = engineFor(access);
+      await engine.invokeBuiltinTool("page", { action: "snapshot" });
+      const between = new Date().toISOString();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      host.setTls(name, false);
+      host.setText(name, "Shipping takes a week.");
+      await engine.invokeBuiltinTool("page", { action: "snapshot" });
+
+      await engine.invokeBuiltinTool("answer", { value: "Returns are free." });
+      const [found] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
+      await engine.invokeBuiltinTool("answer", {
+        value: "Shipping takes a week.",
+      });
+      const [later] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
+
+      expect(found.observed.secure).toBe(true);
+      expect(found.observed.observedAt <= between).toBe(true);
+      expect(later.observed).not.toHaveProperty("secure");
+      expect(later.observed.observedAt > between).toBe(true);
     });
 
     it("gives a passage the address of the page whose read showed it, not the page the session is on", async () => {

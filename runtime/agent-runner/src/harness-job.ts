@@ -372,9 +372,10 @@ export interface HarnessJobOptions {
  * and its label: the confidentiality of what its subagent had read, and as
  * integrity the `BrowserObserved` atom that says what a reader may believe of
  * where the text came from. `address` is the page's address, without its
- * fragment, under its own label (CFC BD24, BD34). A later job of the same
- * person reads the text, and the address, only where its ceiling admits
- * their labels (CFC BD35).
+ * fragment, under its own label, which only the person's display admits (CFC
+ * BD24, BD34), so that it can link to the page. A later job of the same person
+ * reads the text where its ceiling admits its label (CFC BD35), and the atom,
+ * which names the address only by digest.
  */
 export interface HarnessJobPassage {
   ref: string;

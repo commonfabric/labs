@@ -185,7 +185,8 @@ export interface BrowsingPassageRef {
 
   /**
    * The address of the page the text was read on, without its fragment,
-   * under `confidentiality` and the address's own clause.
+   * under `confidentiality` and the address's own clause, which the person's
+   * display admits and no other reader does (CFC BD24, BD34).
    */
   address: { url: string; confidentiality: readonly CfcConfClause[] };
 }

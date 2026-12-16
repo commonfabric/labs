@@ -4411,10 +4411,10 @@ as `[[passage-…]]`, and each of its tools refuses an input that names one. Eac
 passage also carries, from the harness's record of the read, a `BrowserObserved`
 atom (CFC BD34) naming the site, the digests of the text and of the page's
 address, whether the page loaded securely, and when it was read, and the page's
-address under its own label (`src/tools/answer.ts`). The agent runner keeps the
-passages a completed answer cites, with their labels and addresses, for the
-person's display and for a later job of theirs whose ceiling admits them (CFC
-BD35).
+address under its `url-address` clause, which only the person's display admits
+(`src/tools/answer.ts`). The agent runner keeps the passages a completed answer
+cites, with their labels and addresses, for the person's display, and for a
+later job of theirs whose ceiling admits a passage's label (CFC BD35).
 
 The run records receipts (`src/contracts/browsing-receipt.ts`) through the
 embedder's callback: each subagent it starts, with its role, session, question

@@ -26,7 +26,7 @@ import {
   BROWSER_OBSERVED_ATOM_TYPE,
   browsingCeilingOf,
   browsingTextDigest,
-  urlAddressConfidentiality,
+  urlAddressAtom,
 } from "../cfc-browsing.ts";
 import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
 
@@ -213,7 +213,7 @@ const answerResolvers = (
           url: source.url,
           confidentiality: [
             ...confidentiality,
-            urlAddressConfidentiality(sessions.person, source.site),
+            urlAddressAtom(sessions.person, source.site),
           ],
         },
       });

@@ -119,35 +119,24 @@ export const urlAddressAtom = (
   site: string,
 ): CfcConfClause => cfcAtom.resource(URL_ADDRESS_CLASS, person, { site });
 
-/**
- * The confidentiality of the address of the page a passage was read on: the
- * person's, or the address's own on `site` (CFC BD24, BD34). An address can
- * hold an account's identifier or a signed query, so it carries this clause
- * beside the passage's label; a later job of the person's whose ceiling
- * admits them reads it with the passage, and no rule releases it to another
- * site.
- */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/130
-export const urlAddressConfidentiality = (
-  person: string,
-  site: string,
-): CfcConfClause => ({
-  anyOf: [cfcAtom.user(person), urlAddressAtom(person, site)],
-});
-
 /** The type of the browser rung's provenance atom (CFC BD1). */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/130
 export const BROWSER_OBSERVED_ATOM_TYPE =
   "https://commonfabric.org/cfc/atom/browser/BrowserObserved";
 
 /**
  * What a passage's text lets a reader believe (CFC BD34): that the harness
- * found this text, with each run of white space read as one space, in what a
- * read of a page showed, where every frame of the page was on `site`; the
- * page's address, by digest; when the harness recorded the read; and, where
- * `secure` is set, that the page loaded over https with a certificate the
- * engine accepted with no exception. Every field comes from the harness's
- * record of the read, never from a model. It claims neither the bytes the
- * site sent, nor who wrote the text, nor that the text is true.
+ * found this text, with each run of white space read as one space, in the
+ * view a read showed the agent, which the harness may have shortened, where
+ * every frame of the page was on `site`; the page's address, by digest; when
+ * the harness recorded that read; and, where `secure` is set, that the page
+ * loaded over https with a certificate the engine accepted with no
+ * exception. Every field is that of the read the text was found in, from the
+ * harness's record, never from a model. It claims neither the bytes the site
+ * sent, nor the text of the whole page, nor who wrote the text, nor that it
+ * is true, nor that the site is an authority on it. It is bound to the whole
+ * text by `viewDigest`, so a value that repeats part of the passage does not
+ * carry it.
  */
 export type BrowserObservedPassageAtom = {
   type: typeof BROWSER_OBSERVED_ATOM_TYPE;
