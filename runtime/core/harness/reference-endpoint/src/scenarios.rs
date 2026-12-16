@@ -130,10 +130,14 @@ impl Run {
             "Unexpected terminal state.",
         )?;
         let export = self.session.export()?;
-        require(
-            self.session.breaches().is_empty(),
-            "Control message or export failed schema validation.",
-        )?;
+        let breaches = self.session.breaches();
+        if !breaches.is_empty() {
+            return Err(format!(
+                "Control message or export failed schema validation: {}",
+                breaches.join("; ")
+            )
+            .into());
+        }
         self.session.stop();
         require(
             self.gateway.problems().is_empty() && self.gateway.steps_left() == 0,

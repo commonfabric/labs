@@ -68,8 +68,9 @@ fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     // The kit launches a separate harness process for each session and
     // restart. Ship its entry point in the same executable as the driver.
-    if matches!(args.first().map(String::as_str), Some("serve" | "describe"))
-        && args.get(1).is_some_and(|arg| arg == "--home")
+    if (matches!(args.first().map(String::as_str), Some("serve" | "describe"))
+        && args.get(1).is_some_and(|arg| arg == "--home"))
+        || args.first().map(String::as_str) == Some("audit")
     {
         return harness_binary::commands::main(std::env::args_os().skip(1));
     }
