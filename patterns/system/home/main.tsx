@@ -261,7 +261,9 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                     <h2 style="margin:0;font-size:19px">My Spaces</h2>
                     {activeOffers.map((item) => (
                       <p>
-                        Invitation · {item.note} · {item.did}
+                        Invitation · {item.title} · {item.note} · from{" "}
+                        {item.fromName}{" "}
+                        <cf-principal value={item.fromPrincipal} />
                       </p>
                     ))}
                     {state.spaces.length === 0 && (

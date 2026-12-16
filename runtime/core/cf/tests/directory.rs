@@ -334,7 +334,7 @@ fn install_home(mode: &str) {
     // Replaying an upgrade needs the old NoteCard and its replacement.
     if mode == "in-process" {
         let directory = patterns.join("system/home");
-        for file in ["main.tsx", "model.ts"] {
+        for file in ["main.tsx", "model.ts", "inbox.ts"] {
             fs::copy(directory.join(file), s.dir.path().join(file)).unwrap();
         }
         let cards = fs::read_to_string(directory.join("cards.tsx")).unwrap();

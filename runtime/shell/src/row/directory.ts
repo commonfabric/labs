@@ -177,7 +177,7 @@ export function personalDirectory(port: DirectoryPort) {
         delivery: field(row, 0, "ref"),
         did: field(row, 1, "text"),
         fromName: field(row, 2, "text"),
-        fromPrincipal: field(row, 3, "text"),
+        // Field 3, `fromPrincipal`, is stored as opaque principal bytes.
         id: field(row, 4, "text"),
         instance: field(row, 5, "text"),
         invitationId: field(row, 6, "text"),

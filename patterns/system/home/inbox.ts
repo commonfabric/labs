@@ -56,9 +56,28 @@ export interface InboxState {
 export const OFFERS_PER_SENDER = 3;
 
 /**
- * Whether the owner's inbox lists `row`: its sender is not blocked, it is
- * not chosen, no newer offer of the sender has its `id`, and fewer than
- * `OFFERS_PER_SENDER` newer open offers of the sender are listed before it.
+ * Whether `row` is open, its sender is not blocked, and no later offer of
+ * the same sender and `id` replaces it. Later means later in `offers`, which
+ * holds offers in the order they committed; `receivedAt` has a resolution of
+ * one second (LANG-33), so it cannot order two offers.
+ */
+function latest(
+  row: Offer,
+  offers: readonly Offer[],
+  choices: readonly { delivery: Offer }[],
+  blocked: readonly Blocked[],
+): boolean {
+  return !blocked.some((b) => b.who === row.fromPrincipal) &&
+    !choices.some((c) => c.delivery === row) &&
+    !offers.some((o) =>
+      o.fromPrincipal === row.fromPrincipal && o.id === row.id &&
+      offers.indexOf(o) > offers.indexOf(row)
+    );
+}
+
+/**
+ * Whether the owner's inbox lists `row`: it is latest, and its sender has
+ * fewer than `OFFERS_PER_SENDER` later offers that are latest too.
  */
 export function listed(
   row: Offer,
@@ -66,15 +85,11 @@ export function listed(
   choices: readonly { delivery: Offer }[],
   blocked: readonly Blocked[],
 ): boolean {
-  const open = (o: Offer) => !choices.some((c) => c.delivery === o);
-  return !blocked.some((b) => b.who === row.fromPrincipal) && open(row) &&
-    !offers.some((o) =>
-      o.fromPrincipal === row.fromPrincipal && o.id === row.id &&
-      o.receivedAt > row.receivedAt
-    ) &&
+  return latest(row, offers, choices, blocked) &&
     offers.filter((o) =>
-        o !== row && o.fromPrincipal === row.fromPrincipal &&
-        o.id !== row.id && o.receivedAt >= row.receivedAt && open(o)
+        o.fromPrincipal === row.fromPrincipal &&
+        offers.indexOf(o) > offers.indexOf(row) &&
+        latest(o, offers, choices, blocked)
       ).length < OFFERS_PER_SENDER;
 }
 

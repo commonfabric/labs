@@ -349,3 +349,113 @@ export const pruned =
       owner.sees(inbox.listed, []),
     ];
   });
+
+/** Offers in one second are ordered by when they committed, not by time. */
+export const sameSecond =
+  test("orders offers sent in the same second by their commits", (t) => {
+    const owner = t.owner("Owner");
+    const sender = t.sender("Sender");
+    const inbox = InboxFixture({ owner });
+    return [
+      sender.sends(inbox.offer, {
+        did: "did:key:a",
+        fromName: "Sender",
+        id: "a",
+        instance: "root",
+        invitationId: "",
+        note: "",
+        title: "Garden",
+      }),
+      sender.sends(inbox.offer, {
+        did: "did:key:a",
+        fromName: "Sender",
+        id: "a",
+        instance: "root",
+        invitationId: "",
+        note: "",
+        title: "Garden club",
+      }),
+      owner.sees(inbox.listed, [{ title: "Garden club" }]),
+      sender.sends(inbox.offer, {
+        did: "did:key:b",
+        fromName: "Sender",
+        id: "2",
+        instance: "root",
+        invitationId: "",
+        note: "",
+        title: "Two",
+      }),
+      sender.sends(inbox.offer, {
+        did: "did:key:c",
+        fromName: "Sender",
+        id: "3",
+        instance: "root",
+        invitationId: "",
+        note: "",
+        title: "Three",
+      }),
+      sender.sends(inbox.offer, {
+        did: "did:key:d",
+        fromName: "Sender",
+        id: "4",
+        instance: "root",
+        invitationId: "",
+        note: "",
+        title: "Four",
+      }),
+      owner.sees(inbox.listed, [
+        { title: "Two" },
+        { title: "Three" },
+        { title: "Four" },
+      ]),
+    ];
+  });
+
+/** A replaced offer does not count toward its sender's cap. */
+export const replacedUncounted =
+  test("lists an older offer beside three versions of a newer one", (t) => {
+    const owner = t.owner("Owner");
+    const sender = t.sender("Sender");
+    const inbox = InboxFixture({ owner });
+    return [
+      sender.sends(inbox.offer, {
+        did: "did:key:a",
+        fromName: "Sender",
+        id: "a",
+        instance: "root",
+        invitationId: "",
+        note: "",
+        title: "A",
+      }),
+      sender.sends(inbox.offer, {
+        did: "did:key:b",
+        fromName: "Sender",
+        id: "b",
+        instance: "root",
+        invitationId: "",
+        note: "",
+        title: "B1",
+      }),
+      sender.sends(inbox.offer, {
+        did: "did:key:b",
+        fromName: "Sender",
+        id: "b",
+        instance: "root",
+        invitationId: "",
+        note: "",
+        title: "B2",
+      }),
+      sender.sends(inbox.offer, {
+        did: "did:key:b",
+        fromName: "Sender",
+        id: "b",
+        instance: "root",
+        invitationId: "",
+        note: "",
+        title: "B3",
+      }),
+      owner.sees(inbox.listed, [{ title: "A" }, { title: "B3" }]),
+      owner.sends(inbox.pruneOffers, undefined),
+      owner.sees(inbox.listed, [{ title: "A" }, { title: "B3" }]),
+    ];
+  });
