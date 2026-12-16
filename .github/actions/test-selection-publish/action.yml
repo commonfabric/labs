@@ -62,7 +62,7 @@ runs:
         MEMINFO: /proc/meminfo
       run: |
         set -euo pipefail
-        args=()
+        args=(publish --dry-run --out selection)
         if [ "${PUBLISH_BOOTSTRAP:-}" = "true" ]; then
           args+=(--bootstrap)
         fi
@@ -101,8 +101,7 @@ runs:
           --v8-flags=--max-old-space-size="$heap" --allow-read --allow-env \
           --allow-net=storage.googleapis.com --allow-write \
           --allow-run="git${TOPOLOGY_PROGRAMS:+,$TOPOLOGY_PROGRAMS}" \
-          "$DISPATCHER" publish --dry-run --out selection \
-          "${args[@]}" 2>&1 | tee -a publish.log
+          "$DISPATCHER" "${args[@]}" 2>&1 | tee -a publish.log
 
     - name: 🔑 Authenticate to Google Cloud
       id: auth

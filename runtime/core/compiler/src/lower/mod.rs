@@ -480,6 +480,22 @@ fn build(
             .iter()
             .map(|name| &installed[name])
             .collect::<Vec<_>>();
+        // The browser resolves a child's policy from the parent's evidence
+        // only when the policy ID and definition both match. Include each
+        // child's principal-only floor under its own stable ID.
+        let viewer = schema::viewer_policy();
+        for child in &imports {
+            let verified = child.verified();
+            let policies = &verified.executable().policies;
+            graph
+                .budget
+                .charge(&graph.request.entry, 64 * policies.len())?;
+            for (&id, policy) in policies {
+                if policy == &viewer {
+                    plan.policies.entry(id).or_insert_with(|| viewer.clone());
+                }
+            }
+        }
         for query in plan.queries.values_mut() {
             query.viewer_dependent |= query.inputs.iter().any(|dependency| {
                 let ViewInput::Binding { input } = dependency else {

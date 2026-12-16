@@ -5,7 +5,10 @@ import { constants, crc32, deflateRawSync, gzipSync } from "node:zlib";
 
 import { sha256 } from "@commonfabric/content-hash";
 
-import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
+import {
+  browserCoreCodec,
+  initialChanges,
+} from "../../../core/abi/browser-codec.ts";
 import { readCoreReply } from "../protocol/binary.ts";
 import {
   type Bytes,
@@ -224,9 +227,8 @@ export async function resolveFirst(
   );
   browserCoreCodec.decodeDelivery(readCoreReply(await core.deliver(bytes)), 1n);
   const changes = readCoreReply(await core.tick(Date.now()));
-  const batch = browserCoreCodec.decodeChanges(changes);
   return encodeMessage({
     ...message,
-    changes: batch.deadlineMs === undefined ? changes : changes.slice(0, -8),
+    changes: initialChanges(changes),
   });
 }

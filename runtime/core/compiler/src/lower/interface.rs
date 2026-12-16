@@ -67,7 +67,7 @@ fn contract_path(input: Option<&Ty>, output: &Ty) -> String {
 fn check_contract_field(field: &Field, data_output: bool) -> Result<()> {
     for (name, _) in &field.attributes {
         match name.as_str() {
-            "Default" | "PerSpace" | "PerUser" | "PerSession" => {}
+            "Default" | "PerSpace" | "PerUser" | "PerSession" | "Presence" => {}
             "Confidential" | "RequiresIntegrity" if data_output => {}
             _ => {
                 return Err(Error::error(

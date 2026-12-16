@@ -485,6 +485,20 @@ describe("listing a member's test files", () => {
     expect(files).toEqual(["test/one.test.ts"]);
   });
 
+  it("leaves browser tests to the browser runner when Deno excludes them", async () => {
+    const dir = await member({
+      test: { exclude: ["**/*.browser.test.ts"] },
+    }, ["test/one.test.ts", "test/two.browser.test.ts"]);
+    expect(await memberTestFiles(dir, parseTestTask("deno test .")!))
+      .toEqual(["test/one.test.ts"]);
+    expect(
+      await memberTestFiles(dir, {
+        paths: ["**/*.browser.test.ts"],
+        ignores: [],
+      }, "browser"),
+    ).toEqual(["test/two.browser.test.ts"]);
+  });
+
   it("keeps a file the task names outright, whatever it is called", async () => {
     // The naming rule is how Deno decides what to run when it discovers
     // files for itself. A path somebody wrote down is one the task runs.

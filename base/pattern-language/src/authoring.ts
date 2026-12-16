@@ -6,6 +6,7 @@ import type { Integrity } from "@commonfabric/api/cfc-authoring";
 import {
   checkPlainEvalIntegrity,
   readPlainMembers,
+  readPlainPresence,
   readPlainPrincipal,
   readPlainRole,
 } from "./plain-eval.ts";
@@ -50,6 +51,22 @@ export type PerUser<T extends NonNullValue> = Scope<T, "user">;
 
 /** A field whose value belongs to a single session. */
 export type PerSession<T extends NonNullValue> = Scope<T, "session">;
+
+/** A session's ephemeral publication, cleared by assigning `undefined`. */
+export type Presence<T extends NonNullValue> = Scope<T, "presence"> | undefined;
+
+/** All current entries of this field, including the viewer's own tab. */
+export function present<T extends NonNullValue>(field: Presence<T>): readonly {
+  readonly principal: Principal;
+  readonly own: boolean;
+  readonly value: Exclude<T, undefined>;
+}[] {
+  return readPlainPresence(field) as readonly {
+    principal: Principal;
+    own: boolean;
+    value: Exclude<T, undefined>;
+  }[];
+}
 
 /** A field whose value starts at `Value`. */
 export type Default<

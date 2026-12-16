@@ -559,6 +559,7 @@ impl Read<'_, '_> {
                 }
                 Ok(rows)
             }
+            Operator::Present { field } => self.present(field),
             Operator::Scan { relation } => self.scan(
                 *relation,
                 matches!(
@@ -1008,6 +1009,65 @@ impl Read<'_, '_> {
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn present(&mut self, field: &FieldUse) -> Result<Rows, Refusal> {
+        let world = self.evaluator.world;
+        let label = world
+            .field_labels
+            .get(&(field.relation, field.field))
+            .ok_or(Refusal::Refused)?;
+        self.observe(label)?;
+        let mut rows = Vec::new();
+        let viewer = self
+            .evaluator
+            .session
+            .parameter(&ParameterSource::Viewer, self.labels);
+        let mut entry = |number: u64, principal: Text, value: &Datum| -> Result<(), Refusal> {
+            self.charge(1)?;
+            let mut bytes = [0; 32];
+            bytes[24..].copy_from_slice(&number.to_be_bytes());
+            let id = Id::from_bytes(bytes);
+            let fields = [
+                (0, Datum::new(Value::Bool(number == 0), label.clone())),
+                (1, Datum::new(Value::Principal(principal), label.clone())),
+                (2, value.clone()),
+            ]
+            .into();
+            self.push_row(
+                &mut rows,
+                OutputRow {
+                    id,
+                    record: Datum::new(Value::Record(fields), label.clone()),
+                    order: Rc::new(QueryOrder::Scan {
+                        occurrence: None,
+                        id,
+                    }),
+                },
+            )
+        };
+        if let Some((_, row)) = world
+            .rows
+            .range(RowKey::start(field.relation)..)
+            .next()
+            .filter(|(k, _)| k.relation == field.relation)
+            && let Some(value) = row.fields.get(&field.field)
+            && !matches!(*value.value, Value::Undefined)
+            && let Some(viewer) = viewer
+            && let Value::Principal(principal) = &*viewer.value
+        {
+            let inner = match &*value.value {
+                Value::Some(v) => v,
+                _ => value,
+            };
+            entry(0, principal.clone(), inner)?;
+        }
+        if let Some(remote) = world.presence.get(field) {
+            for (&number, (principal, value)) in remote {
+                entry(number, principal.clone(), value)?;
+            }
+        }
+        Ok(rows)
+    }
+
     fn scan(&mut self, relation: RelationId, references: bool) -> Result<Rows, Refusal> {
         let skip = self.queries.last().is_some_and(|id| {
             self.evaluator.plan().queries[id].row_set_mode == RowSetMode::Skip

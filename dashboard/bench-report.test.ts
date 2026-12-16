@@ -25,6 +25,10 @@ const NAVIGATION =
 const SCALE = "patterns/integration/topic-board-scale.bench.ts";
 const SETUP = "patterns/integration/fabrichat-setup.bench.ts";
 
+const CACHE = "base/collections/src/cache.bench.ts";
+const DEEP_EQUAL = "base/js-values/test/deep-equal.bench.ts";
+const HIT = "LRUCache (linked list) - sequential get (hit)";
+const EQUAL = "deepEqual - 1000-element dense object arrays (equal)";
 const ENGINE = "runtime/memory/test/v2-engine-read.bench.ts";
 const PIECE = "runtime/piece/test/piece-cold-runtime.bench.ts";
 const GET_DEFAULT = "PiecesController.getDefaultPattern(runIt=true, fresh runtime)";
@@ -61,6 +65,8 @@ const report = (benches: Bench[]): string =>
 /** A report carrying everything the tiles read. */
 const completeBenches = (): Bench[] => [
   bench(CALIBRATION_FILE, null, "integer arithmetic"),
+  bench(CACHE, null, HIT),
+  bench(DEEP_EQUAL, "dense-arrays", EQUAL),
   bench(ENGINE, "engine read", "256 docs at head"),
   bench(ENGINE, "engine read", "256 docs on a fork"),
   bench(PIECE, null, GET_DEFAULT),
@@ -172,18 +178,23 @@ describe("bench-report", () => {
   });
 
   describe("KEY_BENCHMARKS", () => {
-    it("requires the engine read and cold runtime series in live reports", () => {
+    it("requires the cache and equality series in live reports", () => {
       expect([...KEY_BENCHMARKS]).toEqual([
-        `${ENGINE} > engine read/256 docs at head`,
-        `${ENGINE} > engine read/256 docs on a fork`,
-        `${PIECE} > ${GET_DEFAULT}`,
-        `${PIECE} > ${ADD}`,
+        `${CACHE} > ${HIT}`,
+        `${DEEP_EQUAL} > dense-arrays/${EQUAL}`,
       ]);
+      const live = completeBenches().filter((b) =>
+        [CACHE, DEEP_EQUAL, CALIBRATION_FILE].some((file) => b.origin.endsWith(file))
+      );
+      expect(benchmarkReportProblem(report(live))).toBeUndefined();
     });
   });
 
   describe("isKeyBenchmark()", () => {
     it("returns `true` for each key benchmark", () => {
+      for (const key of KEY_BENCHMARKS) expect(isKeyBenchmark(key)).toBe(true);
+      expect(isKeyBenchmark(`${ENGINE} > engine read/256 docs at head`)).toBe(true);
+      expect(isKeyBenchmark(`${PIECE} > ${ADD}`)).toBe(true);
       expect(isKeyBenchmark(`${NAVIGATION} > topic board/journey`)).toBe(true);
       expect(isKeyBenchmark(`${SCALE} > topic board scale/100`)).toBe(true);
       expect(isKeyBenchmark(`${SETUP} > fabrichat setup/home cold`))
@@ -221,6 +232,8 @@ describe("bench-report", () => {
       const { metrics } = parseBenchmarkReport(report(completeBenches()));
       expect([...metrics.keys()]).toEqual([
         `${CALIBRATION_FILE} > integer arithmetic`,
+        `${CACHE} > ${HIT}`,
+        `${DEEP_EQUAL} > dense-arrays/${EQUAL}`,
         `${ENGINE} > engine read/256 docs at head`,
         `${ENGINE} > engine read/256 docs on a fork`,
         `${PIECE} > ${GET_DEFAULT}`,
@@ -307,23 +320,23 @@ describe("bench-report", () => {
 
     it("returns the key benchmark a renamed group took out of the report", () => {
       const benches = completeBenches().map((b) =>
-        b.name === "256 docs at head" ? { ...b, group: "read" } : b
+        b.name === EQUAL ? { ...b, group: "read" } : b
       );
       expect(benchmarkReportProblem(report(benches)))
-        .toContain(`no "${ENGINE} > engine read/256 docs at head"`);
+        .toContain(`no "${DEEP_EQUAL} > dense-arrays/${EQUAL}"`);
     });
 
     it("returns the key benchmark a moved file took out of the report", () => {
       const benches = completeBenches().map((b) =>
-        b.name === "256 docs on a fork"
+        b.name === HIT
           ? {
             ...b,
-            origin: b.origin.replace(ENGINE, "runtime/x/scale.bench.ts"),
+            origin: b.origin.replace(CACHE, "runtime/x/scale.bench.ts"),
           }
           : b
       );
       expect(benchmarkReportProblem(report(benches)))
-        .toContain(`no "${ENGINE} > engine read/256 docs on a fork"`);
+        .toContain(`no "${CACHE} > ${HIT}"`);
     });
 
     it("returns every key benchmark when none is in the report", () => {
@@ -341,10 +354,10 @@ describe("bench-report", () => {
       // benchmark that threw is a key benchmark that is not there.
 
       const benches = completeBenches().map((b) =>
-        b.name === "256 docs on a fork" ? threw(b) : b
+        b.name === HIT ? threw(b) : b
       );
       expect(benchmarkReportProblem(report(benches)))
-        .toContain(`no "${ENGINE} > engine read/256 docs on a fork"`);
+        .toContain(`no "${CACHE} > ${HIT}"`);
     });
   });
 });

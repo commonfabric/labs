@@ -306,7 +306,8 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
                         pending.push(source.from.row_type);
                     }
                 }
-                Operator::Scan { .. }
+                Operator::Present { .. }
+                | Operator::Scan { .. }
                 | Operator::Input { .. }
                 | Operator::PointRead { .. }
                 | Operator::CollectionPointRead { .. } => {}

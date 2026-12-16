@@ -86,6 +86,7 @@ fn corresponding(
 
     compare! {
         Scan { relation },
+        Present { field },
         Input { input, arguments },
         Lookup { from: edge, field },
         Filter { from: edge, predicate },
@@ -213,6 +214,7 @@ impl Schema<'_> {
                 self.view_input(input)?;
             }
             if let Some(kept) = view.kept {
+                self.durable_query(view.query)?;
                 require(self.relation(kept)?.row_type == view.row_type, ViewType)?;
             }
             if let Some(template) = view.template {
@@ -903,6 +905,34 @@ impl QueryCheck<'_, '_> {
         let out = node.row_type;
         let equal = |actual| require(actual == out, QueryOperatorType);
         match &node.operator {
+            Operator::Present { field } => {
+                let def = s
+                    .relation(field.relation)?
+                    .fields
+                    .get(&field.field)
+                    .ok_or(QueryOperatorType)?;
+                let TypeDef::Record { fields } = s.ty(out)? else {
+                    return Err(QueryOperatorType);
+                };
+                require(
+                    def.storage == StorageClass::Presence
+                        && fields.len() == 3
+                        && fields
+                            .get(&0)
+                            .is_some_and(|t| matches!(s.ty(t.ty), Ok(TypeDef::Bool)))
+                        && fields
+                            .get(&1)
+                            .is_some_and(|t| matches!(s.ty(t.ty), Ok(TypeDef::Principal)))
+                        && fields.get(&2).is_some_and(|t| t.ty == def.ty.ty)
+                        && fields
+                            .values()
+                            .all(|t| !t.optional && t.requires_integrity.is_none()),
+                    QueryOperatorType,
+                )?;
+                self.input(ViewInput::Relation {
+                    relation: field.relation,
+                })?;
+            }
             Operator::Scan { relation } | Operator::PointRead { relation, .. } => {
                 let rel = s.relation(*relation)?;
                 if !matches!((&node.operator,s.ty(out)?, &rel.source),(Operator::Scan{..},TypeDef::Reference{kind:RefKind::RowRef{row_type}},RelationSource::Stored) if *row_type==rel.row_type)

@@ -292,15 +292,12 @@ leaves out; read it when one fails, or before adding a check exemption.
 - `check-completion-slots` — a `cf` option or positional nobody decided about
   completing
 - `check-command-docs` — a public `cf` command missing help or a manual entry
-- `check-local-program` — a program built from local files without
-  `resolveLocalProgram`
-- `check-baselines-append-only` — a pattern baseline deleted rather than added
-  to
-- `check-cause-assignments` — a compiler change that renumbers an unchanged
-  pattern's anonymous cells
+- `check-test-topology` — test surfaces the lanes fail to account for
+- `check-action-pins` — action revisions that disagree with their release tags
+- `check-host-boundary` — application logic inside compiled row hosts
+- `check-ruling-markers` — invalid compiled row ruling markers
 - `check-test-aliases` — a test-identity alias line edited, removed, duplicated,
   or cyclic
-- `check-pattern-tiers` — a legacy or fixture pattern without its marker
 - `check-iframe-bundles` — an iframe pattern's committed `guest.js` that differs
   from what its guest source builds; `deno task bundle-iframe-guests` rebuilds
   them

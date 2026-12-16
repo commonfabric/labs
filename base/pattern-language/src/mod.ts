@@ -25,6 +25,7 @@ export type AdmitsSender<T> = T;
 /** Requires the acting principal to own the space when sending this event. */
 export type RequiresOwner<T> = T;
 
+export type { Profile } from "../guest/contract.ts";
 export * from "./authoring.ts";
 export type { JSX } from "./jsx-runtime.ts";
 export {

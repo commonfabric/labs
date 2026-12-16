@@ -91,6 +91,16 @@ impl<'a> Checker<'a, '_> {
             } else {
                 c.expr(expr, None)?
             };
+            if let Expression::StaticMemberExpression(member) = expr
+                && c.expr(&member.object, None)?
+                    .fields()
+                    .and_then(|fs| fs.get(member.property.name.as_str()))
+                    .is_some_and(|field| {
+                        field.attributes.iter().any(|(name, _)| name == "Presence")
+                    })
+            {
+                return Ok(1);
+            }
             if attribute == "oncf-files" && !matches!(ty.present(), T::Undefined) {
                 let file = T::record([("file", T::Blob), ("name", T::String)]);
                 let expected = T::record([("files", file.array())]);
@@ -226,7 +236,13 @@ impl<'a> Checker<'a, '_> {
                 props.insert(n.into(), Field::new(T::String.optional()));
             }
             props.insert("aria-pressed".into(), Field::new(T::Bool.optional()));
-            for n in ["onClick", "onInput", "onSubmit", "onChange"] {
+            for n in [
+                "onClick",
+                "onPointerMove",
+                "onInput",
+                "onSubmit",
+                "onChange",
+            ] {
                 special.insert(n, "event");
             }
             if matches!(tag, "input" | "button" | "textarea" | "select" | "option") {
@@ -253,6 +269,11 @@ impl<'a> Checker<'a, '_> {
             }
             if tag == "cf-code-editor" {
                 props.insert("$value".into(), Field::new(T::Text.optional()));
+                let profile = T::record([("displayName", T::String), ("principal", T::Principal)]);
+                props.insert(
+                    "profiles".into(),
+                    Field::new(T::Array(profile.into(), Mode::Readonly).optional()),
+                );
                 let range = T::record([("from", T::Number), ("to", T::Number)]);
                 let highlight = T::record([("active", T::Bool), ("range", range)]);
                 props.insert(

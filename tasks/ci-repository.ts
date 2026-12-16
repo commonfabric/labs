@@ -37,6 +37,7 @@ import { DENO_TEST_FILE } from "./test-topology/deno-task.ts";
 import {
   coverageMembers,
   EXCLUDED_FROM_COVERAGE_GATE,
+  FROZEN_CELL_PACKAGES,
 } from "./test-topology/unit.ts";
 import {
   getPackageName,
@@ -162,12 +163,14 @@ export async function candidateSurfaces(root: string): Promise<string[]> {
 }
 
 /**
- * Paths that look like tests and are not: fixtures a test drives, and
- * programs that only share a test's name. Each says why, and an entry that
- * stops applying fails the drift guard, so the list cannot go stale
- * unnoticed.
+ * Test-shaped files outside the lanes. The drift guard rejects an entry
+ * that matches no candidate or covers a test a suite claims.
  */
 const NOT_A_TEST_SURFACE: ReadonlyArray<{ path: string; reason: string }> = [
+  ...Array.from(FROZEN_CELL_PACKAGES, (member) => ({
+    path: `${member}/`,
+    reason: "frozen Cell tests kept with the harness and porting sources",
+  })),
   {
     path: "patterns-legacy/",
     reason:

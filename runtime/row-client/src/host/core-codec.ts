@@ -1,5 +1,6 @@
 /** The render and gesture data that crosses the browser core ABI. */
 
+import type { PresentMessage } from "../protocol/presence.ts";
 import type { Bytes, EventMessage } from "../protocol/mod.ts";
 import type {
   Change,
@@ -15,10 +16,18 @@ export interface TemplateRegistration {
   readonly constants: ReadonlyMap<number, unknown>;
 }
 
+/** An absent label keeps a room subscribed without publishing or clearing. */
+export type RoomSnapshot =
+  | PresentMessage
+  | Pick<PresentMessage, "kind" | "room" | "subId">;
+
 /** A core-produced batch of template registrations and DOM commands. */
 export interface RenderBatch {
   /** Next stored row deadline, in host clock milliseconds. */
   readonly deadlineMs?: number;
+
+  /** Complete membership across subscriptions when the core includes it. */
+  readonly publications?: readonly RoomSnapshot[];
 
   readonly templates?: readonly TemplateRegistration[];
   readonly changes: readonly Change[];

@@ -89,7 +89,11 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               });
             });
           });
-          expect((await page.goto(link.href))?.status()).toBe(200);
+          const shell = await page.goto(link.href);
+          expect(shell?.status()).toBe(200);
+          expect(shell?.headers()["content-security-policy"]).toBe(
+            "frame-src 'none'",
+          );
           expect(
             await page.evaluate(
               () => [

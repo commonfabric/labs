@@ -897,6 +897,14 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
         },
     )
         .into_response();
+    // The embedding document controls where a guest can navigate its own
+    // frame. Inline srcdoc guests need no URL on the frame source list.
+    if asset.media.starts_with("text/html") {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            "frame-src 'none'".parse().unwrap(),
+        );
+    }
     if gzip {
         response
             .headers_mut()
@@ -1005,7 +1013,7 @@ pub(crate) struct HttpState {
     builds: Mutex<Arc<Builds>>,
     peers: Mutex<BTreeMap<[u8; 32], std::sync::Weak<crate::directory::Peer>>>,
     lookups: LookupPool,
-    directory: crate::directory::Directory,
+    pub(crate) directory: crate::directory::Directory,
     compiler: Arc<CompilePool>,
     compile_slots: Arc<Semaphore>,
     compile_frame: usize,
@@ -1096,6 +1104,15 @@ pub async fn serve(
         .route("/ws", get(websocket))
         .route("/api/upload", axum::routing::post(upload))
         .route("/api/fetch", axum::routing::post(fetch_file))
+        .route(
+            "/spaces/{space}/plans/{hash}/files/{*specifier}",
+            get(crate::files::get),
+        )
+        .route(
+            "/spaces/{space}/plans/{hash}/files/",
+            get(crate::files::get),
+        )
+        .route("/spaces/{space}/plans/{hash}/files", get(crate::files::get))
         .route("/spaces/{space}/api/bootstrap", get(bootstrap))
         .route("/health", get(socket::alive))
         .route("/.well-known/cf-server", get(description))
@@ -1371,12 +1388,6 @@ type WebSocket = RawSocket;
 fn supports_delivery(core: &CoreSupport, bytes: &[u8]) -> bool {
     use crate::protocol::ServerMessage;
     use commonfabric_core_ir::plan::decode_hashed_executable;
-    fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
-        let (field, rest) = bytes.split_first_chunk::<N>()?;
-        *bytes = rest;
-        Some(*field)
-    }
-
     // A frame begins with its sequence and plan blob. Avoid decoding row
     // payloads on the steady-state path with an empty dictionary.
     if bytes.get(5) == Some(&5)
@@ -1392,10 +1403,29 @@ fn supports_delivery(core: &CoreSupport, bytes: &[u8]) -> bool {
         Ok(ServerMessage::Frame(frame)) => frame.dictionaries.plans,
         _ => return false,
     };
-    if plans.is_empty() {
+    check_plans(&plans, |hash, payload| {
+        decode_hashed_executable(payload).is_ok_and(|(plan, actual)| {
+            actual == hash
+                && core.formats.contains(&plan.header.format_version)
+                && core.profiles.contains(&plan.header.execution_profile.0)
+        })
+    })
+}
+
+/// Visits each plan in a delivery dictionary, rejecting malformed tables.
+pub(crate) fn check_plans(
+    mut table: &[u8],
+    mut check: impl FnMut(PlanHash, &[u8]) -> bool,
+) -> bool {
+    fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+        let (field, rest) = bytes.split_first_chunk::<N>()?;
+        *bytes = rest;
+        Some(*field)
+    }
+
+    if table.is_empty() {
         return true;
     }
-    let mut table = plans.as_slice();
     let Some(count) = take(&mut table) else {
         return false;
     };
@@ -1406,13 +1436,7 @@ fn supports_delivery(core: &CoreSupport, bytes: &[u8]) -> bool {
         let Some((payload, rest)) = table.split_at_checked(u32::from_le_bytes(len) as usize) else {
             return false;
         };
-        let Ok((plan, actual)) = decode_hashed_executable(payload) else {
-            return false;
-        };
-        if actual.0 != hash
-            || !core.formats.contains(&plan.header.format_version)
-            || !core.profiles.contains(&plan.header.execution_profile.0)
-        {
+        if !check(PlanHash(hash), payload) {
             return false;
         }
         table = rest;
@@ -1431,7 +1455,10 @@ async fn websocket(
     socket::upgrade(state, headers, upgrade)
 }
 
-fn session_peer(state: &HttpState, headers: &HeaderMap) -> Option<Arc<crate::directory::Peer>> {
+pub(crate) fn session_peer(
+    state: &HttpState,
+    headers: &HeaderMap,
+) -> Option<Arc<crate::directory::Peer>> {
     let token = crate::auth::decode_hex(
         headers
             .get(header::AUTHORIZATION)?

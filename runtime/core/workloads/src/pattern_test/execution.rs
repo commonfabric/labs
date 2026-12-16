@@ -378,7 +378,7 @@ impl Runner<'_> {
             let Some(def) = plan.relations.get(&relation) else {
                 continue;
             };
-            if path != &format!("{root}/{:?}", def.scope) {
+            if path != &format!("{root}/{}", def.scope_name()) {
                 continue;
             }
             let part = partition(def.scope, partition_id);
