@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::{
     clock::{self, Wait, WaitedOn},
-    http::{Address, Bind, Body, Handler, Peer, Reply, Request, Response, Server},
+    http::{Address, Bind, Body, Delayed, Handler, Peer, Reply, Request, Response, Server},
     names::NameTable,
     wire::{Item, ModelReply, RequestView, WireFormat, read_request, write_reply},
 };
@@ -562,13 +562,23 @@ impl Gateway {
     /// Starts a gateway on a loopback address that serves `script`, writing
     /// and reading tool names through `names`.
     pub fn start(script: Script, names: NameTable) -> io::Result<Self> {
+        Self::start_delayed(script, names, Duration::ZERO)
+    }
+
+    /// Starts a gateway as [`Self::start`] does, whose every reply is held
+    /// for `delay`.
+    pub fn start_delayed(script: Script, names: NameTable, delay: Duration) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             script,
             names,
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
         });
-        let server = Server::start(Bind::Loopback, shared.clone())?;
+        let delayed = Delayed {
+            handler: shared.clone(),
+            delay,
+        };
+        let server = Server::start(Bind::Loopback, Arc::new(delayed))?;
         Ok(Self { server, shared })
     }
 

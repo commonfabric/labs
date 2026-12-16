@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::clock::{self, Wait, WaitedOn};
-use crate::http::{Address, Bind, Handler, Peer, Reply, Request, Response, Server};
+use crate::http::{Address, Bind, Delayed, Handler, Peer, Reply, Request, Response, Server};
 
 /// How long `GET /calls/{id}` waits for a pending call before it returns
 /// the pending outcome again.
@@ -462,12 +462,22 @@ impl Drop for Endpoint {
 impl Endpoint {
     /// Starts an endpoint at `bind` that serves `script`.
     pub fn start(script: EndpointScript, bind: Bind) -> io::Result<Self> {
+        Self::start_delayed(script, bind, Duration::ZERO)
+    }
+
+    /// Starts an endpoint as [`Self::start`] does, whose every reply is held
+    /// for `delay`.
+    pub fn start_delayed(script: EndpointScript, bind: Bind, delay: Duration) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             script,
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
         });
-        let server = Server::start(bind, shared.clone())?;
+        let delayed = Delayed {
+            handler: shared.clone(),
+            delay,
+        };
+        let server = Server::start(bind, Arc::new(delayed))?;
         Ok(Self { server, shared })
     }
 

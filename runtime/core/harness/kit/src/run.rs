@@ -136,6 +136,9 @@ pub struct Options {
     /// command is the wrapper ([`clock::wrap`]). Each command it records is
     /// a wait of the run (HTEST-1).
     pub runsc_record: Option<PathBuf>,
+    /// For how long the gateway and each endpoint hold every reply
+    /// (T-HTEST-1).
+    pub delay: Duration,
 }
 
 /// What the store of a process that ended held, read from an export of the
@@ -577,14 +580,14 @@ pub fn run_world_with(
             }
         }
     }
-    let gateway =
-        Gateway::start(script, driver.names()).map_err(|error| failed("the gateway", error))?;
+    let gateway = Gateway::start_delayed(script, driver.names(), options.delay)
+        .map_err(|error| failed("the gateway", error))?;
 
     let mut profile = scenario.profile.clone();
     let mut profiles = scenario.profiles.clone();
     let mut endpoints = Vec::new();
     for script in &scenario.fixtures.endpoints {
-        let endpoint = Endpoint::start(script.clone(), Bind::Loopback)
+        let endpoint = Endpoint::start_delayed(script.clone(), Bind::Loopback, options.delay)
             .map_err(|error| failed("a tool endpoint", error))?;
         let Address::Loopback(address) = endpoint.address() else {
             unreachable!("the endpoint was bound to a loopback address");

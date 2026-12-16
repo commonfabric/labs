@@ -277,6 +277,8 @@ pub struct Service {
     tasks: Mutex<JoinSet<()>>,
     /// Why the process has to end, once the store has failed.
     failed: watch::Sender<Option<String>>,
+    #[cfg(feature = "faults")]
+    injected: Injected,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -342,6 +344,8 @@ impl Service {
             sessions: Mutex::new(HashMap::new()),
             tasks: Mutex::new(JoinSet::new()),
             failed: watch::channel(None).0,
+            #[cfg(feature = "faults")]
+            injected: *injected,
         }))
     }
 
@@ -1054,6 +1058,10 @@ impl Service {
         self.used(session, &slot);
         self.opened(session).await?;
         let (turn, run) = self.in_flight(session)?;
+        #[cfg(feature = "faults")]
+        if self.injected.process_left {
+            let _ = std::process::Command::new("sleep").arg("600").spawn();
+        }
         self.harness.cancel(session).await.map_err(refusal)?;
         self.take_up(session, &slot);
         Ok(TurnResult { turn, run })
