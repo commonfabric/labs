@@ -86,7 +86,12 @@ impl Engine {
     }
 }
 
-pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool {
+pub(super) fn handles(
+    live: &Live,
+    peer: &Peer,
+    message: &ClientMessage,
+    policy: &CreationPolicy,
+) -> bool {
     let directory = |sub| {
         live.subscribers
             .get(&peer.id)
@@ -107,9 +112,11 @@ pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool
     } && id != &live.instance
         && let Ok(instance) = id.as_slice().try_into()
         && let Some(plan) = live.instance_plan(peer, instance, None)
-        // File admission and release share the directory's authenticated
-        // turn and subscription image, including on a configured root.
-        && (plan.plan.types.iter().any(|ty| matches!(ty, commonfabric_core_ir::plan::TypeDef::Blob))
+        // A reviewed write needs the directory mount from the subscription,
+        // including when the instance is the configured root.
+        && (!plan.plan.interface.reviewed_writers.is_empty()
+        || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
+        || plan.plan.types.iter().any(|ty| matches!(ty, commonfabric_core_ir::plan::TypeDef::Blob))
         || plan.plan.reads_membership()
         || plan.plan.templates.values().any(|t| proposes_space_act(&t.root))
         || install::configured(live.core.store(), plan.plan.header.lineage)

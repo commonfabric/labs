@@ -795,9 +795,9 @@ impl Shared {
         if peer.engine
             && branch.is_none()
             && let Request::View(message, options) = &request
-            && !matches!(message,ClientMessage::Event(m) if access==Role::Sender || m.evidence.is_some() || self.policy.reviewed_actions.iter().any(|a|a.verb==m.handler))
+            && !matches!(message, ClientMessage::Event(m) if access == Role::Sender || m.evidence.is_some())
             && !matches!(message, ClientMessage::Event(m) if self.system_event(live,peer,m))
-            && super::engine::handles(live, peer, message)
+            && super::engine::handles(live, peer, message, &self.policy)
         {
             if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
                 peer.refuse(&request);

@@ -29,7 +29,7 @@ mod types;
 pub use bundle::{SourceBundle, WireError};
 pub use frontend::{
     Analysis, AuthoringReference, ExchangeAnalysis, ModuleAnalysis, PolicyManifest,
-    PolicyReference, collect_modules,
+    PolicyReference, collect_modules, collect_test_modules,
 };
 pub use isolated::{SubprocessCompiler, compile_isolated};
 pub use limits::{Limits, MAX_MODULE_BYTES};
