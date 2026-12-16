@@ -421,8 +421,8 @@ through DOM constructors. Raw HTML remains text. The display wrappers
 `cf-theme`, `cf-screen`, `cf-card`, `cf-badge`, `cf-avatar`, `cf-profile-badge`,
 `cf-text` and `cf-heading` provide default styling and slots, and `cf-separator`
 draws a styled divider. `cf-chip` sends `cf-click` and `cf-remove` without data,
-and `cf-list-item` sends its `label` with `cf-click` and its `expanded` state
-with `cf-expand`. The renderer's vocabulary is independent of the elements
+and `cf-list-item` sends its `label` property with `cf-click` and its `expanded`
+state with `cf-expand`. The renderer's vocabulary is independent of the elements
 accepted by each compiler.
 
 A trusted sink checks the policy on a `TrustedValue` before writing its string
