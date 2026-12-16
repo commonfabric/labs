@@ -461,12 +461,13 @@ impl Handler for Shared {
             .filter(|place| state.recorded[unstored[*place]].body == state.recorded[index].body)
             .collect();
         // Several are alike where each but the last failed and was sent
-        // again. Where one of those was answered, it was canceled, and which
+        // again, as one whose response held nothing is (AGENT-17). Where one of those was answered, it was canceled, and which
         // of them the harness sends again cannot be told.
         let answered = |place: &usize| {
             state.recorded[unstored[*place]].step.is_some_and(|step| {
                 matches!(&self.script.steps[step].respond,
-                    Respond::Message(reply) if reply.text.is_some() || !reply.calls.is_empty())
+                    Respond::Message(reply) if !reply.calls.is_empty()
+                        || reply.text.as_deref().is_some_and(|text| !text.trim().is_empty()))
             })
         };
         if alike
@@ -1169,6 +1170,19 @@ mod tests {
         gateway.resumed(0);
         assert_eq!(post(&gateway, "/v1/responses", &body).status, 400);
         assert!(gateway.problems()[0].contains("may be the one it repeats"));
+    }
+
+    #[test]
+    fn htest_15_a_blank_response_is_one_whose_request_is_sent_again() {
+        let steps = vec![message(""), message("  "), message("Hello.")];
+        let gateway = gateway(WireFormat::Responses, steps);
+        let body = json!({ "model": "m", "input": "go" });
+        let ask = || post(&gateway, "/v1/responses", &body).status;
+        assert_eq!([ask(), ask()], [200, 200]);
+        gateway.interrupted();
+        gateway.resumed(0);
+        assert_eq!([ask(), ask(), ask()], [200, 200, 200]);
+        assert!(gateway.problems().is_empty());
     }
 
     #[test]
