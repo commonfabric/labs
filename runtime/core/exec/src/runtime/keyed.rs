@@ -82,12 +82,12 @@ pub(super) struct Updates(BTreeMap<(RelationId, SearchIndexId), Delta>);
 struct Delta {
     cursor: usize,
     rows: BTreeMap<Key, BTreeSet<RowKey>>,
-    previous: BTreeMap<RowKey, Key>,
+    previous: BTreeMap<RowKey, (Key, Vec<TimedLabel>)>,
     departures: BTreeMap<Key, usize>,
     changed: BTreeSet<RowKey>,
     moved: bool,
     created: BTreeMap<RowKey, usize>,
-    labels: Vec<TimedLabel>,
+    labels: LabelCounts,
 }
 
 impl Updates {
@@ -104,11 +104,13 @@ impl Updates {
         let delta = self.0.entry((range.relation, range.index)).or_default();
         for (i, entry) in staged.iter().enumerate().skip(delta.cursor) {
             let row = match &entry.change {
-                Change::Create(k, _) => {
+                Change::Create(k, _) if k.relation == range.relation => {
+                    delta.labels.add(&entry.label);
                     delta.created.insert(k.clone(), i);
                     k
                 }
                 Change::MoveAfter(k, _) if k.relation == range.relation => {
+                    delta.labels.add(&entry.label);
                     delta.moved = true;
                     continue;
                 }
@@ -128,23 +130,20 @@ impl Updates {
             {
                 *delta.departures.entry(old).or_default() += 1;
             }
-            if let Some(old) = delta.previous.remove(row) {
+            if let Some((old, labels)) = delta.previous.remove(row) {
                 delta.rows.get_mut(&old).unwrap().remove(row);
+                delta.labels.remove(labels);
             }
             if let Some(Some(value)) = rows.get(row)
                 && let Some(new) = row_key(&range.fields, value)
             {
-                for label in contributors(value, &range.fields) {
-                    if !delta.labels.contains(label) {
-                        delta.labels.push(label.clone());
-                    }
-                }
+                let labels = delta.labels.insert(contributors(value, &range.fields));
                 delta
                     .rows
                     .entry(new.clone())
                     .or_default()
                     .insert(row.clone());
-                delta.previous.insert(row.clone(), new);
+                delta.previous.insert(row.clone(), (new, labels));
             }
         }
         delta.cursor = staged.len();
@@ -162,7 +161,7 @@ impl Updates {
         world: &World,
         overlay: &super::Overlay,
         mut found: Vec<Position>,
-    ) -> (Vec<RowKey>, Vec<TimedLabel>) {
+    ) -> (Vec<RowKey>, Vec<TimedLabel>, bool) {
         let delta = &self.0[&(range.relation, range.index)];
         found.retain(|(_, _, k)| !delta.changed.contains(k));
         let mut appended = vec![];
@@ -200,7 +199,7 @@ impl Updates {
             order.retain(|k| members.contains(k));
             ordered = order;
         }
-        (ordered, delta.labels.clone())
+        (ordered, delta.labels.current(), !delta.previous.is_empty())
     }
 }
 
@@ -212,6 +211,43 @@ fn contributors<'a>(row: &'a Row, fields: &'a [FieldId]) -> impl Iterator<Item =
     )
 }
 
+/// A class contributes until its last row leaves the index. Staged
+/// occurrence edits contribute independently of their row's current key.
+#[derive(Default)]
+struct LabelCounts(Vec<(TimedLabel, usize)>);
+
+impl LabelCounts {
+    fn add(&mut self, label: &TimedLabel) {
+        if let Some((_, n)) = self.0.iter_mut().find(|(v, _)| v == label) {
+            *n += 1;
+        } else {
+            self.0.push((label.clone(), 1));
+        }
+    }
+
+    fn insert<'a>(&mut self, labels: impl Iterator<Item = &'a TimedLabel>) -> Vec<TimedLabel> {
+        let mut added = Vec::new();
+        for label in labels {
+            if !added.contains(label) {
+                self.add(label);
+                added.push(label.clone());
+            }
+        }
+        added
+    }
+
+    fn remove(&mut self, labels: Vec<TimedLabel>) {
+        for label in labels {
+            self.0.iter_mut().find(|(v, _)| *v == label).unwrap().1 -= 1;
+        }
+        self.0.retain(|(_, n)| *n > 0);
+    }
+
+    fn current(&self) -> Vec<TimedLabel> {
+        self.0.iter().map(|(label, _)| label.clone()).collect()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Indexes(BTreeMap<(RelationId, Vec<FieldId>), Index>);
 
@@ -219,7 +255,7 @@ pub(crate) struct Indexes(BTreeMap<(RelationId, Vec<FieldId>), Index>);
 struct Index {
     entries: BTreeMap<Key, BTreeSet<Position>>,
     previous: BTreeMap<RowKey, (Key, Position, Vec<TimedLabel>)>,
-    labels: Vec<(TimedLabel, usize)>,
+    labels: LabelCounts,
     dirty: BTreeSet<RowKey>,
     ready: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -285,15 +321,7 @@ impl Indexes {
                 if entries.is_empty() {
                     index.entries.remove(&old);
                 }
-                for label in labels {
-                    index
-                        .labels
-                        .iter_mut()
-                        .find(|(v, _)| *v == label)
-                        .unwrap()
-                        .1 -= 1;
-                }
-                index.labels.retain(|(_, n)| *n > 0);
+                index.labels.remove(labels);
             }
             if included(&key)
                 && let Some(row) = world.rows.get(&key)
@@ -302,41 +330,6 @@ impl Indexes {
             }
         }
         index
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn prepare(&mut self, world: &World, plan: &ExecutablePlan) {
-        for (&relation, def) in &plan.relations {
-            if def.scope != Scope::PerSpace {
-                continue;
-            }
-            for index in def.indexes.values() {
-                let IndexDef::Ordered { keys } = index else {
-                    continue;
-                };
-                let [prefix @ .., order, id] = keys.as_slice() else {
-                    continue;
-                };
-                if prefix.is_empty()
-                    || order.column != OrderColumn::InputOrder
-                    || id.column != OrderColumn::RowIdentity
-                {
-                    continue;
-                }
-                let fields = prefix
-                    .iter()
-                    .map(|k| match k.column {
-                        OrderColumn::Field { field } if k.direction == Direction::Ascending => {
-                            Some(field)
-                        }
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>();
-                if let Some(fields) = fields {
-                    self.refresh(world, relation, &fields, None);
-                }
-            }
-        }
     }
 
     pub(super) fn lookup(
@@ -357,7 +350,7 @@ impl Indexes {
                 .take(limit)
                 .cloned()
                 .collect(),
-            index.labels.iter().map(|(l, _)| l.clone()).collect(),
+            index.labels.current(),
         )
     }
 }
@@ -373,22 +366,82 @@ impl Index {
             occurrence.map_or(0, |v| v.0),
             key.clone(),
         );
-        let mut labels = vec![];
-        for label in contributors(row, fields).chain(occurrence.map(|v| &v.1)) {
-            if labels.contains(label) {
-                continue;
-            }
-            labels.push(label.clone());
-            if let Some((_, n)) = self.labels.iter_mut().find(|(v, _)| v == label) {
-                *n += 1
-            } else {
-                self.labels.push((label.clone(), 1));
-            }
-        }
+        let labels = self
+            .labels
+            .insert(contributors(row, fields).chain(occurrence.map(|v| &v.1)));
         self.entries
             .entry(value.clone())
             .or_default()
             .insert(position.clone());
         self.previous.insert(key.clone(), (value, position, labels));
     }
+}
+
+#[test]
+fn removing_a_staged_row_releases_its_key_label_but_keeps_the_order_observation() {
+    use super::{Destination, Overlay};
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_kernel::{Atom, Label};
+
+    let mut dictionary = LabelDictionary::new();
+    let public = dictionary.public();
+    let private = dictionary
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let relation = RelationId(1);
+    let field = FieldId(0);
+    let range = KeyRange {
+        relation,
+        index: SearchIndexId(0),
+        fields: vec![field],
+        values: vec![Datum::new(Value::Int(1), public.clone())],
+    };
+    let key = scalar(range.values.iter().map(|v| &v.value)).unwrap();
+    let id = RowKey {
+        relation,
+        id: Id::from_bytes([1; 32]),
+    };
+    let row = Row {
+        existence: public.clone(),
+        fields: [(field, Datum::new(Value::Int(1), private.clone()))].into(),
+    };
+    let stage = |change| Staged {
+        change,
+        label: public.clone(),
+        destination: Destination::Membership(relation),
+        site: InstructionSite {
+            function: FunctionId(0),
+            block_path: vec![],
+            instruction: 0,
+        },
+        bound_verbs: Default::default(),
+        text: None,
+    };
+    let world = World::default();
+    let mut overlay = Overlay::default();
+    let mut updates = Updates::default();
+    let mut seek = |overlay: &Overlay| {
+        updates.advance(
+            &range,
+            &key,
+            &world,
+            &overlay.staged,
+            &overlay.rows,
+            &overlay.fetched,
+        );
+        updates.merge(&range, &key, &world, overlay, vec![])
+    };
+    overlay
+        .staged
+        .push(stage(Change::Create(id.clone(), row.clone())));
+    overlay.rows.insert(id.clone(), Some(row));
+    let (rows, labels, live) = seek(&overlay);
+    assert!(live && labels.contains(&private));
+    assert_eq!(rows.as_slice(), std::slice::from_ref(&id));
+    overlay.staged.push(stage(Change::Remove(id.clone())));
+    overlay.rows.insert(id, None);
+    assert_eq!(seek(&overlay), (vec![], vec![public], false));
 }

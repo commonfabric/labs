@@ -855,3 +855,54 @@ fn t_view_26_first_rows_of_two_readable_classes_out_of_three() {
             .is_none()
     );
 }
+
+#[test]
+fn t_view_26_withheld_groups_spend_the_order_walk_budget() {
+    use commonfabric_core_store::binding::groups::Groups;
+    let (mut store, key, _) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    let grouped = Index::Declared(1);
+    store
+        .write(|writer| {
+            for id in 1..=2000 {
+                let mut row = ordered_row(&indexes, id, id as f64);
+                row.fields.insert(KEY.0, Value::number(id as f64));
+                if id > 2 {
+                    row.visibility.insert(grouped, 1);
+                    row.field_labels.insert(KEY.0, 1);
+                }
+                writer.upsert(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let first = commonfabric_core_exec::eval::indexed::groups::FirstRows {
+        grouped,
+        demand: Default::default(),
+    };
+    let mut reader = store.reader().unwrap();
+    reader.take_work();
+    let rows = reader
+        .read(|s| {
+            first.readable(
+                s,
+                Groups {
+                    relation: key,
+                    owner: &[1; 32],
+                    time: 42,
+                    ordered: Index::Declared(2),
+                    grouped,
+                },
+                &[0],
+                &[0],
+                2,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.iter().map(|r| r.id[7]).collect::<Vec<_>>(), [2, 1]);
+    let work = reader.take_work();
+    assert_eq!(work.combined_builds, 1);
+    assert_eq!(work.rows_decoded, 2);
+    assert!(work.rows_read < 100 && work.read_steps < 5000, "{work:?}");
+}

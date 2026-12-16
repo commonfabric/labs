@@ -493,6 +493,7 @@ impl<'a> Lower<'a, '_> {
         };
         let mut tests = vec![test];
         let mut pairs = vec![];
+        let mut fields = Set::new();
         let mut trace: Trace = [self.influence(
             f,
             source,
@@ -520,14 +521,19 @@ impl<'a> Lower<'a, '_> {
             else {
                 return Ok(None);
             };
+            if !fields.insert(field) {
+                return Ok(None);
+            }
             let mut root = value.get_inner_expression();
             while let Expression::StaticMemberExpression(m) = root {
                 root = m.object.get_inner_expression();
             }
             match root {
-                Expression::Identifier(id)
-                    if self.graph.sources[f.file.as_str()].refs.get(&id.span.start)
-                        != Some(&symbol) => {}
+                Expression::Identifier(_)
+                    if matches!(
+                        self.binding(f, root),
+                        Some(Binding::Local(_) | Binding::Mutable(..))
+                    ) => {}
                 Expression::StringLiteral(_)
                 | Expression::NumericLiteral(_)
                 | Expression::BooleanLiteral(_) => {}
@@ -552,8 +558,20 @@ impl<'a> Lower<'a, '_> {
         // column. Leave those comparisons with the ordinary predicate.
         let mut candidate = f.clone();
         for (field, value, ty) in pairs {
+            let start = candidate.block.instructions.len();
             let bound = self.expr(&mut candidate, value)?;
-            if bound.ty != ty {
+            // A local can still hold a row reference. Only plain record
+            // projections are safe to lift out of a short-circuited test.
+            if bound.ty != ty
+                || candidate.block.instructions[start..].iter().any(|i| {
+                    !matches!(
+                        i.operation,
+                        Operation::Constant { .. }
+                            | Operation::LocalGet { .. }
+                            | Operation::RecordGet { .. }
+                    )
+                })
+            {
                 return Ok(None);
             }
             values.push(bound.id);

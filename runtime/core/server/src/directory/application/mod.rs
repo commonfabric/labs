@@ -542,6 +542,12 @@ impl Execution<'_> {
                     return None;
                 }
                 let mut load = reads::loaded(plan, installed.lock.as_deref(), named)?;
+                // A grant for another space can acquire a Home fallback
+                // after loading. Keep the row labels for that clearance check.
+                if !load.seeks.is_empty() && delegated.is_none() && peer?.verified.has_read_grant()
+                {
+                    return None;
+                }
                 if !reads::bounded(
                     false,
                     false,
@@ -941,22 +947,7 @@ impl Execution<'_> {
                     .read(|s| viewer.projection_admitted(s, key, &instance))
                     .ok()?
                 {
-                    if !viewer.has_read_grant || viewer.grant.is_some() {
-                        return None;
-                    }
-                    // The grant belongs to another space. Apply local bounds
-                    // here and leave Home's authority check to its provider.
-                    let local = reads::Viewer {
-                        has_read_grant: false,
-                        grant: None,
-                        ..viewer
-                    };
-                    if !reader
-                        .read(|s| local.projection_admitted(s, key, &instance))
-                        .ok()?
-                    {
-                        return None;
-                    }
+                    return None;
                 }
             }
         }

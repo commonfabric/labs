@@ -382,23 +382,32 @@ impl Read {
             let (computed, failure, deferred) = compute(names);
             if check_loads() {
                 let (whole, other, other_deferred) = compute(None);
-                let consistent = deferred.is_some() == other_deferred.is_some()
-                    && computed.as_ref().map(Computed::sent) == whole.as_ref().map(Computed::sent)
-                    && match (failure, other) {
-                        (Some((error, visible)), Some((other, all_visible))) => {
-                            error == other
-                                && (visible == all_visible
-                                    || (error.bound.is_some() && visible && !all_visible))
-                        }
-                        (None, None) => true,
-                        _ => false,
-                    };
-                if !consistent {
-                    eprintln!(
-                        "CF_CHECK_LOADS: view {:?} differs, using full projection",
+                assert_eq!(
+                    deferred.is_some(),
+                    other_deferred.is_some(),
+                    "CF_CHECK_LOADS: view {:?} defer",
+                    self.slot
+                );
+                assert_eq!(
+                    computed.as_ref().map(Computed::sent),
+                    whole.as_ref().map(Computed::sent),
+                    "CF_CHECK_LOADS: view {:?} frame",
+                    self.slot
+                );
+                assert_eq!(
+                    failure.map(|(error, _)| error),
+                    other.map(|(error, _)| error),
+                    "CF_CHECK_LOADS: view {:?} refusal",
+                    self.slot
+                );
+                // Only the full projection can contain unrelated withheld rows.
+                if let (Some((error, visible)), Some((_, all_visible))) = (failure, other) {
+                    assert!(
+                        visible == all_visible
+                            || (error.bound.is_some() && visible && !all_visible),
+                        "CF_CHECK_LOADS: view {:?} disclosure",
                         self.slot
                     );
-                    return (whole, other, other_deferred);
                 }
             }
             (computed, failure, deferred)

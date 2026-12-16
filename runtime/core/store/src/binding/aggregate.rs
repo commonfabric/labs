@@ -588,7 +588,10 @@ impl Snapshot<'_> {
             (epoch % 2 == 0 && epoch == cache.epoch()).then_some(held)
         });
         let orders = shared.as_deref_mut().unwrap_or(&mut private);
-        let key = (target, classes.to_vec());
+        let mut key = (target, classes.to_vec());
+        key.1.sort_unstable();
+        key.1.dedup();
+        let classes = &key.1;
         if !orders.contains_key(&key) {
             if !build {
                 return Ok(None);
@@ -717,6 +720,33 @@ mod tests {
         assert_eq!(prior[0].count, expected);
         store.rebuild_aggregate(DEF.target).unwrap();
         assert_eq!(prior, read(store));
+    }
+
+    #[test]
+    fn combined_order_uses_one_cache_entry_per_class_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = setup(&dir.path().join("rows"));
+        let mut reader = store.reader().unwrap();
+        let original = reader
+            .read(|s| s.combined_groups(DEF.target, &[1, 0, 0], 1, true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.len(), 1);
+        assert_eq!(
+            reader
+                .read(|s| s.combined_groups(DEF.target, &[0, 1], 1, false))
+                .unwrap(),
+            Some(original)
+        );
+        store
+            .write(|w| w.delete(DEF.source, &fixture::id(1)))
+            .unwrap();
+        assert_eq!(
+            reader
+                .read(|s| s.combined_groups(DEF.target, &[1, 0], 1, false))
+                .unwrap(),
+            Some(vec![])
+        );
     }
 
     #[test]

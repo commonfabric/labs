@@ -1,8 +1,8 @@
 //! Index-only projections for stable first-row windows. The grouping
 //! column stays in its stored representation, including external keys.
 
-use super::{Error, Result, Snapshot};
-use crate::schema::{Column, Index, RelationKey, index_name, physical_index};
+use super::{Error, Result, Snapshot, Window};
+use crate::schema::{Column, Index, RelationKey, Value, index_id, index_name, physical_index};
 use rusqlite::{params_from_iter, types::Value as Sql};
 
 /// Source order breaks ties both within a group and between groups.
@@ -10,6 +10,7 @@ pub type Occurrence = (bool, Vec<u8>, [u8; 32]);
 
 #[derive(Clone, Debug)]
 pub struct Entry {
+    pub group_class: u32,
     pub group: Vec<u8>,
     pub rank: Vec<u8>,
     pub position: Occurrence,
@@ -25,13 +26,61 @@ pub struct Groups<'a> {
 }
 
 pub enum Range<'a> {
-    Order(&'a [u32]),
+    Order,
     Group(&'a [u8]),
     Next(Option<&'a [u8]>),
     Row(&'a [u8; 32]),
 }
 
 impl Groups<'_> {
+    /// Checks the rank independently of the requested output order. A
+    /// group-first index cannot seek a rank across all groups.
+    pub fn ordered_ranks(
+        &self,
+        snapshot: &Snapshot<'_>,
+        allows: impl Fn(u32) -> bool,
+    ) -> Result<bool> {
+        let schema = snapshot.catalog.schema(self.relation)?;
+        let access = schema
+            .indexes
+            .get(&index_name(self.grouped))
+            .ok_or(Error::Format("Missing group index"))?;
+        let [_, suffix @ ..] = access.keys.as_slice() else {
+            return Err(Error::Format("Invalid group index"));
+        };
+        if !matches!(suffix.first(), Some((Column::Field(_), _))) {
+            return Ok(true);
+        }
+        let Some((name, _)) = schema
+            .indexes
+            .iter()
+            .find(|(_, index)| index.keys == suffix)
+        else {
+            return Ok(false);
+        };
+        let index = index_id(name);
+        let classes = snapshot.projection_classes(self.relation, index, self.time, self.owner)?;
+        if classes.iter().any(|&class| !allows(class)) {
+            return Ok(false);
+        }
+        for class in classes {
+            let probe = Window {
+                index,
+                class,
+                prefix: &[Some(Value::number(f64::NAN))],
+                reverse: false,
+                limit: 1,
+            };
+            if !snapshot
+                .scoped_window(self.relation, probe, Some((self.owner, self.time)))?
+                .is_empty()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Reads only identities and order components. Returning false ends the
     /// SQLite cursor before the next entry, including on a spent walk budget.
     pub fn entries(
@@ -65,7 +114,7 @@ impl Groups<'_> {
             [] => ("X''".to_owned(), false),
             _ => return Err(Error::Format("Invalid grouping order")),
         };
-        let ordered = matches!(range, Range::Order(_));
+        let ordered = matches!(range, Range::Order);
         let index = if ordered {
             index_name(self.ordered)
         } else {
@@ -88,17 +137,9 @@ impl Groups<'_> {
         );
         let mut suffix = format!(" ORDER BY {}", schema.order(order, false, 0));
         match range {
-            Range::Order(readable) => {
-                if readable.is_empty() {
-                    return Ok(());
-                }
-                let ids = readable
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                filter.push_str(&format!(" AND v_{grouped} IN ({ids})"));
-            }
+            // The caller charges every rank candidate, including those
+            // whose group class is withheld.
+            Range::Order => {}
             Range::Row(id) => {
                 source = table;
                 suffix.clear();
@@ -119,7 +160,9 @@ impl Groups<'_> {
                 suffix.push_str(" LIMIT 1");
             }
         }
-        let sql = format!("SELECT {g},{r},occurrence,id FROM {source} WHERE {filter}{suffix}");
+        let sql = format!(
+            "SELECT {g},{r},occurrence,id,v_{grouped} FROM {source} WHERE {filter}{suffix}"
+        );
         snapshot.db.scan(&sql, params_from_iter(parameters), |row| {
             let mut rank: Vec<u8> = row.get(1)?;
             if descending {
@@ -129,6 +172,7 @@ impl Groups<'_> {
             }
             let occurrence: Option<Vec<u8>> = row.get(2)?;
             visit(Entry {
+                group_class: row.get(4)?,
                 group: row.get(0)?,
                 rank,
                 position: (

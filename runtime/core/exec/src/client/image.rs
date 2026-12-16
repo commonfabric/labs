@@ -414,8 +414,6 @@ pub fn update_rows(
             },
         );
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    world.rows.keyed.borrow_mut().prepare(world, plan);
     Ok(())
 }
 

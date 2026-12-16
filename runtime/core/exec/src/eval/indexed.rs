@@ -634,6 +634,26 @@ impl SortedWindow {
         if classes.iter().any(|&class| !allows(class)) {
             return Ok(None);
         }
+        if let Some(first) = &self.first {
+            let indexes = commonfabric_core_store::binding::groups::Groups {
+                relation: key,
+                ordered: self.index,
+                grouped: first.grouped,
+                owner,
+                time,
+            };
+            // Subtraction ties NaN with every rank even without an outer sort.
+            if !indexes.ordered_ranks(snapshot, &allows)? {
+                return Ok(None);
+            }
+            return first.rows(
+                snapshot,
+                indexes,
+                &classes,
+                self.rows.unwrap_or(u32::MAX) as usize,
+                allows,
+            );
+        }
         let page = |class, prefix: &[Option<Value>], limit| {
             snapshot.scoped_window(
                 key,
@@ -666,21 +686,6 @@ impl SortedWindow {
                     break;
                 }
             }
-        }
-        if let Some(first) = &self.first {
-            return first.rows(
-                snapshot,
-                commonfabric_core_store::binding::groups::Groups {
-                    relation: key,
-                    ordered: self.index,
-                    grouped: first.grouped,
-                    owner,
-                    time,
-                },
-                &classes,
-                self.rows.unwrap_or(u32::MAX) as usize,
-                allows,
-            );
         }
         let mut batches = vec![Vec::new(); classes.len()];
         if classes.len() <= 1 || limit == u32::MAX {

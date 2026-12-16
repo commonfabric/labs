@@ -5450,3 +5450,33 @@ export default pattern((s:PatternState<State>)=>{
     }
     assert_eq!(groups, 3);
 }
+
+#[test]
+fn keyed_filters_keep_state_and_row_reads_inside_the_predicate() {
+    let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface State { items:Default<{a:number,b:number}[],[]>; wanted:Default<number,0> }
+const byState=handler<void,State>((_,s)=>s.items.filter(r=>r.a===0 && r.b===s.wanted).length);
+const byRow=handler<void,State>((_,s)=>{
+    for(const other of s.items) {
+        const matches=s.items.filter(r=>r.a===0 && r.b===other.b);
+        if(matches.length>1) throw new Error("duplicate");
+    }
+});
+export default pattern((s:PatternState<State>)=>({byState:byState(s),byRow:byRow(s)}));
+"#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.relations.values().all(|r| r.indexes.is_empty()));
+}
+
+#[test]
+fn repeated_equality_columns_keep_the_full_predicate() {
+    let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface State { items:Default<{a:number}[],[]> }
+const count=handler<void,State>((_,s)=>s.items.filter(r=>r.a===0 && r.a===1).length);
+export default pattern((s:PatternState<State>)=>({count:count(s)}));
+"#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.relations.values().all(|r| r.indexes.is_empty()));
+}

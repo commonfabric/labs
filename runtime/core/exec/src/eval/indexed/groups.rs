@@ -97,16 +97,16 @@ impl Read<'_> {
             let mut left = budget;
             let start = kept.len();
             let mut last = None;
-            self.indexes.entries(
-                self.snapshot,
-                class,
-                Range::Order(self.classes),
-                |candidate| {
+            self.indexes
+                .entries(self.snapshot, class, Range::Order, |candidate| {
+                    left -= 1;
+                    remaining -= 1;
+                    if !self.classes.contains(&candidate.group_class) {
+                        return Ok(left != 0);
+                    }
                     if kept.len() - start >= count && last.as_ref() != Some(&candidate.rank) {
                         return Ok(false);
                     }
-                    left -= 1;
-                    remaining -= 1;
                     if self
                         .first(&candidate.group)?
                         .is_some_and(|winner| winner.position.2 == candidate.position.2)
@@ -115,8 +115,7 @@ impl Read<'_> {
                         kept.push(candidate);
                     }
                     Ok(left != 0)
-                },
-            )?;
+                })?;
             if left == 0 {
                 return Ok(None);
             }

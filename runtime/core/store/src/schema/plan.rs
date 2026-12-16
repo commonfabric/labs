@@ -220,6 +220,10 @@ impl Schema {
                     Operator::Distinct { key, .. } | Operator::Group { key, .. } => {
                         functions.push(*key)
                     }
+                    Operator::FirstRows { key, compare, .. } => {
+                        functions.push(*key);
+                        functions.extend(*compare);
+                    }
                     Operator::Lookup { from, field } => {
                         query_fields
                             .entry(from.row_type)
@@ -548,16 +552,18 @@ impl Schema {
         labels
     }
 
+    pub(crate) fn admission_index(&self, table: &str) -> String {
+        let labels = self.projection_labels().join(",");
+        format!("CREATE INDEX {table}_admission ON {table} (owner, part, {labels})")
+    }
+
     pub(crate) fn create_indexes(&self, table: &str) -> Vec<String> {
         let mut indexes = vec![format!(
             "CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"
         )];
         // A handler can append on a miss without loading the prefix.
         if self.has_lookup() {
-            let labels = self.projection_labels().join(",");
-            indexes.push(format!(
-                "CREATE INDEX {table}_admission ON {table} (owner, part, {labels})"
-            ));
+            indexes.push(self.admission_index(table));
             indexes.push(format!(
                 "CREATE INDEX {table}_positions ON {table} (owner, part, occurrence)"
             ));

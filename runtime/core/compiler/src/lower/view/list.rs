@@ -1075,23 +1075,26 @@ impl<'a> Lower<'a, '_> {
             column,
             direction: Direction::Ascending,
         };
-        let mut keys = vec![asc(OrderColumn::Field { field: column })];
-        if let Some(compare) = compare {
-            let Some((r, field, direction)) =
-                commonfabric_core_verify::row_field_sort(&self.plan, compare)
-            else {
-                return Err(f.fail("order groups by a stored number"));
-            };
-            if r != relation {
-                return Err(f.fail("expected the grouped relation"));
-            }
-            let sorted = commonfabric_core_verify::sorted_window_key(field, direction);
-            self.ordered_index(relation, sorted.clone());
-            keys.extend(sorted);
-        } else {
-            keys.extend([asc(OrderColumn::InputOrder), asc(OrderColumn::RowIdentity)]);
+        // FirstRows evaluates any valid comparator. Only a single stored
+        // numeric rank can also be served by the ordered indexes.
+        let suffix = match compare {
+            None => Some(vec![
+                asc(OrderColumn::InputOrder),
+                asc(OrderColumn::RowIdentity),
+            ]),
+            Some(id) => commonfabric_core_verify::row_field_sort(&self.plan, id)
+                .filter(|(r, field, _)| *r == relation && *field != column)
+                .map(|(_, field, direction)| {
+                    let sorted = commonfabric_core_verify::sorted_window_key(field, direction);
+                    self.ordered_index(relation, sorted.clone());
+                    sorted
+                }),
+        };
+        if let Some(suffix) = suffix {
+            let mut keys = vec![asc(OrderColumn::Field { field: column })];
+            keys.extend(suffix);
+            self.ordered_index(relation, keys);
         }
-        self.ordered_index(relation, keys);
         let mut edge = pipe.add(
             ty,
             Operator::FirstRows {

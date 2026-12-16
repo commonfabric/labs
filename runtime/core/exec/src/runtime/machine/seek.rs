@@ -76,11 +76,11 @@ impl Machine<'_, '_, '_> {
             };
             indexes.lookup(self.snapshot, &range, &key, limit, partition)
         };
-        let (mut rows, staged) =
+        let (mut rows, staged, has_staged_rows) =
             self.overlay
                 .seeks
                 .merge(&range, &key, self.snapshot, &self.overlay, found);
-        if !labels.is_empty() || !staged.is_empty() {
+        if !labels.is_empty() || has_staged_rows {
             for field in &range.fields {
                 let column = FieldUse {
                     relation,

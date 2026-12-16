@@ -1585,6 +1585,10 @@ fn migrate(
                 db.batch(&format!("ALTER TABLE {table} ADD COLUMN k_{field} BLOB"))?;
             }
         }
+        if schema.has_lookup() && previous.fields.len() != schema.fields.len() {
+            db.batch(&format!("DROP INDEX {table}_admission"))?;
+            db.batch(&schema.admission_index(table))?;
+        }
         return Ok(());
     }
     let staged = format!("{table}_migration");

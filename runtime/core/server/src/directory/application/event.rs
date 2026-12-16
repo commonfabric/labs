@@ -717,19 +717,30 @@ impl Execution<'_> {
             let selected = prepare(false);
             let proposed = edits.zip(initial).map(|(e, start)| e.replace(start));
             let whole = prepare(true);
-            let same_edits = edits
-                .zip(proposed)
-                .is_none_or(|(edits, expected)| *edits.borrow() == expected);
-            let same = match (&selected, &whole) {
+            if let Some((edits, proposed)) = edits.zip(proposed) {
+                assert_eq!(*edits.borrow(), proposed, "CF_CHECK_LOADS: session edits");
+                edits.replace(proposed);
+            }
+            match (&selected, &whole) {
                 (Ok((changes, requests, effects)), Ok((all, other, extras))) => {
-                    changes == all && requests == other && effects.same_changes(extras)
+                    assert_eq!(
+                        changes, all,
+                        "CF_CHECK_LOADS: handler {handler:?} changes and receipt"
+                    );
+                    assert_eq!(
+                        requests, other,
+                        "CF_CHECK_LOADS: handler {handler:?} requests"
+                    );
+                    assert!(
+                        effects.same_changes(extras),
+                        "CF_CHECK_LOADS: handler {handler:?} effects"
+                    );
                 }
-                (Err(a), Err(b)) => a == b,
-                _ => false,
-            };
-            if !same_edits || !same {
-                eprintln!("CF_CHECK_LOADS: handler {handler:?} differs, using full projection");
-                return whole;
+                _ => assert_eq!(
+                    selected.as_ref().err(),
+                    whole.as_ref().err(),
+                    "CF_CHECK_LOADS: handler {handler:?} refusal"
+                ),
             }
             selected
         })
