@@ -45,6 +45,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "Today’s topic with words, sounds and a small scene in each language"
+    ],
+    "agent": "Makes tomorrow’s conversation from what each got stuck on today",
     "knows": {
       "Duarte": "He mixes up the partitive and is tired of hearing it."
     },

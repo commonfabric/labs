@@ -69,6 +69,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "The seven documents worked backwards from the date, with where each rule comes from"
+    ],
+    "agent": "Checks the office’s current rules and says what changed",
     "knows": {
       "Zeynep": "Her employer’s letter may say the wrong start date."
     },

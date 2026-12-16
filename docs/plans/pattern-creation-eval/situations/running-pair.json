@@ -50,6 +50,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "A route between their two cities that their runs advance along, with what is there"
+    ],
+    "agent": "Finds a run of the right length near one of them, and what they would pass",
     "knows": {
       "Fenna": "She compares herself with him and it makes her stop."
     },

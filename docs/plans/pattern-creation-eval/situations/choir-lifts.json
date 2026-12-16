@@ -82,6 +82,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "A map with who lives on whose way, and the drive already suggested"
+    ],
+    "agent": "From a person’s own calendar, says which rehearsals they can drive",
     "knows": {
       "Bettina": "She would like one week off driving a month and has never said so.",
       "Anouk": "Her sitter leaves at 22:00."

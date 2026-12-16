@@ -98,6 +98,11 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "A drawn plan of the plots with the thirstiest first",
+      "How much water each crop needs in this heat"
+    ],
+    "agent": "Looks up the forecast again and rearranges the week around it",
     "knows": {
       "Oona": "Her back is bad: she can carry water to plots 2, 3 and 4 only.",
       "Maud": "Her tomatoes are for her daughter’s wedding lunch."

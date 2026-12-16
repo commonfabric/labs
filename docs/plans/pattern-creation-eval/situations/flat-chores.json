@@ -31,6 +31,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "A fair first split, ready to argue with"
+    ],
+    "agent": "Looks up how to do the job nobody knows how to do, and how long it takes",
     "knows": {
       "Ilse": "She keeps count in a notebook and is ashamed of it."
     },

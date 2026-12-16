@@ -50,6 +50,10 @@
   },
   "evaluation": {
     "surface": "native-with-guest",
+    "brings": [
+      "A map of the streets, and where a shy cat usually hides and at what hours"
+    ],
+    "agent": "Works out from the sightings where to look tonight",
     "knows": {
       "Elske": "Minna needs medicine by Thursday.",
       "Roald": "He has no account and is standing in the rain."

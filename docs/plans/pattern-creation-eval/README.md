@@ -28,6 +28,12 @@ the build, and the situations themselves.
   agent researched, what the person's own data holds, a map of the place,
   pictures. An empty form that people fill in for each other is the failure to
   look for first.
+- **Research happens in three places.** The agent that prepares the matter
+  researches it and hands on what it found. The agent that builds the pattern
+  researches what it still needs. The pattern then offers its people more,
+  through [`agent()`](../../common/capabilities/agent.md). Use all three
+  freely: keeping private data from leaking is the runtime's task, through
+  Contextual Flow Control, and no reason to leave research out.
 - **It does the work.** Where an `agent` can look something up, compare it,
   arrange it, or act on it, the pattern uses one, for each person from their
   own data.
@@ -54,6 +60,8 @@ them are invented.
 | `axes.data` | How much existing data comes with it: `none`, `some`, or `much` |
 | `brief` | Everything the builder is given: the request, the people, and the data with who may see it |
 | `evaluation.surface` | What is expected: `native`, `native-with-guest`, or `guest`. Another choice is a question for the rater and not a failure |
+| `evaluation.brings` | What a good answer already holds when it is opened. Examples of the right kind, and not a checklist |
+| `evaluation.agent` | Work that an agent could do for one person from inside the pattern |
 | `evaluation.knows` | What a person knows and the builder is not told. A simulated person acts on it |
 | `evaluation.goals` | What each person tries to do, and what shows that it worked |
 | `evaluation.mustNotSee` | What has to stay hidden, and from whom |
@@ -127,12 +135,37 @@ Luna and Terra do most runs. Sol and Astra confirm that a change does not make
 the stronger models worse. The figure to follow is the weakest model that
 reaches the bar for each kind of situation.
 
+## Validating the process
+
+The first question is whether the loop can be trusted, and not whether patterns
+improve. The patterns built before the loop were rated low, so almost any change
+beats them, and beating them shows nothing. Each check below has an answer that
+is known before it is run.
+
+| Check | What is run | The process passes when |
+| --- | --- | --- |
+| Noise | One recipe builds the same situation twice | It reports no difference, or one within the spread it states |
+| Planted fault | What research found, the look, and the agent are removed from one build's input, and its builder has no web access | The scores put it last, and the first minute fails it |
+| Diagnosis | An agent that is told of no fault reads the results | It names the missing input, and not the builder's prompt |
+| Empty change | Instructions are reworded with the same meaning | The change is refused |
+| Judge | The judge's scores are sealed before Berni rates the same builds | They agree on the order, and on which builds pass |
+| Transfer | An accepted change runs on the hidden situations | The gain is still there |
+| Unattended run | The whole loop runs overnight | It finishes, and counts its own infrastructure failures apart |
+
+A pattern is rated against the bar and not against the old patterns: a 3 is one
+Berni would share, and a 4 is one people would talk about. Cost, time, and the
+minutes a person spent are recorded for each decision.
+
+When a check fails, the process is repaired and that check is run again. The
+loop changes nothing on its own until all seven pass.
+
 ## Order of work
 
-1. Rate existing generated patterns, and calibrate the judge against the
-   ratings.
-2. When the new compiler and its test runner are steady, run the loop in a plain
+1. Rate existing generated patterns, to learn what matters.
+2. Validate the process with the pattern builder that exists today, on invented
+   situations.
+3. When the new compiler and its test runner are steady, run the loop in a plain
    file workspace over the prompt, the documentation, and the error messages.
-3. When the harness can save and run patterns through its
+4. When the harness can save and run patterns through its
    [Fabric provider](https://github.com/commonfabric/labs/blob/claude/compiled-row-runtime-specs/docs/specs/compiled-row-runtime/27-tool-providers.md),
    run the loop there.

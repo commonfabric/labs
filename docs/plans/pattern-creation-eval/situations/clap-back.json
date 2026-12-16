@@ -27,6 +27,10 @@
   },
   "evaluation": {
     "surface": "guest",
+    "brings": [
+      "Rhythms to start from that the class can play at once, each from a kind of music worth hearing"
+    ],
+    "agent": "Finds a rhythm from the music a child names and turns it into one to clap",
     "knows": {
       "group B": "One of them is hard of hearing."
     },

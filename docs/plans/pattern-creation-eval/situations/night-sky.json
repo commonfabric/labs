@@ -60,6 +60,11 @@
   },
   "evaluation": {
     "surface": "native-with-guest",
+    "brings": [
+      "The southern sky for the hour, drawn and moving, with the buildings’ horizon",
+      "What each thing is, in words for a seven-year-old"
+    ],
+    "agent": "Says what the red one he saw was, from where and when he saw it",
     "knows": {
       "Beto": "He wants to find something she hasn’t seen."
     },

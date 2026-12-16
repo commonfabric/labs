@@ -110,6 +110,10 @@
   },
   "evaluation": {
     "surface": "native-with-guest",
+    "brings": [
+      "Tempo, key and length of each song where it is known, and how one runs into the next"
+    ],
+    "agent": "Finds the tempo and key of a song the band adds, and suggests where it fits",
     "knows": {
       "Roux": "Her voice is gone after two high songs in a row."
     },

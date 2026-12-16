@@ -83,6 +83,10 @@
   },
   "evaluation": {
     "surface": "native-with-guest",
+    "brings": [
+      "The timeline already put together from the logs and messages, with the gap in plain sight"
+    ],
+    "agent": "Searches the logs for what could explain the gap, and cites the lines",
     "knows": {
       "Ludo": "He restarted the wrong service at 14:31 and has not told anyone."
     },

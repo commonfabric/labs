@@ -89,6 +89,10 @@
   },
   "evaluation": {
     "surface": "native-with-guest",
+    "brings": [
+      "The nine bakes beside each other, with what differs and what that usually does"
+    ],
+    "agent": "Researches a fault someone describes and proposes one change for the next bake",
     "knows": {},
     "goals": [
       {

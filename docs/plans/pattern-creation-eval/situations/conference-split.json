@@ -88,6 +88,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "The program laid out with what each talk is likely to answer for the people at home"
+    ],
+    "agent": "Researches a speaker’s earlier talks and says which question they could answer",
     "knows": {
       "Priyam": "They would rather talk to people than sit in every slot.",
       "Ottoline": "She has to decide by Friday whether to renew for next year."

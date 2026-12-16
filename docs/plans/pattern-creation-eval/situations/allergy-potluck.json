@@ -75,6 +75,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "Every dish on the list already checked against what the host knows, with the one safe swap that keeps the dish recognizable"
+    ],
+    "agent": "From one person’s own recipe, finds which step or ingredient is the trouble and a substitute that works in it",
     "knows": {
       "Emre": "He hates being the reason a menu changes.",
       "Haruka": "She carries an injector. She wants the host, and nobody else, to know."

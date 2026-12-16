@@ -77,6 +77,10 @@
   },
   "evaluation": {
     "surface": "native-with-guest",
+    "brings": [
+      "A first plan of the room that already keeps the known rules"
+    ],
+    "agent": "Proposes three arrangements and says what each one costs whom",
     "knows": {
       "Katalin": "Her aunt and her uncle have not spoken since 2019; Imre’s family doesn’t know."
     },

@@ -76,6 +76,10 @@
   },
   "evaluation": {
     "surface": "native-with-guest",
+    "brings": [
+      "The map as the players have seen it, in the manner of their story"
+    ],
+    "agent": "Draws up a place or a person from what the players have found, for the game master to approve",
     "knows": {
       "Sorrel": "The ferryman is the villain.",
       "Jory": "He is allowed to see one place further than the others.",

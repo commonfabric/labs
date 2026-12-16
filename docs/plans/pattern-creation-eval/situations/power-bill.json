@@ -70,6 +70,10 @@
   },
   "evaluation": {
     "surface": "native-with-guest",
+    "brings": [
+      "The bill taken apart: price against use, month by month, with the weather beside it"
+    ],
+    "agent": "Compares tariffs for this household’s use and shows the sum",
     "knows": {
       "Torvald": "He suspects the sauna.",
       "Elin": "She bought a second freezer in October and forgot to mention it."

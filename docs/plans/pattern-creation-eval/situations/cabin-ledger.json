@@ -72,6 +72,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "The stay as days and people, with the sums already worked out"
+    ],
+    "agent": "Reads a person’s own receipts for the stay and fills in their expenses for them to check",
     "knows": {
       "Tilde": "Money is tight this year and she has told no one."
     },

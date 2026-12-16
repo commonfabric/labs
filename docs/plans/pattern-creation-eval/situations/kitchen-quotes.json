@@ -57,6 +57,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "What is missing from each quote, with a usual price range and its source"
+    ],
+    "agent": "Researches what a missing item costs in their area and what to ask the fitter",
     "knows": {
       "Rasmus": "He has a bad feeling about the cheapest one and can’t say why."
     },

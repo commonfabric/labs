@@ -60,6 +60,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "What this pram is, what it fits, and what it needs"
+    ],
+    "agent": "Answers a question about the model from its manual",
     "knows": {
       "Folke": "He would like the pram to go to the family on the 4th floor and knows that is not fair."
     },

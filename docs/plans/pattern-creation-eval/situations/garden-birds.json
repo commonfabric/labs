@@ -62,6 +62,11 @@
   },
   "evaluation": {
     "surface": "native-with-guest",
+    "brings": [
+      "Each bird drawn so that a child can tell it apart, with its song",
+      "What each does in winter and what brings it to the window"
+    ],
+    "agent": "Finds out about a bird the class does not know from how a child describes it",
     "knows": {
       "Ravi": "He knows the birds’ names in another language."
     },

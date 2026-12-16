@@ -56,6 +56,11 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "The day as it usually goes, in the father’s own words",
+      "What to have ready for the next appointment"
+    ],
+    "agent": "Gathers the questions to ask at an appointment from what has been noted",
     "knows": {
       "Solveig": "She worries Dad is hiding dizziness and wants to tell the siblings without him reading it.",
       "Yusuf": "He is proud, and reads large print only."

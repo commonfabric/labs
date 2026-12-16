@@ -53,6 +53,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "For each book: its length, its first impression without spoilers, and why this group might argue about it"
+    ],
+    "agent": "Researches a book a member proposes and finds how it speaks to what the club has read",
     "knows": {
       "Solomon": "He will not finish anything over 350 pages and does not want to say it."
     },

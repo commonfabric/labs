@@ -47,6 +47,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "Questions already made from the stories, with the year and place they belong to"
+    ],
+    "agent": "Finds what else happened in that place and year, for a round of its own",
     "knows": {
       "Alma": "She plays too, as the judge of the answers.",
       "Torben": "He knows the story about the goat."

@@ -62,6 +62,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "The steps shown as movements, with the weighed measures beside hers"
+    ],
+    "agent": "Finds what to use where an ingredient cannot be had",
     "knows": {
       "Wei": "He reads the steps on his phone with flour on his hands."
     },

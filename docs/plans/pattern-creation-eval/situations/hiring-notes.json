@@ -65,6 +65,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "The questions matched to what the role needs, with what a good answer shows"
+    ],
+    "agent": "Finds where two people’s evidence disagrees and what to ask next",
     "knows": {
       "Marit": "She already prefers the second candidate and wants to be proved wrong.",
       "Adaeze": "She worked with one candidate before and has to say so.",

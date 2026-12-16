@@ -43,6 +43,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "The stories already known, drawn together as one picture of the school"
+    ],
+    "agent": "Helps a child or a shy parent find what they want to say from what they remember",
     "knows": {
       "Perpetua": "Some messages will need a kind no."
     },

@@ -66,6 +66,10 @@
   },
   "evaluation": {
     "surface": "native-with-guest",
+    "brings": [
+      "The course drawn, with her expected times and each person’s own route between places"
+    ],
+    "agent": "Checks road closures and trains again for one person’s route",
     "knows": {
       "Sunniva": "She wants nobody between km 32 and km 36: she does not like being seen there."
     },

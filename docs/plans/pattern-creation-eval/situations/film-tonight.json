@@ -63,6 +63,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "For each film a line on mood and why tonight, and a still drawn or described"
+    ],
+    "agent": "Finds three more films of the right length for exactly these four",
     "knows": {
       "Beata": "She has to be up at five.",
       "Hanne": "She does not want to say out loud that she is scared of it."

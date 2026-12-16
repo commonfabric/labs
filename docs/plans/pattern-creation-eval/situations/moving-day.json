@@ -72,6 +72,10 @@
   },
   "evaluation": {
     "surface": "native",
+    "brings": [
+      "The day as a sequence around the lift window, with what goes first"
+    ],
+    "agent": "Finds the opening hours or the rule for a thing that will not fit or may not be thrown away",
     "knows": {
       "Marlow": "The blue box holds letters from an ex; nobody else should open it."
     },
