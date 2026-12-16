@@ -233,41 +233,10 @@ impl Classes {
         }
         row.visibility.retain(|key, _| indexes.contains(key));
         for &index in indexes {
-            let mut class = self.restrict(
-                row.visibility.get(&index).copied().unwrap_or(0),
-                row.labels.existence,
-            )?;
-            let mut add = |f: FieldId| -> Result<()> {
-                class = self.restrict(
-                    class,
-                    row.field_labels
-                        .get(&f.0)
-                        .copied()
-                        .unwrap_or(row.labels.derived),
-                )?;
-                Ok(())
-            };
-            match index {
-                Index::Owner => (),
-                Index::Inverse(id) => add(FieldId(id))?,
-                Index::Declared(id) => match &def.indexes[&SearchIndexId(id)] {
-                    IndexDef::Ordered { keys } => {
-                        for k in keys {
-                            if let OrderColumn::Field { field } = k.column {
-                                add(field)?;
-                            }
-                        }
-                    }
-                    IndexDef::Inverse { reference } => add(*reference)?,
-                    IndexDef::Owner => (),
-                    _ => {
-                        return Err(Error::UnsupportedIndex(Target::Index(
-                            relation,
-                            SearchIndexId(id),
-                        )));
-                    }
-                },
-            }
+            let label = row
+                .index_label(def, index, |id| self.shapes.get(id as usize))
+                .ok_or(Error::InvalidGeneration)?;
+            let class = self.intern(label)?;
             row.visibility.insert(index, class);
         }
         Ok(())

@@ -30,6 +30,72 @@ use commonfabric_core_ir::{
 use commonfabric_core_store::binding::{SourceFiles, SourcePlan};
 use commonfabric_core_verify::{InstalledPlan, with_plan_imports};
 
+// PLAN-104 reports the verified bindings, including those of linked plans.
+fn guest_inventory(plans: &[SourcePlan<'_>]) -> Vec<String> {
+    use commonfabric_core_ir::plan::{GuestShape, TemplateNode, Text};
+
+    fn text(t: &Text) -> String {
+        String::from_utf16_lossy(&t.to_utf16())
+    }
+    fn shape(s: &GuestShape) -> String {
+        let mut ty = text(&s.kind);
+        if !s.fields.is_empty() {
+            let fields = s
+                .fields
+                .iter()
+                .map(|field| {
+                    let name = text(&field.name);
+                    if name.is_empty() {
+                        shape(field)
+                    } else if field.kind.index_key().is_empty() {
+                        name
+                    } else {
+                        format!("{name}: {}", shape(field))
+                    }
+                })
+                .collect::<Vec<_>>();
+            ty.push_str(&format!("({})", fields.join(", ")));
+        }
+        ty
+    }
+
+    let mut out = vec![];
+    for source in plans {
+        for (id, template) in &source.plan.templates {
+            let mut nodes = vec![&template.root];
+            while let Some(node) = nodes.pop() {
+                match node {
+                    TemplateNode::Element { children, .. }
+                    | TemplateNode::Component { children, .. }
+                    | TemplateNode::Fragment { children } => nodes.extend(children.iter().rev()),
+                    TemplateNode::Guest { frame, .. } => {
+                        let bindings = frame
+                            .bindings
+                            .iter()
+                            .map(|b| {
+                                format!("{} {} ({})", text(&b.kind), text(&b.name), shape(&b.shape))
+                            })
+                            .collect::<Vec<_>>();
+                        let grants = frame.grants.iter().map(text).collect::<Vec<_>>();
+                        out.push(format!(
+                            "{}#{} template {} [{} + {}] bindings [{}] grants [{}]",
+                            source.entry,
+                            source.export,
+                            id.0,
+                            text(&frame.document.specifier),
+                            text(&frame.script.specifier),
+                            bindings.join(", "),
+                            grants.join(", ")
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
 struct Reply<'a> {
     entry: &'a str,
     id: u32,
@@ -501,8 +567,9 @@ impl Live {
             modules: request
                 .modules
                 .into_iter()
-                .map(|(k, v)| (k, v.into_bytes()))
-                .collect(),
+                .map(commonfabric_core_ir::bundle::file_bytes)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| "Invalid bundle bytes")?,
             lock: prepared
                 .lock
                 .to_json()
@@ -569,7 +636,11 @@ impl Live {
                 let bytes = if let Some(r) = check.refusal {
                     reply.refusal(r)
                 } else {
-                    reply.encode(SaveResult::Refused, None)
+                    reply.options.guests = guest_inventory(&plans);
+                    reply.encode(SaveResult::Refused, None).or_else(|| {
+                        reply.options.guests.clear();
+                        reply.diagnostic("PLAN-104", "The guest report exceeds the reply limits")
+                    })
                 };
                 return Ok((bytes, false));
             }
@@ -827,8 +898,9 @@ pub(super) fn replay(
         modules: req
             .modules
             .into_iter()
-            .map(|(k, v)| (k, v.into_bytes()))
-            .collect(),
+            .map(commonfabric_core_ir::bundle::file_bytes)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|_| AdminError::Save(SaveRefusal::Compile))?,
         lock: bundle.lock.clone().ok_or(call::ReasonClass::Invalid)?,
     };
     let hash = files.record(&compiled.version)?.bundle_hash;
@@ -935,8 +1007,9 @@ impl Live {
             modules: request
                 .modules
                 .into_iter()
-                .map(|(path, text)| (path, text.into_bytes()))
-                .collect(),
+                .map(commonfabric_core_ir::bundle::file_bytes)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| "Invalid bundle bytes")?,
             lock: prepared
                 .lock
                 .to_json()

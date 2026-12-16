@@ -32,6 +32,7 @@ pub use world::*;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::TimedLabel;
+pub use commonfabric_core_store::schema::outcome::Limit;
 
 /// Base instruction budget for an ordinary verb. A host can pass a tighter
 /// budget for a rule or a bounded subrun.
@@ -105,6 +106,9 @@ pub struct Run {
     pub observations: Observations,
     pub fuel_used: u64,
     pub fuel_label: TimedLabel,
+    /// The bound a fuel or resource fault reached, where the run knows it.
+    /// It is delivered under the fault's label.
+    pub bound: Option<(Limit, u64)>,
 }
 
 /// A fault and the label governing its delivery.

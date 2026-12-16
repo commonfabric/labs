@@ -145,6 +145,9 @@ impl WindowRead<'_> {
         while let Some(Reverse((_, i))) = heap.pop() {
             let (class, stream) = &mut streams[i];
             let (key, cursor, row) = stream.next().expect("heap holds stream heads");
+            if row.visibility.get(&self.index) != Some(class) {
+                return Err(Refusal::Refused);
+            }
             if row.expiry.is_none_or(|t| t > self.now) {
                 if skipped < self.offset {
                     skipped += 1;
@@ -272,6 +275,22 @@ impl EqualitySeek {
         let [parameter] = query.parameters.as_slice() else {
             return None;
         };
+        if parameter.source == ParameterSource::Caller
+            && let Some(read) = commonfabric_core_verify::row_lookup(plan, id)
+            && let Some(eq) = read.equality
+            && eq.member.is_none()
+            && matches!(eq.argument,QueryArgument::Parameter{id} if id == parameter.id)
+            && let Some(declaration) = plan.interface.index_reads.get(&id)
+            && plan.relations[&read.relation].scope == Scope::PerSpace
+        {
+            return Some(Self {
+                relation: RelationKey {
+                    lineage: plan.header.lineage,
+                    relation: read.relation,
+                },
+                index: Index::Declared(declaration.index.0),
+            });
+        }
         let [scan, filter, ..] = query.nodes.as_slice() else {
             return None;
         };
@@ -555,6 +574,307 @@ impl Evaluator<'_> {
         )
         .map(Some)
     }
+}
+
+/// A verified selection of stored rows. An unbounded equality reads just
+/// the equal range and leaves input order to the ordinary evaluator.
+#[derive(Clone)]
+pub struct SortedWindow {
+    pub relation: RelationId,
+    pub index: Index,
+    pub rows: Option<u32>,
+    pub sorted: bool,
+    pub equality: Option<(FieldId, Bound)>,
+}
+
+#[derive(Clone)]
+pub enum Bound {
+    Value(Value),
+    Input(commonfabric_core_ir::plan::InputId),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SortedWindow {
+    /// Returns candidates for the ordinary evaluator from one pinned
+    /// projection snapshot. The host checks both clearance and read bounds
+    /// with the label dictionary at that position. A withheld contributor
+    /// or an ambiguous observation requires the strict evaluation path.
+    pub fn seek(
+        &self,
+        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+        key: RelationKey,
+        owner: &[u8; 32],
+        time: i64,
+        prefix: &[Option<Value>],
+        allows: impl Fn(u32) -> bool,
+    ) -> commonfabric_core_store::binding::Result<Option<Vec<commonfabric_core_store::binding::Row>>>
+    {
+        use commonfabric_core_ir::plan::Number;
+        use commonfabric_core_store::binding::Window;
+        if key.relation != self.relation || prefix.len() != usize::from(self.equality.is_some()) {
+            return Ok(None);
+        }
+        let classes = snapshot.projection_classes(key, self.index, time, owner)?;
+        if classes.iter().any(|&class| !allows(class)) {
+            return Ok(None);
+        }
+        let page = |class, prefix: &[Option<Value>], limit| {
+            snapshot.scoped_window(
+                key,
+                Window {
+                    index: self.index,
+                    class,
+                    prefix,
+                    reverse: false,
+                    limit,
+                },
+                Some((owner, time)),
+            )
+        };
+        // The comparator observes the order labels even for a one-row slice.
+        let mut limit = self
+            .rows
+            .unwrap_or(u32::MAX)
+            .max(if self.sorted { 2 } else { 1 });
+        if self.sorted && limit != u32::MAX {
+            // Subtraction treats NaN as tied with every value. In this case
+            // let the comparator see the whole equal range in input order.
+            let mut unordered = prefix.to_vec();
+            unordered.push(Some(Value::Number(Number::new(f64::NAN).bits())));
+            for &class in &classes {
+                if !page(class, &unordered, 1)?.is_empty() {
+                    if prefix.is_empty() {
+                        return Ok(None);
+                    }
+                    limit = u32::MAX;
+                    break;
+                }
+            }
+        }
+        let mut batches = vec![Vec::new(); classes.len()];
+        if classes.len() <= 1 || limit == u32::MAX {
+            for (batch, &class) in batches.iter_mut().zip(&classes) {
+                *batch = page(class, prefix, limit)?;
+            }
+        } else {
+            // Each class contributes its head to strict observations.
+            // Advance only the winning stream, keeping at most one extra
+            // head per other class beyond the global window.
+            let next = |i: usize, after: Option<&Cursor>| {
+                snapshot
+                    .scoped_ordered_page(
+                        key,
+                        Window {
+                            index: self.index,
+                            class: classes[i],
+                            prefix,
+                            reverse: false,
+                            limit: 1,
+                        },
+                        after,
+                        Some((owner, time)),
+                    )
+                    .map(|mut rows| rows.pop())
+            };
+            let mut heap = BinaryHeap::new();
+            let mut cursors = vec![None; classes.len()];
+            for (i, batch) in batches.iter_mut().enumerate() {
+                if let Some((order, cursor, row)) = next(i, None)? {
+                    cursors[i] = Some(cursor);
+                    batch.push(row);
+                    heap.push(Reverse((order, i)));
+                }
+            }
+            for _ in 1..limit {
+                let Some(Reverse((_, i))) = heap.pop() else {
+                    break;
+                };
+                if let Some((order, cursor, row)) = next(i, cursors[i].as_ref())? {
+                    cursors[i] = Some(cursor);
+                    batches[i].push(row);
+                    heap.push(Reverse((order, i)));
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        let mut matches = 0;
+        let mut needs_comparison = false;
+        for (class, mut batch) in classes.into_iter().zip(batches) {
+            let matched = !batch.is_empty();
+            matches += batch.len();
+            if !matched {
+                // Strict membership observes existence and evaluates the
+                // predicate even when no row passes it. Carry one nonmatch
+                // through the evaluator to retain those observations.
+                batch = page(class, &[], 1)?;
+            }
+            if class != 0
+                && !batch.iter().any(|row| {
+                    row.labels.existence == class
+                        || self.equality.as_ref().is_some_and(|(field, _)| {
+                            row.field_labels
+                                .get(&field.0)
+                                .copied()
+                                .unwrap_or(row.labels.derived)
+                                == class
+                        })
+                })
+            {
+                // The visibility label also includes the sort key. It covers
+                // the whole class only if the evaluator actually compares it.
+                if !matched || !self.sorted {
+                    return Ok(None);
+                }
+                needs_comparison = true;
+            }
+            for row in batch {
+                if row.visibility.get(&self.index) != Some(&class)
+                    || row.owner != *owner
+                    || row.partition != 0
+                    || row.expiry.is_some_and(|t| t.0 < time)
+                    || !allows(row.labels.existence)
+                    || !allows(row.labels.derived)
+                    || row.field_labels.values().any(|&label| !allows(label))
+                {
+                    return Ok(None);
+                }
+                rows.push(row);
+            }
+        }
+        Ok((!needs_comparison || matches >= 2).then_some(rows))
+    }
+}
+
+/// Selects the physical index for a verified row expression. Parameters
+/// supplied by a singleton are bound by the host at the read snapshot.
+pub fn sorted_window(plan: &ExecutablePlan, id: QueryId) -> Option<SortedWindow> {
+    sorted_window_for(plan, id, &[])
+}
+
+pub fn sorted_window_for(
+    plan: &ExecutablePlan,
+    id: QueryId,
+    caller: &[commonfabric_core_ir::plan::Literal],
+) -> Option<SortedWindow> {
+    use commonfabric_core_ir::plan::{Constant, Literal};
+    let query = plan.queries.get(&id)?;
+    let read = commonfabric_core_verify::row_lookup(plan, id)?;
+    let relation = read.relation;
+    let definition = plan.relations.get(&relation)?;
+    if definition.scope != Scope::PerSpace
+        || query.row_set_mode != RowSetMode::Strict
+        || !plain_columns(plan, definition)
+    {
+        return None;
+    }
+    let index = if let Some(declared) = plan.interface.index_reads.get(&id) {
+        (declared.relation == relation).then_some(declared.index)?
+    } else {
+        definition.indexes.iter().find_map(|(&id, index)| {
+            matches!(index,IndexDef::Ordered{keys} if read.accepts(definition,keys)).then_some(id)
+        })?
+    };
+    let literal = |id: commonfabric_core_ir::plan::ConstantId| {
+        let Constant::Value { value, .. } = plan.constants.get(id.0 as usize)? else {
+            return None;
+        };
+        Some(value)
+    };
+    let bound = |arg: &QueryArgument| {
+        let QueryArgument::Constant { id } = arg else {
+            return None;
+        };
+        let Literal::Number { value } = literal(*id)? else {
+            return None;
+        };
+        let value = f64::from_bits(value.bits());
+        (value >= 0. && value.fract() == 0. && value <= u32::MAX as f64).then_some(value as u32)
+    };
+    let rows = if let Some(window) = read.window {
+        if let Some(start) = window.offset {
+            bound(&start)?;
+        }
+        Some(bound(&window.count)?)
+    } else {
+        None
+    };
+    let selection = |equality| SortedWindow {
+        relation,
+        index: Index::Declared(index.0),
+        rows,
+        sorted: read.sort.is_some(),
+        equality,
+    };
+    let equality = if let Some(eq) = read.equality {
+        let value = match eq.argument {
+            QueryArgument::Constant { id } => Some(literal(id)?),
+            QueryArgument::Parameter { id } => {
+                let [param] = query.parameters.as_slice() else {
+                    return None;
+                };
+                if param.id != id {
+                    return None;
+                }
+                match param.source {
+                    ParameterSource::Caller => Some(caller.first()?),
+                    ParameterSource::Input { input }
+                        if eq.member.is_none() && plan.inputs.get(&input)?.wish.is_none() =>
+                    {
+                        return Some(selection(Some((eq.field, Bound::Input(input)))));
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }?;
+        let value = if let Some(member) = eq.member {
+            let Literal::Record { fields } = value else {
+                return None;
+            };
+            &fields.iter().find(|f| f.field == member)?.value
+        } else {
+            value
+        };
+        let datum = super::constant_datum(value, &LabelDictionary::new().public());
+        Some((
+            eq.field,
+            Bound::Value(
+                crate::client::encode_field(plan, definition.fields[&eq.field].ty.ty, &datum)
+                    .ok()?,
+            ),
+        ))
+    } else {
+        None
+    };
+    Some(selection(equality))
+}
+
+/// Whether every field of the relation is a scalar the index's reader
+/// materializes as the loader does.
+fn plain_columns(
+    plan: &ExecutablePlan,
+    definition: &commonfabric_core_ir::plan::RelationDef,
+) -> bool {
+    definition.fields.values().all(|f| {
+        f.ty.requires_integrity.is_none()
+            && f.nested_path.is_none()
+            && f.storage != commonfabric_core_ir::plan::StorageClass::CollaborativeText
+            && matches!(
+                plan.types[f.ty.ty.0 as usize],
+                TypeDef::Int
+                    | TypeDef::Unit
+                    | TypeDef::Decimal { .. }
+                    | TypeDef::Number
+                    | TypeDef::Bool
+                    | TypeDef::Time
+                    | TypeDef::Date
+                    | TypeDef::String
+                    | TypeDef::Bytes
+                    | TypeDef::Enum { .. }
+                    | TypeDef::Opaque
+                    | TypeDef::Principal
+            )
+    })
 }
 
 impl Evaluator<'_> {

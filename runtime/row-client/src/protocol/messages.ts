@@ -5,7 +5,7 @@
 
 import type { Bytes, Session } from "./binary.ts";
 import type { EditorDelivery, EditorRequest } from "./collaborative.ts";
-import type { Outcome, Response } from "./outcome.ts";
+import type { Bound, Outcome, Response } from "./outcome.ts";
 
 /** Confirmed positions in the space and the viewer's optional user partition. */
 export interface Positions {
@@ -134,6 +134,11 @@ export type RefusalMessage =
   }
   & (
     | { readonly reason: "refused"; readonly code?: "not-found" }
+    | {
+      readonly reason: "refused";
+      readonly code: "budget";
+      readonly bound: Bound;
+    }
     | { readonly reason: "busy"; readonly retryAfterMs: number }
   );
 
@@ -240,6 +245,7 @@ export interface SavePatternResult extends Session {
   readonly check?: boolean;
   readonly clientEventId?: string;
   readonly report?: SaveReport;
+  readonly guests?: readonly string[];
   readonly kind: "saved";
   readonly seq: bigint;
   readonly requestId: number;

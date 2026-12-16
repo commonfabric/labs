@@ -58,6 +58,8 @@ const OPEN: Invite<'static> = Invite {
     max_uses: 2,
     expires_at_ms: 100,
     note: "Welcome",
+    space_name: Some("Café"),
+    inviter_name: Some("Renée"),
     secret: Some(SECRET),
 };
 const NAMED: Invite<'static> = Invite {
@@ -262,6 +264,22 @@ fn t_share_1_owner_views_and_reviewed_terms() {
             ..OPEN
         },
         Invite {
+            space_name: Some(&"🌻".repeat(201)),
+            ..OPEN
+        },
+        Invite {
+            inviter_name: Some(&"é".repeat(201)),
+            ..OPEN
+        },
+        Invite {
+            space_name: Some(std::str::from_utf8(SECRET).unwrap()),
+            ..OPEN
+        },
+        Invite {
+            inviter_name: Some(std::str::from_utf8(SECRET).unwrap()),
+            ..OPEN
+        },
+        Invite {
             note: &"é".repeat(501),
             ..OPEN
         },
@@ -305,6 +323,14 @@ fn t_share_1_owner_views_and_reviewed_terms() {
         },
         Invite {
             max_uses: 1,
+            ..OPEN
+        },
+        Invite {
+            space_name: None,
+            ..OPEN
+        },
+        Invite {
+            inviter_name: Some("Other"),
             ..OPEN
         },
         Invite {
@@ -657,6 +683,8 @@ fn t_share_4_missing_inactive_and_inaccessible_targets_have_identical_refusals()
             Some(InvitationPreview {
                 role: Reader,
                 note: "Welcome".into(),
+                space_name: Some("Café".into()),
+                inviter_name: Some("Renée".into()),
                 issuer: A,
                 expires_at_ms: 100,
                 root_lineage: Some([5; 32])

@@ -163,11 +163,7 @@ impl Store {
         if let Some(record) = source {
             item.entry = &record.entry;
         }
-        self.install(
-            &[item],
-            source.map(|record| (record, None)),
-            existing_visibility,
-        )
+        self.install(&[item], source.map(|record| (record, None)), None)
     }
 
     /// Installs the root and sub-plans of one authorized save atomically.
@@ -178,7 +174,7 @@ impl Store {
         record: &SourceBundleRecord,
         files: Option<&SourceFiles>,
     ) -> Result<()> {
-        self.install(plans, Some((record, files)), existing_visibility)
+        self.install(plans, Some((record, files)), None)
     }
 
     /// Attaches one principal's canonical statement to an installed LIFE-62 hop.
@@ -300,16 +296,6 @@ impl Store {
     }
 }
 
-pub(super) fn existing_visibility(
-    _: crate::schema::RelationKey,
-    _: crate::schema::Index,
-    _: &super::Row,
-) -> Result<crate::LabelClassId> {
-    Err(Error::Format(
-        "A new index on existing rows needs visibility classes",
-    ))
-}
-
 impl Snapshot<'_> {
     /// Reads the authorized plan's source in this request's snapshot.
     pub fn source_bundle(&self, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
@@ -372,7 +358,9 @@ fn read(db: &Database, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
         let mut modules = BTreeMap::new();
         for (name, hash) in manifest.modules {
             let source = blob(db, &hash)?;
-            str::from_utf8(&source).map_err(|_| BundleError::InvalidText)?;
+            if name == manifest.entry || name.ends_with(".ts") || name.ends_with(".tsx") {
+                str::from_utf8(&source).map_err(|_| BundleError::InvalidText)?;
+            }
             modules.insert(name, source);
         }
         Some(SourceFiles {

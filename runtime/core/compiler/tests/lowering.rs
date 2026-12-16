@@ -490,9 +490,10 @@ export default start((s:PatternState<State>)=>({add:add(s),count:s.count.get()})
 fn output_derivations_do_not_export_unrelated_template_columns() {
     let (a, p) = accepted(&request(COUNTER));
     assert!(!a.diagnostics.iter().any(|d| d.rule == "CLIENT-50"));
-    let (list, _) = accepted(&request(
-        &LIST.replace("<div>", "<div><button onClick={add(s)}>Add</button>"),
-    ));
+    let (list, _) = accepted(&request(&LIST.replace(
+        "<div>",
+        r#"<div><button onClick={() => add(s)({title:"New"})}>Add</button>"#,
+    )));
     assert!(list.diagnostics.iter().any(|d| d.rule == "CLIENT-50"));
     for output in p.interface.outputs.values() {
         let commonfabric_core_ir::plan::TypeDef::Row { fields } =
@@ -2598,18 +2599,20 @@ fn conditional_actions_share_children_and_keep_payloads_on_the_chosen_branch() {
         import {handler,pattern,type PatternState,UI} from '@commonfabric/pattern-language';
         interface State {allowed:boolean; n:number}
         const set=handler<{n:number},State>(({n},s)=>{s.n=n;});
+        const reset=handler<{},State>((_,s)=>{s.n=0;});
         export const App=pattern((s:PatternState<State>)=>{
             const change=set(s);
+            const clear=reset(s);
             return {[UI]:<div>
                 <button onClick={s.allowed ? ()=>change({n:s.n+1}) : s.n>0 ? ()=>change({n:0}) : undefined}
-                    onInput={s.n>1 ? change : undefined}>{s.n}{s.allowed && <span>Ready</span>}</button>
+                    onInput={s.n>1 ? clear : undefined}>{s.n}{s.allowed && <span>Ready</span>}</button>
                 <button onClick={undefined}>Wait</button>
             </div>};
         });
     "#;
     accepted(&request(src));
     assert!(matches!(
-        parity(&request(&src.replace("s.n>1 ? change", "s.n>1 ? 3"))),
+        parity(&request(&src.replace("s.n>1 ? clear", "s.n>1 ? 3"))),
         CompileResponse::Rejected(_)
     ));
 }
@@ -3418,6 +3421,113 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div>
         &request(&source.replace("text={s.name}", "text={42}")),
         "Type error",
     );
+}
+
+#[test]
+fn native_events_send_only_what_a_person_entered() {
+    let source = r#"import {handler,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+interface State {shared:string}
+const tap=handler<{},State>((_,s)=>{s.shared="";});
+const typed=handler<{value:string},State>((e,s)=>{s.shared=e.value;});
+const ticked=handler<{checked:boolean},State>((e,s)=>{s.shared=e.checked?"on":"off";});
+const copy=handler<{textContent:string},State>((e,s)=>{s.shared=e.textContent;});
+const timed=handler<{timeStamp:number},State>((e,s)=>{s.shared=`${e.timeStamp}`;});
+const search=handler<{type?:string;value?:string},State>((e,s)=>{s.shared=e.value ?? "";});
+export default pattern((s:PatternState<State>)=>({[UI]:<div>
+<p onClick={tap(s)}>{s.shared}</p>
+<input onInput={typed(s)}/>
+<input type="checkbox" onChange={ticked(s)}/>
+<textarea onChange={typed(s)}/>
+<textarea onInput={search(s)}/>
+<form onSubmit={tap(s)}><button type="submit">Send</button></form>
+</div>}));"#;
+    accepted(&request(source));
+    // Rendered text, an attribute, the event's time, and a box's state where
+    // a text field has none are the page's, not the person's.
+    for (accepted, replacement) in [
+        ("<p onClick={tap(s)}>", "<p onClick={copy(s)}>"),
+        ("<p onClick={tap(s)}>", "<p onClick={timed(s)}>"),
+        ("<p onClick={tap(s)}>", "<p onClick={typed(s)}>"),
+        ("<input onInput={typed(s)}/>", "<input onInput={copy(s)}/>"),
+        (
+            "<textarea onChange={typed(s)}/>",
+            "<textarea onChange={ticked(s)}/>",
+        ),
+        ("<form onSubmit={tap(s)}>", "<form onSubmit={typed(s)}>"),
+    ] {
+        assert!(source.contains(accepted), "{accepted}");
+        refused(
+            &request(&source.replace(accepted, replacement)),
+            "Type error",
+        );
+    }
+}
+
+#[test]
+fn event_fields_follow_the_control_and_gesture() {
+    let source = r#"import {handler,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+interface State {text:string}
+const typed=handler<{value:string},State>((e,s)=>{s.text=e.value;});
+interface Change {detail:{value:string}}
+const nested=handler<Change,State>((e,s)=>{s.text=e.detail.value;});
+const ticked=handler<{checked:boolean},State>((e,s)=>{s.text=e.checked?"yes":"no";});
+const kind=handler<{type:string},State>((e,s)=>{s.text=e.type;});
+const moved=handler<{x:number;y:number},State>((e,s)=>{s.text=`${e.x},${e.y}`;});
+const key=handler<{key:string;shiftKey:boolean},State>((e,s)=>{s.text=e.key;});
+const copy=handler<{textContent:string},State>((e,s)=>{s.text=e.textContent;});
+const echo=handler<{oldValue?:string},State>((e,s)=>{s.text=e.oldValue??"";});
+export default pattern((s:PatternState<State>)=>({[UI]:<div onPointerMove={moved(s)}>
+<input type={"radio"} onChange={ticked(s)}/>
+<input type={s.text} onInput={kind(s)}/>
+<cf-input oncf-input={nested(s)} oncf-keydown={key(s)}/>
+<cf-textarea oncf-change={typed(s)}/>
+<cf-checkbox oncf-change={ticked(s)}/>
+<cf-tabs oncf-change={typed(s)}/>
+</div>}));"#;
+    accepted(&request(source));
+    for binding in [
+        r#"<input value={s.text} onClick={typed(s)}/>"#,
+        r#"<input type="text" onInput={ticked(s)}/>"#,
+        r#"<input type="checkbox" value={s.text} onChange={typed(s)}/>"#,
+        r#"<input type={"RADIO"} value={s.text} onInput={typed(s)}/>"#,
+        r#"<input type={s.text} onInput={typed(s)}/>"#,
+        r#"<input type={s.text} onChange={ticked(s)}/>"#,
+        "<div onPointerMove={copy(s)}/>",
+        "<div onInput={typed(s)}/>",
+        "<cf-card onClick={copy(s)}/>",
+        "<cf-button onClick={copy(s)}/>",
+        "<cf-input onInput={typed(s)}/>",
+        "<cf-input oncf-focus={typed(s)}/>",
+        "<cf-input oncf-keydown={typed(s)}/>",
+        "<cf-textarea oncf-blur={nested(s)}/>",
+        "<cf-input oncf-input={echo(s)}/>",
+        "<cf-tabs oncf-change={echo(s)}/>",
+        "<cf-checkbox onChange={ticked(s)}/>",
+        "<cf-checkbox oncf-change={typed(s)}/>",
+        "<cf-copy-button text={s.text} oncf-copy-success={typed(s)}/>",
+    ] {
+        let bad = source.replace("</div>", &format!("{binding}</div>"));
+        let diagnostic = refused(&request(&bad), "Type error");
+        assert!(
+            diagnostic.message.contains("event sends no"),
+            "{binding}: {diagnostic:?}"
+        );
+    }
+    for name in [
+        "onFocus",
+        "onBlur",
+        "onKeyDown",
+        "onPointerDown",
+        "onPointerUp",
+    ] {
+        let bad = source.replace("</div>", &format!("<input {name}={{typed(s)}}/></div>"));
+        let diagnostic = refused(&request(&bad), "Type error");
+        assert!(
+            diagnostic
+                .message
+                .contains(&format!("invalid attribute {name}"))
+        );
+    }
 }
 
 #[test]
@@ -4555,6 +4665,148 @@ fn viewer_role_is_private_to_view_evaluation() {
     );
 }
 
+// T-PLAN-25, the row of PLAN-101 for a window, and PLAN-102
+#[test]
+fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
+    use commonfabric_core_ir::plan::{
+        Direction, IndexDef, Operator, OrderColumn, OrderKey, TypeDef,
+    };
+    let source = |exports: &str| {
+        format!(
+            r#"import {{pattern, type PatternState, type Default}} from "@commonfabric/pattern-language";
+            type Item = {{at:number,key:string}};
+            export default pattern((s:PatternState<{{items:Default<Item[],[]>}}>) => ({{ {exports} }}));"#
+        )
+    };
+    let ordered = |plan: &ExecutablePlan| {
+        plan.relations
+            .values()
+            .flat_map(|relation| relation.indexes.values())
+            .filter_map(|index| match index {
+                IndexDef::Ordered { keys } => Some(keys.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (_, plan) = accepted(&request(&source(
+        "newest:s.items.toSorted((a,b)=>b.at-a.at).slice(0,5), \
+         first:s.items.toSorted((a,b)=>b.at-a.at).slice(0,20), \
+         oldest:s.items.toSorted((a,b)=>a.at-b.at).slice(0,5)",
+    )));
+    let at = plan
+        .relations
+        .values()
+        .find_map(|relation| {
+            relation.fields.iter().find_map(|(id, field)| {
+                (field.nested_path.is_none()
+                    && matches!(plan.types[field.ty.ty.0 as usize], TypeDef::Number))
+                .then_some(*id)
+            })
+        })
+        .unwrap();
+    let key = |direction| {
+        vec![
+            OrderKey {
+                column: OrderColumn::Field { field: at },
+                direction,
+            },
+            OrderKey {
+                column: OrderColumn::InputOrder,
+                direction: Direction::Ascending,
+            },
+            OrderKey {
+                column: OrderColumn::RowIdentity,
+                direction: Direction::Ascending,
+            },
+        ]
+    };
+    // Two windows in one order read one index.
+    let mut declared = ordered(&plan);
+    declared.sort_by_key(|keys| keys[0].direction == Direction::Ascending);
+    assert_eq!(
+        declared,
+        [key(Direction::Descending), key(Direction::Ascending)]
+    );
+    // Each export is a view of the collection's rows (PLAN-102): its query
+    // is the window and a map of each row to the export's row type, with no
+    // step that gathers the rows into one value.
+    for name in ["newest", "first", "oldest"] {
+        let (view, _) = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, output)| output.name.current == name.into())
+            .unwrap_or_else(|| panic!("{name}"));
+        let query = &plan.queries[&plan.views[view].query];
+        let operators = query
+            .nodes
+            .iter()
+            .map(|node| &node.operator)
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(
+                operators[..],
+                [
+                    Operator::Scan { .. },
+                    Operator::Sort { .. },
+                    Operator::Window { .. },
+                    Operator::Map { .. }
+                ]
+            ),
+            "{name}: {operators:?}"
+        );
+        let output = query.nodes[query.output.node.0 as usize].row_type;
+        let Operator::Scan { relation } = operators[0] else {
+            unreachable!()
+        };
+        let source = &plan.relations[relation];
+        assert_eq!(output, source.row_type);
+        let export = &plan.interface.outputs[view];
+        assert_eq!(export.row_type, source.row_type);
+        assert_eq!(export.fields.len(), 2);
+        for (id, column) in &export.fields {
+            assert_eq!(id.0, column.field.0);
+            assert_eq!(column.ty, source.fields[&column.field].ty);
+            assert_eq!(
+                column.name.current,
+                if column.field == at { "at" } else { "key" }.into()
+            );
+        }
+    }
+
+    let optional = source(
+        "filtered:s.items.filter((item)=>item.at>0), ranked:s.items.toSorted((a,b)=>a.at-b.at)",
+    )
+    .replace("key:string", "key?:string");
+    let (_, projected) = accepted(&request(&optional));
+    for name in ["filtered", "ranked"] {
+        let view = projected
+            .interface
+            .outputs
+            .values()
+            .find(|output| output.name.current == name.into())
+            .unwrap();
+        let source = projected
+            .relations
+            .values()
+            .find(|def| def.row_type == view.row_type)
+            .unwrap();
+        assert_eq!(view.fields.len(), 2);
+        for (id, column) in &view.fields {
+            assert_eq!(id.0, column.field.0);
+            assert_eq!(column.ty, source.fields[&column.field].ty);
+            assert_eq!(column.ty.optional, column.name.current == "key".into());
+        }
+    }
+
+    // A sort by anything but the difference of one number field declares
+    // no index, and a pass answers it.
+    let (_, plan) = accepted(&request(&source(
+        "byKey:s.items.toSorted((a,b)=>a.key < b.key ? -1 : 1).slice(0,5)",
+    )));
+    assert_eq!(ordered(&plan), Vec::<Vec<OrderKey>>::new());
+}
+
 #[test]
 fn t_lang_122_reviewed_constants_and_disclosures_after_a_fold() {
     let source = r#"import {pattern,handler,UI,type PatternState,type Principal,type TrustedActionWrite} from "@commonfabric/pattern-language";
@@ -4673,15 +4925,21 @@ fn t_lang_28_presence_is_local_until_a_stored_drop() {
 
 #[test]
 fn t_lang_28_presence_event_reference_sets_the_field() {
-    accepted(&request(
-        r#"
+    let source = r#"
         import {pattern,present,type Presence,type PatternState,UI} from '@commonfabric/pattern-language';
         interface State { pointer:Presence<{x:number;y:number}>; name:Presence<string> }
         export const Board=pattern((s:PatternState<State>)=>({
             [UI]:<div onPointerMove={s.pointer}><input onInput={s.name}/>{present(s.pointer).map(e=><span>{e.value.x}</span>)}</div>
         }));
-    "#,
-    ));
+    "#;
+    accepted(&request(source));
+    for bad in [
+        source.replace("y:number", "y:number;value?:string"),
+        source.replace("onInput", "onClick"),
+    ] {
+        let diagnostic = refused(&request(&bad), "Type error");
+        assert!(diagnostic.message.contains("event sends no value"));
+    }
 }
 
 #[test]
@@ -4771,4 +5029,330 @@ fn windowed_record_with_optional_blob_preserves_export_field_type() {
     "#,
     ));
     commonfabric_core_verify::verify_plan(&plan).unwrap();
+}
+
+const GUEST: &str = r#"
+import { guest,handler,pattern,UI,type Default } from "@commonfabric/pattern-language";
+import type { Contract } from "./contract.ts";
+interface State { count:Default<number,0> }
+const Board=guest<Contract>({document:"./index.html",script:"./guest.js",assets:"./assets",grants:["gamepad"]});
+const increment=handler<{by:number},State>((e,s)=>{s.count=s.count+e.by;});
+export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement={increment(s)} self title="Board"/>}));
+"#;
+
+fn guest_request() -> CompileRequest {
+    let mut req = request(GUEST);
+    req.modules.extend([
+        ("contract.ts".into(),"export interface Contract { inputs:{count:number};verbs:{increment:{by:number}};self:{} }".into()),
+        ("index.html".into(),"<main></main>".into()),
+        ("guest.js".into(),"// guest".into()),
+        ("assets/a.png".into(),commonfabric_core_ir::bundle::source_text("assets/a.png",&[255,0,1]).unwrap()),
+    ]);
+    req
+}
+
+#[test]
+fn guest_contract_and_files_are_verified() {
+    use commonfabric_core_ir::plan::TemplateNode;
+    let mut req = guest_request();
+    let (artifact, plan) = accepted(&req);
+    let TemplateNode::Guest { frame, .. } = &plan.templates.values().next().unwrap().root else {
+        panic!()
+    };
+    assert_eq!(
+        frame.assets[0].hash,
+        commonfabric_core_ir::bundle::content_hash(&[255, 0, 1])
+    );
+    assert_eq!(frame.bindings.len(), 4);
+    for case in 0..5 {
+        let mut bad = plan.clone();
+        let TemplateNode::Guest { frame, events } =
+            &mut bad.templates.values_mut().next().unwrap().root
+        else {
+            panic!()
+        };
+        match case {
+            0 => frame.document = frame.script.clone(),
+            1 => frame.script.hash = [0; 32],
+            2 => frame.grants.push("fullscreen".into()),
+            3 => frame.bindings[0].shape.kind = "string".into(),
+            _ => events.clear(),
+        }
+        assert!(verify_plan(&bad).is_err());
+    }
+    req.modules.insert("assets/a.png".into(), "other".into());
+    assert_ne!(accepted(&req).0.plan_hash, artifact.plan_hash);
+}
+
+#[test]
+fn guest_collection_retains_row_identity_and_projects_only_requested_fields() {
+    let mut req = guest_request();
+    req.modules.insert(req.entry.clone(),GUEST.replace("interface State {", "interface Item {label:string;hidden:string} interface State {cards:Default<Item[],[]>;").replace("<Board ", "<Board cards={s.cards} "));
+    req.modules.insert(
+        "contract.ts".into(),
+        req.modules["contract.ts"].replace(
+            "count:number",
+            "count:number;cards:readonly {label:string}[]",
+        ),
+    );
+    let (_, plan) = accepted(&req);
+    let commonfabric_core_ir::plan::TemplateNode::Guest { frame, .. } =
+        &plan.templates.values().next().unwrap().root
+    else {
+        panic!()
+    };
+    assert_eq!(frame.bindings[0].kind.index_key(), b"collection");
+    assert_eq!(frame.bindings[0].shape.fields.len(), 1);
+    assert_eq!(frame.bindings[0].shape.fields[0].name.index_key(), b"label");
+}
+
+#[test]
+fn guest_arrow_captures_its_arguments_in_the_template() {
+    let mut req = guest_request();
+    req.modules.insert(
+        req.entry.clone(),
+        GUEST.replace("increment(s)", "()=>increment(s)({by:1})"),
+    );
+    req.modules.insert(
+        "contract.ts".into(),
+        req.modules["contract.ts"].replace("{by:number}", "void"),
+    );
+    accepted(&req);
+}
+
+#[test]
+fn invalid_guest_declarations_are_refused() {
+    for (from, to) in [
+        ("gamepad", "fullscreen"),
+        ("guest.js", "index.html"),
+        ("guest.js", "missing.js"),
+        ("self title", "extra title"),
+        ("count={s.count}", ""),
+        ("count={s.count}", "count=\"no\""),
+        ("by:number", "by:string"),
+        ("<Board ", "<cf-iframe "),
+    ] {
+        let mut req = guest_request();
+        req.modules
+            .insert(req.entry.clone(), GUEST.replace(from, to));
+        assert!(
+            matches!(compile_in_process(&req), CompileResponse::Rejected(_)),
+            "{to}"
+        );
+    }
+}
+
+#[test]
+fn t_lang_29_guest_board() {
+    let mut req = guest_request();
+    let source = GUEST
+        .replace("type Default", "type Default, type Presence")
+        .replace(
+            "count:Default<number,0>",
+            "count:Default<number,0>; note:Default<string,\"\">; cursor:Presence<number>",
+        )
+        .replace(
+            "self title",
+            "note={s.note} cursor={s.cursor} onRename={s.note} self participants title",
+        );
+    let contract = "export interface Contract { inputs:{count:number;note:string};verbs:{increment:{by:number};rename:string};presence:{cursor:number};self:{};participants:{} }";
+    req.modules.insert(req.entry.clone(), source.clone());
+    req.modules.insert("contract.ts".into(), contract.into());
+    let (_, plan) = accepted(&req);
+    let commonfabric_core_ir::plan::TemplateNode::Guest { frame, events } =
+        &plan.templates.values().next().unwrap().root
+    else {
+        panic!()
+    };
+    assert_eq!(frame.bindings.len(), 8);
+    assert_eq!(events.len(), 4);
+    assert_eq!(frame.grants[0].index_key(), b"gamepad");
+    for (from, to) in [
+        ("by:number", "by:string"),
+        ("cursor:number", "cursor:string"),
+        ("self:{};", ""),
+        ("note:string", "self:string"),
+    ] {
+        req.modules
+            .insert("contract.ts".into(), contract.replace(from, to));
+        assert!(
+            matches!(compile_in_process(&req), CompileResponse::Rejected(_)),
+            "{from}"
+        );
+    }
+    req.modules.insert("contract.ts".into(), contract.into());
+    req.modules.insert(
+        req.entry.clone(),
+        source.replace(
+            " self participants",
+            " self={{displayName:s.note}} participants",
+        ),
+    );
+    assert!(matches!(
+        compile_in_process(&req),
+        CompileResponse::Rejected(_)
+    ));
+}
+
+#[test]
+fn guest_private_input_cannot_drive_a_public_write() {
+    for (binding, verb) in [("increment(s)", "{by:number}"), ("s.count", "number")] {
+        let mut req = guest_request();
+        let source = GUEST.replace("type Default", "type Confidential,type CurrentPrincipal,type Default")
+            .replace("count:Default<number,0>",r#"count:Default<number,0>; note:Confidential<Default<number,0>,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>"#)
+            .replace("count={s.count}", "count={s.note}").replace("increment(s)",binding);
+        req.modules.insert(req.entry.clone(), source);
+        let contract = req.modules["contract.ts"].replace("{by:number}", verb);
+        req.modules.insert("contract.ts".into(), contract);
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("accepted {binding}")
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("note") && e.message.contains("count")),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn t_plan_25_equality_indexes() {
+    let (compiled, plan) = accepted(&request(
+        r#"import {pattern, type PatternState, type Default, type PerUser} from "@commonfabric/pattern-language";
+        type Item = {at:number,key:string};
+        export default pattern((s:PatternState<{items:Default<Item[],[]>, selected:PerUser<Default<string,"">>}>) => ({
+            matches:s.items.filter(r=>r.key==="one"),
+            thread:s.items.filter(r=>r.key===s.selected).toSorted((a,b)=>a.at-b.at),
+            page:s.items.filter(r=>r.key===s.selected).toSorted((a,b)=>b.at-a.at).slice(0,50),
+            lookup:s.items.filter(r=>42===r.at),
+            titles:s.items.filter(r=>r.key==="one").map(r=>r.at),
+            other:s.items.filter(r=>r.key!=="one"),
+        }));"#,
+    ));
+    use commonfabric_core_ir::plan::*;
+    let read = |name: &str| {
+        let view = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, out)| out.name.current == name.into())
+            .unwrap()
+            .0;
+        let id = plan.views[view].query;
+        plan.interface.index_reads.get(&id)
+    };
+    let keys = |name: &str| {
+        let r = read(name).unwrap();
+        let IndexDef::Ordered { keys } = &plan.relations[&r.relation].indexes[&r.index] else {
+            panic!()
+        };
+        keys
+    };
+    assert_eq!(plan.interface.index_reads.len(), 5);
+    assert_eq!(read("titles"), read("matches"));
+    assert!(read("other").is_none());
+    assert!(compiled.diagnostics.iter().any(|d| d.rule == "VIEW-11"));
+    assert_eq!(keys("thread").len(), 4);
+    assert_eq!(keys("thread")[0], keys("page")[0]);
+    assert_eq!(keys("thread")[0].direction, Direction::Ascending);
+    assert_eq!(keys("thread")[1].direction, Direction::Ascending);
+    assert_eq!(keys("page")[1].direction, Direction::Descending);
+    assert_eq!(keys("lookup").len(), 2);
+    assert_eq!(keys("lookup")[0], keys("thread")[1]);
+    assert!(
+        ["thread", "page"]
+            .iter()
+            .any(|n| read(n) == read("matches"))
+    );
+    let mut invalid = plan.clone();
+    invalid
+        .interface
+        .index_reads
+        .values_mut()
+        .next()
+        .unwrap()
+        .index = SearchIndexId(0);
+    assert!(verify_plan(&invalid).is_err());
+
+    // A ceiling on the sort field can restrict visibility of the longer key.
+    let (_, plan) = accepted(&request(
+        r#"import {pattern,type PatternState,type Default,type MaxConfidentiality} from "@commonfabric/pattern-language";
+        type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+        type Item={key:string,at:MaxConfidentiality<number,Team>};
+        export default pattern((s:PatternState<{items:Default<Item[],[]>}>)=>({
+            matches:s.items.filter(r=>r.key==="one"),
+            page:s.items.filter(r=>r.key==="one").toSorted((a,b)=>a.at-b.at).slice(0,50),
+        }));"#,
+    ));
+    assert_separate_equality_index(&plan);
+}
+
+#[test]
+fn t_plan_25_mail_thread_uses_the_conversation_and_sent_time() {
+    let (_, plan) = accepted(&request(include_str!("../../workloads/mail/main.ts")));
+    for name in ["thread", "recent"] {
+        let view = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, out)| out.name.current == name.into())
+            .unwrap()
+            .0;
+        let id = plan.views[view].query;
+        assert!(
+            plan.interface.index_reads.contains_key(&id),
+            "{name}: {:?}",
+            plan.queries[&id]
+        );
+        let read = commonfabric_core_verify::row_lookup(&plan, id).unwrap();
+        assert_eq!(read.equality.is_some(), name == "thread");
+        assert!(read.sort.is_some());
+    }
+}
+
+#[test]
+fn t_plan_25_caller_key() {
+    let (_, plan) = accepted(&request(
+        r#"import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+        export default pattern((s:PatternState<{rows:Default<{key:string,at:number}[],[]>}>)=>({
+            rowsByKey:(params:{thread:string})=>s.rows.filter(r=>r.key===params.thread).toSorted((a,b)=>a.at-b.at).slice(0,5)
+        }));"#,
+    ));
+    assert_eq!(plan.interface.index_reads.len(), 1, "{:?}", plan.queries);
+}
+
+#[test]
+fn t_plan_25_a_separate_sort_label_requires_a_separate_index() {
+    let (_, plan) = accepted(&request(
+        r#"import {pattern,type PatternState,type Default,type Confidential} from "@commonfabric/pattern-language";
+        type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+        type Item={key:string,at:Confidential<number,Team>};
+        type State={items:Default<Item[],[]>};
+        type Outputs={matches:Confidential<Item[],Team>,page:Confidential<Item[],Team>};
+        export default pattern<State,Outputs>(s=>({
+            matches:s.items.filter(r=>r.key==="one"),
+            page:s.items.filter(r=>r.key==="one").toSorted((a,b)=>a.at-b.at).slice(0,50),
+        }));"#,
+    ));
+    assert_separate_equality_index(&plan);
+}
+
+fn assert_separate_equality_index(plan: &ExecutablePlan) {
+    use commonfabric_core_ir::plan::IndexDef;
+
+    let reads = plan.interface.index_reads.values().collect::<Vec<_>>();
+    assert_eq!(reads.len(), 2);
+    assert_ne!(reads[0].index, reads[1].index);
+    assert_eq!(reads[0].relation, reads[1].relation);
+    let indexes = &plan.relations[&reads[0].relation].indexes;
+    assert_eq!(indexes.len(), 2);
+    let mut lengths = [reads[0], reads[1]].map(|read| {
+        let IndexDef::Ordered { keys } = &indexes[&read.index] else {
+            panic!("expected an ordered index")
+        };
+        keys.len()
+    });
+    lengths.sort();
+    assert_eq!(lengths, [2, 4]);
 }

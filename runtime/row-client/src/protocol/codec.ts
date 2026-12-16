@@ -28,7 +28,7 @@ import type {
   UnknownMessage,
   ViewWindow,
 } from "./messages.ts";
-import { readResponse, writeResponse } from "./outcome.ts";
+import { limits, readResponse, writeResponse } from "./outcome.ts";
 import {
   branchField,
   lockModes,
@@ -238,6 +238,12 @@ export function encodeMessage(message: RowMessage): Bytes {
       writer.u32(positive(message.requestId));
       if (message.reason === "refused" && message.code === "not-found") {
         writer.u8(message.subId === 0 ? 2 : 3);
+        break;
+      }
+      if (message.reason === "refused" && message.code === "budget") {
+        writer.u8(4);
+        writer.u8(limits.indexOf(message.bound.limit));
+        writer.u64(message.bound.value);
         break;
       }
       if (message.reason !== "busy" && message.reason !== "refused") {
@@ -627,6 +633,22 @@ function readMessage(
           reason: "refused",
           code: "not-found",
         };
+      }
+      if (reason === 4) {
+        // A later bound has no name in this client.
+        const limit = limits[read.u8()];
+        const value = read.u64();
+        return limit === undefined
+          ? { kind: "refusal", seq, subId, requestId, reason: "refused" }
+          : {
+            kind: "refusal",
+            seq,
+            subId,
+            requestId,
+            reason: "refused",
+            code: "budget",
+            bound: { limit, value },
+          };
       }
       if (reason > 1) throw new TypeError("Invalid refusal reason");
       return reason === 1

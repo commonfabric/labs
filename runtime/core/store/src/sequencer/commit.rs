@@ -332,6 +332,24 @@ pub(super) fn verify_head(db: &Database, epoch: u64, positions: &SpacePositions)
     Ok(())
 }
 
+/// The comparisons of [`verify_head`], as an answer instead of a refusal.
+pub(super) fn holds_head(
+    db: crate::binding::ReadOnlyDb<'_>,
+    epoch: u64,
+    positions: &SpacePositions,
+) -> Result<bool> {
+    let read = |key: &str| -> Result<u64> {
+        let mut values = db.query("SELECT v FROM meta WHERE k = ?", [key], |row| {
+            row.get::<_, [u8; 8]>(0)
+        })?;
+        Ok(values.pop().map_or(0, u64::from_le_bytes))
+    };
+    Ok(read("writer_epoch")? == epoch
+        && read("batch")? == positions.batch
+        && read("generation")? == positions.generation
+        && read("space_position")? == positions.space_position)
+}
+
 /// Loads the relation catalog entry shared by row writes and index maintenance.
 pub(super) fn load_schema(db: &Database, relation: RelationKey) -> Result<Schema> {
     let mut schemas = db.query(

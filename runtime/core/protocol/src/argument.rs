@@ -25,6 +25,8 @@ pub enum Argument {
     Array(Vec<Self>),
     Record(BTreeMap<u32, Self>),
     Row(u32, [u8; 32]),
+    Handle([u8; 32]),
+    ExternalInstance { space: [u8; 32], instance: [u8; 32] },
     Union { tag: u32, payload: Box<Self> },
     Decimal { coefficient: i64, scale: u32 },
     Time(i64),
@@ -98,6 +100,15 @@ impl Argument {
                 w.byte(9)?;
                 record(w, fields, depth + 1)
             }
+            Handle(id) => {
+                w.byte(22)?;
+                w.bytes(id)
+            }
+            ExternalInstance { space, instance } => {
+                w.byte(29)?;
+                w.bytes(space)?;
+                w.bytes(instance)
+            }
             Row(rel, id) => {
                 w.byte(10)?;
                 w.u32(*rel)?;
@@ -118,5 +129,36 @@ impl Argument {
                 v.write(w, depth + 1)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::Reader;
+
+    #[test]
+    fn instance_addresses_retain_their_scope() {
+        let args = BTreeMap::from([
+            (1, Argument::Handle([1; 32])),
+            (
+                2,
+                Argument::ExternalInstance {
+                    space: [2; 32],
+                    instance: [3; 32],
+                },
+            ),
+        ]);
+        let bytes = encode_arguments(&args).unwrap();
+        let mut r = Reader::payload(&bytes);
+        assert_eq!(r.u32().unwrap(), 2);
+        assert_eq!(r.u32().unwrap(), 1);
+        assert_eq!(r.byte().unwrap(), 22);
+        assert_eq!(r.fixed().unwrap(), [1; 32]);
+        assert_eq!(r.u32().unwrap(), 2);
+        assert_eq!(r.byte().unwrap(), 29);
+        assert_eq!(r.fixed().unwrap(), [2; 32]);
+        assert_eq!(r.fixed().unwrap(), [3; 32]);
+        r.finish().unwrap();
     }
 }

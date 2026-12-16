@@ -68,6 +68,7 @@ export declare namespace JSX {
       NativeIntrinsic,
       | "input"
       | "div"
+      | "cf-iframe"
       | "cf-chip"
       | "cf-code-editor"
       | "cf-file"
@@ -229,7 +230,9 @@ export declare namespace JSX {
     };
     form: NativeIntrinsic["form"] & { onSubmit?: () => void };
     textarea: NativeIntrinsic["textarea"] & {
-      onInput?: (event: Event) => void;
+      onInput?:
+        | ((event: { value: string; type: string }) => void)
+        | (() => void);
     };
   }
   type ElementType =

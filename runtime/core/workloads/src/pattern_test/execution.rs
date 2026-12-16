@@ -289,6 +289,87 @@ impl Runner<'_> {
     }
 
     pub(super) fn snapshot(&mut self, actor: usize, index: usize) -> Result<Snapshot> {
+        let mut snap = self.local_snapshot(actor, index)?;
+        if self.role(actor).is_some_and(space::Role::can_read) {
+            let plan = self.instances[index].plan.verified();
+            let mut edges = std::collections::BTreeMap::new();
+            for (key, row) in &snap.world.rows {
+                for (&field, v) in &row.fields {
+                    let ty = plan.relations[&key.relation].fields[&field].ty.ty;
+                    commonfabric_core_exec::instances::visit_handles(
+                        &plan,
+                        ty,
+                        v,
+                        &row.existence,
+                        &mut self.labels,
+                        &mut |id, interface, label| {
+                            if let Some(provider) =
+                                self.instances.iter().position(|i| i.id == *id.as_bytes())
+                            {
+                                edges.insert((provider, interface), label);
+                            }
+                        },
+                    )
+                    .map_err(debug)?;
+                }
+            }
+            for ((provider, interface), label) in edges {
+                self.project_instance(actor, index, &mut snap, provider, interface, label)?;
+            }
+        }
+        Ok(snap)
+    }
+
+    fn project_instance(
+        &mut self,
+        actor: usize,
+        index: usize,
+        host: &mut Snapshot,
+        provider: usize,
+        interface: InterfaceId,
+        label: commonfabric_core_kernel::TimedLabel,
+    ) -> Result<()> {
+        let snap = self.local_snapshot(actor, provider)?;
+        let source = &self.instances[provider];
+        let browser = client::BrowserSession {
+            id: (actor as u64).to_le_bytes().to_vec(),
+            principal: self.actors[self.session_principals[actor]]
+                .key
+                .did()
+                .to_string(),
+        };
+        let id = commonfabric_core_ir::identity::Id::from_bytes(source.id);
+        let frame = Frame::directory(
+            source.plan.verified().hash(),
+            id,
+            browser,
+            snap.session,
+            snap.world,
+            0,
+        );
+        let declaration = source.declaration(source.source.plans.len() - 1)?;
+        let role = self.role(actor).ok_or("missing role")?;
+        let site = commonfabric_core_server::exec_core::composition::ReferenceSite {
+            handle: id,
+            interface,
+            role,
+            label,
+        };
+        frame
+            .project_reference(
+                &self.instances[index].plan.verified(),
+                site,
+                &declaration,
+                &snap.identity,
+                &mut self.labels,
+                None,
+                &mut host.world,
+                &host.session,
+            )
+            .map_err(debug)
+    }
+
+    fn local_snapshot(&mut self, actor: usize, index: usize) -> Result<Snapshot> {
         let instance = &self.instances[index];
         let plan = instance.plan.verified();
         let principal = &self.actors[self.session_principals[actor]];
@@ -624,69 +705,123 @@ impl Runner<'_> {
         ty: TypeId,
         event: &Expr,
     ) -> Result<Datum> {
-        let index = target.instance;
-        let instance = &self.instances[index];
-        let plan = instance.plan.verified();
-        let Shape::Verb(schema) = &instance.source.outputs[&target.name] else {
+        let source = self.instances[target.instance].source;
+        let Shape::Verb(schema) = &source.outputs[&target.name] else {
             return Err("expected verb".into());
         };
-        let (Shape::Record(names), TypeDef::Row { fields }, Expr::Record(values)) =
-            (&**schema, &plan.types[ty.0 as usize], event)
-        else {
-            let v = self.eval(actor, event, &mut vec![])?;
-            return value::input_datum(
-                &self.instances[index].plan.verified(),
-                ty,
-                &v,
-                &self.labels.public(),
-                Some(schema),
-            );
-        };
-        let schema = names
-            .iter()
-            .zip(fields)
-            .map(|((name, shape), (&id, f))| {
-                (
-                    values.get(name),
-                    shape,
-                    f.optional,
-                    id,
-                    f.ty,
-                    matches!(
-                        plan.types[f.ty.0 as usize],
-                        TypeDef::Reference {
-                            kind: RefKind::RowRef { .. }
-                        }
-                    ),
+        self.event_value(actor, target.instance, ty, schema, event)
+    }
+
+    // Keep typed references out of the JSON expression evaluator, including
+    // inside record and array literals.
+    fn event_value(
+        &mut self,
+        actor: usize,
+        index: usize,
+        ty: TypeId,
+        mut shape: &Shape,
+        expr: &Expr,
+    ) -> Result<Datum> {
+        let optional = matches!(shape, Shape::Optional(_));
+        while let Shape::Optional(inner) = shape {
+            shape = inner;
+        }
+        let plan = self.instances[index].plan.verified();
+        let value = match (&plan.types[ty.0 as usize], shape, expr) {
+            (
+                TypeDef::Reference {
+                    kind: RefKind::Instance { .. },
+                },
+                Shape::Instance,
+                Expr::Instance(provider),
+            ) => {
+                let id = self.instances.get(*provider).ok_or("missing provider")?.id;
+                Value::Reference(commonfabric_core_exec::Reference::Handle(
+                    commonfabric_core_ir::identity::Id::from_bytes(id),
+                ))
+            }
+            (
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { row_type },
+                },
+                _,
+                _,
+            ) => return self.row_argument(actor, index, *row_type, expr),
+            (TypeDef::Optional { .. }, _, Expr::Undefined) => Value::Undefined,
+            (
+                TypeDef::Optional { value },
+                _,
+                Expr::Record(_) | Expr::Array(_) | Expr::Instance(_),
+            ) => Value::Some(self.event_value(actor, index, *value, shape, expr)?),
+            (TypeDef::Array { element }, Shape::Array(item), Expr::Array(items)) => {
+                let element = *element;
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|e| self.event_value(actor, index, element, item, e))
+                        .collect::<Result<_>>()?,
                 )
-            })
-            .collect::<Vec<_>>();
-        let mut args = PlanTable::new();
-        for (expr, shape, optional, id, ty, reference) in schema {
-            let Some(expr) = expr else { continue };
-            let v = if reference {
-                self.row_argument(actor, index, expr)?
-            } else {
+            }
+            (
+                definition @ (TypeDef::Row { .. } | TypeDef::Record { .. }),
+                Shape::Record(names),
+                Expr::Record(values),
+            ) => {
+                let fields: Vec<_> = match definition {
+                    TypeDef::Row { fields } => fields
+                        .iter()
+                        .map(|(id, f)| (id.0, f.ty, f.optional))
+                        .collect(),
+                    TypeDef::Record { fields } => fields
+                        .iter()
+                        .map(|(&id, f)| (id, f.ty, f.optional))
+                        .collect(),
+                    _ => unreachable!(),
+                };
+                if fields.len() != names.len() {
+                    return Err("invalid event record schema".into());
+                }
+                let mut record = PlanTable::new();
+                for ((name, shape), (id, ty, optional)) in names.iter().zip(fields) {
+                    let Some(expr) = values.get(name) else {
+                        continue;
+                    };
+                    if optional && matches!(expr, Expr::Undefined) {
+                        continue;
+                    }
+                    let value = self.event_value(actor, index, ty, shape, expr)?;
+                    if !optional || !matches!(*value.value, Value::Undefined) {
+                        record.insert(id, value);
+                    }
+                }
+                Value::Record(record)
+            }
+            _ => {
                 let v = self.eval(actor, expr, &mut vec![])?;
                 if optional && v.is_null() {
-                    continue;
+                    return Ok(Datum::new(Value::Undefined, self.labels.public()));
                 }
-                value::input_datum(
+                return value::input_datum(
                     &self.instances[index].plan.verified(),
                     ty,
                     &v,
                     &self.labels.public(),
                     Some(shape),
-                )?
-            };
-            args.insert(id.0, v);
-        }
-        Ok(Datum::new(Value::Record(args), self.labels.public()))
+                );
+            }
+        };
+        Ok(Datum::new(value, self.labels.public()))
     }
 
     // A row's identity comes from a delivered export. A structural copy of
     // its visible fields is not a reference to the stored row.
-    fn row_argument(&mut self, actor: usize, index: usize, expr: &Expr) -> Result<Datum> {
+    fn row_argument(
+        &mut self,
+        actor: usize,
+        index: usize,
+        row_type: TypeId,
+        expr: &Expr,
+    ) -> Result<Datum> {
         let Expr::Index(list, position) = expr else {
             return Err("expected a row from read".into());
         };
@@ -712,6 +847,52 @@ impl Runner<'_> {
             .iter()
             .find(|(_, o)| text(&o.name.current) == target.name)
             .ok_or("missing export")?;
+        let view_def = &plan.views[&view];
+        let scanned = (view_def.row_type == row_type).then(|| {
+            let query = &plan.queries[&view_def.query];
+            let commonfabric_core_ir::plan::ElementIdentity::Input { from: origin } =
+                query.identity
+            else {
+                return None;
+            };
+            let Some(commonfabric_core_ir::plan::Operator::Scan { relation }) =
+                query.nodes.get(origin.0 as usize).map(|n| &n.operator)
+            else {
+                return None;
+            };
+            if plan.relations[relation].row_type != row_type {
+                return None;
+            }
+            let mut node = query.output.node;
+            for _ in 0..=query.nodes.len() {
+                if node == origin {
+                    return Some(*relation);
+                }
+                let Some(entry) = query.nodes.get(node.0 as usize) else {
+                    break;
+                };
+                match &entry.operator {
+                    commonfabric_core_ir::plan::Operator::Filter { from, .. }
+                    | commonfabric_core_ir::plan::Operator::Sort { from, .. }
+                    | commonfabric_core_ir::plan::Operator::Window { from, .. }
+                    | commonfabric_core_ir::plan::Operator::TextSearch { from, .. }
+                    | commonfabric_core_ir::plan::Operator::Nearest { from, .. }
+                    | commonfabric_core_ir::plan::Operator::RecomputedSearch { from, .. }
+                    | commonfabric_core_ir::plan::Operator::Project {
+                        from, filter: true, ..
+                    }
+                    | commonfabric_core_ir::plan::Operator::Map {
+                        from,
+                        sub_key: None,
+                        ..
+                    } => {
+                        node = from.node;
+                    }
+                    _ => break,
+                }
+            }
+            None
+        });
         let field = out
             .fields
             .values()
@@ -719,6 +900,18 @@ impl Runner<'_> {
             .ok_or("missing output field")?
             .field;
         let output = self.query(actor, index, view, params)?;
+        if let Some(Some(relation)) = scanned {
+            let row = output.rows.get(i).ok_or("missing row")?;
+            return Ok(Datum::new(
+                Value::Reference(commonfabric_core_exec::Reference::Row(
+                    commonfabric_core_exec::RowKey {
+                        relation,
+                        id: row.id,
+                    },
+                )),
+                row.record.label.clone(),
+            ));
+        }
         if let [row] = output.rows.as_slice()
             && let Value::Array(rows) = &*row.field(field).map_err(debug)?.value
         {
@@ -757,6 +950,39 @@ impl Runner<'_> {
             return Ok(refused(ReasonClass::Policy));
         }
         let mut snap = self.snapshot(actor, index)?;
+        let plan = self.instances[index].plan.verified();
+        let mut edges = vec![];
+        if commonfabric_core_exec::instances::visit_handles(
+            &plan,
+            plan.handlers[&handler].argument_row_type,
+            &arg,
+            &self.labels.public(),
+            &mut self.labels,
+            &mut |id, interface, label| edges.push((id, interface, label)),
+        )
+        .is_err()
+        {
+            return Ok(refused(ReasonClass::Invalid));
+        }
+        for (id, interface, label) in edges {
+            let Some(provider) = self.instances.iter().position(|i| i.id == *id.as_bytes()) else {
+                return Ok(refused(ReasonClass::NotFound));
+            };
+            if !role.can_read()
+                || !self.instances[index]
+                    .plan
+                    .verified()
+                    .accepts_slot(interface, &self.instances[provider].plan.verified())
+            {
+                return Ok(refused(ReasonClass::NotFound));
+            }
+            if self
+                .project_instance(actor, index, &mut snap, provider, interface, label)
+                .is_err()
+            {
+                return Ok(refused(ReasonClass::NotFound));
+            }
+        }
         if let Some(result) = self.dialog_command(actor, index, handler, &arg, &mut snap)? {
             return Ok(result);
         }

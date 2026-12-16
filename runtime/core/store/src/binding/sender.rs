@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Independent deployment bounds on live sender rows in one space.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SenderLimits {
     pub rows: u64,
     pub rows_per_principal: u64,

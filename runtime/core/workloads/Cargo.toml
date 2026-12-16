@@ -62,3 +62,15 @@ path = "effects/tests.rs"
 [[test]]
 name = "chat-extensions"
 path = "chat-extensions/tests.rs"
+
+[[test]]
+name = "mail"
+path = "mail/tests.rs"
+
+[[example]]
+name = "mail-store"
+path = "mail/figures.rs"
+
+[[example]]
+name = "mail-floors"
+path = "mail/floors_main.rs"

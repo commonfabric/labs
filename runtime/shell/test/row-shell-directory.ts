@@ -123,6 +123,7 @@ export async function withDirectory(
   ) => Promise<ReturnType<typeof buildManifest>> = publish,
   devReload = false,
   settings: Record<string, unknown> = {},
+  binary: "commonfabric-row-server" | "cf" = "commonfabric-row-server",
 ) {
   const dir = await Deno.makeTempDir();
   try {
@@ -131,6 +132,7 @@ export async function withDirectory(
       fromFileUrl(
         new URL("../../core/server/tests/driver.rs", import.meta.url),
       ),
+      binary,
     );
     const seed = crypto.getRandomValues(new Uint8Array(32));
     const identity = new SigningKey(seed).did;
@@ -152,7 +154,9 @@ export async function withDirectory(
       data_dir: dir,
     };
     const path = dir + "/server.json";
-    const args = ["--compile-mode", "in-process", path];
+    const args = binary === "cf"
+      ? ["serve", "--compile-mode", "in-process", "--config", path]
+      : ["--compile-mode", "in-process", path];
     const env = {
       CF_SIGNING_SEED_FILE: dir + "/seed",
       CF_DEV_RELOAD: String(devReload),
@@ -224,6 +228,8 @@ export async function invite(deployment: Installed, key: SigningKey) {
     uses: 1,
     role: 2,
     note: "Join as writer",
+    spaceName: "Café",
+    inviterName: "Renée",
     expiresAtMs: BigInt(Date.now() + 60000),
   });
   const signed = spaceReviewSigningBytes({

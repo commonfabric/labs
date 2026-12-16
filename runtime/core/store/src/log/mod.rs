@@ -17,7 +17,7 @@ use crate::{
     schema::{
         Index, RelationKey, Value,
         key::Kind,
-        outcome::{Disposition, Outcome, Reason, ReasonClass},
+        outcome::{Detail, Disposition, Limit, Outcome, Reason, ReasonClass},
     },
 };
 
@@ -68,7 +68,7 @@ impl RefusalReason {
         Self::Denied(Reason::new(class))
     }
 
-    /// Preserves the observations released by the original decision on retry.
+    /// Converts a refusal without an invocation's observation label.
     pub fn disposition(self) -> Disposition {
         match self {
             Self::Denied(reason) => Disposition::Refused { reason },
@@ -114,12 +114,24 @@ impl EventOutcome {
         }
     }
 
-    pub(crate) fn refuse(&mut self, reason: RefusalReason) {
+    /// Replaces a provisional decision after a failed commit check.
+    pub fn refuse(&mut self, reason: RefusalReason) {
         if let Self::Invocation { receipt, applied } = self {
             *applied = false;
             if !matches!(receipt.disposition, Disposition::Undisclosed) {
-                receipt.disposition = reason.disposition();
-                receipt.observation = None;
+                // CALL-29. The bound depends on the handler's reads. Without
+                // an observation label only the budget class can be released.
+                if reason == RefusalReason::CommitPages && receipt.observation.is_some() {
+                    receipt.disposition = Disposition::Refused {
+                        reason: Reason::detailed(Detail::Limit {
+                            limit: Limit::CommitPages,
+                            value: crate::binding::COMMIT_PAGES as u64,
+                        }),
+                    };
+                } else {
+                    receipt.observation = None;
+                    receipt.disposition = reason.disposition();
+                }
             }
         } else {
             *self = Self::Refused(reason);

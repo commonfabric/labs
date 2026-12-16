@@ -2,6 +2,11 @@
 //! and the final projection of item holes and event arguments.
 use super::*;
 
+pub(super) struct CollectionRows {
+    owned: bool,
+    equality: bool,
+}
+
 #[derive(Default)]
 struct Pipeline {
     skip: Option<NodeId>,
@@ -24,6 +29,7 @@ pub(super) struct PipelineOutput {
     pub mapped: bool,
     pub window: Option<Window>,
     pub untraced: bool,
+    pub collection_type: Option<TypeId>,
 }
 
 impl Pipeline {
@@ -606,6 +612,7 @@ impl<'a> Lower<'a, '_> {
                 ParameterSource::CurrentDate => {
                     pipe.inputs.insert(ViewInput::CurrentDate);
                 }
+                ParameterSource::Caller => {}
                 _ => return Err(f.fail("unsupported list parameter")),
             }
             arguments.push(pipe.parameter(param));
@@ -780,6 +787,116 @@ impl<'a> Lower<'a, '_> {
         Ok(Some((edge, spec)))
     }
 
+    /// Recognizes stages that preserve the rows of a stored collection.
+    pub(super) fn collection_rows(
+        &mut self,
+        f: &Frame,
+        mut e: &'a Expression<'a>,
+    ) -> Result<Option<CollectionRows>> {
+        let mut staged = false;
+        let mut equality = false;
+        while let Expression::CallExpression(call) = e.get_inner_expression() {
+            let Ty::Method(_, method) = self.graph.operation(&f.file, call)? else {
+                return Ok(None);
+            };
+            match method.as_str() {
+                "filter" => {
+                    // Preserve the field IDs until verification can prove
+                    // the exact comparison from the lowered function.
+                    equality = self.graph.callback(&f.file, call).is_ok_and(|body| {
+                        let Some(Expression::BinaryExpression(test)) =
+                            body.returned().map(Expression::get_inner_expression)
+                        else {
+                            return false;
+                        };
+                        test.operator.as_str() == "==="
+                            && [&test.left, &test.right].iter().any(|side| {
+                                matches!(
+                                    side.get_inner_expression(),
+                                    Expression::StaticMemberExpression(_)
+                                )
+                            })
+                            && [&test.left, &test.right].iter().all(|side| {
+                                !matches!(
+                                    side.get_inner_expression(),
+                                    Expression::CallExpression(_)
+                                )
+                            })
+                    });
+                }
+                "toSorted" | "slice" | "toReversed" => {}
+                _ => return Ok(None),
+            }
+            let Some(member) = call.callee.as_member_expression() else {
+                return Ok(None);
+            };
+            staged = true;
+            e = member.object();
+        }
+        let Some(Binding::Field(name)) = self.binding(f, e) else {
+            return Ok(None);
+        };
+        let Some(slot) = self.state.get(&name) else {
+            return Ok(None);
+        };
+        let input = &self.plan.inputs[&slot.input];
+        Ok(
+            (staged && slot.field.is_none() && input.wish.is_none()).then_some(CollectionRows {
+                owned: input.default.is_some(),
+                equality,
+            }),
+        )
+    }
+
+    /// Assigns the longest keys first so an equality can share an ordered
+    /// prefix regardless of the order of the exports (PLAN-101).
+    pub(in crate::lower) fn declare_window_indexes(&mut self) {
+        let mut reads = self
+            .plan
+            .queries
+            .keys()
+            .filter_map(|&id| {
+                commonfabric_core_verify::row_lookup(&self.plan, id).map(|read| (id, read))
+            })
+            .collect::<Vec<_>>();
+        reads.sort_by_key(|(_, read)| std::cmp::Reverse(read.keys().len()));
+        for (id, read) in reads {
+            let relation = read.relation;
+            let def = &self.plan.relations[&relation];
+            let existing = def.indexes.iter().find_map(|(&id, index)| {
+                matches!(index,IndexDef::Ordered{keys} if read.accepts(def,keys)).then_some(id)
+            });
+            let index = existing.unwrap_or_else(|| {
+                let keys = read.keys();
+                let indexes = &mut self.plan.relations.get_mut(&relation).unwrap().indexes;
+                // Keep the field and direction as the ID of a single sort.
+                let mut number = read.sort.as_ref().map_or(0, |(field, direction)| {
+                    field.0
+                        ^ if *direction == Direction::Descending {
+                            1 << 31
+                        } else {
+                            0
+                        }
+                });
+                if let Some(eq) = &read.equality {
+                    number = number.rotate_left(13)
+                        ^ eq.field.0.wrapping_mul(0x9e3779b1)
+                        ^ keys.len() as u32;
+                }
+                while indexes.contains_key(&SearchIndexId(number)) {
+                    number = number.wrapping_add(1);
+                }
+                let index = SearchIndexId(number);
+                indexes.insert(index, IndexDef::Ordered { keys });
+                index
+            });
+            self.plan
+                .interface
+                .index_reads
+                .insert(id, IndexRead { relation, index });
+        }
+    }
+
     pub(super) fn pipeline_output(
         &mut self,
         f: &mut Frame,
@@ -806,24 +923,55 @@ impl<'a> Lower<'a, '_> {
         };
         let mut mapped = map.is_some();
         let mut tail = None;
-        let mut edge = if let Some((edge, spec)) = self.output_window(&mut pipe, f, e, path)? {
-            mapped = true;
-            tail = Some(spec);
-            edge
-        } else if let Some(edge) = self.vector_window(&mut pipe, window)? {
-            edge
-        } else if map.is_none_or(|c| {
-            self.graph
-                .callback(&f.file, c)
-                .is_ok_and(|body| body.params.items.len() == 1)
-        }) && self.keyed_source(f, window, 0)? == Some(true)
-        {
-            // A bare union exports one value per row just like an identity map.
-            mapped = !count;
-            self.list_source(&mut pipe, window, 0)?
-        } else {
-            return Ok(None);
-        };
+        let mut collection_type = None;
+        // A local collection retains its stored field IDs through the sort.
+        // A supplied collection can require the provider's record layout.
+        let collection = self.collection_rows(f, window)?.filter(|source| {
+            !count
+                && map.is_none_or(|c| {
+                    source.equality
+                        && self
+                            .graph
+                            .callback(&f.file, c)
+                            .is_ok_and(|body| body.params.items.len() == 1)
+                })
+        });
+        let local = collection
+            .as_ref()
+            .is_some_and(|source| source.owned || source.equality);
+        let mut edge =
+            if !local && let Some((edge, spec)) = self.output_window(&mut pipe, f, e, path)? {
+                mapped = true;
+                tail = Some(spec);
+                edge
+            } else if let Some(edge) = self.vector_window(&mut pipe, window)? {
+                edge
+            } else if map.is_none_or(|c| {
+                self.graph
+                    .callback(&f.file, c)
+                    .is_ok_and(|body| body.params.items.len() == 1)
+            }) && self.keyed_source(f, window, 0)? == Some(true)
+            {
+                // A bare union exports one value per row just like an identity map.
+                mapped = !count;
+                self.list_source(&mut pipe, window, 0)?
+            } else if collection.is_some() {
+                // A bare sort or filter exports the stored columns (PLAN-102).
+                // A map that returns a reference still exports that one value.
+                mapped = true;
+                let edge = self.list_source(&mut pipe, window, 0)?;
+                if map.is_none()
+                    && let TypeDef::Reference {
+                        kind: RefKind::RowRef { row_type },
+                    } = self.plan.types[edge.row_type.0 as usize]
+                {
+                    collection_type = Some(row_type);
+                }
+
+                edge
+            } else {
+                return Ok(None);
+            };
         let hit = edge.row_type;
         if let Some(map) = map {
             edge = self.project(&mut pipe, edge, map, None)?;
@@ -874,6 +1022,7 @@ impl<'a> Lower<'a, '_> {
             edge,
             value,
             mapped,
+            collection_type,
         }))
     }
 

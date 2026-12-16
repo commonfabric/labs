@@ -61,6 +61,7 @@ struct Lower<'a, 'b> {
     member_floors: Map<(InterfaceId, String), PolicyId>,
     member_handlers: Map<(InterfaceId, VerbId), HandlerId>,
     sinks: Vec<Sink>,
+    guest_writes: Vec<Sink>,
     notices: Vec<Error>,
     active: Set<Key>,
     sites: Map<(String, u32), String>,
@@ -226,6 +227,15 @@ fn build(
         }
     }
     composition::storage(&mut patterns, &sequence, &mut decl, &graph.facts)?;
+    if !graph.facts.guests.is_empty() {
+        let clears: Vec<_> = decl
+            .handlers
+            .iter()
+            .filter(|h| h.starts_with("presence:"))
+            .map(|h| format!("clear-{h}"))
+            .collect();
+        decl.handlers.extend(clears);
+    }
     let lineage = req.lineage(graph.analysis);
     for name in &mut decl.policies {
         if let Some(path) = name.strip_suffix(":Confidential") {
@@ -314,6 +324,7 @@ fn build(
             member_floors: Map::new(),
             member_handlers: Map::new(),
             sinks: vec![],
+            guest_writes: vec![],
             notices: vec![],
             active: Set::new(),
             sites,
@@ -404,6 +415,7 @@ fn build(
             }
         }
         l.outputs(&body_file, body, &root, outputs, &output)?;
+        l.declare_window_indexes();
         if l.graph.facts.listing_permissions.contains(&origin) {
             for (&view, out) in &l.plan.interface.outputs {
                 if !out.fields.is_empty() {
@@ -447,7 +459,10 @@ fn build(
         }
         l.bind_operations()?;
         policies.extend(l.plan.policies.clone());
-        let flows = flow::check(&policies, l.sinks, &inputs, l.graph.budget)?;
+        // A field setter has no instruction of its own in the view's SSA.
+        // Check its flow separately from the debug entries keyed by instruction.
+        flow::check(&policies, l.guest_writes, true, &inputs, l.graph.budget)?;
+        let flows = flow::check(&policies, l.sinks, false, &inputs, l.graph.budget)?;
         for (id, mut trace) in l.arguments {
             flow::expand(&mut trace, &inputs, l.graph.budget)?;
             inputs.entry(id).or_default().extend(trace);

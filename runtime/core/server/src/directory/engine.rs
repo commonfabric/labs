@@ -155,7 +155,11 @@ pub(super) fn handles(
         && (!plan.plan.interface.reviewed_writers.is_empty()
         || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
         || plan.plan.types.iter().any(|ty| matches!(ty, commonfabric_core_ir::plan::TypeDef::Blob))
-        || plan.plan.reads_membership()
+        // A room must be evaluated against the browser's live session image.
+        // For that combination the engine carries the reader's members there.
+        || (plan.plan.reads_membership()
+            && !(plan.plan.reads_space_members()
+                && plan.plan.queries.values().any(|q| q.reads_presence())))
         || needs_user_projection(&plan.plan, peer)
         || plan.plan.templates.values().any(|t| proposes_space_act(&t.root))
         || install::configured(live.core.store(), plan.plan.header.lineage)
@@ -308,6 +312,13 @@ impl Live {
         }
         let engine = self.engine.as_mut().unwrap();
 
+        if writing || !engine.clients.contains_key(&peer.id) {
+            engine.core.prepare_writer(
+                &mut store,
+                engine.paused.as_mut().unwrap().labels_mut(),
+                actor,
+            )?;
+        }
         let queue = &engine.queue;
         engine.clients.retain(|_, c| {
             let live = c

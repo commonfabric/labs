@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::runtime::{ExecutionOrigin, Run, SnapshotReader, Staged, execute};
+use crate::runtime::{ExecutionOrigin, Limit, Run, SnapshotReader, Staged, execute};
 use crate::{
     Datum, Refusal, RowKey, Value, VerifiedPlan, World,
     cfc::{self, Session},
@@ -35,7 +35,10 @@ pub use query::{OutputRow, QueryOutput};
 // Even a zero-fuel run must deliver the machine's labeled exhaustion fault.
 fn require_available(input: &Datum, labels: &mut LabelDictionary) -> Result<(), Refusal> {
     let mut remaining = types::MAX_INPUT_NODES as u64;
-    if crate::availability::nested(input, labels, &mut remaining, 0)?.is_some() {
+    if crate::availability::nested(input, labels, &mut remaining, 0)
+        .map_err(crate::availability::TraversalError::refusal)?
+        .is_some()
+    {
         return Err(Refusal::Refused);
     }
     Ok(())
@@ -53,6 +56,9 @@ pub struct EvalCounters {
     pub function_steps: u64,
     pub query_evaluations: u64,
     pub fuel_used: u64,
+    /// The bound a refused evaluation reached, where the evaluator knows it.
+    /// It depends on everything the evaluation read.
+    pub limit: Option<(Limit, u64)>,
     pub(crate) observations: Option<crate::runtime::Observations>,
     pub(crate) unavailable: Option<crate::availability::Unavailable>,
     pub(crate) query_fault_label: Option<TimedLabel>,

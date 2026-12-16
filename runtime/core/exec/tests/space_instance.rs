@@ -665,6 +665,8 @@ fn t_space_12_native_changes_retain_the_signed_surface_in_the_space_log() {
             max_uses: 1,
             expires_at_ms: 150,
             note: "Join",
+            space_name: None,
+            inviter_name: None,
             secret: None,
         }),
         Delete(ID),

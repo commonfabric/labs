@@ -1,5 +1,10 @@
 import { parseDid } from "@commonfabric/identity/peer";
 
+import {
+  bindGuest,
+  type GuestSession,
+  type SubmitGuest,
+} from "../guest/compiled.ts";
 import type {
   Change,
   InstanceId,
@@ -31,11 +36,44 @@ type Report = (
 ) => void;
 type Fault = "unknown-target" | "invalid-change";
 
-/** The events each control's binding accepts only from the control itself. */
-const OWN_EVENTS = new Map([
-  ["cf-chip", ["cf-click", "cf-remove"]],
-  ["cf-list-item", ["cf-click", "cf-expand"]],
-  ["cf-tabs", ["cf-change"]],
+const TEXT_EVENTS = new Map<string, readonly string[]>([
+  ["cf-input", ["value"]],
+  ["cf-change", ["value"]],
+  ["cf-submit", ["value"]],
+  ["cf-keydown", ["key", "shiftKey", "ctrlKey", "metaKey", "altKey"]],
+]);
+
+const SELECTION = ["from", "to", "version", "hasUnconfirmedBefore"];
+
+/**
+ * Scalar fields a control can supply under CLIENT-30. Keep this in step with
+ * the compiler's `sent_data`. Omitted events carry no data. In particular,
+ * focus, blur and key presses can echo text the pattern put in the editor.
+ */
+const EVENT_DATA = new Map<string, Map<string, readonly string[]>>([
+  ["cf-checkbox", new Map([["cf-change", ["checked"]]])],
+  [
+    "cf-code-editor",
+    new Map([["cf-change", SELECTION], ["cf-selection-change", SELECTION]]),
+  ],
+  ["cf-collapsible", new Map([["cf-toggle", ["open"]]])],
+  ["cf-image-input", new Map([["cf-change", ["value"]]])],
+  ["cf-input", TEXT_EVENTS],
+  [
+    "cf-keybind",
+    new Map([[
+      "cf-keybind",
+      ["code", "key", "alt", "ctrl", "meta", "shift", "repeat"],
+    ]]),
+  ],
+  ["cf-list-item", new Map([["cf-expand", ["expanded"]]])],
+  ["cf-markdown", new Map([["cf-checkbox-change", ["checked", "index"]]])],
+  ["cf-message-input", new Map([["cf-send", ["message"]]])],
+  ["cf-principal-input", new Map([["cf-change", ["value"]]])],
+  ["cf-select", new Map([["cf-change", ["value"]], ["change", ["value"]]])],
+  ["cf-submit-input", new Map([["submit", ["text", "value"]]])],
+  ["cf-tabs", new Map([["cf-change", ["value"]]])],
+  ["cf-textarea", TEXT_EVENTS],
 ]);
 
 const EDITING_EVENTS = new Set([
@@ -172,6 +210,8 @@ export interface RendererOptions {
     owningRow?: string;
     disclosed: Record<string, string>;
   }) => ((event: RenderEvent) => void) | undefined;
+  readonly guests?: GuestSession;
+  readonly onGuest?: SubmitGuest;
   readonly onEvent?: (event: RenderEvent) => void;
   readonly onUnavailable?: (
     change: Extract<Change, { kind: "SlotError" }>,
@@ -507,18 +547,24 @@ export class Renderer {
         }
       }
     }
+    const fileLocation = (hole: number) => {
+      let owner = this.#instance(instance);
+      while (owner && !owner.item) owner = owner.owner;
+      const row = owner ? String(owner.item!.key) : "0".repeat(64);
+      return { view, row, column: definition.holes.get(hole)!.field };
+    };
     for (const [hole, targets] of blueprint.holes) {
       holes.set(
         hole,
         targets.map(({ path, name, sink, component }) => {
           const node = atPath(fragment, path);
           const { write, dispose } = sink.kind === "BlobSource"
-            ? fileWriter(node, name, this.#options.files, () => {
-              let owner = this.#instance(instance);
-              while (owner && !owner.item) owner = owner.owner;
-              const row = owner ? String(owner.item!.key) : "0".repeat(64);
-              return { view, row, column: definition.holes.get(hole)!.field };
-            })
+            ? fileWriter(
+              node,
+              name,
+              this.#options.files,
+              () => fileLocation(hole),
+            )
             : proposed(node, name) ?? makeWriter(
               node,
               name,
@@ -537,6 +583,38 @@ export class Renderer {
         }),
       );
     }
+    for (const { path, node, index } of blueprint.guests) {
+      const element = atPath(fragment, path);
+      const { guests, onGuest } = this.#options;
+      // The first paint has no authenticated transport. Keep the frame
+      // inert until the live renderer takes ownership.
+      if (!guests || !onGuest || !(element instanceof HTMLElement)) {
+        for (const { hole } of node.bindings) {
+          if (hole !== undefined) holes.set(hole, []);
+        }
+        continue;
+      }
+      const guest = bindGuest(
+        guests,
+        element,
+        node,
+        templateKey.planHash,
+        instance,
+        index,
+        onGuest,
+        this.#options.files,
+        fileLocation,
+      );
+      cleanups.push(guest.close);
+      for (const { hole } of node.bindings) {
+        if (hole === undefined) continue;
+        holes.set(hole, [...holes.get(hole) ?? [], {
+          node: element,
+          editingValue: false,
+          write: (value) => guest.write(hole, value),
+        }]);
+      }
+    }
     const regions = blueprint.regions.map((
       { path, arms, fallback },
     ): Region => ({
@@ -554,11 +632,12 @@ export class Renderer {
       anchor: atPath(fragment, path),
     }));
     for (
-      const [bindingIndex, { path, eventType, handles, payload, review }]
+      const [bindingIndex, { path, eventType, handles, payload, review, guest }]
         of blueprint
           .events
           .entries()
     ) {
+      if (guest) continue;
       const element = atPath(fragment, path) as DomElement;
       if (
         element.localName === "cf-file" && eventType === "cf-files" &&
@@ -956,12 +1035,12 @@ export class Renderer {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
     }
-    // These events describe the control that sends them. The same event from
-    // a control nested inside, such as a tab panel's cf-change or a chip in a
-    // list item, belongs to that control's own binding.
+    // A nested control owns its edits. Ordinary clicks can still activate
+    // a button through a child such as an icon.
     if (
-      OWN_EVENTS.get(element.localName)?.includes(event.type) &&
-      !Object.is(event.target, element)
+      !Object.is(event.target, element) &&
+      (event.type.startsWith("cf-") || event.type === "input" ||
+        event.type === "change" || event.type === "submit")
     ) return;
     if (event.type === "submit") event.preventDefault();
     if (
@@ -985,15 +1064,11 @@ export class Renderer {
         result?.handled ? result.value : handleValue(element, event, name),
       ];
     }));
-    const detail: unknown = payloadNames.length
-      ? Reflect.get(event, "detail")
-      : undefined;
     const payload = Object.fromEntries(payloadNames.flatMap((name) => {
       const value = payloadValue(
         this.#options.components,
         element,
         event,
-        detail,
         name,
       );
       return value === undefined ? [] : [[name, value] as const];
@@ -1137,31 +1212,70 @@ function runCleanups(cleanups: readonly (() => void)[]): void {
   }
 }
 
-/** Reads own detail data without invoking accessors on the payload. */
+/** Reads a declared event argument without consulting other DOM properties. */
 function payloadValue(
   components: ComponentBindingRegistry | undefined,
   element: DomElement,
   event: Event,
-  detail: unknown,
   name: string,
 ) {
-  // A compiled `detail` argument carries the scalar from `detail.value`.
+  if (!element.localName.includes("-")) {
+    if (
+      event.type === "pointermove" && (name === "x" || name === "y") &&
+      typeof PointerEvent !== "undefined" && event instanceof PointerEvent
+    ) return event[name];
+    return enteredValue(element, event, name);
+  }
+  if (!Object.is(event.target, element) || !(event instanceof CustomEvent)) {
+    return;
+  }
+  // The core wraps a scalar for a handler taking { detail: { value } }.
   const field = name === "detail" ? "value" : name;
+  if (!EVENT_DATA.get(element.localName)?.get(event.type)?.includes(field)) {
+    return;
+  }
   const supplied = components?.readPayload?.(element, event, field);
   if (supplied !== undefined) return scalarEventValue(supplied);
+  const detail: unknown = event.detail;
   if (detail !== null && typeof detail === "object") {
-    const property = Object.getOwnPropertyDescriptor(detail, field);
-    if (property || name === "detail") return scalarEventValue(property?.value);
+    return scalarEventValue(
+      Object.getOwnPropertyDescriptor(detail, field)?.value,
+    );
   }
-  return handleValue(element, event, name);
 }
 
-/** Reads a declared value from the event or its bound element. */
-function handleValue(element: DomElement, event: Event, name: string) {
-  for (const source of [event, element]) {
-    const value = scalarEventValue(Reflect.get(source, name));
-    if (value !== undefined) return value;
+/** Reads only a native control's own edit. DOM adapters have no HTML classes. */
+function enteredValue(element: DomElement, event: Event, name: string) {
+  if (
+    (event.type !== "input" && event.type !== "change") ||
+    !Object.is(event.target, element)
+  ) return;
+  const tag = element.localName;
+  if (tag !== "input" && tag !== "textarea" && tag !== "select") return;
+  if (
+    typeof HTMLInputElement !== "undefined" &&
+    !(element instanceof HTMLInputElement ||
+      element instanceof HTMLTextAreaElement ||
+      element instanceof HTMLSelectElement)
+  ) return;
+  if (name === "type") return event.type;
+  const type = element.getAttribute("type")?.toLowerCase();
+  const checkable = tag === "input" &&
+    (type === "checkbox" || type === "radio");
+  if (name === (checkable ? "checked" : "value")) {
+    return scalarEventValue(Reflect.get(element, name));
   }
+}
+
+/** Uses the same native edit boundary for unregistered scalar handles. */
+function handleValue(element: DomElement, event: Event, name: string) {
+  if (
+    name === "key" &&
+    ["keydown", "keypress", "cf-keydown", "cf-keypress"].includes(event.type)
+  ) {
+    return scalarEventValue(Reflect.get(event, name));
+  }
+  return enteredValue(element, event, name);
 }
 
 /** Copies only scalar data into an event argument. */

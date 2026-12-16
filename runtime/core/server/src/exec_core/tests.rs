@@ -571,3 +571,48 @@ fn retained_plans_require_the_current_root_and_all_stored_imports() {
     assert!(other.root(child_hash).is_some());
     assert!(!other.entries.contains_key(&root));
 }
+
+#[test]
+fn plan_assets_install_allows_active_followed_plan_and_refuses_replacement() {
+    use commonfabric_core_store::space::follow::{Mode, Origin, Settings, Target};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("followed-root")).unwrap();
+    let plan = fixture();
+    let hash = executable_hash(&plan).unwrap();
+    store.install_plan(&plan).unwrap();
+    store
+        .write(|writer| {
+            writer.record_follow(
+                Origin {
+                    owner: PrincipalId([1; 32]),
+                    delegate: None,
+                    position: 0,
+                    recorded_at_ms: 0,
+                },
+                Target {
+                    lineage: plan.header.lineage.0,
+                    source_space: [2; 32],
+                    publisher: PrincipalId([3; 32]),
+                },
+                Settings {
+                    mode: Mode::Auto,
+                    hold_ms: 0,
+                    keeps_source: true,
+                },
+            )
+        })
+        .unwrap();
+    let active_assets = PlanAssets::from_store(&store, hash).unwrap();
+    active_assets.install(&mut store).unwrap();
+
+    let mut replacement = plan;
+    replacement.types.push(replacement.types[0].clone());
+    let replacement_hash = write(dir.path(), &replacement);
+    let replacement_assets = PlanAssets::catalog(dir.path(), replacement_hash, &[]).unwrap();
+    let error = replacement_assets.install(&mut store).unwrap_err();
+    assert!(
+        error.to_string().contains("Cannot save a followed lineage"),
+        "unexpected error: {error}"
+    );
+}

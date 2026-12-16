@@ -24,9 +24,19 @@ import {
 
 import { action, element } from "./controls.ts";
 import type { PersonalDirectory } from "./directory.ts";
+import { invitationClaims } from "./join-link.ts";
 import { singleton } from "./membership.ts";
 
 const roles = ["sender", "reader", "writer", "owner"];
+
+/** Decodes an optional UTF-8 claim exactly as the issuer supplied it. */
+function invitationName(value?: ResultValue) {
+  if (value === undefined) return;
+  if (value.kind !== "bytes") throw new Error("Invalid invitation name");
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+    value.value,
+  );
+}
 
 /** Reads terms without requesting a member-only description before redemption. */
 export async function previewInvitation(
@@ -70,13 +80,14 @@ export async function previewInvitation(
       },
       rows: {
         kind: "record",
-        fields: ["bytes", "enum", "int", "bytes", "bytes"].map((name, i) => ({
-          id: i + 1,
-          name: String(i + 1),
-          label: "",
-          optional: i === 4,
-          type: { kind: "scalar", name },
-        })),
+        fields: ["bytes", "enum", "int", "bytes", "bytes", "bytes", "bytes"]
+          .map((name, i) => ({
+            id: i + 1,
+            name: String(i + 1),
+            label: "",
+            optional: i >= 4,
+            type: { kind: "scalar", name },
+          })),
       },
     }],
   };
@@ -96,6 +107,8 @@ export async function previewInvitation(
     role: roles[role.value],
     expires: expires.value,
     issuer: didFromDigest(issuer.value),
+    spaceName: invitationName(fields.get(6)?.value),
+    inviterName: invitationName(fields.get(7)?.value),
     rootLineage: root?.kind === "bytes" ? root.value.toHex() : "Empty space",
   };
 }
@@ -351,6 +364,10 @@ export async function membersPanel(
         remaining.value + " uses left",
         "Expires " + new Date(Number(expires.value)).toISOString(),
         "From " + didFromDigest(issuer.value),
+        ...invitationClaims({
+          spaceName: invitationName(fields.get(11)?.value),
+          inviterName: invitationName(fields.get(12)?.value),
+        }),
         addressee ?? "Anyone with this link",
       ].join(" · ") + " ",
     );
@@ -382,13 +399,19 @@ export async function membersPanel(
   note.placeholder = "Invitation note";
   note.setAttribute("aria-label", "Invitation note");
   note.maxLength = 500;
+  const names = ["Space name", "Inviter name"].map((label) => {
+    const input = element("input");
+    input.placeholder = label + " (optional)";
+    input.setAttribute("aria-label", label);
+    return input;
+  });
   const minutes = element("input");
   minutes.type = "number";
   minutes.min = "0";
   minutes.step = "any";
   minutes.value = "60";
   minutes.setAttribute("aria-label", "Lifetime in minutes");
-  panel.append(note, minutes, " minutes ");
+  panel.append(note, ...names, minutes, " minutes ");
   const issue = async (addressed: boolean) => {
     const principal = addressed ? person.value.trim() : "";
     const addressee = addressed ? spaceDigest(principal) : undefined;
@@ -407,7 +430,12 @@ export async function membersPanel(
     const expiresAtMs = BigInt(Date.now()) + BigInt(ms);
     const value = role.value === "2" ? 2 : 1;
     const text = note.value;
+    const claims = {
+      spaceName: names[0].value || undefined,
+      inviterName: names[1].value || undefined,
+    };
     const args = inviteArguments({
+      ...claims,
       id,
       role: value,
       addressee,
@@ -426,6 +454,7 @@ export async function membersPanel(
           "One use",
           "Expires " + new Date(Number(expiresAtMs)).toISOString(),
           text,
+          ...invitationClaims(claims),
           warning,
         ].join("\n"),
       );

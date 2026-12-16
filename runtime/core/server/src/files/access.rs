@@ -46,7 +46,7 @@ impl Shared {
             .ok()?
             .modules
             .remove(specifier)
-            .map(String::into_bytes)
+            .and_then(|text| commonfabric_core_ir::bundle::source_bytes(specifier, &text).ok())
     }
 }
 

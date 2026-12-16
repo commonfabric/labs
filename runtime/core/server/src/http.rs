@@ -507,8 +507,11 @@ impl PlanAssets {
             })
             .collect::<HostResult<Vec<_>>>()?;
         commonfabric_core_exec::space_instance::following::retain_imports(store, imports)?;
-        for (_, asset) in self.installed_plans() {
-            store.install_plan(asset.installed.verified().executable())?;
+        for (hash, asset) in self.installed_plans() {
+            let plan = asset.installed.verified().executable();
+            if store.active_plan(plan.header.lineage)? != Some(*hash) {
+                store.install_plan(plan)?;
+            }
         }
         Ok(())
     }
@@ -918,6 +921,12 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
 /// own origin: the description and the build, which carry no credential, and
 /// the requests that carry a session token in a header (CONN-13).
 fn cross_origin_methods(path: &str) -> Option<&'static str> {
+    let plan_file = path.strip_prefix("/spaces/").is_some_and(|rest| {
+        let mut parts = rest.splitn(5, '/');
+        matches!((parts.next(),parts.next(),parts.next(),parts.next(),parts.next()),
+            (Some(space),Some("plans"),Some(hash),Some("files"),Some(file))
+                if !space.is_empty() && !hash.is_empty() && !file.is_empty())
+    });
     let bootstrap = path
         .strip_prefix("/spaces/")
         .and_then(|rest| rest.strip_suffix("/api/bootstrap"))
@@ -925,7 +934,7 @@ fn cross_origin_methods(path: &str) -> Option<&'static str> {
     match path {
         "/.well-known/cf-server" | "/build-manifest.json" => Some("GET"),
         "/api/upload" | "/api/fetch" => Some("POST"),
-        _ if path.starts_with("/assets/") || bootstrap => Some("GET"),
+        _ if path.starts_with("/assets/") || bootstrap || plan_file => Some("GET"),
         _ => None,
     }
 }

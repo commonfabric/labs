@@ -557,6 +557,8 @@ pub(super) fn declarations<'a>(
             let fresh = !decl.handlers.contains(&name);
             if fresh {
                 decl.handlers.push(name.clone());
+                // An event can be the only use of an instance interface.
+                interface::declare(&ts[0], decl)?;
                 for (n, field) in ts[0].fields().into_iter().flatten() {
                     if schema::attribute(field, "RequiresMemberIntegrity").is_some() {
                         decl.policies.push(format!("{name}.{n}:requirement"));

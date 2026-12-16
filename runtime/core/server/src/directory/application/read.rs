@@ -5,7 +5,9 @@ use crate::{
     auth::did,
     describe::Delivery,
     directory::views::{Demand, InstancePlan},
-    protocol::{Dictionaries, Positions, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow},
+    protocol::{
+        Dictionaries, Positions, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow, call,
+    },
 };
 use commonfabric_core_exec::{
     client::{
@@ -30,7 +32,12 @@ pub(crate) struct Read {
     pub(super) slot: ViewId,
     recipient: Recipient,
     pub positions: Positions,
+    pub(in crate::directory) unchanged: bool,
+    pub(in crate::directory) deferred: bool,
     pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
+    /// The bound the last refused release reached, where this session may
+    /// be told it.
+    pub(in crate::directory) limit: Option<(call::Limit, u64)>,
 }
 
 type DeliveredRow<'a> = (Id, &'a PlanTable<u32, Option<views::Field>>);
@@ -206,7 +213,10 @@ impl Read {
                 id: peer.id.to_vec(),
             }),
             positions: Positions::default(),
+            unchanged: false,
+            deferred: false,
             dependencies: Default::default(),
+            limit: None,
         })
     }
 
@@ -226,6 +236,20 @@ impl Read {
             .filter(|p| p.hash == self.hash)
     }
 
+    // Keep the previous delivery until the directory holds all source turns.
+    fn defer(
+        &mut self,
+        live: &Live,
+        delta: bool,
+        dependencies: &std::collections::BTreeSet<[u8; 32]>,
+    ) -> bool {
+        self.deferred = delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow());
+        if self.deferred {
+            self.dependencies.extend(dependencies);
+        }
+        self.deferred
+    }
+
     pub fn release(
         &mut self,
         live: &Live,
@@ -235,19 +259,21 @@ impl Read {
         tables: &mut Dictionaries,
         delta: bool,
     ) -> Option<Vec<u8>> {
+        self.limit = None;
+        self.deferred = false;
         // The first release shares the subscription's authenticated turn.
         // Every subsequent release reopens the branch under live authority.
         let mut installed = match self.initial.take() {
             Some(plan) => *plan,
             None => self.current(live, peer, demand.branch)?,
         };
-        if let Some(browser) = &mut self.browser {
+        if self.browser.is_some() {
             installed.ui = Some(super::Ui::load(
                 live.core.store(),
                 &installed.plan,
                 self.instance,
             )?);
-            browser.attach(
+            self.browser.as_mut()?.attach(
                 live,
                 peer,
                 demand.branch.unwrap_or(0),
@@ -255,9 +281,12 @@ impl Read {
                 self.hash,
             );
             let projection = live.projection(peer, self.instance, &installed, true)?;
-            self.positions = projection.positions;
-            self.dependencies.clone_from(&projection.dependencies);
-            let bytes = browser.release(
+            if self.defer(live, delta, &projection.dependencies) {
+                return None;
+            }
+            let positions = projection.positions;
+            let mut dependencies = projection.dependencies.clone();
+            let bytes = self.browser.as_mut()?.release(
                 live,
                 peer,
                 demand,
@@ -266,10 +295,16 @@ impl Read {
                 &mut self.recipient,
                 &installed,
                 projection,
-                &mut self.dependencies,
+                &mut dependencies,
                 delta,
-            )?;
-            return Some(bytes);
+            );
+            if bytes.is_none() {
+                self.defer(live, delta, &dependencies);
+                return None;
+            }
+            self.positions = positions;
+            self.dependencies = dependencies;
+            return bytes;
         }
         if self.delivery.is_none() {
             self.sponsor(live, &installed, crate::lifecycle::now() as i64)?;
@@ -296,27 +331,173 @@ impl Read {
                 self.instance,
             )?);
         }
+        let skip = installed.plan.queries[&installed.plan.views[&self.slot].query].row_set_mode
+            == commonfabric_core_ir::plan::RowSetMode::Skip;
+        let compute = |named| {
+            let mut failure = None;
+            let mut deferred = None;
+            let computed = live
+                .projection_of(peer, self.instance, &installed, skip, named)
+                .and_then(|projection| {
+                    if delta
+                        && !projection
+                            .dependencies
+                            .is_disjoint(&live.application.busy_sources.borrow())
+                    {
+                        deferred = Some(projection.dependencies);
+                        return None;
+                    }
+                    self.compute(
+                        live,
+                        peer,
+                        demand,
+                        sub,
+                        &installed,
+                        &verified,
+                        projection,
+                        delta,
+                        &mut failure,
+                    )
+                });
+            (computed, failure, deferred)
+        };
+        let params = commonfabric_core_abi::view_parameters(&demand.parameters)?;
+        let names = super::reads::view(
+            &installed.plan,
+            self.slot,
+            &params,
+            demand
+                .window
+                .cursor
+                .is_empty()
+                .then_some(demand.window.count),
+        );
+        let pin = check_loads() || names.as_ref().is_some_and(|n| n.indexed());
+        let compare = || {
+            let (computed, failure, deferred) = compute(names);
+            if check_loads() {
+                let (whole, other, other_deferred) = compute(None);
+                assert_eq!(
+                    deferred.is_some(),
+                    other_deferred.is_some(),
+                    "CF_CHECK_LOADS: view {:?} defer",
+                    self.slot
+                );
+                assert_eq!(
+                    computed.as_ref().map(Computed::sent),
+                    whole.as_ref().map(Computed::sent),
+                    "CF_CHECK_LOADS: view {:?} frame",
+                    self.slot
+                );
+                assert_eq!(
+                    failure.map(|(error, _)| error),
+                    other.map(|(error, _)| error),
+                    "CF_CHECK_LOADS: view {:?} refusal",
+                    self.slot
+                );
+                // Only the full projection can contain unrelated withheld rows.
+                if let (Some((error, visible)), Some((_, all_visible))) = (failure, other) {
+                    assert!(
+                        visible == all_visible
+                            || (error.bound.is_some() && visible && !all_visible),
+                        "CF_CHECK_LOADS: view {:?} disclosure",
+                        self.slot
+                    );
+                }
+            }
+            (computed, failure, deferred)
+        };
+        let (computed, failure, deferred) = if pin {
+            commonfabric_core_store::binding::Reader::with_snapshot(
+                &live.reader,
+                crate::lifecycle::now() / 1000,
+                compare,
+            )
+            .ok()?
+        } else {
+            compare()
+        };
+        if let Some(dependencies) = deferred {
+            self.defer(live, delta, &dependencies);
+            return None;
+        }
+        self.limit = failure.and_then(|(error, visible)| {
+            if visible && error.cause == commonfabric_core_exec::Refusal::Limit {
+                error.bound
+            } else {
+                None
+            }
+        });
+        let Computed {
+            mut bytes,
+            next,
+            mut positions,
+            dependencies,
+            unchanged,
+        } = computed?;
+        if delta {
+            self.unchanged = unchanged;
+        }
+        let view = self.slot;
+        let count = &demand.window.count;
+        if let Some(delivery) = &mut self.delivery {
+            if delta {
+                delivery.count = *count;
+            }
+            delivery.release(sub, &mut positions, &mut bytes, delta, tables)?;
+        } else {
+            let (projected, more) = commonfabric_core_abi::describe::project_rows(
+                &bytes,
+                delta,
+                view.0,
+                &[0, 1, 2].into(),
+                *count,
+            )?;
+            bytes = projected;
+            positions.user = None;
+            tables.identifiers.extend(sub.to_le_bytes());
+            tables.identifiers.extend(self.instance);
+            tables.identifiers.extend(self.hash.0);
+            tables.identifiers.extend(view.0.to_le_bytes());
+            tables.identifiers.push(more.into());
+        }
+        self.dependencies = dependencies;
+        self.positions = positions;
+        self.recipient = next;
+        Some(bytes)
+    }
+
+    /// Evaluates the view over one projection and checks what the recipient
+    /// may be sent. The underlying cause and permission to disclose
+    /// its detail are independent.
+    #[allow(clippy::too_many_arguments)]
+    fn compute(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        demand: &Demand,
+        sub: u32,
+        installed: &InstancePlan,
+        verified: &commonfabric_core_verify::VerifiedPlan<'_>,
+        projection: Projection,
+        delta: bool,
+        failure: &mut Option<(super::ui::ReadFailure, bool)>,
+    ) -> Option<Computed> {
         let Projection {
             mut policy,
             session,
             world,
             mut labels,
-            mut positions,
+            positions,
             dependencies,
             classes,
             ..
-        } = live.projection(
-            peer,
-            self.instance,
-            &installed,
-            installed.plan.queries[&installed.plan.views[&self.slot].query].row_set_mode
-                == commonfabric_core_ir::plan::RowSetMode::Skip,
-        )?;
+        } = projection;
         let (caller, display) = policy.session(&session, 0, &labels).ok()?;
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let eval = Evaluator::new(
-            &verified,
+            verified,
             &world,
             &caller,
             &live.application.identity,
@@ -347,14 +528,31 @@ impl Read {
             window: window.clone(),
         };
         let template = installed.plan.views[&view].template.is_some();
-        let image = super::ui::view_image(
+
+        let image = match super::ui::view_image(
             &installed.plan,
             &subscription,
             &eval,
             &display,
             &mut labels,
             template,
-        )?;
+        ) {
+            Ok(image) => image,
+            Err(reached) => {
+                // The session learns the bound only where it may be shown
+                // every row the evaluation was given.
+                let visible = reached.bound.is_some()
+                    && world.rows.iter().all(|(_, row)| {
+                        row.fields
+                            .values()
+                            .map(|field| &field.label)
+                            .chain([&row.existence])
+                            .all(|label| labels.can_access_id(&display, label) == Ok(true))
+                    });
+                *failure = Some((reached, visible));
+                return None;
+            }
+        };
         for packed in image.values() {
             if !peer.verified.admits_label(&packed.existence)
                 || packed.rows.iter().chain(packed.support.values()).any(|r| {
@@ -385,12 +583,13 @@ impl Read {
             .map(|id| Some((id, super::ui::portable(classes.class_shape(id)?)?)))
             .collect::<Option<Vec<_>>>()?;
         let release = Release {
-            plan: &verified,
+            plan: verified,
             session: &session,
             policy: &policy,
         };
-        let (mut bytes, next) = if delta {
+        let (bytes, next, unchanged) = if delta {
             let edits = views::diff(self.recipient.views(sub)?, &image);
+            let unchanged = edits.values().all(|changes| changes.is_empty());
             let frame = client::Frame {
                 sequence: 1,
                 plans: vec![],
@@ -422,7 +621,7 @@ impl Read {
             else {
                 return None;
             };
-            (f.deltas.pop()?.delta, checked.into_recipient())
+            (f.deltas.pop()?.delta, checked.into_recipient(), unchanged)
         } else {
             let first = client::First {
                 sequence: 1,
@@ -449,32 +648,39 @@ impl Read {
             };
             let mut next = Recipient::new(session.clone());
             next.admit(&checked).ok()?;
-            (f.rows, next)
+            (f.rows, next, false)
         };
-        if let Some(delivery) = &mut self.delivery {
-            if delta {
-                delivery.count = *count;
-            }
-            delivery.release(sub, &mut positions, &mut bytes, delta, tables)?;
-        } else {
-            let (projected, more) = commonfabric_core_abi::describe::project_rows(
-                &bytes,
-                delta,
-                view.0,
-                &[0, 1, 2].into(),
-                *count,
-            )?;
-            bytes = projected;
-            positions.user = None;
-            tables.identifiers.extend(sub.to_le_bytes());
-            tables.identifiers.extend(self.instance);
-            tables.identifiers.extend(self.hash.0);
-            tables.identifiers.extend(view.0.to_le_bytes());
-            tables.identifiers.push(more.into());
-        }
-        self.dependencies = dependencies;
-        self.positions = positions;
-        self.recipient = next;
-        Some(bytes)
+        Some(Computed {
+            bytes,
+            next,
+            positions,
+            dependencies,
+            unchanged,
+        })
     }
+}
+
+/// What one release computed from a projection.
+struct Computed {
+    /// The rows or the delta as the recipient decodes them, with their
+    /// labels.
+    bytes: Vec<u8>,
+    next: Recipient,
+    positions: Positions,
+    dependencies: std::collections::BTreeSet<[u8; 32]>,
+    unchanged: bool,
+}
+
+impl Computed {
+    /// The parts a client or a later release can observe.
+    fn sent(&self) -> (&[u8], Positions, &std::collections::BTreeSet<[u8; 32]>) {
+        (&self.bytes, self.positions, &self.dependencies)
+    }
+}
+
+/// Whether `CF_CHECK_LOADS` asks each read to be computed a second time
+/// from every relation and compared.
+pub(super) fn check_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CF_CHECK_LOADS").is_some())
 }

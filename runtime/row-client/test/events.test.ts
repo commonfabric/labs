@@ -170,7 +170,7 @@ describe("events", () => {
         ]);
       });
 
-      it("preserves the payload of a submit bubbling from another control", () => {
+      it("ignores a submit bubbling from another control", () => {
         const { host, inner, events } = textField(tag);
         inner.value = "outer";
         const child = host.dom.createElement("cf-input");
@@ -181,9 +181,7 @@ describe("events", () => {
             detail: { value: "nested" },
           }),
         );
-        expect(events.map((event) => event.payload)).toEqual([
-          { detail: "nested", value: "nested" },
-        ]);
+        expect(events).toEqual([]);
       });
 
       it("suppresses submit until composition ends and sends the final text once", () => {
@@ -287,10 +285,8 @@ describe("events", () => {
       template(element(
         "form",
         [
-          element("input", [], [], [["click", binding("checked")], [
-            "input",
-            binding("value"),
-          ]]),
+          element("input", [], [], [["change", binding("checked")]]),
+          element("input", [], [], [["input", binding("value")]]),
         ],
         [],
         [["submit", binding()]],
@@ -305,10 +301,11 @@ describe("events", () => {
     ).toEqual([]);
     const [first, second] = root.elements("form");
     for (const [index, form] of [first, second].entries()) {
-      const [input] = form.elements("input");
+      const [checkbox, input] = form.elements("input");
+      checkbox.setAttribute("type", "checkbox");
+      checkbox.checked = index === 1;
+      checkbox.dispatch(new Event("change"));
       input.value = index === 0 ? "one\ud800" : "two";
-      input.checked = index === 1;
-      input.dispatch(new Event("click"));
       const event = new Event("input");
       Object.defineProperty(event, "ignored", {
         get: () => {
@@ -324,7 +321,7 @@ describe("events", () => {
       {
         instance: 2,
         bindingIndex: 1,
-        eventType: "click",
+        eventType: "change",
         handles: { checked: false },
       },
       {
@@ -337,7 +334,7 @@ describe("events", () => {
       {
         instance: 3,
         bindingIndex: 1,
-        eventType: "click",
+        eventType: "change",
         handles: { checked: true },
       },
       {
@@ -517,18 +514,17 @@ describe("events", () => {
     renderer.registerTemplate(
       key(1),
       template(
-        element("input", [], [], [["input", binding("value", "checked")]]),
+        element("input", [], [], [["input", binding("value", "type")]]),
       ),
     );
     expect(renderer.apply([mount(1, 1)])).toEqual([]);
     const [input] = root.elements("input");
     input.value = "stale";
-    input.checked = true;
     input.dispatch(new Event("input"));
     expect(events.length).toBe(1);
     expect(Object.entries(events[0].handles)).toEqual([
       ["value", undefined],
-      ["checked", true],
+      ["type", "input"],
     ]);
   });
 

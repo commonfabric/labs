@@ -26,8 +26,12 @@ pub struct ReferencedRow {
 }
 
 pub(crate) fn clearance(actor: PrincipalId, labels: &LabelStore) -> Clearance {
+    clearance_at(actor, labels, now() / 1000)
+}
+
+pub(crate) fn clearance_at(actor: PrincipalId, labels: &LabelStore, time: u64) -> Clearance {
     Clearance::new(
-        &make_principal(now() / 1000, &[Atom::User(did(&actor.0))]),
+        &make_principal(time, &[Atom::User(did(&actor.0))]),
         &[],
         labels.position(),
     )

@@ -26,6 +26,7 @@ fn ty(t: &Type) -> Json {
         Type::Record(fs) => json!({"record":fs.iter().map(field).collect::<Vec<_>>()}),
         Type::Union(fs) => json!({"union":fs.iter().map(field).collect::<Vec<_>>()}),
         Type::Reference(n) => json!({"reference":n}),
+        Type::Instance(n) => json!({"instance":n,"scope":"same-or-cross-space"}),
     }
 }
 
@@ -160,9 +161,42 @@ fn text(v: &Json) -> Result<&str> {
     Ok(v.as_str().ok_or_else(|| usage("Expected string"))?)
 }
 
-fn input(t: &Type, v: &Json, base: &Address) -> Result<Input> {
+fn instance_address(base: &Address, value: &str) -> Result<Address> {
+    let invalid = || usage("Expected an instance address on this deployment");
+    if !value.contains("://") {
+        let id = if value.starts_with("cfrow1:") {
+            *value
+                .parse::<commonfabric_core_ir::identity::Id>()
+                .map_err(|_| invalid())?
+                .as_bytes()
+        } else {
+            crate::fixed(value).map_err(|_| invalid())?
+        };
+        return at(base, Entity::Row(id), vec![]);
+    }
+    let target = crate::parse_lenient(value, None).map_err(|_| invalid())?;
+    if target.authority() != base.authority()
+        || target.space().is_none()
+        || !target.tokens().is_empty()
+    {
+        return Err(invalid().into());
+    }
+    match target.entity() {
+        None => at(&target, Entity::Root, vec![]),
+        Some(Entity::Row(_) | Entity::Root) => Ok(target),
+        _ => Err(invalid().into()),
+    }
+}
+
+async fn input(
+    client: &mut crate::Client,
+    instances: &mut Vec<String>,
+    t: &Type,
+    v: &Json,
+    base: &Address,
+) -> Result<Input> {
     let invalid = || usage(&format!("Expected {}", ty(t)));
-    let child = |t: &Type, v: &Json| input(t, v, base);
+
     let value = match t {
         Type::Scalar(s) => match s.as_str() {
             "bool" | "boolean" => Input::Bool(v.as_bool().ok_or_else(invalid)?),
@@ -209,22 +243,51 @@ fn input(t: &Type, v: &Json, base: &Address) -> Result<Input> {
             if v.is_null() {
                 Input::Undefined
             } else {
-                Input::Some(Box::new(child(t, v)?))
+                Input::Some(Box::new(
+                    Box::pin(input(client, instances, t, v, base)).await?,
+                ))
             }
         }
-        Type::Array(t) => Input::Array(
-            v.as_array()
-                .ok_or_else(invalid)?
-                .iter()
-                .map(|v| child(t, v))
-                .collect::<Result<_>>()?,
-        ),
-        Type::Record(fs) => Input::Record(
-            fields(fs, v)?
-                .into_iter()
-                .map(|(f, v)| Ok((f.id, child(&f.ty, v)?)))
-                .collect::<Result<_>>()?,
-        ),
+        Type::Array(t) => {
+            let mut items = vec![];
+            for item in v.as_array().ok_or_else(invalid)? {
+                items.push(Box::pin(input(client, instances, t, item, base)).await?);
+            }
+            Input::Array(items)
+        }
+        Type::Record(fs) => {
+            let mut record = BTreeMap::new();
+            for (field, item) in fields(fs, v)? {
+                record.insert(
+                    field.id,
+                    Box::pin(input(client, instances, &field.ty, item, base)).await?,
+                );
+            }
+            Input::Record(record)
+        }
+        Type::Instance(_) => {
+            let address = instance_address(base, text(v)?)?;
+            // Resolve on this session before submitting a literal identifier.
+            let (_, instance, kind) = client.lookup(&address).await?;
+            if !matches!(
+                kind,
+                commonfabric_core_protocol::resolve::Kind::Instance { .. }
+            ) {
+                return Err(crate::Failure(
+                    json!({"status":"not-found","address":address.to_string()}),
+                )
+                .into());
+            }
+            instances.push(at(&address, Entity::Row(instance), vec![])?.to_string());
+            if address.space() == base.space() {
+                Input::Handle(instance)
+            } else {
+                Input::ExternalInstance {
+                    space: space(&address)?,
+                    instance,
+                }
+            }
+        }
         Type::Union(fs) => {
             if v.as_object().is_some_and(|object| object.len() != 1) {
                 return Err(invalid().into());
@@ -238,7 +301,9 @@ fn input(t: &Type, v: &Json, base: &Address) -> Result<Input> {
             } else {
                 Input::Union {
                     tag: f.id,
-                    payload: Box::new(child(&f.ty, &v[&f.name])?),
+                    payload: Box::new(
+                        Box::pin(input(client, instances, &f.ty, &v[&f.name], base)).await?,
+                    ),
                 }
             }
         }
@@ -265,34 +330,42 @@ fn input(t: &Type, v: &Json, base: &Address) -> Result<Input> {
 
 /// Uses the typed protocol event writer so numbers, text and nested records
 /// retain their declared types.
-pub fn event(
+pub async fn event(
+    client: &mut crate::Client,
     address: &Address,
     instance: Id,
     plan: PlanHash,
     export: &Export,
     id: Id,
     args: &Json,
-) -> Result<EventMessage> {
+) -> Result<(EventMessage, Vec<String>)> {
     let Some(Type::Record(fs)) = &export.event else {
         return Err("Expected event record".into());
     };
-    let fields = fields(fs, args)?
-        .into_iter()
-        .map(|(f, v)| Ok((f.id, input(&f.ty, v, address)?)))
-        .collect::<Result<_>>()?;
-    Ok(EventMessage {
-        client_event_id: id.to_vec(),
-        space: space(address)?.to_vec(),
-        instance: instance.to_vec(),
-        plan: Some(plan.0),
-        handler: export.id,
-        created_at_ms: now() as f64,
-        owning_row: None,
-        arguments: encode_arguments(&fields).ok_or("Invalid event")?,
-        session_values: vec![],
-        dependencies: vec![],
-        evidence: None,
-    })
+    let mut record = BTreeMap::new();
+    let mut instances = Vec::new();
+    for (f, v) in fields(fs, args)? {
+        record.insert(
+            f.id,
+            input(client, &mut instances, &f.ty, v, address).await?,
+        );
+    }
+    Ok((
+        EventMessage {
+            client_event_id: id.to_vec(),
+            space: space(address)?.to_vec(),
+            instance: instance.to_vec(),
+            plan: Some(plan.0),
+            handler: export.id,
+            created_at_ms: now() as f64,
+            owning_row: None,
+            arguments: encode_arguments(&record).ok_or("Invalid event")?,
+            session_values: vec![],
+            dependencies: vec![],
+            evidence: None,
+        },
+        instances,
+    ))
 }
 
 fn binding(v: &Json) -> Result<Value> {

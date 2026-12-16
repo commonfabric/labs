@@ -40,7 +40,8 @@ export type StructuralType =
     readonly fields: readonly InterfaceField[];
   }
   | { readonly kind: "array" | "optional"; readonly element: StructuralType }
-  | { readonly kind: "reference"; readonly rowType: number };
+  | { readonly kind: "reference"; readonly rowType: number }
+  | { readonly kind: "instance"; readonly interfaceId: number };
 
 const kinds = ["view", "query", "verb", "output"] as const;
 const calls = ["meets", "doesNotMeet", "atCommit"] as const;
@@ -84,6 +85,14 @@ export interface Described extends Session {
   readonly lineage: string;
   readonly planHash: string;
   readonly exports: readonly InterfaceExport[];
+  /** The ordered keys used by the exported query expressions. */
+  readonly indexes?: readonly {
+    readonly relation: number;
+    readonly index: number;
+    readonly query: number;
+    readonly expression: string;
+    readonly keys: readonly string[];
+  }[];
 }
 
 function unique<T>(
@@ -129,6 +138,8 @@ function readType(r: FrameReader, depth = 0): StructuralType {
       return { kind: "array", element: readType(r, depth + 1) };
     case 4:
       return { kind: "reference", rowType: r.u32() };
+    case 6:
+      return { kind: "instance", interfaceId: r.u32() };
     case 5:
       return { kind: "optional", element: readType(r, depth + 1) };
     default:
@@ -164,6 +175,9 @@ function writeType(w: FrameWriter, t: StructuralType, depth = 0): void {
     case "optional":
       w.u8(t.kind === "array" ? 3 : 5);
       return writeType(w, t.element, depth + 1);
+    case "instance":
+      w.u8(6);
+      return w.u32(t.interfaceId);
     case "reference":
       w.u8(4);
       return w.u32(t.rowType);
@@ -268,6 +282,17 @@ export function encodeDescription(m: Describe | Described): Bytes {
         Uint8Array.from(verbs, (v) => Number(v.needsPerson)),
       ]);
     }
+    if (m.indexes?.length) {
+      const reads = new FrameWriter("payload");
+      reads.list(m.indexes, (read) => {
+        reads.u32(read.relation);
+        reads.u32(read.index);
+        reads.u32(read.query);
+        reads.text(read.expression);
+        reads.list(read.keys, (key) => reads.text(key));
+      });
+      fields.push([7, reads.finish()]);
+    }
   }
   return w.finishMessage(fields, m.session);
 }
@@ -284,7 +309,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   let branch: bigint | undefined;
   const route = r.endMessage((tag, b) => {
     if (kind === 22 && tag === 6) branch = readBranch(b, branch);
-    if (tag < 1 || tag > (kind === 23 ? 6 : 3)) return;
+    if (tag < 1 || tag > (kind === 23 ? 7 : 3)) return;
     if (fields.has(tag)) throw new TypeError("Duplicate interface field");
     fields.set(tag, b);
   });
@@ -315,6 +340,16 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
     entries.list(() => readExport(entries, evidence)),
     exportKey,
   );
+  const declarations = fields.get(7);
+  const reads = declarations && new FrameReader(declarations, "payload");
+  const indexes = reads?.list(() => ({
+    relation: reads.u32(),
+    index: reads.u32(),
+    query: reads.u32(),
+    expression: reads.text(),
+    keys: reads.list(() => reads.text()),
+  }));
+  reads?.end();
   evidence?.end();
   entries.end();
   return {
@@ -325,6 +360,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
     seq,
     lineage: a.toHex(),
     planHash: b.toHex(),
+    ...(indexes && { indexes }),
     exports,
   };
 }

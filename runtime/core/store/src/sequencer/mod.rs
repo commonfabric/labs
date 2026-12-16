@@ -41,6 +41,24 @@ pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
 /// The runtime's fixed-width row identifier.
 pub type RowId = [u8; 32];
 
+/// The size a queued event with these parts counts against the batch bound.
+pub(crate) fn queued_len(
+    target: usize,
+    retry_key: Option<&[u8]>,
+    evidence: Option<&[u8]>,
+    arguments: &[LoggedArgument],
+) -> usize {
+    let mut bytes: usize = 8 + 32 + 4 + 1 + 32 + 4 + 1 + 8 + 32;
+    bytes = bytes.saturating_add(target);
+    for value in [retry_key, evidence].into_iter().flatten() {
+        bytes = bytes.saturating_add(4).saturating_add(value.len());
+    }
+    for argument in arguments {
+        bytes = bytes.saturating_add(8).saturating_add(argument.value.len());
+    }
+    bytes
+}
+
 /// An admitted event and the complete inputs to its handler.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueuedEvent {
@@ -73,15 +91,12 @@ impl QueuedEvent {
 
     /// Counts queue bytes using fixed-width scalar, length, and optional tags.
     pub fn byte_len(&self) -> usize {
-        let mut bytes: usize = 8 + 32 + 4 + 1 + 32 + 4 + 1 + 8 + 32;
-        bytes = bytes.saturating_add(self.target.len());
-        for value in [&self.retry_key, &self.evidence].into_iter().flatten() {
-            bytes = bytes.saturating_add(4).saturating_add(value.len());
-        }
-        for argument in &self.arguments {
-            bytes = bytes.saturating_add(8).saturating_add(argument.value.len());
-        }
-        bytes
+        queued_len(
+            self.target.len(),
+            self.retry_key.as_deref(),
+            self.evidence.as_deref(),
+            &self.arguments,
+        )
     }
 
     pub(crate) fn into_logged(self, outcome: EventOutcome) -> LoggedEvent {
@@ -122,7 +137,7 @@ pub struct RuleFiring {
 }
 
 /// An event's uncommitted writes and effects. All are discarded on refusal.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventOverlay {
     text: Vec<text::Operation>,
     /// Set only when the acting principal holds the sender role alone.
@@ -367,6 +382,15 @@ impl SequencerState {
 
     pub(crate) fn durable(&self) -> &SpacePositions {
         &self.durable
+    }
+
+    /// Reports whether `store` still holds the epoch this state claimed and
+    /// the head it last made durable, so the next turn can resume the state
+    /// instead of claiming an epoch. Another sequencer opened on the store,
+    /// or a failed write of this one, makes it `false`. Each transaction
+    /// still verifies the epoch before it writes (STORE-27).
+    pub fn holds(&self, store: &Store) -> Result<bool> {
+        Ok(!self.needs_reopen && commit::holds_head(store.db(), self.epoch, &self.durable)?)
     }
 }
 

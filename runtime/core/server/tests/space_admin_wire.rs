@@ -219,6 +219,16 @@ async fn read(
     parameters: Vec<u8>,
     branch: Option<u64>,
 ) -> ServerMessage {
+    ServerMessage::decode(&read_bytes(s, target, view, parameters, branch).await).unwrap()
+}
+
+async fn read_bytes(
+    s: &mut Socket,
+    target: Space,
+    view: u32,
+    parameters: Vec<u8>,
+    branch: Option<u64>,
+) -> Vec<u8> {
     let ClientMessage::Subscribe(mut m) =
         ClientMessage::decode(&subscription(target.0, target.1, view)).unwrap()
     else {
@@ -234,7 +244,29 @@ async fn read(
             branch,
         )
         .unwrap();
-    ServerMessage::decode(&exchange(s, bytes).await).unwrap()
+    exchange(s, bytes).await
+}
+
+// A fresh socket puts every refusal at the same sequence number (T-SHARE-4).
+async fn refused_preview(
+    server: &Server,
+    target: Space,
+    id: [u8; 16],
+    secret: Option<[u8; 32]>,
+) -> Vec<u8> {
+    let mut parameters = one(id);
+    parameters.drain(4..8);
+    if let Some(secret) = secret {
+        parameters[..4].copy_from_slice(&2u32.to_le_bytes());
+        parameters.extend_from_slice(&one(secret)[8..]);
+    }
+    let mut outsider = server.connect(5).await;
+    let bytes = read_bytes(&mut outsider, target, 5, parameters, None).await;
+    assert!(matches!(
+        ServerMessage::decode(&bytes),
+        Ok(ServerMessage::Refusal(_))
+    ));
+    bytes
 }
 
 #[tokio::test]
@@ -351,6 +383,8 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
         max_uses: 1,
         expires_at_ms: now() as i64 + 50000,
         note: "Join",
+        space_name: Some("Café"),
+        inviter_name: Some("Renée"),
         secret: None,
     });
     let challenge = nonce(&mut owner, target.0, gift.id()).await;
@@ -392,10 +426,16 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     ));
     let mut preview = one(invitation);
     preview.drain(4..8);
-    assert!(matches!(
-        read(&mut guest, target, 5, preview, None).await,
-        ServerMessage::First(_)
-    ));
+    let ServerMessage::First(first) = read(&mut guest, target, 5, preview, None).await else {
+        panic!("Expected a preview")
+    };
+    for bytes in [id(1).as_slice(), "Café".as_bytes(), "Renée".as_bytes()] {
+        assert!(first.rows.windows(bytes.len()).any(|part| part == bytes));
+    }
+    let expected = refused_preview(&server, (id(44), target.1), invitation, None).await;
+    for id in [[8; 16], invitation] {
+        assert_eq!(refused_preview(&server, target, id, None).await, expected);
+    }
     let join = event(target, 2, SpaceVerbId::Redeem, one(invitation), None);
     let mut missing = join.clone();
     missing.space = id(44).to_vec();
@@ -445,6 +485,10 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
         Some(proof),
     );
     assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
+    assert_eq!(
+        refused_preview(&server, target, [12; 16], Some([42; 32])).await,
+        expected
+    );
     let mut stranger = server.connect(4).await;
     for offered in [None, Some([42; 32])] {
         let args = invitation_arguments(SpaceVerb::Redeem(
@@ -471,8 +515,31 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
         ),
         Value::Record(_)
     ));
-    let withdraw = event(target, 3, SpaceVerbId::Withdraw, one(invitation), None);
+    assert_eq!(
+        refused_preview(&server, target, [12; 16], Some(secret)).await,
+        expected
+    );
+    let spare = SpaceVerb::Invite(core::Invite {
+        id: [13; 16],
+        addressee: Some(PrincipalId(id(5))),
+        ..terms
+    });
+    let challenge = nonce(&mut owner, target.0, spare.id()).await;
+    let proof = evidence(1, target.0, spare.id(), &spare.arguments(), challenge);
+    let issue = event(
+        target,
+        12,
+        spare.id(),
+        invitation_arguments(spare).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
+    let withdraw = event(target, 3, SpaceVerbId::Withdraw, one([13; 16]), None);
     assert_eq!(result(&invoke(&mut owner, withdraw).await), &Value::Unit);
+    assert_eq!(
+        refused_preview(&server, target, [13; 16], None).await,
+        expected
+    );
     commit(&mut owner, target, 4, SpaceVerb::Revoke(person(3))).await;
     assert!(matches!(
         read(&mut guest, target, 2, vec![], None).await,
@@ -1235,7 +1302,7 @@ export const Page = pattern((s: PatternState<State>) => ({
     server.stop().await;
 }
 
-async fn invoke_unit(socket: &mut Socket, target: Space, name: &str, nonce: u8) {
+async fn unit_event(socket: &mut Socket, target: Space, name: &str, nonce: u8) -> EventMessage {
     let describe = Describe {
         space: target.0,
         instance: target.1,
@@ -1247,6 +1314,11 @@ async fn invoke_unit(socket: &mut Socket, target: Space, name: &str, nonce: u8) 
     let mut verb = event(target, nonce, SpaceVerbId::Leave, vec![0; 4], None);
     verb.handler = d.exports.iter().find(|e| e.name == name).unwrap().id;
     verb.plan = Some(d.plan_hash.0);
+    verb
+}
+
+async fn invoke_unit(socket: &mut Socket, target: Space, name: &str, nonce: u8) {
+    let verb = unit_event(socket, target, name, nonce).await;
     assert_eq!(result(&invoke(socket, verb).await), &Value::Unit);
 }
 
@@ -2380,6 +2452,152 @@ async fn mixed_merge(interrupt_replay: bool) {
 }
 
 #[tokio::test]
+async fn branch_refuses_an_uninstalled_index_visibility_join() {
+    use commonfabric_core_ir::plan::{LineageId, RelationId};
+    use commonfabric_core_kernel::{Atom, Clearance, IntegrityAtom, Label, make_principal};
+    use commonfabric_core_store::{
+        binding::Store,
+        history::Branch,
+        labels::LabelStore,
+        schema::{Index, RelationKey},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default} from '@commonfabric/pattern-language';
+type State = {items: Default<{rank: number; done: boolean}[], []>};
+const add = handler<void, State>((_, s) => { s.items.push({rank: 1, done: false}); });
+const edit = handler<void, State>((_, s) => {
+    const item = s.items.at(0);
+    if (item !== undefined) item.done = true;
+});
+export const List = pattern((s: PatternState<State>) => ({
+    add: add(s), edit: edit(s), first: s.items.toSorted((a,b) => a.rank-b.rank).slice(0,1)
+}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!()
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "add", 4).await;
+    let edit = unit_event(&mut owner, app, "edit", 5).await;
+    server.stop().await;
+
+    let database = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+    let mut store = Store::open(&database).unwrap();
+    let number = lock.relations.active["entry#List.items"];
+    let relation = RelationKey {
+        lineage: LineageId(hex::decode(&lock.lineage).unwrap().try_into().unwrap()),
+        relation: RelationId(number),
+    };
+    let rank = lock.fields[&number].active["rank"];
+    let (batch, mut row) = store
+        .read(|s| {
+            Ok((
+                s.image_positions()?.batch,
+                s.scan_relation(relation)?.pop().unwrap(),
+            ))
+        })
+        .unwrap();
+    let index = *row
+        .visibility
+        .keys()
+        .find(|i| matches!(i, Index::Declared(_)))
+        .unwrap();
+    let user = |n| Atom::User(did(&id(n)));
+    let authored = Label {
+        integrity: vec![IntegrityAtom::AuthoredBy {
+            sender: did(&id(1)),
+            message_id: None,
+        }],
+        ..Default::default()
+    };
+    // Start with a conservative owner-only index. Recomputing its visibility
+    // joins existence and rank, dropping the value-bound authorship claim.
+    let mut labels = LabelStore::open(&store).unwrap();
+    labels
+        .write(&mut store, |tx| {
+            row.labels.existence = tx.intern_class(authored.clone())?;
+            let key = tx.intern_class(Label {
+                confidentiality: vec![vec![user(1), user(3)]],
+                ..authored
+            })?;
+            row.field_labels.insert(rank, key);
+            row.visibility.insert(Index::Owner, row.labels.existence);
+            row.visibility.insert(
+                index,
+                tx.intern_class(Label {
+                    confidentiality: vec![vec![user(1)]],
+                    ..Default::default()
+                })?,
+            );
+            tx.upsert_row(relation, &row)
+        })
+        .unwrap();
+    let joined = labels
+        .class_shape(row.labels.existence)
+        .unwrap()
+        .join(labels.class_shape(row.field_labels[&rank]).unwrap());
+    assert_eq!(labels.find_class(&joined), None);
+    drop(store);
+
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let fork = event(
+        target,
+        6,
+        SpaceVerbId::Branch,
+        one(batch.to_le_bytes()),
+        None,
+    );
+    let frame = invoke(&mut owner, fork).await;
+    let Value::Bytes(bytes) = result(&frame) else {
+        panic!()
+    };
+    let branch = u64::from_le_bytes(bytes.as_slice().try_into().unwrap());
+    let request = ClientMessage::Event(edit.clone())
+        .encode_scoped(Some(branch))
+        .unwrap();
+    let (reply, _) = FrameMessage::decode_batch(&exchange(&mut owner, request).await).unwrap();
+    let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(
+        receipt.disposition,
+        Disposition::Refused {
+            reason: call::Reason::new(ReasonClass::Policy)
+        }
+    );
+    assert_eq!(result(&invoke(&mut owner, edit).await), &Value::Unit);
+    server.stop().await;
+
+    let store = Store::open(&database).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let main = store.read(|s| s.get(relation, &row.id)).unwrap().unwrap();
+    assert_eq!(labels.class_shape(main.visibility[&index]), Some(&joined));
+    let actor = PrincipalId(id(1));
+    let reopened = Branch::open(&store, actor, branch).unwrap();
+    let clearance = Clearance::new(&make_principal(0, &[user(1)]), &[], labels.position());
+    let saved = reopened
+        .get(&store, actor, &clearance, relation, &row.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.visibility, row.visibility);
+    assert_eq!(saved.fields, row.fields);
+}
+
+#[tokio::test]
 async fn branch_application_replays_in_order_against_the_current_owner() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -2848,6 +3066,8 @@ async fn t_conn_13_one_form() {
         max_uses: 1,
         expires_at_ms: now() as i64 + 50000,
         note: "Join",
+        space_name: None,
+        inviter_name: None,
         secret: None,
     });
     let challenge = nonce(&mut owner, target.0, gift.id()).await;
@@ -3440,6 +3660,8 @@ async fn binary_t_share_5_preview_and_redeem_retain_only_the_digest() {
         max_uses: 3,
         expires_at_ms: now() as i64 + 50000,
         note: "Join",
+        space_name: Some("Open space"),
+        inviter_name: Some("Jules"),
     });
     let challenge = nonce(&mut owner, target.0, gift.id()).await;
     let proof = evidence(1, target.0, gift.id(), &gift.arguments(), challenge);
@@ -3938,5 +4160,547 @@ async fn t_space_13_member_rule_runs_without_a_subscription() {
     for count in [3.0f64, 4.0] {
         assert_value(&rows, Value::Number(count.to_bits()));
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instance_arguments_check_each_provider_as_the_current_reader() {
+    use commonfabric_core_client::{Client, Credentials, Journal, Read, parse_lenient};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let note = include_str!("../../../../patterns/system/loom/note.tsx");
+    let loom = include_str!("../../../../patterns/system/loom/main.tsx");
+    let (frame, _, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", loom), ("note.tsx", note)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let address = |space, frame: &FrameMessage| {
+        let Value::Bytes(instance) = result(frame) else {
+            panic!("{frame:?}")
+        };
+        format!(
+            "cf://{}/{}/cfrow1:{}",
+            server.addr,
+            did(&space),
+            hex::encode(instance)
+        )
+    };
+    let app = address(target.0, &frame);
+    let mut owner = server.connect(1).await;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        note,
+        None,
+        options(11, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted { lock, .. } = saved else {
+        panic!("{saved:?}")
+    };
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let mut event = instantiate(target, &lock, Default::default());
+    event.client_event_id = vec![12; 32];
+    let local = address(target.0, &invoke(&mut owner, event).await);
+
+    let (remote, _, other) = install_instance(
+        &server,
+        11,
+        "profile.tsx",
+        &[(
+            "profile.tsx",
+            include_str!("../../cf/tests/fixtures/instance-refs/profile.tsx"),
+        )],
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    commit(&mut owner, other, 49, SpaceVerb::Revoke(person(2))).await;
+    let profile = address(other.0, &remote);
+    let endpoint = format!("ws://{}", server.addr);
+    let connect = |n| {
+        Client::connect(
+            &endpoint,
+            Arc::new(Credentials {
+                signer: key(n),
+                chain: vec![],
+                scope: None,
+                deployment: Some(key(99).did().clone()),
+            }),
+            Journal(dir.path().join(format!("journal-{n}"))),
+            None,
+        )
+    };
+    let mut ada = connect(1).await.unwrap();
+    let mut ben = connect(2).await.unwrap();
+    let verb = |app: &str, name: &str| parse_lenient(&format!("{app}/{name}"), None).unwrap();
+    let add = verb(&app, "addPanel");
+    let panel = |piece: &str| json!({"piece":piece,"label":"Notebook"});
+    let mut confirm = |_: &serde_json::Value| Ok(false);
+    let reply = ada
+        .call(&add, panel(&local), [21; 32], &mut confirm)
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let reply = ada
+        .call(&add, panel(&profile), [22; 32], &mut confirm)
+        .await
+        .unwrap();
+    assert_eq!(reply["class"], "not-found", "{reply}");
+    let reply = ada
+        .call(
+            &verb(&profile, "publish"),
+            json!({"name":"Ada Lovelace"}),
+            [23; 32],
+            &mut confirm,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let join = verb(&app, "join");
+    let args = json!({"displayName":"Copy","profile":profile});
+    // SPACE-10: checking the private profile controls the public append.
+    let denied = ada
+        .call(&join, args.clone(), [27; 32], &mut confirm)
+        .await
+        .unwrap();
+    assert_eq!(denied["class"], "policy", "{denied}");
+    commit(
+        &mut owner,
+        other,
+        47,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
+    let reply = ada
+        .call(&join, args.clone(), [24; 32], &mut confirm)
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let roster = verb(&app, "roster");
+    let read = ada.read(&roster, Read::default()).await.unwrap();
+    assert!(read["edits"].to_string().contains("Ada Lovelace"), "{read}");
+    let read = ben.read(&roster, Read::default()).await.unwrap();
+    assert!(read["edits"].to_string().contains("Ada Lovelace"), "{read}");
+    commit(&mut owner, other, 48, SpaceVerb::Revoke(Subject::Everyone)).await;
+    let read = ben.read(&roster, Read::default()).await.unwrap();
+    assert!(read["edits"].to_string().contains("Copy"), "{read}");
+    let mut replay = connect(1).await.unwrap();
+    let receipt = replay.replay([24; 32]).await.unwrap();
+    assert_eq!(receipt["status"], "committed", "{receipt}");
+    drop(replay);
+
+    let observer = connect(2).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let updates = observer.follow(&roster, Read::default(), |v| {
+        tx.send(v)?;
+        Ok(())
+    });
+    let changes = async {
+        assert!(
+            rx.recv().await.unwrap()["edits"]
+                .to_string()
+                .contains("Copy")
+        );
+        commit(
+            &mut owner,
+            other,
+            50,
+            SpaceVerb::Grant(person(2), Role::Reader),
+        )
+        .await;
+        assert!(
+            rx.recv().await.unwrap()["edits"]
+                .to_string()
+                .contains("Ada Lovelace")
+        );
+        // Remember both IDs on the same socket. Submit the well-formed
+        // join after revocation without going through the client's lookup.
+        let mut stale = server.connect(2).await;
+        for address in [&app, &profile] {
+            assert!(matches!(
+                lookup_address(&mut stale, address.clone()).await,
+                Resolved::Found { .. }
+            ));
+        }
+        commit(&mut owner, other, 51, SpaceVerb::Revoke(person(2))).await;
+        let path = dir
+            .path()
+            .join("journal-1")
+            .join(format!("{}.json", hex::encode([24; 32])));
+        let entry: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let bytes = hex::decode(entry["request"].as_str().unwrap()).unwrap();
+        let ClientMessage::Event(mut message) = ClientMessage::decode(&bytes).unwrap() else {
+            panic!()
+        };
+        message.client_event_id = vec![52; 32];
+        let refused = invoke(&mut stale, message).await;
+        assert!(
+            matches!(&refused.outcomes[0].kind,Outcome::Refused{reason} if reason.class()==ReasonClass::NotFound),
+            "{refused:?}"
+        );
+        assert!(
+            rx.recv().await.unwrap()["edits"]
+                .to_string()
+                .contains("Copy")
+        );
+    };
+    tokio::select! {
+        result=updates => panic!("subscription ended: {result:?}"),
+        result=tokio::time::timeout(std::time::Duration::from_secs(10),changes) => result.unwrap(),
+    }
+    for piece in [
+        profile,
+        format!("cfrow1:{}", "ab".repeat(32)),
+        format!("cf://{}/{}", server.addr, did(&id(70))),
+    ] {
+        let err = ben
+            .call(&add, panel(&piece), [25; 32], &mut confirm)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<commonfabric_core_client::Failure>()
+                .unwrap()
+                .0["status"],
+            "not-found"
+        );
+    }
+    let err = ada
+        .call(&add, panel("cfrow1:abc"), [26; 32], &mut confirm)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<commonfabric_core_client::Failure>()
+            .unwrap()
+            .0["status"],
+        "usage"
+    );
+    drop((ada, ben, owner));
+    server.stop().await;
+}
+
+const BOOK: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default,
+    type AdmitsSender, type PerUser, type Confidential, type CurrentPrincipal}
+    from "@commonfabric/pattern-language";
+type Card = {title:string};
+type Entry = {piece:InstanceRef<Card>};
+type Private = PerUser<Confidential<Default<Entry[], []>, readonly [{
+    type:"https://commonfabric.org/cfc/atom/User"; subject:CurrentPrincipal
+}]>>;
+type State = {shared:Default<Entry[], []>; personal:Private; names:Default<{name:string}[],[]>};
+const append = handler<AdmitsSender<{piece:InstanceRef<Card>}>, Pick<State,"shared">>(
+    ({piece},s)=>{s.shared.push({piece});});
+const keep = handler<{piece:InstanceRef<Card>}, Pick<State,"personal">>(
+    ({piece},s)=>{s.personal.push({piece});});
+const copy = handler<{piece:InstanceRef<Card>}, Pick<State,"names">>(
+    ({piece},s)=>{s.names.push({name:piece.title});});
+export const Book = pattern((s:PatternState<State>)=>({
+    append:append(s), keep:keep(s), copy:copy(s),
+    titles:s.shared.map(row=>row.piece.title),
+    count:s.shared.length, saved:s.personal.length, copied:s.names.length
+}));
+"#;
+
+struct Book {
+    target: Space,
+    source: Space,
+    app: Space,
+    note: Space,
+    base: String,
+    piece: String,
+    description: Described,
+}
+
+impl Book {
+    async fn install(server: &Server, owner: &mut Socket) -> Self {
+        let (book, _, target) = install_instance(
+            server,
+            10,
+            "main.tsx",
+            &[("main.tsx", BOOK)],
+            |_| Default::default(),
+            false,
+        )
+        .await;
+        let (note, _, source) = install_instance(
+            server,
+            11,
+            "note.tsx",
+            &[(
+                "note.tsx",
+                include_str!("../../../../patterns/system/loom/note.tsx"),
+            )],
+            |_| Default::default(),
+            false,
+        )
+        .await;
+        let instance = |space, f: &FrameMessage| -> Space {
+            let Value::Bytes(bytes) = result(f) else {
+                panic!("{f:?}")
+            };
+            (space, bytes.as_slice().try_into().unwrap())
+        };
+        let address = |(space, id): Space| {
+            format!(
+                "cf://{}/{}/cfrow1:{}",
+                server.addr,
+                did(&space),
+                hex::encode(id)
+            )
+        };
+        let app = instance(target.0, &book);
+        let note = instance(source.0, &note);
+        let describe = Describe {
+            request_id: 1,
+            space: app.0,
+            instance: app.1,
+        }
+        .encode()
+        .unwrap();
+        let description = Described::decode(&exchange(owner, describe).await).unwrap();
+        Self {
+            target,
+            source,
+            app,
+            note,
+            base: address(app),
+            piece: address(note),
+            description,
+        }
+    }
+
+    fn export(&self, name: &str) -> &commonfabric_core_abi::describe::Export {
+        self.description
+            .exports
+            .iter()
+            .find(|v| v.name == name)
+            .unwrap()
+    }
+
+    fn call(
+        &self,
+        name: &str,
+        n: u8,
+        piece: commonfabric_core_protocol::argument::Argument,
+    ) -> EventMessage {
+        use commonfabric_core_protocol::{argument::encode_arguments, describe::Type};
+        let verb = self.export(name);
+        let Some(Type::Record(fields)) = &verb.event else {
+            panic!()
+        };
+        let bytes = encode_arguments(&[(fields[0].id, piece)].into()).unwrap();
+        let mut m = event(self.app, n, SpaceVerbId::Leave, bytes, None);
+        m.handler = verb.id;
+        m.plan = Some(self.description.plan_hash.0);
+        m
+    }
+
+    fn external(&self) -> commonfabric_core_protocol::argument::Argument {
+        commonfabric_core_protocol::argument::Argument::ExternalInstance {
+            space: self.note.0,
+            instance: self.note.1,
+        }
+    }
+}
+
+#[tokio::test]
+async fn instance_exports_protect_private_reads_and_public_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let book = Book::install(&server, &mut owner).await;
+    commit(&mut owner, book.source, 4, SpaceVerb::Revoke(person(2))).await;
+    assert!(matches!(
+        lookup_address(&mut owner, book.piece.clone()).await,
+        Resolved::Found { .. }
+    ));
+    let denied = invoke(&mut owner, book.call("copy", 5, book.external())).await;
+    assert!(
+        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+        "{denied:?}"
+    );
+    assert_value(
+        &rows(&mut owner, book.app, book.export("copied").id, None).await,
+        Value::Number(0f64.to_bits()),
+    );
+    assert_eq!(
+        result(&invoke(&mut owner, book.call("append", 6, book.external())).await),
+        &Value::Unit
+    );
+    let titles = book.export("titles").id;
+    assert_value(
+        &rows(&mut owner, book.app, titles, None).await,
+        Value::text(&"Note".into()),
+    );
+    let scope = Scope {
+        reads: Some(vec![]),
+        ..Scope::ALL
+    };
+    let (mut limited, control) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }));
+    assert_hidden(&mut limited, book.app, titles).await;
+    commit(
+        &mut owner,
+        book.source,
+        7,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
+    assert_value(
+        &rows(&mut limited, book.app, titles, None).await,
+        Value::text(&"Note".into()),
+    );
+    assert_eq!(
+        result(&invoke(&mut owner, book.call("copy", 8, book.external())).await),
+        &Value::Unit
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instance_arguments_require_session_delivery_and_respect_the_acts_for_floor() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_protocol::argument::Argument;
+    use commonfabric_core_store::instances::ExternalInstance;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let book = Book::install(&server, &mut owner).await;
+    let digest = ExternalInstance {
+        space: book.note.0,
+        instance: Id::from_bytes(book.note.1),
+    }
+    .handle();
+    let mut fresh = server.connect(1).await;
+    assert!(matches!(
+        lookup_address(&mut fresh, book.base.clone()).await,
+        Resolved::Found { .. }
+    ));
+    for (n, argument) in [
+        (5, book.external()),
+        (
+            6,
+            Argument::ExternalInstance {
+                space: book.app.0,
+                instance: book.app.1,
+            },
+        ),
+        (7, Argument::Handle(*digest.as_bytes())),
+    ] {
+        let denied = invoke(&mut fresh, book.call("append", n, argument)).await;
+        assert!(
+            matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::NotFound),
+            "{denied:?}"
+        );
+    }
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(3).did().clone(),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let scope = Scope {
+        reads: Some(vec![key(1).did().clone()]),
+        ..Scope::ALL
+    };
+    let (mut agent, control) = server
+        .scoped(
+            3,
+            vec![link.encode().unwrap()],
+            Some(scope.encode().unwrap()),
+        )
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+    assert!(matches!(
+        lookup_address(&mut agent, book.piece.clone()).await,
+        Resolved::Found { .. }
+    ));
+    let denied = invoke(&mut agent, book.call("append", 8, book.external())).await;
+    assert!(
+        matches!(&denied.outcomes[0].kind, Outcome::Refused{reason} if reason.class()==ReasonClass::Policy),
+        "{denied:?}"
+    );
+    let kept = invoke(&mut agent, book.call("keep", 9, book.external())).await;
+    assert!(
+        matches!(kept.outcomes[0].kind, Outcome::Committed { .. }),
+        "{kept:?}"
+    );
+    for (view, expected) in [("count", 0f64), ("saved", 1f64)] {
+        assert_value(
+            &rows(&mut owner, book.app, book.export(view).id, None).await,
+            Value::Number(expected.to_bits()),
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn instance_sender_replays_after_reconnect_and_provider_revocation() {
+    use commonfabric_core_client::{Client, Credentials, Journal, parse_lenient};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let book = Book::install(&server, &mut owner).await;
+    commit(&mut owner, book.target, 4, SpaceVerb::Revoke(person(2))).await;
+    commit(
+        &mut owner,
+        book.target,
+        5,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    let endpoint = format!("ws://{}", server.addr);
+    let connect = || {
+        Client::connect(
+            &endpoint,
+            Arc::new(Credentials {
+                signer: key(2),
+                chain: vec![],
+                scope: None,
+                deployment: Some(key(99).did().clone()),
+            }),
+            Journal(dir.path().join("sender")),
+            None,
+        )
+    };
+    let mut sender = connect().await.unwrap();
+    let address = parse_lenient(&format!("{}/append", book.base), None).unwrap();
+    let receipt = sender
+        .call(&address, json!({"piece":book.piece}), [8; 32], &mut |_| {
+            Ok(false)
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt["status"], "committed", "{receipt}");
+    drop(sender);
+    assert_eq!(
+        connect().await.unwrap().replay([8; 32]).await.unwrap(),
+        receipt
+    );
+    commit(&mut owner, book.source, 9, SpaceVerb::Revoke(person(2))).await;
+    assert_eq!(
+        connect().await.unwrap().replay([8; 32]).await.unwrap(),
+        receipt
+    );
+    assert_value(
+        &rows(&mut owner, book.app, book.export("count").id, None).await,
+        Value::Number(1f64.to_bits()),
+    );
     server.stop().await;
 }

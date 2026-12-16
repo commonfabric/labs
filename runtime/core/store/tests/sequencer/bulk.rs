@@ -259,6 +259,102 @@ fn check_rollback(with_hook: bool) {
 }
 
 #[test]
+fn call_29_wal_guard_settles_an_invocation_and_redelivers_after_reopen() {
+    use commonfabric_core_store::{
+        events::{Admission, EventAdmission, EventTarget, PrincipalId},
+        schema::outcome::{Detail, Disposition, Limit, Outcome, Positions, Reason, Shown},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invocation");
+    let open = |store| EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
+    let admit = |events: &mut EventAdmission<'_>| {
+        events
+            .admit(
+                PrincipalId(SPACE_PRINCIPAL),
+                EventTarget {
+                    instance: [9; 32],
+                    handler: 7,
+                    owning_row: None,
+                },
+                Some(vec![8; 16]),
+                1,
+                1,
+            )
+            .unwrap()
+    };
+    let mut events = open(installed(&path));
+    let Admission::New(action) = admit(&mut events) else {
+        panic!()
+    };
+    let input = action.queue([2; 32], vec![], None, 1, [4; 32]);
+    let mut store = events.into_store();
+    let mut decision = EventOutcome::Invocation {
+        applied: true,
+        receipt: Box::new(Outcome {
+            generation: 0,
+            request: None,
+            event: Some(vec![8; 16]),
+            observation: None,
+            disposition: Disposition::Committed {
+                positions: Positions::default(),
+                result: Shown::Value(Value::Unit),
+                minted: vec![],
+            },
+        }),
+    };
+    decision.record_observation(Some(Default::default()));
+    let mut overlay = EventOverlay::new(decision.clone());
+    for n in 1..=binding::COMMIT_PAGES as u64 / 256 + 1 {
+        let mut r = row(n, 0, 20);
+        r.fields.insert(2, Value::Bytes(vec![n as u8; 1024 * 1024]));
+        overlay.upserts.push((RELATION, r));
+    }
+    let mut overlay = Some(overlay);
+    let report = Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![input],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+            BatchOptions::default(),
+        )
+        .unwrap();
+    let EventOutcome::Invocation { receipt, applied } = &mut decision else {
+        panic!()
+    };
+    *applied = false;
+    receipt.disposition = Disposition::Refused {
+        reason: Reason::detailed(Detail::Limit {
+            limit: Limit::CommitPages,
+            value: binding::COMMIT_PAGES as u64,
+        }),
+    };
+    assert_eq!(report.outcomes[0].1, decision);
+    assert_eq!(report.accepted, 0);
+    assert!(report.changed.is_empty());
+    assert!(rows(&store).get(&RELATION).is_none_or(|r| r.is_empty()));
+    let retry = |store| {
+        let mut events = open(store);
+        let Admission::Redelivery { outcome, .. } = admit(&mut events) else {
+            panic!()
+        };
+        assert_eq!(EventOutcome::decode(&outcome).unwrap(), decision);
+        events.into_store()
+    };
+    drop(retry(store));
+    let mut store = retry(Store::open(&path).unwrap());
+    let report = Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(2)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(99, 0, 9))),
+            BatchOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(report.accepted, 1);
+    assert_eq!(rows(&store)[&RELATION].len(), 1);
+}
+
+#[test]
 fn logged_utf16_shares_row_hash_until_trim() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");

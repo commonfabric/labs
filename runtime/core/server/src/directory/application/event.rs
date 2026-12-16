@@ -1,7 +1,7 @@
 //! Executes an installed verb and commits its row changes and invocation
 //! receipt in a single sequencer turn.
 
-use super::{Execution, Live, Peer, Projection, Ui, admission, owner};
+use super::{Execution, Live, Peer, Projection, Ui, owner};
 use crate::{
     HostResult,
     auth::did,
@@ -27,14 +27,18 @@ use commonfabric_core_store::{
     events::{Admission, EventTarget, pending_internal},
     labels::{ConsumedClaim, LabelStore},
     log::{EventOutcome, LoggedArgument, PlaneRecord, RefusalReason},
-    schema::{Index, RelationKey},
-    sequencer::{BatchLimits, BatchOptions, BatchReport, EventOverlay, QueuedEvent, Sequencer},
+    schema::RelationKey,
+    sequencer::{
+        BatchLimits, BatchOptions, BatchReport, EventOverlay, QueuedEvent, Sequencer,
+        SequencerState,
+    },
 };
 use std::collections::BTreeMap;
 
 use super::compose::Effects;
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 
+#[derive(Clone, Copy)]
 pub(super) enum Input<'a> {
     Member(RuleId, commonfabric_core_ir::identity::Id),
     Demand(&'a Peer, &'a super::demand::Activation),
@@ -334,10 +338,28 @@ impl Live {
                         self.application.reserved()?.release(&entry);
                         return Ok((self, rejected(ReasonClass::Policy), false));
                     };
+                    // RULING-PENDING(LABEL-92) The same authenticated session
+                    // supplies the arguments and session inputs (CLIENT-53).
+                    // IDENT-26 floors and delegate provenance remain separate.
+                    if bound.is_none() && !peer.session.acts_for {
+                        arguments[0].label = label;
+                    }
                     arguments.push(LoggedArgument {
                         value: message.session_values.clone(),
                         label: capture_class.unwrap_or(label),
                     });
+                }
+                // The log holds an event's inputs whole, so an event over the
+                // batch bound cannot settle. It is rejected before it runs,
+                // and its identifier stays unused.
+                let limits = BatchLimits::default();
+                if entry.queued_len(&arguments, message.evidence.as_deref()) > limits.max_bytes {
+                    self.application.reserved()?.release(&entry);
+                    let reason = call::Reason::detailed(call::Detail::Limit {
+                        limit: call::Limit::EventBytes,
+                        value: limits.max_bytes as u64,
+                    });
+                    return Ok((self, Outcome::Rejected { reason }, false));
                 }
                 let queued = entry.queue(
                     installed.hash.0,
@@ -367,7 +389,12 @@ impl Live {
                         registry,
                     )
                 };
+                // A busy source gives no evidence of absence. Leave the event
+                // retryable under the same ID, without committing a refusal.
                 let mut prepared = match prepared {
+                    _ if !self.application.busy_sources.borrow().is_empty() => {
+                        Err(ReasonClass::Unavailable)
+                    }
                     Err(class @ (ReasonClass::Invalid | ReasonClass::NotFound)) => Err(class),
                     Err(class) => Ok((
                         EventOverlay::new(invocation(
@@ -439,14 +466,38 @@ impl Live {
                             overlay.0.sender_limits = Some(settings.sender_limits());
                         }
                         let mut store = self.core.into_store()?;
-                        let report = commit(
+                        let caller = Some((peer, message, self.generation));
+                        let plan = Some(&*installed.plan);
+                        // How much a handler wrote depends on what it read
+                        // (LABEL-34). A caller who may not learn whether the
+                        // event committed does not learn why it did not.
+                        let mut decision = overlay.0.commit_decision.clone();
+                        let report = match commit(
                             &mut store,
+                            &mut self.application.sequencing,
                             registry,
-                            Some(&installed.plan),
-                            queued,
+                            plan,
+                            queued.clone(),
                             overlay,
-                            Some((peer, message, self.generation)),
-                        )?;
+                            caller,
+                        ) {
+                            // The store rolled the whole commit back. Only a
+                            // labeled observation can carry the bound (CALL-29).
+                            Err(binding::Error::WalBudgetExceeded) => {
+                                decision.refuse(RefusalReason::CommitPages);
+                                let refused = EventOverlay::new(decision);
+                                commit(
+                                    &mut store,
+                                    &mut self.application.sequencing,
+                                    registry,
+                                    plan,
+                                    queued,
+                                    (refused, vec![], Effects::default()),
+                                    caller,
+                                )?
+                            }
+                            report => report?,
+                        };
                         let Some((_, EventOutcome::Invocation { receipt, .. })) =
                             report.outcomes.into_iter().next()
                         else {
@@ -458,7 +509,7 @@ impl Live {
                         (store, Outcome::Receipt(receipt))
                     }
                 };
-                self.application.admission = Some(admission(&mut store)?);
+                self.application.replenish(&mut store)?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
                 if branch.is_none()
@@ -526,16 +577,6 @@ impl Live {
             resolver.checked_arguments(store, &ids, &message, true)?
         };
         drop(ids);
-        if !p.plan.interface.requires.is_empty() {
-            super::inputs::check_arguments(
-                self,
-                peer,
-                p,
-                p.plan.handlers[&handler].argument_row_type,
-                &input,
-            )
-            .ok_or(ReasonClass::Invalid)?;
-        }
         let Value::Record(fields) = &*input.value else {
             return Err(ReasonClass::Invalid);
         };
@@ -664,6 +705,59 @@ impl Execution<'_> {
         event: &QueuedEvent,
         registry: &Registry,
     ) -> Result<Prepared, ReasonClass> {
+        let time = event.admitted_at_ms.max(0) as u64 / 1000;
+        binding::Reader::with_snapshot(self.reader, time, || {
+            let prepare =
+                |full| self.prepare(input, installed, instance, handler, event, registry, full);
+            if !super::read::check_loads() {
+                return prepare(false);
+            }
+            let edits = installed.ui.as_ref().map(|ui| &ui.edits);
+            let initial = edits.map(|e| e.borrow().clone());
+            let selected = prepare(false);
+            let proposed = edits.zip(initial).map(|(e, start)| e.replace(start));
+            let whole = prepare(true);
+            if let Some((edits, proposed)) = edits.zip(proposed) {
+                assert_eq!(*edits.borrow(), proposed, "CF_CHECK_LOADS: session edits");
+                edits.replace(proposed);
+            }
+            match (&selected, &whole) {
+                (Ok((changes, requests, effects)), Ok((all, other, extras))) => {
+                    assert_eq!(
+                        changes, all,
+                        "CF_CHECK_LOADS: handler {handler:?} changes and receipt"
+                    );
+                    assert_eq!(
+                        requests, other,
+                        "CF_CHECK_LOADS: handler {handler:?} requests"
+                    );
+                    assert!(
+                        effects.same_changes(extras),
+                        "CF_CHECK_LOADS: handler {handler:?} effects"
+                    );
+                }
+                _ => assert_eq!(
+                    selected.as_ref().err(),
+                    whole.as_ref().err(),
+                    "CF_CHECK_LOADS: handler {handler:?} refusal"
+                ),
+            }
+            selected
+        })
+        .map_err(|_| ReasonClass::Unavailable)?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &self,
+        input: Input<'_>,
+        installed: &InstancePlan,
+        instance: [u8; 32],
+        handler: HandlerId,
+        event: &QueuedEvent,
+        registry: &Registry,
+        full: bool,
+    ) -> Result<Prepared, ReasonClass> {
         let plan = &installed.plan;
         let assets;
         let verified = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
@@ -715,11 +809,31 @@ impl Execution<'_> {
             && installed.branch.is_none()
             && plan.interface.listing_reads.is_empty()
             && !plan.relations.values().any(|r| r.allow_skip);
-        let mut projection = match (self.live, peer) {
-            (Some(live), Some(peer)) if installed.branch.is_none() && self.request.is_none() => {
-                live.projection(peer, instance, installed, share)
+        let mut projection = match super::reads::direct(
+            self.live,
+            peer,
+            installed.branch.is_some(),
+            self.request.is_some(),
+        ) {
+            Some((live, peer)) => {
+                // Reviewing the action evaluates the mounted template, which
+                // reads relations the handler's effects do not name.
+                let named = if !full && let Input::Verb(_, message, ..) = input {
+                    // Admission checks the existence of every reference, even
+                    // when the handler never reads any of the row's fields.
+                    let argument = commonfabric_core_abi::Core::pending_arguments(
+                        &message.arguments,
+                        &commonfabric_core_kernel::LabelDictionary::new().public(),
+                    )
+                    .ok_or(ReasonClass::Invalid)?;
+                    client::event_relations(plan, definition.argument_row_type, &argument)
+                        .and_then(|targets| super::reads::handler(plan, handler, targets))
+                } else {
+                    None
+                };
+                live.projection_of(peer, instance, installed, share, named)
             }
-            _ => self.project_for(actor, peer, instance, installed, false),
+            None => self.project_for(actor, peer, instance, installed, false),
         }
         .ok_or(ReasonClass::NotFound)?;
         let mut template = None;
@@ -852,16 +966,6 @@ impl Execution<'_> {
                 claim = Some(id);
             }
         }
-        let query_bindings = BTreeMap::new();
-        let authority = BTreeMap::new();
-        let mut evaluator = Evaluator::new(
-            &verified,
-            &world,
-            &caller,
-            &self.application.identity,
-            &query_bindings,
-            &authority,
-        );
         // Replay takes the original labels from admission, even when the
         // signing session has since closed or changed its read bound.
         let logged_label = |index: usize| {
@@ -872,6 +976,62 @@ impl Execution<'_> {
                 .and_then(super::ui::portable)
                 .ok_or(ReasonClass::Policy)
         };
+        let mut external = BTreeMap::new();
+        let mut supplied = None;
+        if let Input::Verb(peer, m, ..) = input {
+            let class = logged_label(0)?;
+            let mut argument = commonfabric_core_abi::Core::pending_arguments(
+                &m.arguments,
+                &labels.intern(class).map_err(|_| ReasonClass::Policy)?,
+            )
+            .ok_or(ReasonClass::Invalid)?;
+            let mut edges = std::collections::BTreeSet::new();
+            super::inputs::instance_arguments(
+                plan,
+                definition.argument_row_type,
+                &mut argument,
+                &mut edges,
+                &mut external,
+            )
+            .ok_or(ReasonClass::Invalid)?;
+            if !edges.is_empty() {
+                let live = self
+                    .live
+                    .filter(|_| installed.branch.is_none())
+                    .ok_or(ReasonClass::NotFound)?;
+                let mut host = crate::exec_core::composition::Frame::directory(
+                    installed.hash,
+                    commonfabric_core_ir::identity::Id::from_bytes(instance),
+                    session.clone(),
+                    caller.clone(),
+                    world,
+                    positions.space,
+                );
+                for edge in edges {
+                    live.project_handle(
+                        peer,
+                        &mut host,
+                        &verified,
+                        (edge.0, edge.1, &mut argument.label.clone()),
+                        external.get(&edge.0).copied(),
+                        &mut labels,
+                    )
+                    .ok_or(ReasonClass::NotFound)?;
+                }
+                world = host.world;
+            }
+            supplied = Some(argument);
+        }
+        let query_bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let mut evaluator = Evaluator::new(
+            &verified,
+            &world,
+            &caller,
+            &self.application.identity,
+            &query_bindings,
+            &authority,
+        );
         let mut values = BTreeMap::new();
         let allocations = Default::default();
         if installed.ui.is_some()
@@ -938,14 +1098,8 @@ impl Execution<'_> {
                 fuel = plan.rules[&activation.id].budget.fuel;
                 activation.argument(self, viewer, &mut labels, &mut fuel)?
             }
-            Input::Verb(_, m, ..) => {
-                let mut argument = commonfabric_core_abi::Core::pending_arguments(
-                    &m.arguments,
-                    &labels
-                        .intern(logged_label(0)?)
-                        .map_err(|_| ReasonClass::Policy)?,
-                )
-                .ok_or(ReasonClass::Invalid)?;
+            Input::Verb(..) => {
+                let mut argument = supplied.ok_or(ReasonClass::Invalid)?;
                 crate::directory::files::admit(
                     &mut argument,
                     actor,
@@ -1020,6 +1174,11 @@ impl Execution<'_> {
                 return Ok(prepared);
             }
         };
+        // Dense renumbering needs the omitted prefix. Retry before preparing
+        // any effects, with fresh allocation counters and the same ingress.
+        if !full && !world.append_fits(&run.changes) {
+            return self.prepare(input, installed, instance, handler, event, registry, true);
+        }
         if let Some(request) = &self.request
             && run
                 .changes
@@ -1062,6 +1221,23 @@ impl Execution<'_> {
             });
         }
         let mut effects = Effects::default();
+        effects.external = external;
+        for (&space_id, turn) in self.application.sources.borrow().iter() {
+            if let Some(live) = turn.slot.live.as_ref() {
+                let head = live
+                    .reader
+                    .borrow_mut()
+                    .read(|s| s.image_positions())
+                    .map_err(|_| ReasonClass::Unavailable)?;
+                effects
+                    .basis
+                    .push(commonfabric_core_store::log::RemoteBasisEntry {
+                        space_id,
+                        generation: live.generation,
+                        position: head.batch,
+                    });
+            }
+        }
         // A forwarding verb has no local write. Admit its target under the
         // original principal and commit the receiver's overlay with the
         // original invocation receipt. Mixed or recursive sends fail closed.
@@ -1355,6 +1531,22 @@ impl Execution<'_> {
                 .filter(|(k, v)| previous.get(k).map(|p| p.0) != Some(v.0))
                 .map(|(k, _)| k.clone()),
         );
+        for &relation in world.append_positions.keys() {
+            let next = changed
+                .iter()
+                .filter(|key| key.relation == relation)
+                .filter_map(|key| world.row_order.get(key).map(|position| position.0))
+                .max()
+                .and_then(|last| last.checked_add(1));
+            if let Some(next) = next {
+                let key = RelationKey {
+                    lineage: plan.header.lineage,
+                    relation,
+                };
+                let owner = owner(instance, actor.0, plan.relations[&relation].scope);
+                effects.positions.push(((key, owner), next));
+            }
+        }
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let mut space = false;
         let mut user = false;
@@ -1363,7 +1555,11 @@ impl Execution<'_> {
             relation,
         };
         let mut branch_rows = if let Some((view, _)) = &installed.branch {
-            let clearance = crate::describe::clearance(actor, &classes);
+            let clearance = crate::describe::clearance_at(
+                actor,
+                &classes,
+                event.admitted_at_ms.max(0) as u64 / 1000,
+            );
             let keys = changed
                 .iter()
                 .filter(|k| installed.ui.is_none() || !super::context::contextual(plan, k.relation))
@@ -1378,6 +1574,7 @@ impl Execution<'_> {
         } else {
             None
         };
+        let mut indexes = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
                 return Err(ReasonClass::Policy);
@@ -1568,6 +1765,40 @@ impl Execution<'_> {
                         client::encode_field(plan, def.fields[&field].ty.ty, v)?,
                     );
                 }
+            }
+            let keys = match indexes.entry(relation) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(
+                    self.reader
+                        .borrow_mut()
+                        .read(|s| s.indexes(relation))
+                        .map_err(|_| ReasonClass::Invalid)?,
+                ),
+            };
+            let mut staged = file_labels.borrow_mut();
+            let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
+            for &index in keys.iter() {
+                let shape = stored
+                    .index_label(def, index, |id| {
+                        classes
+                            .class_shape(id)
+                            .or_else(|| staged.get(id.checked_sub(first)? as usize))
+                    })
+                    .ok_or(ReasonClass::Policy)?;
+                let id = if let Some(id) = classes.find_class(&shape) {
+                    id
+                } else {
+                    // Branches record rows without installing staged classes.
+                    if installed.branch.is_some() {
+                        return Err(ReasonClass::Policy);
+                    }
+                    let i = staged.iter().position(|v| v == &shape).unwrap_or_else(|| {
+                        staged.push(shape);
+                        staged.len() - 1
+                    });
+                    classes.next_class(i).map_err(|_| ReasonClass::Policy)?
+                };
+                stored.visibility.insert(index, id);
             }
             overlay.upserts.push((relation, stored));
         }
@@ -1851,8 +2082,9 @@ impl Live {
                 let mut store = self.core.into_store()?;
                 commit(
                     &mut store,
+                    &mut self.application.sequencing,
                     &self.application.effects,
-                    Some(plan),
+                    Some(plan.as_ref()),
                     queued,
                     prepared,
                     None,
@@ -1970,6 +2202,7 @@ impl Live {
             let mut store = self.core.into_store()?;
             let report = commit(
                 &mut store,
+                &mut self.application.sequencing,
                 registry,
                 installed.as_ref().map(|p| p.plan.as_ref()),
                 reply.queued,
@@ -2010,26 +2243,15 @@ fn invocation(
 /// registry can also change independently between evaluation and commit.
 fn commit(
     store: &mut Store,
+    sequencing: &mut super::Sequencing,
     registry: &Registry,
     plan: Option<&ExecutablePlan>,
     queued: QueuedEvent,
-    (mut overlay, requests, effects): Prepared,
+    (overlay, requests, effects): Prepared,
     caller: Option<(&Peer, &EventMessage, u64)>,
 ) -> binding::Result<BatchReport> {
     let limits = BatchLimits::default();
     let time = queued.admitted_at_ms;
-    for (relation, stored) in &mut overlay.upserts {
-        for index in store.indexes(*relation)? {
-            let label = match index {
-                Index::Inverse(f) => *stored
-                    .field_labels
-                    .get(&f)
-                    .unwrap_or(&stored.labels.existence),
-                _ => stored.labels.existence,
-            };
-            stored.visibility.insert(index, label);
-        }
-    }
     if !effects.file_labels.is_empty() {
         let invalid = |_| binding::Error::Format("Cannot record file label");
         let mut classes = LabelStore::open(store).map_err(invalid)?;
@@ -2060,7 +2282,17 @@ fn commit(
     {
         child.prepare(store, peer.session.principal)?;
     }
-    let mut sequencer = Sequencer::open(store, limits)?;
+    // The writer claims an epoch when it first commits to the space and
+    // again once another sequencer has written to it. In between it resumes
+    // the claim, which every transaction still verifies (STORE-27).
+    let state = match sequencing.state.take() {
+        Some(state) if state.holds(store)? => state,
+        _ => {
+            sequencing.positions.clear();
+            SequencerState::open(store, limits)?
+        }
+    };
+    let mut sequencer = Sequencer::resume(store, sequencing.state.insert(state));
     let time = time.max(sequencer.coarse_time_ms());
     let text = ExecSpaceCore::directory_text(
         sequencer.store(),
@@ -2090,6 +2322,7 @@ fn commit(
         &mut sequencer,
         vec![queued],
         BatchOptions {
+            remote_basis: effects.basis.clone(),
             derive: Some(&mut prepare),
             write_plane: Some(Box::new(|writer, records| {
                 if !records.is_empty() {
@@ -2153,6 +2386,19 @@ fn commit(
         && let Ok(mut reviews) = peer.reviews.lock()
     {
         reviews.remove(&crate::auth::hex(&id));
+    }
+    match &report {
+        Ok(batch) => {
+            let changed = |relation| batch.changed.iter().any(|row| row.0 == relation);
+            sequencing
+                .positions
+                .retain(|&(relation, _), _| !changed(relation));
+            let appended = effects.positions.iter().copied();
+            sequencing
+                .positions
+                .extend(appended.filter(|((relation, _), _)| changed(*relation)));
+        }
+        Err(_) => sequencing.positions.clear(),
     }
     // Only the WAL guard confirms rollback. Retire the projections so a
     // retried event can commit before the next demand rebuilds them.
@@ -2236,16 +2482,8 @@ impl super::Worker {
             handler: verb,
             owning_row,
         };
-        if self
-            .admission
-            .as_ref()
-            .is_none_or(super::ReadAdmission::needs_ingress)
-        {
-            self.admission = Some(
-                admission(store)
-                    .map_err(|_| binding::Error::Format("Cannot reserve replay ingress"))?,
-            );
-        }
+        self.replenish(store)
+            .map_err(|_| binding::Error::Format("Cannot reserve replay ingress"))?;
         let entry = match self
             .admission
             .as_mut()
@@ -2315,6 +2553,7 @@ impl super::Worker {
             });
         let report = commit(
             store,
+            &mut self.sequencing,
             &self.effects,
             Some(&installed.plan),
             queued,
@@ -2322,10 +2561,8 @@ impl super::Worker {
             Some((peer, &message, generation)),
         )?;
         self.pending |= !report.outbox.is_empty();
-        self.admission = Some(
-            admission(store)
-                .map_err(|_| binding::Error::Format("Cannot reserve ingress after replay"))?,
-        );
+        self.replenish(store)
+            .map_err(|_| binding::Error::Format("Cannot reserve ingress after replay"))?;
         Ok(report
             .outcomes
             .into_iter()
@@ -2336,13 +2573,7 @@ impl super::Worker {
 }
 
 pub(super) fn authored(actor: PrincipalId) -> commonfabric_core_kernel::Label {
-    commonfabric_core_kernel::Label {
-        integrity: vec![commonfabric_core_kernel::IntegrityAtom::AuthoredBy {
-            sender: did(&actor.0),
-            message_id: None,
-        }],
-        ..Default::default()
-    }
+    client::supplied_label(did(&actor.0))
 }
 
 impl Live {

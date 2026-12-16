@@ -121,6 +121,8 @@ impl SpaceInstance {
             .find(|t| t.id == id && t.addressee.is_none() && t.state == InvitationState::Active)?;
         Some(InvitationPreview {
             note: t.note,
+            space_name: t.space_name,
+            inviter_name: t.inviter_name,
             role: t.role,
             issuer: t.issuer,
             expires_at_ms: t.expires_at_ms,
@@ -188,18 +190,6 @@ impl SpaceInstance {
         args: Invite<'_>,
         review: Option<commonfabric_core_store::space::VerifiedReview>,
     ) -> binding::Result<Outcome> {
-        if self.metadata.is_home
-            || args.secret.is_some_and(|s| {
-                s.len() < 16 || args.note.as_bytes().windows(s.len()).any(|w| w == s)
-            })
-        {
-            return call.submit(
-                &mut self.store,
-                None,
-                Some(ReasonClass::Guard),
-                |_| unreachable!(),
-            );
-        }
         let issue = Issue {
             issuer: actor,
             acts_for: false,
@@ -209,15 +199,27 @@ impl SpaceInstance {
             max_uses: args.max_uses,
             expires_at_ms: args.expires_at_ms,
             note: args.note.to_owned(),
+            space_name: args.space_name.map(str::to_owned),
+            inviter_name: args.inviter_name.map(str::to_owned),
             reviewed: Some(store::Review {
                 role: args.role,
                 addressee: args.addressee,
                 max_uses: args.max_uses,
                 expires_at_ms: args.expires_at_ms,
+                space_name: args.space_name.map(str::to_owned),
+                inviter_name: args.inviter_name.map(str::to_owned),
                 shows_member_access: true,
             }),
         };
 
+        if self.metadata.is_home || args.secret.is_some_and(|s| !issue.accepts_secret(s)) {
+            return call.submit(
+                &mut self.store,
+                None,
+                Some(ReasonClass::Guard),
+                |_| unreachable!(),
+            );
+        }
         let digest = args
             .secret
             .map(|s| store::digest(self.space_id(), args.id, s));

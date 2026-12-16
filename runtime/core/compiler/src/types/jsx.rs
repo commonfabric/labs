@@ -70,6 +70,21 @@ impl<'a> Checker<'a, '_> {
     pub(super) fn jsx(&mut self, x: &'a JSXElement<'a>) -> Result<Ty> {
         self.step(|c| c.element(x))
     }
+    /// Named event interfaces and inline records lower to the same payload.
+    /// Every field, including an optional one, requests data from the host.
+    fn event_data(&mut self, sent: &Ty, read: &Ty, span: Span) -> Result<()> {
+        let (Some(fields), Some(requested)) = (sent.fields(), read.fields()) else {
+            return self.require(sent, read, span);
+        };
+        for (name, field) in requested {
+            let Some(source) = fields.get(name) else {
+                return Err(self.error(span, &format!("the event sends no {name}")));
+            };
+            self.event_data(&source.ty, &field.ty.present(), span)?;
+        }
+        Ok(())
+    }
+
     // An event choice selects a binding, so its leaves need not take
     // the same payload. Each leaf is checked in its own narrowed scope.
     fn event_choices(
@@ -77,6 +92,7 @@ impl<'a> Checker<'a, '_> {
         expr: &'a Expression<'a>,
         tag: &str,
         attribute: &str,
+        open: &JSXOpeningElement,
     ) -> Result<usize> {
         self.step(|c| {
             let expr = expr.get_inner_expression();
@@ -84,10 +100,10 @@ impl<'a> Checker<'a, '_> {
                 c.expr(&branch.test, None)?;
                 let saved = c.flow.facts.clone();
                 c.narrow(&branch.test, true)?;
-                let yes = c.event_choices(&branch.consequent, tag, attribute)?;
+                let yes = c.event_choices(&branch.consequent, tag, attribute, open)?;
                 let facts = std::mem::replace(&mut c.flow.facts, saved);
                 c.narrow(&branch.test, false)?;
-                let no = c.event_choices(&branch.alternate, tag, attribute)?;
+                let no = c.event_choices(&branch.alternate, tag, attribute, open)?;
                 c.flow.facts.retain(|k, v| facts.get(k) == Some(v));
                 return Ok(yes + no);
             }
@@ -104,44 +120,42 @@ impl<'a> Checker<'a, '_> {
                         field.attributes.iter().any(|(name, _)| name == "Presence")
                     })
             {
+                let sent = sent_data(tag, attribute, open);
+                // Presence lowers a scalar to "value" and a record to its
+                // fields. Optional row references come from handlers only.
+                let ty = ty.present();
+                let expected = if let Some(fields) = ty.fields() {
+                    let mut payload = fields.clone();
+                    payload.retain(|_, field| {
+                        !matches!(&field.ty, T::Optional(inner)
+                            if matches!(inner.as_ref(), T::Row(..) | T::Ref(_)))
+                    });
+                    T::Record(payload.into())
+                } else {
+                    T::record([("value", ty)])
+                };
+                c.event_data(&sent, &expected, expr.span())?;
                 return Ok(1);
             }
-            if attribute == "oncf-files" && !matches!(ty.present(), T::Undefined) {
-                let file = T::record([("file", T::Blob), ("name", T::String)]);
-                let expected = T::record([("files", file.array())]);
+            if matches!(attribute, "oncf-files" | "oncf-selection-change")
+                && !matches!(ty.present(), T::Undefined)
+            {
                 let T::Verb(event) = ty.present() else {
-                    return Err(c.error(expr.span(), "bind a file handler"));
+                    return Err(c.error(expr.span(), "bind a handler for this event"));
                 };
+                let expected = sent_data(tag, attribute, open);
                 c.require(&expected, &event, expr.span())?;
                 c.require(&event, &expected, expr.span())?;
+                return Ok(1);
             }
-            if attribute == "oncf-selection-change" && !matches!(ty.present(), T::Undefined) {
-                let detail = T::record([
-                    ("from", T::Number),
-                    ("to", T::Number),
-                    ("version", T::Number),
-                    ("hasUnconfirmedBefore", T::Bool),
-                ]);
-                let expected = T::record([("detail", detail)]);
-                let T::Verb(event) = ty.present() else {
-                    return Err(c.error(expr.span(), "bind an editor selection handler"));
-                };
-                c.require(&expected, &event, expr.span())?;
-                c.require(&event, &expected, expr.span())?;
-            }
-            // A bound handler reads only fields its control sends, and one
-            // that takes `void` reads none. The lowering refuses an event
-            // arrow with parameters, so only a verb can read the event.
-            if let (Some(sent), T::Verb(event)) = (sent_data(tag, attribute), ty.present())
+            if let T::Verb(event) = ty.present()
                 && !matches!(event.present(), T::Void | T::Undefined)
             {
-                let sent_fields = sent.fields().cloned().unwrap_or_default();
-                if let Some(read) = event.fields()
-                    && let Some(name) = read.keys().find(|name| !sent_fields.contains_key(*name))
-                {
-                    return Err(c.error(expr.span(), &format!("the event sends no {name}")));
-                }
-                c.require(&sent, &event, expr.span())?;
+                c.event_data(
+                    &sent_data(tag, attribute, open),
+                    &event.present(),
+                    expr.span(),
+                )?;
             }
             if !matches!(
                 ty.present(),
@@ -194,6 +208,17 @@ impl<'a> Checker<'a, '_> {
         let target = narrowed.or(target);
         let mut props = Fields::new();
         let mut special = Map::new();
+        if tag.eq_ignore_ascii_case("cf-iframe") {
+            return Err(c.error(open.span, "declare a guest<Contract> instead of cf-iframe"));
+        }
+        if let Some(T::Guest(files, contract)) = &target {
+            c.guest_attributes(x, contract)?;
+            c.facts.guests.insert(
+                (c.file.clone(), open.span.start),
+                (files.clone(), contract.clone()),
+            );
+            return Ok(T::View);
+        }
         if let Some(t) = target {
             if matches!(t, T::Instance(_)) {
                 if !open.attributes.is_empty() || !x.children.is_empty() {
@@ -429,7 +454,7 @@ impl<'a> Checker<'a, '_> {
                                 .as_expression()
                                 .ok_or_else(|| c.bad(a.span, "expected a value"))?;
                             if special.contains_key(k) && k.starts_with("on") {
-                                if tag == "cf-principal-input" {
+                                if tag == "cf-principal-input" && k == "oncf-change" {
                                     let T::Verb(event) = c.expr(expr, None)? else {
                                         return Err(c.error(a.span, "bind a principal handler"));
                                     };
@@ -439,7 +464,7 @@ impl<'a> Checker<'a, '_> {
                                     supplied.insert(k.into());
                                     continue;
                                 }
-                                let leaves = c.event_choices(expr, tag, k)?;
+                                let leaves = c.event_choices(expr, tag, k, open)?;
                                 choices = choices.saturating_mul(leaves);
                                 if !supplied.insert(k.into()) {
                                     return Err(c.error(a.span, "duplicate event"));
@@ -574,18 +599,100 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
-/// The data a display control sends with an event, when the compiler checks
-/// the handler bound to it.
-fn sent_data(tag: &str, attribute: &str) -> Option<Ty> {
+/// Fields the browser host supplies for this binding (CLIENT-30). A handler
+/// can ignore fields or take no argument. Every unlisted event sends none.
+fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
     match (tag, attribute) {
-        // A control's own properties came from the pattern, so an event
-        // carries only what the person entered (CLIENT-30).
-        ("cf-chip", "oncf-click" | "oncf-remove") | ("cf-list-item", "oncf-click") => {
-            Some(T::record([]))
+        ("input", "onInput" | "onChange") => match checkable(open) {
+            Some(true) => T::record([("checked", T::Bool), ("type", T::String)]),
+            Some(false) => T::record([("value", T::String), ("type", T::String)]),
+            None => T::record([("type", T::String)]),
+        },
+        ("textarea" | "select", "onInput" | "onChange") => {
+            T::record([("value", T::String), ("type", T::String)])
         }
-        ("cf-list-item", "oncf-expand") => Some(T::record([("expanded", T::Bool)])),
-        _ => None,
+        (_, "onPointerMove") if !tag.contains('-') => {
+            T::record([("x", T::Number), ("y", T::Number)])
+        }
+        ("cf-input" | "cf-textarea", "oncf-input" | "oncf-change" | "oncf-submit")
+        | ("cf-select", "oncf-change" | "onChange")
+        | ("cf-tabs" | "cf-image-input", "oncf-change") => text_data(),
+        ("cf-input" | "cf-textarea", "oncf-keydown") => T::record([
+            ("key", T::String),
+            ("altKey", T::Bool),
+            ("ctrlKey", T::Bool),
+            ("metaKey", T::Bool),
+            ("shiftKey", T::Bool),
+        ]),
+        ("cf-checkbox", "oncf-change") => T::record([("checked", T::Bool)]),
+        ("cf-list-item", "oncf-expand") => T::record([("expanded", T::Bool)]),
+        ("cf-markdown", "oncf-checkbox-change") => {
+            T::record([("checked", T::Bool), ("index", T::Number)])
+        }
+        ("cf-message-input", "oncf-send") => T::record([("message", T::String)]),
+        ("cf-submit-input", "onSubmit") => T::record([
+            ("text", T::String),
+            ("value", T::String),
+            ("detail", T::record([("value", T::String)])),
+        ]),
+        ("cf-file", "oncf-files") => {
+            let file = T::record([("file", T::Blob), ("name", T::String)]);
+            T::record([("files", file.array())])
+        }
+        ("cf-code-editor", "oncf-selection-change" | "oncf-change") => {
+            let selection = T::record([
+                ("from", T::Number),
+                ("to", T::Number),
+                ("version", T::Number),
+                ("hasUnconfirmedBefore", T::Bool),
+            ]);
+            if attribute == "oncf-selection-change" {
+                T::record([("detail", selection)])
+            } else {
+                selection
+            }
+        }
+        _ => T::record([]),
     }
+}
+
+/// A compiled detail argument wraps the same scalar as a direct value.
+fn text_data() -> Ty {
+    T::record([
+        ("value", T::String),
+        ("detail", T::record([("value", T::String)])),
+    ])
+}
+
+/// A dynamic input type guarantees only the event name.
+fn checkable(open: &JSXOpeningElement) -> Option<bool> {
+    for item in &open.attributes {
+        let JSXAttributeItem::Attribute(a) = item else {
+            continue;
+        };
+        if !matches!(&a.name, JSXAttributeName::Identifier(id) if id.name == "type") {
+            continue;
+        }
+        let literal = match &a.value {
+            Some(JSXAttributeValue::StringLiteral(l)) => crate::frontend::jsx_attribute(l),
+            Some(JSXAttributeValue::ExpressionContainer(e)) => {
+                let Some(Expression::StringLiteral(l)) = e
+                    .expression
+                    .as_expression()
+                    .map(Expression::get_inner_expression)
+                else {
+                    return None;
+                };
+                l.value.as_str().into()
+            }
+            _ => return None,
+        };
+        return Some(
+            literal.index_key().eq_ignore_ascii_case(b"checkbox")
+                || literal.index_key().eq_ignore_ascii_case(b"radio"),
+        );
+    }
+    Some(false)
 }
 
 fn attribute_type(text: &str) -> Option<Ty> {
@@ -610,4 +717,117 @@ fn attribute_type(text: &str) -> Option<Ty> {
         }
         _ => None,
     }
+}
+
+impl<'a> Checker<'a, '_> {
+    fn guest_attributes(&mut self, x: &'a JSXElement<'a>, contract: &Ty) -> Result<()> {
+        let open = &x.opening_element;
+        if !x.children.is_empty() {
+            return Err(self.error(open.span, "a guest has no children"));
+        }
+        let mut props = Map::new();
+        for (section, value) in contract.fields().unwrap() {
+            if matches!(section.as_str(), "self" | "participants") {
+                props.insert(section.clone(), (section.as_str(), &value.ty));
+                continue;
+            }
+            for (name, field) in value.ty.fields().unwrap() {
+                let key = if section == "verbs" {
+                    verb_attribute(name)
+                } else {
+                    name.clone()
+                };
+                if matches!(key.as_str(), "self" | "participants")
+                    || props.insert(key, (section.as_str(), &field.ty)).is_some()
+                {
+                    return Err(self.error(open.span, "duplicate guest attribute"));
+                }
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for item in &open.attributes {
+            let JSXAttributeItem::Attribute(a) = item else {
+                return Err(self.error(open.span, "name each guest attribute"));
+            };
+            let JSXAttributeName::Identifier(id) = &a.name else {
+                return Err(self.error(a.span, "expected a guest attribute"));
+            };
+            let key = id.name.as_str();
+            if !seen.insert(key) {
+                return Err(self.error(a.span, "duplicate guest attribute"));
+            }
+            let (section, want) = match props.remove(key) {
+                Some(pair) => pair,
+                None if matches!(key, "title" | "aria-label" | "aria-describedby") => {
+                    ("attribute", &T::String)
+                }
+                None => return Err(self.error(a.span, "unknown or duplicate guest attribute")),
+            };
+            let actual = match &a.value {
+                None if matches!(section, "self" | "participants") => continue,
+                Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                    let expr = c
+                        .expression
+                        .as_expression()
+                        .ok_or_else(|| self.error(a.span, "expected a guest binding"))?;
+                    self.expr(expr, None)?
+                }
+                Some(JSXAttributeValue::StringLiteral(l)) => {
+                    T::Literal(crate::frontend::jsx_attribute(l))
+                }
+                _ => return Err(self.error(a.span, "expected a guest binding")),
+            };
+            match section {
+                "verbs" => {
+                    let event = match &actual {
+                        T::Verb(t) | T::Writable(t) => t.as_ref(),
+                        T::Function(args, _, _)
+                            if args.is_empty() && matches!(want, T::Void | T::Undefined) =>
+                        {
+                            continue;
+                        }
+                        _ => &actual,
+                    };
+                    self.require(event, want, a.span)?;
+                    self.require(want, event, a.span)?;
+                }
+                "presence" => {
+                    self.require(&actual.present(), want, a.span)?;
+                    self.require(want, &actual.present(), a.span)?;
+                }
+                "self" | "participants" => {
+                    let profile = if section == "participants" {
+                        actual
+                            .item()
+                            .ok_or_else(|| self.error(a.span, "expected profiles"))?
+                    } else {
+                        actual
+                    };
+                    self.require(
+                        &profile,
+                        &T::record([("principal", T::Principal), ("displayName", T::String)]),
+                        a.span,
+                    )?;
+                    self.require(&profile, want, a.span)?;
+                }
+                _ => self.require(&actual, want, a.span)?,
+            }
+        }
+        if let Some(key) = props.keys().next() {
+            return Err(self.error(open.span, &format!("missing guest attribute {key}")));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn verb_attribute(name: &str) -> String {
+    let mut chars = name.chars();
+    format!(
+        "on{}{}",
+        chars
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_default(),
+        chars.as_str()
+    )
 }

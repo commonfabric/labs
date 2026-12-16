@@ -1,6 +1,24 @@
 import { test } from "@commonfabric/pattern-language/test";
 
 import { Loom } from "./main.tsx";
+import { Note } from "./note.tsx";
+
+export const existingPanel = test("a writer adds an existing note", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const cy = t.reader("Cy");
+  const eve = t.stranger("Eve");
+  const loom = Loom({});
+  const note = Note({ title: "Ideas" });
+  return [
+    eve.sends(loom.addPanel, { label: "Hidden", piece: note }).refused(
+      "not-found",
+    ),
+    cy.sends(loom.addPanel, { label: "Denied", piece: note }).refused("policy"),
+    ben.sends(loom.addPanel, { label: "Ideas", piece: note }),
+    ada.sees(loom.panels, [{ label: "Ideas", open: true, mine: false }]),
+  ];
+});
 
 export const settings =
   test("owners rename and restyle; nobody else does", (t) => {

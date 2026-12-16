@@ -1,11 +1,20 @@
 //! Resolves names before binding reads and events to permanent instance IDs.
 
-use std::collections::BTreeSet;
+use crate::{
+    ClientError, ClientResult, TypedDelivery,
+    session::{Inbox, Key},
+};
+use commonfabric_core_ir::plan::PlanHash;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+use tokio::time::timeout;
 
 use commonfabric_core_address::parse_strict;
 use commonfabric_core_protocol::payload::{Changes, Edit, Field, decode_projection};
 use commonfabric_core_protocol::protocol::{
-    Dictionaries, FrameMessage, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow,
+    Dictionaries, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow,
 };
 use commonfabric_core_protocol::{
     administration::on_branch,
@@ -14,6 +23,8 @@ use commonfabric_core_protocol::{
 };
 
 use crate::{Address, Client, Entity, Failure, Id, Json, Result, at, json, space, usage, values};
+
+pub(crate) type Cache = Arc<Mutex<BTreeMap<(Id, Id), Described>>>;
 
 #[derive(Default)]
 pub struct Read {
@@ -39,6 +50,12 @@ pub(crate) struct Target {
     pub export: Export,
 }
 
+pub(crate) fn not_found(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<Failure>()
+        .is_some_and(|f| f.0["status"] == "not-found")
+}
+
 impl Client {
     pub(crate) fn check_authority(&self, address: &Address) -> Result<()> {
         if address.authority() != &self.authority {
@@ -55,22 +72,22 @@ impl Client {
         })
     }
 
-    pub(crate) async fn lookup(&mut self, address: &Address) -> Result<(Address, Id, Kind)> {
+    pub(crate) async fn lookup(&self, address: &Address) -> Result<(Address, Id, Kind)> {
         self.check_authority(address)?;
         let request = Resolve {
-            request_id: 1,
+            request_id: self.request_id()?,
             address: address.to_string(),
         };
-        let bytes = self.exchange(self.scoped(request.encode())?).await?;
-        let Some(ResolvedMessage {
-            seq,
-            request_id: 1,
-            result,
-        }) = ResolvedMessage::decode(&bytes)
-        else {
+        let bytes = self
+            .exchange(
+                Key::Request(request.request_id),
+                self.scoped(request.encode())?,
+            )
+            .await?;
+        let Some(ResolvedMessage { result, .. }) = ResolvedMessage::decode(&bytes) else {
             return Err("Expected resolved".into());
         };
-        self.sequence(seq)?;
+
         match result {
             Resolved::Found {
                 kind,
@@ -86,6 +103,7 @@ impl Client {
                 Ok((canonical, entity, kind))
             }
             Resolved::NotFound => {
+                self.clear_cache();
                 let mut reply = json!({"status":"not-found","address":address.to_string()});
                 if address.entity() == Some(&Entity::Root) {
                     reply["message"] =
@@ -119,26 +137,61 @@ impl Client {
         )
     }
 
-    async fn interface(&mut self, address: &Address, instance: Id) -> Result<Described> {
+    /// Discards cached interfaces on all handles to this lease.
+    pub fn clear_cache(&self) {
+        self.cache.lock().unwrap().clear();
+    }
+
+    async fn interface(
+        &self,
+        address: &Address,
+        instance: Id,
+        plan: Option<PlanHash>,
+    ) -> Result<Described> {
+        let space = space(address)?;
+        let key = (space, instance);
+        // Resolve always rechecks visibility. A sender with no resolution
+        // needs a fresh, restricted interface on every invocation.
+        if let Some(plan) = plan
+            && let Some(d) = self.cache.lock().unwrap().get(&key)
+            && d.plan_hash == plan
+        {
+            return Ok(d.clone());
+        }
+        self.cache.lock().unwrap().remove(&key);
         let request = Describe {
-            request_id: 1,
-            space: space(address)?,
+            request_id: self.request_id()?,
+            space,
             instance,
         };
-        let bytes = self.exchange(self.scoped(request.encode())?).await?;
-        let reply = Described::decode(&bytes)
-            .filter(|m| m.request_id == 1)
-            .ok_or("Expected described")?;
-        self.sequence(reply.seq)?;
+        let bytes = self
+            .exchange(
+                Key::Request(request.request_id),
+                self.scoped(request.encode())?,
+            )
+            .await?;
+        let reply = Described::decode(&bytes).ok_or("Expected described")?;
+        if let Some(plan) = plan {
+            if reply.plan_hash != plan {
+                return Err(Failure(json!({"status":"plan-changed"})).into());
+            }
+            let mut cache = self.cache.lock().unwrap();
+            if cache.len() >= 256 {
+                cache.pop_first();
+            }
+            cache.insert(key, reply.clone());
+        }
         Ok(reply)
     }
 
     async fn description(&mut self, address: &Address) -> Result<(Address, Id, Described)> {
         let (address, instance, kind) = self.lookup(address).await?;
-        if !matches!(kind, Kind::Instance { .. } | Kind::Export { .. }) {
-            return Err(usage("Expected instance address").into());
-        }
-        let d = self.interface(&address, instance).await?;
+        let plan = match kind {
+            Kind::Instance { plan, .. } => Some(plan),
+            Kind::Export { .. } => None,
+            _ => return Err(usage("Expected instance address").into()),
+        };
+        let d = self.interface(&address, instance, plan).await?;
         Ok((address, instance, d))
     }
 
@@ -163,11 +216,15 @@ impl Client {
             "status": "described", "address": address.to_string(),
             "lineage": hex::encode(d.lineage.0), "plan_hash": hex::encode(d.plan_hash.0),
             "existence":d.existence.as_ref().map(values::observation),
+            "indexes": d.indexes.iter().map(|i|json!({
+                "relation":i.relation,"index":i.index,"query":i.query,
+                "expression":i.expression,"keys":i.keys
+            })).collect::<Vec<_>>(),
             "exports": exports
         }))
     }
 
-    pub(crate) async fn target(&mut self, address: &Address, verb: bool) -> Result<Target> {
+    pub(crate) async fn target(&self, address: &Address, verb: bool) -> Result<Target> {
         let [name] = address.tokens() else {
             return Err(usage("Expected one export name").into());
         };
@@ -176,14 +233,31 @@ impl Client {
             address.entity().ok_or("Missing entity")?.clone(),
             vec![],
         )?;
-        let (base, instance, kind) = self.lookup(&instance_address).await?;
-        let Kind::Instance { plan, .. } = kind else {
-            return Err(usage("Expected instance").into());
+        let (base, instance, description) = match self.lookup(&instance_address).await {
+            Ok((base, instance, Kind::Instance { plan, .. })) => {
+                let description = self.interface(&base, instance, Some(plan)).await?;
+                (base, instance, description)
+            }
+            Ok(_) => return Err(usage("Expected instance").into()),
+            // A sender can describe callable verbs on a known instance ID
+            // even when the server withholds address resolution.
+            Err(error) if verb && not_found(&*error) => {
+                let Some(Entity::Row(id)) = instance_address.entity() else {
+                    return Err(error);
+                };
+                let description = match self.interface(&instance_address, *id, None).await {
+                    Err(e)
+                        if e.downcast_ref::<Failure>()
+                            .is_some_and(|f| f.0["class"] == "not-found") =>
+                    {
+                        return Err(error);
+                    }
+                    result => result?,
+                };
+                (instance_address.clone(), *id, description)
+            }
+            Err(error) => return Err(error),
         };
-        let description = self.interface(&base, instance).await?;
-        if description.plan_hash != plan {
-            return Err(Failure(json!({"status":"plan-changed"})).into());
-        }
         let mut candidates = description
             .exports
             .iter()
@@ -249,17 +323,20 @@ impl Client {
             );
         };
         let parameters = values::preview(id, secret)?;
-        self.subscribe_labeled(
-            address,
-            *instance,
-            5,
-            Read {
-                parameters,
-                ..Default::default()
-            },
-            true,
-        )
-        .await
+        let mut delivery = self
+            .subscribe_labeled(
+                address,
+                *instance,
+                5,
+                Read {
+                    parameters,
+                    ..Default::default()
+                },
+                true,
+            )
+            .await?;
+        delivery.json["preview"] = preview_terms(&delivery.changes)?;
+        Ok(delivery)
     }
 
     pub(crate) async fn subscribe(
@@ -277,20 +354,33 @@ impl Client {
     }
 
     async fn subscribe_labeled(
-        &mut self,
+        &self,
         address: &Address,
         instance: Id,
         view: u32,
         read: Read,
         once: bool,
     ) -> Result<Delivery> {
+        let mut handle = self.open_read(address, instance, view, read, once).await?;
+        handle.labeled().await
+    }
+
+    pub(crate) async fn open_read(
+        &self,
+        address: &Address,
+        instance: Id,
+        view: u32,
+        read: Read,
+        once: bool,
+    ) -> Result<FollowHandle> {
         let count = read.count.unwrap_or(100.min(self.limits.window));
         if count == 0 || count > self.limits.window {
             return Err(usage("Window outside session limits").into());
         }
+        let id = self.request_id()?;
         let request = SubscribeMessage {
-            sub_id: 1,
-            request_id: 1,
+            sub_id: id,
+            request_id: id,
             space: space(address)?.to_vec(),
             instance: instance.to_vec(),
             view,
@@ -303,35 +393,78 @@ impl Client {
             positions: None,
             include_changes: false,
         };
-        let bytes = self
-            .exchange(request.encode_scoped(
-                &ReadOptions {
-                    once,
-                    projection: read.projection,
-                    ..Default::default()
-                },
-                self.branch,
-            )?)
-            .await?;
-        let (ServerMessage::First(first), generation) = ServerMessage::decode_positioned(&bytes)?
-        else {
-            return Err("Expected first".into());
-        };
-        self.sequence(first.seq)?;
-        if first.request_id != 1 || first.sub_id != 1 {
-            return Err("Unexpected subscription".into());
-        }
-        delivery(
-            address,
-            &first.rows,
-            false,
-            first.positions,
-            generation,
-            &first.dictionaries,
-        )
+        let bytes = request.encode_scoped(
+            &ReadOptions {
+                once,
+                projection: read.projection,
+                ..Default::default()
+            },
+            self.branch,
+        )?;
+        let (inbox, first) = timeout(self.config.request_timeout, async {
+            let mut inbox = self.start_request(Key::Request(id), bytes, !once).await?;
+            let first = inbox.receive().await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((inbox, first))
+        })
+        .await??;
+        Ok(FollowHandle {
+            address: address.clone(),
+            id,
+            inbox,
+            first: Some(first),
+            export: None,
+            plan: None,
+            cache: self.cache.clone(),
+            timeout: self.config.request_timeout,
+        })
     }
 
-    /// Streams the baseline and all subsequent changes on a dedicated session.
+    async fn read_handle(
+        &self,
+        address: &Address,
+        options: Read,
+        once: bool,
+    ) -> Result<FollowHandle> {
+        let target = self.target(address, false).await?;
+        let mut handle = self
+            .open_read(
+                &target.address,
+                target.instance,
+                target.export.id,
+                options,
+                once,
+            )
+            .await?;
+        handle.plan = Some(target.description.plan_hash);
+        handle.export = Some(target.export);
+        Ok(handle)
+    }
+
+    /// Reads a typed baseline without constructing the CLI wire dump.
+    pub async fn read_typed(
+        &self,
+        address: &Address,
+        options: Read,
+    ) -> ClientResult<TypedDelivery> {
+        self.read_handle(address, options, true)
+            .await
+            .map_err(ClientError::classify)?
+            .next()
+            .await
+    }
+
+    /// Opens a live view. The first call to `next` returns the baseline.
+    pub async fn follow_handle(
+        &self,
+        address: &Address,
+        options: Read,
+    ) -> ClientResult<FollowHandle> {
+        self.read_handle(address, options, false)
+            .await
+            .map_err(ClientError::classify)
+    }
+
+    /// Streams the baseline and all subsequent changes to a JSON callback.
     pub async fn follow(
         self,
         address: &Address,
@@ -344,54 +477,162 @@ impl Client {
 
     /// Streams decoded labels alongside the baseline and each subsequent delta.
     pub async fn follow_labeled(
-        mut self,
+        self,
         address: &Address,
         options: Read,
         mut emit: impl FnMut(Delivery) -> Result<()>,
     ) -> Result<()> {
-        let t = self.target(address, false).await?;
-        emit(
-            self.subscribe_labeled(&t.address, t.instance, t.export.id, options, false)
-                .await?,
-        )?;
+        let mut stream = self.read_handle(address, options, false).await?;
         loop {
-            let bytes = self.receive().await?;
-            let (message, generation) = ServerMessage::decode_positioned(&bytes)?;
-            match message {
-                ServerMessage::First(m) if m.sub_id == 1 => {
-                    self.sequence(m.seq)?;
-                    emit(delivery(
-                        &t.address,
-                        &m.rows,
-                        false,
-                        m.positions,
-                        generation,
-                        &m.dictionaries,
-                    )?)?
-                }
-                ServerMessage::Frame(m) => {
-                    self.sequence(m.seq)?;
-                    if !FrameMessage::decode_batch(&bytes)?.1.is_empty() {
-                        return Err(Failure(json!({"status":"refused"})).into());
-                    }
-                    for d in m.deltas {
-                        if d.sub_id != 1 {
-                            return Err("Unexpected subscription".into());
-                        }
-                        emit(delivery(
-                            &t.address,
-                            &d.delta,
-                            true,
-                            d.positions,
-                            generation,
-                            &m.dictionaries,
-                        )?)?
-                    }
-                }
-                _ => return Err("Unexpected subscription message".into()),
-            }
+            emit(stream.labeled().await?)?;
         }
     }
+}
+
+/// Owns one subscription. Dropping the handle queues an unsubscribe.
+pub struct FollowHandle {
+    address: Address,
+    id: u32,
+    inbox: Inbox,
+    first: Option<hyper::body::Bytes>,
+    export: Option<Export>,
+    plan: Option<PlanHash>,
+    cache: Cache,
+    timeout: std::time::Duration,
+}
+
+impl FollowHandle {
+    /// Waits for the next baseline or delta. Idle views have no deadline.
+    pub async fn next(&mut self) -> ClientResult<TypedDelivery> {
+        let packet = self.packet().await.map_err(ClientError::classify)?;
+        // A plan can change between resolution and subscription, or while
+        // following. Never name a field using a different plan's interface.
+        let binding = packet
+            .dictionaries
+            .identifiers
+            .chunks_exact(73)
+            .find(|entry| entry[..4] == self.id.to_le_bytes());
+        if let Some(plan) = self.plan
+            && let Some(binding) = binding
+            && binding[36..68] != plan.0
+        {
+            self.cache.lock().unwrap().clear();
+            return Err(ClientError::Refused {
+                class: Some("plan-changed".into()),
+                message: "Plan changed. Reopen the subscription.".into(),
+            });
+        }
+        let export = self
+            .export
+            .as_ref()
+            .filter(|e| binding.is_none_or(|entry| entry[68..72] == e.id.to_le_bytes()));
+        TypedDelivery::decode(packet, export).map_err(ClientError::classify)
+    }
+
+    /// Waits for the socket task to send the unsubscribe. The protocol has no acknowledgment.
+    pub async fn unfollow(mut self) -> ClientResult<()> {
+        timeout(self.timeout, self.inbox.unsubscribe())
+            .await
+            .map_err(|_| ClientError::Timeout)?
+            .map_err(ClientError::classify)
+    }
+
+    async fn labeled(&mut self) -> Result<Delivery> {
+        let packet = self.packet().await?;
+        delivery(
+            &self.address,
+            &packet.rows,
+            packet.delta,
+            packet.positions,
+            packet.generation,
+            &packet.dictionaries,
+        )
+    }
+
+    async fn packet(&mut self) -> Result<Packet> {
+        let initial = self.first.is_some();
+        let bytes = match self.first.take() {
+            Some(bytes) => bytes,
+            None => self.inbox.receive().await?,
+        };
+        let (message, generation) = ServerMessage::decode_positioned(&bytes)?;
+        match message {
+            ServerMessage::First(m) if m.sub_id == self.id && m.request_id == self.id => {
+                Ok(Packet {
+                    rows: m.rows,
+                    delta: false,
+                    positions: m.positions,
+                    generation,
+                    dictionaries: m.dictionaries,
+                })
+            }
+            ServerMessage::Frame(m) if !initial => {
+                let d = m
+                    .deltas
+                    .into_iter()
+                    .find(|d| d.sub_id == self.id)
+                    .ok_or("Missing subscription delta")?;
+                Ok(Packet {
+                    rows: d.delta,
+                    delta: true,
+                    positions: d.positions,
+                    generation,
+                    dictionaries: m.dictionaries,
+                })
+            }
+            _ => Err("Unexpected subscription message".into()),
+        }
+    }
+}
+
+pub(crate) struct Packet {
+    pub rows: Vec<u8>,
+    pub delta: bool,
+    pub positions: commonfabric_core_protocol::protocol::Positions,
+    pub generation: Option<u64>,
+    dictionaries: Dictionaries,
+}
+
+/// Decodes the fixed SHARE-11 projection without a member-only description.
+fn preview_terms(changes: &Changes<Field>) -> Result<Json> {
+    use commonfabric_core_identity::MlDsa65Did;
+    use commonfabric_core_protocol::outcome::Value;
+
+    let mut rows = changes.values().flatten().filter_map(|edit| match edit {
+        Edit::Update { fields, .. } => Some(fields),
+        _ => None,
+    });
+    let (Some(fields), None) = (rows.next(), rows.next()) else {
+        return Err("Expected one invitation".into());
+    };
+    let field = |id| fields.get(&id)?.as_ref()?.value.as_ref();
+    let (
+        Some(Value::Bytes(note)),
+        Some(Value::Enum(role)),
+        Some(Value::Int(expires)),
+        Some(Value::Bytes(issuer)),
+    ) = (field(1), field(2), field(3), field(4))
+    else {
+        return Err("Invalid invitation".into());
+    };
+    let role = match role {
+        1 => "reader",
+        2 => "writer",
+        _ => return Err("Invalid invitation role".into()),
+    };
+    let mut terms = json!({
+        "issuer": MlDsa65Did::from_digest(issuer.as_slice().try_into()?).as_str(),
+        "role":role, "expires_at_ms":expires, "note":std::str::from_utf8(note)?,
+    });
+    for (id, name) in [(5, "root_lineage"), (6, "space_name"), (7, "inviter_name")] {
+        match field(id) {
+            None => (),
+            Some(Value::Bytes(bytes)) if id == 5 => terms[name] = json!(hex::encode(bytes)),
+            Some(Value::Bytes(bytes)) => terms[name] = json!(std::str::from_utf8(bytes)?),
+            _ => return Err("Invalid invitation field".into()),
+        }
+    }
+    Ok(terms)
 }
 
 /// Keeps the order of placements, removals and partial field updates on the wire.

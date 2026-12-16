@@ -16,6 +16,7 @@ import type {
   RenderBatch,
   SubmitResult,
 } from "../../row-client/src/host/core-codec.ts";
+import type { GuestShape } from "../../row-client/src/render/ir.ts";
 import { TrustedValue } from "../../row-client/src/render/sinks.ts";
 import type {
   Attribute,
@@ -200,6 +201,12 @@ function writeValue(write: FrameWriter, value: unknown, depth = 0): void {
   } else if (value instanceof Uint8Array) {
     write.u8(5);
     write.blob(new Uint8Array(value));
+  } else if (value instanceof Map) {
+    write.u8(9);
+    write.list([...value], ([field, item]) => {
+      write.u32(field);
+      writeValue(write, item, depth + 1);
+    });
   } else if (value instanceof UploadedFile) {
     value.write(write);
   } else if (Array.isArray(value)) {
@@ -377,6 +384,25 @@ function binding(read: FrameReader): EventBinding {
   };
 }
 
+function guestShape(read: FrameReader, depth = 0): GuestShape {
+  if (depth >= 32) throw new RangeError("Guest type too deep");
+  return {
+    name: read.text(),
+    kind: read.text(),
+    fields: read.list(() => guestShape(read, depth + 1)),
+  };
+}
+
+function guestFile(read: FrameReader) {
+  return {
+    specifier: read.text(),
+    path: read.text(),
+    hash: rowId(read),
+    size: read.u32(),
+    type: read.text(),
+  };
+}
+
 function node(read: FrameReader, depth = 0): TemplateNode {
   if (depth >= 64) throw new RangeError("Template nesting too deep");
   const children = () => read.list(() => node(read, depth + 1));
@@ -441,6 +467,39 @@ function node(read: FrameReader, depth = 0): TemplateNode {
         interface: read.u32(),
         view: read.u32(),
       };
+    case 9: {
+      const version = read.u32();
+      const document = guestFile(read);
+      const script = guestFile(read);
+      const assets = new Map(
+        read.list(() => guestFile(read)).map((file) => [file.path, file]),
+      );
+      const grants = read.list(() => {
+        const grant = read.text();
+        if (
+          grant !== "gamepad" && grant !== "pointer-lock" &&
+          grant !== "autoplay"
+        ) throw new TypeError("Invalid guest grant");
+        return grant;
+      });
+      const bindings = read.list(() => ({
+        kind: read.text(),
+        name: read.text(),
+        hole: optional(read, () => read.u32()),
+        shape: guestShape(read),
+      }));
+      const events = entries(read, () => read.text(), () => binding(read));
+      return {
+        kind: "Guest",
+        version,
+        document,
+        script,
+        assets,
+        grants,
+        bindings,
+        events,
+      };
+    }
     default:
       throw new TypeError("Invalid template node tag");
   }

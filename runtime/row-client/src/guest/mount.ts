@@ -31,7 +31,7 @@ function filePath(specifier: string) {
  */
 export function createGuestMount(
   base: URL,
-  token: string,
+  token: string | (() => string),
   space: string,
   planHash: string,
 ) {
@@ -43,7 +43,10 @@ export function createGuestMount(
   const load = createGuestDocumentLoader(planHash, async (hash, specifier) => {
     const path = `/spaces/${space}/plans/${hash}/files/${filePath(specifier)}`;
     const response = await fetch(new URL(path, origin), {
-      headers: { Authorization: "Bearer " + token },
+      headers: {
+        Authorization: "Bearer " +
+          (typeof token === "string" ? token : token()),
+      },
       credentials: "omit",
       redirect: "error",
       referrerPolicy: "no-referrer",
@@ -95,6 +98,8 @@ export function createGuestMount(
       const frame = doc.createElement("iframe");
       frame.setAttribute("sandbox", files.sandbox);
       if (files.allow) frame.setAttribute("allow", files.allow);
+      frame.title = element.getAttribute("title") ??
+        element.getAttribute("aria-label") ?? "Guest";
       frame.referrerPolicy = "no-referrer";
       frame.srcdoc = files.srcdoc;
       frame.addEventListener("load", () => {

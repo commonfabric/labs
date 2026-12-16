@@ -11,6 +11,7 @@ use commonfabric_core_store::{
     schema::Value as Stored,
 };
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Configuration {
     origin: Id,
     site: SubPlanUseId,

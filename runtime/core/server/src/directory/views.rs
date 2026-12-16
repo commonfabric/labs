@@ -90,6 +90,8 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("expiresAtMs", "int"),
             ("issuer", "bytes"),
             ("rootLineage?", "bytes"),
+            ("spaceName?", "bytes"),
+            ("inviterName?", "bytes"),
         ],
         6 => &[
             ("id", "bytes"),
@@ -102,6 +104,8 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("issuer", "bytes"),
             ("createdAt", "int"),
             ("withdrawnAt?", "int"),
+            ("spaceName?", "bytes"),
+            ("inviterName?", "bytes"),
         ],
         7 => &[
             ("invitation", "bytes"),
@@ -191,7 +195,7 @@ fn export(id: u32, name: &str, kind: ExportKind) -> Export {
 /// SPACE-21: What is read from `members` is labeled with the space, as data
 /// written with no label is — public when `everyone` has `reader` or higher,
 /// and confidential to the space's readers otherwise.
-fn members_label(live: &Live) -> Label {
+pub(super) fn members_label(live: &Live) -> Label {
     let mut readers = Vec::new();
     for (subject, role) in live.core.queue_roles() {
         if role.can_read() {
@@ -265,6 +269,8 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
                 ("expiresAtMs", "int"),
                 ("note", "bytes"),
                 ("secret?", "bytes"),
+                ("spaceName?", "bytes"),
+                ("inviterName?", "bytes"),
             ],
             Withdraw => &[("id", "bytes")],
             Redeem => &[("id", "bytes"), ("secret?", "bytes")],
@@ -361,6 +367,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         request_id,
         lineage: LINEAGE,
         plan_hash: plan(),
+        indexes: vec![],
         exports,
     }
 }
@@ -836,6 +843,12 @@ impl Demand {
             .map_or(fallback, |read| read.positions)
     }
 
+    /// The bound the last refused release reached, where the session may be
+    /// told it.
+    pub fn limit(&self) -> Option<(crate::protocol::call::Limit, u64)> {
+        self.application.as_ref()?.limit
+    }
+
     /// Checks the live relation before computing even an empty delta.
     pub fn release(
         &mut self,
@@ -1084,6 +1097,8 @@ impl Demand {
                         Some(Value::Int(v.expires_at_ms)),
                         bytes(v.issuer.0),
                         v.root_lineage.and_then(bytes),
+                        v.space_name.map(|name| Value::Bytes(name.into_bytes())),
+                        v.inviter_name.map(|name| Value::Bytes(name.into_bytes())),
                     ],
                 );
             }
@@ -1106,6 +1121,8 @@ impl Demand {
                             bytes(v.issuer.0),
                             int(v.created_at_position),
                             v.withdrawn_at_position.and_then(int),
+                            v.space_name.map(|name| Value::Bytes(name.into_bytes())),
+                            v.inviter_name.map(|name| Value::Bytes(name.into_bytes())),
                         ],
                     );
                 }
