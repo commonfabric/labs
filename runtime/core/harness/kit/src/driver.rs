@@ -239,6 +239,19 @@ pub trait Session {
     /// process has ended returns at once.
     fn await_run_end(&mut self, limit: Duration) -> Result<bool, DriverError>;
 
+    /// Waits for a matching event on the control connection, including
+    /// events already followed. A timeout or the end of the stream returns
+    /// false.
+    fn await_event(
+        &self,
+        _limit: Duration,
+        _matches: &dyn Fn(&Value) -> bool,
+    ) -> Result<bool, DriverError> {
+        Err(DriverError::Unsupported(
+            "following a session's events".into(),
+        ))
+    }
+
     /// Every event the session's store holds, in order, as the control
     /// protocol sends them. Their number is the number of stored events
     /// that [`Setup::halt_after_events`] counts.

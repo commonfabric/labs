@@ -806,6 +806,7 @@ dependencies = [
 name = "harness-external-tools"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "harness-kit",
  "harness-loop",
  "harness-model",
@@ -873,6 +874,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "harness-reference-endpoint"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "harness-binary",
+ "harness-kit",
+ "harness-records",
+ "serde_json",
 ]
 
 [[package]]

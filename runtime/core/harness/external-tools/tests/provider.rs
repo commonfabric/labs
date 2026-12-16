@@ -147,7 +147,7 @@ struct NoFiles;
 
 impl Files for NoFiles {
     fn put(&self, _: Vec<u8>, _: Option<String>) -> BoxFuture<'_, Result<FileRef, Fault>> {
-        unreachable!("the provider stores no file")
+        unreachable!("no file should be written")
     }
 
     fn read(&self, _: &Digest) -> Result<Vec<u8>, Fault> {
@@ -481,4 +481,102 @@ fn a_call_whose_class_depends_on_its_input_has_the_widest_class() {
     let provider = provider(json!({ "unix": "/run/e" }), SECRET).unwrap();
     let tool = ToolName::new("list_flavors").unwrap();
     assert_eq!(provider.effect_of(&tool, &json!({})), EffectClass::External);
+}
+
+#[tokio::test]
+async fn tool_6_an_invalid_attachment_fails_before_any_file_is_written() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let data = STANDARD.encode(b"loaf");
+    let file = json!({"digest": Digest::of(b"loaf"), "bytes": 4, "media_type": "text/plain"});
+    let repeated = json!({"digest": Digest::of(SECRET.as_bytes()), "bytes": SECRET.len(), "media_type":"text/plain"});
+    for (files, payloads) in [
+        (json!([file]), json!([])),
+        (json!([]), json!([data])),
+        (json!([file, file]), json!([data, "!"])),
+        (json!([file]), json!([STANDARD.encode(b"rye")])),
+        (json!([file]), json!([STANDARD.encode(b"roll")])),
+        (json!([repeated]), json!([STANDARD.encode(SECRET)])),
+    ] {
+        let body = json!({"disposition":{"state":"ok"}, "view":{"attachments":files}, "attachment_data":payloads});
+        let address = answering(response("200 OK", &body.to_string())).await;
+        let provider = provider(address, SECRET).unwrap();
+        let made = Made::new("call-1", "list_flavors");
+        let fault = provider.invoke(made.call()).await.unwrap_err();
+        assert!(!format!("{fault:?}").contains(SECRET));
+        let expected = if files[0] == repeated {
+            "repeats the secret"
+        } else {
+            "attachment"
+        };
+        assert!(fault.detail.unwrap().contains(expected));
+    }
+}
+
+#[tokio::test]
+async fn tool_6_settled_and_recovered_outcomes_store_the_same_attachment() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Saved(Mutex<Vec<FileRef>>);
+
+    impl Files for Saved {
+        fn put(
+            &self,
+            bytes: Vec<u8>,
+            media_type: Option<String>,
+        ) -> BoxFuture<'_, Result<FileRef, Fault>> {
+            let file = FileRef {
+                digest: Digest::of(&bytes),
+                bytes: bytes.len() as u64,
+                media_type,
+            };
+            self.0.lock().unwrap().push(file.clone());
+            Box::pin(async move { Ok(file) })
+        }
+
+        fn read(&self, _: &Digest) -> Result<Vec<u8>, Fault> {
+            unreachable!("the call passes no files")
+        }
+    }
+
+    let body = include_str!("../../records/examples/ToolOutcome.attachment.json");
+    let address = answering(response("200 OK", body)).await;
+    let provider = provider(address, SECRET).unwrap();
+    let saved = Saved::default();
+    let made = Made::new("call-1", "show_sample");
+    let call = Call {
+        files: &saved,
+        ..made.call()
+    };
+    let mut expected: ToolOutcome = serde_json::from_str(body).unwrap();
+    let bytes = STANDARD
+        .decode(expected.attachment_data.pop().unwrap().0)
+        .unwrap();
+    let file = FileRef {
+        digest: Digest::of(&bytes),
+        bytes: bytes.len() as u64,
+        media_type: Some("image/png".into()),
+    };
+    assert_eq!(provider.settled(call).await.unwrap(), expected);
+    assert_eq!(provider.outcome(call).await.unwrap(), Some(expected));
+    assert_eq!(*saved.0.lock().unwrap(), [file.clone(), file]);
+}
+
+#[tokio::test]
+async fn pending_attachments_are_rejected_before_any_file_is_written() {
+    let mut body: Value = serde_json::from_str(include_str!(
+        "../../records/examples/ToolOutcome.attachment.json"
+    ))
+    .unwrap();
+    body["disposition"] = json!({"state":"pending","on":"person"});
+    let address = answering(response("200 OK", &body.to_string())).await;
+    let provider = provider(address, SECRET).unwrap();
+    let made = Made::new("call-1", "confirm_order");
+    for fault in [
+        provider.invoke(made.call()).await.unwrap_err(),
+        provider.outcome(made.call()).await.unwrap_err(),
+    ] {
+        assert!(fault.detail.unwrap().contains("pending"));
+    }
 }

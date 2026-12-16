@@ -972,6 +972,24 @@ impl Session for BinarySession {
             .is_some())
     }
 
+    fn await_event(
+        &self,
+        limit: Duration,
+        matches: &dyn Fn(&Value) -> bool,
+    ) -> Result<bool, DriverError> {
+        Ok(self
+            .process
+            .connection
+            .until(limit, |received| {
+                self.held
+                    .iter()
+                    .chain(events_of(received))
+                    .any(matches)
+                    .then_some(())
+            })
+            .is_some())
+    }
+
     fn events(&mut self) -> Result<Vec<Value>, DriverError> {
         self.followed()
     }

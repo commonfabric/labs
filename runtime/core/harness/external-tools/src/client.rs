@@ -211,10 +211,16 @@ impl Client {
             Ok(Reply { status, body })
         };
         let reply = alongside(connection, exchange).await?;
-        if harness_model::repeats(&self.secret, &reply.body) {
+        self.check_body(&reply.body)?;
+        Ok(reply)
+    }
+
+    /// Checks both the wire response and the bytes of each decoded file.
+    pub(crate) fn check_body(&self, body: &[u8]) -> Result<(), ClientError> {
+        if harness_model::repeats(&self.secret, body) {
             return Err(ClientError::SecretRepeated);
         }
-        Ok(reply)
+        Ok(())
     }
 
     async fn read(&self, mut incoming: Incoming) -> Result<Vec<u8>, ClientError> {

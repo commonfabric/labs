@@ -18,9 +18,10 @@ mod client;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use harness_loop::{BoxFuture, Call, Fault, Opening, Provider};
 use harness_records::{
-    Boundary, CallId, CallRequest, Class, Content, DescribedTool, Disposition, EffectClass,
+    Boundary, CallId, CallRequest, Class, Content, DescribedTool, Digest, Disposition, EffectClass,
     EndpointError, Health, ModelView, PassedValue, ProviderEntry, ProviderSource, Referent, RunsIn,
     Timestamp, ToolList, ToolName, ToolOutcome,
 };
@@ -283,20 +284,64 @@ impl ExternalTools {
             .send("POST", "/calls", Some(body), until(call.context.deadline))
             .await
             .map_err(|error| self.broken(what, error))?;
-        self.read(what, &reply)
+        self.read_outcome(call, what, &reply).await
+    }
+
+    /// Only settled outcomes carry attachment bytes (TOOL-6). Validate the whole
+    /// set before writing any file. A digest alone cannot select a file
+    /// the session holds for another provider.
+    async fn read_outcome(
+        &self,
+        call: Call<'_>,
+        what: &str,
+        reply: &Reply,
+    ) -> Result<ToolOutcome, Fault> {
+        let mut outcome: ToolOutcome = self.read(what, reply)?;
+        if matches!(outcome.disposition, Disposition::Pending { .. })
+            && !outcome.attachment_data.is_empty()
+        {
+            return Err(self.broken(what, "a pending outcome carries attachment data"));
+        }
+        let attachments = outcome
+            .view
+            .as_ref()
+            .map_or(&[][..], |view| &view.attachments);
+        if attachments.len() != outcome.attachment_data.len() {
+            return Err(self.broken(what, "expected one payload per attachment"));
+        }
+        let mut files = Vec::new();
+        for (attachment, data) in attachments.iter().zip(outcome.attachment_data.drain(..)) {
+            let bytes = STANDARD
+                .decode(data.0)
+                .map_err(|_| self.broken(what, "invalid base64 attachment"))?;
+            if bytes.len() as u64 != attachment.bytes || Digest::of(&bytes) != attachment.digest {
+                return Err(self.broken(what, "attachment size or digest mismatch"));
+            }
+            self.client
+                .check_body(&bytes)
+                .map_err(|error| self.broken(what, error))?;
+            files.push((bytes, attachment.media_type.clone()));
+        }
+        for (bytes, media_type) in files {
+            call.files.put(bytes, Some(media_type)).await?;
+        }
+        Ok(outcome)
     }
 
     /// Asks for the outcome of a call by its identifier. `None` where the
     /// endpoint holds no such call (TOOL-12).
-    async fn ask(&self, call: &CallId) -> Result<Result<Option<ToolOutcome>, Fault>, ClientError> {
+    async fn ask(&self, call: Call<'_>) -> Result<Result<Option<ToolOutcome>, Fault>, ClientError> {
         let reply = self
             .client
-            .send("GET", &path(call), None, self.bounds.pending)
+            .send("GET", &path(&call.context.call), None, self.bounds.pending)
             .await?;
         if reply.status == 404 {
             return Ok(Ok(None));
         }
-        Ok(self.read("the outcome of a call", &reply).map(Some))
+        Ok(self
+            .read_outcome(call, "the outcome of a call", &reply)
+            .await
+            .map(Some))
     }
 
     async fn settle(&self, call: Call<'_>) -> Result<ToolOutcome, Fault> {
@@ -304,7 +349,7 @@ impl ExternalTools {
         let mut failures = 0;
         loop {
             let asked = tokio::time::Instant::now();
-            match self.ask(&call.context.call).await {
+            match self.ask(call).await {
                 Ok(outcome) => match outcome? {
                     Some(outcome)
                         if !matches!(outcome.disposition, Disposition::Pending { .. }) =>
@@ -389,7 +434,7 @@ impl Provider for ExternalTools {
             if let Some(refused) = self.inadmissible(call) {
                 return Ok(Some(refused));
             }
-            match self.ask(&call.context.call).await {
+            match self.ask(call).await {
                 Ok(outcome) => outcome,
                 // The endpoint holds the call and is waiting on it.
                 Err(ClientError::Late) => self.settle(call).await.map(Some),

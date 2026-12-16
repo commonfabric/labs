@@ -106,6 +106,17 @@ added to the sent type as well, and the same test file fails until it is.
 A prompt part that is an image carries the image's bytes in `data`, as base64,
 unless the session holds the file already. A `RecordedPart` has no such member.
 
+## An attachment of an external tool
+
+On both `POST /calls` and `GET /calls/{id}`, a `ToolOutcome` with attachments
+carries an `attachment_data` array. It holds one standard padded base64 string
+per entry in `view.attachments`, in the same order. Omit it for a view without
+attachments. The provider checks each decoded length against `bytes` and the
+SHA-256 digest against `digest` before storing the files. Stored outcomes keep
+only the attachment metadata. See the
+[example](examples/ToolOutcome.attachment.json) and the
+[standalone endpoint and schema release](../reference-endpoint/README.md).
+
 ## Schema names and revisions
 
 Every top-level type implements `Record`, which gives it a name and a revision.

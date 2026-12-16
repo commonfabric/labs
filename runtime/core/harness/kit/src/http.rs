@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-/// The largest request body the server reads, in bytes. A model request of
+/// The largest body the kit accepts, in bytes. A model request of
 /// the largest context a scenario builds is well under it.
 const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 
@@ -181,6 +181,8 @@ impl<H: Handler> Handler for Delayed<H> {
 pub enum Bind {
     /// A port of the loopback address that the system chooses.
     Loopback,
+    /// A specific loopback address and port.
+    Tcp(SocketAddr),
     /// A Unix socket at this path, which must not exist.
     Unix(PathBuf),
 }
@@ -287,7 +289,13 @@ impl Server {
     pub fn start(bind: Bind, handler: Arc<dyn Handler>) -> io::Result<Self> {
         let (listener, address) = match bind {
             Bind::Loopback => {
-                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+                return Self::start(Bind::Tcp((Ipv4Addr::LOCALHOST, 0).into()), handler);
+            }
+            Bind::Tcp(address) => {
+                if !address.ip().is_loopback() {
+                    return Err(invalid("the server address must be loopback"));
+                }
+                let listener = TcpListener::bind(address)?;
                 let address = Address::Loopback(listener.local_addr()?);
                 (Listener::Tcp(listener), address)
             }
@@ -489,8 +497,20 @@ fn write_response(writer: &mut impl Write, response: &Response) -> io::Result<()
         response.status,
         reason(response.status)
     );
+    let bodyless = matches!(response.status, 100..=199 | 204);
     for (name, value) in &response.headers {
+        if bodyless
+            && (name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("transfer-encoding"))
+        {
+            continue;
+        }
         head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if bodyless {
+        head.push_str("\r\n");
+        writer.write_all(head.as_bytes())?;
+        return writer.flush();
     }
     match &response.body {
         Body::Whole(bytes) => {
@@ -533,8 +553,26 @@ pub fn send(
     body: &[u8],
 ) -> io::Result<Response> {
     let connection = connect(address)?;
+    // An endpoint supplied by a caller may hold a pending outcome for
+    // the full minute the provider waits for one.
+    let limit = Some(Duration::from_secs(65));
+    match &connection {
+        Connection::Tcp(stream) => {
+            stream.set_read_timeout(limit)?;
+            stream.set_write_timeout(limit)?;
+        }
+        Connection::Unix(stream) => {
+            stream.set_read_timeout(limit)?;
+            stream.set_write_timeout(limit)?;
+        }
+    }
+    let host = match address {
+        Address::Loopback(socket) => socket.to_string(),
+        Address::Unix(_) => "localhost".into(),
+    };
     let mut writer = connection.try_clone()?;
-    let mut message = format!("{method} {target} HTTP/1.1\r\nhost: kit\r\nconnection: close\r\n");
+    let mut message =
+        format!("{method} {target} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n");
     for (name, value) in headers {
         message.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -558,12 +596,12 @@ pub fn send(
         .ok_or_else(|| invalid("the status line has no status"))?;
     let headers = read_headers(&mut reader)?;
     let chunked = header(&headers, "transfer-encoding").is_some();
-    let body = if chunked || header(&headers, "content-length").is_some() {
+    let body = if matches!(status, 100..=199 | 204) {
+        Vec::new()
+    } else if chunked || header(&headers, "content-length").is_some() {
         read_body(&mut reader, &headers)?
     } else {
-        let mut body = Vec::new();
-        reader.read_to_end(&mut body)?;
-        body
+        read_close_delimited(&mut reader, MAX_BODY_BYTES)?
     };
     Ok(Response {
         status,
@@ -572,9 +610,44 @@ pub fn send(
     })
 }
 
+/// Reads through EOF or the first byte beyond the body limit.
+fn read_close_delimited(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    reader.take((limit + 1) as u64).read_to_end(&mut body)?;
+    if body.len() > limit {
+        return Err(invalid("the response body is too large"));
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn informational_and_no_content_responses_omit_content_length() {
+        for status in [100, 103, 199, 204, 200] {
+            let mut bytes = Vec::new();
+            write_response(&mut bytes, &Response::empty(status)).unwrap();
+            let mut reader = bytes.as_slice();
+            read_line(&mut reader).unwrap();
+            let headers = read_headers(&mut reader).unwrap();
+            assert_eq!(
+                header(&headers, "content-length"),
+                (status == 200).then_some("0"),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn close_delimited_bodies_stop_at_the_first_excess_byte() {
+        assert_eq!(read_close_delimited(&b"abcd"[..], 4).unwrap(), b"abcd");
+        let mut reader = &b"abcdef"[..];
+        let error = read_close_delimited(&mut reader, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reader, b"f");
+    }
 
     fn echo() -> Arc<dyn Handler> {
         Arc::new(|request: Request| {
