@@ -1,0 +1,107 @@
+{
+  "title": "The enforcement mode a session was opened with is in its snapshot, and in the report of each of its runs, also after a restart",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-33"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-14"
+    ],
+    "requirements": [
+      "AGENT-33"
+    ],
+    "tests": [
+      "T-RUN-13"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "enforcement": "enforce-explicit"
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Hello."
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Hello again."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    },
+    {
+      "kill": {}
+    },
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say it again."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "count": [
+          {
+            "of": {
+              "kind": "run-completed",
+              "where": [
+                {
+                  "pointer": "/body/report/mode",
+                  "equals": "enforce-explicit"
+                }
+              ]
+            },
+            "is": 2
+          }
+        ]
+      }
+    },
+    {
+      "export": {
+        "records": [
+          {
+            "file": "snapshot.json",
+            "where": [
+              {
+                "pointer": "/profile/enforcement",
+                "equals": "enforce-explicit"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

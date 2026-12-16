@@ -261,6 +261,24 @@ impl ReleaseMigration {
             {
                 return Err(STALE);
             }
+            // A staged generation changes the charge only at publication.
+            let ids = db.query(
+                "SELECT row_id FROM sender_rows WHERE lineage=? AND relation=?",
+                params![key.lineage.0, key.relation.0],
+                |r| r.get::<_, Id>(0),
+            )?;
+            for id in ids {
+                let select = format!(
+                    "SELECT {} FROM {name} WHERE id=?",
+                    schema.value_columns().join(", ")
+                );
+                if let Some(raw) = rows::select_rows(db, &select, [id], schema)?.pop() {
+                    let row = raw.decode(db, catalog, &name, schema)?;
+                    sender::refresh(db, key, schema, &row)?;
+                } else {
+                    sender::remove(db, (key, id))?;
+                }
+            }
             // A staged generation starts holding files only at publication.
             for (layout, adding) in [(catalog.schemas.get(&key), false), (Some(schema), true)] {
                 if let Some(layout) = layout.filter(|s| s.can_hold_files()) {

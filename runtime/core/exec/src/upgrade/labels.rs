@@ -77,6 +77,31 @@ impl Classes {
         relation: RelationId,
         row: &mut Row,
     ) -> Result<()> {
+        Self::project_with(plan, relation, row, |label| {
+            self.ids
+                .get(&label)
+                .copied()
+                .ok_or(Error::InvalidGeneration)
+        })
+    }
+
+    /// Releases resolve default labels only for values they materialize.
+    /// A session-dependent default elsewhere has no principal during migration.
+    pub fn project_for_migration(
+        &mut self,
+        plan: &ExecutablePlan,
+        relation: RelationId,
+        row: &mut Row,
+    ) -> Result<()> {
+        Self::project_with(plan, relation, row, |label| self.intern(label))
+    }
+
+    fn project_with(
+        plan: &ExecutablePlan,
+        relation: RelationId,
+        row: &mut Row,
+        mut class: impl FnMut(FactoredLabel) -> Result<u32>,
+    ) -> Result<()> {
         let def = &plan.relations[&relation];
         row.fields
             .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
@@ -109,8 +134,7 @@ impl Classes {
                 );
             }
             let label = declaration(plan, field.floor)?;
-            row.field_labels
-                .insert(id.0, *self.ids.get(&label).ok_or(Error::InvalidGeneration)?);
+            row.field_labels.insert(id.0, class(label)?);
         }
         Ok(())
     }
@@ -147,7 +171,7 @@ impl Classes {
         row: &mut Row,
         indexes: &[Index],
     ) -> Result<()> {
-        self.project(plan, relation, row)?;
+        self.project_for_migration(plan, relation, row)?;
         let def = &plan.relations[&relation];
         let p = &def.policies;
         let mut base = row.labels.declared;
@@ -209,41 +233,10 @@ impl Classes {
         }
         row.visibility.retain(|key, _| indexes.contains(key));
         for &index in indexes {
-            let mut class = self.restrict(
-                row.visibility.get(&index).copied().unwrap_or(0),
-                row.labels.existence,
-            )?;
-            let mut add = |f: FieldId| -> Result<()> {
-                class = self.restrict(
-                    class,
-                    row.field_labels
-                        .get(&f.0)
-                        .copied()
-                        .unwrap_or(row.labels.derived),
-                )?;
-                Ok(())
-            };
-            match index {
-                Index::Owner => (),
-                Index::Inverse(id) => add(FieldId(id))?,
-                Index::Declared(id) => match &def.indexes[&SearchIndexId(id)] {
-                    IndexDef::Ordered { keys } => {
-                        for k in keys {
-                            if let OrderColumn::Field { field } = k.column {
-                                add(field)?;
-                            }
-                        }
-                    }
-                    IndexDef::Inverse { reference } => add(*reference)?,
-                    IndexDef::Owner => (),
-                    _ => {
-                        return Err(Error::UnsupportedIndex(Target::Index(
-                            relation,
-                            SearchIndexId(id),
-                        )));
-                    }
-                },
-            }
+            let label = row
+                .index_label(def, index, |id| self.shapes.get(id as usize))
+                .ok_or(Error::InvalidGeneration)?;
+            let class = self.intern(label)?;
             row.visibility.insert(index, class);
         }
         Ok(())

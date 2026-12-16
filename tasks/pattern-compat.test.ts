@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 import { exists } from "@std/fs/exists";
+import { collectRowPatternFiles, REPO_ROOT } from "./pattern-files.ts";
 import type { JSONSchema } from "@commonfabric/runner";
 import { recordsSpooledBy } from "@commonfabric/test-support/records";
 import {
@@ -8,7 +9,6 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
-import type { CommandOutput } from "./command-output.ts";
 import type { AcceptedContractBreak } from "./pattern-compat-accepted-breaks.ts";
 import {
   contractHash,
@@ -43,9 +43,6 @@ const WITHOUT_TITLE: PatternContract = {
 };
 
 const RECORDED_AT = new Date("2026-01-02T03:04:05Z");
-
-/** Arguments that judge one real pattern of this checkout, which passes. */
-const COUNTER = ["--only", "examples/counter/main.tsx"];
 
 /** A module whose default export is a pattern declaring `contract`. */
 const patternModule = (contract: PatternContract) => ({ default: contract });
@@ -515,38 +512,6 @@ describe("pattern-compat", () => {
       expect(shown.err).toContain("https://example.com/not-a-pattern.tsx");
       expect(shown.out).toBeUndefined();
     });
-
-    // The whole gate, over one pattern of this checkout and its baselines.
-
-    it("compiles a real pattern and proves it against its recorded baselines, writing no record unasked", async () => {
-      const said: string[] = [];
-      let shown: CommandOutput | undefined;
-      const spooled = await recordsSpooledBy(async () => {
-        shown = await runPatternCompat(COUNTER, {
-          say: (line) => said.push(line),
-        });
-      });
-
-      expect(shown?.err).toBeUndefined();
-      expect(shown?.code).toBe(0);
-      expect(said).toEqual([
-        "Checking update compatibility for 1 patterns.",
-        "[1/1] examples/counter/main.tsx",
-      ]);
-      expect(shown?.out).toContain(
-        "\n1 pattern(s) can be updated from every recorded contract.",
-      );
-      expect(spooled).toEqual([]);
-    });
-
-    it("writes one gate record per judged pattern when asked", async () => {
-      const spooled = await recordsSpooledBy(() =>
-        runPatternCompat(COUNTER, { recordResults: true, say: () => {} })
-      );
-
-      expect(spooled.map((record) => [record.test.n, record.outcome]))
-        .toEqual([["pattern-compat examples/counter/main.tsx", "pass"]]);
-    });
   });
 
   describe("as a program", () => {
@@ -578,20 +543,21 @@ describe("pattern-compat", () => {
       });
     });
 
-    it("exits 0 and records each judged pattern for a run that passes", async () => {
-      let shown: Awaited<ReturnType<typeof run>> | undefined;
-      const spooled = await recordsSpooledBy(async () => {
-        shown = await run(...COUNTER);
-      });
-
-      expect(shown?.code).toBe(0);
-      expect(shown?.err).toBe("");
-      expect(shown?.out).toContain("[1/1] examples/counter/main.tsx\n");
-      expect(shown?.out).toContain(
-        "\n1 pattern(s) can be updated from every recorded contract.\n",
+    it("leaves the compiled row counter out of Cell checks and records", async () => {
+      const key = "examples/counter/main.tsx";
+      expect(await collectRowPatternFiles(REPO_ROOT)).toContain(
+        `patterns/${key}`,
       );
-      expect(spooled.map((record) => [record.test.n, record.outcome]))
-        .toEqual([["pattern-compat examples/counter/main.tsx", "pass"]]);
+
+      const spooled = await recordsSpooledBy(async () => {
+        const shown = await run("--only", key);
+        expect(shown.code).toBe(0);
+        expect(shown.err).toBe("");
+        expect(shown.out).toContain(
+          "Checking update compatibility for 0 patterns.",
+        );
+      });
+      expect(spooled).toEqual([]);
     });
   });
 });

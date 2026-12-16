@@ -193,6 +193,7 @@ pub struct UpgradeSpace<'s> {
     sites: BTreeSet<SiteId>,
     history: Vec<Succession>,
     plan: ExecutablePlan,
+    executable: bool,
     pub(super) classes: labels::Classes,
     live: BTreeMap<u64, SequencerState>,
 }
@@ -277,11 +278,18 @@ impl<'s> UpgradeSpace<'s> {
             .read(|s| s.plan_bytes(anchor.plan))?
             .ok_or(Error::StalePlan)?;
         let plan = decode_executable(&bytes).map_err(binding::Error::from)?;
-        if plan.header.lineage != lineage
-            || verify_plan(&plan).map_err(|_| Error::StalePlan)?.hash() != anchor.plan
-        {
+        if plan.header.lineage != lineage {
             return Err(Error::StalePlan);
         }
+        let executable = match verify_plan(&plan) {
+            Ok(verified) if verified.hash() == anchor.plan => true,
+            Err(commonfabric_core_verify::PlanRejection::EventPrediction) => {
+                commonfabric_core_verify::PlanSchema::stored(&plan, anchor.plan)
+                    .map_err(|_| Error::StalePlan)?;
+                false
+            }
+            _ => return Err(Error::StalePlan),
+        };
         let mut classes = labels::Classes::open(home)?;
         classes.defaults(&plan)?;
         Ok(Self {
@@ -295,6 +303,7 @@ impl<'s> UpgradeSpace<'s> {
             maintenance,
             sites,
             history: links,
+            executable,
             plan,
             classes,
             live: BTreeMap::new(),
@@ -417,7 +426,7 @@ impl<'s> UpgradeSpace<'s> {
         options: BatchOptions<'_>,
     ) -> Result<BatchReport> {
         self.storage(relation)?;
-        if events.iter().any(|e| e.plan_hash != self.hash().0) {
+        if !self.executable || events.iter().any(|e| e.plan_hash != self.hash().0) {
             return Err(Error::StalePlan);
         }
         let location_for = |r: &RelationId| {
@@ -578,7 +587,8 @@ impl<'s> UpgradeSpace<'s> {
         self.sites = version.sites;
         self.history.push(version.link);
         self.classes = classes;
-        self.plan = (**candidate).clone();
+        self.plan = candidate.executable().clone();
+        self.executable = true;
         self.maintenance.extend(version.maintenance);
         for r in version.inherited {
             self.layers.entry(r).or_default().insert(0, self.generation);

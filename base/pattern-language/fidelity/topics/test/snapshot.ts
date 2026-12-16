@@ -247,7 +247,7 @@ export async function seed(
         const message = encodeMessage({
           kind: "event",
           clientEventId,
-          handler,
+          handler: verb,
           instance: instance.instanceId,
           planHash,
           space: metadata.spaceId,

@@ -25,42 +25,40 @@ pub struct Postings<'a> {
     pub classes: &'a BTreeMap<u32, TimedLabel>,
 }
 
-fn columns(plan: &ExecutablePlan, key: FunctionId, relation: RelationId) -> Option<Vec<FieldId>> {
-    let body = &plan.functions.get(key.0 as usize)?.body;
-    let (last, reads) = body.instructions.split_last()?;
-    let Operation::ArrayNew { elements } = &last.operation else {
-        return None;
-    };
-    if body.parameters.len() != 1
-        || reads.len() != elements.len() * 2
-        || body.exit
-            != (Exit::Return {
-                value: Some(ValueId(body.instructions.len() as u32)),
-            })
-    {
-        return None;
-    }
-    reads
-        .chunks_exact(2)
-        .zip(elements)
-        .enumerate()
-        .map(|(i, (pair, slot))| {
-            let Operation::RowResolve {
-                relation: r,
-                row: ValueId(0),
-            } = pair[0].operation
-            else {
-                return None;
-            };
-            let Operation::RowGet { row, field } = pair[1].operation else {
-                return None;
-            };
-            (r == relation && row.0 as usize == 2 * i + 1 && slot.0 == row.0 + 1).then_some(field)
-        })
-        .collect()
-}
-
 impl Site {
+    /// A directory view can load just the winning rows if later operators
+    /// cannot inspect other rows or change which hits belong to the page.
+    pub fn windowed(plan: &ExecutablePlan, query: &QueryDef) -> Option<Self> {
+        Self::new(plan, query, 0).filter(|site| {
+            crate::eval::indexed::plain_columns(plan, &plan.relations[&site.relation])
+                && matches!(
+                    plan.relations[&site.relation].source,
+                    RelationSource::Stored
+                )
+                && query
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .skip(2)
+                    .all(|(i, node)| match &node.operator {
+                        Operator::Window { .. } => i == 2 && slice(query).is_some(),
+                        Operator::Map {
+                            function,
+                            sub_key: None,
+                            ..
+                        } => {
+                            let reads = &plan.functions[function.0 as usize].effects.reads;
+                            reads.queries.is_empty()
+                                && reads.relations.is_empty()
+                                && reads.inputs.is_empty()
+                                && reads.fields.is_empty()
+                        }
+                        Operator::Apply { .. } => counts(plan, query),
+                        _ => false,
+                    })
+        })
+    }
+
     pub fn new(plan: &ExecutablePlan, query: &QueryDef, id: u32) -> Option<Self> {
         let [scan, search, ..] = query.nodes.as_slice() else {
             return None;
@@ -133,7 +131,12 @@ impl Site {
                 {
                     return None;
                 }
-                (columns(plan, *key, relation)?, spec.clone(), target, true)
+                (
+                    plan.text_columns(*key, relation)?,
+                    spec.clone(),
+                    target,
+                    true,
+                )
             }
             Operator::RecomputedSearch {
                 target,
@@ -148,19 +151,21 @@ impl Site {
                     return None;
                 };
                 let spec = rank::canonical(plan, *function, Some((relation, key)))?;
-                (columns(plan, key, relation)?, spec.clone(), target, true)
+                let columns = plan.text_columns(key, relation)?;
+                let SearchSpec::Text { weights, .. } = spec else {
+                    return None;
+                };
+                if !def.indexes.values().any(|index| matches!(index,
+                    IndexDef::Text {fields,filter:None,..} if fields.len() == columns.len()
+                        && fields.iter().enumerate().all(|(i,field)| field.column == columns[i]
+                        && Some(&field.weight) == weights.as_ref().map_or(Some(&Number::new(1.0)), |w| w.get(i))))) {
+                    return None;
+                }
+                (columns, spec.clone(), target, true)
             }
             _ => return None,
         };
-        if !matches!(spec, SearchSpec::Text { .. })
-            || fields.is_empty()
-            || fields.iter().any(|key| {
-                let f = &def.fields[key];
-                f.ty.requires_integrity.is_some()
-                    || f.ty.optional
-                    || !matches!(plan.types[f.ty.ty.0 as usize], TypeDef::String)
-            })
-        {
+        if !matches!(spec, SearchSpec::Text { .. }) || !plan.can_index_text(relation, &fields) {
             return None;
         }
         let index = fts::Index {
@@ -178,19 +183,150 @@ impl Site {
     }
 }
 
+/// A scalar length projection consumes the capped cardinality. No later
+/// instruction can read the array, an element, or the source relation.
+fn counts(plan: &ExecutablePlan, query: &QueryDef) -> bool {
+    let [_, _, last] = query.nodes.as_slice() else {
+        return false;
+    };
+    let Operator::Apply { sources, function } = &last.operator else {
+        return false;
+    };
+    if !matches!(
+        plan.types[query.nodes[0].row_type.0 as usize],
+        TypeDef::Reference { .. }
+    ) || sources.len() != 1
+        || sources[0].node != NodeId(1)
+        || query.output.node != NodeId(2)
+    {
+        return false;
+    }
+    let body = &plan.functions[function.0 as usize].body;
+    let Some((first, rest)) = body.instructions.split_first() else {
+        return false;
+    };
+    matches!(first.operation, Operation::ArrayLen { array: ValueId(0) })
+        && rest.iter().all(|step| match &step.operation {
+            Operation::Convert { value, .. } => value.0 != 0,
+            Operation::RecordNew { fields } => fields.iter().all(|f| f.value.0 != 0),
+            Operation::ArrayNew { elements } => elements.iter().all(|v| v.0 != 0),
+            _ => false,
+        })
+        && matches!(body.exit,Exit::Return{value:Some(id)} if id.0!=0)
+}
+
+/// A ranked window for one execution at the pinned read position.
+pub struct Prepared {
+    pub(super) query: QueryId,
+    site: Site,
+    observation: TimedLabel,
+    hits: fts::Results,
+    pub rows: Vec<binding::Row>,
+    /// The page cursor has already been applied to the ranked rows.
+    pub cursor_applied: bool,
+}
+
+pub struct Page<'a> {
+    pub owner: &'a [u8; 32],
+    pub after: Option<Id>,
+    pub count: usize,
+    /// Score the full projection independently of the posting lists.
+    pub reference: bool,
+}
+
+impl Evaluator<'_> {
+    /// Resolves the same inputs and observes the same labels as graph
+    /// evaluation before requesting the directory's winning rows.
+    pub fn prepare_search(
+        &self,
+        source: &Postings,
+        id: QueryId,
+        arguments: &[Datum],
+        page: Page,
+        labels: &mut LabelDictionary,
+    ) -> Result<Prepared, Refusal> {
+        let site = source.sites.get(&id).ok_or(Refusal::Missing)?;
+        let query = &self.plan.queries[&id];
+        let budget = 16_777_216;
+        let mut read = Read {
+            evaluator: self,
+            observation: labels.public(),
+            labels,
+            counts: &mut EvalCounters::default(),
+            fuel: Fuel::new(budget),
+            budget,
+            queries: vec![id],
+            grouped_counts: None,
+            row_bytes: 0,
+            unavailable: vec![],
+            display: None,
+        };
+        let (params, _) = read.parameters(id, query, arguments)?;
+        read.select(source, site, id, &params, Some(page))
+    }
+}
+
+/// A sole consumer ordering by input order can slice identities before
+/// payloads are decoded. Extra consumers need the entire search result.
+pub fn slice(query: &QueryDef) -> Option<&Window> {
+    let Operator::Window { spec, from } = &query.nodes.get(2)?.operator else {
+        return None;
+    };
+    (from.node == NodeId(1)
+        && matches!(spec.anchor, WindowAnchor::Start | WindowAnchor::Slice)
+        && spec.direction == Direction::Ascending
+        && matches!(
+            spec.order.first(),
+            Some(OrderKey {
+                column: OrderColumn::InputOrder,
+                direction: Direction::Ascending
+            })
+        )
+        && spec
+            .order
+            .iter()
+            .all(|k| !matches!(k.column, OrderColumn::Field { .. }))
+        && query
+            .nodes
+            .iter()
+            .skip(3)
+            .flat_map(|n| inputs(&n.operator))
+            .all(|e| e.node.0 != 1)
+        && query.output.node.0 >= 2)
+        .then_some(spec)
+}
+
 impl Read<'_, '_> {
-    pub(super) fn postings(
+    pub(super) fn select(
         &mut self,
         source: &Postings,
         site: &Site,
-        query: &QueryDef,
+        id: QueryId,
         params: &Params,
-    ) -> Result<Rows, Refusal> {
+        page: Option<Page>,
+    ) -> Result<Prepared, Refusal> {
+        let query = &self.evaluator.plan.queries[&id];
+        let equality = page.as_ref().map_or(&[][..], |p| p.owner.as_slice());
         self.existence(site.relation)?;
         let text = self.argument(&site.target, params)?;
         self.value(&text)?;
         if *text.value == Value::Undefined && site.ranked {
-            return Ok(vec![]);
+            if let Some(spec) = slice(query) {
+                self.window_bounds(spec, params, 0)?;
+            }
+            return Ok(Prepared {
+                query: id,
+                site: site.clone(),
+                cursor_applied: false,
+                observation: self.observation.clone(),
+                rows: vec![],
+                hits: fts::Results {
+                    hits: vec![],
+                    label: self.labels.public(),
+                    work: Default::default(),
+                    audit_required: false,
+                },
+            });
         }
         let Value::Text(text) = &*text.value else {
             return Err(Refusal::InvalidInput);
@@ -210,43 +346,87 @@ impl Read<'_, '_> {
             any: *any,
             prefix: *prefix,
         };
-        let mut limit = usize::MAX;
-        if let Some(QueryNode {
-            operator: Operator::Window { spec, .. },
-            ..
-        }) = query.nodes.get(2)
-            && matches!(spec.anchor, WindowAnchor::Start | WindowAnchor::Slice)
-            && spec.direction == Direction::Ascending
-            && matches!(
-                spec.order.first(),
-                Some(OrderKey {
-                    column: OrderColumn::InputOrder,
-                    direction: Direction::Ascending
-                })
-            )
-            && query
-                .nodes
-                .iter()
-                .skip(3)
-                .flat_map(|n| inputs(&n.operator))
-                .all(|e| e.node.0 != 1)
-            && matches!(
-                spec.count,
-                QueryArgument::Constant { .. } | QueryArgument::Parameter { .. }
-            )
-            && (spec.offset.is_none()
-                || matches!(spec.offset,Some(QueryArgument::Constant{id}) if size(&self.evaluator.constant(id,self.labels)?)==Ok(0)))
+        if let Some(page) = &page
+            && page.reference
         {
-            let count = self.argument(&spec.count, params)?;
-            if let Ok(n) = size(&count) {
-                limit = n;
+            let numbers = source
+                .snapshot
+                .text_numbers(site.index, page.owner)
+                .map_err(|_| Refusal::Missing)?;
+            let input = self.scan(site.relation, true)?;
+            let mut documents = Vec::with_capacity(input.len());
+            let mut order = Vec::with_capacity(input.len());
+            let world = self.evaluator.world;
+            let relation = &self.evaluator.plan.relations[&site.relation];
+            for item in &input {
+                let row = &world.rows[&RowKey {
+                    relation: site.relation,
+                    id: item.id,
+                }];
+                order.push(*numbers.get(item.id.as_bytes()).ok_or(Refusal::Missing)?);
+                let mut fields = Vec::with_capacity(site.fields.len());
+                for &field in &site.fields {
+                    let value = cfc::project_field(
+                        world,
+                        (site.relation, field),
+                        &relation.fields[&field].ty,
+                        row.fields.get(&field),
+                        self.labels,
+                    )?;
+                    self.value(&value)?;
+                    let Value::Text(t) = &*value.value else {
+                        return Err(Refusal::InvalidInput);
+                    };
+                    fields.push(t.clone());
+                }
+                documents.push(fields);
             }
+            let mut hits = commonfabric_core_oplib::search::search_numbered(
+                &documents,
+                text,
+                &options,
+                &order,
+                &mut Fuel::new(u64::MAX),
+            )
+            .map_err(search::fault)?
+            .into_iter()
+            .map(|hit| fts::Hit {
+                cursor: fts::Cursor {
+                    score: hit.score,
+                    source: 0,
+                    position: hit.position as u64,
+                    row: fts::RowKey {
+                        relation: site.relation.0,
+                        id: input[hit.position].id.as_bytes().to_vec(),
+                    },
+                },
+                spans: hit.spans,
+            })
+            .collect::<Vec<_>>();
+            if let Some(spec) = slice(query) {
+                let (offset, count) = self.window_bounds(spec, params, hits.len())?;
+                hits.drain(..offset.min(hits.len()));
+                hits.truncate(count);
+            }
+            return Ok(Prepared {
+                query: id,
+                site: site.clone(),
+                cursor_applied: false,
+                observation: self.observation.clone(),
+                rows: vec![],
+                hits: fts::Results {
+                    hits,
+                    label: self.observation.clone(),
+                    work: Default::default(),
+                    audit_required: false,
+                },
+            });
         }
         let mut readable = BTreeMap::new();
         let mut known = BTreeSet::new();
         for (class, components) in source
             .snapshot
-            .text_classes(site.index)
+            .text_classes_for(site.index, equality)
             .map_err(|_| Refusal::Missing)?
         {
             let mut label = self.labels.public();
@@ -283,12 +463,12 @@ impl Read<'_, '_> {
             lineage: self.evaluator.plan.header.lineage,
             relation: site.relation,
         };
-        let hits = source
+        let mut ranked = source
             .snapshot
-            .search_text(
+            .rank_text(
                 &[fts::Source {
                     index: site.index,
-                    equality: &[],
+                    equality,
                 }],
                 &mut fts::Access {
                     known_existence: &known,
@@ -299,34 +479,94 @@ impl Read<'_, '_> {
                 text,
                 &options,
                 fts::Window {
-                    limit,
+                    limit: usize::MAX,
                     offset: 0,
                     after: None,
-                },
-                |snapshot, _, key| {
-                    let id = key
-                        .id
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| binding::Error::Format("Invalid search identity"))?;
-                    let row = snapshot
-                        .get(relation, id)?
-                        .ok_or(binding::Error::Format("Missing search row"))?;
-                    site.texts(&row)
                 },
             )
             .map_err(|e| match e {
                 fts::SearchError::Operation(op) => search::fault(op),
                 _ => Refusal::Refused,
             })?;
+        if counts(self.evaluator.plan, query) {
+            return Ok(Prepared {
+                query: id,
+                site: site.clone(),
+                cursor_applied: false,
+                observation: self.observation.clone(),
+                hits: ranked.output,
+                rows: vec![],
+            });
+        }
+        let hits = &mut ranked.output.hits;
+        if let Some(spec) = slice(query) {
+            let (offset, count) = self.window_bounds(spec, params, hits.len())?;
+            hits.drain(..offset.min(hits.len()));
+            hits.truncate(count);
+        }
+        let mut cursor_applied = false;
+        if let Some(page) = &page {
+            if let Some(after) = page.after {
+                let at = hits
+                    .iter()
+                    .position(|hit| hit.cursor.row.id == after.as_bytes())
+                    .ok_or(Refusal::Missing)?;
+                hits.drain(..=at);
+                cursor_applied = true;
+            }
+            hits.truncate(page.count);
+        }
+        let mut rows = Vec::new();
+        let hits = ranked
+            .spans(|_, key| {
+                let id = key
+                    .id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| binding::Error::Format("Invalid search identity"))?;
+                let row = source
+                    .snapshot
+                    .get(relation, id)?
+                    .ok_or(binding::Error::Format("Missing search row"))?;
+                let texts = site.texts(&row)?;
+                if let Some(page) = &page {
+                    if row.owner != *page.owner || row.partition != 0 {
+                        return Err(binding::Error::Format("Search owner mismatch"));
+                    }
+                    rows.push(row);
+                }
+                Ok(texts)
+            })
+            .map_err(|_| Refusal::Refused)?;
+        Ok(Prepared {
+            query: id,
+            site: site.clone(),
+            cursor_applied,
+            hits,
+            rows,
+            observation: self.observation.clone(),
+        })
+    }
+
+    pub(super) fn search_hits(
+        &mut self,
+        prepared: &Prepared,
+        query: &QueryDef,
+    ) -> Result<Rows, Refusal> {
+        let site = &prepared.site;
+        let hits = &prepared.hits;
+        self.observe(&prepared.observation)?;
+        self.counts.index_rows += hits.work.rows_scored as u64;
         self.observe(&hits.label)?;
         self.charge(hits.work.candidates_read)?;
+        let count = counts(self.evaluator.plan, query);
         let mut rows = vec![];
-        for (i, hit) in hits.hits.into_iter().enumerate() {
+        for (i, hit) in hits.hits.iter().enumerate() {
             let id = Id::from_bytes(
                 hit.cursor
                     .row
                     .id
+                    .as_slice()
                     .try_into()
                     .map_err(|_| Refusal::InvalidInput)?,
             );
@@ -334,20 +574,33 @@ impl Read<'_, '_> {
                 relation: site.relation,
                 id,
             };
-            let row = self
-                .evaluator
-                .world
-                .rows
-                .get(&key)
-                .ok_or(Refusal::Refused)?;
-            let mut output = self.scan_row(
-                &key,
-                row,
-                matches!(
-                    self.evaluator.plan.types[query.nodes[0].row_type.0 as usize],
-                    TypeDef::Reference { .. }
-                ),
-            )?;
+            let mut output = if count {
+                // Length only consumes the typed hit array. Its references
+                // need no payload lookup or span reconstruction.
+                OutputRow {
+                    id,
+                    order: ordinal(i),
+                    record: Datum::new(
+                        Value::Reference(Reference::Row(key)),
+                        self.observation.clone(),
+                    ),
+                }
+            } else {
+                let row = self
+                    .evaluator
+                    .world
+                    .rows
+                    .get(&key)
+                    .ok_or(Refusal::Refused)?;
+                self.scan_row(
+                    &key,
+                    row,
+                    matches!(
+                        self.evaluator.plan.types[query.nodes[0].row_type.0 as usize],
+                        TypeDef::Reference { .. }
+                    ),
+                )?
+            };
             if site.ranked {
                 let label = self.observation.clone();
                 let number = |n| Datum::new(Value::Number(Number::new(n)), label.clone());

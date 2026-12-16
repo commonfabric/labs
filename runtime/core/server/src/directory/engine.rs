@@ -14,7 +14,7 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::TemplateNode;
+use commonfabric_core_ir::plan::{ExecutablePlan, Scope, SinkClass, TemplateNode};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -41,6 +41,7 @@ struct Client {
     peer: Weak<Peer>,
     session: Arc<Session>,
     output: mpsc::Receiver<Outbound>,
+    presence_position: Option<commonfabric_core_kernel::MemoPosition>,
 }
 
 pub(super) struct Engine {
@@ -54,6 +55,11 @@ pub(super) struct Engine {
 }
 
 impl Engine {
+    /// The directory owns the writer between engine turns.
+    pub(super) fn paused(&mut self) -> &mut Paused {
+        self.paused.as_mut().expect("paused engine")
+    }
+
     pub(super) fn plan(
         &self,
         hash: commonfabric_core_ir::plan::PlanHash,
@@ -86,7 +92,75 @@ impl Engine {
     }
 }
 
-pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool {
+// Browser prediction needs whole singleton rows. When the viewer cannot
+// read a row or column, let the directory send only the checked projection.
+// Viewer-only preferences can still use local prediction.
+fn needs_user_projection(plan: &ExecutablePlan, peer: &Peer) -> bool {
+    use commonfabric_core_kernel::{Atom, can_access, make_principal};
+    let mut floors = plan
+        .relations
+        .values()
+        .filter(|relation| relation.scope == Scope::PerUser)
+        .flat_map(|relation| {
+            relation
+                .policies
+                .existence
+                .into_iter()
+                .chain(relation.policies.declared_floor)
+                .chain(relation.fields.values().filter_map(|field| field.floor))
+        })
+        .map(|id| &plan.policies[&id])
+        .filter(|policy| !policy.confidentiality.clauses.is_empty())
+        .peekable();
+    if floors.peek().is_none() {
+        return false;
+    }
+    let name = crate::auth::did(&peer.session.principal.0);
+    let facts = [Atom::User(name.clone())];
+    let viewer = make_principal(crate::lifecycle::now() / 1000, &facts);
+    floors.any(|policy| {
+        !crate::exec_core::audience(policy, &name, &BTreeMap::new())
+            .is_ok_and(|label| can_access(&viewer, &label))
+    })
+}
+
+// The directory resolves link targets and checks URL provenance before
+// the browser can receive a destination, including in linked templates.
+fn needs_link_projection(live: &Live, installed: &super::views::InstancePlan) -> bool {
+    fn needs(plan: &ExecutablePlan) -> bool {
+        !plan.interface.opened_handlers.is_empty()
+            || plan
+                .templates
+                .values()
+                .flat_map(|template| template.holes.values())
+                .any(|hole| {
+                    matches!(
+                        hole.sink,
+                        SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
+                    )
+                })
+    }
+    if needs(&installed.plan) {
+        return true;
+    }
+    if installed.plan.sub_plans.is_empty() {
+        return false;
+    }
+    let Ok(assets) = live.application.assets(live.core.store(), installed.hash) else {
+        return true;
+    };
+    assets
+        .entries
+        .values()
+        .any(|entry| needs(&entry.installed.verified()))
+}
+
+pub(super) fn handles(
+    live: &Live,
+    peer: &Peer,
+    message: &ClientMessage,
+    policy: &CreationPolicy,
+) -> bool {
     let directory = |sub| {
         live.subscribers
             .get(&peer.id)
@@ -107,10 +181,18 @@ pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool
     } && id != &live.instance
         && let Ok(instance) = id.as_slice().try_into()
         && let Some(plan) = live.instance_plan(peer, instance, None)
-        // File admission and release share the directory's authenticated
-        // turn and subscription image, including on a configured root.
-        && (plan.plan.types.iter().any(|ty| matches!(ty, commonfabric_core_ir::plan::TypeDef::Blob))
-        || plan.plan.reads_membership()
+        // A reviewed write needs the directory mount from the subscription,
+        // including when the instance is the configured root.
+        && (!plan.plan.interface.reviewed_writers.is_empty()
+        || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
+        || needs_link_projection(live,&plan)
+        || plan.plan.types.iter().any(|ty| matches!(ty, commonfabric_core_ir::plan::TypeDef::Blob))
+        // A room must be evaluated against the browser's live session image.
+        // For that combination the engine carries the reader's members there.
+        || (plan.plan.reads_membership()
+            && !(plan.plan.reads_space_members()
+                && plan.plan.queries.values().any(|q| q.reads_presence())))
+        || needs_user_projection(&plan.plan, peer)
         || plan.plan.templates.values().any(|t| proposes_space_act(&t.root))
         || install::configured(live.core.store(), plan.plan.header.lineage)
             .is_ok_and(|configured| configured.is_none_or(|c| c.id.as_bytes() != &instance))
@@ -208,7 +290,10 @@ impl Live {
         let mut store = self.core.into_store()?;
         if self.engine.is_none() {
             let assets = PlanAssets::from_store(&store, root.plan)?;
-            let seed = install::bindings(&store, root.lineage)?;
+            let seed = install::bindings(
+                &store,
+                assets.entries[&root.plan].installed.verified().executable(),
+            )?;
             let founder = store.root_founder()?.unwrap_or(actor);
             let space = SpaceInstance::open(store, policy.sender_role)?;
             let mut principals: Vec<_> = space
@@ -259,6 +344,13 @@ impl Live {
         }
         let engine = self.engine.as_mut().unwrap();
 
+        if writing || !engine.clients.contains_key(&peer.id) {
+            engine.core.prepare_writer(
+                &mut store,
+                engine.paused.as_mut().unwrap().labels_mut(),
+                actor,
+            )?;
+        }
         let queue = &engine.queue;
         engine.clients.retain(|_, c| {
             let live = c
@@ -295,6 +387,7 @@ impl Live {
                 peer: Arc::downgrade(peer),
                 session,
                 output,
+                presence_position: None,
             });
         }
         match &message {
@@ -371,6 +464,17 @@ impl Live {
                 if !peer.active() {
                     peer.closed.cancel();
                     continue;
+                }
+                if let Some(relay) = peer.presence.get()
+                    && let Some(reads) = engine.core.presence_updates(
+                        client.session.acting,
+                        engine.id,
+                        peer.verified.cap(),
+                        running.policy_position(),
+                        &mut client.presence_position,
+                    )
+                {
+                    relay.replace(peer.id, engine.id, reads);
                 }
                 while let Ok(wake) = client.output.try_recv() {
                     if let Some(bytes) = client.session.next_write(Some(wake)) {

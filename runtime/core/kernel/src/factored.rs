@@ -203,7 +203,8 @@ impl FactoredLabel {
             .then_some(&self.plain)
     }
 
-    pub(crate) fn join(&self, other: &Self) -> Self {
+    /// Joins the plain labels and retains the exchange units of both inputs.
+    pub fn join(&self, other: &Self) -> Self {
         Self::canonicalize(
             join_labels(&self.plain, &other.plain),
             concatenate(&self.exchange_units, &other.exchange_units),

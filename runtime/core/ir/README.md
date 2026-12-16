@@ -177,6 +177,15 @@ of handler IDs after tag `0xfd`, following any `0xfe` work-site tables. An empty
 set takes no bytes. The verifier checks that each handler exists, and a bound
 consumer depends on the role requirement of each verb it uses.
 
+`opened_handlers` (tag `0xf6`) identifies handlers whose result requests
+navigation. The verifier requires an inside link result. Membership leaves the
+handler's role requirement unchanged. The encoder omits an empty set.
+
+Each inside link, outside link, or title hole owns a separate column in its
+view. Link release replaces the destination before delivery, so another hole or
+event capture cannot share that column. A template may have one title hole,
+which the host reads independently of the template root.
+
 ## Row identities
 
 The [identity codec and test vectors](vectors/identity/README.md) describe the

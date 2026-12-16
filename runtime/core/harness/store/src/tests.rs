@@ -601,7 +601,10 @@ async fn a_halted_writer_keeps_the_events_before_the_halt_and_nothing_after() {
             root.path(),
             StoreOptions {
                 sync: false,
-                halt_after_events: Some(4),
+                faults: crate::Faults {
+                    halt_after_events: Some(4),
+                    ..crate::Faults::default()
+                },
                 ..StoreOptions::default()
             },
         )
@@ -790,7 +793,7 @@ async fn t_agent_13_a_step_writes_the_same_bytes_at_the_100th_and_the_2000th_ste
         StoreOptions {
             sync: false,
             checkpoint_pages: u32::MAX,
-            halt_after_events: None,
+            faults: crate::Faults::default(),
         },
     )
     .unwrap();
@@ -819,7 +822,7 @@ async fn agent_45_a_step_writes_the_same_bytes_among_30_sessions_and_among_600()
         StoreOptions {
             sync: false,
             checkpoint_pages: u32::MAX,
-            halt_after_events: None,
+            faults: crate::Faults::default(),
         },
     )
     .unwrap();
@@ -857,7 +860,7 @@ async fn the_writer_moves_the_log_into_the_file_past_the_configured_size() {
         StoreOptions {
             sync: false,
             checkpoint_pages: 8,
-            halt_after_events: None,
+            faults: crate::Faults::default(),
         },
     )
     .unwrap();
@@ -1045,7 +1048,10 @@ async fn agent_50_a_capture_is_durable_with_the_start_of_its_turn_and_not_before
             root.path(),
             StoreOptions {
                 sync: false,
-                halt_after_events: Some(1),
+                faults: crate::Faults {
+                    halt_after_events: Some(1),
+                    ..crate::Faults::default()
+                },
                 ..StoreOptions::default()
             },
         )

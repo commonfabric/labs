@@ -18,9 +18,9 @@ use commonfabric_core_store::{
     },
     schema::{Index, RelationKey, Value},
     sequencer::{
-        BatchLimits, BatchOptions, BatchView, ChangeWindow, DeriveHook, DerivedBatch, DerivedRows,
-        EventOverlay, IndexedChange, OutboxEntry, OverlayView, QueuedEvent, RowWrites, RuleFiring,
-        Sequencer, SpacePositions, read_changes,
+        BatchLimits, BatchOptions, BatchReport, BatchView, ChangeWindow, DeriveHook, DerivedBatch,
+        DerivedRows, EventOverlay, IndexedChange, OutboxEntry, OverlayView, QueuedEvent, RowWrites,
+        RuleFiring, Sequencer, SequencerState, SpacePositions, read_changes,
     },
 };
 use rusqlite::{Connection, params};
@@ -885,6 +885,225 @@ fn backward_rebuild_recovers_every_snapshot_and_retains_shared_large_values() {
 }
 
 #[test]
+fn incomplete_wire_record_is_retained_as_one_opaque_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opaque");
+    // The first field is a complete binary value. The second is truncated.
+    let mut value = vec![2, 0, 0, 0, 1, 0, 0, 0, 5];
+    value.extend(1024u32.to_le_bytes());
+    value.extend([0xff; 1024]);
+    value.extend([2, 0, 0, 0, 4, 0xff, 0xff, 0xff, 0xff]);
+    let mut input = event(1);
+    input.arguments.push(LoggedArgument { value, label: 5 });
+    let mut store = installed(&path);
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![input.clone()],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(accepted()),
+            BatchOptions::default(),
+        )
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(record(&store, 0, 1).events[0].arguments, input.arguments);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(count(&db, "blobs"), 1);
+    let bytes: Vec<u8> = db
+        .query_row("SELECT bytes FROM blobs WHERE refs = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bytes, input.arguments[0].value);
+}
+
+#[test]
+fn logged_text_uses_the_row_byte_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("multibyte");
+    // 171 code units occupy 342 wire bytes and 513 stored bytes.
+    let text = "界".repeat(171);
+    let mut value = vec![1, 0, 0, 0, 4, 0, 0, 0, 4];
+    value.extend(171u32.to_le_bytes());
+    value.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    let mut input = event(1);
+    input.arguments.push(LoggedArgument { value, label: 5 });
+    let mut store = installed(&path);
+    let mut written = row(1, 0, 1);
+    written.fields.insert(4, Value::Text(text.into_bytes()));
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![input.clone()],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(written.clone())),
+            BatchOptions::default(),
+        )
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(record(&store, 0, 1).events[0].arguments, input.arguments);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(count(&db, "blobs"), 1);
+    let refs: usize = db
+        .query_row(
+            "SELECT refs FROM blobs WHERE length(bytes) = 513",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(refs, 2);
+}
+
+#[test]
+fn t_store_29_argument_bytes_written_once() {
+    use commonfabric_core_oplib::text::Text;
+    use commonfabric_core_store::binding::Retention;
+
+    const MIB: usize = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let body = "mail".repeat(MIB / 4);
+    let hash: [u8; 32] = Sha256::digest(body.as_bytes()).into();
+
+    // One event field, ID 4, containing a length-prefixed UTF-16 string.
+    let mut prefix = vec![1, 0, 0, 0, 4, 0, 0, 0, 4];
+    prefix.extend((MIB as u32).to_le_bytes());
+    let mut value = prefix.clone();
+    value.extend(body.encode_utf16().flat_map(u16::to_le_bytes));
+    let mut input = event(1);
+    input.plan_hash = executable_hash(&plan()).unwrap().0;
+    input.arguments.push(LoggedArgument { value, label: 5 });
+    let handler = |input: &QueuedEvent| {
+        let bytes = input.arguments[0]
+            .value
+            .strip_prefix(prefix.as_slice())
+            .unwrap();
+        assert_eq!(bytes.len(), 2 * MIB);
+        let units: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        let mut written = row(1, 0, 1);
+        written
+            .fields
+            .insert(4, Value::text(&Text::from_utf16(&units)));
+        Ok(put(written))
+    };
+    let check_blob = |refs: usize| {
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(count(&db, "blobs"), 1);
+        let stored = db
+            .query_row("SELECT hash, length(bytes), refs FROM blobs", [], |r| {
+                Ok((
+                    r.get::<_, [u8; 32]>(0)?,
+                    r.get::<_, usize>(1)?,
+                    r.get::<_, usize>(2)?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(stored, (hash, MIB, refs));
+    };
+    let expected = {
+        let mut store = installed(&path);
+        let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+        seq.store().take_work();
+        let report = seq
+            .submit(
+                vec![input],
+                &mut |input: &QueuedEvent, _: &mut OverlayView<'_>| handler(input),
+                BatchOptions::default(),
+            )
+            .unwrap();
+        let work = seq.store().take_work();
+        assert_eq!(report.physical_row_writes, 1);
+        assert!(report.log_record_bytes < 1024, "{report:?}");
+        // Allow for WAL frames, indexes and metadata around the single payload.
+        assert!(
+            (MIB as u64..(MIB + MIB / 4) as u64).contains(&work.bytes_written),
+            "{work:?}"
+        );
+        check_blob(2);
+        let expected = rows(&store);
+        assert_eq!(
+            expected[&RELATION][&id(1)].fields[&4],
+            Value::Text(body.into_bytes())
+        );
+        expected
+    };
+    let replay = |store: &Store, name: &str| {
+        let mut copy = installed(&dir.path().join(name));
+        store
+            .read(|snapshot| {
+                Sequencer::open(&mut copy, BatchLimits::default())?.replay_batch(
+                    snapshot,
+                    0,
+                    1,
+                    &mut |_, input, _| handler(input),
+                    BatchOptions::default(),
+                )
+            })
+            .unwrap();
+        assert_eq!(rows(&copy), expected);
+    };
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(rows(&store), expected);
+    check_blob(2);
+    replay(&store, "after restart");
+
+    // Release only the row under the batch WAL budget. A handler delete
+    // would also retain the old field for rewind in the second log record.
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(2)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(accepted()),
+            BatchOptions {
+                write_plane: Some(Box::new(|writer, _| {
+                    assert!(writer.delete(RELATION, &id(1))?);
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(rows(&store)[&RELATION].is_empty());
+    check_blob(1);
+    replay(&store, "after removal");
+
+    // Reclaim pages freed by the row removal before measuring the trim.
+    let policy = Retention {
+        keep_from: 1,
+        now_ms: 1000,
+        retry_window_ms: 100,
+        vacuum_pages: 64,
+    };
+    loop {
+        let progress = store.retain_and_reclaim(policy).unwrap();
+        assert_eq!(progress.history_floor, 1);
+        if progress.free_pages == 0 {
+            break;
+        }
+        assert!(progress.pages_reclaimed > 0);
+    }
+    check_blob(1);
+    let before = path.metadata().unwrap().len();
+    let progress = store
+        .retain_and_reclaim(Retention {
+            keep_from: 2,
+            ..policy
+        })
+        .unwrap();
+    assert_eq!(progress.history_floor, 2);
+    assert!(progress.pages_reclaimed > 0);
+    assert!(path.metadata().unwrap().len() < before);
+    drop(store);
+    let reopened = Store::open(&path).unwrap();
+    assert!(reopened.read(|s| read_batch(s, 0, 1)).unwrap().is_none());
+    assert_eq!(count(&Connection::open(&path).unwrap(), "blobs"), 0);
+}
+
+#[test]
 fn large_packed_prior_values_are_retained_by_hash_after_update_and_delete() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("compound-history");
@@ -1390,6 +1609,48 @@ fn writer_epoch_is_checked_again_inside_the_write_transaction() {
             .batch,
         1
     );
+}
+
+/// STORE-49: a writer resumes the epoch it claimed while the store still
+/// holds it, and claims again once another sequencer has opened the store.
+#[test]
+fn a_kept_state_holds_until_another_sequencer_opens_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kept");
+    let mut store = installed(&path);
+    let mut kept = SequencerState::open(&mut store, BatchLimits::default()).unwrap();
+    assert!(kept.holds(&store).unwrap());
+    store.take_work();
+    for ingress in 1..=3 {
+        assert!(kept.holds(&store).unwrap());
+        Sequencer::resume(&mut store, &mut kept)
+            .submit(
+                vec![event(ingress)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(ingress, 7, 10))),
+                BatchOptions::default(),
+            )
+            .unwrap();
+    }
+    let work = store.take_work();
+    assert_eq!((work.transactions, work.syncs), (3, 3), "{work:?}");
+
+    let mut other = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    other
+        .submit(
+            vec![event(4)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(4, 7, 10))),
+            BatchOptions::default(),
+        )
+        .unwrap();
+    assert!(!kept.holds(&store).unwrap());
+    // The fence does not depend on the caller asking first.
+    let stale = Sequencer::resume(&mut store, &mut kept).submit(
+        vec![event(5)],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(5, 7, 10))),
+        BatchOptions::default(),
+    );
+    assert!(matches!(stale, Err(Error::Format("Stale writer epoch"))));
+    assert!(!kept.holds(&store).unwrap());
 }
 
 #[test]
@@ -2024,48 +2285,192 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
     assert_eq!(record(&Store::open(&path).unwrap(), 0, 3).header.batch, 3);
 }
 
-#[test]
-fn source_events_replay_the_original_files_and_roll_back_with_the_log() {
+fn save_source_fixture(
+    store: Store,
+    root: &ExecutablePlan,
+    text: &str,
+) -> (Store, Result<BatchReport>) {
     use commonfabric_core_store::{
         binding::{SourceFiles, SourceInstall, SourcePlan},
         events::{Admission, EventAdmission, EventTarget, PrincipalId},
     };
+    let mut queue = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
+    let target = EventTarget {
+        instance: [42; 32],
+        handler: 0,
+        owning_row: None,
+    };
+    let Admission::New(entry) = queue
+        .admit(PrincipalId(SPACE_PRINCIPAL), target, None, 10, 10)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let mut store = queue.into_store();
+    let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    let files = SourceFiles {
+        entry: "main.ts".into(),
+        modules: [("main.ts".into(), text.as_bytes().to_vec())].into(),
+        lock: b"exact lock".to_vec(),
+    };
+    let plans = [SourcePlan {
+        plan: root,
+        entry: &files.entry,
+        export: "Entry",
+        debug: Some(b"frame"),
+    }];
+    let record = files.record("build-17").unwrap();
+    let install = SourceInstall::new(entry, 10, &plans, &record, &files).unwrap();
+    let result = sequencer.save_source(install, None);
+    (store, result)
+}
+
+#[test]
+fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_store::labels::LabelStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live");
+    let replica = dir.path().join("replica");
+    let mut root = plan();
+    let mut before = root.clone();
+    before
+        .relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .indexes
+        .clear();
+    let link = Index::Declared(18);
+    root.relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .indexes
+        .insert(
+            SearchIndexId(18),
+            IndexDef::Inverse {
+                reference: FieldId(3),
+            },
+        );
+    let seed = |path: &Path| {
+        let mut store = Store::open(path).unwrap();
+        store.install_plan(&before).unwrap();
+        let mut labels = LabelStore::open(&store).unwrap();
+        labels
+            .write(&mut store, |tx| {
+                for (n, name) in ["body", "rank", "link", "membership"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert_eq!(
+                        tx.intern_class(Label {
+                            confidentiality: vec![vec![Atom::User(name.into())]],
+                            ..Default::default()
+                        })?,
+                        n as u32 + 1
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
+            .write(|w| {
+                for n in 0..3 {
+                    let mut item = row(n, 0, 1);
+                    item.labels = RowLabels {
+                        existence: if n == 2 { 4 } else { 0 },
+                        ..Default::default()
+                    };
+                    item.fields.insert(2, Value::Bytes(vec![1]));
+                    item.field_labels = [(2, 1), (1, if n == 0 { 0 } else { 2 })].into();
+                    item.reference_labels.insert(
+                        3,
+                        ReferenceLabels {
+                            link: 3,
+                            supplier: 0,
+                            requirement: 0,
+                        },
+                    );
+                    item.visibility.remove(&ORDERED);
+                    item.visibility.insert(Index::Owner, item.labels.existence);
+                    item.visibility.insert(INVERSE, 3);
+                    w.upsert(RELATION, &item)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
+    };
+    let (store, result) = save_source_fixture(seed(&path), &root, "indexed");
+    let pos = result.unwrap().durable;
+    let mut copy = seed(&replica);
+    store
+        .read(|snapshot| {
+            Sequencer::open(&mut copy, BatchLimits::default())?.replay_source_batch(
+                snapshot,
+                pos.generation,
+                pos.batch,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    drop(copy);
+    for path in [&path, &replica] {
+        let mut store = Store::open(path).unwrap();
+        let labels = LabelStore::open(&store).unwrap();
+        let get = |n| store.read(|s| s.get(RELATION, &id(n))).unwrap().unwrap();
+        assert_eq!(get(0).visibility[&ORDERED], 0);
+        assert_eq!(get(1).visibility[&ORDERED], 2);
+        assert_eq!(get(0).visibility[&link], 3);
+        let mut item = get(2);
+        let joined = |key| {
+            labels
+                .class_shape(4)
+                .unwrap()
+                .join(labels.class_shape(key).unwrap())
+        };
+        assert_eq!(labels.class_shape(item.visibility[&link]), Some(&joined(3)));
+        assert_eq!(
+            labels.class_shape(item.visibility[&ORDERED]),
+            Some(&joined(2))
+        );
+        item.field_labels.insert(1, 0);
+        let relation = &root.relations[&RELATION.relation];
+        assert_eq!(
+            item.index_label(relation, ORDERED, |id| labels.class_shape(id))
+                .as_ref(),
+            labels.class_shape(4)
+        );
+        let shape = item
+            .index_label(relation, ORDERED, |id| labels.class_shape(id))
+            .unwrap();
+        item.visibility
+            .insert(ORDERED, labels.find_class(&shape).unwrap());
+        store
+            .write(|w| {
+                w.upsert(RELATION, &item)?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let reopened = Store::open(path).unwrap();
+        let saved = reopened
+            .read(|s| s.get(RELATION, &item.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.visibility[&ORDERED], 4);
+        assert_eq!(saved.visibility[&link], item.visibility[&link]);
+    }
+}
+
+#[test]
+fn source_events_replay_the_original_files_and_roll_back_with_the_log() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("save.sqlite");
     let open = || Store::open(&path).unwrap();
     let root = plan();
     let hash = executable_hash(&root).unwrap();
-    let save = |store: Store, text: &str| {
-        let mut queue = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
-        let target = EventTarget {
-            instance: [42; 32],
-            handler: 0,
-            owning_row: None,
-        };
-        let Admission::New(entry) = queue
-            .admit(PrincipalId(SPACE_PRINCIPAL), target, None, 10, 10)
-            .unwrap()
-        else {
-            panic!()
-        };
-        let mut store = queue.into_store();
-        let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
-        let files = SourceFiles {
-            entry: "main.ts".into(),
-            modules: [("main.ts".into(), text.as_bytes().to_vec())].into(),
-            lock: b"exact lock".to_vec(),
-        };
-        let plans = [SourcePlan {
-            plan: &root,
-            entry: &files.entry,
-            export: "Entry",
-            debug: Some(b"frame"),
-        }];
-        let record = files.record("build-17").unwrap();
-        let install = SourceInstall::new(entry, 10, &plans, &record, &files).unwrap();
-        let result = sequencer.save_source(install, None);
-        (store, result)
-    };
+    let save = |store, text: &str| save_source_fixture(store, &root, text);
     let store = open();
     let db = Connection::open(&path).unwrap();
     db.execute_batch("CREATE TRIGGER fail_log BEFORE INSERT ON batch_log BEGIN SELECT RAISE(ABORT, 'fail log'); END;").unwrap();

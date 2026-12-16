@@ -1,0 +1,73 @@
+{
+  "title": "A run whose model wrote more than its limit on output fails with the limit's name",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-10"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-4"
+    ],
+    "requirements": [
+      "AGENT-10"
+    ],
+    "tests": [
+      "T-AGENT-16"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "limits": {
+        "output_bytes": 8
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "A very long answer.",
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {}
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Go on."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 1
+      }
+    },
+    {
+      "run": {
+        "state": "failed",
+        "limit": "output-bytes"
+      }
+    }
+  ]
+}

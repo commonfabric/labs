@@ -18,6 +18,14 @@ impl SpaceRoles {
         Self::new(members)
     }
 
+    /// Collects the participant projection for a reader of this space.
+    pub fn participants(&self, actor: PrincipalId) -> Option<Vec<crate::runtime::SpaceMember>> {
+        if !role(actor, self)?.can_read() {
+            return None;
+        }
+        Some(self.0.snapshot()?.into_iter().map(Into::into).collect())
+    }
+
     pub fn new(members: &Members) -> Self {
         Self(members.clone())
     }

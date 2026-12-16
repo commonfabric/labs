@@ -122,12 +122,12 @@ pub(super) fn restore(
     live: &mut Live,
     follow: Follow,
     revision: u64,
-    old: Option<&InstalledPlan>,
+    old: Option<&commonfabric_core_verify::PlanSchema<'_>>,
     candidate: &commonfabric_core_verify::VerifiedPlan<'_>,
     bytes: &[u8],
 ) -> HostResult<Option<ReleaseMigration>> {
     let Some(old) = old else { return Ok(None) };
-    let before = old.verified();
+
     let previous = lock(
         &live
             .core
@@ -142,7 +142,7 @@ pub(super) fn restore(
         .upgrade_snapshot()
         .map_err(|_| "Invalid release lock")?;
     let input = UpgradeCheckInput::new(
-        &before,
+        old,
         candidate,
         LockUpgradeInput {
             current: &previous,

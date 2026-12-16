@@ -12,6 +12,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 type Input = {
+  rows: Default<{ label: string }[], []>;
   taps: Default<number, 0>;
   removals: Default<number, 0>;
   picks: Default<number, 0>;
@@ -23,6 +24,11 @@ type Input = {
 
 // deno-lint-ignore ban-types -- A chip's events and a list item's click carry no data.
 type Click = {};
+
+const dropFirst = handler<void, Input>((_, s) => {
+  const first = s.rows.at(0);
+  if (first !== undefined) s.rows.remove(first);
+});
 
 const tap = handler<Click, Input>((_, s) => {
   s.taps = s.taps + 1;
@@ -53,8 +59,7 @@ const more = handler<{ open: boolean }, Input>((event, s) => {
 });
 
 /**
- * An interactive chip, a plain one, three list items and two collapsibles.
- * "Notes" and "Extra" leave their state to the component.
+ * The mapped rows, "Notes" and "Extra" leave their state to the component.
  */
 export const DisplayControls = pattern((s: PatternState<Input>) => ({
   taps: s.taps,
@@ -66,6 +71,21 @@ export const DisplayControls = pattern((s: PatternState<Input>) => ({
   extra: s.extra,
   [UI]: (
     <cf-vstack gap="2" style="padding:1rem">
+      <button type="button" onClick={dropFirst(s)}>Remove first</button>
+      {s.rows.map((row) => (
+        <cf-collapsible oncf-toggle={more(s)}>
+          <cf-list-item
+            slot="trigger"
+            label={row.label}
+            expandable
+            oncf-expand={note(s)}
+          >
+            <span slot="icon">Icon</span>
+            <span slot="action">Action</span>
+          </cf-list-item>
+          <p>Details</p>
+        </cf-collapsible>
+      ))}
       <cf-chip
         label="Alice"
         interactive
@@ -88,6 +108,9 @@ export const DisplayControls = pattern((s: PatternState<Input>) => ({
       <cf-collapsible open={s.open} oncf-toggle={toggle(s)}>
         <cf-text slot="trigger">More</cf-text>
         <p>Details</p>
+      </cf-collapsible>
+      <cf-collapsible disabled oncf-toggle={more(s)}>
+        <cf-chip slot="trigger" label="Fixed" interactive oncf-click={tap(s)} />
       </cf-collapsible>
       <cf-collapsible oncf-toggle={more(s)}>
         <cf-text slot="trigger">Extra</cf-text>

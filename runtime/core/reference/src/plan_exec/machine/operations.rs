@@ -276,6 +276,15 @@ impl Machine<'_, '_, '_> {
             | SetSize { .. }
             | SetValues { .. }
             | SetClear { .. } => return self.keyed(frame, instruction),
+            RowSeek {
+                relation,
+                index,
+                values,
+                first,
+            } => {
+                let args = self.args(frame, values)?;
+                return self.seek_rows(*relation, *index, &args, *first).map(Some);
+            }
             RowScan { relation } => self.scan_references(*relation)?,
             RowProbe {
                 relation,

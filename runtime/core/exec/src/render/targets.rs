@@ -157,6 +157,12 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
             ..
         } => (Some((component, properties)), children),
         TemplateNode::Fragment { children } => (None, children),
+        TemplateNode::Guest { frame, .. } => {
+            for hole in frame.bindings.iter().filter_map(|b| b.hole) {
+                targets.insert(hole, Target::default());
+            }
+            return;
+        }
         TemplateNode::Hole { hole } => {
             targets.entry(*hole).or_default();
             return;

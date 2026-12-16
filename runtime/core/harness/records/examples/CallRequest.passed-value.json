@@ -1,0 +1,233 @@
+{
+  "context": {
+    "call": "run_1:resp_3:0",
+    "session": "ses_7f3a",
+    "run": "run_1",
+    "ceiling": {
+      "confidentiality": [
+        [
+          {
+            "user": "did:key:z6MkAda"
+          }
+        ]
+      ],
+      "integrity": []
+    },
+    "conversation": {
+      "confidentiality": [
+        [
+          {
+            "user": "did:key:z6MkAda"
+          }
+        ]
+      ],
+      "integrity": [
+        {
+          "prompt_slot_influence": {
+            "role": "direct-command",
+            "kernel_name": "harness",
+            "surface": "console",
+            "subject": "did:key:z6MkAda",
+            "event_id": "capture-4412",
+            "slot_digest": [
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17,
+              17
+            ],
+            "value_digest": [
+              163,
+              153,
+              47,
+              151,
+              168,
+              104,
+              150,
+              26,
+              32,
+              108,
+              92,
+              196,
+              17,
+              10,
+              97,
+              133,
+              144,
+              6,
+              172,
+              54,
+              250,
+              145,
+              61,
+              52,
+              151,
+              123,
+              11,
+              140,
+              18,
+              235,
+              231,
+              43
+            ],
+            "snapshot_digest": null,
+            "target_path": null
+          }
+        }
+      ]
+    },
+    "evidence": [
+      {
+        "source": "prompt",
+        "influence": {
+          "role": "direct-command",
+          "kernel_name": "harness",
+          "surface": "console",
+          "subject": "did:key:z6MkAda",
+          "event_id": "capture-4412",
+          "slot_digest": [
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17
+          ],
+          "value_digest": [
+            163,
+            153,
+            47,
+            151,
+            168,
+            104,
+            150,
+            26,
+            32,
+            108,
+            92,
+            196,
+            17,
+            10,
+            97,
+            133,
+            144,
+            6,
+            172,
+            54,
+            250,
+            145,
+            61,
+            52,
+            151,
+            123,
+            11,
+            140,
+            18,
+            235,
+            231,
+            43
+          ],
+          "snapshot_digest": null,
+          "target_path": null
+        },
+        "label": {
+          "confidentiality": [
+            [
+              {
+                "user": "did:key:z6MkAda"
+              }
+            ]
+          ],
+          "integrity": [
+            {
+              "authored_by": {
+                "sender": "did:key:z6MkAda"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "deadline": 1797238906000
+  },
+  "tool": "confirm_order",
+  "input": {
+    "order": "held:run_1:resp_2:1"
+  },
+  "caller": {
+    "shop": "north",
+    "ticket": 4412
+  },
+  "values": [
+    {
+      "pointer": "/order",
+      "label": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": []
+      },
+      "text": "Two sourdough loaves for Ada, with the note in [reference].",
+      "fields": {
+        "loaves": 2
+      }
+    }
+  ]
+}

@@ -1,0 +1,150 @@
+{
+  "title": "A response that reports no usage has a usage record with every counter absent, so the run states no total cost and says why, and its limit on cost still counts what is known",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-23"
+    ],
+    "does": "Today's harness is given its prices by its process."
+  },
+  "checks": {
+    "clauses": [
+      "AH-USAGE-1",
+      "AH-USAGE-5"
+    ],
+    "requirements": [
+      "AGENT-23",
+      "AGENT-10"
+    ],
+    "tests": [
+      "T-AGENT-20"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "limits": {
+        "cost": {
+          "amount": 1.5,
+          "currency": "USD"
+        }
+      }
+    }
+  },
+  "fixtures": {
+    "gateways": {
+      "kit": {
+        "prices": {
+          "name": "kit-prices",
+          "version": "7",
+          "currency": "USD",
+          "models": {
+            "gpt-kit": {
+              "input": 10,
+              "output": 20,
+              "cache_read": 1,
+              "cache_write": 10
+            }
+          }
+        }
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "no_such_tool",
+                "input": {}
+              }
+            ],
+            "usage": {
+              "input_tokens": 100000,
+              "output_tokens": 50000,
+              "cached_input_tokens": 0,
+              "cache_write_tokens": 0
+            }
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Go on."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "usage",
+            "where": [
+              {
+                "pointer": "/body/usage/tokens",
+                "equals": {}
+              },
+              {
+                "pointer": "/body/usage/model",
+                "equals": "gpt-kit"
+              },
+              {
+                "pointer": "/body/usage/estimated_cost",
+                "present": false
+              }
+            ]
+          },
+          {
+            "kind": "run-failed",
+            "where": [
+              {
+                "pointer": "/body/report/usage/direct/records",
+                "equals": 2
+              },
+              {
+                "pointer": "/body/report/usage/direct/estimated_cost/absent",
+                "equals": "incomplete-coverage"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "requests": {
+        "count": 2
+      }
+    },
+    {
+      "run": {
+        "state": "failed",
+        "limit": "cost"
+      }
+    }
+  ]
+}

@@ -12,6 +12,10 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
 
+// A build without debug assertions is a release, and no release has a defect.
+#[cfg(all(feature = "faults", not(debug_assertions)))]
+compile_error!("The feature `faults` is for tests, and no release has it.");
+
 mod calls;
 mod child;
 pub mod config;
@@ -27,11 +31,15 @@ mod session;
 pub mod signal;
 mod usage;
 
+#[cfg(feature = "faults")]
+pub use config::Defect;
 pub use config::{Capture, Destinations, Notices, Options, Profiles, Setup, Surfaces};
 pub use gateway::{
     Attachments, ContextCall, ContextItem, Gateway, GatewayFailure, Gateways, ModelRequest,
     ModelResponse, ModelSupport, NativeTool, OfferedTool, Parts, Purpose, RequestedCall,
 };
+pub use handles::without_addresses;
 pub use provider::{Call, Fault, Files, Opening, Progress, Provider, Providers, Reference};
-pub use session::{Harness, OpenRequest, Opened, RunView, Started, TurnStart};
+pub use session::{Harness, Offer, OpenRequest, Opened, RunView, Started, TurnStart};
 pub use signal::{BoxFuture, Canceled, Clock};
+pub use usage::run as run_usage;

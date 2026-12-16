@@ -14,7 +14,7 @@ import { RowCFCheckbox } from "./components/cf-checkbox/row.ts";
 import { CFChip } from "./components/cf-chip/cf-chip.ts";
 import { CFCollapsible } from "./components/cf-collapsible/cf-collapsible.ts";
 import { CFHeading } from "./components/cf-heading/cf-heading.ts";
-import { CFKeybind } from "./components/cf-keybind/cf-keybind.ts";
+import { RowCFKeybind as CFKeybind } from "./components/cf-keybind/cf-keybind.ts";
 import { CFListItem } from "./components/cf-list-item/cf-list-item.ts";
 import { RowCFMarkdown } from "./components/cf-markdown/row.ts";
 import { CFResizableHandle } from "./components/cf-resizable-handle/cf-resizable-handle.ts";
@@ -196,7 +196,11 @@ test("a keybind sends its match as data and ignores other keys", async () => {
   });
   const matches = details(keybind, "cf-keybind");
   const press = (init: KeyboardEventInit) => {
-    const event = new KeyboardEvent("keydown", { cancelable: true, ...init });
+    const event = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
     document.body.dispatchEvent(event);
     return event.defaultPrevented;
   };
@@ -215,6 +219,45 @@ test("a keybind sends its match as data and ignores other keys", async () => {
     shift: false,
     repeat: false,
   }]);
+});
+
+test("a row shortcut leaves other surfaces, editors and dialogs alone", async () => {
+  using keybind = await mounted(CFKeybind, "cf-keybind", {
+    code: "KeyK",
+    ignoreEditable: false,
+    preventDefault: true,
+    stopPropagation: true,
+  });
+  const matches = details(keybind, "cf-keybind");
+  const section = document.body.appendChild(document.createElement("section"));
+  try {
+    const button = document.createElement("button");
+    const editor = document.createElement("input");
+    const dialog = document.createElement("dialog");
+    section.append(keybind, button, editor, dialog);
+    const press = (target: Element) =>
+      target.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          code: "KeyK",
+          key: "k",
+        }),
+      );
+    assertEquals(press(document.body), true);
+    assertEquals(press(editor), true);
+    dialog.showModal();
+    assertEquals(press(dialog), true);
+    assertEquals(press(button), true);
+    dialog.close();
+    assertEquals(matches, []);
+    assertEquals(press(button), false);
+    assertEquals(matches.length, 1);
+    keybind.remove();
+    assertEquals(press(button), true);
+  } finally {
+    section.remove();
+  }
 });
 
 test("a collapsible opens from its trigger and sends its open state", async () => {

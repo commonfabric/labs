@@ -16,7 +16,7 @@ import { CFHeading } from "./components/cf-heading/cf-heading.ts";
 import { CFHStack } from "./components/cf-hstack/cf-hstack.ts";
 import { RowCFIframe as CFIframe } from "./components/cf-iframe/row.ts";
 import { RowCFInput as CFInput } from "./components/cf-input/row.ts";
-import { CFKeybind } from "./components/cf-keybind/cf-keybind.ts";
+import { RowCFKeybind as CFKeybind } from "./components/cf-keybind/cf-keybind.ts";
 import { CFListItem } from "./components/cf-list-item/cf-list-item.ts";
 import { RowCFMarkdown as CFMarkdown } from "./components/cf-markdown/row.ts";
 import { CFPrincipal, CFPrincipalInput } from "./components/principal.ts";
@@ -33,6 +33,10 @@ import { CFVStack } from "./components/cf-vstack/cf-vstack.ts";
 
 /** Upgrades only after the shell checks the pre-rendered markup. */
 export function registerRowComponents() {
+  const keybind = customElements.get("cf-keybind");
+  if (keybind && keybind !== CFKeybind) {
+    throw new Error("A compiled view requires a scoped `cf-keybind`");
+  }
   register({
     "cf-theme": CFThemeProvider,
     "cf-avatar": CFAvatar,

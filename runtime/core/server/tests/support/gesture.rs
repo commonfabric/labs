@@ -321,6 +321,25 @@ impl Harness {
     /// Serve one space with plan defaults. Signers are test key seeds and
     /// can repeat to open independent sessions for the same principal.
     pub async fn install(plan: CompiledPlan, signers: &[u8]) -> Self {
+        let dir = Self::seed(&plan, signers);
+        Self::start(dir, plan, signers).await
+    }
+
+    /// Opens viewers in order with only the owner named in the member list.
+    pub async fn everyone_writes(plan: CompiledPlan, signers: &[u8]) -> Self {
+        use commonfabric_core_store::{
+            binding::Store,
+            members::{Role, Subject},
+        };
+        let dir = Self::seed(&plan, &signers[..1]);
+        Store::open(installed::path(dir.path(), SPACE))
+            .unwrap()
+            .set_member(Subject::Everyone, Some(Role::Writer))
+            .unwrap();
+        Self::start(dir, plan, signers).await
+    }
+
+    fn seed(plan: &CompiledPlan, signers: &[u8]) -> tempfile::TempDir {
         assert!(!signers.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
@@ -367,7 +386,7 @@ impl Harness {
                 ..Default::default()
             },
         );
-        Self::start(dir, plan, signers).await
+        dir
     }
 
     /// Installs two independent roots under the reader's ordered member input.

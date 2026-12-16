@@ -132,6 +132,17 @@ pub struct Me {
 }
 
 impl Members {
+    /// Reads live entries and their stable identifiers under a single lock.
+    pub fn snapshot(&self) -> Option<Vec<MemberEntry>> {
+        let state = self.0.read().expect("member relation");
+        if state.fenced {
+            return None;
+        }
+        let mut entries: Vec<_> = state.entries.values().copied().collect();
+        entries.sort_unstable_by_key(|entry| entry.member.changed_at);
+        Some(entries)
+    }
+
     /// Reads an entry including its stable identifier.
     pub fn entry(&self, subject: Subject) -> Option<MemberEntry> {
         let state = self.0.read().expect("member relation");

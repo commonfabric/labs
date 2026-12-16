@@ -5,13 +5,12 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use harness_loop::{Fault, Gateway, Gateways};
 use harness_records::{Boundary, Class, CredentialBinding, ModelChoice, WireFormat};
-use sha2::{Digest as _, Sha256};
 use tokio_rustls::rustls::ClientConfig;
 
 use crate::{
     chat,
     config::{Adapter, Configuration, CredentialSource, Entry, Format, GatewayEntry, ModelEntry},
-    credentials::{Bound, CredentialError, CredentialFile, Stored, StoredSignIn},
+    credentials::{Bound, CredentialError, CredentialFile, Stored, StoredSignIn, short_digest},
     failure::configuration,
     gateway::{Credential, Environment, Held, ModelGateway, Unproven},
     http::{self, Client},
@@ -65,11 +64,7 @@ fn file_fault(file: &CredentialFile, error: &CredentialError) -> Fault {
 /// restored after a person signed in to another account is refused
 /// (AGENT-22, AH-INV-5).
 fn account_mark(account: &Secret) -> String {
-    Sha256::digest(account.expose().as_bytes())
-        .iter()
-        .take(6)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    short_digest(account.expose())
 }
 
 /// Checks the controls a profile states against what the format carries
@@ -203,7 +198,7 @@ impl ModelGateways {
         Ok(match credential {
             Credential::None => Vec::new(),
             Credential::Key(key) => vec![key],
-            Credential::SignIn(_) => match self.stored(entry, &binding.owner)?.stored {
+            Credential::SignIn(_) => match self.stored(entry, &binding.owner)?.0.stored {
                 Stored::SignIn(stored) => {
                     vec![stored.access_token, stored.refresh_token, stored.account]
                 }
@@ -217,6 +212,24 @@ impl ModelGateways {
             tls: self.tls.clone(),
             connect: Duration::from_millis(entry.config.bounds.connect_ms),
             idle: Duration::from_millis(entry.config.bounds.idle_ms),
+        }
+    }
+
+    /// Whose credential a session that states the owner `stated` uses at a
+    /// gateway, and whether it is one the credential file keeps. Nothing is
+    /// read, so the credential may be absent. There is no answer where the
+    /// configuration holds no such gateway, or nobody is named.
+    pub fn credential_owner(&self, gateway: &str, stated: Option<&str>) -> Option<(String, bool)> {
+        let entry = self.entries.get(gateway)?;
+        match &entry.config.credential {
+            CredentialSource::None => Some((stated.unwrap_or(DEPLOYMENT).to_owned(), false)),
+            CredentialSource::ApiKey {
+                variable: Some(_),
+                owner,
+            } => Some((owner.as_deref().unwrap_or(DEPLOYMENT).to_owned(), false)),
+            CredentialSource::ApiKey { owner, .. } | CredentialSource::SignIn { owner } => {
+                Some((stated.or(owner.as_deref())?.to_owned(), true))
+            }
         }
     }
 
@@ -242,7 +255,8 @@ impl ModelGateways {
             })
     }
 
-    fn stored(&self, entry: &Entry, owner: &str) -> Result<Bound, Fault> {
+    /// The credential of `owner` for the entry, and the owner's mark.
+    fn stored(&self, entry: &Entry, owner: &str) -> Result<(Bound, String), Fault> {
         let contents = self
             .credentials
             .read()
@@ -272,7 +286,7 @@ impl ModelGateways {
                 )),
             ));
         }
-        Ok(bound.clone())
+        Ok((bound.clone(), contents.mark(owner)))
     }
 
     fn credential(
@@ -344,7 +358,8 @@ impl ModelGateways {
                 owner,
             } => {
                 let owner = Self::owner(stated, entry, owner.as_ref())?;
-                let Stored::ApiKey { key } = self.stored(entry, owner)?.stored else {
+                let (bound, mark) = self.stored(entry, owner)?;
+                let Stored::ApiKey { key } = bound.stored else {
                     return Err(wrong_kind(owner));
                 };
                 Ok((
@@ -352,13 +367,13 @@ impl ModelGateways {
                     CredentialBinding {
                         owner: owner.to_owned(),
                         source: "credential-file".into(),
-                        account: None,
+                        account: Some(mark),
                     },
                 ))
             }
             CredentialSource::SignIn { owner } => {
                 let owner = Self::owner(stated, entry, owner.as_ref())?;
-                let Stored::SignIn(stored) = self.stored(entry, owner)?.stored else {
+                let Stored::SignIn(stored) = self.stored(entry, owner)?.0.stored else {
                     return Err(wrong_kind(owner));
                 };
                 let service = self.sign_in(&entry.name)?;

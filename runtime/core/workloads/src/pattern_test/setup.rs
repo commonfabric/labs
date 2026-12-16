@@ -170,6 +170,13 @@ pub(super) fn open<'a>(
         };
         founder.grant(&mut space, actor.session.principal, role)?;
     }
+    let members = space
+        .members(founder.session.principal)
+        .map_err(debug)?
+        .into_iter()
+        .map(|m| space.store().members().entry(m.subject).map(Into::into))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("missing member entry")?;
     // SpaceInstance::save verifies each plan in isolation. A linked root
     // needs its imports, so install the whole bundle through the sequencer.
     let mut space = if test
@@ -318,6 +325,7 @@ pub(super) fn open<'a>(
         instances.push(Instance {
             source,
             plan: installed.pop().unwrap(),
+            children: children::Children::new(source, installed)?,
             id: *instance_id.as_bytes(),
             creator: founder.key.did().as_str().into(),
             sessions: Map::new(),
@@ -332,6 +340,7 @@ pub(super) fn open<'a>(
         space_id,
         effects,
         actors,
+        members,
         session_principals: sessions,
         instances,
         store,

@@ -9,7 +9,7 @@ use commonfabric_core_store::{
     events::{
         Admission, AdmissionConfig, AdmissionRefusal, AdmittedEvent, BatchId, EventAdmission,
         EventOutcome, EventTarget, IngressReservations, PrincipalId, ReadAdmission,
-        complete_internal, enqueue_internal, pending_internal,
+        complete_internal, enqueue_internal, pending_internal, reserved_bound,
     },
 };
 use rusqlite::{Connection, params};
@@ -147,6 +147,50 @@ fn read_admission_resolves_retries_when_the_ingress_block_is_exhausted() {
     admission.supply_ingress(reservations.take_block(&mut store).unwrap());
     let next = new_action(admit(&mut admission, b"next").unwrap());
     assert_eq!(next.ingress(), queued.ingress() + 1);
+    drop(admission);
+    store.park().unwrap();
+}
+
+/// STORE-13: a host that settles one event at a time keeps its block from
+/// one event to the next, and learns from the reserved bound that another
+/// admission of the space has reserved since.
+#[test]
+fn read_admission_keeps_its_block_across_settled_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let mut store = open(&path, 1).into_store();
+    let config = config(4);
+    let mut reservations =
+        IngressReservations::open(&mut store, config.block_size, 0, |_| Ok(())).unwrap();
+    let block = reservations.take_block(&mut store).unwrap();
+    let mut admission = ReadAdmission::open(&store, config, block).unwrap();
+    assert_eq!(admission.ingress_bound(), 4);
+    assert_eq!(reserved_bound(&store).unwrap(), 4);
+    let admit = |admission: &mut ReadAdmission, key: &[u8]| {
+        admission
+            .admit(PRINCIPAL, TARGET, Some(key.to_vec()), 1000, 1000)
+            .unwrap()
+    };
+
+    let first = new_action(admit(&mut admission, b"first").unwrap());
+    assert!(matches!(
+        admit(&mut admission, b"first"),
+        Some(Admission::InFlight { ingress }) if ingress == first.ingress()
+    ));
+    // The host declined the event without recording it. A newly opened
+    // admission would look the key up again, and so does this one.
+    admission.forget_retries();
+    let again = new_action(admit(&mut admission, b"first").unwrap());
+    assert_eq!(again.ingress(), first.ingress() + 1);
+    assert!(!admission.needs_ingress());
+    assert_no_writes(admission.take_work());
+
+    drop(reservations);
+    let mut other =
+        IngressReservations::open(&mut store, 1.try_into().unwrap(), 0, |_| Ok(())).unwrap();
+    other.take_block(&mut store).unwrap();
+    assert_eq!(admission.ingress_bound(), 4);
+    assert_eq!(reserved_bound(&store).unwrap(), 5);
     drop(admission);
     store.park().unwrap();
 }

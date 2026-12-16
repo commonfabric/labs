@@ -375,11 +375,17 @@ impl CompileConfig {
             return Err(CompileError::SizeLimit);
         }
         let mut remaining = limits.max_total_bytes;
-        for module in request.modules.values() {
-            if module.len() > self.max_module_bytes || module.len() > remaining {
+        for (path, text) in &request.modules {
+            if (path.ends_with(".ts") || path.ends_with(".tsx"))
+                && text.len() > self.max_module_bytes
+            {
                 return Err(CompileError::SizeLimit);
             }
-            remaining -= module.len();
+            let bytes = commonfabric_core_ir::bundle::source_bytes(path, text)
+                .map_err(|_| CompileError::InvalidRequest)?;
+            remaining = remaining
+                .checked_sub(bytes.len())
+                .ok_or(CompileError::SizeLimit)?;
         }
         // The compiler's token scan enforces nesting before parsing in both modes.
         Ok(request)

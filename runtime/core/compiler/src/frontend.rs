@@ -469,6 +469,10 @@ pub(crate) fn parse<'a>(
     Ok((module, source))
 }
 
+mod guest;
+pub use guest::collect_guest_files;
+pub(crate) use guest::{Declaration as GuestDeclaration, declarations as guest_declarations};
+
 /// Collects the reachable sources with the compiler's default limits and
 /// resolution order. The reader returns `None` for absent candidates.
 pub fn collect_modules(
@@ -478,7 +482,9 @@ pub fn collect_modules(
     collect(entry, &mut read, false)
 }
 
-pub(crate) fn collect_test_modules(
+/// Like `collect_modules`, with the test API built in for the entry alone.
+/// The reader resolves bundle-relative paths under the caller's source root.
+pub fn collect_test_modules(
     entry: &str,
     mut read: impl FnMut(&str) -> std::io::Result<Option<String>> + Send,
 ) -> Result<BTreeMap<String, String>, Diagnostic> {
@@ -768,19 +774,25 @@ pub(crate) fn analyze(
 // A colon excludes this compiler module from all source bundle paths.
 pub(crate) const UTC: &str = "compiler:utc.ts";
 
-pub(crate) fn analyze_with(
-    request: &CompileRequest,
+struct Linked<'a> {
+    sources: BTreeMap<&'a str, crate::types::Source<'a>>,
+    linked: BTreeMap<String, Exports>,
+    analysis: Analysis,
+}
+
+fn link_sources<'a>(
+    entry: &str,
+    files: &'a BTreeMap<String, String>,
+    arena: &'a Allocator,
     budget: &mut Budget,
-    stage: crate::Stage,
-    types: Option<&mut crate::pattern_test::Interface>,
-) -> Result<crate::Output, Vec<Diagnostic>> {
-    let arena = Allocator::default();
+    test: bool,
+) -> Result<Linked<'a>, Diagnostic> {
     let mut sources = BTreeMap::<&str, crate::types::Source>::new();
     let mut modules = BTreeMap::new();
     let mut visiting = BTreeSet::new();
     let mut linked = BTreeMap::new();
     let mut analysis = Analysis::new();
-    let mut stack = vec![(request.entry.clone(), false)];
+    let mut stack = vec![(entry.to_owned(), false)];
     while let Some((file, exit)) = stack.pop() {
         if linked.contains_key(&file) {
             continue;
@@ -789,7 +801,7 @@ pub(crate) fn analyze_with(
             let (module, paths) = modules.remove(&file).unwrap();
             let mut linker = Linker {
                 file: &file,
-                text: &request.modules[&file],
+                text: &files[&file],
                 paths,
                 linked: &linked,
                 locals: BTreeMap::new(),
@@ -800,14 +812,22 @@ pub(crate) fn analyze_with(
             analysis.insert(file.clone(), result);
             linked.insert(file, exports);
         } else {
-            let (file, text) = request.modules.get_key_value(&file).unwrap();
-            let (module, source) = parse(file, text, budget, &arena)?;
+            let (file, text) = files.get_key_value(&file).unwrap();
+            let (module, source) = parse(file, text, budget, arena)?;
             sources.insert(file.as_str(), source);
             let mut paths = BTreeMap::new();
             for (spec, start) in &module.requests {
-                let path = resolve(file, text, spec, *start, |path| {
-                    Ok(request.modules.contains_key(path))
-                })?;
+                if test && file == entry && spec == "@commonfabric/pattern-language/test" {
+                    paths.insert(spec.clone(), AUTHORING_MODULE.to_owned());
+                    continue;
+                }
+                let path = resolve(
+                    file,
+                    text,
+                    spec,
+                    *start,
+                    |path| Ok(files.contains_key(path)),
+                )?;
                 budget.charge(file, path.len())?;
                 paths.insert(spec.clone(), path);
             }
@@ -826,26 +846,65 @@ pub(crate) fn analyze_with(
                         module.requests[spec] as usize,
                         "PLAN-3",
                         "cyclic import",
-                    )
-                    .into());
+                    ));
                 }
                 stack.push((path.clone(), false));
             }
         }
     }
 
-    if let Some(file) = request
-        .modules
+    if let Some(file) = files
         .keys()
-        .find(|file| !linked.contains_key(*file))
+        .find(|file| crate::limits::valid_path(file) && !linked.contains_key(*file))
     {
-        return Err(
-            Diagnostic::error(file, "PLAN-91", "module is unreachable from the entry").into(),
-        );
+        return Err(Diagnostic::error(
+            file,
+            "PLAN-91",
+            "module is unreachable from the entry",
+        ));
     }
+    Ok(Linked {
+        sources,
+        linked,
+        analysis,
+    })
+}
+
+pub(crate) fn analyze_with(
+    request: &CompileRequest,
+    budget: &mut Budget,
+    stage: crate::Stage,
+    types: Option<&mut crate::pattern_test::Interface>,
+) -> Result<crate::Output, Vec<Diagnostic>> {
+    let arena = Allocator::default();
+    let Linked {
+        mut sources,
+        mut linked,
+        mut analysis,
+    } = link_sources(&request.entry, &request.modules, &arena, budget, false)?;
     let mut executable = None;
     if stage != crate::Stage::Bind {
         let mut facts = crate::types::check(&sources, &linked, &mut analysis, budget)?;
+        let mut files = BTreeSet::new();
+        for declaration in facts.declarations.values() {
+            let frame = declaration.frame(&request.modules)?;
+            for file in [&frame.document, &frame.script]
+                .into_iter()
+                .chain(&frame.assets)
+            {
+                budget.charge(&request.entry, file.size as usize)?;
+                files.insert(file.specifier.index_key().to_vec());
+            }
+        }
+        if let Some(path) = request
+            .modules
+            .keys()
+            .find(|path| !crate::limits::valid_path(path) && !files.contains(path.as_bytes()))
+        {
+            return Err(
+                Diagnostic::error(path, "PLAN-104", "file outside guest declarations").into(),
+            );
+        }
         if stage == crate::Stage::Emit {
             // Link the pure helpers after bundle resolution so they cannot
             // change source identity or participate in authored imports.

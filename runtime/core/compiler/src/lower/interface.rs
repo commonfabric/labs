@@ -67,7 +67,7 @@ fn contract_path(input: Option<&Ty>, output: &Ty) -> String {
 fn check_contract_field(field: &Field, data_output: bool) -> Result<()> {
     for (name, _) in &field.attributes {
         match name.as_str() {
-            "Default" | "PerSpace" | "PerUser" | "PerSession" => {}
+            "Default" | "PerSpace" | "PerUser" | "PerSession" | "Presence" => {}
             "Confidential" | "RequiresIntegrity" if data_output => {}
             _ => {
                 return Err(Error::error(
@@ -85,7 +85,24 @@ pub(super) fn declare(t: &Ty, d: &mut Declarations) -> Result<()> {
     let (input, output) = match t {
         Ty::Instance(t) => (None, &**t),
         Ty::Pattern(i, o) => (Some(&**i), &**o),
-        Ty::Optional(t) | Ty::Array(t, _) | Ty::Writable(t) | Ty::Verb(t) => return declare(t, d),
+        Ty::Optional(t)
+        | Ty::Array(t, _)
+        | Ty::Set(t)
+        | Ty::Available(t)
+        | Ty::AdmitsSender(t)
+        | Ty::RequiresOwner(t)
+        | Ty::Writable(t)
+        | Ty::Verb(t) => return declare(t, d),
+        Ty::Map(key, value) => {
+            declare(key, d)?;
+            return declare(value, d);
+        }
+        Ty::Union(cases) => {
+            for case in cases.iter() {
+                declare(case, d)?;
+            }
+            return Ok(());
+        }
         Ty::Record(fs) | Ty::Row(_, fs) => {
             for f in fs.values() {
                 declare(&f.ty, d)?;

@@ -4,6 +4,11 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+# Faults a test injects: a writer that stops as a killed process does, and a
+# commit that takes long. Off in every release.
+faults = []
+
 # The records crate is empty on WebAssembly, so this crate is too and needs
 # nothing there.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

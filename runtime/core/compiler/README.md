@@ -81,6 +81,17 @@ The `data-ui-action` attribute takes a nonempty quoted string on `button`,
 `cf-button`, `cf-submit-input` and `cf-pattern-install`. It identifies the
 control in the DOM. A name by itself supplies no gesture evidence.
 
+A native `input`, `textarea` or `select` supplies the event's `type` on its own
+`onInput` or `onChange`. A literal checkbox or radio input supplies `checked`.
+Other literal input types, inputs with no type, textareas and selects supply
+`value`. A dynamic input type guarantees only the event's `type`. Native
+`onPointerMove` supplies `x` and `y`. Other native events, including clicks and
+form submissions, supply no fields. A component supplies only the fields of its
+own declared gesture. The
+[host's event contract](../../row-client/README.md#event-arguments) also applies
+to optional handler fields and named event interfaces. Requesting a rendered
+property, an echoed value or an undeclared field is a compile error.
+
 The display controls `cf-text`, `cf-heading`, `cf-separator`, `cf-chip` and
 `cf-list-item` take plain values of the component's own types, such as a text's
 `variant` and `tone` from their named lists and a heading's numeric `level`. A
@@ -170,7 +181,8 @@ chip's `cf-click` and `click`, its remove button's `cf-remove`, a list item's
 `cf-click` and `click`, and a trigger's own events and then the collapsible's
 `cf-toggle` with the new `open` state. Where the view binds no `expanded` or
 `open`, the state is the component's own and flips with each press of the same
-actor. A disabled list item sends nothing, a disabled collapsible does not
+actor. For a control in a list, that state follows the row when earlier rows
+leave. A disabled list item sends nothing, a disabled collapsible does not
 toggle, and the first refused event ends the press.
 
 Import `controlTest` from the test module to type a test with reviewed buttons.
@@ -227,9 +239,9 @@ names its own handler, give the handler constant its written type
 For executable entries the tests compare the canonical bytes, plan hash, lock,
 and D18 flow report from both compiler hosts. They decode the executable and its
 debug frame, run `verify_plan`, and replay the generated Rust lock in check
-mode. The checked-in Lunch Poll and Topics fixtures have different derived site
-declarations. Check mode rejects them with PLAN-11. Migrating those declarations
-requires explicit decisions about identity and retirement.
+mode. The checked-in Lunch Poll, Topics, Home and FabriChat fixture locks have
+different declarations. Check mode rejects them with PLAN-11. Migrating those
+declarations requires explicit decisions about identity and retirement.
 
 Run `compiler/tests/execution/run.sh` from `runtime/core` to execute the plans
 in the native evaluator. The tests supply an authenticated in-memory snapshot,
@@ -272,16 +284,7 @@ to read the field. The portable IR atom registry has no entry for it.
 Both compiler hosts return the same diagnostic for each entry. Rejections
 produce no executable, plan hash, updated lock, or flow report.
 
-| Workload    | Source            | Stage  | First blocker                                                                         |
-| ----------- | ----------------- | ------ | ------------------------------------------------------------------------------------- |
-| Lunch Poll  | `main.tsx:293:11` | Typing | `PollInput.people` adds a policy outside the scope inherited from `Poll`              |
-| Topics      | `main.ts:147:11`  | Typing | `TopicsInput.topics` adds a policy outside the scope inherited from `Filing`          |
-| Topics UI   | `ui.tsx:82:11`    | Typing | `Board.topics` adds a policy outside the scope inherited from `Filing`                |
-| Home        | `main.tsx:261:77` | Typing | The two return records lack a shared literal discriminant under LANG-100 and LANG-103 |
-| FabriChat   | `main.tsx:65:5`   | Typing | LANG-101 excludes the union operand in the intersection defining `Message`            |
-| Mixed List  | `main.tsx:196:36` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100                 |
-| Mixed Board | `main.tsx:399:32` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100                 |
-
-Home and FabriChat also stop during typing when supplied with their fixture
-locks. Resolve these type mismatches against the language specification before
-evaluating lowering coverage for these entries.
+| Workload    | Source            | Stage  | First blocker                                                         |
+| ----------- | ----------------- | ------ | --------------------------------------------------------------------- |
+| Mixed List  | `main.tsx:196:36` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100 |
+| Mixed Board | `main.tsx:399:32` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100 |

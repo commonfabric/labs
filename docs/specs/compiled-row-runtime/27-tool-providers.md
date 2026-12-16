@@ -35,35 +35,20 @@ G-004).
 ```rust
 // A sketch of shape, not a final signature.
 trait Provider {
-    /// Called once when a session is accepted. Returns the tools it is
-    /// offered.
-    async fn open(
-        &mut self,
-        session: &Snapshot,
-    ) -> Result<Vec<Descriptor>, Fault>;
+    /// Called once when a session is accepted. Returns the tools it is offered.
+    async fn open(&mut self, session: &Snapshot) -> Result<Vec<Descriptor>, Fault>;
 
     /// Whether what the provider depends on is reachable.
     async fn health(&self) -> Health;
 
-    /// The effect class of one call, for a tool whose class depends on its
-    /// input.
+    /// The effect class of one call, for a tool whose class depends on its input.
     fn effect_of(&self, tool: &str, input: &Value) -> Effect;
 
-    async fn invoke(
-        &self,
-        call: &CallContext,
-        tool: &str,
-        input: &Value,
-    ) -> Outcome;
+    async fn invoke(&self, call: &CallContext, tool: &str, input: &Value) -> Outcome;
 
     /// The outcome of a call made earlier, by its identifier. The loop passes
     /// the call again as it was recorded, so a provider needs no memory of it.
-    async fn outcome(
-        &self,
-        call: &CallContext,
-        tool: &str,
-        input: &Value,
-    ) -> Option<Outcome>;
+    async fn outcome(&self, call: &CallContext, tool: &str, input: &Value) -> Option<Outcome>;
 
     async fn cancel(&self, call: CallId);
     async fn close(&mut self);
@@ -371,10 +356,11 @@ holds no name of either.
 - **TOOL-42.** The endpoint's descriptors are read once, when the session
   is accepted (TOOL-4). A descriptor that does not match the schema of
   descriptors refuses the session.
-- **TOOL-43.** A handle in a reference position is sent to an endpoint as
-  the referent's address only if the endpoint's entry admits the
-  referent's space and the referent matches the type the position
-  declares. Otherwise the call is refused before it is sent (AH-TOOL-8).
+- **TOOL-43.** A handle in a reference position is sent to an endpoint as the
+  referent's address only if the endpoint's entry admits the referent's space
+  and the referent matches the type the position declares. Otherwise the call is
+  refused before it is sent (AH-TOOL-8). A referent whose space is not known is
+  admitted by no entry.
 - **TOOL-44.** An endpoint whose kind is mediator returns a label with
   every outcome. The endpoint's kind is the configuration's, whatever the
   endpoint says of itself (TOOL-8).
@@ -420,10 +406,11 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   on a second request does not change them. Two providers that describe
   one name refuse the session.
 - **T-TOOL-3. Trust kinds.** One endpoint returns the same outcome, with a
-  public label on confidential content, under each kind. As a mediator its
-  label is accepted. As unvouched its label is joined with the configured
-  default, and the content is withheld from a session whose ceiling is
-  below the default. A field of the outcome that claims a kind is ignored.
+  public label on confidential content, under each kind. As a mediator its label
+  is accepted. As unvouched its label is joined with the configured default, and
+  its descriptions are joined with it too, so a session whose ceiling is below
+  the default is not offered the tool, and content whose joined label is above
+  the ceiling is withheld. A field of the outcome that claims a kind is ignored.
 - **T-TOOL-4. The target's tools.** For a target that exports three verbs
   and one query, of which the principal meets the requirements of one verb,
   does not meet those of the second, and has the third decided at commit,

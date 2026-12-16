@@ -1,5 +1,6 @@
 /** Plain-evaluation reference implementations of text and vector search. */
 
+import { plainSearchNumbers } from "./plain-eval.ts";
 import { searchLog } from "./search-log.ts";
 import { type SearchToken, tokenize } from "./tokenizer.ts";
 
@@ -24,6 +25,12 @@ export interface TextSearchOptions<Row> {
   match?: "all" | "any";
   prefix?: boolean;
 }
+
+/** Maximum number of hits exposed by a text search. */
+export const SEARCH_RESULT_LIMIT = 1_000;
+
+/** Number of recent matches scored in addition to rare-word hits. */
+export const SEARCH_SCORE_LIMIT = 10_000;
 
 /** Find and rank visible rows with the specified ordered BM25 sums. */
 export function searchText<Row>(
@@ -84,12 +91,37 @@ export function searchText<Row>(
   const results: TextSearchResult<Row>[] = [];
   const k1 = 1.2;
   const b = 0.75;
-  for (const [position, { rowCounts, spans }] of frequencies.entries()) {
+  const entryNumbers = plainSearchNumbers(rows);
+  const order = Array.from(frequencies.keys()).reverse();
+  if (entryNumbers) {
+    order.sort((a, b) =>
+      entryNumbers[b] > entryNumbers[a]
+        ? 1
+        : entryNumbers[b] < entryNumbers[a]
+        ? -1
+        : 0
+    );
+  }
+  let recent = 0;
+  const selected = new Set<number>();
+  for (const position of order) {
+    const { rowCounts, spans } = frequencies[position];
     if (spans.length === 0) continue;
     if (
       options.match !== "any" &&
       rowCounts.some((counts) => counts.every((count) => count === 0))
     ) continue;
+
+    const rare = options.match === "any" &&
+      rowCounts.some((counts, i) =>
+        documentCounts[i] <= SEARCH_SCORE_LIMIT && counts.some((n) => n > 0)
+      );
+    if (rare || recent++ < SEARCH_SCORE_LIMIT) selected.add(position);
+  }
+
+  // Equal scores retain input order, independent of entry order.
+  for (const [position, { rowCounts, spans }] of frequencies.entries()) {
+    if (!selected.has(position)) continue;
 
     let score = 0;
     for (const [term, counts] of rowCounts.entries()) {
@@ -105,8 +137,10 @@ export function searchText<Row>(
     }
     results.push({ row: rows[position], score, spans });
   }
-  // Equal scores retain input order. The input position is unique.
-  return results.sort((left, right) => right.score - left.score);
+  return results.sort((a, b) => b.score - a.score).slice(
+    0,
+    SEARCH_RESULT_LIMIT,
+  );
 }
 
 const vectorSource: unique symbol = Symbol();

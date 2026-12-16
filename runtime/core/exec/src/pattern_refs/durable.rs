@@ -235,7 +235,7 @@ pub fn resolve(
 /// Stored bindings must still denote the same inputs under the successor.
 pub fn upgrade(
     writer: &Writer<'_>,
-    previous: &VerifiedPlan<'_>,
+    previous: &commonfabric_core_verify::PlanSchema<'_>,
     next: &VerifiedPlan<'_>,
 ) -> Result<()> {
     let old = previous.executable();

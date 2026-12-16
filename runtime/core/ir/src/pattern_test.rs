@@ -58,6 +58,7 @@ pub enum Shape {
     Verb(Box<Self>),
     Query(Box<Self>, Box<Self>),
     Union(Vec<Self>),
+    Instance,
     Opaque,
 }
 
@@ -140,6 +141,7 @@ pub enum Expr {
     Array(Vec<Self>),
     Record(Map<String, Self>),
     Read(Export, Option<Box<Self>>),
+    Instance(usize),
     Slot(usize),
     Field(Box<Self>, String),
     Index(Box<Self>, Box<Self>),

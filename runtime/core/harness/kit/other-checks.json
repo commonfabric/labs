@@ -58,5 +58,122 @@
     "id": "AH-CFC-1",
     "check": "T-AGENT-2, a generated comparison with the kernel and a search of the harness's crates",
     "package": "H.3"
+  },
+  {
+    "id": "AGENT-24",
+    "check": "T-AGENT-14, two sessions of one process with different attribution, in `tests/protocol.rs` of `harness-binary`, and what a gateway's entry says of attribution, in the tests of `harness-model`",
+    "package": "H.5"
+  },
+  {
+    "id": "AGENT-25",
+    "check": "A follow's notices during a response, and the one stored message after them, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-ART-4",
+    "check": "T-RUN-5, as for RUN-5",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-ART-5",
+    "check": "T-RUN-5, a log with an event missing, in `tests/store.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-CAP-1",
+    "check": "T-RUN-15, `describe` with no model request, in `tests/commands.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-CAP-3",
+    "check": "T-RUN-15, a method the description does not list, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-DIAG-4",
+    "check": "T-AGENT-14, as for AGENT-24",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-INT-1",
+    "check": "T-RUN-3 and T-RUN-4, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-INT-3",
+    "check": "T-RUN-3, a reconnection after 500 events, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-INT-4",
+    "check": "T-RUN-5, as for RUN-5",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-4",
+    "check": "T-RUN-4, one key presented twice, also after a restart, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-5",
+    "check": "T-RUN-5, a changed store and a changed configuration, in `tests/store.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-11",
+    "check": "T-RUN-7, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-16",
+    "check": "A second process at one store, in `tests/store.rs` of `harness-binary`, and the tests of `harness-store`",
+    "package": "H.5"
+  },
+  {
+    "id": "TOOL-1",
+    "check": "An idle session whose providers are opened again, in `tests/protocol.rs` of `harness-binary`, and providers that describe other tools or do not open, in the tests of `harness-loop`",
+    "package": "H.5"
+  },
+  {
+    "id": "AGENT-47",
+    "part": "A resume that refuses a configuration that differs from the snapshot, and a log that is incomplete or does not parse.",
+    "check": "T-RUN-5, a changed store and a changed configuration, in `tests/store.rs` of `harness-binary` and `tests/durability.rs` of `harness-loop`",
+    "package": "H.5"
+  },
+  {
+    "id": "AH-REF-2",
+    "part": "A token of another session.",
+    "check": "T-AGENT-8, in `tests/handles.rs` of `harness-loop`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-7",
+    "part": "`connect`, `describe`, `session.get`, `session.list`, and `events.stop`.",
+    "check": "`tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-8",
+    "part": "A caller that reconnects, two follows on one connection, and notices.",
+    "check": "T-RUN-3, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-14",
+    "part": "A profile that fails its schema.",
+    "check": "T-RUN-14, in `tests/protocol.rs` of `harness-binary`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-25",
+    "part": "`run` with a session's identifier, a configuration that resumes nothing, a log that cannot be read, a session that is refused a restore, and a provider that cannot be reached.",
+    "check": "`tests/commands.rs`, `tests/protocol.rs`, and `tests/store.rs` of `harness-binary`, and `tests/turn.rs` of `harness-loop`",
+    "package": "H.5"
+  },
+  {
+    "id": "RUN-26",
+    "part": "The entries of the socket, with their commands, credential owners, and default labels, and the command line.",
+    "check": "`tests/protocol.rs` and `tests/commands.rs` of `harness-binary`",
+    "package": "H.5"
   }
 ]

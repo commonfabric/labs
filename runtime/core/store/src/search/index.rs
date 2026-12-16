@@ -3,24 +3,29 @@
 use commonfabric_core_oplib::{Fuel, tokenize};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 
-use crate::binding::{Error, Result, Writer};
+use crate::binding::{Error, Result, Store, Writer};
 
 use super::{Document, Index, fts5, sqlite_version};
 
-const FORMAT: i64 = 1;
+pub const FORMAT: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS search_rows (
-    n INTEGER PRIMARY KEY, relation INTEGER NOT NULL, id BLOB NOT NULL,
+    n INTEGER PRIMARY KEY AUTOINCREMENT, relation INTEGER NOT NULL, id BLOB NOT NULL,
     UNIQUE (relation, id)
 );
 CREATE TABLE IF NOT EXISTS search_parts (
     part INTEGER PRIMARY KEY, idx INTEGER NOT NULL, conf INTEGER NOT NULL,
     vals BLOB NOT NULL, UNIQUE (idx, conf, vals)
 );
+CREATE INDEX IF NOT EXISTS search_owner_parts ON search_parts(idx, vals, conf);
 CREATE TABLE IF NOT EXISTS search_stats (
     part INTEGER NOT NULL, field INTEGER NOT NULL, n_rows INTEGER NOT NULL,
     n_tokens INTEGER NOT NULL, PRIMARY KEY (part, field)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS search_term_stats (
+    part INTEGER NOT NULL, term TEXT NOT NULL, df INTEGER NOT NULL,
+    PRIMARY KEY (part, term)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS search_members (
     idx INTEGER NOT NULL, n INTEGER NOT NULL, part INTEGER NOT NULL,
@@ -36,6 +41,74 @@ CREATE TABLE IF NOT EXISTS search_formats (
     idx INTEGER PRIMARY KEY, fields INTEGER NOT NULL, format INTEGER NOT NULL,
     sqlite TEXT NOT NULL, ready INTEGER NOT NULL
 );";
+
+impl Store {
+    /// Erases a retired projection without reading source rows that may have
+    /// changed or disappeared. Shared row numbers survive the rebuild.
+    pub fn clear_text_site(&mut self, id: u32) -> Result<()> {
+        let index = Index { id, fields: 1 };
+        let clear = |w: &Writer| {
+            w.unpublish_text_site(index)?;
+            w.clear_text_classes(index)?;
+            w.write_op(|db| {
+                db.run(|connection| {
+                    fts5::register(connection)?;
+                    index.clear(connection)
+                })
+            })
+        };
+        match self.write(clear) {
+            Err(Error::WalBudgetExceeded) => self.write(|w| w.unpublish_text_site(index))?,
+            result => return result,
+        }
+
+        // Secure deletion dirties every freed page. Once unpublished, the
+        // contentless table can only be dropped. Empty its bulk storage in
+        // batches, keeping the FTS5 configuration and structure records so
+        // DROP can reopen it even after a crash midway through teardown.
+        let table = index.table();
+        for (name, keys, predicate) in [
+            (format!("{table}_data"), "id", "id > 10"),
+            (format!("{table}_idx"), "segid,term", "1"),
+            (format!("{table}_docsize"), "id", "1"),
+            ("search_members".into(), "idx,n", "idx=?1"),
+            (
+                "search_presence".into(),
+                "idx,vals,existence,conf",
+                "idx=?1",
+            ),
+            (
+                "search_term_stats".into(),
+                "part,term",
+                "part IN (SELECT part FROM search_parts WHERE idx=?1)",
+            ),
+            (
+                "search_stats".into(),
+                "part,field",
+                "part IN (SELECT part FROM search_parts WHERE idx=?1)",
+            ),
+            ("search_parts".into(), "part", "idx=?1"),
+            ("text_classes".into(), "n", "idx=?1"),
+        ] {
+            let sql = format!(
+                "DELETE FROM {name} WHERE ({keys}) IN
+                 (SELECT {keys} FROM {name} WHERE {predicate} LIMIT ?2)"
+            );
+            let mut limit = 256;
+            loop {
+                match self.write(|w| w.write_op(|db| db.execute(&sql, params![id, limit]))) {
+                    Err(Error::WalBudgetExceeded) if limit > 1 => limit /= 2,
+                    Ok(removed) if removed == limit => continue,
+                    result => {
+                        result?;
+                        break;
+                    }
+                }
+            }
+        }
+        self.write(clear)
+    }
+}
 
 impl Writer<'_> {
     /// Creates an empty ready index in the current batch.
@@ -168,12 +241,15 @@ impl Index {
         )?;
         // FTS5's automatic merge work grows with segment levels and can
         // exceed the store's fixed WAL budget. Maintenance merges use their
-        // own batches with an explicit page target.
+        // own batches with an explicit page target. FTS5 finishes one
+        // term before checking that target. A fan-in of 16 keeps a
+        // million-row common posting split across bounded segments.
         db.execute_batch(&format!(
             "CREATE VIRTUAL TABLE {table} USING fts5(
                 {}, content = '', detail = 'full', tokenize = 'core'
             );
             INSERT INTO {table}({table}, rank) VALUES('automerge', 0);
+            INSERT INTO {table}({table}, rank) VALUES('usermerge', 16);
             INSERT INTO {table}({table}, rank) VALUES('crisismerge', 1999);
             INSERT INTO {table}({table}, rank) VALUES('secure-delete', 1);",
             fields.join(", ")
@@ -184,12 +260,9 @@ impl Index {
     fn clear(self, db: &Connection) -> Result<()> {
         db.pragma_update(None, "secure_delete", true)?;
         db.execute_batch(&format!("DROP TABLE IF EXISTS {};", self.table()))?;
+        // Entry order is durable even while the last site is being rebuilt.
         db.execute(
-            "DELETE FROM search_rows AS r WHERE r.n IN (
-                 SELECT n FROM search_members WHERE idx = ?1
-             ) AND NOT EXISTS (
-                 SELECT 1 FROM search_members WHERE n = r.n AND idx <> ?1
-             )",
+            "DELETE FROM search_term_stats WHERE part IN (SELECT part FROM search_parts WHERE idx = ?)",
             [self.id],
         )?;
         db.execute("DELETE FROM search_members WHERE idx = ?", [self.id])?;
@@ -234,9 +307,9 @@ impl Index {
                 "Text search row has a mismatched identity or field count",
             ));
         }
-        if self.format(db)?.is_none() {
-            return Err(Error::Format("Text search index needs a rebuild"));
-        }
+        let ready = self
+            .format(db)?
+            .ok_or(Error::Format("Text search index needs a rebuild"))?;
         let number = if old.is_some() {
             db.prepare_cached("SELECT n FROM search_rows WHERE relation = ? AND id = ?")?
                 .query_row(params![key.relation, key.id], |row| row.get(0))?
@@ -317,10 +390,13 @@ impl Index {
                     new.position.to_be_bytes()
                 ])?;
             self.postings(db, part, number, new, 1)?;
-        } else {
+        } else if ready {
+            // Draining a partial build removes postings, while the source
+            // row retains its number throughout the rebuild.
             db.prepare_cached(
                 "DELETE FROM search_rows WHERE n = ?1
-                 AND NOT EXISTS (SELECT 1 FROM search_members WHERE n = ?1)",
+                 AND NOT EXISTS (SELECT 1 FROM search_members m WHERE n = ?1
+                    AND (idx < 0 OR EXISTS(SELECT 1 FROM search_formats f WHERE f.idx=m.idx AND ready=1)))",
             )?
             .execute([number])?;
         }
@@ -370,11 +446,13 @@ impl Index {
              WHERE part = ?1 AND field = ?2 AND n_rows >= 1 AND n_tokens >= ?3
              AND (n_rows > 1 OR n_tokens = ?3)"
         })?;
+        let mut distinct = std::collections::BTreeSet::new();
         for (field, text) in row.fields.iter().enumerate() {
             let tokens = tokenize::tokenize(text, &mut Fuel::new(u64::MAX))
                 .map_err(|_| Error::Format("Cannot tokenize text search field"))?;
             let length = i64::try_from(tokens.len())
                 .map_err(|_| Error::Format("Text search field is too large"))?;
+            distinct.extend(tokens.into_iter().map(|token| token.term));
             if stats.execute(params![part, field, length])? != 1 {
                 return Err(Error::Format(
                     "Text search statistics do not match the prior row",
@@ -384,6 +462,24 @@ impl Index {
             bytes.extend_from_slice(header.as_bytes());
             bytes.extend_from_slice(text.index_key());
             values.push(Value::Blob(bytes));
+        }
+        // A document contributes once per word across all its fields.
+        let mut frequency = db.prepare_cached(if direction > 0 {
+            "INSERT INTO search_term_stats VALUES (?, ?, 1)
+             ON CONFLICT(part, term) DO UPDATE SET df = df + 1"
+        } else {
+            "UPDATE search_term_stats SET df = df - 1 WHERE part = ? AND term = ? AND df > 0"
+        })?;
+        for term in distinct {
+            if frequency.execute(params![part, term])? != 1 {
+                return Err(Error::Format("Invalid search document frequency"));
+            }
+            if direction < 0 {
+                db.prepare_cached(
+                    "DELETE FROM search_term_stats WHERE part = ? AND term = ? AND df = 0",
+                )?
+                .execute(params![part, term])?;
+            }
         }
         db.prepare_cached(&sql)?
             .execute(params_from_iter(&values))?;

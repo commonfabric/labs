@@ -7,6 +7,7 @@ use Shape as S;
 struct Env {
     slots: Vec<(String, Shape)>,
     read: Option<String>,
+    event: bool,
 }
 
 impl Env {
@@ -72,6 +73,7 @@ impl Context<'_> {
             let mut env = Env {
                 slots: vec![(name.name.to_string(), want.clone())],
                 read: None,
+                event: false,
             };
             let expr = self.check(body, &S::Bool, false, &mut env)?;
             return Ok(Expect::Predicate(self.module.source(e.span()), expr));
@@ -134,6 +136,7 @@ impl Context<'_> {
                     .to_string(),
             );
         }
+        env.event = read && !partial;
         self.check(e, want, partial, &mut env)
     }
 
@@ -144,6 +147,14 @@ impl Context<'_> {
             && id(e) != Some("undefined")
         {
             return self.check(e, t, partial, env);
+        }
+        if env.event
+            && matches!(want, S::Instance)
+            && let Some(name) = id(e)
+            && env.read.as_deref() != Some(name)
+            && let Some(&index) = self.instances.get(name)
+        {
+            return Ok(Expr::Instance(index));
         }
         if let (Expression::ObjectExpression(o), S::Record(fields)) = (e, want) {
             let mut values = Map::new();
@@ -159,10 +170,8 @@ impl Context<'_> {
                 let t = fields
                     .get(&k)
                     .ok_or_else(|| m.error(p.key.span(), format!("unknown field `{k}`")))?;
-                if values
-                    .insert(k, self.check(&p.value, t, partial, env)?)
-                    .is_some()
-                {
+                let value = self.check(&p.value, t, partial, env)?;
+                if values.insert(k, value).is_some() {
                     return Err(m.error(p.span(), "duplicate field"));
                 }
             }

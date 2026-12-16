@@ -144,6 +144,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         expires_at_ms: 110,
         note: "audit",
         secret: Some(&secret),
+        space_name: None,
+        inviter_name: None,
     };
     let verb = SpaceVerb::Invite(invite_args);
     let nonce = space_instance

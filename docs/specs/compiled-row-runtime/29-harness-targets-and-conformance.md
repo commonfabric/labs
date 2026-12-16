@@ -156,25 +156,24 @@ kit is the set of tests that can.
   request the scenario did not expect fails the scenario. A scenario that
   injects a restart expects the request that was in flight a second time.
 - **HTEST-10.** A _scenario_ is a file: a profile, the fixtures of the row
-  server and of the sandbox, the prompt parts with their roles, the script
-  of the gateway, faults to inject, and expectations. An expectation is
-  about what the model was shown, an event, a row, a file of the export, or
-  the processes left running. A scenario lists the clauses and the
-  requirements it checks. The kit is a surface of RUN-26: its driver
-  writes a configuration that names the kit with a key the kit made, and
-  binds each direct command of a scenario with that key. A scenario can
-  also send a part that states the role of a direct command and has no
-  evidence.
+  server and of the sandbox, the prompt parts with their roles, the script of
+  the gateway, faults to inject, and expectations. An expectation is about what
+  the model was shown, an event, a row, a file of the export, or the processes
+  left running. A scenario lists the clauses and the requirements it checks. The
+  kit is a surface of RUN-26: its driver writes a configuration that names the
+  kit's surface and the subjects of the scenario, and gives each direct command
+  a capture identifier of its own. A scenario can also send a part that states
+  the role of a direct command and has no evidence.
 - **HTEST-11.** Every clause of the agent harness specifications and every
-  requirement of modules 26 to 28 is listed by at least one scenario, or
-  the map of [Coverage of the contract](#coverage-of-the-contract) states
-  which reading of the source or of a document checks it. A script reads
-  the clauses, the requirements, and the scenarios, and fails when one has
-  neither. Until the cutover, a list in the kit names each clause and
-  requirement for which a later work package still owes a scenario, with
-  that package. An entry can stand beside scenarios that check part of
-  what it names. The script fails on a clause or requirement that has no
-  scenario, no stated other check, and no entry, and the
+  requirement of modules 26 to 28 is listed by at least one scenario, or the map
+  of [Coverage of the contract](#coverage-of-the-contract) states which reading
+  of the source or of a document checks it. A script reads the clauses, the
+  requirements, and the scenarios, and fails when one has neither. Until the
+  cutover, a list in the kit names each clause and requirement for which a later
+  work package still owes a scenario, with that package. An entry can stand
+  beside scenarios that check part of what it names, and so can a stated other
+  check, which then says which part it checks. The script fails on a clause or
+  requirement that has no scenario, no stated other check, and no entry, and the
   [gate](#the-gate) requires the list to be empty.
 - **HTEST-12.** Every claim about what a model is not shown is tested in
   two worlds that differ only in the value that is to stay hidden. The
@@ -193,11 +192,12 @@ kit is the set of tests that can.
   a real `runsc` and runs where one is installed. The third checks each
   gateway adapter against recorded traffic of its model service. No tier
   calls a model.
-- **HTEST-15.** For every scenario of the first tier, the kit kills the
-  harness at each stored event's boundary in turn, restarts it, and lets
-  the run resume. The final rows, the effects each tool had, and the
-  export are those of the run that was not interrupted, apart from the
-  outcomes AGENT-47 marks as interrupted.
+- **HTEST-15.** For every scenario of the first tier, the kit kills the harness
+  at each stored event's boundary in turn, restarts it, and lets the run resume.
+  The final rows, the effects each tool had, and the export are those of the run
+  that was not interrupted, apart from the outcomes AGENT-47 marks as
+  interrupted. Where a prompt part arrives during a model request, the request
+  that first shows it may differ.
 - **HTEST-16.** An expectation about a request is stated over the request
   as the model service's format defines it, with identifiers and times
   left out. A scenario that states a behavior today's harness also has is

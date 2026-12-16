@@ -65,7 +65,23 @@ pub(crate) fn validate(request: &CompileRequest) -> Result<Budget, Diagnostic> {
     }
     let mut remaining = limits.max_total_bytes.min(4 * 1024 * 1024);
     let mut budget = Budget(limits.work_budget.min(8 * 1024 * 1024));
+    let has_guest = request
+        .modules
+        .iter()
+        .any(|(file, text)| valid_path(file) && text.contains("guest"));
     for (file, text) in &request.modules {
+        if has_guest && !valid_path(file) && commonfabric_core_ir::bundle::valid_path(file) {
+            if text.len() > 8 << 20 {
+                return Err(Diagnostic::error(file, "D16", "guest file limit exceeded"));
+            }
+            let size = commonfabric_core_ir::bundle::source_bytes(file, text)
+                .map_err(|_| Diagnostic::error(file, "PLAN-104", "invalid guest file"))?
+                .len();
+            remaining = remaining
+                .checked_sub(size)
+                .ok_or_else(|| Diagnostic::error(file, "D16", "bundle byte limit exceeded"))?;
+            continue;
+        }
         validate_module(file, text, limits, &mut remaining)?;
         budget.charge(file, text.len())?;
     }

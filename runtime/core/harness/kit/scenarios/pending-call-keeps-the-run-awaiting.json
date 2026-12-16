@@ -64,7 +64,11 @@
             },
             "effect": "read",
             "concurrent": false,
-            "runs_in": "service"
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
           },
           {
             "name": "confirm_order",
@@ -75,7 +79,11 @@
             },
             "effect": "change",
             "concurrent": false,
-            "runs_in": "service"
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
           }
         ],
         "calls": [

@@ -393,6 +393,23 @@ export const authoringMatrix: readonly AuthoringCase[] = [
 export const plainAuthoringMatrix: readonly AuthoringCase[] = [
   ...authoringMatrix,
   {
+    exports: "guest",
+    test: admitted(
+      `
+      import type { guest } from "@commonfabric/pattern-language";
+      interface Contract { inputs: { count: number }; verbs: { add: { by: number } }; self: {} }
+      type Board = ReturnType<typeof guest<Contract>>;
+      export function probe() {
+        const props: Parameters<Board>[0] = {
+          count: 3, onAdd: (event: { by: number }) => event.by, self: true, title: "Board",
+        };
+        return props.count;
+      }
+      `,
+      3,
+    ),
+  },
+  {
     exports:
       "AllowListingSkip RequiresMemberIntegrity RequiresOwner UserRole listWithSkip requireIntegrity",
     test: admitted(
@@ -442,6 +459,48 @@ export const plainAuthoringMatrix: readonly AuthoringCase[] = [
       },
     ),
   },
+  {
+    exports: "Profile",
+    test: admitted(
+      `
+      import type { Profile } from "@commonfabric/pattern-language";
+      export function probe(profile: Profile) {
+        return profile.displayName;
+      }
+      `,
+      "Ada",
+      {
+        probes: [{
+          name: "probe",
+          inputs: () => ({
+            args: [{ principal: {}, displayName: "Ada" }],
+          }),
+        }],
+      },
+    ),
+  },
+  {
+    exports: "Opened RowRef TITLE open",
+    test: admitted(
+      `
+      import { open, TITLE, type Opened, type RowRef } from "@commonfabric/pattern-language";
+      export function probe(room: RowRef & { title: string }) {
+        const opened: Opened<RowRef & { title: string }> = open(room);
+        const page = { [TITLE]: opened.title };
+        return page[TITLE];
+      }
+      `,
+      "Rooms",
+      {
+        probes: [{
+          name: "probe",
+          inputs: () => ({
+            args: [{ title: "Rooms" }],
+          }),
+        }],
+      },
+    ),
+  },
 ];
 
 /** Declarations that need host support or a separate fixture context. */
@@ -451,8 +510,8 @@ export const excludedAuthoringExports = new Map<string, string>([
     "Host operations declared without a JavaScript implementation",
   ),
   ...excluded(
-    "members myRole onInsert principalOf",
-    "Viewer, member list and row label fixtures in plain-eval and members tests",
+    "Presence members myRole onInsert present principalOf",
+    "Presence, viewer, member list and row label fixtures in plain-eval and members tests",
   ),
   ...excluded(
     "CFC_ATOM_TYPE CFC_CANONICAL_ALIAS_NAMES CFC_CONCEPT_KIND CFC_FUSE_ATOM_CLASS CFC_RUNTIME_SUBJECT CfcCanonicalAliasName",

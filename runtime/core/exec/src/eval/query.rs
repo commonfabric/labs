@@ -5,12 +5,12 @@ use crate::try_map;
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, rc::Rc};
 
-use crate::runtime::{ExecutionOrigin, QueryCursor, QueryInputs, QueryOrder};
+use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{
     Fuel,
     collections::{MAX_ELEMENTS, MAX_VALUE_BYTES},
@@ -24,6 +24,12 @@ use super::{
 use crate::{Datum, Reference, Refusal, RowKey, Value, cfc};
 
 mod aggregate;
+#[cfg(not(target_arch = "wasm32"))]
+mod display;
+#[cfg(not(target_arch = "wasm32"))]
+type QueryMask = display::Mask;
+#[cfg(target_arch = "wasm32")]
+struct QueryMask;
 #[cfg(not(target_arch = "wasm32"))]
 mod lookup;
 #[cfg(not(target_arch = "wasm32"))]
@@ -84,7 +90,7 @@ pub(super) fn recompute(
 ) -> Result<QueryOutput, Refusal> {
     evaluate(
         evaluator,
-        (query, arguments),
+        (query, arguments, None),
         branch,
         labels,
         budget,
@@ -98,7 +104,7 @@ pub(super) fn recompute(
 /// construction. Its count comes from the same snapshot's durable partials.
 pub(super) fn evaluate(
     evaluator: &Evaluator<'_>,
-    (query, arguments): (QueryId, &[Datum]),
+    (query, arguments, display): (QueryId, &[Datum], Option<(ViewId, &Clearance)>),
     branch: TimedLabel,
     labels: &mut LabelDictionary,
     budget: u64,
@@ -113,13 +119,19 @@ pub(super) fn evaluate(
         labels,
         counts,
         fuel: Fuel::new(budget),
+        budget,
         queries: Vec::new(),
         #[cfg(not(target_arch = "wasm32"))]
         grouped_counts,
+        display,
         row_bytes: 0,
         unavailable: Vec::new(),
     };
     let result = read.query(query, arguments);
+    // Comparisons and operation-library calls charge the shared meter directly.
+    if matches!(result, Err(Refusal::Limit)) && read.fuel.exhausted() {
+        read.out_of_fuel();
+    }
     read.counts.fuel_used += budget - read.fuel.remaining();
     if let Some(outcome) = &mut read.counts.unavailable {
         read.observation = cfc::join(read.labels, &read.observation, &outcome.label)?;
@@ -156,9 +168,11 @@ struct Read<'a, 'b> {
     counts: &'b mut EvalCounters,
     observation: TimedLabel,
     fuel: Fuel,
+    budget: u64,
     queries: Vec<QueryId>,
     #[cfg(not(target_arch = "wasm32"))]
     grouped_counts: Option<BTreeMap<Id, i64>>,
+    display: Option<(ViewId, &'a Clearance)>,
     row_bytes: usize,
     unavailable: Vec<Unavailable>,
 }
@@ -172,7 +186,26 @@ struct Unavailable {
 
 impl Read<'_, '_> {
     fn charge(&mut self, amount: usize) -> Result<(), Refusal> {
-        self.fuel.charge(amount as u64).map_err(|_| Refusal::Limit)
+        self.fuel
+            .charge(amount as u64)
+            .map_err(|_| self.out_of_fuel())
+    }
+
+    /// Records which bound refused the evaluation. The first one stands.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn bound(&mut self, limit: Limit, value: u64) -> Refusal {
+        // A nested callback receives only the unspent portion of this read.
+        let value = if limit == Limit::Fuel {
+            self.budget
+        } else {
+            value
+        };
+        self.counts.limit.get_or_insert((limit, value));
+        Refusal::Limit
+    }
+
+    fn out_of_fuel(&mut self) -> Refusal {
+        self.bound(Limit::Fuel, self.budget)
     }
 
     // Window inputs may exceed the array length limit. Bound intermediate
@@ -193,7 +226,7 @@ impl Read<'_, '_> {
                 .saturating_mul(count),
         );
         if self.row_bytes > MAX_VALUE_BYTES {
-            return Err(Refusal::Limit);
+            return Err(self.bound(Limit::ValueBytes, MAX_VALUE_BYTES as u64));
         }
         Ok(())
     }
@@ -222,8 +255,9 @@ impl Read<'_, '_> {
     }
 
     fn query(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
-        if self.queries.len() >= 16 || self.queries.contains(&id) {
-            return Err(Refusal::Limit);
+        const MAX_QUERIES: usize = 16;
+        if self.queries.len() >= MAX_QUERIES || self.queries.contains(&id) {
+            return Err(self.bound(Limit::CallDepth, MAX_QUERIES as u64));
         }
         self.queries.push(id);
         let parent = std::mem::take(&mut self.unavailable);
@@ -233,14 +267,12 @@ impl Read<'_, '_> {
         result
     }
 
-    fn graph(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
-        let query = self
-            .evaluator
-            .plan()
-            .queries
-            .get(&id)
-            .ok_or(Refusal::Missing)?;
-
+    fn parameters<'q>(
+        &mut self,
+        id: QueryId,
+        query: &'q QueryDef,
+        arguments: &[Datum],
+    ) -> Result<(Params<'q>, QueryMask), Refusal> {
         let mut caller = arguments.iter();
         let mut params = Vec::new();
         for parameter in &query.parameters {
@@ -276,6 +308,18 @@ impl Read<'_, '_> {
             }
             params.push((parameter.id, (parameter, value)));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mask: QueryMask = self
+            .display
+            .take()
+            .map(|(view, display)| self.mask_display(view, display, query, &mut params))
+            .transpose()?
+            .unwrap_or_default();
+        #[cfg(target_arch = "wasm32")]
+        let mask = {
+            debug_assert!(self.display.is_none());
+            QueryMask
+        };
         let params: Params = crate::table(params);
         if caller.next().is_some() {
             return Err(Refusal::InvalidInput);
@@ -294,6 +338,20 @@ impl Read<'_, '_> {
             self.counts.unavailable = Some(reason);
             return Err(Refusal::Refused);
         }
+        Ok((params, mask))
+    }
+
+    fn graph(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
+        let query = self
+            .evaluator
+            .plan()
+            .queries
+            .get(&id)
+            .ok_or(Refusal::Missing)?;
+
+        let (params, _mask) = self.parameters(id, query, arguments)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mask = _mask;
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;
         let mut demand = vec![
@@ -309,13 +367,20 @@ impl Read<'_, '_> {
         for index in (0..=end).rev() {
             if demand[index].uses != 0 {
                 let op = &query.nodes[index].operator;
-                let windowed = demand[index].windowed || matches!(op, Operator::Window { .. });
+                // A final one-to-one map feeds a paged output directly.
+                let windowed = demand[index].windowed
+                    || matches!(op, Operator::Window { .. })
+                    || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
                 visit_inputs(op, |edge| {
                     let source = &mut demand[edge.node.0 as usize];
                     source.uses += 1;
                     source.windowed &= windowed;
                 });
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        for scan in mask.scans {
+            demand[scan].uses = 0;
         }
         self.scope_legacy_guards(query, &demand)?;
         let mut results: Vec<Rows> = Vec::with_capacity(end + 1);
@@ -339,13 +404,22 @@ impl Read<'_, '_> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if demand.get(1).is_some_and(|node| node.uses != 0)
+            && let Some(prepared) = self.evaluator.prepared_search
+            && prepared.query == id
+        {
+            results.push(vec![]);
+            results.push(self.search_hits(prepared, query)?);
+        } else if demand.get(1).is_some_and(|node| node.uses != 0)
             && let Some(source) = self.evaluator.postings
             && let Some(site) = source.sites.get(&id)
             && !source.expired.contains(&site.relation)
         {
             results.push(vec![]);
-            results.push(self.postings(source, site, query, &params)?);
+            let prepared = self.select(source, site, id, &params, None)?;
+            results.push(self.search_hits(&prepared, query)?);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let sliced = results.len() == 2 && postings::slice(query).is_some();
         let mut filtered: Option<Rows> = None;
         for (i, node) in query
             .nodes
@@ -378,7 +452,28 @@ impl Read<'_, '_> {
                     filtered = Some(rows);
                     continue;
                 }
-                self.node(id, query, node, &results, &params)?
+                #[cfg(not(target_arch = "wasm32"))]
+                if i == 2 && sliced {
+                    let mut rows = std::mem::take(&mut results[1]);
+                    let spec = postings::slice(query).ok_or(Refusal::InvalidInput)?;
+                    for row in &mut rows {
+                        row.order = self.window_order(spec, row.id, row.order.clone(), &|_| {
+                            Err(Refusal::InvalidInput)
+                        })?;
+                    }
+                    self.charge(rows.len())?;
+                    results.push(rows);
+                    continue;
+                }
+                self.node(
+                    id,
+                    query,
+                    node,
+                    &results,
+                    &params,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if i == end { mask.reads.clone() } else { None },
+                )?
             } else {
                 Vec::new()
             };
@@ -401,21 +496,45 @@ impl Read<'_, '_> {
                 }
                 rows = kept;
             }
-            // Intermediate row references are bounded by graph bytes and fuel.
-            // The result and all materialized value arrays retain their own cap.
+            // A view returns rows, including when its caller will page them.
+            // Only values assembled for another operation have an array bound.
+            // Intermediate references can instead travel as a scan.
             let references = matches!(
                 self.evaluator.plan.types[node.row_type.0 as usize],
                 TypeDef::Reference {
                     kind: RefKind::RowRef { .. }
                 }
             );
-            if !usage.windowed && rows.len() > MAX_ELEMENTS && (i == end || !references) {
-                return Err(Refusal::Limit);
+            // A scan feeding only the final one-to-one projection also
+            // stays in rows. Neither operator builds a language array.
+            let projected_scan = matches!(node.operator, Operator::Scan { .. })
+                && usage.uses == 1
+                && matches!(&query.nodes[end].operator,
+                    Operator::Map { from, sub_key: None, .. }
+                    | Operator::Project { from, filter: false, .. } if from.node.0 as usize == i);
+            if i != end
+                && !usage.windowed
+                && rows.len() > MAX_ELEMENTS
+                && !references
+                && !projected_scan
+            {
+                return Err(self.bound(Limit::Elements, MAX_ELEMENTS as u64));
             }
             self.charge(rows.len())?;
             results.push(rows);
         }
         let mut cursors = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !mask.fields.is_empty() {
+            for row in results.last_mut().ok_or(Refusal::InvalidInput)? {
+                let Value::Record(fields) = Rc::make_mut(&mut row.record.value) else {
+                    return Err(Refusal::InvalidInput);
+                };
+                for key in &mask.fields {
+                    fields.insert(*key, Datum::new(Value::Undefined, self.labels.public()));
+                }
+            }
+        }
         let rows = results.pop().ok_or(Refusal::InvalidInput)?;
         if let Operator::Window { spec, .. } = &query.nodes[end].operator {
             for row in &rows {
@@ -491,14 +610,78 @@ impl Read<'_, '_> {
         node: &QueryNode,
         graph: &[Rows],
         params: &Params<'_>,
+        #[cfg(not(target_arch = "wasm32"))] display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     ) -> Result<Rows, Refusal> {
         let rows = |from: &QueryEdge| graph[from.node.0 as usize].as_slice();
         match &node.operator {
             Operator::Project { from, .. }
             | Operator::Lookup { from, .. }
             | Operator::Filter { from, .. }
-            | Operator::Map { from, .. } => {
-                self.transform(&node.operator, rows(from), graph, params)
+            | Operator::Map { from, .. } => self.transform(
+                &node.operator,
+                rows(from),
+                graph,
+                params,
+                #[cfg(not(target_arch = "wasm32"))]
+                display_reads,
+            ),
+            Operator::FirstRows {
+                from,
+                key,
+                compare,
+                site,
+            } => {
+                let mut groups = crate::Positions::default();
+                let mut output = Vec::<OutputRow>::new();
+                for row in rows(from) {
+                    self.charge(1)?;
+                    let group = self.unary(*key, &row.record)?;
+                    let id = self.derive(*site, &group, DerivedKey::Distinct)?;
+                    let i = crate::position(&mut groups, id, output.len());
+                    if i == output.len() {
+                        // A singleton still contributes the label of the rank.
+                        if let Some(compare) = compare {
+                            let result = self
+                                .function(*compare, vec![row.record.clone(), row.record.clone()])?;
+                            self.observe(&result.label)?;
+                        }
+                        let record = if compare.is_some() {
+                            row.record.clone()
+                        } else {
+                            group
+                        };
+                        self.push_row(
+                            &mut output,
+                            OutputRow {
+                                id,
+                                record,
+                                order: if compare.is_some() {
+                                    ordinal(i)
+                                } else {
+                                    row.order.clone()
+                                },
+                            },
+                        )?;
+                    } else if let Some(compare) = compare {
+                        let result = self.function(
+                            *compare,
+                            vec![row.record.clone(), output[i].record.clone()],
+                        )?;
+                        self.observe(&result.label)?;
+                        if crate::runtime::numeric::as_number(&result.value)
+                            .map_err(|_| Refusal::InvalidInput)?
+                            < 0.
+                        {
+                            output[i].record = row.record.clone();
+                        }
+                    }
+                }
+                if compare.is_none() {
+                    for row in &mut output {
+                        row.record = self.canonical_distinct(row.record.clone())?;
+                    }
+                }
+                Ok(output)
             }
             Operator::Sort { from, compare } => {
                 let input = rows(from);
@@ -559,6 +742,13 @@ impl Read<'_, '_> {
                 }
                 Ok(rows)
             }
+            Operator::Present { field } => self.present(
+                field,
+                matches!(
+                    &self.evaluator.plan.types[node.row_type.0 as usize],
+                    TypeDef::Record { fields } if fields.len() == 4
+                ),
+            ),
             Operator::Scan { relation } => self.scan(
                 *relation,
                 matches!(
@@ -754,6 +944,7 @@ impl Read<'_, '_> {
         input: &[OutputRow],
         graph: &[Rows],
         params: &Params<'_>,
+        #[cfg(not(target_arch = "wasm32"))] display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     ) -> Result<Rows, Refusal> {
         let mut output = Vec::new();
         let (args, guarded, inputs) = match operator {
@@ -785,6 +976,11 @@ impl Read<'_, '_> {
             }
             _ => (Vec::new(), Vec::new(), QueryInputs::default()),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let inputs = QueryInputs {
+            display_reads,
+            ..inputs
+        };
         for row in input {
             let record = match operator {
                 Operator::Project {
@@ -811,7 +1007,12 @@ impl Read<'_, '_> {
                 Operator::Map {
                     function, sub_key, ..
                 } => {
-                    let record = self.unary(*function, &row.record)?;
+                    let (record, _) = self.call_observed(
+                        *function,
+                        vec![row.record.clone()],
+                        &[],
+                        inputs.clone(),
+                    )?;
                     if let Some(key) = sub_key {
                         let items = self.array_items(&record)?;
                         for (index, item) in items.iter().enumerate() {
@@ -931,7 +1132,7 @@ impl Read<'_, '_> {
             self.charge(rows.len())?;
             bytes = bytes.saturating_add(rows.len().saturating_mul(128));
             if bytes > MAX_VALUE_BYTES {
-                return Err(Refusal::Limit);
+                return Err(self.bound(Limit::ValueBytes, MAX_VALUE_BYTES as u64));
             }
             let items = if rows.len() > MAX_ELEMENTS {
                 let plan = self.evaluator.plan();
@@ -940,7 +1141,7 @@ impl Read<'_, '_> {
                     return Err(Refusal::InvalidInput);
                 };
                 if rows.len() >= super::types::MAX_INPUT_NODES {
-                    return Err(Refusal::Limit);
+                    return Err(self.bound(Limit::Rows, super::types::MAX_INPUT_NODES as u64));
                 }
                 let keys = try_map(rows, |row| {
                     super::types::check_bound(
@@ -1008,6 +1209,71 @@ impl Read<'_, '_> {
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn present(&mut self, field: &FieldUse, numbered: bool) -> Result<Rows, Refusal> {
+        let world = self.evaluator.world;
+        let label = world
+            .field_labels
+            .get(&(field.relation, field.field))
+            .ok_or(Refusal::Refused)?;
+        self.observe(label)?;
+        let mut rows = Vec::new();
+        let viewer = self
+            .evaluator
+            .session
+            .parameter(&ParameterSource::Viewer, self.labels);
+        let mut entry = |number: u64, principal: Text, value: &Datum| -> Result<(), Refusal> {
+            self.charge(1)?;
+            let mut bytes = [0; 32];
+            bytes[24..].copy_from_slice(&number.to_be_bytes());
+            let id = Id::from_bytes(bytes);
+            let mut fields: PlanTable<_, _> = [
+                (0, Datum::new(Value::Bool(number == 0), label.clone())),
+                (1, Datum::new(Value::Principal(principal), label.clone())),
+                (2, value.clone()),
+            ]
+            .into();
+            if numbered {
+                fields.insert(
+                    3,
+                    Datum::new(Value::Number(Number::new(number as f64)), label.clone()),
+                );
+            }
+            self.push_row(
+                &mut rows,
+                OutputRow {
+                    id,
+                    record: Datum::new(Value::Record(fields), label.clone()),
+                    order: Rc::new(QueryOrder::Scan {
+                        occurrence: None,
+                        id,
+                    }),
+                },
+            )
+        };
+        if let Some((_, row)) = world
+            .rows
+            .range(RowKey::start(field.relation)..)
+            .next()
+            .filter(|(k, _)| k.relation == field.relation)
+            && let Some(value) = row.fields.get(&field.field)
+            && !matches!(*value.value, Value::Undefined)
+            && let Some(viewer) = viewer
+            && let Value::Principal(principal) = &*viewer.value
+        {
+            let inner = match &*value.value {
+                Value::Some(v) => v,
+                _ => value,
+            };
+            entry(0, principal.clone(), inner)?;
+        }
+        if let Some(remote) = world.presence.get(field) {
+            for (&number, (principal, value)) in remote {
+                entry(number, principal.clone(), value)?;
+            }
+        }
+        Ok(rows)
+    }
+
     fn scan(&mut self, relation: RelationId, references: bool) -> Result<Rows, Refusal> {
         let skip = self.queries.last().is_some_and(|id| {
             self.evaluator.plan().queries[id].row_set_mode == RowSetMode::Skip
@@ -1128,7 +1394,18 @@ impl Read<'_, '_> {
                 self.labels,
             )?;
             let mut remaining = self.fuel.remaining();
-            let reason = crate::availability::nested(&value, self.labels, &mut remaining, 0)?;
+            let reason = crate::availability::nested(&value, self.labels, &mut remaining, 0)
+                .map_err(|error| {
+                    use crate::availability::TraversalError;
+                    match error {
+                        TraversalError::Depth => self.bound(
+                            Limit::ValueDepth,
+                            commonfabric_core_oplib::collections::MAX_DEPTH as u64,
+                        ),
+                        TraversalError::Fuel => self.out_of_fuel(),
+                        TraversalError::Policy => Refusal::Refused,
+                    }
+                })?;
             self.charge((self.fuel.remaining() - remaining).saturating_sub(1) as usize)?;
             if let Some(reason) = reason {
                 self.counts.unavailable = crate::availability::Unavailable::first(
@@ -1462,10 +1739,13 @@ impl Read<'_, '_> {
             trace.extend_reads(run.observations);
         }
         self.counts.function_steps += run.fuel_used;
-        self.fuel
-            .charge(run.fuel_used)
-            .map_err(|_| Refusal::Limit)?;
+        if self.fuel.charge(run.fuel_used).is_err() {
+            return Err(self.out_of_fuel());
+        }
         self.observe(&run.fuel_label)?;
+        if let Some((limit, value)) = run.bound {
+            self.bound(limit, value);
+        }
         let value = run.result.map_err(|fault| cfc::query_fault(fault.fault))?;
         Ok((value, shared))
     }
@@ -1500,15 +1780,13 @@ impl Read<'_, '_> {
         }))
     }
 
-    fn window(
+    fn window_bounds(
         &mut self,
-        rows: &[OutputRow],
         spec: &Window,
         params: &Params<'_>,
-        sort: Option<(FieldId, Direction)>,
-    ) -> Result<Rows, Refusal> {
-        let (offset, count) = if spec.anchor == WindowAnchor::Slice {
-            let length = rows.len();
+        length: usize,
+    ) -> Result<(usize, usize), Refusal> {
+        Ok(if spec.anchor == WindowAnchor::Slice {
             let offset = match &spec.offset {
                 Some(start) => self.slice_bound(start, params, length, 0)?,
                 None => 0,
@@ -1527,7 +1805,17 @@ impl Read<'_, '_> {
                 0
             };
             (offset, count)
-        };
+        })
+    }
+
+    fn window(
+        &mut self,
+        rows: &[OutputRow],
+        spec: &Window,
+        params: &Params<'_>,
+        sort: Option<(FieldId, Direction)>,
+    ) -> Result<Rows, Refusal> {
+        let (offset, count) = self.window_bounds(spec, params, rows.len())?;
         let limit = offset.saturating_add(count).min(rows.len());
         // Compare only keys and carry the input index through the merge.
         // The record and its identity are needed only for retained rows.
@@ -2055,7 +2343,8 @@ fn visit_inputs<'a>(operator: &'a Operator, mut visit: impl FnMut(&'a QueryEdge)
             visit(from);
             sources.iter().for_each(visit);
         }
-        Operator::Sort { from, .. }
+        Operator::FirstRows { from, .. }
+        | Operator::Sort { from, .. }
         | Operator::Lookup { from, .. }
         | Operator::Filter { from, .. }
         | Operator::Map { from, .. }
@@ -2181,9 +2470,11 @@ impl Evaluator<'_> {
             labels,
             counts: counters,
             fuel: Fuel::new(fuel),
+            budget: fuel,
             queries: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             grouped_counts: None,
+            display: None,
             row_bytes: 0,
             unavailable: Vec::new(),
         };

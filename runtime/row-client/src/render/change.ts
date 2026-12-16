@@ -97,7 +97,16 @@ export type Change =
     readonly reason: Reason;
   };
 
-/** The declared handles and scalar payload produced by one DOM event. */
+/** A guest record carries the plan's numeric field order. */
+export type EventValue =
+  | string
+  | boolean
+  | number
+  | bigint
+  | Uint8Array
+  | ReadonlyMap<number, EventValue>;
+
+/** The declared handles and payload of one template event. */
 export interface RenderEvent {
   readonly instance: InstanceRef;
   readonly bindingIndex: number;
@@ -106,7 +115,7 @@ export interface RenderEvent {
   readonly payload?: Readonly<
     Record<
       string,
-      string | boolean | number | bigint | Uint8Array | readonly UploadedFile[]
+      EventValue | readonly UploadedFile[]
     >
   >;
 }

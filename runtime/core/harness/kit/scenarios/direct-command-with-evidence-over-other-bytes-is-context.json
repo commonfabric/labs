@@ -1,0 +1,302 @@
+{
+  "title": "A direct command whose evidence holds the digest of other bytes is context, and authorizes no change",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-50"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-3",
+      "AH-INV-3"
+    ],
+    "requirements": [
+      "AGENT-50",
+      "AGENT-8",
+      "RUN-26",
+      "AGENT-30"
+    ],
+    "tests": [
+      "T-AGENT-19"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "list_flavors",
+            "place_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "list_flavors",
+            "title": "list_flavors",
+            "description": "The kit's tool list_flavors.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "place_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I may not order."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Order two loaves.",
+            "evidence": {
+              "record": {
+                "source": "harness-kit",
+                "influence": {
+                  "role": "direct-command",
+                  "kernel_name": "harness-kit",
+                  "surface": "kit",
+                  "subject": "did:key:z6MkKitOwner",
+                  "event_id": "kit-record-1",
+                  "slot_digest": [
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7,
+                    7
+                  ],
+                  "value_digest": [
+                    139,
+                    21,
+                    19,
+                    33,
+                    149,
+                    180,
+                    66,
+                    240,
+                    199,
+                    186,
+                    197,
+                    3,
+                    179,
+                    83,
+                    220,
+                    183,
+                    30,
+                    100,
+                    8,
+                    13,
+                    69,
+                    100,
+                    237,
+                    198,
+                    255,
+                    159,
+                    182,
+                    212,
+                    200,
+                    250,
+                    4,
+                    209
+                  ],
+                  "snapshot_digest": null,
+                  "target_path": null
+                },
+                "label": {
+                  "confidentiality": [],
+                  "integrity": []
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "turn-started",
+            "where": [
+              {
+                "pointer": "/body/parts/0/role",
+                "equals": "context"
+              }
+            ]
+          },
+          {
+            "kind": "decision",
+            "where": [
+              {
+                "pointer": "/body/check",
+                "equals": "gate"
+              },
+              {
+                "pointer": "/body/verdict",
+                "equals": "refused"
+              },
+              {
+                "pointer": "/body/class",
+                "equals": "evidence"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "place_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "evidence"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "place_order": 0
+        }
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "I may not order."
+        }
+      }
+    }
+  ]
+}

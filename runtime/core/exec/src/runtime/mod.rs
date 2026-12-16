@@ -2,6 +2,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod invocation;
+mod keyed;
+pub use keyed::{KeyRange, Seek, SeekResult};
 mod machine;
 mod membership;
 pub use membership::{MemberSnapshot, SpaceMember};
@@ -26,12 +28,23 @@ mod value;
 mod world;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use machine::Projection;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct DisplayReads {
+    pub slots: Vec<bool>,
+    pub display: commonfabric_core_kernel::Clearance,
+}
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) use commonfabric_core_kernel::links::DIRECT_EVENT;
+pub use commonfabric_core_kernel::links::direct_event;
+pub(crate) use commonfabric_core_kernel::links::is_direct_event;
 pub(crate) use machine::{ExecutionOrigin, QueryInputs, execute};
 pub use value::{Datum, Reference, RowKey, Value, file_evidence};
 pub use world::*;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::TimedLabel;
+pub use commonfabric_core_store::schema::outcome::Limit;
 
 /// Base instruction budget for an ordinary verb. A host can pass a tighter
 /// budget for a rule or a bounded subrun.
@@ -47,6 +60,7 @@ pub const HANDLER_FUEL_PER_BYTE: u64 = 2;
 pub struct Observations {
     pub rows: PlanKeys<RowKey>,
     pub fields: PlanTable<(RowKey, FieldId), Datum>,
+    pub ranges: Vec<KeyRange>,
     pub scans: PlanKeys<RelationId>,
     pub allocations: PlanTable<Id, (SiteId, u64)>,
 }
@@ -58,6 +72,10 @@ struct Overlay {
         collaborative::Address,
         collaborative::TextWrite,
     )>,
+    fetched_order: RowTable<u64>,
+    fetched: RowTable<Row>,
+    local_indexes: keyed::Indexes,
+    seeks: keyed::Updates,
     staged: Vec<Staged>,
     rows: RowTable<Option<Row>>,
     reads: Observations,
@@ -69,6 +87,7 @@ impl Observations {
     pub(crate) fn extend_reads(&mut self, other: Self) -> PlanTable<Id, (SiteId, u64)> {
         self.rows.extend(other.rows);
         self.fields.extend(other.fields);
+        self.ranges.extend(other.ranges);
         self.scans.extend(other.scans);
         other.allocations
     }
@@ -105,6 +124,9 @@ pub struct Run {
     pub observations: Observations,
     pub fuel_used: u64,
     pub fuel_label: TimedLabel,
+    /// The bound a fuel or resource fault reached, where the run knows it.
+    /// It is delivered under the fault's label.
+    pub bound: Option<(Limit, u64)>,
 }
 
 /// A fault and the label governing its delivery.

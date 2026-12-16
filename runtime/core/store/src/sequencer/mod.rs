@@ -41,6 +41,24 @@ pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
 /// The runtime's fixed-width row identifier.
 pub type RowId = [u8; 32];
 
+/// The size a queued event with these parts counts against the batch bound.
+pub(crate) fn queued_len(
+    target: usize,
+    retry_key: Option<&[u8]>,
+    evidence: Option<&[u8]>,
+    arguments: &[LoggedArgument],
+) -> usize {
+    let mut bytes: usize = 8 + 32 + 4 + 1 + 32 + 4 + 1 + 8 + 32;
+    bytes = bytes.saturating_add(target);
+    for value in [retry_key, evidence].into_iter().flatten() {
+        bytes = bytes.saturating_add(4).saturating_add(value.len());
+    }
+    for argument in arguments {
+        bytes = bytes.saturating_add(8).saturating_add(argument.value.len());
+    }
+    bytes
+}
+
 /// An admitted event and the complete inputs to its handler.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueuedEvent {
@@ -73,15 +91,12 @@ impl QueuedEvent {
 
     /// Counts queue bytes using fixed-width scalar, length, and optional tags.
     pub fn byte_len(&self) -> usize {
-        let mut bytes: usize = 8 + 32 + 4 + 1 + 32 + 4 + 1 + 8 + 32;
-        bytes = bytes.saturating_add(self.target.len());
-        for value in [&self.retry_key, &self.evidence].into_iter().flatten() {
-            bytes = bytes.saturating_add(4).saturating_add(value.len());
-        }
-        for argument in &self.arguments {
-            bytes = bytes.saturating_add(8).saturating_add(argument.value.len());
-        }
-        bytes
+        queued_len(
+            self.target.len(),
+            self.retry_key.as_deref(),
+            self.evidence.as_deref(),
+            &self.arguments,
+        )
     }
 
     pub(crate) fn into_logged(self, outcome: EventOutcome) -> LoggedEvent {
@@ -122,9 +137,12 @@ pub struct RuleFiring {
 }
 
 /// An event's uncommitted writes and effects. All are discarded on refusal.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventOverlay {
     text: Vec<text::Operation>,
+    /// Set only when the acting principal holds the sender role alone.
+    pub sender_limits: Option<crate::binding::SenderLimits>,
+    pub(crate) sender_origins: crate::binding::sender::Origins,
     pub upserts: Vec<(RelationKey, Row)>,
     pub deletes: Vec<(RelationKey, RowId)>,
     /// Asserts a client-observed pre-batch durable version or absence (`None`).
@@ -141,6 +159,8 @@ impl EventOverlay {
     pub fn new(commit_decision: EventOutcome) -> Self {
         Self {
             text: Vec::new(),
+            sender_limits: None,
+            sender_origins: Default::default(),
             upserts: Vec::new(),
             deletes: Vec::new(),
             version_guards: Vec::new(),
@@ -363,6 +383,15 @@ impl SequencerState {
     pub(crate) fn durable(&self) -> &SpacePositions {
         &self.durable
     }
+
+    /// Reports whether `store` still holds the epoch this state claimed and
+    /// the head it last made durable, so the next turn can resume the state
+    /// instead of claiming an epoch. Another sequencer opened on the store,
+    /// or a failed write of this one, makes it `false`. Each transaction
+    /// still verifies the epoch before it writes (STORE-27).
+    pub fn holds(&self, store: &Store) -> Result<bool> {
+        Ok(!self.needs_reopen && commit::holds_head(store.db(), self.epoch, &self.durable)?)
+    }
 }
 
 impl<'a> Sequencer<'a> {
@@ -482,7 +511,12 @@ impl<'a> Sequencer<'a> {
                 if !logged.outcome.applied() {
                     return Ok(EventOverlay::new(logged.outcome.clone()));
                 }
-                handler(&plans[&event.plan_hash].executable, event, view)
+                let mut overlay = handler(&plans[&event.plan_hash].executable, event, view)?;
+                // Replay uses the logged attribution and verdict, even if
+                // the deployment has since changed its storage limits.
+                overlay.sender_limits = None;
+                overlay.sender_origins.clear();
+                Ok(overlay)
             },
             options,
             BatchMode::Replay(&record, &plans),
@@ -561,6 +595,14 @@ impl<'a> Sequencer<'a> {
                 return Err(Error::Format(
                     "Replay text operations differ from the batch log",
                 ));
+            }
+            for change in &record.prior_rows {
+                if let Some(sender) = change.sender {
+                    prepared
+                        .rows
+                        .sender_origins
+                        .insert((change.relation, change.id), sender.after);
+                }
             }
             prepared.plane_records = plane;
         }
@@ -790,6 +832,20 @@ impl<'a> Sequencer<'a> {
                 derived: BTreeMap::new(),
             };
             let mut overlay = handler.run(&event, &mut view)?;
+            if overlay.commit_decision.applied()
+                && let Some(limits) = overlay.sender_limits
+                && !snapshot.fits_sender(
+                    limits,
+                    crate::schema::admin::PrincipalId(event.principal),
+                    &pending.rows.changes,
+                    &pending.rows.sender_origins,
+                    &mut overlay,
+                )?
+            {
+                overlay
+                    .commit_decision
+                    .refuse(RefusalReason::class(ReasonClass::Budget));
+            }
             let verdict = decide(&event, &view, &overlay, &mut options.check)?;
             if let Some(reason) = verdict {
                 overlay.commit_decision.refuse(reason);
@@ -804,6 +860,7 @@ impl<'a> Sequencer<'a> {
                 });
             }
             if overlay.commit_decision.applied() {
+                pending.rows.sender_origins.extend(overlay.sender_origins);
                 pending.handler_row_writes += overlay.upserts.len() + overlay.deletes.len();
                 pending.rows.merge(
                     snapshot,

@@ -885,13 +885,26 @@ fn topics_dispatches_tagged_actions_and_projects_activity() {
         panic!()
     };
     assert_eq!(comments.len(), 1);
-    let Value::Array(cards) = app.output("activity") else {
-        panic!()
-    };
+    let (&view, output) = app
+        .plan
+        .interface
+        .outputs
+        .iter()
+        .find(|(_, out)| out.name.current == Text::from("activity"))
+        .unwrap();
+    let count = output
+        .fields
+        .values()
+        .find(|field| field.name.current == Text::from("commentCount"))
+        .unwrap()
+        .field;
+    let activity = app.plan.views[&view].query;
+    let cards = app.query(activity);
+    assert_eq!(cards.len(), 1);
     let Value::Record(card) = &*cards[0].value else {
         panic!()
     };
-    assert_eq!(*card[&0].value, number(1.));
+    assert_eq!(*card[&count.0].value, number(1.));
     // Atomic admission joins the previous private query label into the
     // public mode write. Exercise search on a preexisting words-mode snapshot.
     let search = app.record(vec![Value::Enum(2), text("agen")]);
@@ -911,6 +924,7 @@ fn topics_dispatches_tagged_actions_and_projects_activity() {
             .unwrap();
         *field = Datum::new(value, field.label.clone());
     }
+    assert!(app.query(activity).is_empty());
     let Value::Array(hits) = app.output("textHits") else {
         panic!()
     };

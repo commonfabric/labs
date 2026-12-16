@@ -3,6 +3,7 @@
 import {
   type Default,
   handler,
+  type InstanceRef,
   type PatternState,
   type PerSession,
   type PerUser,
@@ -13,6 +14,7 @@ import {
 /** A personal shortcut to a conversation in its own space. */
 export interface Conversation {
   address: string;
+  target?: InstanceRef<{ title: string }>;
   title: string;
   peer?: Principal;
   deleted: boolean;
@@ -49,6 +51,9 @@ interface StartOutcome {
 interface Created {
   /** Address of the room root. */
   root: string;
+
+  /** Resolved by the host on the connection that sends the callback. */
+  target?: InstanceRef<{ title: string }>;
 
   /** Grants in addition to the creator's ownership. */
   subjects: { role: string; subject: Principal }[];
@@ -130,7 +135,7 @@ type Completion = Starts & {
 
 /** A callback stores a navigation address. It confers no authority on the target. */
 export const created = handler<RequiresOwner<Created>, Completion>(
-  ({ root, subjects }, s, { time }) => {
+  ({ root, subjects, target }, s, { time }) => {
     if (s.rooms.some((r) => r.address === root)) return;
     const proposal = s.prepared ? s.proposals.at(0) : undefined;
     if (
@@ -140,6 +145,7 @@ export const created = handler<RequiresOwner<Created>, Completion>(
     const peer = checkGrants(proposal, subjects);
     s.rooms.push({
       address: root,
+      target,
       title: proposal.title,
       peer,
       deleted: false,

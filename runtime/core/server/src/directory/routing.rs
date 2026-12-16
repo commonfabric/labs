@@ -2,7 +2,7 @@
 //! queues preserve that order across sockets, including a principal's own event.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -27,8 +27,8 @@ use crate::{
     exec_core::Retry,
     http::socket::Request,
     protocol::{
-        ClientMessage, Dictionaries, EventOutcome, FirstMessage, FrameMessage, ServerMessage,
-        SubscriptionDelta, with_generation,
+        ClientMessage, Dictionaries, EventOutcome, FirstMessage, FrameMessage, Refusal,
+        ServerMessage, SubscriptionDelta, with_generation,
     },
     queue::Limits,
 };
@@ -48,7 +48,9 @@ pub(crate) struct Peer {
     retries: Mutex<std::collections::BTreeSet<Retry>>,
     pub(super) ids: Mutex<crate::resolve::SessionIds>,
     pub verified: Verified,
-    registry: crate::lifecycle::Sessions,
+    pub(super) registry: crate::lifecycle::Sessions,
+    /// Set by the transport when it dispatches negotiated presence messages.
+    pub(crate) presence: std::sync::OnceLock<crate::presence::dispatch::Relay>,
     token: [u8; 32],
     pub closed: CancellationToken,
     output: mpsc::Sender<(Vec<u8>, OwnedSemaphorePermit)>,
@@ -101,6 +103,7 @@ impl Peer {
                 session,
                 verified,
                 registry,
+                presence: Default::default(),
                 token,
                 output,
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
@@ -181,6 +184,34 @@ impl Peer {
     }
 
     pub(super) fn refuse(&self, request: &Request) {
+        self.refuse_with(request, Refusal::NotFound);
+    }
+
+    fn busy(&self, request: &Request) {
+        self.refuse_with(
+            request,
+            Refusal::Busy {
+                retry_after_ms: self.limits.retry_after_ms,
+            },
+        );
+    }
+
+    /// Refuses a read, naming the bound it reached where one is given.
+    pub(super) fn refuse_bound(
+        &self,
+        request: &Request,
+        bound: Option<(crate::protocol::call::Limit, u64)>,
+    ) {
+        self.refuse_with(
+            request,
+            match bound {
+                Some((limit, value)) => Refusal::Limit { limit, value },
+                None => Refusal::NotFound,
+            },
+        );
+    }
+
+    fn refuse_with(&self, request: &Request, reason: Refusal) {
         let denial = match request {
             Request::View(ClientMessage::Subscribe(m), _) => Some((m.sub_id, m.request_id)),
             Request::View(ClientMessage::Window(m), _) => Some((m.sub_id, m.request_id)),
@@ -192,7 +223,7 @@ impl Peer {
                     seq: 1,
                     sub_id,
                     request_id,
-                    reason: crate::protocol::Refusal::NotFound,
+                    reason,
                 })
                 .encode()
                 .expect("bounded subscription refusal"),
@@ -340,6 +371,8 @@ impl Shared {
         extensions: Options,
         compiled: super::source::Compilations,
     ) -> HostResult<()> {
+        // The work log's time for a request includes waking its space.
+        let entered = std::time::Instant::now();
         let actor = peer.session.principal;
         if let Request::CreationReview(m) = &request {
             let g = &m.genesis;
@@ -433,7 +466,13 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         }
-        slot.wake(self, id)?;
+        if let Err(error) = slot.wake(self, id) {
+            eprintln!(
+                "Directory wake failed for {}: {error}",
+                crate::auth::did(&id)
+            );
+            return Err(error);
+        }
         let admission = if admission.deferred {
             let Some(admission) = self.admit(peer, &mut request, false) else {
                 return Ok(());
@@ -461,6 +500,7 @@ impl Shared {
             && (!peer.verified.chain().is_empty() || peer.verified.has_read_grant()))
         .then(|| self.authority.read().expect("authority turn"));
         if let Some(live) = slot.live.as_mut() {
+            live.application.directory = Arc::downgrade(self);
             live.application.homes = self.homes.clone();
         }
         let instance = match &request {
@@ -494,15 +534,37 @@ impl Shared {
                 }
             }
         }
+        let recorded = super::work::kind(&request);
+        if recorded.is_some()
+            && let Some(live) = slot.live.as_ref()
+        {
+            live.reader.borrow().take_work();
+            live.core.store().take_work();
+        }
         let result = self.serve(slot, peer, request, extensions, compiled, admission);
+        if let Some(live) = slot.live.as_mut() {
+            self.finish_sources(live);
+        }
+        if let Some(kind) = recorded
+            && let Some(live) = slot.live.as_ref()
+        {
+            super::work::record(
+                kind,
+                entered.elapsed(),
+                live.reader.borrow().take_work(),
+                live.core.store().take_work(),
+            );
+        }
         if home && write {
             if let Some(live) = slot.live.as_ref() {
                 if live.engine.is_none() {
-                    self.homes.load(live.core.store(), id)?;
+                    self.homes.load(&live.core, id)?;
                 }
             } else {
                 self.homes.remove(id);
             }
+        }
+        if write {
             self.invalidate_home(id);
         }
         slot.last_activity = std::time::Instant::now();
@@ -512,7 +574,40 @@ impl Shared {
         result
     }
 
-    fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
+    // Register dependencies before releasing the source turns so no
+    // membership change can fall between a baseline and its first delta.
+    fn finish_sources(self: &Arc<Self>, live: &mut Live) {
+        live.application.directory = Default::default();
+        let _turns = std::mem::take(live.application.sources.get_mut());
+        let dependencies = std::mem::take(live.application.remote_dependencies.get_mut());
+        let busy = std::mem::take(live.application.busy_sources.get_mut());
+        if dependencies.is_empty() {
+            return;
+        }
+        let id = live.core.space_id();
+        let mut retry = BTreeSet::new();
+        let mut watchers = self.watchers.lock().unwrap();
+        for (&peer, sub) in &live.subscribers {
+            for read in sub.demands.values().filter_map(|d| d.application.as_ref()) {
+                for &source in read.dependencies.intersection(&dependencies) {
+                    watchers
+                        .entry(source)
+                        .or_default()
+                        .insert((id, peer), sub.peer.clone());
+                    if busy.contains(&source) {
+                        retry.insert(source);
+                    }
+                }
+            }
+        }
+        drop(watchers);
+        // A contended baseline may have missed the last source commit.
+        for source in retry {
+            self.refresh_sources(id, source, dependencies.clone());
+        }
+    }
+
+    pub(super) fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
         let targets = {
             let mut watchers = self.watchers.lock().unwrap();
             let Some(entries) = watchers.get_mut(&home) else {
@@ -529,27 +624,50 @@ impl Shared {
                 .collect::<std::collections::BTreeSet<_>>()
         };
         for id in targets {
-            let directory = self.clone();
-            self.tasks.spawn(async move {
-                let mut turn = directory.turn(id).await;
-                let permit = tokio::select! {
-                    _ = directory.stop.cancelled() => return,
-                    permit = directory.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
-                };
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    if turn.slot.live.is_some()
-                        && let Err(e) = turn
-                            .slot
-                            .update(|live| live.refresh_home(home, &directory.policy))
-                    {
-                        eprintln!("Home refresh failed: {e}");
-                    }
-                })
-                .await
-                .ok();
-            });
+            self.refresh_sources(id, home, BTreeSet::new());
         }
+    }
+
+    // Acquire all known writers in space order before refreshing. Additional
+    // sources discovered during projection still use nonblocking acquisition.
+    fn refresh_sources(
+        self: &Arc<Self>,
+        id: SpaceId,
+        home: SpaceId,
+        mut spaces: BTreeSet<SpaceId>,
+    ) {
+        let directory = self.clone();
+        self.tasks.spawn(async move {
+            spaces.extend([id, home]);
+            let mut turns = BTreeMap::new();
+            for space in spaces {
+                let turn = tokio::select! {
+                    _ = directory.stop.cancelled() => return,
+                    turn = directory.turn(space) => turn,
+                };
+                turns.insert(space, turn);
+            }
+            let mut turn = turns.remove(&id).expect("target turn");
+            let permit = tokio::select! {
+                _ = directory.stop.cancelled() => return,
+                permit = directory.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
+            };
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if turn.slot.live.is_some()
+                    && let Err(e) = turn.slot.update(|mut live| {
+                        live.application.directory = Arc::downgrade(&directory);
+                        live.application.homes = directory.homes.clone();
+                        *live.application.sources.get_mut() = turns;
+                        let mut live = live.refresh_home(home, &directory.policy)?;
+                        directory.finish_sources(&mut live);
+                        Ok(live)
+                    })
+                {
+                    eprintln!("Home refresh failed: {e}");
+                }
+            }).await.ok();
+        });
     }
 
     // The dispatcher holds the writer during network attempts. Local
@@ -789,9 +907,9 @@ impl Shared {
         if peer.engine
             && branch.is_none()
             && let Request::View(message, options) = &request
-            && !matches!(message,ClientMessage::Event(m) if access==Role::Sender || m.evidence.is_some() || self.policy.reviewed_actions.iter().any(|a|a.verb==m.handler))
+            && !matches!(message, ClientMessage::Event(m) if access == Role::Sender || m.evidence.is_some())
             && !matches!(message, ClientMessage::Event(m) if self.system_event(live,peer,m))
-            && super::engine::handles(live, peer, message)
+            && super::engine::handles(live, peer, message, &self.policy)
         {
             if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
                 peer.refuse(&request);
@@ -832,10 +950,10 @@ impl Shared {
             }
             return slot.update(|live| live.engine_turn(peer, message, &self.policy));
         }
-        if peer.engine
-            && branch.is_none()
+        // Row clients and browser mounts resolve the same viewer-dependent
+        // classes, including on the first one-shot read by a new member.
+        if branch.is_none()
             && access.can_read()
-            && peer.verified.unrestricted()
             && !peer.session.acts_for
             && let Request::View(ClientMessage::Subscribe(m), _) = &request
             && m.instance != live.instance
@@ -1010,10 +1128,23 @@ impl Shared {
                     let mut dictionaries = frame().dictionaries;
                     let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
                     else {
-                        peer.refuse(&request);
+                        if live.application.busy_sources.borrow().is_empty() {
+                            peer.refuse_bound(&request, demand.limit());
+                        } else {
+                            peer.busy(&request);
+                        }
                         return Ok(());
                     };
                     if let Some(app) = &demand.application {
+                        // Only a live subscription can replace a fallback on refresh.
+                        if options.once
+                            && !app
+                                .dependencies
+                                .is_disjoint(&live.application.busy_sources.borrow())
+                        {
+                            peer.busy(&request);
+                            return Ok(());
+                        }
                         peer.ids.lock().unwrap().sent(id, app.instance());
                     }
                     let first = ServerMessage::First(FirstMessage {
@@ -1066,15 +1197,22 @@ impl Shared {
                 };
                 let mut batch = frame();
                 let branch = subscriber.demands.get(&m.sub_id).and_then(|d| d.branch);
+                let mut deferred = false;
                 let delta = subscriber.demands.get_mut(&m.sub_id).and_then(|d| {
                     let old = std::mem::replace(&mut d.window, m.window.clone());
                     let bytes = d.release(live, peer, m.sub_id, &mut batch.dictionaries, true);
                     if bytes.is_none() {
                         d.window = old;
+                        deferred = d.application.as_ref().is_some_and(|read| read.deferred);
                     }
                     bytes.map(|bytes| (bytes, d.positions(live.positions_for(peer, branch))))
                 });
+                let bound = subscriber.demands.get(&m.sub_id).and_then(Demand::limit);
                 live.subscribers.insert(peer.id, subscriber);
+                if deferred {
+                    peer.busy(&request);
+                    return Ok(());
+                }
                 if let Some((delta, positions)) = delta {
                     batch.deltas.push(SubscriptionDelta {
                         sub_id: m.sub_id,
@@ -1084,7 +1222,8 @@ impl Shared {
                     });
                     Some(batch.encode_batch(live.generation, &[])?)
                 } else {
-                    None
+                    peer.refuse_bound(&request, bound);
+                    return Ok(());
                 }
             }
             Request::View(ClientMessage::Unsubscribe(m), _) => {
@@ -1538,6 +1677,7 @@ impl Live {
                     // A membership or plan change can end an application read
                     // without changing any of its rows.
                     match (&demand.application, &publication) {
+                        (Some(read), Publication::Home(home)) if read.dependencies.contains(home) => {}
                         (Some(read), Publication::Home(home))
                             if peer.uses_home(*home)
                                 && read.current(self, &peer, demand.branch).is_some_and(|p| {
@@ -1584,15 +1724,26 @@ impl Live {
                         }
                         _ => {}
                     }
-                    if let Some(delta) =
-                        demand.release(self, &peer, sub, &mut batch.dictionaries, true)
-                    {
+                    let source_update = matches!(publication,Publication::Home(source)
+                        if demand.application.as_ref().is_some_and(|r|r.dependencies.contains(&source)));
+                    let tables = &mut batch.dictionaries;
+                    let before = (tables.plans.len(),tables.identifiers.len(),tables.labels.len());
+                    if let Some(delta) = demand.release(self, &peer, sub, tables, true) {
+                        // Do not announce writes that changed no visible row.
+                        if source_update && demand.application.as_ref().is_some_and(|r|r.unchanged) {
+                            tables.plans.truncate(before.0);
+                            tables.identifiers.truncate(before.1);
+                            tables.labels.truncate(before.2);
+                            return true;
+                        }
                         batch.deltas.push(SubscriptionDelta {
                             sub_id: sub,
                             request_id: None,
                             positions: demand.positions(self.positions_for(&peer, demand.branch)),
                             delta,
                         });
+                        true
+                    } else if demand.application.as_ref().is_some_and(|r| r.deferred) {
                         true
                     } else {
                         ended.push((sub, demand.request));

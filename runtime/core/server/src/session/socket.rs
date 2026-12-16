@@ -23,7 +23,19 @@ pub(super) async fn alive() -> Response {
     Json(serde_json::json!({"status":"ready"})).into_response()
 }
 
+/// The authority a session from these headers binds, for the session socket
+/// and the description: the server's own, a development origin's, or the
+/// server's own for a page on a listed host origin.
 pub(super) fn authority(state: &HttpState, headers: &HeaderMap) -> Option<String> {
+    admitted(state, headers, true)
+}
+
+/// As `authority`, for a socket no page of a host origin opens.
+pub(super) fn own_authority(state: &HttpState, headers: &HeaderMap) -> Option<String> {
+    admitted(state, headers, false)
+}
+
+fn admitted(state: &HttpState, headers: &HeaderMap, hosts: bool) -> Option<String> {
     let deployment = &state.auth.deployment;
     let expected = deployment
         .config
@@ -43,6 +55,11 @@ pub(super) fn authority(state: &HttpState, headers: &HeaderMap) -> Option<String
         let origin = value.to_str().ok()?;
         if let Some(alias) = state.auth.dev_origins.get(origin) {
             return (local || host == alias.as_str()).then(|| alias.to_string());
+        }
+        // A listed host's page reaches this server at its own authority, so
+        // the exchange binds that authority and not the page's.
+        if hosts && state.auth.host_origins.contains(origin) {
+            return local.then(|| host.to_owned());
         }
         if !local || (origin != format!("http://{host}") && origin != format!("https://{host}")) {
             return None;
@@ -152,9 +169,14 @@ fn authenticate(
     if std::time::Instant::now() >= challenge.expires {
         return Err(invalid());
     }
-    let (lease, welcome) =
+    let (lease, mut welcome) =
         auth.deployment
             .open(&challenge.nonce, authority, open, route.reads_for)?;
+    if lease.presence.is_some()
+        && let Control::Welcome { offers, .. } = &mut welcome
+    {
+        offers.push(commonfabric_core_protocol::presence::FEATURE.into());
+    }
     let verified = lease.verified().ok_or_else(invalid)?;
     let acts_for = verified.acts_for();
     let session = SpaceSession {
@@ -366,7 +388,12 @@ impl Routing {
                 }
                 directory
                     .dispatch(turn, admission, &peer, request, extensions, compiled)
-                    .map_err(|_| Closing::Restart)
+                    .map_err(|error| {
+                        // The session learns only that it ended. The cause
+                        // goes to the operator's log.
+                        eprintln!("Request failed: {error}");
+                        Closing::Restart
+                    })
             })
             .await
             .map_err(|_| Closing::Restart)??;
@@ -474,6 +501,11 @@ fn register(
         state.auth.sessions(),
         lease.token,
     );
+    if lease.presence.is_some() {
+        peer.presence
+            .set(state.auth.sessions().relay()?.clone())
+            .ok()?;
+    }
     {
         let mut peers = state.peers.lock().expect("sessions");
         peers.retain(|_, v| v.strong_count() > 0);
@@ -499,9 +531,17 @@ async fn run(
     let mut seq = 0u64;
     let mut ended = lease.ended.clone();
     let mut waiting = None;
+    let relay = routing.peer.presence.get().cloned();
+    let mut flush = tokio::time::interval(std::time::Duration::from_millis(
+        lease
+            .presence
+            .map_or(1000, |p| p.presence_flush_interval_ms.into()),
+    ));
+    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let exchange = async {
         loop {
             let bytes = tokio::select! {
+                biased;
                 _ = tokio::time::sleep(lease.remaining()) => return Err(End::Session(Closing::Expired)),
                 _ = ended.changed() => return Err(ended.borrow().unwrap_or(Closing::Authority).into()),
                 packet=routing.next_packet()=> {
@@ -525,6 +565,13 @@ async fn run(
                 }
                 msg=incoming.recv()=> {
                     let Some(bytes) = msg else {return Ok(())};
+                    if bytes[5] == commonfabric_core_protocol::presence::PRESENT {
+                        lease.live()?;
+                        if let Some(relay) = &relay {
+                            relay.publish(lease.public_id, &bytes);
+                        }
+                        continue;
+                    }
                     if bytes[5] == 17 {
                         lease.live()?;
                         let Some(Control::Renew{signature})=Control::decode(&bytes) else {return Err(End::Protocol)};
@@ -540,6 +587,16 @@ async fn run(
                         }
                         continue;
                     }
+                }
+                _ = flush.tick(), if relay.is_some() => {
+                    lease.live()?;
+                    if let Some(relay) = &relay {
+                        relay.flush(lease.public_id, |bytes| {
+                            outgoing.capacity() > 0 &&
+                                outgoing.try_send(Packet { number, bytes, closing: false }).is_ok()
+                        });
+                    }
+                    continue;
                 }
             };
             outgoing
@@ -698,7 +755,10 @@ async fn multiplex(
             let Some(kind) = session::kind(&bytes) else {
                 return write(socket, 0, None, end_message(End::Protocol)?).await;
             };
-            if kind > session::FURTHER && kind != commonfabric_core_abi::collaborative::ROOM {
+            if kind > session::FURTHER
+                && kind != commonfabric_core_abi::collaborative::ROOM
+                && kind != commonfabric_core_protocol::presence::PRESENT
+            {
                 continue;
             }
             let invalid = || refuse(Refused::Authentication, vec![]);
@@ -737,6 +797,9 @@ async fn multiplex(
                         return write(socket, 0, None, end_message(End::Protocol)?).await;
                     };
                     if let Some((tx, worker)) = sessions.get(&number) {
+                        if kind == commonfabric_core_protocol::presence::PRESENT && tx.capacity() <= 1 {
+                            continue;
+                        }
                         // Waiting on a full mailbox here would also block the
                         // writer that drains it and every sibling on the socket.
                         if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(bytes) {

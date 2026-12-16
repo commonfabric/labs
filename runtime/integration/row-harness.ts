@@ -37,8 +37,11 @@ async function command(
   confirm = false,
   expected = "committed",
 ) {
-  const child = new Deno.Command(join(target(), "debug/cf"), {
-    args,
+  const cli = join(target(), "debug/cf");
+  const child = new Deno.Command(confirm ? "python3" : cli, {
+    args: confirm
+      ? [join(root, "runtime/core/tests/terminal_input.py"), cli, ...args]
+      : args,
     cwd: root,
     clearEnv: true,
     stdin: confirm ? "piped" : "null",

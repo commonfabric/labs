@@ -77,6 +77,62 @@ pub struct PolicyDetail {
     pub destination: u32,
 }
 
+/// The bounds a `budget` reason can name (CALL-14). The codes are stable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    any(feature = "server", feature = "client"),
+    derive(Serialize, Deserialize),
+    serde(rename_all = "kebab-case")
+)]
+#[repr(u8)]
+pub enum Limit {
+    /// Bytes of one event's arguments and evidence.
+    EventBytes = 0,
+    /// Fuel of one handler run or one read.
+    Fuel = 1,
+    /// Database pages one commit may change.
+    CommitPages = 2,
+    /// Elements of one array value.
+    Elements = 3,
+    /// Bytes of the values one run may hold.
+    ValueBytes = 4,
+    /// Rows one read or handler may load from a relation without an index.
+    Rows = 5,
+    /// Hops of an event that a rule or another space produced (SERVER-27).
+    Hops = 6,
+    CallDepth = 7,
+    ValueDepth = 8,
+}
+
+impl Limit {
+    pub const ALL: [Self; 9] = [
+        Self::EventBytes,
+        Self::Fuel,
+        Self::CommitPages,
+        Self::Elements,
+        Self::ValueBytes,
+        Self::Rows,
+        Self::Hops,
+        Self::CallDepth,
+        Self::ValueDepth,
+    ];
+
+    /// The static identifier used by text presentation surfaces.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::EventBytes => "event-bytes",
+            Self::Fuel => "fuel",
+            Self::CommitPages => "commit-pages",
+            Self::Elements => "elements",
+            Self::ValueBytes => "value-bytes",
+            Self::Rows => "rows",
+            Self::Hops => "hops",
+            Self::CallDepth => "call-depth",
+            Self::ValueDepth => "value-depth",
+        }
+    }
+}
+
 /// Optional observations permitted for the corresponding class.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(
@@ -91,6 +147,11 @@ pub enum Detail {
     Policy(PolicyDetail),
     Row([u8; 32]),
     Field(u32),
+    /// The bound that was reached and its value.
+    Limit {
+        limit: Limit,
+        value: u64,
+    },
 }
 
 /// A class and its independently disclosable detail. A missing or unreadable
@@ -142,6 +203,7 @@ impl Reason {
             Detail::Policy(_) => ReasonClass::Policy,
             Detail::Row(_) => ReasonClass::Guard,
             Detail::Field(_) => ReasonClass::Evidence,
+            Detail::Limit { .. } => ReasonClass::Budget,
         };
         Self {
             class,

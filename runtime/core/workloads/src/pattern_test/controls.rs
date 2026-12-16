@@ -19,6 +19,16 @@ struct Observation {
     style: Option<String>,
 }
 
+/// A component in a template instance. Child indexes follow the static
+/// template tree, so a sibling list changing length cannot shift them.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Toggle {
+    row: commonfabric_core_ir::identity::Id,
+    template: TemplateId,
+    path: Vec<usize>,
+    field: &'static str,
+}
+
 /// One event a person's press on a control sends, with the data the control
 /// gives it, as the browser host would deliver it.
 struct PressEvent<'a> {
@@ -26,7 +36,7 @@ struct PressEvent<'a> {
     data: Map<String, Json>,
     /// A state field the view does not bind, which the component flips and
     /// keeps itself.
-    kept: Option<&'static str>,
+    kept: Option<Toggle>,
 }
 
 struct RenderedControl<'a> {
@@ -57,6 +67,7 @@ struct Tree<'a> {
     projection: &'a client::views::Delivered,
     public: TimedLabel,
     controls: Vec<RenderedControl<'a>>,
+    path: Vec<usize>,
 }
 
 impl<'a> Tree<'a> {
@@ -212,6 +223,7 @@ impl<'a> Tree<'a> {
             projection,
             public,
             controls: vec![],
+            path: vec![],
         };
         tree.visit(row, t, &plan.templates[&t].root)?;
         Ok(tree)
@@ -277,7 +289,9 @@ impl<'a> Tree<'a> {
                 return Ok(content);
             }
             // A control selector is scoped to the selected instance.
-            TemplateNode::Application { .. } | TemplateNode::MemberView { .. } => {
+            TemplateNode::Application { .. }
+            | TemplateNode::MemberView { .. }
+            | TemplateNode::Guest { .. } => {
                 return Ok(String::new());
             }
         };
@@ -315,6 +329,12 @@ impl<'a> Tree<'a> {
                 })
                 .collect()
         };
+        let toggle_key = |field| Toggle {
+            row: row.id,
+            template: t,
+            path: self.path.clone(),
+            field,
+        };
         let presses = match tag_name.as_str() {
             "cf-chip" if flag("interactive")? => {
                 Some(press(&[("cf-click", None), ("click", None)]))
@@ -333,7 +353,7 @@ impl<'a> Tree<'a> {
                 if attr("expanded")?.is_none() {
                     for p in &mut presses {
                         if p.data.contains_key("expanded") {
-                            p.kept = Some("expanded");
+                            p.kept = Some(toggle_key("expanded"));
                         }
                     }
                 }
@@ -368,7 +388,7 @@ impl<'a> Tree<'a> {
                     Ok(PressEvent {
                         binding,
                         data: [("open".to_string(), json!(!flag("open")?))].into(),
-                        kept: attr("open")?.is_none().then_some("open"),
+                        kept: attr("open")?.is_none().then(|| toggle_key("open")),
                     })
                 })
                 .transpose()?
@@ -396,9 +416,9 @@ impl<'a> Tree<'a> {
             "cf-collapsible" | "cf-chip" | "cf-list-item"
         ) {
             let mut content = String::new();
-            for child in children {
+            for (slot_index, child) in children.iter().enumerate() {
                 let before = self.controls.len();
-                let text = self.visit(row, t, child)?;
+                let text = self.visit_child(row, t, slot_index, child)?;
                 content.push_str(&text);
                 let slot = self.slot(row, t, child)?;
                 if slot.is_none() {
@@ -429,7 +449,7 @@ impl<'a> Tree<'a> {
                         presses.push(PressEvent {
                             binding: toggle.binding,
                             data: toggle.data.clone(),
-                            kept: toggle.kept,
+                            kept: toggle.kept.clone(),
                         });
                     }
                     trigger.presses = Some(presses);
@@ -492,6 +512,20 @@ impl<'a> Tree<'a> {
             None => None,
         })
     }
+
+    fn visit_child(
+        &mut self,
+        row: &'a OutputRow,
+        t: TemplateId,
+        slot: usize,
+        node: &'a TemplateNode,
+    ) -> Result<String> {
+        self.path.push(slot);
+        let result = self.visit(row, t, node);
+        self.path.pop();
+        result
+    }
+
     fn children(
         &mut self,
         row: &'a OutputRow,
@@ -499,8 +533,8 @@ impl<'a> Tree<'a> {
         children: &'a [TemplateNode],
     ) -> Result<String> {
         let mut result = String::new();
-        for child in children {
-            result.push_str(&self.visit(row, t, child)?);
+        for (slot_index, child) in children.iter().enumerate() {
+            result.push_str(&self.visit_child(row, t, slot_index, child)?);
         }
         Ok(result)
     }
@@ -598,9 +632,6 @@ impl Runner<'_> {
             .iter()
             .filter(|c| c.matches(&target.role, &target.name));
         let hit = found.next();
-        let position = hit
-            .and_then(|hit| tree.controls.iter().position(|c| std::ptr::eq(c, hit)))
-            .unwrap_or(usize::MAX);
         if hit.is_none() && matches!(action, Activation::Lacks) {
             return Ok(None);
         }
@@ -666,27 +697,32 @@ impl Runner<'_> {
                 };
                 let mut args = PlanTable::new();
                 for (&id, argument) in &press.binding.arguments {
-                    let datum = match argument {
-                        EventArgument::Column { field } => {
-                            row.field(*field).map_err(debug)?.clone()
-                        }
-                        EventArgument::Constant { value } => tree.constant(*value)?,
-                        EventArgument::Payload { name } => {
-                            let name = text(name);
-                            let kept = press.kept.filter(|kept| *kept == name).map(|kept| {
-                                let key = (actor, index, position, kept.to_string());
-                                let next = !self.toggled.get(&key).copied().unwrap_or(false);
-                                self.toggled.insert(key, next);
-                                json!(next)
-                            });
-                            let v = kept
-                                .as_ref()
-                                .or_else(|| press.data.get(&name))
-                                .ok_or_else(|| format!("missing field {name}"))?;
-                            value::datum(&plan, fields[&id].ty, v, &tree.public)?
-                        }
-                        _ => return Err("unresolved event argument".into()),
-                    };
+                    let datum =
+                        match argument {
+                            EventArgument::Column { field } => {
+                                row.field(*field).map_err(debug)?.clone()
+                            }
+                            EventArgument::Constant { value } => tree.constant(*value)?,
+                            EventArgument::Payload { name } => {
+                                let name = text(name);
+                                let kept =
+                                    press.kept.as_ref().filter(|kept| kept.field == name).map(
+                                        |kept| {
+                                            let key = (actor, index, kept.clone());
+                                            let next =
+                                                !self.toggled.get(&key).copied().unwrap_or(false);
+                                            self.toggled.insert(key, next);
+                                            json!(next)
+                                        },
+                                    );
+                                let v = kept
+                                    .as_ref()
+                                    .or_else(|| press.data.get(&name))
+                                    .ok_or_else(|| format!("missing field {name}"))?;
+                                value::datum(&plan, fields[&id].ty, v, &tree.public)?
+                            }
+                            _ => return Err("unresolved event argument".into()),
+                        };
                     args.insert(id.0, datum);
                 }
                 gestures.push((

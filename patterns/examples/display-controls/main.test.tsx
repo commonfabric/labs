@@ -63,5 +63,30 @@ export const collapsible = test("opens and closes a collapsible", (t) => {
     ada.sees(controls.open, true),
     ada.presses(button("More")),
     ada.sees(controls.open, false),
+    ada.presses(button("Fixed")),
+    ada.sees(controls.taps, 1),
+    ada.sees(controls.extra, false),
   ];
 });
+
+/** A press toggles both the list item and its enclosing collapsible. */
+export const moving =
+  test("keeps both toggles with their row when a sibling leaves", (t) => {
+    const ada = t.owner("Ada");
+    const controls = DisplayControls({
+      rows: [{ label: "A" }, { label: "B" }, { label: "C" }],
+    });
+    return [
+      ada.presses(button("B")),
+      ada.sees(controls.notes, true),
+      ada.sees(controls.extra, true),
+      ada.presses(button("Remove first")),
+      ada.lacks(button("A")),
+      ada.presses(button("B")),
+      ada.sees(controls.notes, false),
+      ada.sees(controls.extra, false),
+      ada.presses(button("C")),
+      ada.sees(controls.notes, true),
+      ada.sees(controls.extra, true),
+    ];
+  });

@@ -59,6 +59,39 @@ pub fn top(
         return Err(Refusal::InvalidInput);
     }
     let classes = classes.iter().copied().collect::<BTreeSet<_>>();
+    let score = |key: &[u8]| -> Result<Group, Refusal> {
+        let mut group = Group {
+            key: key.to_vec(),
+            value: 0,
+            count: 0,
+            parts: vec![],
+        };
+        let mut total = 0i128;
+        for &c in &classes {
+            for part in snapshot
+                .partials(target, key, c)
+                .map_err(|_| Refusal::Missing)?
+            {
+                group.count = group.count.checked_add(part.count).ok_or(Refusal::Limit)?;
+                total += i128::from(part.value);
+                group.parts.push(part);
+            }
+        }
+        group.value = total.try_into().map_err(|_| Refusal::InvalidInput)?;
+        Ok(group)
+    };
+    let approved = classes.iter().copied().collect::<Vec<_>>();
+    let combined = |build| -> Result<Option<Vec<Group>>, Refusal> {
+        snapshot
+            .combined_groups(target, &approved, limit, build)
+            .map_err(|_| Refusal::Missing)?
+            .map(|keys| keys.into_iter().map(|key| score(&key)).collect())
+            .transpose()
+    };
+    if let Some(rows) = combined(false)? {
+        return Ok(rows);
+    }
+    let mut budget = limit.saturating_mul(8);
     let mut seen = BTreeSet::new();
     let mut best = BTreeMap::new();
     let mut streams = Vec::new();
@@ -71,6 +104,10 @@ pub fn top(
         ));
     }
     loop {
+        if budget == 0 {
+            return combined(true)?.ok_or(Refusal::Missing);
+        }
+        budget -= 1;
         let mut bound = 0i128;
         let mut tie = None;
         let mut any = false;
@@ -87,24 +124,7 @@ pub fn top(
                 tie = Some(tie.map_or_else(|| key.clone(), |old: Vec<u8>| old.max(key.clone())));
             }
             if seen.insert(key.clone()) {
-                let mut group = Group {
-                    key: key.clone(),
-                    value: 0,
-                    count: 0,
-                    parts: vec![],
-                };
-                let mut total = 0i128;
-                for &c in &classes {
-                    for part in snapshot
-                        .partials(target, key, c)
-                        .map_err(|_| Refusal::Missing)?
-                    {
-                        group.count = group.count.checked_add(part.count).ok_or(Refusal::Limit)?;
-                        total += i128::from(part.value);
-                        group.parts.push(part);
-                    }
-                }
-                group.value = total.try_into().map_err(|_| Refusal::InvalidInput)?;
+                let group = score(key)?;
                 best.insert((Reverse(group.value), key.clone()), group);
                 if best.len() > limit {
                     best.pop_last();

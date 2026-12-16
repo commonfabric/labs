@@ -9,8 +9,11 @@ mod probe;
 mod read_gate;
 mod release;
 pub use release::ReleaseMigration;
+pub mod groups;
 mod retention;
 mod rows;
+pub(crate) mod sender;
+pub use sender::SenderLimits;
 mod source;
 mod source_event;
 
@@ -57,7 +60,8 @@ pub use source_event::SourceInstall;
 
 const WAL_HEADER: u64 = 32;
 const WAL_FRAME_HEADER: u64 = 24;
-const WAL_BATCH_FRAMES: i32 = 512;
+/// The WAL frames one write transaction may add before it is rolled back.
+pub const WAL_BATCH_FRAMES: i32 = 512;
 // Plans can name a source bundle and a debug section.
 const FORMAT: &[u8] = b"6";
 
@@ -704,16 +708,19 @@ impl Store {
 
     /// Checks the stored field shapes independently of plan-local type numbering.
     pub fn check_layout(&self, plan: &ExecutablePlan) -> Result<()> {
+        self.check_layout_with_retired(plan, &[])
+    }
+
+    /// A release can leave retired tables in storage until maintenance.
+    /// Every active relation still needs its exact layout.
+    pub fn check_layout_with_retired(&self, plan: &ExecutablePlan, retired: &[u32]) -> Result<()> {
         let lineage = plan.header.lineage;
         let schemas = Schema::derive(plan).map_err(Error::Format)?;
-        if self
-            .catalog
-            .schemas
-            .keys()
-            .filter(|key| key.lineage == lineage)
-            .count()
-            != schemas.len()
-        {
+        if self.catalog.schemas.keys().any(|key| {
+            key.lineage == lineage
+                && !schemas.contains_key(&key.relation)
+                && !retired.contains(&key.relation.0)
+        }) {
             return Err(Error::Format("Installed relation set differs"));
         }
         for (relation, mut schema) in schemas {
@@ -748,16 +755,16 @@ impl Store {
     pub fn install_plan_with_visibility(
         &mut self,
         plan: &ExecutablePlan,
-        visibility: impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+        mut visibility: impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
     ) -> Result<()> {
-        self.install(&[SourcePlan::plain(plan)], None, visibility)
+        self.install(&[SourcePlan::plain(plan)], None, Some(&mut visibility))
     }
 
     fn install(
         &mut self,
         plans: &[SourcePlan<'_>],
         source: Option<(&SourceBundleRecord, Option<&SourceFiles>)>,
-        mut visibility: impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+        visibility: Option<&mut Visibility<'_>>,
     ) -> Result<()> {
         let source = source
             .map(|(record, files)| record.validate(plans, files))
@@ -768,7 +775,7 @@ impl Store {
                     return Err(Error::Format("Cannot save a followed lineage"));
                 }
             }
-            writer.install(&[], plans, source.as_ref(), None, false, &mut visibility)
+            writer.install(&[], plans, source.as_ref(), None, false, visibility)
         })
     }
 
@@ -954,6 +961,7 @@ impl Store {
         self.db.request_work(|| {
             let tx = Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred)?;
             let result = query(&Snapshot {
+                combined: None,
                 observe: None,
                 db: &self.db,
                 catalog: &self.catalog,
@@ -1027,8 +1035,11 @@ impl Store {
             self.reset_wal()?;
         }
         probe::take_wal_frames();
+        let combined = &self.readers.combined;
+        combined.begin(&self.db);
         let result =
             bounded_transaction(&self.db, self.page_size, frames, |db| f(db, &self.catalog));
+        combined.finish(&self.db);
         if probe::take_wal_frames() >= checkpoint {
             self.checkpointer
                 .as_mut()
@@ -1078,6 +1089,8 @@ fn current_metadata(db: &Database) -> Result<bool> {
     let ready = db.query(
         "SELECT v FROM meta WHERE k='format'
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
+         AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
+         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
@@ -1125,6 +1138,8 @@ pub struct Writer<'a> {
     pub(crate) enqueued_internal: RefCell<BTreeSet<u64>>,
 }
 
+type Visibility<'a> = dyn FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId> + 'a;
+
 impl Writer<'_> {
     /// Adds storage for a verified linked plan on first instantiation. A linked
     /// declaration cannot migrate an existing relation or become the lineage root.
@@ -1171,7 +1186,7 @@ impl Writer<'_> {
             None,
             migration,
             false,
-            &mut source::existing_visibility,
+            None,
         )
     }
 
@@ -1183,7 +1198,7 @@ impl Writer<'_> {
         source: Option<&source::CheckedBundle<'_>>,
         migration: Option<&ReleaseMigration>,
         retirement: bool,
-        visibility: &mut impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+        mut visibility: Option<&mut Visibility<'_>>,
     ) -> Result<()> {
         self.write_op(|db| {
             let mut catalog = self.catalog.clone();
@@ -1200,7 +1215,42 @@ impl Writer<'_> {
                 }
             }
             for item in plans {
-                let hash = catalog.install(db, item.plan, retirement, visibility)?;
+                // The class dictionary and the new index are published by the
+                // same transaction, including on source-event replay.
+                let invalid = |_| Error::Format("Invalid index visibility label");
+                let labels = OnceCell::new();
+                let mut tx = None;
+                let hash = catalog.install(db, item.plan, retirement, &mut |key, index, row| {
+                    if let Some(custom) = visibility.as_mut() {
+                        return custom(key, index, row);
+                    }
+                    let def = &item.plan.relations[&key.relation];
+                    let public = commonfabric_core_kernel::FactoredLabel::default();
+                    if row
+                        .index_label(def, index, |id| (id == 0).then_some(&public))
+                        .is_some()
+                    {
+                        return Ok(0);
+                    }
+                    let base =
+                        labels.get_or_init(|| crate::labels::LabelStore::load_db(&db.read_only()));
+                    let base = base
+                        .as_ref()
+                        .map_err(|_| Error::Format("Cannot load label dictionary"))?;
+                    let shape = row
+                        .index_label(def, index, |id| base.class_shape(id))
+                        .ok_or(Error::Format("Unknown index label class"))?;
+                    if let Some(id) = base.find_class(&shape) {
+                        return Ok(id);
+                    }
+                    if tx.is_none() {
+                        tx = Some(base.batch_writer(self).map_err(invalid)?);
+                    }
+                    tx.as_mut()
+                        .unwrap()
+                        .intern_class_shape(&shape)
+                        .map_err(invalid)
+                })?;
                 // Recovery checks the live declarations even when historical
                 // versions remain addressable by their executable hash.
                 db.execute(
@@ -1255,9 +1305,17 @@ impl Writer<'_> {
 
 /// A connection that can hold a stable read snapshot for one request.
 pub struct Reader {
+    reader_id: u64,
+    pinned: Option<(u64, u64)>,
     db: Database,
     catalog: Option<(i64, Catalog)>,
     gate: Arc<ReadGate>,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.gate.combined.release(self.reader_id);
+    }
 }
 
 impl Reader {
@@ -1271,14 +1329,59 @@ impl Reader {
                 Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
             },
             catalog: None,
+            reader_id: gate.combined.reader(),
+            pinned: None,
             gate,
         })
     }
 
+    /// Shares a single read transaction and expiry time across a request's
+    /// projections. The callback can borrow the reader for each lookup.
+    pub fn with_snapshot<T>(reader: &RefCell<Self>, time: u64, f: impl FnOnce() -> T) -> Result<T> {
+        if reader.borrow().pinned.is_some() {
+            return Ok(f());
+        }
+        let gate = reader.borrow().gate.clone();
+        let _request = gate.enter()?;
+        reader.borrow().db.batch("BEGIN DEFERRED")?;
+        reader.borrow_mut().pinned = Some((time, gate.combined.epoch()));
+        struct Pin<'a>(&'a RefCell<Reader>);
+        impl Drop for Pin<'_> {
+            fn drop(&mut self) {
+                let mut reader = self.0.borrow_mut();
+                reader.pinned = None;
+                if !reader.db.db.is_autocommit() {
+                    let _ = reader.db.batch("ROLLBACK");
+                }
+            }
+        }
+        let _pin = Pin(reader);
+        let result = f();
+        reader.borrow().db.batch("ROLLBACK")?;
+        Ok(result)
+    }
+
+    /// The time used for expiry throughout the current request.
+    pub fn snapshot_time(&self) -> Option<u64> {
+        self.pinned.map(|(time, _)| time)
+    }
+
     /// Runs one request inside a read transaction.
     pub fn read<T>(&mut self, f: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
-        let _request = self.gate.enter()?;
-        let tx = Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred)?;
+        let _request = self
+            .pinned
+            .is_none()
+            .then(|| self.gate.enter())
+            .transpose()?;
+        let tx = self
+            .pinned
+            .is_none()
+            .then(|| Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred))
+            .transpose()?;
+        let epoch = self
+            .pinned
+            .map_or_else(|| self.gate.combined.epoch(), |(_, e)| e);
+        let combined = Some((&self.gate.combined, epoch, self.reader_id));
         let versions = self
             .db
             .query("PRAGMA schema_version", [], |row| row.get(0))?;
@@ -1294,11 +1397,14 @@ impl Reader {
         }
         let (_, catalog) = self.catalog.as_ref().expect("loaded snapshot catalog");
         let result = f(&Snapshot {
+            combined,
             observe: None,
             db: &self.db,
             catalog,
         });
-        tx.rollback()?;
+        if let Some(tx) = tx {
+            tx.rollback()?;
+        }
         result
     }
 
@@ -1319,12 +1425,36 @@ impl Reader {
 
 /// The catalog and rows visible inside one read transaction.
 pub struct Snapshot<'a> {
+    combined: Option<(&'a aggregate::Combined, u64, u64)>,
     observe: Option<&'a (dyn Fn(ScanBatch<'_>) + Sync)>,
     db: &'a Database,
     catalog: &'a Catalog,
 }
 
 impl Snapshot<'_> {
+    /// A local write without a sequencer entry can also invalidate a view.
+    /// Never reuse an order across a racing commit at the same log position.
+    pub fn stable_epoch(&self) -> Option<u64> {
+        let (cache, epoch, _) = self.combined?;
+        (epoch % 2 == 0 && cache.epoch() == epoch).then_some(epoch)
+    }
+
+    /// Accounts for one demand-built ordering, independently of decoded rows.
+    pub fn record_combined_build(&self) {
+        self.db.record_build();
+    }
+
+    /// The physical indexes whose classes an event must supply.
+    pub fn indexes(&self, key: RelationKey) -> Result<Vec<Index>> {
+        Ok(self
+            .catalog
+            .schema(key)?
+            .indexes
+            .keys()
+            .map(|name| index_id(name))
+            .collect())
+    }
+
     pub(crate) fn db(&self) -> &Database {
         self.db
     }
@@ -1455,6 +1585,10 @@ fn migrate(
                 db.batch(&format!("ALTER TABLE {table} ADD COLUMN k_{field} BLOB"))?;
             }
         }
+        if schema.has_lookup() && previous.fields.len() != schema.fields.len() {
+            db.batch(&format!("DROP INDEX {table}_admission"))?;
+            db.batch(&schema.admission_index(table))?;
+        }
         return Ok(());
     }
     let staged = format!("{table}_migration");
@@ -1491,6 +1625,7 @@ fn migrate(
         });
         files::change(db, None, Some(&row))?;
         rows::upsert(db, catalog, table, &staged, schema, &row)?;
+        sender::refresh(db, key, schema, &row)?;
         for hash in hashes {
             release_blob(db, &hash)?;
         }
@@ -1513,6 +1648,29 @@ fn to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
 }
 
 impl Writer<'_> {
+    /// Reserve the same ordinal across interrupted directory backfills.
+    /// Installed roots occupy the low half of the index namespace.
+    pub fn directory_text_ordinal(&self, definition: &[u8]) -> Result<u32> {
+        self.write_op(|db| {
+            db.batch(
+                "CREATE TABLE IF NOT EXISTS directory_text_sites (
+                idx INTEGER PRIMARY KEY, definition BLOB NOT NULL UNIQUE)",
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO directory_text_sites
+                SELECT coalesce(max(idx)+1,2147483648), ? FROM directory_text_sites",
+                [definition],
+            )?;
+            db.query(
+                "SELECT idx FROM directory_text_sites WHERE definition=?",
+                [definition],
+                |r| r.get(0),
+            )?
+            .pop()
+            .ok_or(Error::Format("Missing directory text site"))
+        })
+    }
+
     /// A removed site must rebuild when its executable returns, even if
     /// the installation assigns the same ordinal.
     pub fn retire_text_sites(&self, count: u32) -> Result<()> {
@@ -1525,14 +1683,16 @@ impl Writer<'_> {
                 )?
                 .is_empty()
             {
-                db.execute("DELETE FROM text_sites WHERE idx>=?", [count])?;
+                db.execute(
+                    "DELETE FROM text_sites WHERE idx>=? AND idx<2147483648",
+                    [count],
+                )?;
             }
             Ok(())
         })
     }
 
-    /// Retires a published site for bounded member drainage without dropping
-    /// its FTS table in a single transaction.
+    /// Makes a site unavailable before its bounded teardown starts.
     pub fn unpublish_text_site(&self, index: crate::search::Index) -> Result<()> {
         self.write_op(|db| {
             if !db
@@ -1559,7 +1719,7 @@ impl Writer<'_> {
         })
     }
 
-    /// Clears stale class mappings once every member of a site has been removed.
+    /// Clears stale class mappings during teardown.
     pub fn clear_text_classes(&self, index: crate::search::Index) -> Result<()> {
         self.write_op(|db| {
             if !db
@@ -1591,7 +1751,9 @@ impl Writer<'_> {
                 [index.id],
                 |r| r.get::<_, Vec<u8>>(0),
             )?;
-            if existing.first().is_some_and(|d| d == definition) {
+            if existing.first().is_some_and(|d| d == definition)
+                && db.query("SELECT ready FROM search_formats WHERE idx=?", [index.id], |r| r.get::<_, bool>(0))? == [true]
+            {
                 return Ok(true);
             }
             db.execute("DELETE FROM text_sites WHERE idx=?", [index.id])?;
@@ -1636,12 +1798,125 @@ impl Writer<'_> {
 }
 
 impl Snapshot<'_> {
+    /// Finds interrupted builds and retirements even when the current plan
+    /// no longer uses those directory ordinals.
+    pub fn unfinished_directory_text_sites(&self, lineage: &[u8; 32]) -> Result<Vec<u32>> {
+        if self.db.query(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('directory_text_sites','search_formats')",
+            [],
+            |r| r.get::<_, usize>(0),
+        )? != [2] {
+            return Ok(Vec::new());
+        }
+        self.db.query(
+            "SELECT idx FROM search_formats JOIN directory_text_sites USING(idx)
+             WHERE ready=0 AND substr(definition,1,32)=?",
+            [lineage],
+            |r| r.get(0),
+        )
+    }
+
+    /// A partial build or the same plan's pre-lineage publication can
+    /// be torn down in batches before publishing its replacement.
+    pub fn can_reset_text_site(&self, id: u32, definition: &[u8]) -> Result<bool> {
+        Ok(!self
+            .db
+            .query(
+                "SELECT 1 FROM search_formats LEFT JOIN text_sites USING(idx)
+             WHERE idx=? AND (ready=0 OR definition=?)",
+                params![id, definition.get(32..)],
+                |_| Ok(()),
+            )?
+            .is_empty())
+    }
+
+    /// Includes installed roots so a directory write retires any root
+    /// publication that did not participate in the write.
+    pub fn published_text_sites(
+        &self,
+        lineage: &[u8; 32],
+    ) -> Result<std::collections::BTreeMap<Vec<u8>, u32>> {
+        if self
+            .db
+            .query(
+                "SELECT 1 FROM sqlite_schema WHERE name='text_sites'",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            return Ok(Default::default());
+        }
+        Ok(self
+            .db
+            .query(
+                "SELECT definition,idx FROM text_sites JOIN search_formats USING(idx)
+                 WHERE ready=1 AND substr(definition,1,32)=?",
+                [lineage],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .into_iter()
+            .collect())
+    }
+
+    /// Resolves a published site inside the same snapshot as its postings.
+    pub fn text_site(&self, definition: &[u8]) -> Result<Option<u32>> {
+        if self
+            .db
+            .query(
+                "SELECT 1 FROM sqlite_schema WHERE name='text_sites'",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .db
+            .query(
+                "SELECT idx FROM text_sites JOIN search_formats USING(idx)
+                 WHERE ready=1 AND definition=?",
+                [definition],
+                |r| r.get(0),
+            )?
+            .pop())
+    }
+
+    /// Gives a full-projection check its independent input order for SEARCH-46.
+    /// The check reads no postings, scores, or term statistics.
+    pub fn text_numbers(
+        &self,
+        index: crate::search::Index,
+        owner: &[u8; 32],
+    ) -> Result<std::collections::BTreeMap<[u8; 32], u64>> {
+        Ok(self
+            .db
+            .query(
+                "SELECT r.id,r.n FROM search_members m JOIN search_rows r ON m.n=r.n
+             JOIN search_parts p ON m.part=p.part WHERE m.idx=? AND p.vals=?",
+                params![index.id, owner],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .into_iter()
+            .collect())
+    }
+
     /// Classes of the nonempty parts in this snapshot.
     pub fn text_classes(&self, index: crate::search::Index) -> Result<Vec<(u32, Vec<u32>)>> {
+        self.text_classes_for(index, &[])
+    }
+
+    /// Restricts contribution classes to the requested collection owner.
+    pub fn text_classes_for(
+        &self,
+        index: crate::search::Index,
+        equality: &[u8],
+    ) -> Result<Vec<(u32, Vec<u32>)>> {
         let parts = self.db.query(
             "SELECT DISTINCT c.n,c.components FROM search_parts p
-             JOIN text_classes c ON p.conf=c.n AND p.idx=c.idx WHERE p.idx=?",
-            [index.id],
+             JOIN text_classes c ON p.conf=c.n AND p.idx=c.idx WHERE p.idx=? AND p.vals=?",
+            params![index.id, equality],
             |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
         )?;
         parts

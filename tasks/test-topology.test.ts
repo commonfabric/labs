@@ -50,6 +50,30 @@ describe("the test topology", () => {
     expect(ids.length).toBe(new Set(ids).size);
   });
 
+  it("keeps frozen Cell suites and gates out of the lanes", () => {
+    const retired = [
+      "runner-unit",
+      "generated-patterns",
+      "deployed-topology",
+      "pattern-compat",
+      "pattern-vintage",
+      "check-cause-assignments",
+      "check-baselines-append-only",
+      "check-pattern-tiers",
+      "check-local-program",
+      "check-cfc-types",
+      "check-commonfabric-types",
+      "check-withheld-globals",
+    ];
+    const names = [
+      ...suites.map((suite) => suite.id),
+      ...suiteNamed("repo-gates").units,
+      ...suiteNamed("repo-history-gates").units,
+    ];
+    expect(names.filter((name) => retired.includes(name.split(" ")[0]!)))
+      .toEqual([]);
+  });
+
   it("names a task every manifest it runs in defines", async () => {
     // `deno fmt` and `deno lint` are subcommands rather than tasks of this
     // repository, and a command asking for one as a task prints the list
@@ -193,17 +217,8 @@ describe("the test topology", () => {
       { test: { k: "format", s: "repo", n: "deno-fmt" } },
       { test: { k: "gate", s: "repo", n: "check-deno-pins" } },
       { test: { k: "gate", s: "repo", n: "check-test-aliases" } },
-      {
-        test: {
-          k: "gate",
-          s: "repo",
-          n: "pattern-compat system/fabrichat/room.tsx",
-        },
-      },
-      // The vintage gate's wrapper record. Its per-fixture records are
-      // named after fixtures in the tree, which `test-topology/gates.test.ts`
-      // checks against the tree itself.
-      { test: { k: "gate", s: "repo", n: "pattern-vintage" } },
+      { test: { k: "gate", s: "repo", n: "check-host-boundary" } },
+      { test: { k: "gate", s: "repo", n: "check-ruling-markers" } },
       { test: { k: "typecheck", s: "memory", n: "deno-check" } },
     ];
     for (const record of records) {

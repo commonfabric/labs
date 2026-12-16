@@ -52,7 +52,7 @@ fn replacement_map(value: &Value) -> Result<ReplacementMap> {
     })
 }
 
-fn disclosure(source: Option<&Source>, settings: Settings) -> String {
+pub(crate) fn disclosure(source: Option<&Source>, settings: Settings) -> String {
     let subject = match source {
         Some(s) => format!("Source {} · lineage {} · publisher {}",s.address,hex::encode(s.lineage),s.publisher),
         None => "Standing follow. Every pattern a member brings in by reference with a readable publication will follow its home publisher's later releases.".into(),

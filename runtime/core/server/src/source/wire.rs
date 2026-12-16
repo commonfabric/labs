@@ -37,8 +37,9 @@ pub(crate) fn fetched(Fetched { record, history }: Fetched) -> Result<SourceResu
                 .into_iter()
                 .map(|(path, text)| {
                     Ok((
-                        path,
-                        String::from_utf8(text).map_err(|_| SaveError::InvalidSource)?,
+                        path.clone(),
+                        commonfabric_core_ir::bundle::source_text(&path, &text)
+                            .map_err(|_| SaveError::InvalidSource)?,
                     ))
                 })
                 .collect::<Result<_, SaveError>>()?,

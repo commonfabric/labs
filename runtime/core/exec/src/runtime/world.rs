@@ -90,19 +90,29 @@ mod tracked {
         }
     }
 
+    #[derive(Default)]
+    struct PositionChanges {
+        table: Rc<()>,
+        rows: std::collections::BTreeSet<RowKey>,
+    }
+
     /// Keeps derived indexes local to the exact table they describe. A new
     /// snapshot starts cold. Untracked bulk edits discard all derived state.
     pub struct SnapshotTable<V> {
-        data: RowTable<V>,
+        data: Rc<RowTable<V>>,
+        pub(crate) keyed: RefCell<crate::runtime::keyed::Indexes>,
         pub(crate) cache: RefCell<LookupCache>,
+        positions: RefCell<PlanTable<RelationId, PositionChanges>>,
         orders: RefCell<PlanTable<RelationId, Rc<()>>>,
     }
 
     impl<V> From<RowTable<V>> for SnapshotTable<V> {
         fn from(data: RowTable<V>) -> Self {
             Self {
-                data,
+                data: Rc::new(data),
+                keyed: Default::default(),
                 cache: Default::default(),
+                positions: Default::default(),
                 orders: Default::default(),
             }
         }
@@ -116,7 +126,10 @@ mod tracked {
 
     impl<V: Clone> Clone for SnapshotTable<V> {
         fn clone(&self) -> Self {
-            self.data.clone().into()
+            Self {
+                data: self.data.clone(),
+                ..Default::default()
+            }
         }
     }
 
@@ -139,11 +152,13 @@ mod tracked {
         }
     }
 
-    impl<V> DerefMut for SnapshotTable<V> {
+    impl<V: Clone> DerefMut for SnapshotTable<V> {
         fn deref_mut(&mut self) -> &mut Self::Target {
             self.cache.take();
+            self.positions.take();
             self.orders.take();
-            &mut self.data
+            self.keyed.take();
+            Rc::make_mut(&mut self.data)
         }
     }
 
@@ -155,7 +170,7 @@ mod tracked {
         }
     }
 
-    impl<V> Extend<(RowKey, V)> for SnapshotTable<V> {
+    impl<V: Clone> Extend<(RowKey, V)> for SnapshotTable<V> {
         fn extend<I: IntoIterator<Item = (RowKey, V)>>(&mut self, rows: I) {
             for (key, value) in rows {
                 self.insert(key, value);
@@ -163,7 +178,7 @@ mod tracked {
         }
     }
 
-    impl<V> SnapshotTable<V> {
+    impl<V: Clone> SnapshotTable<V> {
         /// Identifies the ordering for a relation even across table replacement.
         pub(crate) fn order_version(&self, relation: RelationId) -> Rc<()> {
             self.orders
@@ -173,25 +188,40 @@ mod tracked {
                 .clone()
         }
 
+        /// One set of pending moves feeds all equality indexes on a relation.
+        /// The table token changes on replacement or an untracked bulk edit.
+        pub(crate) fn take_positions(
+            &self,
+            relation: RelationId,
+        ) -> (Rc<()>, std::collections::BTreeSet<RowKey>) {
+            let mut changes = self.positions.borrow_mut();
+            let change = changes.entry(relation).or_default();
+            (change.table.clone(), std::mem::take(&mut change.rows))
+        }
+
         fn changed(&mut self, key: &RowKey) {
+            if let Some(change) = self.positions.get_mut().get_mut(&key.relation) {
+                change.rows.insert(key.clone());
+            }
             self.orders.get_mut().remove(&key.relation);
+            self.keyed.get_mut().changed(key);
             self.cache.get_mut().changed(key);
         }
 
         pub fn insert(&mut self, key: RowKey, value: V) -> Option<V> {
             self.changed(&key);
-            self.data.insert(key, value)
+            Rc::make_mut(&mut self.data).insert(key, value)
         }
 
         pub fn remove(&mut self, key: &RowKey) -> Option<V> {
-            let old = self.data.remove(key)?;
+            let old = Rc::make_mut(&mut self.data).remove(key)?;
             self.changed(key);
             Some(old)
         }
 
         pub fn get_mut(&mut self, key: &RowKey) -> Option<&mut V> {
             self.changed(key);
-            self.data.get_mut(key)
+            Rc::make_mut(&mut self.data).get_mut(key)
         }
     }
 }
@@ -293,6 +323,8 @@ impl ReferenceRead {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    /// Other tabs' values in the client image, keyed by the host's entry number.
+    pub presence: PlanTable<FieldUse, PlanTable<u64, (Text, Datum)>>,
     /// Foreign instance projections authenticated for a single reader.
     pub instance_members: PlanTable<Id, (Text, super::MemberSnapshot)>,
     /// Instance handles resolved by the host in this viewer's snapshot.
@@ -345,6 +377,9 @@ pub struct World {
     pub existence_ceilings: PlanTable<RelationId, TimedLabel>,
     /// Stored occurrence order where it differs from row-identifier order.
     pub row_order: SnapshotTable<(u64, TimedLabel)>,
+    /// The first free position of a relation whose stored rows are not in
+    /// `rows`. An event can append to such a relation and read nothing of it.
+    pub append_positions: PlanTable<RelationId, u64>,
     /// Order positions named by authenticated query cursors.
     /// The cursor value's label covers the saved order, including upstream keys.
     pub cursors: PlanTable<Bytes, QueryCursor>,
@@ -642,13 +677,21 @@ impl World {
         keys
     }
 
+    /// Whether every omitted prefix can stay omitted for this entire batch.
+    pub fn append_fits(&self, changes: &[Staged]) -> bool {
+        self.append_positions.iter().all(|(&relation,&start)| {
+            let count = changes.iter().filter(|entry| matches!(&entry.change, Change::Create(key,_) if key.relation == relation)).count();
+            count==0 || (start!=u64::MAX && start.checked_add(count.saturating_sub(1) as u64).is_some())
+        })
+    }
+
     /// Returns the first free position after the stored order if every row
     /// has a position and all the new occurrences fit. An unpositioned row
     /// sorts after every explicit position, so it needs a dense assignment.
     fn append_start(&self, relation: RelationId, count: usize) -> Option<u64> {
         let start = RowKey::start(relation);
         let mut order = self.row_order.range(start.clone()..);
-        let mut next = 0;
+        let mut next = self.append_positions.get(&relation).copied().unwrap_or(0);
         for (key, _) in self.rows.range(start..) {
             if key.relation != relation {
                 break;

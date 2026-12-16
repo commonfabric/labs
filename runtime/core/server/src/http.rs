@@ -20,7 +20,8 @@ use axum::{
         ConnectInfo, Path, Request, State, WebSocketUpgrade as RawUpgrade,
         ws::{Message, WebSocket as RawSocket},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
     serve::Listener,
@@ -506,8 +507,11 @@ impl PlanAssets {
             })
             .collect::<HostResult<Vec<_>>>()?;
         commonfabric_core_exec::space_instance::following::retain_imports(store, imports)?;
-        for (_, asset) in self.installed_plans() {
-            store.install_plan(asset.installed.verified().executable())?;
+        for (hash, asset) in self.installed_plans() {
+            let plan = asset.installed.verified().executable();
+            if store.active_plan(plan.header.lineage)? != Some(*hash) {
+                store.install_plan(plan)?;
+            }
         }
         Ok(())
     }
@@ -845,6 +849,7 @@ async fn description(State(state): State<Arc<HttpState>>, headers: HeaderMap) ->
     };
     let deployment = &state.auth.deployment;
     let snapshot = crate::lifecycle::Deployment {
+        system_patterns: deployment.system_patterns,
         key: deployment.key.clone(),
         sessions: deployment.sessions.clone(),
         config: crate::lifecycle::SessionConfig {
@@ -896,10 +901,93 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
         },
     )
         .into_response();
+    // The embedding document controls where a guest can navigate its own
+    // frame. Inline srcdoc guests need no URL on the frame source list.
+    if asset.media.starts_with("text/html") {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            "frame-src 'none'".parse().unwrap(),
+        );
+    }
     if gzip {
         response
             .headers_mut()
             .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+    }
+    response
+}
+
+/// The methods of a route that a page on a listed host origin uses from its
+/// own origin: the description and the build, which carry no credential, and
+/// the requests that carry a session token in a header (CONN-13).
+fn cross_origin_methods(path: &str) -> Option<&'static str> {
+    let plan_file = path.strip_prefix("/spaces/").is_some_and(|rest| {
+        let mut parts = rest.splitn(5, '/');
+        matches!((parts.next(),parts.next(),parts.next(),parts.next(),parts.next()),
+            (Some(space),Some("plans"),Some(hash),Some("files"),Some(file))
+                if !space.is_empty() && !hash.is_empty() && !file.is_empty())
+    });
+    let bootstrap = path
+        .strip_prefix("/spaces/")
+        .and_then(|rest| rest.strip_suffix("/api/bootstrap"))
+        .is_some_and(|space| !space.is_empty() && !space.contains('/'));
+    match path {
+        "/.well-known/cf-server" | "/build-manifest.json" => Some("GET"),
+        "/api/upload" | "/api/fetch" => Some("POST"),
+        _ if path.starts_with("/assets/") || bootstrap || plan_file => Some("GET"),
+        _ => None,
+    }
+}
+
+/// Lets a page on a listed host origin read the routes in
+/// `cross_origin_methods`, and answers its preflight for the requests that
+/// carry a token. A response to any other origin has no access-control
+/// header, so a browser withholds it from that page. The session socket
+/// checks the origin itself, in `socket::authority`.
+async fn cross_origin(
+    State(state): State<Arc<HttpState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(methods) = cross_origin_methods(request.uri().path()) else {
+        return next.run(request).await;
+    };
+    let headers = request.headers();
+    let listed = (headers.get_all(header::ORIGIN).iter().count() == 1)
+        .then(|| headers.get(header::ORIGIN))
+        .flatten()
+        .filter(|origin| {
+            origin
+                .to_str()
+                .is_ok_and(|o| state.auth.host_origins.contains(o))
+        })
+        .cloned();
+    let mut response = match (&listed, request.method()) {
+        (Some(_), &Method::OPTIONS) => {
+            let mut preflight = StatusCode::NO_CONTENT.into_response();
+            let h = preflight.headers_mut();
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static(methods),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("authorization, content-type, x-cf-space"),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from_static("600"),
+            );
+            preflight
+        }
+        _ => next.run(request).await,
+    };
+    let h = response.headers_mut();
+    // Shared caches keep an asset for a year, so the copy for one origin
+    // must not answer another.
+    h.append(header::VARY, HeaderValue::from_static("Origin"));
+    if let Some(origin) = listed {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     }
     response
 }
@@ -935,7 +1023,7 @@ pub(crate) struct HttpState {
     builds: Mutex<Arc<Builds>>,
     peers: Mutex<BTreeMap<[u8; 32], std::sync::Weak<crate::directory::Peer>>>,
     lookups: LookupPool,
-    directory: crate::directory::Directory,
+    pub(crate) directory: crate::directory::Directory,
     compiler: Arc<CompilePool>,
     compile_slots: Arc<Semaphore>,
     compile_frame: usize,
@@ -1026,6 +1114,15 @@ pub async fn serve(
         .route("/ws", get(websocket))
         .route("/api/upload", axum::routing::post(upload))
         .route("/api/fetch", axum::routing::post(fetch_file))
+        .route(
+            "/spaces/{space}/plans/{hash}/files/{*specifier}",
+            get(crate::files::get),
+        )
+        .route(
+            "/spaces/{space}/plans/{hash}/files/",
+            get(crate::files::get),
+        )
+        .route("/spaces/{space}/plans/{hash}/files", get(crate::files::get))
         .route("/spaces/{space}/api/bootstrap", get(bootstrap))
         .route("/health", get(socket::alive))
         .route("/.well-known/cf-server", get(description))
@@ -1039,6 +1136,7 @@ pub async fn serve(
         .route("/build-manifest.json", get(build_asset))
         .route("/assets/{*path}", get(build_asset))
         .fallback(build_asset)
+        .layer(middleware::from_fn_with_state(state.clone(), cross_origin))
         .with_state(state.clone());
     eprintln!("Compiled-row server listening on {}", state.address);
     let mut shutdown = pin!(shutdown);
@@ -1227,7 +1325,7 @@ async fn compile_socket(
         )
             .into_response();
     };
-    let Some(authority) = socket::authority(&state, &headers) else {
+    let Some(authority) = socket::own_authority(&state, &headers) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let tracked = state.connections.token();
@@ -1300,12 +1398,6 @@ type WebSocket = RawSocket;
 fn supports_delivery(core: &CoreSupport, bytes: &[u8]) -> bool {
     use crate::protocol::ServerMessage;
     use commonfabric_core_ir::plan::decode_hashed_executable;
-    fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
-        let (field, rest) = bytes.split_first_chunk::<N>()?;
-        *bytes = rest;
-        Some(*field)
-    }
-
     // A frame begins with its sequence and plan blob. Avoid decoding row
     // payloads on the steady-state path with an empty dictionary.
     if bytes.get(5) == Some(&5)
@@ -1321,10 +1413,29 @@ fn supports_delivery(core: &CoreSupport, bytes: &[u8]) -> bool {
         Ok(ServerMessage::Frame(frame)) => frame.dictionaries.plans,
         _ => return false,
     };
-    if plans.is_empty() {
+    check_plans(&plans, |hash, payload| {
+        decode_hashed_executable(payload).is_ok_and(|(plan, actual)| {
+            actual == hash
+                && core.formats.contains(&plan.header.format_version)
+                && core.profiles.contains(&plan.header.execution_profile.0)
+        })
+    })
+}
+
+/// Visits each plan in a delivery dictionary, rejecting malformed tables.
+pub(crate) fn check_plans(
+    mut table: &[u8],
+    mut check: impl FnMut(PlanHash, &[u8]) -> bool,
+) -> bool {
+    fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+        let (field, rest) = bytes.split_first_chunk::<N>()?;
+        *bytes = rest;
+        Some(*field)
+    }
+
+    if table.is_empty() {
         return true;
     }
-    let mut table = plans.as_slice();
     let Some(count) = take(&mut table) else {
         return false;
     };
@@ -1335,13 +1446,7 @@ fn supports_delivery(core: &CoreSupport, bytes: &[u8]) -> bool {
         let Some((payload, rest)) = table.split_at_checked(u32::from_le_bytes(len) as usize) else {
             return false;
         };
-        let Ok((plan, actual)) = decode_hashed_executable(payload) else {
-            return false;
-        };
-        if actual.0 != hash
-            || !core.formats.contains(&plan.header.format_version)
-            || !core.profiles.contains(&plan.header.execution_profile.0)
-        {
+        if !check(PlanHash(hash), payload) {
             return false;
         }
         table = rest;
@@ -1360,7 +1465,10 @@ async fn websocket(
     socket::upgrade(state, headers, upgrade)
 }
 
-fn session_peer(state: &HttpState, headers: &HeaderMap) -> Option<Arc<crate::directory::Peer>> {
+pub(crate) fn session_peer(
+    state: &HttpState,
+    headers: &HeaderMap,
+) -> Option<Arc<crate::directory::Peer>> {
     let token = crate::auth::decode_hex(
         headers
             .get(header::AUTHORIZATION)?

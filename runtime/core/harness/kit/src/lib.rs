@@ -17,6 +17,7 @@ pub mod http;
 pub mod names;
 pub mod run;
 pub mod scenario;
+pub mod schema;
 pub mod sweep;
 pub mod temp;
 pub mod today;

@@ -14,6 +14,12 @@ export interface Preview {
   /** Issuer's message. */
   note: string;
 
+  /** Space name claimed by the issuer. */
+  spaceName?: string;
+
+  /** Inviter name claimed by the issuer. */
+  inviterName?: string;
+
   /** Membership offered by the invitation. */
   role: string;
 
@@ -25,6 +31,24 @@ export interface Preview {
 
   /** Lineage of the space's root. */
   rootLineage: string;
+}
+
+/** Keeps each issuer claim on its own line beside the authenticated principal. */
+export function invitationClaims(
+  terms: Pick<Preview, "spaceName" | "inviterName">,
+) {
+  const claims = [];
+  if (terms.spaceName !== undefined) {
+    claims.push(
+      "Space name claimed by issuer " + JSON.stringify(terms.spaceName),
+    );
+  }
+  if (terms.inviterName !== undefined) {
+    claims.push(
+      "Inviter name claimed by issuer " + JSON.stringify(terms.inviterName),
+    );
+  }
+  return claims;
 }
 
 /** Authenticated space-instance operations that consume ephemeral arguments. */
@@ -160,6 +184,7 @@ export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
         link.address,
         terms.note,
         "From " + terms.issuer,
+        ...invitationClaims(terms),
         "Role " + terms.role,
         "Expires " + new Date(Number(terms.expires)).toISOString(),
         "Root " + terms.rootLineage,

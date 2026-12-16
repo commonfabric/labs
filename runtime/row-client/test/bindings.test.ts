@@ -133,6 +133,35 @@ describe("bindings", () => {
     });
   }
 
+  it("ignores edits from nested controls and values on activation", () => {
+    const { host, edits, submits } = field("cf-input");
+    const select = host.dom.createElement("cf-select");
+    const checkbox = host.dom.createElement("cf-checkbox");
+    const child = host.dom.createElement("cf-input");
+    const choices = record<string>();
+    const checks = record<boolean>();
+    bindSelect(select, choices);
+    bindCheckbox(checkbox, checks);
+    host.insertBefore(select, null);
+    select.insertBefore(checkbox, null);
+    checkbox.insertBefore(child, null);
+    for (const type of ["cf-input", "cf-change", "cf-submit"]) {
+      child.dispatch(
+        new CustomEvent(type, {
+          bubbles: true,
+          detail: { value: "child", checked: true },
+        }),
+      );
+    }
+    expect([edits.events, submits.events, choices.events, checks.events])
+      .toEqual([[], [], [], []]);
+    const click = new CustomEvent("click", { detail: { value: "ignored" } });
+    host.dispatch(click);
+    expect(componentBindings.readHandle?.(host, click, "value")).toEqual({
+      handled: false,
+    });
+  });
+
   it("respects a component's deferred change event", () => {
     const host = testDom().document.createElement("cf-input");
     const edits = record<string>();
@@ -204,6 +233,7 @@ describe("bindings", () => {
     const { host, inner } = field("cf-input");
     inner.value = "buffered";
     const event = new CustomEvent("cf-submit", { detail: { value: "old" } });
+    host.dispatch(event);
     expect(componentBindings.readHandle?.(host, event, "value")).toEqual({
       handled: true,
       value: "buffered",

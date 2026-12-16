@@ -1,0 +1,84 @@
+{
+  "title": "A run that reaches its limit on elapsed time during a model request closes the request and fails with the limit's name",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-10"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-4"
+    ],
+    "requirements": [
+      "AGENT-10",
+      "AGENT-9"
+    ],
+    "tests": [
+      "T-AGENT-16"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "limits": {
+        "elapsed_ms": 1500
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Too late."
+          }
+        },
+        "hold": true
+      }
+    ]
+  },
+  "actions": [
+    {
+      "start": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    },
+    {
+      "await_run_end": {}
+    },
+    {
+      "await_close": {
+        "step": 1
+      }
+    }
+  ],
+  "expect": [
+    {
+      "run": {
+        "state": "failed",
+        "limit": "elapsed-time"
+      }
+    },
+    {
+      "events": {
+        "count": [
+          {
+            "of": {
+              "kind": "run-failed"
+            },
+            "is": 1
+          }
+        ]
+      }
+    }
+  ]
+}
