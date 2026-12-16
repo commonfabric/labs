@@ -213,8 +213,9 @@ class ClaudeInputQueue {
 
   /**
    * Whether Claude has taken up every message given to `push()`. A Claude
-   * that has replayed nothing does not say what it has taken up, and counts
-   * as having taken up everything, so that its first result ends the query.
+   * that has replayed none of them does not say what it has taken up, and
+   * counts as having taken up everything, so that its first result ends the
+   * query.
    */
   get settled(): boolean {
     return !this.#replayed || this.#waiting.length === 0;
@@ -246,16 +247,19 @@ class ClaudeInputQueue {
 
   /**
    * Notes a message of the query. Claude replays each message it was given
-   * when it takes that message up, in the order it was given them.
+   * when it takes that message up, under the UUID it was given. A replay
+   * under any other UUID is of a message this queue did not send, and says
+   * nothing about the ones it did.
    */
   observe(message: unknown): void {
     const value = message as
       | { type?: unknown; uuid?: unknown; isReplay?: unknown }
       | null;
     if (value?.type !== "user" || value.isReplay !== true) return;
-    this.#replayed = true;
     const index = this.#waiting.indexOf(String(value.uuid));
-    this.#waiting.splice(Math.max(index, 0), 1);
+    if (index < 0) return;
+    this.#replayed = true;
+    this.#waiting.splice(index, 1);
   }
 
   close(): void {

@@ -159,7 +159,31 @@ describe("ClaudeAgentSdkDriver", () => {
         expect(result.error?.code).toBe("claude-error_max_turns");
       });
 
-      it("counts a replay whose UUID it does not know as taking up the oldest input", async () => {
+      it("keeps the prompt running past a result that follows a replay of a message it did not send, and resolves with the result after its own input is taken up", async () => {
+        const taken: Array<string | undefined> = [];
+        const f = setup(async function* (read) {
+          yield replay(await read());
+          yield ASSISTANT;
+          yield { type: "user", uuid: "sent-by-another", isReplay: true };
+          yield SUCCESS;
+          const second = await read();
+          taken.push(text(second));
+          yield replay(second);
+          yield FAILURE;
+          await read();
+        });
+        const result = await f.driver.prompt(SESSION_ID, { text: "go" }, {
+          acceptInput: true,
+          onEvent: (event) => {
+            if (event.native !== ASSISTANT) return;
+            f.driver.sendInput(SESSION_ID, { text: "more" });
+          },
+        });
+        expect(taken).toEqual(["more"]);
+        expect(result.status).toBe("failed");
+      });
+
+      it("resolves with the first result of a query that replays only messages it did not send", async () => {
         const f = setup(async function* (read) {
           await read();
           yield { type: "user", uuid: "minted-by-claude", isReplay: true };

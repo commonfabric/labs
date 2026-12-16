@@ -656,12 +656,12 @@ appends to it. Claude emits each message again, marked `isReplay`, when it takes
 the message up: input that arrives while a tool runs joins the turn in progress,
 and input that arrives too late for that runs as a further turn with its own
 `result`. The driver ends the sequence, and with it the query, at the first
-`result` that follows the replay of every message given, counting a replay whose
-UUID is not one it sent as taking up the oldest message. A query that has
-replayed nothing ends at its first `result`. The command's outcome is that last
-`result`. `cancel()` ends the sequence at once, so input Claude has not taken up
-is dropped. Claude Code 2.1.206 replays each message under the UUID the driver
-gave it.
+`result` that follows the replay of every message given. A replay whose UUID is
+not one the driver sent is of someone else's message and counts for nothing. A
+query that has replayed none of the driver's messages ends at its first
+`result`. The command's outcome is that last `result`. `cancel()` ends the
+sequence at once, so input Claude has not taken up is dropped. Claude Code
+2.1.206 replays each message under the UUID the driver gave it.
 
 `stop()` ends every running query. Each undecided permission request is denied
 with `interrupt: true`, input not yet taken up is dropped, and a query that ends
