@@ -1110,19 +1110,16 @@ impl Runner<'_> {
                 payload,
             );
             let signed = challenge.sign(signer, surface)?;
-            if challenge
-                .verify(signer, &mut snap.session, target, &signed, self.time as u64)
-                .is_err()
+            let evidence = signed.encode_evidence();
+            if evidence.is_empty()
+                || challenge
+                    .verify(signer, &mut snap.session, target, &signed, self.time as u64)
+                    .is_err()
             {
                 self.store.0.admission_mut().release(&admission);
                 return Ok(refused(ReasonClass::Evidence));
             }
-            Some(
-                serde_json::to_vec(
-                    &json!({"payload": signed.payload, "signature": signed.signature}),
-                )
-                .map_err(debug)?,
-            )
+            Some(evidence)
         } else {
             None
         };

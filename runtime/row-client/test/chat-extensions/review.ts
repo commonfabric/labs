@@ -62,7 +62,7 @@ export async function reviewControl(page: Page, did: string, plan: string) {
       verifyPrincipalSignature(
         did,
         encoder.encode("cf-gesture\n" + result.payload),
-        Uint8Array.from(result.signature),
+        result.signature,
       ),
     ).toBe(true);
     const payload = JSON.parse(result.payload);

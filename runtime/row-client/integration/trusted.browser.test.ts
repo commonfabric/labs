@@ -120,6 +120,11 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
                 String(index + 1),
               );
               expect(await main.getAttribute("data-outcome")).toBe("committed");
+              const size = Number(
+                await main.getAttribute("data-evidence-bytes"),
+              );
+              expect(size).toBeGreaterThan(5261);
+              expect(size).toBeLessThan(6000);
             }
             expect((await page.locator("main p").allTextContents()).sort())
               .toEqual([
@@ -281,7 +286,15 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             cwd,
             {
               server: { record: snapshot, scenario, now: Date.now() },
-              event: { gesture, row, arguments: { total: "999" } },
+              // The native transaction fixture reads a JSON object from stdin.
+              event: {
+                gesture: gesture && {
+                  payload: gesture.payload,
+                  signature: Array.from(gesture.signature),
+                },
+                row,
+                arguments: { total: "999" },
+              },
             },
           );
           return JSON.parse(raw);
@@ -299,10 +312,8 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
         const payload = JSON.stringify(review);
         const forged = {
           payload,
-          signature: Array.from(
-            new SigningKey().sign(
-              new TextEncoder().encode("cf-gesture\n" + payload),
-            ),
+          signature: new SigningKey().sign(
+            new TextEncoder().encode("cf-gesture\n" + payload),
           ),
         };
         expect(await verify()).toBe("Missing");
@@ -323,7 +334,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
         const signed = await sign(review);
         expect(signed.signature).toHaveLength(5261);
         for (const length of [64, 5325]) {
-          expect(await verify({ ...signed, signature: Array(length).fill(0) }))
+          expect(await verify({ ...signed, signature: new Uint8Array(length) }))
             .toBe("Signature");
         }
         expect(await verify({ ...signed, payload: signed.payload + " " })).toBe(

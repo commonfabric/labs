@@ -980,6 +980,7 @@ fn review_draft(space: &mut Space, d: &Declaration, lunch: &State, reaction: &Ro
         signature: key.try_sign_deterministic(&bytes).unwrap().to_vec(),
         payload,
     };
+    let signed = SignedGesture::decode_evidence(&signed.encode_evidence()).unwrap();
     let wrong = space.datum(space.record(vec![handle(lunch.id), row(reaction)]));
     assert!(
         review
