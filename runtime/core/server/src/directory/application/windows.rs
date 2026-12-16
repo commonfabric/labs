@@ -258,12 +258,13 @@ impl Windows {
                         .ok()?;
                     child.query_bindings = Some(&arrays);
                 }
-                let image = match window(&child, &sub, display, labels) {
+                let mut image = match window(&child, &sub, display, labels) {
                     Ok(image) => image,
                     Err(commonfabric_core_exec::Refusal::Refused) if member => continue,
                     Err(_) if dynamic => continue,
                     Err(_) => return None,
                 };
+                live.release_links(peer, &verified, &mut image, &mut self.dependencies);
                 if member || dynamic {
                     if member {
                         self.providers.insert(*instance.as_bytes(), hash);
@@ -322,7 +323,7 @@ fn window(
     let mut image = views::Image::new();
     let mut counters = Default::default();
     views::walk(plan, sub, |id, nested| {
-        let mut out = eval.read_view(id, &[], None, labels, 16_777_216, &mut counters)?;
+        let mut out = eval.read_display(id, display, &[], labels, 16_777_216, &mut counters)?;
         let slot = if let Some(w) = nested {
             out = eval.template_window(
                 plan.views[&id].query,

@@ -28,8 +28,17 @@ mod value;
 mod world;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use machine::Projection;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct DisplayReads {
+    pub slots: Vec<bool>,
+    pub display: commonfabric_core_kernel::Clearance,
+}
 pub(crate) use machine::{ExecutionOrigin, QueryInputs, execute};
-pub use value::{Datum, Reference, RowKey, Value, file_evidence};
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) use value::DIRECT_EVENT;
+pub(crate) use value::is_direct_event;
+pub use value::{Datum, Reference, RowKey, Value, direct_event, file_evidence};
 pub use world::*;
 
 use commonfabric_core_ir::{identity::Id, plan::*};

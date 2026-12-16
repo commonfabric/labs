@@ -45,6 +45,7 @@ import {
   SigningKey,
   signRevocation,
 } from "../../row-client/src/identity/mod.ts";
+import { rowLocation } from "../src/row/location.ts";
 import {
   installBuild,
   seedCounter,
@@ -62,6 +63,9 @@ interface HostPage {
   close(id: string): Promise<void>;
   readable(path: string): Promise<number | string>;
   errors: string[];
+  titles: string[];
+  addresses: string[];
+  urls: [string, boolean][];
 }
 
 declare global {
@@ -83,7 +87,7 @@ const mounts = new Map();
 let request, device;
 const describe = (d) => [d.principal, d.did, String(d.expires)];
 globalThis.host = {
-  errors: [],
+  errors: [],titles:[],addresses:[],urls:[],
   request() {
     request = row.DeviceIdentity.request(localStorage);
     return request.did;
@@ -106,7 +110,11 @@ globalThis.host = {
     const mount = await row.mountAddress(
       element,
       address,
-      { deployment, device, assets, onError: (e) => host.errors.push(String(e)) },
+      { deployment, device, assets,
+        onTitleChange: title=>host.titles.push(title),
+        onOpenAddress: address=>host.addresses.push(address),
+        onOpenExternalUrl:(url,review)=>host.urls.push([url,review]),
+        onError: (e) => host.errors.push(String(e)) },
     );
     mounts.set(id, mount);
     mount.ended.then((end) => {
@@ -562,8 +570,9 @@ describe("row-host-browser", () => {
 });
 
 /** Installs the pattern and the exact script that speaks the v1 port protocol. */
-async function compiledGuest(page: Page) {
-  const owner = new SigningKey();
+async function compiledGuest(page: Page, links = false) {
+  const seed = crypto.getRandomValues(new Uint8Array(32));
+  const owner = new SigningKey(seed);
   const listed = hostServer();
   try {
     await withDirectory(
@@ -583,14 +592,16 @@ async function compiledGuest(page: Page) {
         const modules = new Map([
           [
             "main.tsx",
-            encode(`
+            encode(
+              links ? linkPattern : `
 import { guest, handler, pattern, UI, type Default, type Presence } from "@commonfabric/pattern-language";
 interface State { count: Default<number,0>; cursor:Presence<number> }
 interface Contract { inputs: {count:number}; verbs:{increment:{by:number}}; presence:{cursor:number}; self:{}; participants:{} }
 const Board=guest<Contract>({document:"./index.html",script:"./guest.js", assets:"./assets"});
 const increment=handler<{by:number},State>((e,s)=>{s.count=s.count+e.by;});
 export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement={increment(s)} cursor={s.cursor} self participants title="Board"/>}));
-`),
+`,
+            ),
           ],
           ["index.html", encode("<button>Waiting</button>")],
           ["assets/icon.png", new Uint8Array(70 * 1024).fill(255)],
@@ -602,6 +613,8 @@ addEventListener("message",function listen(event) {
  removeEventListener("message",listen);
  const [port]=event.ports;
  const button=document.querySelector("button");
+ try { button.dataset.popup=window.open("about:blank")?"opened":"blocked"; }catch{button.dataset.popup="blocked";}
+ try { parent.location="https://invalid.test/"; } catch {button.dataset.navigation="blocked";}
  port.onmessage=({data})=>{
    if(data.kind==="init"){
      button.dataset.viewer=data.self.id;
@@ -623,6 +636,11 @@ addEventListener("message",function listen(event) {
 `),
           ],
         ]);
+        if (links) {
+          for (const path of [...modules.keys()]) {
+            if (path !== "main.tsx") modules.delete(path);
+          }
+        }
         try {
           const lock = encode(serializePlanLock(createPlanLock(lineage)));
           const preview = await driver.save(
@@ -631,10 +649,12 @@ addEventListener("message",function listen(event) {
             undefined,
             { check: true, condition: { kind: "first" } },
           );
-          expect(preview.guests).toHaveLength(1);
-          expect(preview.guests![0]).toContain("input count");
-          expect(preview.guests![0]).toContain("verb increment");
-          expect(preview.guests![0]).toContain("grants []");
+          if (!links) {
+            expect(preview.guests).toHaveLength(1);
+            expect(preview.guests![0]).toContain("input count");
+            expect(preview.guests![0]).toContain("verb increment");
+            expect(preview.guests![0]).toContain("grants []");
+          }
           const { result } = await driver.save(
             { entry: "main.tsx", modules, lock },
             "update",
@@ -676,10 +696,26 @@ addEventListener("message",function listen(event) {
         const mount = () =>
           page.evaluate((a) => host.mount("first", a), address);
         await mount();
+        if (links) {
+          const client = await RowDriver.connectDirectory(
+            url,
+            owner,
+            identity,
+            space,
+          );
+          try {
+            await exerciseLinks(page, address, url, seed, client);
+          } finally {
+            await client.close();
+          }
+          return;
+        }
         const frame = page.locator("#first cf-iframe iframe");
         const button = frame.contentFrame().locator("button");
         await button.filter({ hasText: /^0$/ }).waitFor();
         expect(await frame.getAttribute("sandbox")).toBe("allow-scripts");
+        expect(await button.getAttribute("data-popup")).toBe("blocked");
+        expect(await button.getAttribute("data-navigation")).toBe("blocked");
         const id = await button.getAttribute("data-viewer");
         expect(id).toMatch(/^[a-f0-9-]{36}$/);
         expect(id).not.toBe(owner.did);
@@ -736,4 +772,193 @@ describe("compiled guest", () => {
     { ignore: noChrome },
     () => chrome(compiledGuest),
   );
+});
+
+const linkPattern = `
+import { handler,pattern,open,UI,TITLE,type PatternState,type Default,type Confidential } from "@commonfabric/pattern-language";
+type Room={title:string};
+type Private=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"${
+  new SigningKey().did
+}"}];
+type State={captured:Default<string,"">;typed:Default<string,"">;secret:Confidential<Default<number,0>,Private>;hidden:Confidential<Default<Room[],[]>,Private>;bookmark:Confidential<Default<string,"https://private.example.test/">,Private>;rooms:Default<Room[],[]>;title:Default<string,"Rooms">;url:Default<string,"">};
+const add=handler<void,State>((_,s)=>{
+ s.rooms.push({title:s.title});
+ const room=s.rooms.at(-1);
+ if(room===undefined)throw new Error("Room absent");
+ return open(room);
+});
+const clear=handler<void,State>((_,s)=>{s.title="";});
+const save=handler<{value:string},State>((e,s)=>{s.typed=e.value;});
+const capture=handler<{value:string},State>((e,s)=>{s.captured=e.value;});
+const rename=handler<void,State>((_,s)=>{s.title=s.title==="Updated"?"Again":"Updated";s.url="https://example.test/?title="+s.title;});
+export default pattern((s:PatternState<State>)=>({
+ add:add(s),[TITLE]:s.title,
+ [UI]:<div>
+ <button onClick={clear(s)}>Clear title</button>
+ <button onClick={add(s)}>Add room</button><button onClick={rename(s)}>Rename</button>
+ {s.rooms.map(room=><a href={room}>Room {room.title}</a>)}
+ <a href={s.rooms.at(s.secret)}><span>Private room</span></a>
+ <a href={s.hidden.at(0)}><span>Private list</span></a>
+ <a href={s.bookmark}><span>Private bookmark</span></a>
+ <a href={s.rooms.at(0)}><span>First room</span></a><a href={undefined}>Missing</a>
+ <a href="https://example.test/constant">Constant</a>
+ <input aria-label="Bookmark URL" onInput={save(s)}/>
+ <a href={s.typed}>Typed</a>
+ <button onClick={()=>capture(s)({value:"https://example.test/captured/"+s.title})}>Capture</button>
+ <a href={s.captured}>Captured</a>
+ <a href={s.url}>Composed</a>
+ <a href="javascript:alert(1)">Script</a><a href="data:text/plain,hi">Data</a>
+ <a href="blob:bad">Blob</a><a href="file:///bad">File</a><a href="cf://bad">Address</a>
+ <a href="https://user@invalid.test">User</a><a href="bad">Invalid</a>
+ </div>
+}));
+`;
+
+/** Drives the same installed plan in a host page and in the shell. */
+async function exerciseLinks(
+  page: Page,
+  address: string,
+  url: string,
+  seed: Uint8Array,
+  client: RowDriver,
+) {
+  const initial = await page.evaluate(
+    () => [location.href, history.length, document.title],
+  );
+  const constant = page.getByRole("link", { name: "Constant" });
+  await constant.waitFor();
+  expect(await page.locator("#first a").count()).toBe(1);
+  await page.getByText("First room", { exact: true }).click();
+  expect(await page.evaluate(() => host.addresses)).toEqual([]);
+  expect(await page.evaluate(() => host.titles)).toEqual(["Rooms"]);
+  await constant.evaluate((a) => (a as HTMLElement).click());
+  expect(await page.evaluate(() => host.urls)).toEqual([]);
+  await constant.click();
+  expect(await page.evaluate(() => host.urls)).toEqual([[
+    "https://example.test/constant",
+    false,
+  ]]);
+  await page.getByText("Add room").click();
+  await page.waitForFunction(() => host.addresses.length === 1);
+  const destination = await page.evaluate(() => host.addresses[0]);
+  const room = page.getByRole("link", { name: "Room Rooms" });
+  await page.getByRole("link", { name: "First room" }).waitFor();
+  for (const name of ["Private room", "Private list", "Private bookmark"]) {
+    await page.getByText(name, { exact: true }).click();
+    expect(await page.getByRole("link", { name }).count()).toBe(0);
+  }
+  await room.evaluate((element) => (element as HTMLElement).click());
+  expect(await page.evaluate(() => host.addresses)).toEqual([destination]);
+  await room.click();
+  await page.getByText("Rename").click();
+  await page.waitForFunction(() => host.titles.at(-1) === "Updated");
+  await page.getByRole("link", { name: "Composed" }).click();
+  expect(await page.evaluate(() => host.urls.at(-1))).toEqual([
+    "https://example.test/?title=Updated",
+    true,
+  ]);
+  expect(await page.evaluate(() => host.addresses)).toEqual([
+    destination,
+    destination,
+  ]);
+  expect(
+    await page.evaluate(() => [location.href, history.length, document.title]),
+  ).toEqual(initial);
+  await page.evaluate(() => host.close("first"));
+  const requests: string[] = [];
+  await page.context().route("https://example.test/**", async (route) => {
+    requests.push(route.request().url());
+    expect(route.request().headers().referer).toBeUndefined();
+    await route.fulfill({ contentType: "text/html", body: "Opened" });
+  });
+  const route = rowLocation(new URL(url), { address, embed: false });
+  await page.goto(
+    route.href + "#k=" +
+      seed.toBase64({ alphabet: "base64url", omitPadding: true }),
+  );
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await constant.waitFor();
+  expect(await page.title()).toBe("Updated");
+  expect(requests).toEqual([]);
+  async function opensTab(activate: () => Promise<void>) {
+    const tab = page.context().waitForEvent("page");
+    await activate();
+    const opened = await tab;
+    await opened.getByText("Opened").waitFor();
+    expect(await opened.evaluate(() => [opener === null, document.referrer]))
+      .toEqual([true, ""]);
+    await opened.close();
+    expect(page.url()).toBe(route.href);
+  }
+  await opensTab(() => constant.click());
+  const typed = "https://example.test/typed?email=a@b.com";
+  await page.getByLabel("Bookmark URL").fill(typed);
+  const dialog = page.getByRole("dialog");
+  await opensTab(() => page.getByRole("link", { name: "Typed" }).click());
+  expect(await dialog.count()).toBe(0);
+  expect(requests).toEqual(["https://example.test/constant", typed]);
+  await page.getByRole("button", { name: "Capture", exact: true }).click();
+  await page.getByRole("link", { name: "Captured" }).click();
+  await dialog.getByText("https://example.test/captured/Updated", {
+    exact: true,
+  })
+    .waitFor();
+  await dialog.getByText("Cancel", { exact: true }).click();
+  await page.getByRole("link", { name: "Composed" }).click();
+  await dialog.getByText("https://example.test/?title=Updated", { exact: true })
+    .waitFor();
+  expect(requests).toHaveLength(2);
+  const confirm = dialog.getByText("Open link", { exact: true });
+  await confirm.evaluate((button) => (button as HTMLElement).click());
+  expect(requests).toHaveLength(2);
+  await opensTab(() => confirm.click());
+  const root = await client.resolve(address);
+  if (root.kind !== "found") throw new Error("Missing root");
+  const api = await client.describe(root.entity);
+  expect(api.exports.some((e) => e.kind === "title")).toBe(true);
+  const add = api.exports.find((e) => e.kind === "verb" && e.name === "add");
+  if (add?.kind !== "verb") throw new Error("Missing add");
+  expect(add.result.kind).toBe("opened");
+  const event = client.event(add.id, new Uint8Array(4), undefined, {
+    instance: root.entity,
+    planHash: api.planHash,
+  });
+  const receipt = await client.invoke(event);
+  expect(receipt.kind).toBe("committed");
+  expect("opened" in receipt).toBe(false);
+  await page.getByRole("link", { name: "Room Updated" }).waitFor();
+  expect(page.url()).toBe(route.href);
+  await page.reload();
+  await constant.waitFor();
+  expect((await client.invoke(event)).kind).toBe("committed");
+  await page.evaluate(() => document.body.dataset.mounted = "yes");
+  await page.getByText("Rename", { exact: true }).click();
+  await page.waitForFunction(() => document.title === "Again");
+  expect(await page.locator("body").getAttribute("data-mounted")).toBe("yes");
+  expect(page.url()).toBe(route.href);
+  const middle = page.context().waitForEvent("page");
+  await room.click({ button: "middle" });
+  const other = await middle;
+  await other.waitForURL(
+    rowLocation(new URL(url), { address: destination, embed: false }).href,
+  );
+  await other.close();
+  expect(page.url()).toBe(route.href);
+  await room.click();
+  await page.waitForURL(
+    rowLocation(new URL(url), { address: destination, embed: false }).href,
+  );
+  await constant.waitFor();
+  expect(await page.title()).toBe("Again");
+  await page.getByText("Clear title", { exact: true }).click();
+  await page.waitForFunction(
+    (address) => document.title === address,
+    destination,
+  );
+}
+
+describe("links and title", () => {
+  it("T-CLIENT-31 hands requests to an embedder and navigates from the shell", {
+    ignore: noChrome,
+  }, () => chrome((page) => compiledGuest(page, true)));
 });

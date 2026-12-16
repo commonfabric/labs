@@ -90,6 +90,7 @@ async function browserRuntime(
     globalThis;
   let session: RowSession;
   let primary: DeviceConnection;
+  let title: string | undefined;
   let pattern: Awaited<ReturnType<typeof mountPattern>>;
   let unmount: (() => Promise<void>) | undefined;
   function release() {
@@ -329,6 +330,57 @@ async function browserRuntime(
                     report(error);
                   }
                 },
+              {
+                onTitleChange(value) {
+                  title = value;
+                  document.title = value || current.address;
+                },
+                onOpenAddress(address, newTab) {
+                  const authority = new URL(address).host;
+                  const base = authority === location.host
+                    ? new URL(location.href)
+                    : new URL("https://" + authority);
+                  const url = rowLocation(base, {
+                    address,
+                    embed: current.embed,
+                  });
+                  if (newTab) {
+                    globalThis.open(url, "_blank", "noopener,noreferrer");
+                  } else location.assign(url);
+                },
+                onOpenExternalUrl(url, needsReview) {
+                  const open = () =>
+                    globalThis.open(url, "_blank", "noopener,noreferrer");
+                  if (!needsReview) {
+                    open();
+                    return;
+                  }
+                  // RULING-PENDING(LABEL-109) Show the complete destination
+                  // on a modal surface owned by the shell.
+                  const dialog = element("dialog");
+                  const destination = element("pre", url);
+                  destination.style.whiteSpace = "pre-wrap";
+                  destination.style.overflowWrap = "anywhere";
+                  dialog.append(
+                    element("h2", "Open this external link?"),
+                    destination,
+                  );
+                  action(dialog, "Cancel", () => {
+                    dialog.close();
+                    return Promise.resolve();
+                  });
+                  action(dialog, "Open link", () => {
+                    if (root.isConnected && !stopped && !ending) open();
+                    dialog.close();
+                    return Promise.resolve();
+                  });
+                  dialog.addEventListener("close", () => dialog.remove(), {
+                    once: true,
+                  });
+                  document.body.append(dialog);
+                  dialog.showModal();
+                },
+              },
             );
             if (stopped || ending || !root.isConnected) {
               await active?.close();
@@ -386,7 +438,7 @@ async function browserRuntime(
     },
     display(state) {
       if (state.address !== current?.address) location.reload();
-      else document.title = state.address;
+      else document.title = title || state.address;
     },
   };
   return { runtime, connect, principal };

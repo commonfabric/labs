@@ -44,7 +44,8 @@ import {
   type RenderEvent,
   type RenderIssue,
 } from "../render/mod.ts";
-import { trackEditReply } from "../render/renderer.ts";
+import { insideAddress } from "../render/links.ts";
+import { activation, trackEditReply } from "../render/renderer.ts";
 import type {
   CoreBridge,
   CoreEntry,
@@ -211,6 +212,10 @@ export class RowClientHost {
   #restoringConnection = false;
   #lastSeq = 0n;
   #sessionId?: string;
+  readonly #activations = new Map<
+    string,
+    { subId: number; mounted: () => boolean }
+  >();
   #recoveryEpoch = 0;
   #awaitingRecoveryAnchor = false;
   readonly #reviews = new Map<
@@ -486,6 +491,8 @@ export class RowClientHost {
     signal?: AbortSignal,
   ): void {
     if (this.#closing) return;
+    const mounted = activation(event);
+    const epoch = this.#recoveryEpoch;
     this.#enqueue(() => {
       const { core, codec } = this.#options;
       if (signal?.aborted) return;
@@ -509,6 +516,12 @@ export class RowClientHost {
         const result = codec.decodeSubmit(payload);
         if (result.event) {
           if (!this.#subscriptions.has(result.subId)) return submitted?.();
+          if (mounted && epoch === this.#recoveryEpoch && mounted()) {
+            this.#activations.set(result.event.clientEventId, {
+              subId: result.subId,
+              mounted,
+            });
+          }
           this.#pending.add(
             result.subId,
             evidence ? { ...result.event, evidence } : result.event,
@@ -530,6 +543,9 @@ export class RowClientHost {
     this.#subscriptions.delete(subId);
     this.#presence?.remove(subId);
     this.#cancelRequest(sub);
+    for (const [id, a] of this.#activations) {
+      if (a.subId === subId) this.#activations.delete(id);
+    }
     this.#pending.retire(subId);
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
@@ -709,6 +725,7 @@ export class RowClientHost {
     }
     this.#restoringConnection = connected;
     this.#lastSeq = 0n;
+    this.#activations.clear();
     this.#recoveryEpoch++;
     const interruptedDrain = !connected && this.#drainingDeferredFrame;
     const recovering = this.#recoveringSubs.size > 0 || interruptedDrain;
@@ -1083,6 +1100,7 @@ export class RowClientHost {
       );
       return;
     }
+    this.#activations.clear();
     this.#recoveryEpoch++;
     this.#lastSeq = gap.seq;
     this.#awaitingRecoveryAnchor = true;
@@ -1183,6 +1201,16 @@ export class RowClientHost {
         );
         this.#reloadPlans(reloads);
         for (const reply of message.outcomes) {
+          const origin = this.#activations.get(reply.clientEventId);
+          this.#activations.delete(reply.clientEventId);
+          if (
+            origin && reply.kind === "committed" && reply.opened &&
+            insideAddress(reply.opened) && reply.result.kind === "value" &&
+            reply.result.value.kind === "ref" && origin.mounted() &&
+            this.#subscriptions.has(origin.subId)
+          ) {
+            this.#options.renderer?.onOpenAddress?.(reply.opened, false);
+          }
           const finish = this.#guestCalls.get(reply.clientEventId);
           if (finish && reply.kind !== "busy") {
             finish(
@@ -1512,6 +1540,7 @@ export class RowClientHost {
   }
 
   #cancel(id: string): void {
+    this.#activations.delete(id);
     this.#pending.cancel(id);
     if (!this.#deliveringOutcomes.some((reply) => reply.clientEventId === id)) {
       this.#guestCalls.get(id)?.({ kind: "fault" });

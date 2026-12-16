@@ -33,6 +33,10 @@ pub mod table {
     pub fn language() -> Table {
         let mut table = super::vocabulary::language();
         for (name, kind, arities) in [
+            ("TITLE", "const", &[0][..]),
+            ("open", "function", &[1][..]),
+            ("Opened", "type", &[1][..]),
+            ("RowRef", "type", &[0][..]),
             ("guest", "function", &[1][..]),
             ("Presence", "type", &[1][..]),
             ("Profile", "interface", &[0][..]),
@@ -42,7 +46,7 @@ pub mod table {
                 name,
                 Export {
                     kind,
-                    type_only: kind != "function",
+                    type_only: !matches!(kind, "function" | "const"),
                     arities,
                 },
             );

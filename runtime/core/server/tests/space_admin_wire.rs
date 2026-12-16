@@ -2473,7 +2473,8 @@ const edit = handler<void, State>((_, s) => {
     if (item !== undefined) item.done = true;
 });
 export const List = pattern((s: PatternState<State>) => ({
-    add: add(s), edit: edit(s), first: s.items.toSorted((a,b) => a.rank-b.rank).slice(0,1)
+    // A suffix keeps the ordered index whose visibility the branch must recompute.
+    add: add(s), edit: edit(s), last: s.items.toSorted((a,b) => a.rank-b.rank).slice(-1)
 }));
 "#;
     let (frame, lock, target) = install_instance(
@@ -3477,7 +3478,7 @@ async fn binary_names_rows_sender_admission_and_delivery() {
     assert!(matches!(
         lookup_address(&mut owner, address(Entity::Row(row), vec![])).await,
         Resolved::Found {
-            kind: ResolvedKind::Row,
+            kind: ResolvedKind::OwnedRow { .. },
             ..
         }
     ));

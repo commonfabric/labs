@@ -284,7 +284,11 @@ pub(crate) fn describe_plan(
             exports.push(Export {
                 id: id.0,
                 name: name(&out.name.current)?,
-                kind: ExportKind::Output,
+                kind: if out.kind() == OutputKind::Title {
+                    ExportKind::Title
+                } else {
+                    ExportKind::Output
+                },
                 description: None,
                 parameters: caller(&mut schema, &plan.queries[&q].parameters)?,
                 rows: Some(schema.rows(out.row_type, q, Some(out))?),
@@ -397,7 +401,11 @@ pub(crate) fn describe_plan(
             parameters: vec![],
             rows: None,
             event: Some(schema.ty(v.argument_row_type, 0)?),
-            result: Some(schema.ty(v.result, 0)?),
+            result: Some(if interface.opened_handlers.contains(&v.handler) {
+                Type::Opened(Box::new(schema.ty(v.result, 0)?))
+            } else {
+                schema.ty(v.result, 0)?
+            }),
             needs_person: interface.reviewed_writers.contains(&v.handler)
                 || interface.trusted_actions.contains_key(&v.handler)
                 || v.caller_requirements

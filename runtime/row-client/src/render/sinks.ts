@@ -275,6 +275,9 @@ function textOrAttributeWriter(
   const element = node as DomElement;
   switch (sink.kind) {
     case "Text":
+    case "InsideLink":
+    case "OutsideLink":
+    case "Title":
     case "BlobSource":
     case "ComponentProperty":
       return () => false;
@@ -313,21 +316,10 @@ export function writeAttribute(
   if (blockedAttribute(lower) || isFormDestination(element.localName, lower)) {
     return false;
   }
-  if (element.localName === "a") {
-    if (lower === "target" && value !== undefined) {
-      if (value !== "_blank" && value !== "_self") {
-        element.removeAttribute("target");
-        return false;
-      }
-      if (value === "_blank") {
-        element.setAttribute("rel", "noopener noreferrer");
-      }
-    }
-    if (lower === "rel" && element.getAttribute("target") === "_blank") {
-      element.setAttribute("rel", "noopener noreferrer");
-      return true;
-    }
-  }
+  if (
+    element.localName === "a" &&
+    ["href", "target", "download", "ping", "rel"].includes(lower)
+  ) return false;
   if (element.localName === "cf-markdown" && lower === "content") {
     if (typeof value !== "string") {
       element.removeAttribute("content");

@@ -47,6 +47,7 @@ import {
   type Statement,
   type Text,
   type TextRange,
+  TITLE,
   type TrustedActionWrite,
   UI,
   type Vector,
@@ -715,7 +716,7 @@ export const presentation = (
         <cf-code-editor language="text/markdown" />
         <cf-cell-link label="Open" />
         <cf-submit-input buttonText="Save" />
-        <a href="/more" target="_blank" rel="noopener">
+        <a href="/more">
           <time dateTime="2026-01-01">January</time>
         </a>
         <progress value={2} max={3} style="width:100%" />
@@ -731,6 +732,17 @@ export const presentation = (
     </cf-screen>
   </cf-theme>
 );
+
+// @ts-expect-error The title is inferred only from the pattern result.
+pattern<object, { [TITLE]: string }>(() => ({ [TITLE]: "Hello" }));
+// @ts-expect-error Titles are plain text.
+pattern<object, Record<never, never>>(() => ({ [TITLE]: 12 }));
+// @ts-expect-error The host chooses how an outside link opens.
+const linkTarget = <a href="https://example.org" target="_blank" />;
+// @ts-expect-error A form cannot submit to a URL.
+const formDestination = <form action="https://example.org" />;
+void linkTarget;
+void formDestination;
 
 // @ts-expect-error Style declarations are flat.
 export const nestedStyle = <div style={{ color: { value: "red" } }} />;

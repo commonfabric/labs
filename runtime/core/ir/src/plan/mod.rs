@@ -709,6 +709,8 @@ pub struct InterfaceDef {
     pub verbs: PlanTable<VerbId, ExportVerb>,
     /// Handlers that require ownership at admission and commit (SHARE-23).
     pub owner_handlers: PlanKeys<HandlerId>,
+    /// Handlers returning Opened<T>. Their runtime result is the reference T.
+    pub opened_handlers: PlanKeys<HandlerId>,
     /// Handlers that admit the `sender` role (SHARE-14).
     pub sender_handlers: PlanKeys<HandlerId>,
     /// A stored field behind a scalar output. Writable exports bind the
@@ -831,6 +833,10 @@ impl Wire for InterfaceDef {
             writer.tag(0xf7)?;
             self.index_reads.write(writer)?;
         }
+        if !self.opened_handlers.is_empty() {
+            writer.tag(0xf6)?;
+            self.opened_handlers.write(writer)?;
+        }
         Ok(())
     }
 
@@ -938,6 +944,13 @@ impl Wire for InterfaceDef {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }
+        if reader.peek_tag() == Some(0xf6) {
+            reader.tag()?;
+            interface.opened_handlers = Wire::read(reader)?;
+            if interface.opened_handlers.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
         Ok(interface)
     }
 }
@@ -971,6 +984,23 @@ record! {
         row_type: TypeId,
         fields: PlanTable<ExportFieldId, ExportField>,
         label: LabelExpr,
+    }
+}
+
+/// The reserved title symbol is part of the stable export name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputKind {
+    Value,
+    Title,
+}
+
+impl ExportOutput {
+    pub fn kind(&self) -> OutputKind {
+        if self.name.current.index_key() == b"[TITLE]" {
+            OutputKind::Title
+        } else {
+            OutputKind::Value
+        }
     }
 }
 

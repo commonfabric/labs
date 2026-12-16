@@ -284,10 +284,11 @@ fn private(name: &str) -> Label {
 
 /// Principal-dependent classes needed by both execution paths. Registering
 /// the shape does not supply evidence for a value.
-pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 5] {
+pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
     let name = subject(principal);
     let owner = private(&name);
     let authored = client::supplied_label(name.clone());
+    let direct = claim(commonfabric_core_exec::runtime::direct_event(name.clone()));
     let represented = claim(IntegrityAtom::RepresentsPrincipal { subject: name });
     // LANG-123 and LABEL-104 apply to private fields as well. The witness
     // belongs to the same label as the field's confidentiality.
@@ -295,6 +296,11 @@ pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 5] {
         owner.clone(),
         authored.clone(),
         represented.clone(),
+        direct.clone(),
+        Label {
+            confidentiality: owner.confidentiality.clone(),
+            ..direct
+        },
         Label {
             confidentiality: owner.confidentiality.clone(),
             ..authored

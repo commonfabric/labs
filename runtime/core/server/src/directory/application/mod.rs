@@ -133,7 +133,11 @@ impl Worker {
         Some(plan)
     }
 
-    fn assets(&self, store: &Store, hash: PlanHash) -> HostResult<Arc<crate::http::PlanAssets>> {
+    pub(super) fn assets(
+        &self,
+        store: &Store,
+        hash: PlanHash,
+    ) -> HostResult<Arc<crate::http::PlanAssets>> {
         crate::http::PlanAssets::load_retained(store, hash, &mut self.assets.borrow_mut())
     }
 

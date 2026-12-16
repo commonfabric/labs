@@ -7,7 +7,7 @@ use std::{
 };
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::TimedLabel;
+use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, TimedLabel};
 
 use super::QueryCursor;
 
@@ -16,7 +16,6 @@ use super::QueryCursor;
 pub fn file_evidence(
     file: &commonfabric_core_store::schema::BlobRef,
 ) -> Option<commonfabric_core_kernel::IntegrityAtom> {
-    use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
     fn hex(id: &[u8; 32]) -> String {
         use std::fmt::Write;
         let mut out = String::with_capacity(64);
@@ -32,6 +31,26 @@ pub fn file_evidence(
         received_at: upload.received_at.to_string(),
         value_digest: hex(&file.hash),
     }))
+}
+
+pub(crate) const DIRECT_EVENT: &str = "cf:direct-event";
+
+/// RULING-PENDING(LABEL-109) Marks an unchanged control value for local link
+/// release. The empty digest keeps this marker outside every integrity floor.
+pub fn direct_event(sender: String) -> IntegrityAtom {
+    IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+        channel: DIRECT_EVENT.into(),
+        audience: sender,
+        received_at: String::new(),
+        value_digest: String::new(),
+    })
+}
+
+pub(crate) fn is_direct_event(atom: &IntegrityAtom) -> bool {
+    matches!(atom, IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+        channel, audience, received_at, value_digest,
+    }) if channel == DIRECT_EVENT && audience.starts_with("did:")
+        && received_at.is_empty() && value_digest.is_empty())
 }
 
 /// A row's stable identity and its owning relation.
@@ -467,4 +486,36 @@ fn children_keep_map_pairs_and_visit_record_and_binding_keys_in_order() {
         bindings: PlanTable::from([(InputId(2), datum(2)), (InputId(1), datum(1))]),
     });
     assert!(reference.children().eq([&datum(1), &datum(2)]));
+}
+
+#[test]
+fn direct_input_is_neither_authorship_nor_ingest_evidence() {
+    use commonfabric_core_kernel::{
+        IntegrityMatchEnv, IntegrityPattern, integrity_satisfies_floor, join_integrity,
+    };
+    let marker = [direct_event("did:alice".into())];
+    assert!(join_integrity(&marker, &marker).is_empty());
+    for floor in [
+        IntegrityPattern::AuthoredBy {
+            sender: Some("did:alice".into()),
+            message_id: None,
+        },
+        IntegrityPattern::ExternalIngest {
+            channel: None,
+            audience: None,
+            kind: None,
+            pinned_source: None,
+            received_at: None,
+            value_digest: None,
+        },
+    ] {
+        assert!(!integrity_satisfies_floor(
+            &marker,
+            &[floor],
+            &IntegrityMatchEnv {
+                value_digest: Some(""),
+                ..Default::default()
+            }
+        ));
+    }
 }

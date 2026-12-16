@@ -25,8 +25,17 @@ impl SessionIds {
     }
 
     pub fn resolved(&mut self, result: &Resolved) {
-        if let Resolved::Found { space, entity, .. } = result {
+        if let Resolved::Found {
+            space,
+            entity,
+            kind,
+            ..
+        } = result
+        {
             self.sent(*space, *entity);
+            if let Kind::OwnedRow { instance } = kind {
+                self.sent(*space, *instance);
+            }
         }
     }
 
@@ -210,7 +219,9 @@ impl Resolver<'_> {
                 };
                 let row_type = plan.relations.get(&key.relation).ok_or(NotFound)?.row_type;
                 Value::Reference(match (kind, target) {
-                    (RefKind::RowRef { row_type: t }, Kind::Row) if *t == row_type => {
+                    (RefKind::RowRef { row_type: t }, Kind::Row | Kind::OwnedRow { .. })
+                        if *t == row_type =>
+                    {
                         Reference::Row(row)
                     }
                     (

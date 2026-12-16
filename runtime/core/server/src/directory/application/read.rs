@@ -494,7 +494,7 @@ impl Read {
             world,
             mut labels,
             positions,
-            dependencies,
+            mut dependencies,
             classes,
             ..
         } = projection;
@@ -534,7 +534,7 @@ impl Read {
         };
         let template = installed.plan.views[&view].template.is_some();
 
-        let image = match super::ui::view_image(
+        let mut image = match super::ui::view_image(
             &installed.plan,
             &subscription,
             &eval,
@@ -558,6 +558,7 @@ impl Read {
                 return None;
             }
         };
+        live.release_links(peer, &installed.plan, &mut image, &mut dependencies);
         for packed in image.values() {
             if !peer.verified.admits_label(&packed.existence)
                 || packed.rows.iter().chain(packed.support.values()).any(|r| {

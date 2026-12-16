@@ -224,6 +224,9 @@ fn registration(write: &mut Writer, registration: &Registration) -> Result<()> {
             SinkClass::Attribute => write.byte(1)?,
             SinkClass::Url => write.byte(2)?,
             SinkClass::BlobSource => write.byte(6)?,
+            SinkClass::InsideLink => write.byte(7)?,
+            SinkClass::OutsideLink => write.byte(8)?,
+            SinkClass::Title => write.byte(9)?,
             SinkClass::Style => write.byte(3)?,
             SinkClass::Trusted { policy } => {
                 write.byte(4)?;

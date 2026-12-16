@@ -271,7 +271,10 @@ struct CompiledRegex {
 
 type CompiledRegexes = PlanTable<ConstantId, CompiledRegex>;
 
+type PersonInputs = PlanTable<(HandlerId, FieldId), bool>;
+
 struct Artifacts {
+    person_inputs: PersonInputs,
     endorsed: PlanKeys<FunctionId>,
     regexes: CompiledRegexes,
     labels: VerifiedLabels,
@@ -361,6 +364,16 @@ impl<'a> VerifiedPlan<'a> {
             .handlers
             .get(&id)
             .filter(|h| h.bound || h.exported_verb.is_some())
+    }
+
+    /// Returns whether every binding supplies this field from a text control.
+    /// Exported and indirect calls cannot establish that origin.
+    pub fn person_input(&self, id: HandlerId, field: FieldId) -> bool {
+        self.session_handler(id).is_some_and(|h| {
+            h.bound
+                && h.exported_verb.is_none()
+                && self.checks.get().person_inputs.get(&(id, field)) == Some(&true)
+        })
     }
 
     /// Resolves a verified operation only after independent installation endorsement.
@@ -606,6 +619,7 @@ fn check_sections(
     schema.function_bodies(&regexes)?;
     schema.viewer_reads()?;
     schema.queries_and_views()?;
+    let person_inputs = schema.display_columns()?;
     let editors = schema.bindings_and_templates()?;
     schema.policies_and_labels()?;
     let labels = schema.static_flows()?;
@@ -614,6 +628,7 @@ fn check_sections(
         regexes,
         labels,
         editors,
+        person_inputs,
     })
 }
 

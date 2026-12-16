@@ -500,6 +500,15 @@ impl Wire for Atom {
     }
 }
 
+fn remote_ingest(ingest: &ExternalIngest) -> Outcome<()> {
+    if matches!(ingest, ExternalIngest::Channel { channel, value_digest, .. }
+        if channel == crate::runtime::DIRECT_EVENT || value_digest.is_empty())
+    {
+        return Err(Refusal);
+    }
+    Ok(())
+}
+
 impl Wire for IntegrityAtom {
     fn write(&self, w: &mut Writer) -> Outcome<()> {
         match self {
@@ -521,6 +530,7 @@ impl Wire for IntegrityAtom {
                 message_id.write(w)
             }
             Self::ExternalIngest(x) => {
+                remote_ingest(x)?;
                 w.put(&[2])?;
                 x.write(w)
             }
@@ -544,7 +554,11 @@ impl Wire for IntegrityAtom {
                 sender: Wire::read(r)?,
                 message_id: Wire::read(r)?,
             },
-            2 => Self::ExternalIngest(Wire::read(r)?),
+            2 => {
+                let ingest = Wire::read(r)?;
+                remote_ingest(&ingest)?;
+                Self::ExternalIngest(ingest)
+            }
             3 => Self::RuntimeImage {
                 image_hash: Wire::read(r)?,
             },
@@ -553,5 +567,43 @@ impl Wire for IntegrityAtom {
             },
             _ => return Err(Refusal),
         })
+    }
+}
+
+#[test]
+fn local_control_markers_cannot_travel_as_ingest_evidence() {
+    use crate::runtime::{DIRECT_EVENT, direct_event};
+    let mut labels = LabelDictionary::new();
+    let mut label = client::supplied_label("did:alice".into());
+    let authored = label.integrity.clone();
+    label.integrity.push(direct_event("did:alice".into()));
+    let handle = labels.intern(label).unwrap();
+    assert_eq!(resolve(&labels, &handle).unwrap().integrity(), authored);
+    for (channel, digest, accepted) in [
+        (DIRECT_EVENT, "", false),
+        (DIRECT_EVENT, "digest", false),
+        ("upload", "", false),
+        ("upload", "digest", true),
+    ] {
+        let ingest = ExternalIngest::Channel {
+            channel: channel.into(),
+            audience: "did:alice".into(),
+            received_at: String::new(),
+            value_digest: digest.into(),
+        };
+        let mut writer = Writer::default();
+        writer.put(&[2]).unwrap();
+        ingest.write(&mut writer).unwrap();
+        let mut reader = Reader {
+            bytes: &writer.bytes,
+            labels: vec![],
+        };
+        assert_eq!(IntegrityAtom::read(&mut reader).is_ok(), accepted);
+        assert_eq!(
+            IntegrityAtom::ExternalIngest(ingest)
+                .write(&mut Writer::default())
+                .is_ok(),
+            accepted
+        );
     }
 }

@@ -449,6 +449,11 @@ fn build(
         for contract in implemented.remove(&root).unwrap_or_default() {
             l.provide(&root, &contract)?;
         }
+        // A title projection can share an application with the child view.
+        l.applications.retain(|_, app| {
+            !l.pending
+                .contains_key(&SubPlanUseId(l.lock.derived_sites.active[&app.site]))
+        });
         if let Some(((file, start), _)) = l.applications.first_key_value() {
             return Err(l.graph.error(
                 file,

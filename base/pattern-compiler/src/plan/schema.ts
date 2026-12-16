@@ -910,6 +910,9 @@ const sinkClass = tagged({
   Trusted: [4, { policy: u32 }],
   ComponentProperty: [5, { property: text }],
   BlobSource: [6],
+  InsideLink: [7],
+  OutsideLink: [8],
+  Title: [9],
 });
 
 /** Sink class. */
@@ -1898,6 +1901,7 @@ const relationWorkSites = map(digest, workCounts);
 const senderHandlers = set(u32);
 const refSites = map(u32, binding);
 const refOutputs = map(u32, u32);
+const indexReads = map(u32, record({ relation: u32, index: u32 }));
 
 /** Interface definition, including work at authored expression sites. */
 export interface InterfaceDef extends Value<typeof interfaceExports> {
@@ -1906,6 +1910,10 @@ export interface InterfaceDef extends Value<typeof interfaceExports> {
 
   /** Handlers that admit the `sender` role. Other handlers require `writer`. */
   readonly senderHandlers?: ReadonlySet<HandlerId>;
+  /** Queries backed by a declared ordered index. */
+  readonly indexReads?: Value<typeof indexReads>;
+  /** Handlers that return a reference for the gesturing client to open. */
+  readonly openedHandlers?: ReadonlySet<HandlerId>;
   /** Handlers that require space ownership at admission and commit. */
   readonly ownerHandlers?: ReadonlySet<HandlerId>;
   readonly reviewedWriters?: ReadonlySet<HandlerId>;
@@ -1939,6 +1947,14 @@ const interfaceDef: Codec<InterfaceDef> = {
     if (value.ownerHandlers?.size) {
       writer.tag(0xf8);
       senderHandlers.write(writer, value.ownerHandlers);
+    }
+    if (value.indexReads?.size) {
+      writer.tag(0xf7);
+      indexReads.write(writer, value.indexReads);
+    }
+    if (value.openedHandlers?.size) {
+      writer.tag(0xf6);
+      senderHandlers.write(writer, value.openedHandlers);
     }
   },
   read(reader) {
@@ -1989,6 +2005,22 @@ const interfaceDef: Codec<InterfaceDef> = {
         reader.fail("InvalidInteger", "empty owner handler set");
       }
       exports = { ...exports, ownerHandlers: handlers };
+    }
+    if (reader.peekTag() === 0xf7) {
+      reader.tag();
+      const reads = indexReads.read(reader);
+      if (!reads.size) {
+        reader.fail("InvalidInteger", "empty index read map");
+      }
+      exports = { ...exports, indexReads: reads };
+    }
+    if (reader.peekTag() === 0xf6) {
+      reader.tag();
+      const handlers = senderHandlers.read(reader);
+      if (!handlers.size) {
+        reader.fail("InvalidInteger", "empty opened handler set");
+      }
+      exports = { ...exports, openedHandlers: handlers };
     }
     return exports;
   },

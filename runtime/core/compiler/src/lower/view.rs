@@ -701,7 +701,12 @@ impl<'a> Lower<'a, '_> {
                                 .holes
                                 .iter()
                                 .find(|(_, hole)| {
-                                    same(p.values[hole.field.0 as usize].1.id, *value)
+                                    !matches!(
+                                        hole.sink,
+                                        SinkClass::InsideLink
+                                            | SinkClass::OutsideLink
+                                            | SinkClass::Title
+                                    ) && same(p.values[hole.field.0 as usize].1.id, *value)
                                 })
                                 .ok_or_else(|| {
                                     Error::error(
@@ -727,7 +732,7 @@ impl<'a> Lower<'a, '_> {
             }
         }
         for (&id, hole) in &p.holes {
-            if matches!(hole.sink, SinkClass::Trusted { .. }) {
+            if matches!(hole.sink, SinkClass::Trusted { .. } | SinkClass::Title) {
                 continue;
             }
             let (_, value) = &p.values[hole.field.0 as usize];
@@ -1302,12 +1307,37 @@ impl<'a> Lower<'a, '_> {
                     if key == "style" {
                         self.style(f, p, e)?
                     } else {
-                        let mut value = self.expr(f, e)?;
+                        let mut value = if key == "href" && self.undefined(f, e) {
+                            let string = self.ty(TypeDef::String);
+                            let optional = self.optional(string);
+                            self.expected(f, e, optional)?
+                        } else {
+                            self.expr(f, e)?
+                        };
                         let sink = if key == "src"
                             && self.plan.types[value.ty.0 as usize] == TypeDef::Blob
                         {
                             SinkClass::BlobSource
-                        } else if matches!(key, "href" | "src") {
+                        } else if key == "href" {
+                            if self.member_records.contains(&value.ty) {
+                                value = self.instance(f, value)?.0;
+                            }
+                            let mut ty = value.ty;
+                            if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+                                ty = value;
+                            }
+                            match self.plan.types[ty.0 as usize] {
+                                TypeDef::Reference {
+                                    kind: RefKind::Instance { .. } | RefKind::RowRef { .. },
+                                } => SinkClass::InsideLink,
+                                TypeDef::String => SinkClass::OutsideLink,
+                                _ => {
+                                    return Err(
+                                        f.fail("expected a row, instance or string for href")
+                                    );
+                                }
+                            }
+                        } else if key == "src" {
                             SinkClass::Url
                         } else if component || matches!(key, "disabled" | "value" | "checked") {
                             SinkClass::ComponentProperty {
@@ -1334,6 +1364,18 @@ impl<'a> Lower<'a, '_> {
                             );
                         }
                         Attribute::Hole { hole }
+                    }
+                }
+                Some(JSXAttributeValue::StringLiteral(l)) if key == "href" => {
+                    let value = self.literal(
+                        f,
+                        TypeDef::String,
+                        Literal::String {
+                            value: crate::frontend::jsx_attribute(l),
+                        },
+                    );
+                    Attribute::Hole {
+                        hole: p.hole(value, SinkClass::OutsideLink),
                     }
                 }
                 Some(JSXAttributeValue::StringLiteral(l)) => {
@@ -1778,6 +1820,7 @@ impl<'a> Lower<'a, '_> {
         }
         let base = f;
         let mut first = true;
+        let title = outputs.get("[TITLE]").copied();
         for (name, e) in outputs {
             let path = format!("{root}.{name}");
             if declared.get(&name).is_some_and(|field| {
@@ -1939,6 +1982,12 @@ impl<'a> Lower<'a, '_> {
             let mut template = None;
             let mut collection_type = None;
             let (value, dynamic) = if name == "[UI]" {
+                if let Some(title) = title
+                    && !self.undefined(&f, title)
+                {
+                    let value = self.expr(&mut f, title)?;
+                    projection.hole(value, SinkClass::Title);
+                }
                 let root = self.template_root(&mut f, &mut projection, Some(e))?;
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
@@ -1954,6 +2003,11 @@ impl<'a> Lower<'a, '_> {
             } else {
                 let value = match &pipeline {
                     Some(v) => v.value.clone(),
+                    None if name == "[TITLE]" && self.undefined(&f, e) => {
+                        let string = self.ty(TypeDef::String);
+                        let optional = self.optional(string);
+                        self.expected(&mut f, e, optional)?
+                    }
                     None => self.expr(&mut f, caller.unwrap_or(e))?,
                 };
                 // A record window orders the exported columns themselves.

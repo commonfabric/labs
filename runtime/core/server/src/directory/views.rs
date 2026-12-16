@@ -594,7 +594,7 @@ impl Live {
             let resolved = resolver.resolve(self.core.store(), &target.to_string());
             match &resolved {
                 Resolved::Found {
-                    kind: Kind::Row | Kind::Field { .. },
+                    kind: Kind::Row | Kind::OwnedRow { .. } | Kind::Field { .. },
                     ..
                 } if !peer.verified.bounded() => return Some(resolved),
                 Resolved::Found { entity, kind, .. } => {

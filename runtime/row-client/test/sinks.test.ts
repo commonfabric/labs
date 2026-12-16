@@ -187,12 +187,12 @@ describe("sinks", () => {
     renderer.registerTemplate(
       key(1),
       template(
-        element("a", [], [["href", { kind: "Hole", hole: 0 }]]),
+        element("img", [], [["src", { kind: "Hole", hole: 0 }]]),
         [{ kind: "Url" }],
       ),
     );
     expect(renderer.apply([mount(1, 1)])).toEqual([]);
-    const [link] = root.elements("a");
+    const [link] = root.elements("img");
     const allowed = [
       "http://example.test",
       "https://example.test",
@@ -205,7 +205,7 @@ describe("sinks", () => {
     ];
     for (const value of allowed) {
       expect(renderer.apply([setHole(1, 0, value)])).toEqual([]);
-      expect(link.attributes.get("href")).toBe(value);
+      expect(link.attributes.get("src")).toBe(value);
     }
     for (
       const value of [
@@ -230,11 +230,11 @@ describe("sinks", () => {
             hole: 0,
           },
         ]);
-      expect(link.attributes.has("href")).toBe(false);
+      expect(link.attributes.has("src")).toBe(false);
     }
     expect(renderer.apply([setHole(1, 0, "/valid"), setHole(1, 0, undefined)]))
       .toEqual([]);
-    expect(link.attributes.has("href")).toBe(false);
+    expect(link.attributes.has("src")).toBe(false);
   });
 
   it("rejects executable attributes, URL sink bypasses, and HTML property writes", () => {
@@ -541,7 +541,7 @@ describe("sinks", () => {
     }
   });
 
-  it("keeps new tabs isolated across attribute writes and resets", () => {
+  it("rejects pattern control over link browsing contexts", () => {
     const { root, renderer } = fixture();
     renderer.registerTemplate(
       key(1),
@@ -554,12 +554,14 @@ describe("sinks", () => {
       ),
       new Map([[0, "_blank"]]),
     );
-    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    expect(renderer.apply([mount(1, 1)])[0].kind).toBe("sink-violation");
     const link = root.elements("a")[0];
-    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("target")).toBeNull();
     for (const rel of ["opener", undefined]) {
-      expect(renderer.apply([setHole(1, 0, rel)])).toEqual([]);
-      expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+      expect(renderer.apply([setHole(1, 0, rel)])[0].kind).toBe(
+        "sink-violation",
+      );
+      expect(link.getAttribute("rel")).toBeNull();
     }
   });
 

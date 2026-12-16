@@ -48,7 +48,11 @@ pub(crate) fn sink_at(
             return Ok(matches!(*datum.value, Value::Blob(_) | Value::Undefined)
                 || matches!(&*datum.value, Value::Some(inner) if matches!(*inner.value, Value::Blob(_))));
         }
-        SinkClass::Text | SinkClass::Attribute => return Ok(true),
+        SinkClass::InsideLink
+        | SinkClass::OutsideLink
+        | SinkClass::Title
+        | SinkClass::Text
+        | SinkClass::Attribute => return Ok(true),
         SinkClass::Trusted { policy } => {
             let Some(ceiling) = world.policies.get(policy) else {
                 return Ok(false);

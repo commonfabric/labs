@@ -225,6 +225,8 @@ export type Disposition =
     readonly kind: "committed";
     readonly positions: Positions;
     readonly result: Shown<ResultValue>;
+    /** Canonical destination supplied for a visible Opened result. */
+    readonly opened?: string;
     readonly resultLabel?: ObservationLabel;
     readonly minted: readonly Minted[];
   }
@@ -532,6 +534,15 @@ export function readResponse(frame: FrameReader): Response {
       pendingDetail = false;
       const detailLabel = readObservation(bytes);
       if (reply.reason.detail !== undefined) reply = { ...reply, detailLabel };
+    } else if (tag === 3) {
+      if (
+        reply.kind !== "committed" || reply.result.kind !== "value" ||
+        reply.result.value.kind !== "ref" || reply.opened !== undefined
+      ) throw new TypeError("Invalid opened result");
+      reply = {
+        ...reply,
+        opened: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      };
     } else if (tag === 1 || tag === 2) {
       throw new TypeError("Unexpected observation label");
     }
@@ -578,7 +589,12 @@ export function writeResponse(frame: FrameWriter, reply: Response): void {
     : reply.kind === "refused"
     ? reply.detailLabel
     : undefined;
-  w.u32(entry ? 1 : 0);
+  const opened = reply.kind === "committed" ? reply.opened : undefined;
+  w.u32(Number(!!entry) + Number(opened !== undefined));
+  if (opened !== undefined) {
+    w.u8(3);
+    w.blob(new TextEncoder().encode(opened));
+  }
   if (entry) {
     if (
       (reply.kind === "committed" && reply.result.kind !== "value") ||

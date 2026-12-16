@@ -77,12 +77,17 @@ pub(super) fn export(
         .verbs
         .iter()
         .map(|(id, x)| (id.0, ExportKind::Verb, &x.name))
-        .chain(
-            interface
-                .outputs
-                .iter()
-                .map(|(id, x)| (id.0, ExportKind::Output, &x.name)),
-        )
+        .chain(interface.outputs.iter().map(|(id, x)| {
+            (
+                id.0,
+                if x.kind() == commonfabric_core_ir::plan::OutputKind::Title {
+                    ExportKind::Title
+                } else {
+                    ExportKind::Output
+                },
+                &x.name,
+            )
+        }))
         .chain(
             interface
                 .queries
@@ -92,17 +97,19 @@ pub(super) fn export(
     {
         let prefix = match what {
             ExportKind::Verb => "verb:",
-            ExportKind::Output => "output:",
+            ExportKind::Title | ExportKind::Output => "output:",
             ExportKind::Query => "query:",
             ExportKind::View => unreachable!(),
         };
         let alias = locks.iter().any(|lock| {
-            if matches!(what, ExportKind::Output | ExportKind::Query)
-                && lock
-                    .views
-                    .active
-                    .iter()
-                    .any(|(k, &i)| i == id && leaf(k) == token)
+            if matches!(
+                what,
+                ExportKind::Title | ExportKind::Output | ExportKind::Query
+            ) && lock
+                .views
+                .active
+                .iter()
+                .any(|(k, &i)| i == id && leaf(k) == token)
             {
                 return true;
             }

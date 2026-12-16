@@ -318,12 +318,25 @@ impl Builder<'_, '_, '_> {
             }
         }
         self.visit(&definition.root, &mut node, depth)?;
-        node.holes
-            .retain(|hole, _| self.targets[&id].contains_key(hole));
+        node.holes.retain(|hole, _| {
+            definition.holes[hole].sink == SinkClass::Title || self.targets[&id].contains_key(hole)
+        });
         // Keep the typed row for captures and selectors. Text holes display the case name.
         for (id, datum) in node.holes.iter_mut() {
             let hole = &definition.holes[id];
-            if hole.sink != SinkClass::Text {
+            // A prediction contains ordinary authored strings or references.
+            // Only the checked server projection carries a link destination.
+            if matches!(hole.sink, SinkClass::InsideLink | SinkClass::OutsideLink) {
+                let shown = match &*datum.value {
+                    Value::Opaque(bytes) => Value::Text(
+                        Text::from_index_key(&bytes.0).map_err(|_| Refusal::InvalidInput)?,
+                    ),
+                    _ => Value::Undefined,
+                };
+                *datum = Datum::new(shown, datum.label.clone());
+                continue;
+            }
+            if !matches!(hole.sink, SinkClass::Text | SinkClass::Title) {
                 continue;
             }
             let mut ty = hole.ty;

@@ -521,6 +521,12 @@ function sink(read: FrameReader): SinkClass {
       return { kind: "ComponentProperty", property: read.text() };
     case 6:
       return { kind: "BlobSource" };
+    case 7:
+      return { kind: "InsideLink" };
+    case 8:
+      return { kind: "OutsideLink" };
+    case 9:
+      return { kind: "Title" };
     default:
       throw new TypeError("Invalid sink tag");
   }

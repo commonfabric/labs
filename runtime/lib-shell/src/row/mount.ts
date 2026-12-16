@@ -18,6 +18,7 @@ import {
   FrameReader,
   openWorkerCore,
   type Reason,
+  type RendererOptions,
   RowClientHost,
   type ViewSubscription,
   WebSocketRowTransport,
@@ -44,6 +45,12 @@ import {
   sessionSocket,
   type VerifiedBuild,
 } from "./reload.ts";
+
+/** Requests for the embedding application. Only it may navigate or open a tab. */
+type MountCallbacks = Pick<
+  RendererOptions,
+  "onOpenAddress" | "onOpenExternalUrl" | "onTitleChange"
+>;
 
 /** The worker and core of a build, served from the page's own origin. */
 export interface PatternAssets {
@@ -174,6 +181,7 @@ export async function mountPattern(
     input: Readonly<Record<string, unknown>>,
     planHash: string,
   ) => Promise<void>,
+  callbacks: MountCallbacks = {},
 ) {
   // Each engine session reports its end until the view moves off it, so a
   // closing still queued on a replaced session cannot end the view.
@@ -261,6 +269,19 @@ export async function mountPattern(
       confirmReview: (review) =>
         device.reviewPattern(() => Promise.resolve(review)),
       renderer: {
+        onOpenAddress(address, newTab) {
+          if (!closed && root.isConnected) {
+            callbacks.onOpenAddress?.(address, newTab);
+          }
+        },
+        onOpenExternalUrl(url, review) {
+          if (!closed && root.isConnected) {
+            callbacks.onOpenExternalUrl?.(url, review);
+          }
+        },
+        onTitleChange(title) {
+          if (!closed && root.isConnected) callbacks.onTitleChange?.(title);
+        },
         onSpaceAct,
         components: componentBindings,
         guests,
@@ -374,12 +395,13 @@ export function interfaceView(
   const ui = description.exports.find((e) =>
     e.name === "[UI]" && e.kind !== "verb" &&
     (designation.kind === "instance" ||
+      designation.kind === "row" && !!designation.instance ||
       designation.kind === "export" && designation.export === e.id)
   );
   if (!ui) return;
   return {
     space: result.space,
-    instance: result.entity,
+    instance: designation.kind === "row" ? designation.instance : result.entity,
     view: ui.id,
     subId: 1,
     parameters: new Uint8Array(),
@@ -417,7 +439,7 @@ export type MountEnd =
   | { kind: "failed"; error: unknown };
 
 /** What a mount needs besides its element and address. */
-export interface MountOptions {
+export interface MountOptions extends MountCallbacks {
   /** The row server, which may be on another origin than the page. */
   deployment: Deployment;
 
@@ -625,7 +647,10 @@ export async function mountAddress(
           if (result.kind === "notFound") throw new Error("Address not found");
           sub = interfaceView(
             result,
-            await connection.driver.describe(result.entity),
+            await connection.driver.describe(
+              result.target.kind === "row" && result.target.instance ||
+                result.entity,
+            ),
           );
         } finally {
           connection.socket.close();
@@ -640,6 +665,8 @@ export async function mountAddress(
           session,
           end,
           report,
+          undefined,
+          options,
         );
         if (!active) {
           // A fresh subscription the session asked for mounted instead,

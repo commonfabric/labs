@@ -340,8 +340,10 @@ impl<'a> Checker<'a, '_> {
                 props.insert("controls".into(), Field::new(T::Bool.optional()));
             }
             special.insert("style", "style");
+            if tag == "a" {
+                special.insert("href", "link");
+            }
             let strings: &[&str] = match tag {
-                "a" => &["href", "target", "rel"],
                 "time" => &["dateTime", "datetime"],
                 "svg" => &["viewBox", "xmlns", "preserveAspectRatio"],
                 "path" => &["d"],
@@ -530,6 +532,7 @@ impl<'a> Checker<'a, '_> {
                                 && matches!(fields.get("kind").map(|v| &v.ty), Some(T::Literal(k)) if k.index_key() == b"authored-by")
                                 && fields.get("subject").is_some_and(|v| matches!(v.ty.wide(), T::String | T::Principal))
                         }),
+                        Some(&"link") => matches!(actual.present().wide(),T::String|T::Undefined|T::Instance(_)|T::Row(..)|T::Ref(_)|T::Record(_)),
                         Some(&"style") => {
                             matches!(actual.present().wide(), T::String | T::Record(_))
                         }
