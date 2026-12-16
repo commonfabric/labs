@@ -770,7 +770,7 @@ presence.
   location, and images, fonts, and media from `data:` and `blob:` locations.
   It admits no connection, no frame, and no form target. The shell serves its
   own HTML with `Content-Security-Policy: frame-src 'none'`. This restricts
-  where a guest can navigate its own frame. Chrome 159 loads `about:srcdoc`
+  where a guest can navigate its own frame: the browser loads `about:srcdoc`
   under this policy and blocks HTTP navigation by `location.href`, a refresh
   directive, or a link click before sending a request, including to the
   shell's own origin. A guest has no network access. The frame receives only
