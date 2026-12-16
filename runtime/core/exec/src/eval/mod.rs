@@ -125,6 +125,8 @@ pub struct Evaluator<'a> {
     pub writer_authority: &'a PlanTable<RelationId, TimedLabel>,
     #[cfg(not(target_arch = "wasm32"))]
     pub postings: Option<&'a postings::Postings<'a>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub prepared_search: Option<&'a postings::Prepared>,
     pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
     pub(crate) depth: usize,
 }
@@ -172,6 +174,8 @@ impl<'a> Evaluator<'a> {
             query_bindings: None,
             #[cfg(not(target_arch = "wasm32"))]
             postings: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            prepared_search: None,
             delivered: None,
             depth: 0,
         }

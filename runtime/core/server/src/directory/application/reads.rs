@@ -37,6 +37,7 @@ pub(in crate::directory) struct Named {
     seeks: BTreeSet<(RelationId, SearchIndexId)>,
     relations: BTreeSet<RelationId>,
     window: Option<SortedWindow>,
+    search: Option<(QueryId, RelationId)>,
     /// The relations an event appends to. It creates rows in them and has no
     /// other effect on them, where a move counts as a removal.
     appends: BTreeSet<RelationId>,
@@ -53,7 +54,7 @@ impl Named {
     }
 
     pub(super) fn indexed(&self) -> bool {
-        self.window.is_some()
+        self.window.is_some() || self.search.is_some()
     }
 }
 
@@ -111,10 +112,15 @@ pub(super) fn view(
             }
             window
         });
+    let query = plan.queries.get(&view.query)?;
+    let search = commonfabric_core_exec::eval::postings::Site::windowed(plan, query)
+        .filter(|site| local_fields(plan, site.relation))
+        .map(|site| (view.query, site.relation));
     view.template.is_none().then(|| Named {
         seeks: Default::default(),
         relations: collections(plan, view.inputs.iter().cloned()),
         window,
+        search,
         appends: BTreeSet::new(),
     })
 }
@@ -184,6 +190,7 @@ pub(super) fn handler(
         appends: effects.creates.difference(&relations).copied().collect(),
         relations,
         window: None,
+        search: None,
     })
 }
 
@@ -207,6 +214,7 @@ pub(super) struct Loaded {
     pub seeks: BTreeSet<(RelationId, SearchIndexId)>,
     pub scanned: BTreeSet<RelationId>,
     pub window: Option<SortedWindow>,
+    pub search: Option<(QueryId, RelationId)>,
     pub appends: BTreeSet<RelationId>,
 }
 
@@ -227,8 +235,12 @@ pub(super) fn loaded(plan: &ExecutablePlan, lock: Option<&[u8]>, named: Named) -
         mut seeks,
         mut relations,
         window,
+        search,
         appends,
     } = named;
+    if let Some((_, r)) = search {
+        relations.remove(&r);
+    }
     if let Some(window) = &window {
         relations.remove(&window.relation);
     }
@@ -239,6 +251,7 @@ pub(super) fn loaded(plan: &ExecutablePlan, lock: Option<&[u8]>, named: Named) -
     seeks.retain(|(r, _)| !scanned.contains(r));
     Some(Loaded {
         seeks,
+        search: search.filter(|(_, r)| !scanned.contains(r)),
         window: window.filter(|window| !scanned.contains(&window.relation)),
         appends: appends.difference(&scanned).copied().collect(),
         scanned,
@@ -260,21 +273,26 @@ impl Viewer<'_> {
     /// A read bound applies to every stored label before evaluation.
     /// Check headers only when a class in the dictionary could refuse
     /// the projection, even on a row outside the requested range.
+    pub(super) fn admits_projection_class(&self, id: u32) -> bool {
+        if self.has_read_grant {
+            self.allows(id)
+        } else {
+            admits_class(id, resolved_class(self.store, id), self.admits)
+        }
+    }
+
     pub(super) fn projection_admitted(
         &self,
         snapshot: &Snapshot<'_>,
         key: RelationKey,
         owner: &[u8; 32],
     ) -> commonfabric_core_store::binding::Result<bool> {
-        let permits = |id| {
-            if self.has_read_grant {
-                self.allows(id)
-            } else {
-                admits_class(id, resolved_class(self.store, id), self.admits)
-            }
-        };
         let allowed = (0..)
-            .map_while(|id| self.store.class_shape(id).map(|_| permits(id)))
+            .map_while(|id| {
+                self.store
+                    .class_shape(id)
+                    .map(|_| self.admits_projection_class(id))
+            })
             .collect::<Vec<_>>();
         if allowed.iter().all(|&ok| ok) {
             return Ok(true);

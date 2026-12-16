@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct CollectionRows {
     owned: bool,
+    search: bool,
     equality: bool,
 }
 
@@ -188,6 +189,17 @@ impl<'a> Lower<'a, '_> {
                 .and_then(|key| self.graph.initializer(&key)),
             expr => Some(expr),
         };
+        if let Some(Expression::StringLiteral(text)) = literal {
+            let ty = self.ty(TypeDef::String);
+            return Ok(QueryArgument::Constant {
+                id: self.constant(
+                    ty,
+                    Literal::String {
+                        value: crate::frontend::literal(text),
+                    },
+                ),
+            });
+        }
         if let Some(Expression::NumericLiteral(n)) = literal {
             let ty = self.ty(TypeDef::Number);
             return Ok(QueryArgument::Constant {
@@ -796,7 +808,31 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<Option<CollectionRows>> {
         let mut staged = false;
         let mut equality = false;
+        let mut search = false;
         while let Expression::CallExpression(call) = e.get_inner_expression() {
+            if matches!(self.graph.operation(&f.file,call)?,Ty::Author(n) if n=="searchText") {
+                let Some(target) = call.arguments.get(1).and_then(Argument::as_expression) else {
+                    return Ok(None);
+                };
+                if !matches!(target.get_inner_expression(), Expression::StringLiteral(_))
+                    && !matches!(
+                        self.binding(f, target),
+                        Some(Binding::Field(_) | Binding::Local(_))
+                    )
+                    && !matches!(
+                        self.list_initializer(&f.file, target),
+                        Expression::StringLiteral(_)
+                    )
+                {
+                    return Ok(None);
+                }
+                e = call.arguments[0]
+                    .as_expression()
+                    .ok_or_else(|| f.fail("expected collection"))?;
+                staged = true;
+                search = true;
+                break;
+            }
             let Ty::Method(_, method) = self.graph.operation(&f.file, call)? else {
                 return Ok(None);
             };
@@ -844,6 +880,7 @@ impl<'a> Lower<'a, '_> {
         Ok(
             (staged && slot.field.is_none() && input.wish.is_none()).then_some(CollectionRows {
                 owned: input.default.is_some(),
+                search,
                 equality,
             }),
         )
@@ -1168,9 +1205,9 @@ impl<'a> Lower<'a, '_> {
         // A local collection retains its stored field IDs through the sort.
         // A supplied collection can require the provider's record layout.
         let collection = self.collection_rows(f, window)?.filter(|source| {
-            !count
+            (!count || source.search)
                 && map.is_none_or(|c| {
-                    source.equality
+                    (source.equality || source.search)
                         && self
                             .graph
                             .callback(&f.file, c)
@@ -1208,7 +1245,7 @@ impl<'a> Lower<'a, '_> {
         } else if collection.is_some() {
             // A bare sort or filter exports the stored columns (PLAN-102).
             // A map that returns a reference still exports that one value.
-            mapped = true;
+            mapped = !count;
             let edge = self.list_source(&mut pipe, window, 0)?;
             if map.is_none()
                 && let TypeDef::Reference {
@@ -1781,16 +1818,78 @@ impl<'a> Lower<'a, '_> {
                     element: from.row_type,
                 }));
                 let text = f.param(self.ty(TypeDef::String));
-                let ranks = self.rank(&mut f, c, rows, text, true)?;
+                let (ranks, element) = self.rank(&mut f, c, rows, text, true)?;
                 pipe.trace.extend(ranks.trace);
                 f.block.exit = Exit::Return {
                     value: Some(ranks.id),
                 };
                 let function = self.finish(f, ranks.ty, false)?;
-                let ty = self.scalar(&self.graph.checked(&file, c.span)?.clone())?;
-                let TypeDef::Array { element } = self.plan.types[ty.0 as usize] else {
-                    return Err(Error::error(&file, "PLAN-61", "expected search hits"));
-                };
+                if let Some(path) = self.sites.get(&(file.clone(), c.span.start)) {
+                    let site = self
+                        .lock
+                        .site_id(path)
+                        .map_err(|_| Error::error(&file, "PLAN-12", "missing text search site"))?;
+                    let relations = match pipe.nodes[from.node.0 as usize].operator {
+                        Operator::Scan { relation } => [relation].into(),
+                        _ => pipe.scans.keys().map(|(r, _)| *r).collect::<PlanKeys<_>>(),
+                    };
+                    let mut indexed = false;
+                    let rank = &self.plan.functions[function.0 as usize];
+                    if let Operator::Scan { relation } = pipe.nodes[from.node.0 as usize].operator
+                        && let Some(&key) = rank.calls.first()
+                        && let Some(columns) = self.plan.text_columns(key, relation)
+                        && let Some(SearchSpec::Text { weights, .. }) = rank
+                            .body
+                            .instructions
+                            .iter()
+                            .find_map(|op| match &op.operation {
+                                Operation::SearchRanks { spec, .. } => Some(spec),
+                                _ => None,
+                            })
+                        && self.plan.can_index_text(relation, &columns)
+                        && weights.as_ref().is_none_or(|w| w.len() == columns.len())
+                    {
+                        let fields = columns
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, column)| TextSearchField {
+                                column,
+                                weight: weights.as_ref().map_or(Number::new(1.0), |w| w[i]),
+                            })
+                            .collect();
+                        let index = SearchIndexId(self.lock.derived_sites.active[path]);
+                        self.plan
+                            .relations
+                            .get_mut(&relation)
+                            .unwrap()
+                            .indexes
+                            .insert(
+                                index,
+                                IndexDef::Text {
+                                    site,
+                                    fields,
+                                    filter: None,
+                                },
+                            );
+                        indexed = true;
+                    }
+                    let mut cost = work(if indexed {
+                        Default::default()
+                    } else {
+                        relations.clone()
+                    });
+                    cost.rows_returned = true;
+                    self.plan.interface.relation_work_sites.insert(site, cost);
+                    self.plan
+                        .interface
+                        .collection_read_sites
+                        .insert(site, CollectionRead::TextSearch { relations, indexed });
+                    self.notice(&file,c.span,"VIEW-11",if indexed {
+                        "Text search reads matching postings and window rows. It scores up to 10,000 recent matches plus rare-word matches in any mode and returns up to 1,000 rows."
+                    } else {
+                        "Text search recomputes its input collection."
+                    });
+                }
                 Ok(pipe.add(
                     element,
                     Operator::RecomputedSearch {

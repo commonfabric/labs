@@ -259,14 +259,12 @@ impl Read<'_, '_> {
         result
     }
 
-    fn graph(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
-        let query = self
-            .evaluator
-            .plan()
-            .queries
-            .get(&id)
-            .ok_or(Refusal::Missing)?;
-
+    fn parameters<'q>(
+        &mut self,
+        id: QueryId,
+        query: &'q QueryDef,
+        arguments: &[Datum],
+    ) -> Result<Params<'q>, Refusal> {
         let mut caller = arguments.iter();
         let mut params = Vec::new();
         for parameter in &query.parameters {
@@ -320,6 +318,18 @@ impl Read<'_, '_> {
             self.counts.unavailable = Some(reason);
             return Err(Refusal::Refused);
         }
+        Ok(params)
+    }
+
+    fn graph(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
+        let query = self
+            .evaluator
+            .plan()
+            .queries
+            .get(&id)
+            .ok_or(Refusal::Missing)?;
+
+        let params = self.parameters(id, query, arguments)?;
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;
         let mut demand = vec![
@@ -368,13 +378,22 @@ impl Read<'_, '_> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if demand.get(1).is_some_and(|node| node.uses != 0)
+            && let Some(prepared) = self.evaluator.prepared_search
+            && prepared.query == id
+        {
+            results.push(vec![]);
+            results.push(self.search_hits(prepared, query)?);
+        } else if demand.get(1).is_some_and(|node| node.uses != 0)
             && let Some(source) = self.evaluator.postings
             && let Some(site) = source.sites.get(&id)
             && !source.expired.contains(&site.relation)
         {
             results.push(vec![]);
-            results.push(self.postings(source, site, query, &params)?);
+            let prepared = self.select(source, site, id, &params, None)?;
+            results.push(self.search_hits(&prepared, query)?);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let sliced = results.len() == 2 && postings::slice(query).is_some();
         let mut filtered: Option<Rows> = None;
         for (i, node) in query
             .nodes
@@ -405,6 +424,19 @@ impl Read<'_, '_> {
                     // The filter output still passes the graph's size checks.
                     results.push(Vec::new());
                     filtered = Some(rows);
+                    continue;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if i == 2 && sliced {
+                    let mut rows = std::mem::take(&mut results[1]);
+                    let spec = postings::slice(query).ok_or(Refusal::InvalidInput)?;
+                    for row in &mut rows {
+                        row.order = self.window_order(spec, row.id, row.order.clone(), &|_| {
+                            Err(Refusal::InvalidInput)
+                        })?;
+                    }
+                    self.charge(rows.len())?;
+                    results.push(rows);
                     continue;
                 }
                 self.node(id, query, node, &results, &params)?
@@ -1674,15 +1706,13 @@ impl Read<'_, '_> {
         }))
     }
 
-    fn window(
+    fn window_bounds(
         &mut self,
-        rows: &[OutputRow],
         spec: &Window,
         params: &Params<'_>,
-        sort: Option<(FieldId, Direction)>,
-    ) -> Result<Rows, Refusal> {
-        let (offset, count) = if spec.anchor == WindowAnchor::Slice {
-            let length = rows.len();
+        length: usize,
+    ) -> Result<(usize, usize), Refusal> {
+        Ok(if spec.anchor == WindowAnchor::Slice {
             let offset = match &spec.offset {
                 Some(start) => self.slice_bound(start, params, length, 0)?,
                 None => 0,
@@ -1701,7 +1731,17 @@ impl Read<'_, '_> {
                 0
             };
             (offset, count)
-        };
+        })
+    }
+
+    fn window(
+        &mut self,
+        rows: &[OutputRow],
+        spec: &Window,
+        params: &Params<'_>,
+        sort: Option<(FieldId, Direction)>,
+    ) -> Result<Rows, Refusal> {
+        let (offset, count) = self.window_bounds(spec, params, rows.len())?;
         let limit = offset.saturating_add(count).min(rows.len());
         // Compare only keys and carry the input index through the merge.
         // The record and its identity are needed only for retained rows.

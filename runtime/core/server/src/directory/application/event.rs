@@ -2412,6 +2412,19 @@ fn commit(
     {
         child.prepare(store, peer.session.principal)?;
     }
+    let text = ExecSpaceCore::directory_text(
+        store,
+        effects
+            .destination
+            .as_ref()
+            .map(|(_, p)| p.plan.as_ref())
+            .or(plan),
+        effects
+            .destination
+            .as_ref()
+            .map_or(PlanHash(queued.plan_hash), |(_, p)| p.hash),
+        &overlay,
+    )?;
     // The writer claims an epoch when it first commits to the space and
     // again once another sequencer has written to it. In between it resumes
     // the claim, which every transaction still verifies (STORE-27).
@@ -2424,19 +2437,6 @@ fn commit(
     };
     let mut sequencer = Sequencer::resume(store, sequencing.state.insert(state));
     let time = time.max(sequencer.coarse_time_ms());
-    let text = ExecSpaceCore::directory_text(
-        sequencer.store(),
-        effects
-            .destination
-            .as_ref()
-            .map(|(_, p)| p.plan.as_ref())
-            .or(plan),
-        effects
-            .destination
-            .as_ref()
-            .map_or(PlanHash(queued.plan_hash), |(_, p)| p.hash),
-        &overlay,
-    )?;
     let mut prepared = Some((overlay, requests));
     let check = OutboxCheck {
         sinks: registry.specs(),

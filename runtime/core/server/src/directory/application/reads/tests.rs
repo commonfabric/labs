@@ -214,6 +214,7 @@ fn a_second_use_of_a_window_relation_requires_all_rows() {
         seeks: Default::default(),
         relations: [REL].into(),
         window: Some(window()),
+        search: None,
         appends: Default::default(),
     };
     let mut lock = PlanLock::new("01".repeat(32)).unwrap();
@@ -556,11 +557,15 @@ fn t_view_26_clearance_and_read_bound_both_apply_to_each_index_class() {
     assert_eq!(connection.take_work().rows_decoded, 0);
     viewer.has_read_grant = true;
     viewer.grant = Some(reader.clone());
+    assert!(viewer.admits_projection_class(0));
+    assert!(!viewer.admits_projection_class(1));
     assert!(page(&store, key, &viewer, 2).is_none());
     viewer.delegated = &|_| true;
+    assert!(viewer.admits_projection_class(1));
     assert_eq!(page(&store, key, &viewer, 2).unwrap().len(), 2);
     viewer.clearance = &reader;
     viewer.admits = &|label| label.confidentiality.is_empty();
+    assert!(!viewer.admits_projection_class(1));
     assert!(page(&store, key, &viewer, 2).is_none());
     viewer.admits = &|_| true;
     assert_eq!(page(&store, key, &viewer, 2).unwrap().len(), 2);

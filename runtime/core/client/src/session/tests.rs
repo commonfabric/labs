@@ -642,7 +642,6 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
         ..query.clone()
     };
     let description = Described {
-        indexes: Default::default(),
         seq: 2,
         request_id: request.request_id,
         lineage,

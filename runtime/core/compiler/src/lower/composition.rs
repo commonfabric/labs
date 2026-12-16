@@ -518,8 +518,10 @@ pub(super) fn declarations<'a>(
                 decl.derived_sites.push(path.clone());
                 sites.insert((module.clone(), *start), path);
             }
-            if matches!(op, Ty::Author(name) if name == "nearest") {
-                let path = format!("{root}/nearest/{}", sites.len());
+            if let Ty::Author(name) = op
+                && matches!(name.as_str(), "nearest" | "searchText")
+            {
+                let path = format!("{root}/{name}/{}", sites.len());
                 decl.derived_sites.push(path.clone());
                 sites.insert((module.clone(), *start), path);
             }

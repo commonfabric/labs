@@ -85,7 +85,7 @@ fn options() -> Result<Options> {
             _ => return Err(USAGE.into()),
         }
     }
-    if out.work.as_os_str().is_empty() || out.sizes.is_empty() {
+    if out.work.as_os_str().is_empty() || out.sizes.is_empty() || out.sizes.contains(&0) {
         return Err(USAGE.into());
     }
     out.sizes.sort_unstable();
@@ -395,6 +395,7 @@ struct Mail {
     /// How far into the server's work log `served` has read.
     work_read: u64,
     last_work: [u64; 3],
+    search_floors: SearchFloors,
 }
 
 impl Mail {
@@ -786,7 +787,7 @@ impl Mail {
             let (text, series) = if n % 3 == 0 {
                 (Message::rare_token(ordinal), &mut rare)
             } else {
-                (self.generator.common_words(n), &mut common)
+                (common_query(&self.generator, n), &mut common)
             };
             let sample = self.call("search", json!({ "text": text })).await?;
             if sample.reply.is_err() {
@@ -794,24 +795,54 @@ impl Mail {
                 break;
             }
             let sample = self.read("hits", 50).await?;
-            if series.add(&sample) && n % 3 == 0 {
-                series.expect("hits", 1, listed(sample.reply.as_ref().unwrap()));
+            if series.add(&sample) {
+                let found = listed(sample.reply.as_ref().unwrap());
+                if n % 3 == 0 {
+                    series.expect("hits", 1, found);
+                }
+                if sample.server_ms.is_some() {
+                    let [read, decoded, pages] = self.last_work;
+                    note(
+                        "work.search",
+                        rows,
+                        json!({
+                            "rare":n%3==0,"hits":found,
+                            "rows_read":read,"rows_decoded":decoded,"pages_read":pages,
+                        }),
+                    );
+                    // Query and selection each occupy a singleton input row.
+                    if decoded > found as u64 + 2 {
+                        series.wrong.get_or_insert_with(|| {
+                            format!("Search decoded {decoded} rows for {found} hits")
+                        });
+                    }
+                }
             }
         }
-        report(
-            "read.search.rare_term",
-            rows,
-            &rare,
-            Target(Some(8.0), Some(20.0)),
-            None,
-        );
-        report(
-            "read.search.common_terms",
-            rows,
-            &common,
-            Target(Some(8.0), Some(20.0)),
-            None,
-        );
+        for (i, (name, series)) in [
+            ("read.search.rare_term", &rare),
+            ("read.search.common_terms", &common),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let floor = self.search_floors.get(&rows).map(|pair| &pair[i]);
+            let bound = |fraction, absolute: f64| {
+                let ratio = floor.and_then(|f| f.percentile(fraction)).map(|ms| ms * 2.);
+                if rows <= 100_000 {
+                    Some(absolute.min(ratio.unwrap_or(absolute)))
+                } else {
+                    ratio
+                }
+            };
+            report(
+                name,
+                rows,
+                series,
+                Target(bound(0.5, 8.), bound(0.95, 20.)),
+                floor,
+            );
+        }
         // An empty query and selection keep later writes from paying for a search.
         self.call("search", json!({ "text": "" })).await?;
         self.call("select", json!({ "conversation": "" })).await?;
@@ -1028,26 +1059,62 @@ impl Mail {
 }
 
 /// The same reads and writes on the hand-written store.
-fn floors(options: &Options) -> Result<()> {
+/// Use the same three distinct frequent terms for the floor and the pattern.
+fn common_query(generator: &Generator, n: usize) -> String {
+    let pair = generator.common_words(n);
+    let other = generator.common_words(n.wrapping_add(1));
+    format!("{pair} {}", other.split_once(' ').unwrap().0)
+}
+
+type SearchFloors = std::collections::BTreeMap<u64, [Series; 2]>;
+
+fn floors(options: &Options) -> Result<SearchFloors> {
+    let mut search_floors = SearchFloors::new();
+    let samples = options.samples.max(300);
     let path = options.work.join("floor.db");
     let mut store = floor::Floor::create(&path)?;
     let size = *options.sizes.last().unwrap();
     let mut generator = Generator::new(options.shape);
     let mut conversations = vec![];
     let mut text_bytes = 0u64;
-    let started = Instant::now();
     let mut written = 0;
-    while written < size {
-        let batch = generator
-            .by_ref()
-            .take((size - written).min(options.batch_rows as u64) as usize)
-            .collect::<Vec<_>>();
-        text_bytes += batch.iter().map(Message::text_bytes).sum::<usize>() as u64;
-        conversations.extend(batch.iter().map(|m| m.conversation));
-        store.write(&batch)?;
-        written += batch.len() as u64;
+    let mut bulk_seconds = 0.;
+    let mut started = Instant::now();
+    for &target in &options.sizes {
+        while written < target {
+            let batch = generator
+                .by_ref()
+                .take((target - written).min(options.batch_rows as u64) as usize)
+                .collect::<Vec<_>>();
+            text_bytes += batch.iter().map(Message::text_bytes).sum::<usize>() as u64;
+            conversations.extend(batch.iter().map(|m| m.conversation));
+            store.write(&batch)?;
+            written += batch.len() as u64;
+        }
+        bulk_seconds += started.elapsed().as_secs_f64();
+        let mut pair = [Series::default(), Series::default()];
+        for n in 0..samples {
+            let ordinal = 1 + (n as u64 * 15_485_863) % target;
+            pair[0]
+                .ms
+                .push(store.search(&Message::rare_token(ordinal))?.0);
+            pair[1]
+                .ms
+                .push(store.search(&common_query(&generator, n))?.0);
+        }
+        for (name, series) in [
+            "floor.read.search.rare_term",
+            "floor.read.search.common_terms",
+        ]
+        .into_iter()
+        .zip(&pair)
+        {
+            report(name, target, series, Target(None, None), None);
+        }
+        search_floors.insert(target, pair);
+        started = Instant::now();
     }
-    let seconds = started.elapsed().as_secs_f64();
+    let seconds = bulk_seconds;
     store.checkpoint()?;
     note(
         "floor.bulk",
@@ -1060,7 +1127,6 @@ fn floors(options: &Options) -> Result<()> {
             "text_bytes": text_bytes,
         }),
     );
-    let samples = options.samples.max(300);
     let series = |run: &mut dyn FnMut(usize) -> rusqlite::Result<(f64, usize)>| -> Result<Series> {
         let mut series = Series::default();
         for n in 0..samples {
@@ -1096,23 +1162,6 @@ fn floors(options: &Options) -> Result<()> {
         Target(None, None),
         None,
     );
-    report(
-        "floor.read.search.rare_term",
-        size,
-        &series(&mut |n| {
-            let ordinal = 1 + (n as u64 * 15_485_863) % size;
-            store.search(&Message::rare_token(ordinal))
-        })?,
-        Target(None, None),
-        None,
-    );
-    report(
-        "floor.read.search.common_terms",
-        size,
-        &series(&mut |n| store.search(&generator.common_words(n)))?,
-        Target(None, None),
-        None,
-    );
     let mut insert = Series::default();
     let mut update = Series::default();
     for (n, message) in generator.by_ref().take(samples).enumerate() {
@@ -1144,7 +1193,7 @@ fn floors(options: &Options) -> Result<()> {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(options.work.join(format!("floor.db{suffix}")));
     }
-    Ok(())
+    Ok(search_floors)
 }
 
 async fn connect(endpoint: &str, credentials: &Arc<Credentials>, journal: &Path) -> Result<Client> {
@@ -1159,9 +1208,11 @@ async fn connect(endpoint: &str, credentials: &Arc<Credentials>, journal: &Path)
 
 async fn measure(options: Options) -> Result<()> {
     std::fs::create_dir_all(&options.work)?;
-    if options.floor {
-        floors(&options)?;
-    }
+    let search_floors = if options.floor {
+        floors(&options)?
+    } else {
+        Default::default()
+    };
     let work = options.work.canonicalize()?;
     let key = work.join("owner.key");
     let deployment = work.join("deployment");
@@ -1253,6 +1304,7 @@ async fn measure(options: Options) -> Result<()> {
         extra: 0,
         work_read: 0,
         last_work: [0; 3],
+        search_floors,
     };
     for size in mail.options.sizes.clone() {
         let filled = mail.fill(size).await?;

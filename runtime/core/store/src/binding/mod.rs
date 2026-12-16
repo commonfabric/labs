@@ -1648,6 +1648,29 @@ fn to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
 }
 
 impl Writer<'_> {
+    /// Reserve the same ordinal across interrupted directory backfills.
+    /// Installed roots occupy the low half of the index namespace.
+    pub fn directory_text_ordinal(&self, definition: &[u8]) -> Result<u32> {
+        self.write_op(|db| {
+            db.batch(
+                "CREATE TABLE IF NOT EXISTS directory_text_sites (
+                idx INTEGER PRIMARY KEY, definition BLOB NOT NULL UNIQUE)",
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO directory_text_sites
+                SELECT coalesce(max(idx)+1,2147483648), ? FROM directory_text_sites",
+                [definition],
+            )?;
+            db.query(
+                "SELECT idx FROM directory_text_sites WHERE definition=?",
+                [definition],
+                |r| r.get(0),
+            )?
+            .pop()
+            .ok_or(Error::Format("Missing directory text site"))
+        })
+    }
+
     /// A removed site must rebuild when its executable returns, even if
     /// the installation assigns the same ordinal.
     pub fn retire_text_sites(&self, count: u32) -> Result<()> {
@@ -1660,7 +1683,10 @@ impl Writer<'_> {
                 )?
                 .is_empty()
             {
-                db.execute("DELETE FROM text_sites WHERE idx>=?", [count])?;
+                db.execute(
+                    "DELETE FROM text_sites WHERE idx>=? AND idx<2147483648",
+                    [count],
+                )?;
             }
             Ok(())
         })
@@ -1771,12 +1797,91 @@ impl Writer<'_> {
 }
 
 impl Snapshot<'_> {
+    /// Includes installed roots so a directory write retires any root
+    /// publication that did not participate in the write.
+    pub fn published_text_sites(
+        &self,
+        lineage: &[u8; 32],
+    ) -> Result<std::collections::BTreeMap<Vec<u8>, u32>> {
+        if self
+            .db
+            .query(
+                "SELECT 1 FROM sqlite_schema WHERE name='text_sites'",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            return Ok(Default::default());
+        }
+        Ok(self
+            .db
+            .query(
+                "SELECT definition,idx FROM text_sites WHERE substr(definition,1,32)=?",
+                [lineage],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .into_iter()
+            .collect())
+    }
+
+    /// Resolves a published site inside the same snapshot as its postings.
+    pub fn text_site(&self, definition: &[u8]) -> Result<Option<u32>> {
+        if self
+            .db
+            .query(
+                "SELECT 1 FROM sqlite_schema WHERE name='text_sites'",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .db
+            .query(
+                "SELECT idx FROM text_sites WHERE definition=?",
+                [definition],
+                |r| r.get(0),
+            )?
+            .pop())
+    }
+
+    /// Gives a full-projection check its independent input order for SEARCH-46.
+    /// The check reads no postings, scores, or term statistics.
+    pub fn text_numbers(
+        &self,
+        index: crate::search::Index,
+        owner: &[u8; 32],
+    ) -> Result<std::collections::BTreeMap<[u8; 32], u64>> {
+        Ok(self
+            .db
+            .query(
+                "SELECT r.id,r.n FROM search_members m JOIN search_rows r ON m.n=r.n
+             JOIN search_parts p ON m.part=p.part WHERE m.idx=? AND p.vals=?",
+                params![index.id, owner],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .into_iter()
+            .collect())
+    }
+
     /// Classes of the nonempty parts in this snapshot.
     pub fn text_classes(&self, index: crate::search::Index) -> Result<Vec<(u32, Vec<u32>)>> {
+        self.text_classes_for(index, &[])
+    }
+
+    /// Restricts contribution classes to the requested collection owner.
+    pub fn text_classes_for(
+        &self,
+        index: crate::search::Index,
+        equality: &[u8],
+    ) -> Result<Vec<(u32, Vec<u32>)>> {
         let parts = self.db.query(
             "SELECT DISTINCT c.n,c.components FROM search_parts p
-             JOIN text_classes c ON p.conf=c.n AND p.idx=c.idx WHERE p.idx=?",
-            [index.id],
+             JOIN text_classes c ON p.conf=c.n AND p.idx=c.idx WHERE p.idx=? AND p.vals=?",
+            params![index.id, equality],
             |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
         )?;
         parts

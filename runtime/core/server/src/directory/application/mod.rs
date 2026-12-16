@@ -208,7 +208,13 @@ impl Worker {
     }
 }
 
+struct TextRead {
+    site: commonfabric_core_exec::eval::postings::Site,
+    classes: BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
+}
+
 struct Projection {
+    search: Option<TextRead>,
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
     origins: BTreeMap<SubPlanUseId, pattern::Origin>,
@@ -261,6 +267,26 @@ impl Live {
         let Some(plan) = self.instance_plan(peer, instance, None) else {
             return Ok(self);
         };
+        let missing_site = self.reader.borrow_mut().read(|s| {
+            for (&id, query) in &plan.plan.queries {
+                if commonfabric_core_exec::eval::postings::Site::windowed(&plan.plan, query)
+                    .is_some()
+                    && ExecSpaceCore::directory_site(s, &plan.plan, plan.hash, id)?.is_none()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })?;
+        if missing_site {
+            let mut store = self.core.into_store()?;
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan.plan, plan.hash)?;
+            self.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
+                store,
+                settings.sender_role,
+            )?;
+            settings.configure(&mut self.core);
+        }
         if plan.plan.policies.is_empty() {
             return Ok(self);
         }
@@ -461,6 +487,7 @@ impl Execution<'_> {
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
         let mut pending_window = None;
+        let mut pending_search = None;
 
         let (mut bindings, positions) = if let Some((view, image)) = &installed.branch {
             // The store offers checked point reads on a branch. Enumerate
@@ -544,7 +571,9 @@ impl Execution<'_> {
                 let mut load = reads::loaded(plan, installed.lock.as_deref(), named)?;
                 // A grant for another space can acquire a Home fallback
                 // after loading. Keep the row labels for that clearance check.
-                if !load.seeks.is_empty() && delegated.is_none() && peer?.verified.has_read_grant()
+                if (!load.seeks.is_empty() || load.search.is_some())
+                    && delegated.is_none()
+                    && peer?.verified.has_read_grant()
                 {
                     return None;
                 }
@@ -556,7 +585,11 @@ impl Execution<'_> {
                 ) {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
-                    let target = load.window.as_ref().map(|w| w.relation);
+                    let target = load
+                        .window
+                        .as_ref()
+                        .map(|w| w.relation)
+                        .or_else(|| load.search.map(|(_, r)| r));
                     if target.is_none() && load.seeks.is_empty() {
                         return None;
                     }
@@ -656,6 +689,28 @@ impl Execution<'_> {
                         if let Some(loaded) = &loaded
                             && !loaded.scan(relation, collection.is_some())
                         {
+                            if let Some((query, r)) = loaded.search
+                                && r == relation
+                            {
+                                if let Some(site) = ExecSpaceCore::directory_site(
+                                    snapshot,
+                                    plan,
+                                    installed.hash,
+                                    query,
+                                )? && snapshot
+                                    .next_expiry(key, i64::MIN)?
+                                    .is_none_or(|end| end >= time as i64)
+                                {
+                                    pending_search = Some(site);
+                                } else {
+                                    // An unpublished site or uncollected expiry cannot
+                                    // supply the live statistics for this snapshot.
+                                    for row in snapshot.scan_relation(key)? {
+                                        collect(key, row);
+                                    }
+                                }
+                                continue;
+                            }
                             if loaded.seeks.iter().any(|(r, _)| *r == relation) {
                                 for &(r, index) in &loaded.seeks {
                                     if r == relation {
@@ -951,6 +1006,32 @@ impl Execution<'_> {
                 }
             }
         }
+        let mut search_classes = std::collections::BTreeSet::new();
+        if let Some(site) = &pending_search {
+            let peer = peer?;
+            let viewer = reads::Viewer {
+                store: &store,
+                clearance: &clearance,
+                has_read_grant: peer.verified.has_read_grant(),
+                grant: delegated.map(|p| crate::describe::clearance_at(p, &store, time)),
+                admits: &|l| peer.verified.admits_label(l),
+                delegated: &|l| peer.verified.admits_read_label(l),
+            };
+            reader
+                .read(|s| {
+                    for (_, components) in s.text_classes_for(site.index, &instance)? {
+                        if !components
+                            .iter()
+                            .all(|&id| viewer.admits_projection_class(id))
+                        {
+                            return Ok(None);
+                        }
+                        search_classes.extend(components.into_iter().take(site.fields.len() + 1));
+                    }
+                    Ok(Some(()))
+                })
+                .ok()??;
+        }
         let mut grouped_labels = vec![];
         let mut withheld_membership = None;
         if let Some((key, window)) = pending_window {
@@ -1031,6 +1112,7 @@ impl Execution<'_> {
         for &id in policy
             .bindings
             .values()
+            .chain(&search_classes)
             .chain(withheld_membership.as_ref().map(|(_, id)| id))
         {
             let shape = reads::resolved_class(&store, id)?;
@@ -1230,6 +1312,7 @@ impl Execution<'_> {
             policy.access.display.push(fact);
         }
         Some(Projection {
+            search: pending_search.map(|site| TextRead { site, classes }),
             seeks,
             configured,
             origins,

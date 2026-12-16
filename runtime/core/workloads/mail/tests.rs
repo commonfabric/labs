@@ -483,3 +483,43 @@ export default pattern((state:PatternState<State>)=>{
         assert_eq!(records(actual), records(expected));
     }
 }
+
+#[test]
+fn t_tgt_14_mail_text_search_uses_declared_columns() {
+    use commonfabric_core_ir::plan::*;
+    let plan = compile_pattern(include_str!("main.ts"));
+    let sites = plan
+        .queries
+        .values()
+        .filter_map(|q| commonfabric_core_exec::eval::postings::Site::new(&plan, q, 0))
+        .collect::<Vec<_>>();
+    assert_eq!(sites.len(), 1);
+    let site = &sites[0];
+    let (id, fields) = plan.relations[&site.relation]
+        .indexes
+        .values()
+        .find_map(|i| match i {
+            IndexDef::Text { site, fields, .. } => Some((site, fields)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        site.fields
+            .iter()
+            .copied()
+            .eq(fields.iter().map(|f| f.column))
+    );
+    assert_eq!(fields.len(), 3);
+    assert_eq!(
+        plan.interface.collection_read_sites[id],
+        CollectionRead::TextSearch {
+            relations: [site.relation].into(),
+            indexed: true
+        }
+    );
+    assert!(
+        plan.interface.relation_work_sites[id]
+            .relations_scanned
+            .is_empty()
+    );
+}

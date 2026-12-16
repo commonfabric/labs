@@ -7,7 +7,7 @@ use std::{
 
 use commonfabric_core_oplib::{
     Fault, Fuel,
-    search::{self, Term},
+    search::{self, SEARCH_RESULT_LIMIT, SEARCH_SCORE_LIMIT, Term},
     text::Text,
     tokenize,
 };
@@ -31,14 +31,27 @@ impl Snapshot<'_> {
         window: Window<'_>,
         mut fields: impl FnMut(&Self, usize, &RowKey) -> binding::Result<Vec<Text>>,
     ) -> Result<Results, SearchError> {
+        self.rank_text(sources, access, query, options, window)?
+            .spans(|source, key| fields(self, source, key))
+    }
+
+    /// Returns the ranked identities before an authored slice or a client
+    /// cursor selects which hits need text for span reconstruction.
+    pub fn rank_text(
+        &self,
+        sources: &[Source<'_>],
+        access: &mut Access<'_>,
+        query: &Text,
+        options: &search::Options,
+        window: Window<'_>,
+    ) -> Result<Ranked, SearchError> {
         let query = Query {
             sources,
             query,
             options,
             window,
         };
-        let matches = self.db().run(|db| Ok(query.rank(db, access)))??;
-        matches.spans(|source, key| fields(self, source, key))
+        self.db().run(|db| Ok(query.rank(db, access)))?
     }
 }
 
@@ -49,20 +62,14 @@ struct Query<'a> {
     window: Window<'a>,
 }
 
-struct Candidate {
-    cursor: Cursor,
-    lengths: Vec<usize>,
-    frequencies: Vec<Vec<usize>>,
-}
-
-struct Ranked {
-    output: Results,
+pub struct Ranked {
+    pub output: Results,
     terms: Vec<Term>,
     fields: usize,
 }
 
 impl Ranked {
-    fn spans(
+    pub fn spans(
         mut self,
         mut fields: impl FnMut(usize, &RowKey) -> binding::Result<Vec<Text>>,
     ) -> Result<Results, SearchError> {
@@ -134,9 +141,10 @@ impl Query<'_> {
         let mut totals = vec![0usize; fields];
         let mut documents = vec![0usize; terms.len()];
         let mut population = 0usize;
-        let mut candidates = Vec::new();
+        let mut branches = Vec::new();
         let mut counted_classes = BTreeSet::new();
         for (branch, source) in self.sources.iter().enumerate() {
+            let mut parts = Vec::new();
             for (class, label) in access.readable {
                 let part = db
                     .prepare_cached(
@@ -168,16 +176,33 @@ impl Query<'_> {
                         population = population.checked_add(row.get(1)?).ok_or(Fault::Range)?;
                     }
                 }
-                if !terms.is_empty() {
-                    let part = PostingQuery {
-                        terms: &terms,
-                        part,
-                        branch,
-                        source,
+                let mut counts = Vec::with_capacity(terms.len());
+                for (i, term) in terms.iter().enumerate() {
+                    let count = if term.prefix {
+                        // Two completions of a prefix can occupy the same row.
+                        db.prepare_cached(&format!(
+                            "SELECT count(*) FROM {}(?)",
+                            source.index.table()
+                        ))?
+                        .query_row([phrase(part, term)?], |r| r.get(0))?
+                    } else {
+                        db.prepare_cached(
+                            "SELECT df FROM search_term_stats WHERE part=? AND term=?",
+                        )?
+                        .query_row(params![part, term.text], |r| r.get(0))
+                        .optional()?
+                        .unwrap_or(0)
                     };
-                    part.read(db, &mut output.work, &mut documents, &mut candidates)?;
+                    documents[i] = documents[i].checked_add(count).ok_or(Fault::Range)?;
+                    counts.push(count);
                 }
+                parts.push(Part { id: part, counts });
             }
+            branches.push(Branch {
+                branch,
+                source,
+                parts,
+            });
         }
 
         if population != 0 && !terms.is_empty() {
@@ -191,45 +216,31 @@ impl Query<'_> {
                 .map(|total| *total as f64 / population as f64)
                 .collect::<Vec<_>>();
             let inverse = search::inverse_frequencies_with_fuel(population, &documents, &mut fuel)?;
-            let keep = self.window.offset.saturating_add(self.window.limit);
-            let mut heap = BinaryHeap::new();
-            for mut candidate in candidates {
-                if !self.options.any
-                    && candidate
-                        .frequencies
-                        .iter()
-                        .any(|term| term.iter().all(|&tf| tf == 0))
-                {
-                    continue;
-                }
-                candidate.cursor.score = search::bm25(
-                    &candidate.frequencies,
-                    &candidate.lengths,
-                    &averages,
-                    weights,
-                    &inverse,
-                    &mut fuel,
-                )?;
-                if self.window.limit == 0
-                    || self.window.after.is_some_and(|anchor| {
-                        compare(&candidate.cursor, anchor) != Ordering::Greater
-                    })
-                {
-                    continue;
-                }
-                let candidate = RankedCursor(candidate.cursor);
-                if heap.len() < keep {
-                    heap.push(candidate);
-                } else if let Some(mut worst) = heap.peek_mut()
-                    && candidate < *worst
-                {
-                    *worst = candidate;
+            let mut ranking = Ranking {
+                terms: &terms,
+                averages: &averages,
+                weights,
+                inverse: &inverse,
+                heap: BinaryHeap::new(),
+                work: &mut output.work,
+            };
+            if self.window.limit > 0 && self.window.offset < SEARCH_RESULT_LIMIT {
+                for branch in branches {
+                    branch.search(db, self.options.any, &mut ranking)?;
                 }
             }
-            output.hits = heap
+            // Apply the language bound before either kind of pagination.
+            output.hits = ranking
+                .heap
                 .into_sorted_vec()
                 .into_iter()
+                .filter(|hit| {
+                    self.window
+                        .after
+                        .is_none_or(|anchor| compare(&hit.0, anchor).is_gt())
+                })
                 .skip(self.window.offset)
+                .take(self.window.limit)
                 .map(|RankedCursor(cursor)| Hit {
                     cursor,
                     spans: Vec::new(),
@@ -263,96 +274,268 @@ fn check_strict(
     Ok(())
 }
 
-struct PostingQuery<'a> {
-    terms: &'a [Term],
-    part: i64,
-    branch: usize,
-    source: &'a Source<'a>,
+struct Part {
+    id: i64,
+    counts: Vec<usize>,
 }
 
-impl PostingQuery<'_> {
-    fn read(
+struct Branch<'a> {
+    branch: usize,
+    source: &'a Source<'a>,
+    parts: Vec<Part>,
+}
+
+struct Ranking<'a> {
+    terms: &'a [Term],
+    averages: &'a [f64],
+    weights: &'a [f64],
+    inverse: &'a [f64],
+    heap: BinaryHeap<RankedCursor>,
+    work: &'a mut Work,
+}
+
+impl Branch<'_> {
+    /// Selects candidates separately per union input, with IDF and lengths
+    /// shared by the entire readable population.
+    fn search(&self, db: &Connection, any: bool, ranking: &mut Ranking) -> Result<(), SearchError> {
+        let counts: Vec<usize> = (0..ranking.terms.len())
+            .map(|i| self.parts.iter().map(|p| p.counts[i]).sum())
+            .collect();
+        let mut order: Vec<_> = (0..counts.len()).collect();
+        order.sort_by_key(|&i| counts[i]);
+        if !any {
+            return self.stream(db, ranking, &order, Mode::All);
+        }
+        let mut remaining = vec![true; counts.len()];
+        for &i in &order {
+            if counts[i] > SEARCH_SCORE_LIMIT {
+                // Only the newest common-only matches are eligible. Choosing
+                // these independently per word would change that set.
+                return self.stream(db, ranking, &order, Mode::Common(&remaining));
+            }
+            if counts[i] != 0 {
+                self.stream(db, ranking, &order, Mode::Rare(i, &remaining))?;
+            }
+            remaining[i] = false;
+            if ranking.can_prune(&remaining) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// FTS5 intersects AND operands by advancing lagging posting cursors.
+    /// Merge the descending lists across classes before counting matches.
+    fn stream(
         &self,
         db: &Connection,
-        work: &mut Work,
-        documents: &mut [usize],
-        candidates: &mut Vec<Candidate>,
+        ranking: &mut Ranking,
+        order: &[usize],
+        mode: Mode,
     ) -> Result<(), SearchError> {
         let table = self.source.index.table();
-        let mut statement = db.prepare_cached(&format!(
-            "SELECT m.position, r.relation, r.id, cf_term_counts({table})
+        let sql = format!(
+            "SELECT {table}.rowid, m.position, r.relation, r.id, cf_term_counts({table})
              FROM {table}
              CROSS JOIN search_members AS m ON m.idx = ?1 AND m.n = {table}.rowid
              CROSS JOIN search_rows AS r ON r.n = {table}.rowid
-             WHERE {table} MATCH ?2 AND m.part = ?3"
-        ))?;
-        let fields = self.source.index.fields;
-        let expression = expression(self.part, self.terms)?;
-        let mut rows = statement.query(params![self.source.index.id, expression, self.part])?;
-        while let Some(row) = rows.next()? {
-            let bytes = row.get_ref(3)?.as_blob().map_err(rusqlite::Error::from)?;
-            if bytes.len() != (1 + self.terms.len()) * fields * 4 {
-                return Err(binding::Error::Format("Invalid FTS5 term counts").into());
+             WHERE {table} MATCH ?2 AND m.part = ?3 ORDER BY {table}.rowid DESC"
+        );
+        let mut statements = Vec::new();
+        for part in &self.parts {
+            let Some(expr) = mode.expression(part, ranking.terms, order)? else {
+                continue;
+            };
+            let mut stmt = db.prepare_cached(&sql)?;
+            stmt.raw_bind_parameter(1, self.source.index.id)?;
+            stmt.raw_bind_parameter(2, expr)?;
+            stmt.raw_bind_parameter(3, part.id)?;
+            statements.push(stmt);
+        }
+        let mut streams: Vec<_> = statements
+            .iter_mut()
+            .map(|s| {
+                s.raw_query().mapped(|r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        u64::from_be_bytes(r.get(1)?),
+                        RowKey {
+                            relation: r.get(2)?,
+                            id: r.get(3)?,
+                        },
+                        r.get::<_, Vec<u8>>(4)?,
+                    ))
+                })
+            })
+            .collect();
+        let mut heads = BinaryHeap::new();
+        for (i, stream) in streams.iter_mut().enumerate() {
+            if let Some((n, position, key, bytes)) = stream.next().transpose()? {
+                heads.push((n, i, position, key, bytes));
             }
-            let mut matrix = bytes.chunks_exact(fields * 4).map(|values| {
-                values
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|value| u32::from_le_bytes(*value) as usize)
-                    .collect::<Vec<_>>()
-            });
-            let lengths = matrix.next().ok_or(Fault::Range)?;
-            let frequencies = matrix.collect::<Vec<_>>();
-            let position = u64::from_be_bytes(row.get(0)?);
-            work.candidates_read += 1;
-            for (document, counts) in documents.iter_mut().zip(&frequencies) {
-                let hits = counts.iter().sum::<usize>();
-                work.postings_read += hits;
-                *document += usize::from(hits != 0);
+        }
+        let mut scored = 0;
+        while let Some((_, i, position, key, bytes)) = heads.pop() {
+            let stream = &mut streams[i];
+            let cursor = Cursor {
+                score: 0.0,
+                source: self.branch,
+                position,
+                row: key,
+            };
+            if ranking.score(cursor, &bytes, order, &mode)? {
+                scored += 1;
+                if scored == SEARCH_SCORE_LIMIT {
+                    break;
+                }
             }
-            candidates.push(Candidate {
-                cursor: Cursor {
-                    score: 0.0,
-                    source: self.branch,
-                    position,
-                    row: RowKey {
-                        relation: row.get(1)?,
-                        id: row.get(2)?,
-                    },
-                },
-                lengths,
-                frequencies,
-            });
+            if let Some((n, position, key, bytes)) = stream.next().transpose()? {
+                heads.push((n, i, position, key, bytes));
+            }
         }
         Ok(())
     }
 }
 
-fn expression(part: i64, terms: &[Term]) -> Result<String, Fault> {
-    let header = fts5::header(part);
-    let mut expression = String::new();
-    for term in terms {
-        if term.text.len() > fts5::MAX_TERM_BYTES {
-            return Err(Fault::Range);
-        }
-        if !expression.is_empty() {
-            expression.push_str(" OR ");
-        }
-        expression.push('"');
-        expression.push_str(&header);
-        for character in term.text.chars() {
-            if character == '"' {
-                expression.push('"');
+enum Mode<'a> {
+    All,
+    Rare(usize, &'a [bool]),
+    Common(&'a [bool]),
+}
+
+impl Mode<'_> {
+    fn expression(
+        &self,
+        part: &Part,
+        terms: &[Term],
+        order: &[usize],
+    ) -> Result<Option<String>, Fault> {
+        match self {
+            Self::All if part.counts.contains(&0) => return Ok(None),
+            Self::Rare(i, _) if part.counts[*i] == 0 => return Ok(None),
+            Self::Common(remaining)
+                if !part
+                    .counts
+                    .iter()
+                    .zip(*remaining)
+                    .any(|(&df, &keep)| df > 0 && keep) =>
+            {
+                return Ok(None);
             }
-            expression.push(character);
+            _ => {}
         }
-        expression.push('"');
-        if term.prefix {
-            expression.push('*');
-        }
+        let words = order
+            .iter()
+            .map(|&i| phrase(part.id, &terms[i]))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(match self {
+            Self::All => words.join(" AND "),
+            // The leading conjunct drives the seek. The OR supplies every
+            // word's frequencies at that row, including the driver itself.
+            Self::Rare(i, _) => format!(
+                "{} AND ({})",
+                phrase(part.id, &terms[*i])?,
+                words.join(" OR ")
+            ),
+            Self::Common(_) => words.join(" OR "),
+        }))
     }
-    Ok(expression)
+}
+
+impl Ranking<'_> {
+    /// Adds upper bounds in query order, just as BM25 adds contributions.
+    /// Equality is insufficient because an earlier input wins a score tie.
+    fn can_prune(&self, remaining: &[bool]) -> bool {
+        if self.heap.len() < SEARCH_RESULT_LIMIT {
+            return false;
+        }
+        // The scorer multiplies by tf before dividing. Its intermediate
+        // product must be representable for the real-valued bound to hold.
+        let saturation = search::K1 + 1.0;
+        if self
+            .weights
+            .iter()
+            .any(|w| !w.is_normal() || !(w * f64::from(u32::MAX) * saturation).is_finite())
+        {
+            return false;
+        }
+        let fields = self.weights.iter().map(|w| w * saturation).sum::<f64>();
+        let bound: f64 = self
+            .inverse
+            .iter()
+            .zip(remaining)
+            .filter(|(_, keep)| **keep)
+            .map(|(idf, _)| idf * fields)
+            .sum();
+        self.heap.peek().is_some_and(|worst| worst.0.score > bound)
+    }
+
+    fn score(
+        &mut self,
+        cursor: Cursor,
+        bytes: &[u8],
+        order: &[usize],
+        mode: &Mode,
+    ) -> Result<bool, SearchError> {
+        let fields = self.weights.len();
+        let skip = usize::from(matches!(mode, Mode::Rare(..)));
+        if bytes.len() != (1 + order.len() + skip) * fields * 4 {
+            return Err(binding::Error::Format("Invalid FTS5 term counts").into());
+        }
+        let values: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|value| u32::from_le_bytes(*value) as usize)
+            .collect();
+        let mut matrix = values.chunks_exact(fields);
+        let lengths = matrix.next().ok_or(Fault::Range)?;
+        let mut frequencies = vec![&[][..]; order.len()];
+        for (&term, counts) in order.iter().zip(matrix.skip(skip)) {
+            frequencies[term] = counts;
+        }
+        self.work.candidates_read += 1;
+        self.work.postings_read += frequencies.iter().flat_map(|tf| tf.iter()).sum::<usize>();
+        // A match belongs to its first rare word, independent of age.
+        if let Mode::Rare(_, remaining) | Mode::Common(remaining) = mode
+            && frequencies
+                .iter()
+                .zip(*remaining)
+                .any(|(tf, keep)| !keep && tf.iter().any(|&n| n > 0))
+        {
+            return Ok(false);
+        }
+        self.work.rows_scored += 1;
+        let score = search::bm25(
+            &frequencies,
+            lengths,
+            self.averages,
+            self.weights,
+            self.inverse,
+            &mut Fuel::new(u64::MAX),
+        )?;
+        let candidate = RankedCursor(Cursor { score, ..cursor });
+        if self.heap.len() < SEARCH_RESULT_LIMIT {
+            self.heap.push(candidate);
+        } else if let Some(mut worst) = self.heap.peek_mut()
+            && candidate < *worst
+        {
+            *worst = candidate;
+        }
+        Ok(true)
+    }
+}
+
+fn phrase(part: i64, term: &Term) -> Result<String, Fault> {
+    if term.text.len() > fts5::MAX_TERM_BYTES {
+        return Err(Fault::Range);
+    }
+    Ok(format!(
+        "\"{}{}\"{}",
+        fts5::header(part),
+        term.text.replace('"', "\"\""),
+        if term.prefix { "*" } else { "" }
+    ))
 }
 
 fn compare(left: &Cursor, right: &Cursor) -> Ordering {

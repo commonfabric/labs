@@ -669,7 +669,7 @@ impl<'a> Lower<'a, '_> {
         }
         let rows = self.expr(f, args[0])?;
         let target = self.expr(f, args[if name == "searchText" { 1 } else { 2 }])?;
-        self.rank(f, c, rows, target, false)
+        self.rank(f, c, rows, target, false).map(|(v, _)| v)
     }
 
     pub(super) fn vector_metric(&self, f: &Frame, c: &'a CallExpression<'a>) -> Result<Metric> {
@@ -694,7 +694,7 @@ impl<'a> Lower<'a, '_> {
         rows: Value,
         target: Value,
         indexed: bool,
-    ) -> Result<Value> {
+    ) -> Result<(Value, TypeId)> {
         let text = matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="searchText");
         let arg = |i: usize| c.arguments.get(i).and_then(Argument::as_expression);
         let (key, key_ty, spec) = if text {
@@ -813,12 +813,25 @@ impl<'a> Lower<'a, '_> {
         let TypeDef::Array { element: hit } = self.plan.types[result.0 as usize] else {
             return Err(f.fail("invalid search result"));
         };
+        // A structural row type in the source can denote a stored row.
+        // Keep the scan's reference type in both the ranker and its query edge.
+        let hit = if indexed
+            && text
+            && let TypeDef::Record { fields } = &self.plan.types[hit.0 as usize]
+            && fields[&0].ty != row
+        {
+            let mut fields = fields.clone();
+            fields.insert(0, field_type(row));
+            self.record_type(vec!["row".into(), "score".into(), "spans".into()], fields)
+        } else {
+            hit
+        };
         let entry = if indexed {
             self.layout(&[int, hit, number])
         } else {
             hit
         };
-        self.rank_map(f, ranks, entry, direct, |this, inner, item| {
+        let ranked = self.rank_map(f, ranks, entry, direct, |this, inner, item| {
             let pos = inner.column(&item, 0, int);
             let score = inner.column(&item, 1, number);
             let source = inner.push(
@@ -857,7 +870,8 @@ impl<'a> Lower<'a, '_> {
             } else {
                 value
             })
-        })
+        })?;
+        Ok((ranked, hit))
     }
 }
 

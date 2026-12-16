@@ -99,6 +99,15 @@ plain-evaluation harness shares these guards.
 `searchText` and `nearest` consume the rows supplied by the caller. `toVector`
 constructs the finite, single-precision numeric vectors accepted by `nearest`.
 Give the reference functions the rows readable by the fixture's viewer.
+
+`searchText` returns up to 1,000 hits. Scores use statistics over all readable
+rows. For an all-word query the reference scores the 10,000 most recent matches.
+For an any-word query it also scores every row containing a word found in at
+most 10,000 rows, before counting the 10,000 remaining matches. The plain
+evaluator's `searchNumber` callback supplies each row's index entry number.
+Without that callback the reference takes input order as entry order. Ties in
+the final ranking always keep input order.
+
 Embedding requests need supplied responses. In a test, use
 `createEmbedForTestingOnly` from the package's `/for-testing-only` entry to
 create an `embed` function for fixture responses. The same sink can have vectors
