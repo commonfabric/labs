@@ -36,28 +36,12 @@ jobs:
         uses: ./.github/actions/deno-install
 
       - name: 🏋️ Run benchmarks
-        env:
-          CF_LOG_LEVEL: silent
-          API_URL: http://localhost:8000/
-          EXPERIMENTAL_SERVER_EXECUTION: "false"
         run: |
           mkdir -p bench-results
           deno bench --json -A --v8-flags=--expose-gc \
-            runtime/runner/test/*.bench.ts \
             base/collections/src/cache.bench.ts \
             base/collections/test/string-tuple-key.bench.ts \
             base/js-values/test/deep-equal.bench.ts \
-            runtime/memory/test/v2-entity-id-list.bench.ts \
-            runtime/memory/test/v2-cached-patch-replay.bench.ts \
-            runtime/memory/test/v2-engine-read.bench.ts \
-            runtime/memory/test/v2-path.bench.ts \
-            runtime/memory/test/v2-refresh-schema-closure.bench.ts \
-            runtime/memory/test/v2-refresh-shared-record.bench.ts \
-            runtime/memory/test/v2-query-coverage.bench.ts \
-            runtime/memory/test/v2-query-churn.bench.ts \
-            base/data-model/bench/hashing.bench.ts \
-            base/data-model/bench/codec-json.bench.ts \
-            runtime/piece/test/piece-cold-runtime.bench.ts \
             dashboard/machine-calibration.bench.ts \
             > bench-results/results.json \
             2> >(tee bench-results/diagnostics.log >&2)
@@ -89,3 +73,29 @@ jobs:
           path: bench-results/
           retention-days: 90
           if-no-files-found: ignore
+
+  compiled-row:
+    name: "Measure compiled row Topics workloads"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🏋️ Measure release builds
+        working-directory: runtime/core
+        run: |
+          cargo test --release --locked -p commonfabric-core-workloads \
+            --test topics-figures -- --measure > "$RUNNER_TEMP/topics-figures.jsonl"
+          jq -es '.[0].mode == "release" and any(.[]; .kind == "figure")' "$RUNNER_TEMP/topics-figures.jsonl"
+
+      - name: 📤 Upload compiled row measurements
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: compiled-row-bench-results
+          path: ${{ runner.temp }}/topics-figures.jsonl
+          retention-days: 90
+          if-no-files-found: error

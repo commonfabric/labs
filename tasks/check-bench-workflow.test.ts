@@ -64,8 +64,8 @@ describe("check-bench-workflow", () => {
     it("returns the calibration file and each key benchmark's file", () => {
       expect([...namedBenchmarkFiles()]).toEqual([
         CALIBRATION_FILE,
-        "runtime/memory/test/v2-engine-read.bench.ts",
-        "runtime/piece/test/piece-cold-runtime.bench.ts",
+        "base/collections/src/cache.bench.ts",
+        "base/js-values/test/deep-equal.bench.ts",
       ]);
     });
   });
