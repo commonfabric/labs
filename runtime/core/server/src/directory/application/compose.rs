@@ -959,3 +959,235 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     live.application.sources.get_mut().clear();
     assert!(directory.shared.available(provider).is_some());
 }
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "The socket helpers require a sibling fixture and exec_core keeps its copy private"
+)]
+#[path = "../../../../tests/browser/fixture.rs"]
+mod fixture;
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../tests/support/socket.rs"]
+mod socket;
+
+#[tokio::test]
+async fn contended_subscribe_and_window_return_busy() -> HostResult<()> {
+    use crate::{
+        auth::Auth,
+        compile::{CompileConfig, CompileMode},
+        directory::Directory,
+        protocol::{
+            ClientMessage, ReadOptions, Refusal, ServerMessage, SubscribeMessage, ViewWindow,
+            WindowMessage,
+        },
+    };
+    use commonfabric_core_abi::session::ClientKind;
+    use commonfabric_core_client::{
+        Address, Client, Condition, Credentials, Entity, Journal, Save, SourceBundle, at,
+        parse_lenient, space,
+    };
+    use futures_util::SinkExt;
+    use serde_json::json;
+    use socket::key;
+    use tokio_tungstenite::tungstenite::Message;
+
+    async fn install(client: &mut Client, n: u8, text: &str) -> HostResult<Address> {
+        let created = client.create(false, None, [n; 32]).await?;
+        let base = parse_lenient(created["space_instance"].as_str().unwrap(), None)?;
+        let save = Save {
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), text.into())].into(),
+                lock: None,
+            },
+            condition: Condition::First,
+            check: false,
+            update_lock: false,
+            edits: vec![],
+            event_id: [n + 1; 32],
+        };
+        let saved = client.send_save(&base, save).await?;
+        assert_eq!(saved["status"], "committed", "{saved}");
+        let verb = at(&base, Entity::SpaceInstance, vec!["instantiate".into()])?;
+        let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":false});
+        let app = client
+            .call(&verb, args, [n + 2; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(app["status"], "committed", "{app}");
+        Ok(parse_lenient(app["instance"].as_str().unwrap(), None)?)
+    }
+
+    let root = tempfile::tempdir()?;
+    let directory = Directory::open(
+        root.path(),
+        CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        },
+    )?;
+    let shared = directory.shared.clone();
+    let public = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ws://{}", listener.local_addr()?);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let server = tokio::spawn(crate::http::serve(
+        listener,
+        public.path().into(),
+        Auth::new(key(99), Default::default())?,
+        directory,
+        CompileConfig {
+            mode: CompileMode::InProcess,
+            ..Default::default()
+        },
+        stop.clone().cancelled_owned(),
+    ));
+    let mut client = Client::connect(
+        &endpoint,
+        Arc::new(Credentials {
+            signer: key(1),
+            chain: vec![],
+            scope: None,
+            deployment: Some(key(99).did().clone()),
+        }),
+        Journal(root.path().join("journal")),
+        None,
+    )
+    .await?;
+    let note = install(
+        &mut client,
+        10,
+        include_str!("../../../../../../patterns/system/loom/note.tsx"),
+    )
+    .await?;
+    let book = install(
+        &mut client,
+        20,
+        r#"
+import {pattern, handler, isUnavailable, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+type Entry = {piece:InstanceRef<{title:string}>};
+type State = {entries:Default<Entry[], []>};
+const append = handler<Entry, State>(({piece},s)=>{s.entries.push({piece});});
+export const Book = pattern((s:PatternState<State>)=>({
+    append:append(s),
+    titles:s.entries.map(row=>row.piece.title),
+    available:s.entries.map(row=>isUnavailable(row.piece.title) ? "unavailable" : row.piece.title)
+}));
+"#,
+    )
+    .await?;
+    let append = parse_lenient(&format!("{book}/append"), None)?;
+    let args = json!({"piece":note.to_string()});
+    let reply = client
+        .call(&append, args, [30; 32], &mut |_| Ok(false))
+        .await?;
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let description = client.describe_labeled(&book).await?;
+    let view = |name| {
+        description
+            .exports
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .id
+    };
+    let Some(Entity::Row(instance)) = book.entity() else {
+        panic!()
+    };
+    let mut socket = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
+        .await
+        .0;
+    let subscribe = |name, once, sub_id| {
+        SubscribeMessage {
+            sub_id,
+            request_id: 41,
+            space: space(&book).unwrap().to_vec(),
+            instance: instance.to_vec(),
+            view: view(name),
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        }
+        .encode_read(&ReadOptions {
+            once,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let window = ClientMessage::Window(WindowMessage {
+        sub_id: 1,
+        request_id: 42,
+        window: ViewWindow {
+            cursor: vec![],
+            count: 1,
+        },
+    })
+    .encode()?;
+    async fn exchange(socket: &mut socket::Socket, bytes: Vec<u8>) -> ServerMessage {
+        socket.send(Message::Binary(bytes.into())).await.unwrap();
+        socket::receive(socket).await
+    }
+
+    let busy = |reply, sub_id, request_id| {
+        let ServerMessage::Refusal(m) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!((m.sub_id, m.request_id), (sub_id, request_id));
+        assert_eq!(
+            m.reason,
+            Refusal::Busy {
+                retry_after_ms: crate::queue::Limits::default().retry_after_ms,
+            }
+        );
+    };
+    let held = shared.turn(space(&note)?).await;
+    busy(
+        exchange(&mut socket, subscribe("available", true, 2)).await,
+        2,
+        41,
+    );
+    busy(
+        exchange(&mut socket, subscribe("titles", false, 1)).await,
+        1,
+        41,
+    );
+    {
+        let turn = shared.turn(space(&book)?).await;
+        let live = turn.slot.live.as_ref().unwrap();
+        assert!(live.application.busy_sources.borrow().is_empty());
+    }
+
+    // A live fallback receives a replacement as soon as the provider is free.
+    let baseline = exchange(&mut socket, subscribe("available", false, 3)).await;
+    drop(held);
+    assert!(matches!(baseline, ServerMessage::First(m) if m.sub_id == 3));
+    let ServerMessage::Frame(refresh) = socket::receive(&mut socket).await else {
+        panic!("Missing provider refresh")
+    };
+    assert_eq!(refresh.deltas[0].sub_id, 3);
+
+    let retry = exchange(&mut socket, subscribe("available", true, 2)).await;
+    assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 2));
+    let retry = exchange(&mut socket, subscribe("titles", false, 1)).await;
+    assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 1));
+
+    let held = shared.turn(space(&note)?).await;
+    busy(exchange(&mut socket, window.clone()).await, 1, 42);
+    drop(held);
+    let ServerMessage::Frame(retry) = exchange(&mut socket, window).await else {
+        panic!("Window retry failed")
+    };
+    assert_eq!(retry.deltas[0].request_id, Some(42));
+    stop.cancel();
+    server.await??;
+    Ok(())
+}

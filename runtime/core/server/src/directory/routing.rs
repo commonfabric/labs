@@ -27,8 +27,8 @@ use crate::{
     exec_core::Retry,
     http::socket::Request,
     protocol::{
-        ClientMessage, Dictionaries, EventOutcome, FirstMessage, FrameMessage, ServerMessage,
-        SubscriptionDelta, with_generation,
+        ClientMessage, Dictionaries, EventOutcome, FirstMessage, FrameMessage, Refusal,
+        ServerMessage, SubscriptionDelta, with_generation,
     },
     queue::Limits,
 };
@@ -184,6 +184,19 @@ impl Peer {
     }
 
     pub(super) fn refuse(&self, request: &Request) {
+        self.refuse_with(request, Refusal::NotFound);
+    }
+
+    fn busy(&self, request: &Request) {
+        self.refuse_with(
+            request,
+            Refusal::Busy {
+                retry_after_ms: self.limits.retry_after_ms,
+            },
+        );
+    }
+
+    fn refuse_with(&self, request: &Request, reason: Refusal) {
         let denial = match request {
             Request::View(ClientMessage::Subscribe(m), _) => Some((m.sub_id, m.request_id)),
             Request::View(ClientMessage::Window(m), _) => Some((m.sub_id, m.request_id)),
@@ -195,7 +208,7 @@ impl Peer {
                     seq: 1,
                     sub_id,
                     request_id,
-                    reason: crate::protocol::Refusal::NotFound,
+                    reason,
                 })
                 .encode()
                 .expect("bounded subscription refusal"),
@@ -1081,10 +1094,23 @@ impl Shared {
                     let mut dictionaries = frame().dictionaries;
                     let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
                     else {
-                        peer.refuse(&request);
+                        if live.application.busy_sources.borrow().is_empty() {
+                            peer.refuse(&request);
+                        } else {
+                            peer.busy(&request);
+                        }
                         return Ok(());
                     };
                     if let Some(app) = &demand.application {
+                        // Only a live subscription can replace a fallback on refresh.
+                        if options.once
+                            && !app
+                                .dependencies
+                                .is_disjoint(&live.application.busy_sources.borrow())
+                        {
+                            peer.busy(&request);
+                            return Ok(());
+                        }
                         peer.ids.lock().unwrap().sent(id, app.instance());
                     }
                     let first = ServerMessage::First(FirstMessage {
@@ -1137,15 +1163,21 @@ impl Shared {
                 };
                 let mut batch = frame();
                 let branch = subscriber.demands.get(&m.sub_id).and_then(|d| d.branch);
+                let mut deferred = false;
                 let delta = subscriber.demands.get_mut(&m.sub_id).and_then(|d| {
                     let old = std::mem::replace(&mut d.window, m.window.clone());
                     let bytes = d.release(live, peer, m.sub_id, &mut batch.dictionaries, true);
                     if bytes.is_none() {
                         d.window = old;
+                        deferred = d.application.as_ref().is_some_and(|read| read.deferred);
                     }
                     bytes.map(|bytes| (bytes, d.positions(live.positions_for(peer, branch))))
                 });
                 live.subscribers.insert(peer.id, subscriber);
+                if deferred {
+                    peer.busy(&request);
+                    return Ok(());
+                }
                 if let Some((delta, positions)) = delta {
                     batch.deltas.push(SubscriptionDelta {
                         sub_id: m.sub_id,
